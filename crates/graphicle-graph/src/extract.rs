@@ -548,6 +548,15 @@ pub fn register_resolvers() {
             &[".go"],
             Arc::new(|p, n, e| crate::go_dispatch::resolve_go_interface_dispatch(p, n, e)),
         );
+        // Kotlin interfaces dispatch to their implementers as C# and Swift
+        // ones do (Graphify 0.9.114).
+        add(
+            "kotlin_interface_dispatch",
+            &[".kt", ".kts"],
+            Arc::new(|p, n, e| {
+                crate::kotlin_dispatch::resolve_kotlin_interface_dispatch(p, n, e)
+            }),
+        );
         add(
             "markdown_mentions",
             &[".md", ".mdx", ".qmd", ".skill", ".rst", ".txt"],
@@ -630,6 +639,12 @@ pub fn register_resolvers() {
                 "go_interface_dispatch",
                 resolver_registry::any_form!(|p, n, e| {
                     crate::go_dispatch::resolve_go_interface_dispatch_any(p, n, e)
+                }),
+            ),
+            (
+                "kotlin_interface_dispatch",
+                resolver_registry::any_form!(|p, n, e| {
+                    crate::kotlin_dispatch::resolve_kotlin_interface_dispatch_any(p, n, e)
                 }),
             ),
             (

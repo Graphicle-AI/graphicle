@@ -155,6 +155,7 @@ pub mod session;
 /// Saved query snapshots of built graphs and search indexes.
 pub mod snapshot;
 pub mod swift_dispatch;
+pub mod kotlin_dispatch;
 pub mod symbol_resolution;
 pub mod transcribe;
 mod transcribe_api;
@@ -1252,6 +1253,9 @@ fn dispatch_inner(request: &Value) -> Result<Value> {
         }
         Some(operation) if operation.starts_with("interface_dispatch.") => {
             interface_dispatch::dispatch(request)
+        }
+        Some(operation) if operation.starts_with("kotlin_dispatch.") => {
+            kotlin_dispatch::dispatch(request)
         }
         Some(operation) if operation.starts_with("swift_dispatch.") => {
             swift_dispatch::dispatch(request)

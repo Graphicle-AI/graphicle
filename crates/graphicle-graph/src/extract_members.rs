@@ -3246,14 +3246,18 @@ pub fn kotlin_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
     let mut seen = pairs(edges_ro, false);
     let mut added = vec![];
     for raw in raw_calls_of(per) {
+        // A receiver variable's declared type too (Graphify 0.9.114).
+        let receiver = match rs(raw, "kotlin_object_receiver") {
+            "" => rs(raw, "kotlin_receiver_type"),
+            object => object,
+        };
         if rs(raw, "lang") != "kotlin"
-            || rs(raw, "kotlin_object_receiver").is_empty()
+            || receiver.is_empty()
             || rs(raw, "callee").is_empty()
             || rs(raw, "caller_nid").is_empty()
         {
             continue;
         }
-        let receiver = rs(raw, "kotlin_object_receiver");
         let found = types.get(receiver).filter(|t| !t.is_empty());
         let Some(ts) = found.filter(|t| t.len() == 1) else {
             // Declared nowhere here: usually in a repo this build does not

@@ -151,3 +151,109 @@ fn lombok_getter_types_a_chain() {
     assert!(calls.contains(&(go.as_str(), getter.as_str())), "{calls:?}");
     assert!(calls.contains(&(go.as_str(), id(".work()").unwrap().as_str())), "{calls:?}");
 }
+
+// --- Kotlin member calls through the receiver's declared type -----------
+// test_kotlin_interface_dispatch.py (8e90449c)
+
+/// `((source label, file, line), (target label, file, line))` of each
+/// `relation` edge.
+type At = (String, String, String);
+fn located(r: &Value, relation: &str) -> Vec<(At, At)> {
+    let nodes = r["nodes"].as_array().unwrap();
+    let at = |id: &Value| {
+        nodes.iter().find(|n| n["id"] == *id).map(|n| {
+            let file = std::path::Path::new(n["source_file"].as_str().unwrap_or(""))
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (
+                n["label"].as_str().unwrap_or("").to_string(),
+                file,
+                n["source_location"].as_str().unwrap_or("").to_string(),
+            )
+        })
+    };
+    r["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["relation"] == relation)
+        .filter_map(|e| Some((at(&e["source"])?, at(&e["target"])?)))
+        .collect()
+}
+
+const GREETERS: &str = "interface Greeter {\n    fun greet()\n}\nclass Hello : Greeter {\n    override fun greet() {}\n}\nclass Hi : Greeter {\n    override fun greet() {}\n}\n";
+
+#[test]
+fn kotlin_call_through_an_interface_typed_receiver_lands_on_the_interface() {
+    for usage in [
+        "class Use {\n    fun use(g: Greeter) {\n        g.greet()\n    }\n}\n",
+        "class Use(private val g: Greeter) {\n    fun use() {\n        g.greet()\n    }\n}\n",
+        "class Use {\n    fun use() {\n        val g: Greeter = Hello()\n        g.greet()\n    }\n}\n",
+    ] {
+        let r = run(&[("a.kt", &format!("{GREETERS}{usage}"))]);
+        let calls = located(&r, "calls")
+            .into_iter()
+            .filter(|(_, t)| t.0 == ".greet()")
+            .map(|(s, t)| (s.0, t.2))
+            .collect::<Vec<_>>();
+        assert_eq!(calls, vec![(".use()".to_string(), "L2".to_string())], "{usage}");
+        let mut dispatch = located(&r, "dispatches_to")
+            .into_iter()
+            .filter(|(s, _)| s.2 == "L2")
+            .map(|(_, t)| t.2)
+            .collect::<Vec<_>>();
+        dispatch.sort();
+        assert_eq!(dispatch, ["L5", "L8"], "{usage}");
+    }
+}
+
+#[test]
+fn kotlin_receiver_typed_in_another_file_resolves_across_files() {
+    let r = run(&[
+        ("Greeter.kt", "interface Greeter {\n    fun greet()\n}\n"),
+        ("Hello.kt", "class Hello : Greeter {\n    override fun greet() {}\n}\n"),
+        ("Hi.kt", "class Hi : Greeter {\n    override fun greet() {}\n}\n"),
+        ("Use.kt", "class Use {\n    fun use(g: Greeter) {\n        g.greet()\n    }\n}\n"),
+    ]);
+    let files = located(&r, "calls")
+        .into_iter()
+        .filter(|(s, _)| s.0 == ".use()")
+        .map(|(_, t)| t.1)
+        .collect::<Vec<_>>();
+    assert_eq!(files, ["Greeter.kt"]);
+}
+
+#[test]
+fn kotlin_local_and_untyped_receivers() {
+    // A local constructed value types its receiver; a shadowing local hides
+    // the property's type.
+    for usage in [
+        "class Use {\n    fun use() {\n        val g = Hi()\n        g.greet()\n    }\n}\n",
+        "class Use(private val g: Greeter) {\n    fun use() {\n        val g = Hi()\n        g.greet()\n    }\n}\n",
+    ] {
+        let r = run(&[("a.kt", &format!("{GREETERS}{usage}"))]);
+        let lines = located(&r, "calls")
+            .into_iter()
+            .filter(|(s, t)| s.0 == ".use()" && t.0 == ".greet()")
+            .map(|(_, t)| t.2)
+            .collect::<Vec<_>>();
+        assert_eq!(lines, ["L8"], "{usage}");
+    }
+    // An untyped receiver does not guess between same-named methods.
+    let r = run(&[(
+        "a.kt",
+        &format!("{GREETERS}class Use {{\n    fun use(xs: List<Greeter>) {{\n        xs.forEach {{ it.greet() }}\n    }}\n}}\n"),
+    )]);
+    assert!(!located(&r, "calls").iter().any(|(_, t)| t.0 == ".greet()"));
+    // ... but binds a name declared once.
+    let r = run(&[(
+        "a.kt",
+        "class Box {\n    fun unpack() {}\n}\nfun use(make: () -> Box) {\n    val b = make()\n    b.unpack()\n}\n",
+    )]);
+    assert!(
+        located(&r, "calls")
+            .iter()
+            .any(|(s, t)| s.0 == "use()" && t.0 == ".unpack()" && t.2 == "L2")
+    );
+}
