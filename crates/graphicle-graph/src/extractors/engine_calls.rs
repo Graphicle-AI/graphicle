@@ -513,7 +513,20 @@ impl<'a, 't> Engine<'a, 't> {
             return c;
         }
         if self.is("swift") || self.is("kotlin") || self.is("scala") {
-            if let Some(first) = n.child(0) {
+            let mut first = n.child(0);
+            // Kotlin parses `!isEmpty()` / `-bonus()` as `(!isEmpty)()`: the
+            // call belongs to the operand (Graphify 0.9.113).
+            while self.is("kotlin")
+                && let Some(f) = first.filter(|f| f.kind_name() == "unary_expression")
+            {
+                first = f.child_by_field_name("argument");
+            }
+            // Swift parses `a + f()` as `(a + f)()` and `!f()` as `(!f)()`
+            // (Graphify 0.9.113).
+            if self.is("swift") {
+                first = swift_operand_tail(first);
+            }
+            if let Some(first) = first {
                 if ["identifier", "simple_identifier"].contains(&first.kind_name()) {
                     c.name = Some(text(first));
                     if self.is("swift") && first.kind_name() == "simple_identifier" {
@@ -537,8 +550,9 @@ impl<'a, 't> Engine<'a, 't> {
                         })
                     });
                     if self.is("swift") {
-                        c.receiver = swift_receiver_name(first.child(0), self.source);
-                        c.self_receiver = match first.child(0).map(|r| r.kind_name()) {
+                        let recv = swift_operand_tail(first.child(0));
+                        c.receiver = swift_receiver_name(recv, self.source);
+                        c.self_receiver = match recv.map(|r| r.kind_name()) {
                             Some("self_expression") => Some("self"),
                             Some("super_expression") => Some("super"),
                             _ => None,
@@ -2300,6 +2314,27 @@ impl<'a, 't> Engine<'a, 't> {
 /// `_csharp_member_call_parts` (0.9.74 #3797): the name and receiver nodes
 /// of `recv.M()` and of the null-conditional `recv?.M()`, whose receiver is
 /// the `condition` and whose name sits in a `member_binding_expression`.
+/// `_swift_operand_tail` (Graphify 0.9.113): the operand a misplaced Swift
+/// call suffix applies to, through additive and multiplicative right-hand
+/// sides and prefix operators. An implicit member `.make()` is a prefix
+/// expression too and names no receiver, so it is left as is.
+fn swift_operand_tail(mut node: Option<Node<'_>>) -> Option<Node<'_>> {
+    while let Some(n) = node {
+        if matches!(
+            n.kind_name(),
+            "additive_expression" | "multiplicative_expression"
+        ) {
+            node = n.child_by_field_name("rhs");
+        } else if n.kind_name() == "prefix_expression"
+            && n.child(0).is_some_and(|c| c.kind_name() != ".")
+        {
+            node = n.child_by_field_name("target");
+        } else {
+            break;
+        }
+    }
+    node
+}
 fn csharp_member_call_parts(f: Node<'_>) -> Option<(Option<Node<'_>>, Option<Node<'_>>)> {
     match f.kind_name() {
         "member_access_expression" => Some((

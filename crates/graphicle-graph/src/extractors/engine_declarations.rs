@@ -115,12 +115,13 @@ impl<'a, 't> Engine<'a, 't> {
             && let Some(bases) = n.child_by_field_name("superclasses")
             && children(bases).iter().any(|c| {
                 c.is_named()
-                    && !matches!(c.kind_name(), "identifier" | "keyword_argument" | "comment")
+                    && !matches!(c.kind_name(), "keyword_argument" | "comment")
+                    && python_base_name_node(*c).is_none()
             })
         {
-            // Only a bare-name base becomes an `inherits` edge; a base the
-            // edges cannot show (`mod.Base`, `Generic[T]`, a call) still sits
-            // in the MRO (0.9.81).
+            // Only a bare or parameterized name base (`Base`, `Base[T]`,
+            // Graphify 0.9.113) becomes an `inherits` edge; a base the edges
+            // cannot show (`mod.Base`, a call) still sits in the MRO (0.9.81).
             meta["python_opaque_bases"] = json!(true);
         }
         if self.is("ruby") {
@@ -179,10 +180,7 @@ impl<'a, 't> Engine<'a, 't> {
         if self.is("python")
             && let Some(args) = n.child_by_field_name("superclasses")
         {
-            for base in children(args)
-                .into_iter()
-                .filter(|c| c.kind_name() == "identifier")
-            {
+            for base in children(args).into_iter().filter_map(python_base_name_node) {
                 let name = self.text(base);
                 let target = self.ensure(&name, true);
                 self.edge(&id, &target, "inherits", line, None, Value::Null);
@@ -339,7 +337,21 @@ impl<'a, 't> Engine<'a, 't> {
                 }
             }
             if let Some(b) = find_body(n, self.config) {
-                for stmt in children(b) {
+                // An `include`/`prepend` in a `class << self` block mixes in
+                // like `extend` in the body; `class << other` is another
+                // object's singleton (Graphify 0.9.113).
+                let mut stmts = children(b);
+                for sc in children(b) {
+                    if sc.kind_name() == "singleton_class"
+                        && sc
+                            .child_by_field_name("value")
+                            .is_some_and(|v| v.kind_name() == "self")
+                        && let Some(body) = sc.child_by_field_name("body")
+                    {
+                        stmts.extend(children(body));
+                    }
+                }
+                for stmt in stmts {
                     if stmt.kind_name() != "call" || stmt.child_by_field_name("receiver").is_some()
                     {
                         continue;
@@ -1720,4 +1732,15 @@ fn scala_base_name(n: Node<'_>, s: &[u8]) -> Option<String> {
             .and_then(|n| scala_base_name(n, s)),
         _ => None,
     }
+}
+/// `_python_base_name_node` (Graphify 0.9.113): the `identifier` a Python
+/// class base names; a parameterized base (`Base[T]`) is a `subscript` whose
+/// `value` is the base. `mod.Base`, `mod.Base[T]` and calls name none.
+fn python_base_name_node(arg: Node<'_>) -> Option<Node<'_>> {
+    let arg = if arg.kind_name() == "subscript" {
+        arg.child_by_field_name("value")?
+    } else {
+        arg
+    };
+    (arg.kind_name() == "identifier").then_some(arg)
 }

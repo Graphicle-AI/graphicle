@@ -157,6 +157,18 @@ const RUST_PRIMITIVE_TYPES: &[&str] = &[
     "bool", "char", "str", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16",
     "u32", "u64", "u128", "usize",
 ];
+/// `_rust_is_trait_ref` (Graphify 0.9.113): whether ref `idx` collected from
+/// a trait position is the trait itself. A prelude trait is filtered out
+/// (`From<A>` leaves only `A`, a generic argument), and `Fn(A) -> R` sugar,
+/// bare or under `for<'a>`, lists plain parameter and return types.
+fn is_trait_ref(node: Node<'_>, idx: usize, role: &str) -> bool {
+    let node = if node.kind() == "higher_ranked_trait_bound" {
+        node.child_by_field_name("type").unwrap_or(node)
+    } else {
+        node
+    };
+    idx == 0 && role == "type" && node.kind() != "function_type"
+}
 /// `_rust_type_last_segment`: `crate::a::Foo<T>` -> `Foo`, the last path
 /// segment without generic arguments; a leading `&`, `&'a mut` or `dyn` is
 /// not part of it.
@@ -761,10 +773,10 @@ impl<'tree> Extractor<'_, 'tree> {
                             .flat_map(children)
                             .filter(|n| n.is_named())
                         {
-                            for (idx, (name, _)) in self.types(Some(sub)).into_iter().enumerate() {
+                            for (idx, (name, role)) in self.types(Some(sub)).into_iter().enumerate() {
                                 let target = self.named(&name);
                                 if target != id {
-                                    if idx == 0 {
+                                    if is_trait_ref(sub, idx, &role) {
                                         self.edge(&id, &target, "inherits", line, None);
                                     } else {
                                         self.edge(
@@ -907,10 +919,12 @@ impl<'tree> Extractor<'_, 'tree> {
                 if let (Some(trait_node), Some(id)) =
                     (node.child_by_field_name("trait"), id.as_ref())
                 {
-                    for (idx, (name, _)) in self.types(Some(trait_node)).into_iter().enumerate() {
+                    for (idx, (name, role)) in
+                        self.types(Some(trait_node)).into_iter().enumerate()
+                    {
                         let target = self.named(&name);
                         if target != *id {
-                            if idx == 0 {
+                            if is_trait_ref(trait_node, idx, &role) {
                                 self.edge(id, &target, "implements", line, None);
                             } else {
                                 self.edge(id, &target, "references", line, Some("generic_arg"));

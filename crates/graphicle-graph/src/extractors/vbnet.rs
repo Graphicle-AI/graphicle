@@ -305,7 +305,7 @@ impl<'t> Extractor<'t, '_> {
             let arity = parameters.len();
             let required = parameters
                 .iter()
-                .filter(|p| !casefold(self.text(**p).trim_start()).starts_with("optional "))
+                .filter(|p| p.child_by_field_name("default_value").is_none())
                 .count();
             let accepted = (required..=arity).collect::<Vec<_>>();
             let method_id = self.add_node(

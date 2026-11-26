@@ -680,6 +680,30 @@ impl<'a, 't> Engine<'a, 't> {
             }
             return;
         }
+        // Ruby `private def x` / `private_class_method def self.x` pass the
+        // definition as a call argument: still a member of the class body it
+        // sits in (Graphify 0.9.113).
+        if self.is("ruby")
+            && t == "call"
+            && parent.is_some()
+            && n.child_by_field_name("receiver").is_none()
+            && let Some(args) = n.child_by_field_name("arguments")
+            && children(args)
+                .iter()
+                .any(|c| self.config.function_types.contains(c.kind_name()))
+        {
+            for c in children(n) {
+                if c == args {
+                    for arg in children(args) {
+                        let keep = self.config.function_types.contains(arg.kind_name());
+                        self.walk(arg, if keep { parent } else { None });
+                    }
+                } else {
+                    self.walk(c, None);
+                }
+            }
+            return;
+        }
         for c in children(n) {
             self.walk(c, None);
         }

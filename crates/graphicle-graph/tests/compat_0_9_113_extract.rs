@@ -1,0 +1,150 @@
+// Adapted from Graphify 0.9.113, Apache-2.0; see NOTICE.md.
+// Upstream: tests/test_languages.py, tests/test_ruby_mixins.py,
+// tests/test_python_inherited_method_calls.py, tests/test_rust_traits.py
+//! Extraction changes ported from Graphify 0.9.113: calls under Swift and
+//! Kotlin operators, Ruby `private def`, Ruby `class << self` mixins,
+//! parameterized Python bases and Rust prelude-trait arguments.
+use graphicle::api::{ExtractOptions, extract};
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+fn run(files: &[(&str, &str)]) -> Value {
+    graphicle::rcfile::set_language_overrides(None);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let paths = files
+        .iter()
+        .map(|(name, body)| {
+            let p = root.join(name);
+            std::fs::write(&p, body).unwrap();
+            p
+        })
+        .collect::<Vec<PathBuf>>();
+    extract(
+        &paths,
+        &ExtractOptions {
+            root: Some(root.clone()),
+            cache_root: Some(root.join("cache")),
+            parallel: false,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+/// `(source label, target label)` of every `relation` edge.
+fn pairs(r: &Value, relation: &str) -> BTreeSet<(String, String)> {
+    let nodes = r["nodes"].as_array().unwrap();
+    let label = |id: &Value| {
+        nodes
+            .iter()
+            .find(|n| n["id"] == *id)
+            .and_then(|n| n["label"].as_str())
+            .unwrap_or_else(|| id.as_str().unwrap_or(""))
+            .to_string()
+    };
+    r["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["relation"] == relation)
+        .map(|e| (label(&e["source"]), label(&e["target"])))
+        .collect()
+}
+
+fn has(set: &BTreeSet<(String, String)>, a: &str, b: &str) -> bool {
+    set.contains(&(a.to_string(), b.to_string()))
+}
+
+#[test]
+fn swift_call_that_is_an_operator_operand_is_kept() {
+    let r = run(&[(
+        "Validator.swift",
+        "final class Validator {\n    var base: Int { 1 }\n    func check() -> Bool { return !isEmpty() }\n    func total() -> Int { return base + bonus() }\n    func scaled() -> Int { return base * self.factor() }\n    func mixed() -> Int { return base + base * factor() }\n    func implicit() -> Other { return .make() }\n    func isEmpty() -> Bool { false }\n    func bonus() -> Int { 1 }\n    func factor() -> Int { 2 }\n    func make() -> Int { 3 }\n}\n",
+    )]);
+    let calls = pairs(&r, "calls");
+    assert!(has(&calls, ".check()", ".isEmpty()"), "{calls:?}");
+    assert!(has(&calls, ".total()", ".bonus()"), "{calls:?}");
+    assert!(has(&calls, ".scaled()", ".factor()"), "{calls:?}");
+    assert!(has(&calls, ".mixed()", ".factor()"), "{calls:?}");
+    assert!(!has(&calls, ".implicit()", ".make()"), "{calls:?}");
+}
+
+#[test]
+fn kotlin_call_under_prefix_operator_is_kept() {
+    let r = run(&[(
+        "Validator.kt",
+        "class Validator {\n    fun check(): Boolean = !isEmpty()\n    fun negated(): Int = -bonus()\n    fun isEmpty(): Boolean {\n        return false\n    }\n    fun bonus(): Int {\n        return 1\n    }\n}\n",
+    )]);
+    let calls = pairs(&r, "calls");
+    assert!(has(&calls, ".check()", ".isEmpty()"), "{calls:?}");
+    assert!(has(&calls, ".negated()", ".bonus()"), "{calls:?}");
+}
+
+#[test]
+fn ruby_def_passed_to_access_modifier_stays_a_method() {
+    let r = run(&[(
+        "billing.rb",
+        "class Billing\n  def charge\n    validate\n  end\n\n  private def validate\n  end\n\n  private_class_method def self.audit\n  end\nend\n",
+    )]);
+    let labels = r["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["label"].as_str())
+        .collect::<BTreeSet<_>>();
+    assert!(labels.contains(".validate()") && !labels.contains("validate()"));
+    assert!(labels.contains(".audit()") && !labels.contains("audit()"));
+    let methods = pairs(&r, "method");
+    assert!(has(&methods, "Billing", ".validate()"), "{methods:?}");
+    assert!(has(&methods, "Billing", ".audit()"), "{methods:?}");
+    assert!(has(&pairs(&r, "calls"), ".charge()", ".validate()"));
+}
+
+#[test]
+fn ruby_include_in_singleton_class_emits_mixes_in() {
+    let r = run(&[
+        ("concern.rb", "module Announceable\n  def announce; end\nend\n"),
+        (
+            "broadcaster.rb",
+            "class Broadcaster\n  class << self\n    include Announceable\n  end\nend\n",
+        ),
+    ]);
+    assert!(has(&pairs(&r, "mixes_in"), "Broadcaster", "Announceable"));
+    let r = run(&[
+        ("m.rb", "module M\n  def m; end\nend\n"),
+        (
+            "c.rb",
+            "class C\n  obj = Object.new\n  class << obj\n    include M\n  end\nend\n",
+        ),
+    ]);
+    assert!(!has(&pairs(&r, "mixes_in"), "C", "M"));
+}
+
+#[test]
+fn python_parameterized_base_inherits_and_reaches_inherited_calls() {
+    let r = run(&[
+        (
+            "base.py",
+            "from typing import Generic, TypeVar\nT = TypeVar('T')\nclass Base(Generic[T]):\n    def m(self):\n        return 1\n",
+        ),
+        (
+            "repo.py",
+            "from base import Base\nclass Repo(Base[int]):\n    def run(self):\n        return self.m()\n",
+        ),
+    ]);
+    assert!(has(&pairs(&r, "inherits"), "Repo", "Base"));
+    assert!(has(&pairs(&r, "calls"), ".run()", ".m()"));
+    // Generic arguments never become parents.
+    assert!(!has(&pairs(&r, "inherits"), "Repo", "int"));
+}
+
+#[test]
+fn rust_prelude_trait_argument_is_not_the_trait() {
+    let r = run(&[(
+        "lib.rs",
+        "pub struct A;\npub struct B;\nimpl From<A> for B {\n    fn from(_: A) -> B { B }\n}\n",
+    )]);
+    assert!(!pairs(&r, "implements").iter().any(|(_, t)| t == "A"));
+}
