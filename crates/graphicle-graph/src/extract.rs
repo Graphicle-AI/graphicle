@@ -529,6 +529,15 @@ pub fn register_resolvers() {
         member_pass!("elixir_qualified_calls", [".ex", ".exs"], |p, n, e| {
             members::elixir_qualified_calls(p, n, e)
         });
+        // Pascal base classes retargeted to their declaration before the
+        // inherited-call pass walks the chain (Graphify 0.9.112).
+        add(
+            "pascal_base_classes",
+            crate::pascal_resolution::PASCAL_SUFFIXES,
+            Arc::new(|p, n, e| {
+                crate::pascal_class_resolution::resolve_pascal_base_classes(p, n, e)
+            }),
+        );
         add(
             "pascal_inherited_calls",
             &[".pas", ".pp", ".dpr", ".dpk", ".inc"],
@@ -644,6 +653,12 @@ pub fn register_resolvers() {
                 resolver_registry::any_form!(|p, n, e| {
                     extractors::erlang::resolve_erlang_remote_calls_any(p, n, e);
                     Ok(())
+                }),
+            ),
+            (
+                "pascal_base_classes",
+                resolver_registry::any_form!(|p, n, e| {
+                    crate::pascal_class_resolution::resolve_pascal_base_classes_any(p, n, e)
                 }),
             ),
             (

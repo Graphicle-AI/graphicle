@@ -151,6 +151,7 @@ pub mod serve_http;
 pub mod serve_live;
 mod serve_prs;
 pub mod dfm_resolution;
+pub mod pascal_class_resolution;
 pub mod kotlin_dispatch;
 // Internal search/traversal stages shared with first-party extension crates;
 // not part of the documented API.

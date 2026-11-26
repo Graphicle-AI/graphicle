@@ -806,6 +806,7 @@ mod tests {
             "solidity_type_references",
             "solidity_inherited_calls",
             "erlang_remote_calls",
+            "pascal_base_classes",
             "pascal_inherited_calls",
             "dfm_form_handlers",
             "csharp_interface_dispatch",
