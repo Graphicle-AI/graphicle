@@ -23,7 +23,9 @@ again once: the extraction output changed (AST cache schema 13).
   type, and interface methods dispatch to their implementers.
 - C#: `Audio.Instance.Click()` resolves through the static member's
   type; a local named `partial`, `required`, `async`, `nint`, `nuint`
-  or `with` no longer drops the rest of the file.
+  or `with` no longer drops the rest of the file; an explicit interface
+  implementation gets its own node and is no call target by name; a
+  Windows-1252 file with a directive is decoded before parsing.
 - Python: imports of a folder added to `sys.path`, parameterized bases
   (`Base[int]`), calls through parameters and lambda parameters, and
   calls shadowed by a function-local import are handled.
@@ -35,23 +37,35 @@ again once: the extraction output changed (AST cache schema 13).
   field no longer binds to a free function.
 - SQL: T-SQL procedure writes, Oracle package members, partly parsed
   PL/pgSQL bodies and misread T-SQL headers.
-- Ruby, Lua, Scala, Elixir and Objective-C: `_name`/`name` twins keep
-  their own nodes; Ruby `private def` and `class << self` mixins.
+- Ruby, Lua, Scala, Elixir, Swift and Objective-C: `_name`/`name` twins
+  keep their own nodes; Ruby `private def` and `class << self` mixins.
 - PHP: `$this->m()`, inherited and trait methods, and every call site.
 - Go, Swift, Kotlin, VB.NET, COBOL, Svelte and tsconfig fixes, including
   COBOL `GO TO` edges and tsconfig `extends` and `paths` targets.
+- Pascal: a unit with a leading escaped apostrophe in a string, or a
+  directive before a routine's `begin`, keeps its later declarations.
+- A source whose extraction fails keeps its last good records, and
+  only arms the shrink guard when it had records to protect.
+- The cross-language edge guard covers every extraction language.
 
 ### Graph, queries and outputs
 
 - An AST edge keeps its pair against a semantic copy; a member's usage
-  edge, not any edge, loses to its membership edge.
+  edge, not any edge, loses to its membership edge; a Markdown page's
+  structure survives folding into its semantic twin.
+- `query --no-doc-demotion` (and `demote_docs` in the MCP tool and the
+  project settings file) keeps documents at full weight; images are
+  demoted like documents.
 - `affected` treats overloads of another shape as distinct.
 - MCP: a new `affected` tool and `seeds` on `query_graph`; a `call`
   filter keeps cross-repository calls; a path endpoint that is a node
   id resolves directly.
 - An update restores a missing GRAPH_REPORT.md and reacts to ignore
   file changes; an oversized JSON file is skipped, not failed.
-- Wiki articles on a directed graph include incoming edges; exports
+- Semantic extraction: incomplete precomputed slices never save a file
+  as complete, and a failing progress callback stops queued chunks.
+- Wiki articles on a directed graph include and mark incoming edges and
+  link other articles by id; exports
   honour the filesystem's filename limit, make their folders and take
   nodes without a label; community cohesion stays within 0 to 1.
 
