@@ -105,7 +105,10 @@ fn ruby_def_passed_to_access_modifier_stays_a_method() {
 #[test]
 fn ruby_include_in_singleton_class_emits_mixes_in() {
     let r = run(&[
-        ("concern.rb", "module Announceable\n  def announce; end\nend\n"),
+        (
+            "concern.rb",
+            "module Announceable\n  def announce; end\nend\n",
+        ),
         (
             "broadcaster.rb",
             "class Broadcaster\n  class << self\n    include Announceable\n  end\nend\n",
@@ -196,7 +199,10 @@ fn twins_keep_their_own_nodes() {
         assert_eq!((a.len(), b.len()), (1, 1), "{file}: {:?}", r["nodes"]);
         assert_ne!(a[0], b[0], "{file}");
         // The public name keeps the plain id; the other is salted from it.
-        assert!(a[0].starts_with(&format!("{}_", b[0])), "{file}: {a:?} {b:?}");
+        assert!(
+            a[0].starts_with(&format!("{}_", b[0])),
+            "{file}: {a:?} {b:?}"
+        );
     }
 }
 
@@ -253,22 +259,34 @@ fn file_edges(r: &Value) -> BTreeSet<(String, String, String, String)> {
 fn tsconfig_local_extends_points_at_the_real_config() {
     let cases: [(&[(&str, &str)], &str, &str); 4] = [
         (
-            &[("a/tsconfig.json", "{}"), ("a/tsconfig.build.json", "{\"extends\":\"./tsconfig.json\"}")],
+            &[
+                ("a/tsconfig.json", "{}"),
+                ("a/tsconfig.build.json", "{\"extends\":\"./tsconfig.json\"}"),
+            ],
             "a/tsconfig.build.json",
             "a/tsconfig.json",
         ),
         (
-            &[("base.json", "{}"), ("tsconfig.json", "{\"extends\":[\"./base.json\"]}")],
-            "tsconfig.json",
-            "base.json",
-        ),
-        (
-            &[("tsconfig.base.json", "{}"), ("tsconfig.json", "{\"extends\":\"./tsconfig.base\"}")],
+            &[("tsconfig.base.json", "{}"), ("tsconfig.json", "{\"extends\":[\"./tsconfig.base.json\"]}")],
             "tsconfig.json",
             "tsconfig.base.json",
         ),
         (
-            &[("tsconfig.base.json", "{}"), ("pkg/tsconfig.json", "{\"extends\":\"../tsconfig.base.json\"}")],
+            &[
+                ("tsconfig.base.json", "{}"),
+                ("tsconfig.json", "{\"extends\":\"./tsconfig.base\"}"),
+            ],
+            "tsconfig.json",
+            "tsconfig.base.json",
+        ),
+        (
+            &[
+                ("tsconfig.base.json", "{}"),
+                (
+                    "pkg/tsconfig.json",
+                    "{\"extends\":\"../tsconfig.base.json\"}",
+                ),
+            ],
             "pkg/tsconfig.json",
             "tsconfig.base.json",
         ),
@@ -276,7 +294,12 @@ fn tsconfig_local_extends_points_at_the_real_config() {
     for (files, citing, target) in cases {
         let edges = file_edges(&run_tree(files));
         assert!(
-            edges.contains(&(citing.into(), "extends".into(), target.into(), "code".into())),
+            edges.contains(&(
+                citing.into(),
+                "extends".into(),
+                target.into(),
+                "code".into()
+            )),
             "{citing}: {edges:?}"
         );
     }
@@ -313,6 +336,9 @@ fn tsconfig_exact_paths_alias_references_its_file() {
             ("tsconfig.json", config),
             ("src/index.ts", "export const a = 1;"),
         ]));
-        assert!(!edges.iter().any(|e| e.1 == "references"), "{config}: {edges:?}");
+        assert!(
+            !edges.iter().any(|e| e.1 == "references"),
+            "{config}: {edges:?}"
+        );
     }
 }

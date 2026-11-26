@@ -1470,11 +1470,13 @@ pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
     append(edges, added);
     apply_parks(nodes, parked, "csharp");
 }
+/// A method of a type by name and argument count.
+type MethodOn = dyn Fn(&str, &str, Option<i64>) -> Option<String>;
 /// What `_chain_type` reads while typing a Java receiver chain.
 struct JavaTables<'a> {
     enclosing: &'a BTreeMap<String, String>,
     jvm_bases: &'a dyn Fn(&str) -> Option<Vec<String>>,
-    method_on: &'a dyn Fn(&str, &str, Option<i64>) -> Option<String>,
+    method_on: &'a MethodOn,
     returned: &'a dyn Fn(&str) -> Option<String>,
     type_named: &'a dyn Fn(&str, &str) -> Option<String>,
     static_field: &'a dyn Fn(&str, &str) -> Option<String>,
@@ -1576,7 +1578,10 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
         if hits.len() == 1 {
             return hits.iter().next().cloned();
         }
-        let owners = hits.iter().map(|h| enclosing.get(h)).collect::<BTreeSet<_>>();
+        let owners = hits
+            .iter()
+            .map(|h| enclosing.get(h))
+            .collect::<BTreeSet<_>>();
         let argc = argc?;
         if owners.len() != 1 {
             return None;
@@ -1632,74 +1637,75 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             .filter(|sf| !sf.is_empty())
             .map(family)
     };
-    let inherited_method = |class_nid: &str, callee_key: &str, argc: Option<i64>| -> Option<String> {
-        // Java's "class wins": the superclass chain first, whatever the
-        // depth, then the interfaces level by level. The class itself was
-        // searched in-file.
-        let mut seen = BTreeSet::from([class_nid.to_string()]);
-        let mut chain = vec![];
-        let mut cls = class_nid.to_string();
-        loop {
-            let parents = inherits_bases
-                .get(&cls)
-                .into_iter()
-                .flatten()
-                .filter(|b| !seen.contains(*b))
-                .collect::<Vec<_>>();
-            let [parent] = parents.as_slice() else {
-                break;
-            };
-            cls = (*parent).clone();
-            seen.insert(cls.clone());
-            chain.push(cls.clone());
-        }
-        for nid in &chain {
-            if source_family(nid).is_some_and(|f| f != Some("jvm")) {
-                return None;
+    let inherited_method =
+        |class_nid: &str, callee_key: &str, argc: Option<i64>| -> Option<String> {
+            // Java's "class wins": the superclass chain first, whatever the
+            // depth, then the interfaces level by level. The class itself was
+            // searched in-file.
+            let mut seen = BTreeSet::from([class_nid.to_string()]);
+            let mut chain = vec![];
+            let mut cls = class_nid.to_string();
+            loop {
+                let parents = inherits_bases
+                    .get(&cls)
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| !seen.contains(*b))
+                    .collect::<Vec<_>>();
+                let [parent] = parents.as_slice() else {
+                    break;
+                };
+                cls = (*parent).clone();
+                seen.insert(cls.clone());
+                chain.push(cls.clone());
             }
-            if let Some(declared) = method_index
-                .get(&(nid.clone(), callee_key.to_string()))
-                .filter(|d| !d.is_empty())
-            {
-                return one(declared, argc);
-            }
-        }
-        let next_level = |level: &[String], seen: &BTreeSet<String>| {
-            let mut out: Vec<String> = vec![];
-            for nid in level {
-                for base in supertypes.get(nid).into_iter().flatten() {
-                    if !seen.contains(base) && !out.contains(base) {
-                        out.push(base.clone());
-                    }
-                }
-            }
-            out
-        };
-        let mut start = vec![class_nid.to_string()];
-        start.extend(chain.iter().cloned());
-        let mut level = next_level(&start, &seen);
-        while !level.is_empty() {
-            let mut hits = BTreeSet::new();
-            for nid in &level {
-                seen.insert(nid.clone());
+            for nid in &chain {
                 if source_family(nid).is_some_and(|f| f != Some("jvm")) {
                     return None;
                 }
-                hits.extend(
-                    method_index
-                        .get(&(nid.clone(), callee_key.to_string()))
-                        .into_iter()
-                        .flatten()
-                        .cloned(),
-                );
+                if let Some(declared) = method_index
+                    .get(&(nid.clone(), callee_key.to_string()))
+                    .filter(|d| !d.is_empty())
+                {
+                    return one(declared, argc);
+                }
             }
-            if !hits.is_empty() {
-                return one(&hits, argc);
+            let next_level = |level: &[String], seen: &BTreeSet<String>| {
+                let mut out: Vec<String> = vec![];
+                for nid in level {
+                    for base in supertypes.get(nid).into_iter().flatten() {
+                        if !seen.contains(base) && !out.contains(base) {
+                            out.push(base.clone());
+                        }
+                    }
+                }
+                out
+            };
+            let mut start = vec![class_nid.to_string()];
+            start.extend(chain.iter().cloned());
+            let mut level = next_level(&start, &seen);
+            while !level.is_empty() {
+                let mut hits = BTreeSet::new();
+                for nid in &level {
+                    seen.insert(nid.clone());
+                    if source_family(nid).is_some_and(|f| f != Some("jvm")) {
+                        return None;
+                    }
+                    hits.extend(
+                        method_index
+                            .get(&(nid.clone(), callee_key.to_string()))
+                            .into_iter()
+                            .flatten()
+                            .cloned(),
+                    );
+                }
+                if !hits.is_empty() {
+                    return one(&hits, argc);
+                }
+                level = next_level(&level, &seen);
             }
-            level = next_level(&level, &seen);
-        }
-        None
-    };
+            None
+        };
     // `_jvm_bases`: a type's `inherits` targets, or None when any base is the
     // type itself or is declared outside the JVM family (or nowhere), so a
     // base whose methods this corpus cannot see never yields a guess.
@@ -1717,25 +1723,26 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
     };
     // `_method_on_type_or_bases`: a nearer declaration hides the bases, and
     // anything ambiguous or unresolvable along the way resolves nothing.
-    let method_on_type_or_bases = |type_nid: &str, callee_key: &str, argc: Option<i64>| -> Option<String> {
-        let mut hits = BTreeSet::new();
-        let mut visited = BTreeSet::new();
-        let mut frontier = vec![type_nid.to_string()];
-        while let Some(n) = frontier.pop() {
-            if !visited.insert(n.clone()) {
-                continue;
+    let method_on_type_or_bases =
+        |type_nid: &str, callee_key: &str, argc: Option<i64>| -> Option<String> {
+            let mut hits = BTreeSet::new();
+            let mut visited = BTreeSet::new();
+            let mut frontier = vec![type_nid.to_string()];
+            while let Some(n) = frontier.pop() {
+                if !visited.insert(n.clone()) {
+                    continue;
+                }
+                if let Some(ms) = method_index
+                    .get(&(n.clone(), callee_key.to_string()))
+                    .filter(|m| !m.is_empty())
+                {
+                    hits.extend(ms.iter().cloned());
+                    continue;
+                }
+                frontier.extend(jvm_bases(&n)?);
             }
-            if let Some(ms) = method_index
-                .get(&(n.clone(), callee_key.to_string()))
-                .filter(|m| !m.is_empty())
-            {
-                hits.extend(ms.iter().cloned());
-                continue;
-            }
-            frontier.extend(jvm_bases(&n)?);
-        }
-        one(&hits, argc)
-    };
+            one(&hits, argc)
+        };
     // A name declared more than once (a nested `Builder` in many classes) is
     // the one in the file that names it, or none.
     let type_named = |name: &str, near: &str| -> Option<String> {
@@ -1753,9 +1760,8 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             .filter(|r| truthy(r))
             .map(string)
     };
-    let static_field = |owner: &str, field: &str| {
-        inherited_field(&static_fields, &inherits_bases, owner, field)
-    };
+    let static_field =
+        |owner: &str, field: &str| inherited_field(&static_fields, &inherits_bases, owner, field);
     let tables = JavaTables {
         enclosing: &enclosing,
         jvm_bases: &jvm_bases,
@@ -1804,15 +1810,13 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
         let chain = at(raw, "java_receiver_chain");
         if truthy(chain) && receiver.is_empty() && !callee.is_empty() && !caller.is_empty() {
             let type_nid = tables.chain_type(chain, caller, 0);
-            if let Some(method) =
-                type_nid.and_then(|t| {
-                    method_on_type_or_bases(
-                        &t,
-                        &java_key(callee),
-                        raw.rec_get("arity").and_then(Value::as_i64),
-                    )
-                })
-                && method != caller
+            if let Some(method) = type_nid.and_then(|t| {
+                method_on_type_or_bases(
+                    &t,
+                    &java_key(callee),
+                    raw.rec_get("arity").and_then(Value::as_i64),
+                )
+            }) && method != caller
                 && seen.insert(caller, &method)
             {
                 push(&mut added, caller, &method, raw, false);

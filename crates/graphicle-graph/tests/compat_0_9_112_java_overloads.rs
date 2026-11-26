@@ -46,7 +46,12 @@ fn methods(r: &Value, label: &str) -> BTreeMap<String, Value> {
         .unwrap()
         .iter()
         .filter(|n| n["label"] == label && n["source_file"].as_str().is_some_and(|f| !f.is_empty()))
-        .map(|n| (n["source_location"].as_str().unwrap().to_string(), n.clone()))
+        .map(|n| {
+            (
+                n["source_location"].as_str().unwrap().to_string(),
+                n.clone(),
+            )
+        })
         .collect()
 }
 
@@ -134,7 +139,10 @@ fn varargs_and_ambiguous_calls() {
             "Runner.java",
             "class Runner {\n  void run() {}\n  void run(String s) {}\n  void run(int i) {}\n}\n",
         ),
-        ("Use.java", "class Use {\n  void go(Runner r) { r.run(\"x\"); }\n}\n"),
+        (
+            "Use.java",
+            "class Use {\n  void go(Runner r) { r.run(\"x\"); }\n}\n",
+        ),
     ]);
     let runs = methods(&r, ".run()");
     let go = by_label(&r, ".go()");

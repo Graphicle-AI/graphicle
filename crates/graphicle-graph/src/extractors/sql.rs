@@ -950,7 +950,11 @@ impl Extractor<'_> {
         let stmt = node.parent();
         if target.is_none() {
             // `DELETE FROM dbo.T`: the table is in the sibling FROM.
-            for clause in stmt.into_iter().flat_map(children).filter(|c| c.kind() == "from") {
+            for clause in stmt
+                .into_iter()
+                .flat_map(children)
+                .filter(|c| c.kind() == "from")
+            {
                 for rel in children(clause) {
                     if matches!(rel.kind(), "object_reference" | "relation") {
                         return self.table_of(rel).0;
@@ -965,8 +969,8 @@ impl Extractor<'_> {
         let alias = alias?;
         for scope in [node, stmt] {
             for clause in children(scope).filter(|c| matches!(c.kind(), "from" | "join")) {
-                for rel in children(clause)
-                    .filter(|r| clause.kind() == "from" || r.kind() == "relation")
+                for rel in
+                    children(clause).filter(|r| clause.kind() == "from" || r.kind() == "relation")
                 {
                     if let (Some(table), Some(rel_alias)) = self.table_of(rel)
                         && rel_alias.to_lowercase() == alias.to_lowercase()
@@ -994,16 +998,15 @@ impl Extractor<'_> {
             // `SELECT ... INTO <table>`: the keyword and the target are
             // siblings of `select`.
             let all = children(node).collect::<Vec<_>>();
-            if let Some(i) = all.iter().position(|c| c.kind() == "keyword_into") {
-                if let Some(target) = all[i + 1..]
+            if let Some(i) = all.iter().position(|c| c.kind() == "keyword_into")
+                && let Some(target) = all[i + 1..]
                     .iter()
                     .find(|c| c.kind() == "select_expression")
-                {
-                    let table = read(*target, self.source).trim().to_string();
-                    if !table.is_empty() && !is_temp(&table) {
-                        let id = self.resolve(&table);
-                        self.edge(caller, &id, "writes_to", all[i].start_position().row + 1);
-                    }
+            {
+                let table = read(*target, self.source).trim().to_string();
+                if !table.is_empty() && !is_temp(&table) {
+                    let id = self.resolve(&table);
+                    self.edge(caller, &id, "writes_to", all[i].start_position().row + 1);
                 }
             }
         }
@@ -1015,7 +1018,8 @@ impl Extractor<'_> {
     /// replaces).
     fn drop_node(&mut self, id: &str) {
         self.nodes.retain(|n| n["id"] != id);
-        self.edges.retain(|e| e["source"] != id && e["target"] != id);
+        self.edges
+            .retain(|e| e["source"] != id && e["target"] != id);
         self.routine_lines.remove(id);
         self.seen.remove(id);
     }
@@ -1485,8 +1489,7 @@ pub fn extract_sql(path: &Path, content: Option<&[u8]>) -> Result<Value> {
                 if c.get(1).is_some() && !is_def {
                     continue;
                 }
-                let member_id =
-                    make_id([extractor.stem.as_str(), &format!("{package}.{member}")]);
+                let member_id = make_id([extractor.stem.as_str(), &format!("{package}.{member}")]);
                 // A member the walk read as a top-level routine (newer
                 // grammars) is a plain duplicate inside the package span.
                 let plain = make_id([extractor.stem.as_str(), member.as_str()]);

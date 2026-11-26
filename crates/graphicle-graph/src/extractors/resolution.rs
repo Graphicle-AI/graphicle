@@ -248,7 +248,7 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
         // includer's own family (Graphify 0.9.113, #5328).
         let hinted = target_file
             .as_ref()
-            .is_some_and(|t| crate::build::truthy(t));
+            .is_some_and(crate::build::truthy);
         if !hinted
             && ["imports", "imports_from"].contains(&s(e, "relation"))
             && headers.contains_key(s(e, "target"))

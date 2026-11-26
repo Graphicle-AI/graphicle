@@ -85,7 +85,10 @@ fn angle_include_with_directory_resolves_to_corpus_header() {
         .unwrap()
         .iter()
         .find(|n| {
-            n["label"] == "Bus.h" && n["source_file"].as_str().is_some_and(|f| f.ends_with("Bus.h"))
+            n["label"] == "Bus.h"
+                && n["source_file"]
+                    .as_str()
+                    .is_some_and(|f| f.ends_with("Bus.h"))
         })
         .unwrap()["id"]
         .as_str()

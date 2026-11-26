@@ -115,7 +115,9 @@ fn rename_go_qualified_stubs(nodes: &mut [Value], edges: &mut [Value]) {
         return;
     }
     for e in edges.iter_mut() {
-        if let Some(new_id) = renames.get(&(s(e, "target").to_string(), s(e, "source_file").to_string())) {
+        if let Some(new_id) =
+            renames.get(&(s(e, "target").to_string(), s(e, "source_file").to_string()))
+        {
             e["target"] = json!(new_id);
         }
     }

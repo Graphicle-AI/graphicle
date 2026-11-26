@@ -683,7 +683,12 @@ pub fn java_receiver_chain(node: Option<Node<'_>>, source: &[u8], depth: usize) 
             };
             // The argument count tells overloads apart when the resolver types
             // the next step from this call's return type (0.9.112, #5251).
-            Some(json!(["call", read_text(name, source), inner, java_argc(node)]))
+            Some(json!([
+                "call",
+                read_text(name, source),
+                inner,
+                java_argc(node)
+            ]))
         }
         _ => None,
     }

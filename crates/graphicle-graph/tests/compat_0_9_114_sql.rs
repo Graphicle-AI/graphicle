@@ -60,30 +60,51 @@ fn tsql_procedure_writes() {
         "d.sql",
         "CREATE PROCEDURE dbo.D AS\nBEGIN\n    DELETE FROM dbo.Payments WHERE Amount = 0\nEND\nGO\n",
     ));
-    assert!(calls.contains(&t("dbo.d", "writes_to", "dbo.payments")), "{calls:?}");
-    assert!(!calls.contains(&t("dbo.d", "reads_from", "dbo.payments")), "{calls:?}");
+    assert!(
+        calls.contains(&t("dbo.d", "writes_to", "dbo.payments")),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.contains(&t("dbo.d", "reads_from", "dbo.payments")),
+        "{calls:?}"
+    );
 
     let calls = triples(&extract(
         "d3.sql",
         "CREATE PROCEDURE dbo.D AS\nBEGIN\n DELETE FROM dbo.Payments WHERE Amount = 0\nEND\n",
     ));
-    assert!(calls.contains(&t("dbo.d", "writes_to", "dbo.payments")), "{calls:?}");
+    assert!(
+        calls.contains(&t("dbo.d", "writes_to", "dbo.payments")),
+        "{calls:?}"
+    );
 
     let calls = triples(&extract(
         "w.sql",
         "CREATE PROCEDURE dbo.W AS\nBEGIN\n INSERT INTO dbo.Log (Id) VALUES (1)\n UPDATE dbo.Orders SET Paid = 1 WHERE Id = 2\n SELECT Id INTO dbo.Archive FROM dbo.Orders\nEND\nGO\n",
     ));
     for target in ["dbo.log", "dbo.orders", "dbo.archive"] {
-        assert!(calls.contains(&t("dbo.w", "writes_to", target)), "{calls:?}");
+        assert!(
+            calls.contains(&t("dbo.w", "writes_to", target)),
+            "{calls:?}"
+        );
     }
-    assert!(calls.contains(&t("dbo.w", "reads_from", "dbo.orders")), "{calls:?}");
+    assert!(
+        calls.contains(&t("dbo.w", "reads_from", "dbo.orders")),
+        "{calls:?}"
+    );
 
     let calls = triples(&extract(
         "a.sql",
         "CREATE PROCEDURE dbo.U AS\nBEGIN\n    UPDATE o SET Paid = 1 FROM [dbo].[Orders] o JOIN dbo.Payments p ON p.OrderId = o.Id\nEND\nGO\n",
     ));
-    assert!(calls.contains(&t("dbo.u", "writes_to", "dbo.orders")), "{calls:?}");
-    assert!(!calls.iter().any(|(_, _, d)| d == "o" || d == "p"), "{calls:?}");
+    assert!(
+        calls.contains(&t("dbo.u", "writes_to", "dbo.orders")),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|(_, _, d)| d == "o" || d == "p"),
+        "{calls:?}"
+    );
 }
 
 #[test]
@@ -92,7 +113,10 @@ fn tsql_temp_tables_and_table_variables_are_skipped() {
         "t.sql",
         "CREATE PROCEDURE dbo.T AS\nBEGIN\n    DECLARE @ids TABLE (Id INT)\n    SELECT Id INTO #work FROM dbo.Orders\n    INSERT INTO @ids (Id) SELECT Id FROM #work\n    INSERT INTO ##shared (Id) SELECT Id FROM @ids\nEND\nGO\n",
     ));
-    assert!(calls.contains(&t("dbo.t", "reads_from", "dbo.orders")), "{calls:?}");
+    assert!(
+        calls.contains(&t("dbo.t", "reads_from", "dbo.orders")),
+        "{calls:?}"
+    );
     assert!(
         !calls.iter().any(|(_, _, d)| d.starts_with('#')
             || d.starts_with('@')
@@ -183,8 +207,7 @@ fn oracle_package_spec_and_body() {
     assert!(edges.contains(&t("pkg_demo.p()", "writes_to", "hr.emp_copy")));
 }
 
-const TABLES: &str =
-    "CREATE TABLE users(id int);\nCREATE TABLE orders(id int, uid int);\nCREATE TABLE logs(id int);\n";
+const TABLES: &str = "CREATE TABLE users(id int);\nCREATE TABLE orders(id int, uid int);\nCREATE TABLE logs(id int);\n";
 
 fn plpgsql(body: &str, returns: &str) -> BTreeMap<(String, String, String), usize> {
     let r = extract(
@@ -224,15 +247,51 @@ fn plpgsql(body: &str, returns: &str) -> BTreeMap<(String, String, String), usiz
 #[test]
 fn partly_parsed_plpgsql_body_keeps_reads_and_writes_once() {
     let cases: [(&str, &str, &[(&str, &str)]); 10] = [
-        ("BEGIN\n  RETURN QUERY SELECT * FROM users WHERE id = uid;\nEND;", "SETOF users", &[("reads_from", "users")]),
-        ("BEGIN\n  RETURN QUERY SELECT u.* FROM users u JOIN orders o ON o.uid = u.id;\nEND;", "SETOF users", &[("reads_from", "users"), ("reads_from", "orders")]),
-        ("DECLARE n int;\nBEGIN\n  n := 1;\n  RETURN QUERY SELECT * FROM users;\nEND;", "SETOF users", &[("reads_from", "users")]),
-        ("BEGIN\n  INSERT INTO logs VALUES (uid);\n  RETURN QUERY SELECT * FROM users;\nEND;", "SETOF users", &[("reads_from", "users"), ("writes_to", "logs")]),
-        ("DECLARE r record;\nBEGIN\n  FOR r IN SELECT * FROM users LOOP\n    INSERT INTO logs VALUES (r.id);\n  END LOOP;\nEND;", "SETOF users", &[("reads_from", "users"), ("writes_to", "logs")]),
-        ("BEGIN\n  RETURN QUERY EXECUTE 'SELECT * FROM users';\nEND;", "SETOF users", &[]),
-        ("BEGIN\n  SELECT id FROM users;\nEND;", "int", &[("reads_from", "users")]),
-        ("BEGIN\n  PERFORM id FROM users;\nEND;", "void", &[("reads_from", "users")]),
-        ("BEGIN\n  IF uid > 0 THEN\n    INSERT INTO logs VALUES (uid);\n  END IF;\nEND;", "void", &[("writes_to", "logs")]),
+        (
+            "BEGIN\n  RETURN QUERY SELECT * FROM users WHERE id = uid;\nEND;",
+            "SETOF users",
+            &[("reads_from", "users")],
+        ),
+        (
+            "BEGIN\n  RETURN QUERY SELECT u.* FROM users u JOIN orders o ON o.uid = u.id;\nEND;",
+            "SETOF users",
+            &[("reads_from", "users"), ("reads_from", "orders")],
+        ),
+        (
+            "DECLARE n int;\nBEGIN\n  n := 1;\n  RETURN QUERY SELECT * FROM users;\nEND;",
+            "SETOF users",
+            &[("reads_from", "users")],
+        ),
+        (
+            "BEGIN\n  INSERT INTO logs VALUES (uid);\n  RETURN QUERY SELECT * FROM users;\nEND;",
+            "SETOF users",
+            &[("reads_from", "users"), ("writes_to", "logs")],
+        ),
+        (
+            "DECLARE r record;\nBEGIN\n  FOR r IN SELECT * FROM users LOOP\n    INSERT INTO logs VALUES (r.id);\n  END LOOP;\nEND;",
+            "SETOF users",
+            &[("reads_from", "users"), ("writes_to", "logs")],
+        ),
+        (
+            "BEGIN\n  RETURN QUERY EXECUTE 'SELECT * FROM users';\nEND;",
+            "SETOF users",
+            &[],
+        ),
+        (
+            "BEGIN\n  SELECT id FROM users;\nEND;",
+            "int",
+            &[("reads_from", "users")],
+        ),
+        (
+            "BEGIN\n  PERFORM id FROM users;\nEND;",
+            "void",
+            &[("reads_from", "users")],
+        ),
+        (
+            "BEGIN\n  IF uid > 0 THEN\n    INSERT INTO logs VALUES (uid);\n  END IF;\nEND;",
+            "void",
+            &[("writes_to", "logs")],
+        ),
         ("BEGIN\n  RETURN 1;\nEND;", "int", &[]),
     ];
     for (body, returns, expected) in cases {
@@ -264,7 +323,8 @@ fn recovery_keeps_a_real_routine_sharing_the_misread_line() {
 
 #[test]
 fn partially_parsed_tsql_header_is_one_routine() {
-    let body = "\nAS\nBEGIN\n    INSERT INTO dbo.Debtors (Id) SELECT Id FROM staging.Debtors;\nEND;\n";
+    let body =
+        "\nAS\nBEGIN\n    INSERT INTO dbo.Debtors (Id) SELECT Id FROM staging.Debtors;\nEND;\n";
     for (header, expected) in [
         ("CREATE PROCEDURE p @x INT", "p()"),
         ("CREATE PROCEDURE s.p @x INT", "s.p()"),

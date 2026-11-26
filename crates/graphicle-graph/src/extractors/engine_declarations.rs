@@ -1337,7 +1337,10 @@ impl<'a, 't> Engine<'a, 't> {
                         && children(c).iter().any(|m| m.kind_name() == "static")
                 });
                 if is_static {
-                    let index = match self.java_static_fields.iter().position(|(c, _)| c == parent)
+                    let index = match self
+                        .java_static_fields
+                        .iter()
+                        .position(|(c, _)| c == parent)
                     {
                         Some(i) => i,
                         None => {

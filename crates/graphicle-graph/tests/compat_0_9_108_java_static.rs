@@ -116,7 +116,11 @@ fn local_or_parameter_named_like_a_class_is_not_a_static_receiver() {
     let (calls, result) = run(&files);
     let service_get = find(&result, ".get()", "service");
     let audit_charge = find(&result, ".charge()", "auditlog");
-    assert!(has(&calls, &find(&result, ".handle()", "handler"), &service_get));
+    assert!(has(
+        &calls,
+        &find(&result, ".handle()", "handler"),
+        &service_get
+    ));
     for caller in ["fromLocal", "fromParameter"] {
         let nid = find(&result, &format!(".{caller}()"), &caller.to_lowercase());
         assert!(has(&calls, &nid, &audit_charge), "{caller}");

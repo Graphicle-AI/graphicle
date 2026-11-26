@@ -406,7 +406,7 @@ pub fn to_svg(
         .nodes
         .iter()
         .map(|n| {
-            strip_xml_illegal(&string(n.attributes.get("label").unwrap_or(&n.id)))
+            strip_xml_illegal(&string(crate::export::label_or_id(n.attributes.get("label"), &n.id)))
                 .split('\n')
                 .map(|line| line.chars().count())
                 .max()
@@ -446,13 +446,13 @@ pub fn to_svg(
         let p = point(i);
         let size = 300.0 + 1200.0 * degree[i] as f64 / max;
         let color = COMMUNITY_COLORS[assign[i].unwrap_or(0).rem_euclid(10) as usize];
-        let label = strip_xml_illegal(&string(n.attributes.get("label").unwrap_or(&n.id)));
+        let label = strip_xml_illegal(&string(crate::export::label_or_id(n.attributes.get("label"), &n.id)));
         svg.push_str(&format!("<g data-node-id=\"{}\"><title>{}</title><circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{color}\" opacity=\"0.9\"/></g>\n",xml_attr(&strip_xml_illegal(&string(&n.id))),xml(&label),p[0],p[1],size.sqrt()*0.5));
     }
     svg.push_str("</g>\n<g id=\"labels\" font-family=\"DejaVu Sans, sans-serif\" font-size=\"7\" fill=\"white\" text-anchor=\"middle\" dominant-baseline=\"central\">\n");
     for (i, n) in graph.nodes.iter().enumerate() {
         let p = point(i);
-        let label = strip_xml_illegal(&string(n.attributes.get("label").unwrap_or(&n.id)));
+        let label = strip_xml_illegal(&string(crate::export::label_or_id(n.attributes.get("label"), &n.id)));
         let lines = label.split('\n').collect::<Vec<_>>();
         for (j, line) in lines.iter().enumerate() {
             let y = p[1] + (j as f64 - (lines.len() - 1) as f64 / 2.0) * 8.4;

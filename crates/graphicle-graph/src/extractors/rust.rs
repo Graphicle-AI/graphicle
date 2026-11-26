@@ -795,7 +795,8 @@ impl<'tree> Extractor<'_, 'tree> {
                             .flat_map(children)
                             .filter(|n| n.is_named())
                         {
-                            for (idx, (name, role)) in self.types(Some(sub)).into_iter().enumerate() {
+                            for (idx, (name, role)) in self.types(Some(sub)).into_iter().enumerate()
+                            {
                                 let target = self.named(&name);
                                 if target != id {
                                     if is_trait_ref(sub, idx, &role) {
@@ -944,8 +945,7 @@ impl<'tree> Extractor<'_, 'tree> {
                 if let (Some(trait_node), Some(id)) =
                     (node.child_by_field_name("trait"), id.as_ref())
                 {
-                    for (idx, (name, role)) in
-                        self.types(Some(trait_node)).into_iter().enumerate()
+                    for (idx, (name, role)) in self.types(Some(trait_node)).into_iter().enumerate()
                     {
                         let target = self.named(&name);
                         if target != *id {

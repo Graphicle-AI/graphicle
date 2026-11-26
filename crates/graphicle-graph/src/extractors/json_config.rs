@@ -218,7 +218,14 @@ impl Extractor<'_> {
     }
     /// [`Self::edge`] stamped with the file it reaches, for extract's
     /// target-file pass.
-    fn edge_to_file(&mut self, source: &str, target: &Path, relation: &str, line: usize, context: Option<&str>) {
+    fn edge_to_file(
+        &mut self,
+        source: &str,
+        target: &Path,
+        relation: &str,
+        line: usize,
+        context: Option<&str>,
+    ) {
         let before = self.edges.len();
         let id = make_id([target.to_string_lossy().as_ref()]);
         self.edge(source, &id, relation, line, context);
@@ -272,10 +279,7 @@ impl Extractor<'_> {
                         self.edge(&nid, &reference_id, "extends", line, Some("import"));
                     }
                 }
-            } else if value.kind() == "array"
-                && parent_key == Some("paths")
-                && !key.contains('*')
-            {
+            } else if value.kind() == "array" && parent_key == Some("paths") && !key.contains('*') {
                 // An exact `paths` alias references the first target that
                 // exists; wildcard aliases get no edge (0.9.113, #5223).
                 let base = self
