@@ -315,3 +315,32 @@ pub fn dispatch(r: &Value) -> Result<Value> {
         _ => Err("Unknown file slicing function".into()),
     }
 }
+
+/// `is_complete_slice_coverage` (Graphify 0.9.106, #5106): whether the
+/// slices cover the whole parent text of `total` characters without a gap;
+/// false when the length is unknown.
+pub fn is_complete_slice_coverage(slices: &[&FileSlice], total: Option<i64>) -> bool {
+    let Some(total) = total else {
+        return false;
+    };
+    let mut valid = slices
+        .iter()
+        .filter(|s| 0 <= s.start && s.start <= s.end)
+        .map(|s| (s.start, s.end))
+        .collect::<Vec<_>>();
+    if valid.is_empty() {
+        return false;
+    }
+    valid.sort();
+    if valid[0].0 > 0 {
+        return false;
+    }
+    let mut end = 0;
+    for (start, stop) in valid {
+        if start > end {
+            return false;
+        }
+        end = end.max(stop);
+    }
+    end >= total
+}

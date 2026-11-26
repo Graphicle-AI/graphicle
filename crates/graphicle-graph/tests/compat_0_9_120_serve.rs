@@ -123,3 +123,18 @@ fn rc_file_reads_doc_demotion() {
     std::fs::write(&rc, "demote_docs = maybe\n").unwrap();
     assert!(graphicle::rcfile::load_rc_file(dir.path()).is_err());
 }
+
+/// Graphify 0.9.106 (#5106): precomputed slices count as a whole file only
+/// when they cover it without a gap.
+#[test]
+fn slice_coverage_must_be_complete() {
+    use graphicle::file_slice::{FileSlice, is_complete_slice_coverage};
+    let p = std::path::PathBuf::from("a.md");
+    let a = FileSlice::new(p.clone(), 0, 50, 0, 2);
+    let b = FileSlice::new(p.clone(), 50, 100, 1, 2);
+    let gap = FileSlice::new(p.clone(), 60, 100, 1, 2);
+    assert!(is_complete_slice_coverage(&[&a, &b], Some(100)));
+    assert!(!is_complete_slice_coverage(&[&a, &gap], Some(100)));
+    assert!(!is_complete_slice_coverage(&[&a], Some(100)));
+    assert!(!is_complete_slice_coverage(&[&a, &b], None));
+}
