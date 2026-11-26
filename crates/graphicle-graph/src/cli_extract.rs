@@ -676,7 +676,47 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
     let failed = strings(&ast["failed_sources"]);
     // Declined by design (0.9.94, #2879): stamped with `ast_empty`.
     let skipped = strings(&ast["skipped_sources"]);
-    incomplete |= !failed.is_empty();
+    if !failed.is_empty() {
+        // A failed source with no saved records in the existing graph (an
+        // optional grammar never installed, say) has nothing for the shrink
+        // guard to protect, so its failure alone does not arm it; one that
+        // had records does (Graphify 0.9.112, #5245). An unreadable graph
+        // keeps every failure protected.
+        let key = |value: &str| {
+            let p = Path::new(value);
+            crate::extractors::resolution::resolved(&if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                target.join(p)
+            })
+        };
+        let protected = if !graph_path.exists() {
+            false
+        } else {
+            match state::read_graph(&graph_path) {
+                Ok(stored) => {
+                    let saved = stored["nodes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|n| n["source_file"].as_str())
+                        .filter(|sf| !sf.is_empty())
+                        .map(key)
+                        .collect::<std::collections::BTreeSet<_>>();
+                    failed.iter().any(|sf| saved.contains(&key(sf)))
+                }
+                Err(_) => true,
+            }
+        };
+        incomplete |= protected;
+        let mut names = failed.clone();
+        names.sort();
+        out.warn(format!(
+            "[graphicle extract] AST extraction incomplete for {} source(s): {}; failed sources will not replace saved AST records and remain pending for retry.",
+            failed.len(),
+            names.join(", ")
+        ));
+    }
     stages.mark("AST extract", &mut d.stderr);
     let mut cache = ExtractionCache::default();
     let mut sem = empty();
