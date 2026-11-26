@@ -92,6 +92,52 @@ fn paths_outside_the_scanned_tree_are_not_followed() {
     assert!(linked(&result, &project.join("tool.py")), "{result}");
 }
 
+/// A solution's project path spelled as a UNC path is not resolved or read,
+/// and no record names it as a file afterwards, when the passes after
+/// extraction run without the extractor's own scan root.
+#[cfg(unix)]
+#[test]
+fn a_solution_project_on_another_machine_is_not_followed() {
+    graphicle::rcfile::set_language_overrides(None);
+    let (_dir, base) = tree();
+    let project = base.join("project");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let csproj = outside.join("x.csproj");
+    std::fs::write(&csproj, "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n").unwrap();
+    let slnx = project.join("app.slnx");
+    let solution = format!(
+        "<Solution>\n  <Project Path=\"/{}\" />\n</Solution>\n",
+        csproj.display()
+    );
+    std::fs::write(&slnx, solution).unwrap();
+    let result = graphicle::api::extract(
+        std::slice::from_ref(&slnx),
+        &graphicle::api::ExtractOptions {
+            root: Some(project.clone()),
+            cache_root: Some(project.join("graphify-out")),
+            parallel: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let outside_text = csproj.display().to_string();
+    let mut files = vec![];
+    let nodes = result["nodes"].as_array().unwrap();
+    for item in nodes.iter().chain(result["edges"].as_array().unwrap()) {
+        for key in ["source_file", "target_file"] {
+            if let Some(value) = item[key].as_str() {
+                files.push(value.to_string());
+            }
+        }
+    }
+    assert!(files.iter().any(|f| f.ends_with("app.slnx")), "{result}");
+    assert!(
+        files.iter().all(|f| !f.starts_with("//") && !f.ends_with(&outside_text)),
+        "{result}"
+    );
+}
+
 /// Graphify 0.9.115: members of one impl type whose names fold to one id
 /// (`foo` / `_foo`, `e` / `E`) each get their own node, and each keeps its
 /// own calls.

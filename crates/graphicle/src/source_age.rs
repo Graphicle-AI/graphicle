@@ -165,11 +165,14 @@ pub fn file_dates(
         return dates;
     }
     let mut git_dated = BTreeSet::new();
-    let has_head = git(root)
-        .args(["rev-parse", "-q", "--verify", "HEAD"])
-        .stdout(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
+    // git is not run in a checkout whose git files lead it to another
+    // machine (GHSA-g6c9-j4vm-mwq4); its files are then dated by mtime.
+    let has_head = graphicle::path_guard::git_dir_is_local(root)
+        && git(root)
+            .args(["rev-parse", "-q", "--verify", "HEAD"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
     if has_head
         && let Some(tracked) = listed(root, &["ls-files", "-z"], paths)
         && let Some(changed) = listed(

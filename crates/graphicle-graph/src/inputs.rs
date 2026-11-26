@@ -140,7 +140,10 @@ fn absolute(path: &Path) -> PathBuf {
 }
 
 fn note(path: &Path, kind: Kind, after: bool) {
-    if ACTIVE.load(Ordering::Relaxed) == 0 || path.as_os_str().is_empty() {
+    if ACTIVE.load(Ordering::Relaxed) == 0
+        || path.as_os_str().is_empty()
+        || !crate::fsutil::may_look_at(path)
+    {
         return;
     }
     let path = absolute(path);
@@ -169,20 +172,21 @@ fn note(path: &Path, kind: Kind, after: bool) {
     });
 }
 
-/// `path.is_file()`, noted.
+/// `path.is_file()`, noted; false for a path [`crate::fsutil::may_look_at`]
+/// refuses, without looking.
 pub fn is_file(path: &Path) -> bool {
     note(path, Kind::File, false);
-    path.is_file()
+    crate::fsutil::may_look_at(path) && path.is_file()
 }
-/// `path.exists()`, noted.
+/// `path.exists()`, noted; false for a refused path, as [`is_file`].
 pub fn exists(path: &Path) -> bool {
     note(path, Kind::Any, false);
-    path.exists()
+    crate::fsutil::may_look_at(path) && path.exists()
 }
-/// `path.is_dir()`, noted.
+/// `path.is_dir()`, noted; false for a refused path, as [`is_file`].
 pub fn is_dir(path: &Path) -> bool {
     note(path, Kind::Any, false);
-    path.is_dir()
+    crate::fsutil::may_look_at(path) && path.is_dir()
 }
 /// Note a file's content before it is read.
 pub fn content(path: &Path) {

@@ -125,9 +125,11 @@ impl Detector {
                     let path = entry.path();
                     // `path.is_dir()` from the directory entry's type where it
                     // is not a link (which it follows), sparing a stat per entry.
+                    // A link to another machine is not followed
+                    // (GHSA-g6c9-j4vm-mwq4).
                     let is_dir = match entry.file_type() {
                         Ok(kind) if !kind.is_symlink() => kind.is_dir(),
-                        _ => path.is_dir(),
+                        _ => !fsutil::link_points_remote(&path) && path.is_dir(),
                     };
                     if is_dir {
                         dirs.push(path);

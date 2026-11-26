@@ -136,14 +136,19 @@ pub fn parse_frontmatter(lines: &[&str]) -> Map<String, Value> {
 // Scoped thread-local state replaces the Python extractor's active scan root.
 // A guard restores the prior root, including during unwinding and nested scans.
 thread_local! { static ACTIVE_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) }; }
-pub struct ScanRootGuard(Option<PathBuf>);
+/// The second field keeps the scan registered process wide
+/// ([`crate::fsutil::begin_scan`]) while the guard lives.
+pub struct ScanRootGuard(Option<PathBuf>, #[allow(dead_code)] Option<crate::fsutil::ScanScope>);
 impl Drop for ScanRootGuard {
     fn drop(&mut self) {
         ACTIVE_ROOT.with(|root| *root.borrow_mut() = self.0.take());
     }
 }
 pub fn enter_scan_root(root: Option<&Path>) -> ScanRootGuard {
-    ScanRootGuard(ACTIVE_ROOT.with(|old| old.replace(root.map(Path::to_path_buf))))
+    ScanRootGuard(
+        ACTIVE_ROOT.with(|old| old.replace(root.map(Path::to_path_buf))),
+        root.map(crate::fsutil::begin_scan),
+    )
 }
 pub fn active_scan_root() -> Option<PathBuf> {
     ACTIVE_ROOT.with(|root| root.borrow().clone())

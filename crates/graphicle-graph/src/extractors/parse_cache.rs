@@ -127,8 +127,22 @@ fn active(cache: &Cache) -> bool {
     cache.active > 0
 }
 
+/// An error for a path [`crate::fsutil::may_look_at`] refuses: a file on
+/// another machine that a scanned file names is not read.
+pub fn refuse_remote(path: &Path) -> io::Result<()> {
+    if crate::fsutil::may_look_at(path) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "a path on another machine named by a scanned file is not looked at",
+        ))
+    }
+}
+
 /// Read a file, serving repeat reads from the run cache when one is active.
 pub fn read(path: &Path) -> io::Result<Source> {
+    refuse_remote(path)?;
     crate::inputs::content(path);
     {
         let cache = lock();

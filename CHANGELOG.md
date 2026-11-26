@@ -3,6 +3,63 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
+## 0.1.20 - 2026-11-26
+
+Every crate is at 0.1.20, and `graphicle --version` prints
+`graphicle 0.1.20 (core)`. The Python and TypeScript SDKs are at 0.1.20 too.
+This is a security release: indexing a repository no longer looks at a
+network path the repository names, which on Windows could hand the
+user's credentials to another machine. No migration of the store runs.
+As after every release, each file is extracted again once (the
+extraction cache is kept per version).
+
+### Security
+
+- Indexing a repository no longer looks at a path on another machine
+  that the repository itself names (the class of Graphify's
+  GHSA-g6c9-j4vm-mwq4, fixed there in 0.9.115 for shell scripts and `.git`
+  files, reported to Graphify by Torch4084). On Windows, looking at a
+  path such as `\\host\share\x` or `//host/share/x` makes Windows connect
+  to that host and offer the user's credentials, so a hostile repository
+  could collect them from anyone who synced it, with default settings.
+  Such paths could come from a shell script's `source` line or script
+  invocation, a Markdown link, a solution or project file's project
+  reference, a `tsconfig.json`, a `.git` file or folder (`gitdir:`,
+  `commondir`, alternates, config includes and values) or a symbolic
+  link. Now:
+  - every shared reader (file checks, path resolution, the source
+    reader) refuses a path on another machine during a scan, unless the
+    folder being indexed is itself on a network share and the path is
+    inside it; a reference to such a path stays in the graph as text but
+    is never opened;
+  - a symbolic link to another machine is not followed, unless the path
+    being resolved is itself on one;
+  - a shell script's paths must also stay inside the folder being
+    indexed, so a script's link to a file outside it is no longer made;
+  - git is not run in a checkout whose git files (`.git` file or folder,
+    `commondir`, alternates, config) lead it to another machine or
+    include other config files; such a checkout is indexed without git,
+    so its `info/exclude` and `core.excludesFile` rules are not applied.
+  Two path separators of either kind at the start count as another
+  machine, as do Windows device and `\??\` paths other than a local drive.
+- url goes from 2.5.8 to 2.5.9 in every crate (with form_urlencoded
+  1.2.3), for RUSTSEC-2026-0592: `Url::origin()` recursed once per nested
+  `blob:` prefix, so one crafted URL, such as a next-page link from a
+  connected server, could overflow the stack and stop the program.
+- A project's status (`graphicle status --json`, the `repository_status`
+  tool) reports `write_lock`, the process-wide report of slow
+  write-lock holders with their code locations, only to a credential that
+  may administer the workspace; reader and other keys get the rest of the
+  status without it (reported by @andreimerlescu).
+
+### Fixes
+
+- An empty `GRAPHICLE_DATA_DIR` or `XDG_DATA_HOME` counts as unset: an
+  empty `GRAPHICLE_DATA_DIR` made `graphicle init` fail with
+  "not writable", and on Linux an empty `XDG_DATA_HOME` put the store in
+  the folder the command ran from. The Python SDK already read them this
+  way (#47, by @leninworld).
+
 ## 0.1.19 - 2026-11-21
 
 Every crate is at 0.1.19, and `graphicle --version` prints
