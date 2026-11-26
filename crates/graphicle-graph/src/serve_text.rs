@@ -58,11 +58,17 @@ pub fn filtered_contexts<'a>(
     // Heritage relations match by relation name as well as by context: C#,
     // Java and Python emit them with no context, TypeScript as `type`
     // (Graphify 0.9.108, #5178).
-    let relations = filters
+    let mut relations = filters
         .iter()
         .filter(|f| matches!(f.as_str(), "inherits" | "implements" | "extends"))
         .cloned()
         .collect::<Vec<_>>();
+    // A `call` filter matches every `calls` edge whatever its context: a
+    // member call finished into another repo is `context: cross_repo`
+    // (Graphify 0.9.114).
+    if filters.iter().any(|f| f == "call") {
+        relations.push("calls".into());
+    }
     let mut h = Graph::new(g.directed, g.multigraph);
     for n in &g.nodes {
         h.add_node(n.id.clone(), n.attributes.clone())?;

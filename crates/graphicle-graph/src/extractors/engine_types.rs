@@ -911,6 +911,95 @@ pub fn java_method_receiver_types(
     );
     out
 }
+/// `_java_lombok_getter_annotation`: the `@Getter` annotation on a
+/// declaration when it is Lombok's (`@lombok.Getter`, or a bare `@Getter`
+/// in a file importing `lombok.Getter` or `lombok.*`); `None` for
+/// `@Getter(AccessLevel.NONE)`.
+fn java_lombok_getter_annotation<'t>(declaration: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
+    static IMPORT: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        regex::bytes::Regex::new(r"(?m)^\s*import\s+lombok\s*\.\s*(?:Getter|\*)\s*;").unwrap()
+    });
+    static NONE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\bNONE\b").unwrap());
+    for anno in java_annotation_nodes(declaration) {
+        let raw = anno
+            .child_by_field_name("name")
+            .map(|n| read_text(n, source))
+            .unwrap_or_default();
+        if raw == "Getter" && !IMPORT.is_match(source) {
+            continue;
+        }
+        if raw != "Getter" && raw != "lombok.Getter" {
+            continue;
+        }
+        if anno
+            .child_by_field_name("arguments")
+            .is_some_and(|a| NONE.is_match(&read_text(a, source)))
+        {
+            return None;
+        }
+        return Some(anno);
+    }
+    None
+}
+/// `_java_lombok_getters` (Graphify 0.9.114, #5148): the getters Lombok
+/// `@Getter` writes for a field: `get` + the capitalised name, or `is` for
+/// a primitive `boolean` (`boolean isX` keeps its name). A field annotation
+/// covers static and instance fields, a class annotation instance fields
+/// only; a declared zero-argument method of that name (any case) wins.
+pub fn java_lombok_getters(field: Node<'_>, source: &[u8]) -> Vec<String> {
+    let Some(body) = field.parent() else {
+        return vec![];
+    };
+    let Some(owner) = body.parent() else {
+        return vec![];
+    };
+    if java_lombok_getter_annotation(field, source).is_none() {
+        let named_getter = java_annotation_nodes(field).into_iter().any(|a| {
+            a.child_by_field_name("name")
+                .is_some_and(|n| matches!(read_text(n, source).as_str(), "Getter" | "lombok.Getter"))
+        });
+        let is_static = children(field).into_iter().any(|c| {
+            c.kind_name() == "modifiers" && children(c).iter().any(|m| m.kind_name() == "static")
+        });
+        if named_getter || is_static || java_lombok_getter_annotation(owner, source).is_none() {
+            return vec![];
+        }
+    }
+    let is_boolean = field
+        .child_by_field_name("type")
+        .is_some_and(|t| read_text(t, source) == "boolean");
+    let declared = children(body)
+        .into_iter()
+        .filter(|c| c.kind_name() == "method_declaration")
+        .filter(|c| {
+            c.child_by_field_name("parameters").is_some_and(|p| {
+                !children(p)
+                    .iter()
+                    .any(|x| matches!(x.kind_name(), "formal_parameter" | "spread_parameter"))
+            })
+        })
+        .filter_map(|c| c.child_by_field_name("name"))
+        .map(|n| read_text(n, source).to_lowercase())
+        .collect::<BTreeSet<_>>();
+    let mut names = vec![];
+    for name in java_declarator_names(field, source) {
+        let getter = if is_boolean
+            && name.starts_with("is")
+            && name[2..].chars().next().is_some_and(char::is_uppercase)
+        {
+            name
+        } else {
+            let mut chars = name.chars();
+            let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+            format!("{}{first}{}", if is_boolean { "is" } else { "get" }, chars.as_str())
+        };
+        if !declared.contains(&getter.to_lowercase()) {
+            names.push(getter);
+        }
+    }
+    names
+}
 pub fn java_annotation_nodes(node: Node<'_>) -> Vec<Node<'_>> {
     first_child(node, &["modifiers"])
         .map(|m| {

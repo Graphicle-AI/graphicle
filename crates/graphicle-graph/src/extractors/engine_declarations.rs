@@ -1350,6 +1350,24 @@ impl<'a, 't> Engine<'a, 't> {
                         self.java_static_fields[index].1.insert(name, recv.clone());
                     }
                 }
+                // Lombok `@Getter` (Graphify 0.9.114, #5148): the getter is
+                // real at compile time, so it gets the node a hand-written one
+                // would, and its return type types a chain.
+                for getter in java_lombok_getters(n, self.source) {
+                    let id = make_id([parent, getter.as_str()]);
+                    if self.nodes.iter().any(|x| x["id"] == id.as_str()) {
+                        continue;
+                    }
+                    self.add_node(
+                        &id,
+                        &format!(".{getter}()"),
+                        line,
+                        None,
+                        json!({"arity": 0, "signature": "", "lombok": "Getter"}),
+                    );
+                    self.edge(parent, &id, "method", line, None, Value::Null);
+                    self.java_returns.insert(id, recv.clone());
+                }
             }
             self.refs(parent, ty, line, "field", false);
             return true;

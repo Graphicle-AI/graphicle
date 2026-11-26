@@ -44,6 +44,15 @@ pub const EXTERNAL_STUB_RELATIONS: &[&str] = &["imports", "imports_from", "re_ex
 /// collapse, so the member stays reachable from its type. Directed graphs
 /// keep both, and same-direction `contains`/`method` vs `calls` is not ranked.
 pub const STRUCTURAL_MEMBER_RELATIONS: &[&str] = &["method", "contains"];
+/// `_MEMBER_USAGE_RELATIONS` (Graphify 0.9.114, #2391): what a member records
+/// back to its owner that loses to the membership edge.
+pub const MEMBER_USAGE_RELATIONS: &[&str] = &[
+    "calls",
+    "indirect_call",
+    "instantiates",
+    "uses_static_prop",
+    "references_constant",
+];
 #[derive(Default, Debug, Serialize)]
 pub struct Diagnostics {
     pub stdout: Vec<String>,
@@ -884,15 +893,25 @@ fn same_relation_is_weaker(
     };
     let old_rank = rank(old);
     let new_rank = rank(new);
-    old_rank > new_rank
-        || (old_rank == new_rank
-            && (old.get("source_location").is_some_and(truthy)
-                && !new.get("source_location").is_some_and(truthy)
-                || old
-                    .get("confidence_score")
-                    .and_then(Value::as_f64)
-                    .zip(new.get("confidence_score").and_then(Value::as_f64))
-                    .is_some_and(|(old, new)| old > new)))
+    if old_rank != new_rank {
+        return old_rank > new_rank;
+    }
+    // An AST edge keeps its pair against a semantic copy of the same
+    // relation (Graphify 0.9.114, #5334): otherwise a copy with a line won
+    // by arrival order and the next update of that document deleted the
+    // code fact.
+    let ast = |attributes: &dyn crate::record::Properties| {
+        attributes.get("_origin").and_then(Value::as_str) == Some("ast")
+    };
+    if ast(old) != ast(new) {
+        return ast(old);
+    }
+    old.get("source_location").is_some_and(truthy) && !new.get("source_location").is_some_and(truthy)
+        || old
+            .get("confidence_score")
+            .and_then(Value::as_f64)
+            .zip(new.get("confidence_score").and_then(Value::as_f64))
+            .is_some_and(|(old, new)| old > new)
 }
 pub fn build_from_json(
     extraction: &mut Value,
@@ -1721,15 +1740,17 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
             let reverse = old.get("_src") == Some(&tgt) && old.get("_tgt") == Some(&src);
             // Different relations in opposite directions only share a pair
             // because the graph is undirected: a type's `method`/`contains`
-            // edge beats its member's `calls` edge back (0.9.83, #4256). If
-            // the call is stored first, the membership edge replaces it below.
+            // edge beats its member's usage edge back, a call or a static
+            // property or constant read (0.9.83, #4256; Graphify 0.9.114,
+            // #2391). Any other relation keeps last-write. If the usage edge
+            // is stored first, the membership edge replaces it below.
             if !directed
                 && reverse
                 && old
                     .get("relation")
                     .and_then(Value::as_str)
                     .is_some_and(|r| STRUCTURAL_MEMBER_RELATIONS.contains(&r))
-                && relation == "calls"
+                && MEMBER_USAGE_RELATIONS.contains(&relation)
             {
                 continue;
             }
