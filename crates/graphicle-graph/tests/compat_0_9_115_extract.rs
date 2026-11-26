@@ -59,10 +59,7 @@ fn unc_spellings_are_not_followed() {
     }
     std::fs::write(&script, "#!/bin/bash\nsource ./lib.sh\npython3 tool.py\n").unwrap();
     let result = extract_bash(&script).unwrap();
-    assert!(
-        linked(&result, &lib) && linked(&result, &tool),
-        "{result}"
-    );
+    assert!(linked(&result, &lib) && linked(&result, &tool), "{result}");
 }
 
 /// With a scan root, a script's paths must stay inside the scanned tree:

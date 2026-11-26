@@ -270,17 +270,15 @@ impl<'tree> Extractor<'tree, '_> {
                 if !suffix.is_empty()
                     && !suffix.contains('$')
                     && !suffix.split('/').any(|s| s == "..")
+                    && let Some(resolved) = self.probe(&base.join(suffix))
+                    && crate::inputs::is_file(&resolved)
                 {
-                    if let Some(resolved) = self.probe(&base.join(suffix))
-                        && crate::inputs::is_file(&resolved)
-                    {
-                        self.import_resolved(
-                            &resolved,
-                            &fsutil::path_string(&resolved),
-                            line,
-                            true,
-                        );
-                    }
+                    self.import_resolved(
+                        &resolved,
+                        &fsutil::path_string(&resolved),
+                        line,
+                        true,
+                    );
                 }
             } else {
                 let variable = LEADING_VAR
