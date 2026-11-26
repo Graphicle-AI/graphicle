@@ -405,7 +405,15 @@ impl Runtime {
                 }
                 drop(sender);
                 for result in receiver {
-                    accept(result)
+                    // A failing progress callback stops the chunks not yet
+                    // started; those in flight finish and the failure goes
+                    // on unchanged (Graphify 0.9.109, #5184).
+                    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || accept(result),
+                    )) {
+                        next.store(total, Ordering::Relaxed);
+                        std::panic::resume_unwind(panic);
+                    }
                 }
             });
         }
