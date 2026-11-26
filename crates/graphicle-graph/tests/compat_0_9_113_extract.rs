@@ -148,3 +148,54 @@ fn rust_prelude_trait_argument_is_not_the_trait() {
     )]);
     assert!(!pairs(&r, "implements").iter().any(|(_, t)| t == "A"));
 }
+
+// --- `_name`/`name` twins keep their own nodes (Ruby, Lua, Scala, Elixir) --
+
+/// The ids of the nodes labelled `label`.
+fn ids(r: &Value, label: &str) -> Vec<String> {
+    r["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["label"] == label)
+        .map(|n| n["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn twins_keep_their_own_nodes() {
+    let cases: [(&str, &str, &str, &str); 4] = [
+        (
+            "attrs.rb",
+            "class Attrs\n  def _read_attribute\n  end\n\n  def read_attribute\n    _read_attribute\n  end\nend\n",
+            "._read_attribute()",
+            ".read_attribute()",
+        ),
+        (
+            "mod.lua",
+            "local M = {}\nfunction M._load()\nend\nfunction M.load()\n  M._load()\nend\nreturn M\n",
+            "M._load()",
+            "M.load()",
+        ),
+        (
+            "Box.scala",
+            "class Box {\n  private var n = 0\n  def size: Int = n\n  def size_=(v: Int): Unit = { n = v }\n}\n",
+            ".size_=()",
+            ".size()",
+        ),
+        (
+            "repo.ex",
+            "defmodule Repo do\n  def get(id), do: id\n  def get!(id), do: get(id)\nend\n",
+            "get!()",
+            "get()",
+        ),
+    ];
+    for (file, text, private, public) in cases {
+        let r = run(&[(file, text)]);
+        let (a, b) = (ids(&r, private), ids(&r, public));
+        assert_eq!((a.len(), b.len()), (1, 1), "{file}: {:?}", r["nodes"]);
+        assert_ne!(a[0], b[0], "{file}");
+        // The public name keeps the plain id; the other is salted from it.
+        assert!(a[0].starts_with(&format!("{}_", b[0])), "{file}: {a:?} {b:?}");
+    }
+}

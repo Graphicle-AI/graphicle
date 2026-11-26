@@ -752,6 +752,16 @@ impl<'a, 't> Engine<'a, 't> {
         let mut overload = None;
         if self.is("python") {
             id = python_underscore_salted_nid(&id, &sanitized, &self.underscore);
+        } else if self.is("lua") && self.underscore.contains_key(&id) {
+            // `M._load` / `M.load`: the one public field keeps the plain id.
+            id = underscore_salted_nid_with(
+                &id,
+                &sanitized.replace(':', "."),
+                &self.underscore,
+                &['_'],
+                &[],
+                Some(lua_field_leaf),
+            );
         } else if self.is("c_sharp") && parent.is_some() {
             // `Put()` / `_Put()` are two C# methods (#4415).
             id = python_underscore_salted_nid(&id, &sanitized, &self.csharp_member_groups);
@@ -812,6 +822,19 @@ impl<'a, 't> Engine<'a, 't> {
             && n.kind_name() == "function_declaration"
         {
             id = self.kotlin_member_nid(class, n, &sanitized);
+        } else if self.is("ruby")
+            && let Some(class) = parent
+            && matches!(n.kind_name(), "method" | "singleton_method")
+        {
+            id = self.ruby_member_nid(class, n, &sanitized);
+        } else if self.is("scala")
+            && let Some(class) = parent
+            && matches!(
+                n.kind_name(),
+                "function_definition" | "function_declaration"
+            )
+        {
+            id = self.scala_member_nid(class, n, &sanitized);
         }
         if parent.is_none() {
             // A top-level function whose id is the file's (Graphify 0.9.98,
@@ -1115,6 +1138,141 @@ impl<'a, 't> Engine<'a, 't> {
             &['_'],
         )
     }
+    /// `_ruby_member_nid` (Graphify 0.9.113): a Ruby method's id, salted
+    /// when a sibling collides. The methods of a class or module body (its
+    /// own `def`s and those of a `class << self` in it) are grouped by the
+    /// id their sanitized name gets; a unique public name keeps the plain
+    /// id, every other colliding name is salted. An instance and a singleton
+    /// method of one name are one name, not a collision.
+    pub fn ruby_member_nid(&mut self, class: &str, member: Node<'t>, name: &str) -> String {
+        let plain = make_id([class, name]);
+        let mut body = member.parent();
+        if let Some(b) = body
+            && let Some(sc) = b.parent().filter(|p| p.kind_name() == "singleton_class")
+        {
+            body = sc.parent();
+        }
+        let Some(body) = body else {
+            return plain;
+        };
+        let key = (class.to_string(), body.start_byte(), body.end_byte());
+        if !self.js_member_groups.contains_key(&key) {
+            let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut stack = children(body);
+            while let Some(c) = stack.pop() {
+                if c.kind_name() == "singleton_class" {
+                    if let Some(inner) = c.child_by_field_name("body") {
+                        stack.extend(children(inner));
+                    }
+                    continue;
+                }
+                if !matches!(c.kind_name(), "method" | "singleton_method") {
+                    continue;
+                }
+                let raw = c
+                    .child_by_field_name("name")
+                    .map(|n| self.text(n))
+                    .unwrap_or_default();
+                let text = self
+                    .config
+                    .sanitize_symbol_name_fn
+                    .as_ref()
+                    .map(|f| f(&raw))
+                    .unwrap_or(raw);
+                if !text.is_empty() && !crate::ids::normalize_id(&text).is_empty() {
+                    names
+                        .entry(make_id([class, text.as_str()]))
+                        .or_default()
+                        .insert(text);
+                }
+            }
+            names.retain(|_, names| names.len() >= 2);
+            self.js_member_groups.insert(key.clone(), names);
+        }
+        underscore_salted_nid(&plain, name, &self.js_member_groups[&key], &['_'])
+    }
+    /// `_scala_member_nid` (Graphify 0.9.113): a Scala method's id, salted
+    /// when a sibling collides (`_enter`/`enter`, getter `size` / setter
+    /// `size_=`, `forEach`/`foreach`). A class and its companion object share
+    /// an id, so the methods of the type's body and of its same-named
+    /// companions in one scope are grouped; the setter is the private one.
+    pub fn scala_member_nid(&mut self, class: &str, member: Node<'t>, name: &str) -> String {
+        const OWNERS: [&str; 5] = [
+            "class_definition",
+            "object_definition",
+            "trait_definition",
+            "enum_definition",
+            "given_definition",
+        ];
+        let plain = make_id([class, name]);
+        let owner = member.parent().and_then(|b| b.parent());
+        let Some(owner) = owner.filter(|o| OWNERS.contains(&o.kind_name())) else {
+            return plain;
+        };
+        let Some(scope) = owner.parent() else {
+            return plain;
+        };
+        let owner_name = owner
+            .child_by_field_name("name")
+            .map(|n| self.text(n))
+            .unwrap_or_default();
+        // The owner's name is part of the key: two types of one scope.
+        let key = (
+            format!("{class}\u{0}{owner_name}"),
+            scope.start_byte(),
+            scope.end_byte(),
+        );
+        if !self.js_member_groups.contains_key(&key) {
+            let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for decl in children(scope) {
+                if !OWNERS.contains(&decl.kind_name()) {
+                    continue;
+                }
+                if decl != owner
+                    && decl
+                        .child_by_field_name("name")
+                        .is_none_or(|n| self.text(n) != owner_name)
+                {
+                    continue;
+                }
+                for b in children(decl).into_iter().filter(|b| {
+                    matches!(
+                        b.kind_name(),
+                        "template_body" | "enum_body" | "with_template_body"
+                    )
+                }) {
+                    for c in children(b) {
+                        if !matches!(
+                            c.kind_name(),
+                            "function_definition" | "function_declaration"
+                        ) {
+                            continue;
+                        }
+                        let text = c
+                            .child_by_field_name("name")
+                            .map(|n| self.text(n))
+                            .unwrap_or_default();
+                        if !text.is_empty() && !crate::ids::normalize_id(&text).is_empty() {
+                            names
+                                .entry(make_id([class, text.as_str()]))
+                                .or_default()
+                                .insert(text);
+                        }
+                    }
+                }
+            }
+            names.retain(|_, names| names.len() >= 2);
+            self.js_member_groups.insert(key.clone(), names);
+        }
+        underscore_salted_nid_with(
+            &plain,
+            name,
+            &self.js_member_groups[&key],
+            &['_'],
+            &["_="],
+            None,
+        )
+    }
     pub fn nested(&mut self, n: Node<'t>, parent: &str) {
         for c in children(n) {
             let target = if self.is("python") && c.kind_name() == "decorated_definition" {
@@ -1363,6 +1521,10 @@ pub fn extract_generic(path: &Path, config: &LanguageConfig, source: Option<&[u8
     }
     if e.is("python") {
         e.underscore = python_pre_scan_underscore_collisions(root, source, &stem);
+    }
+    // Lua table-field twins (Graphify 0.9.113) use the same map.
+    if e.is("lua") {
+        e.underscore = lua_pre_scan_field_collisions(root, source, &stem);
     }
     if e.js() {
         e.scan_external(root);

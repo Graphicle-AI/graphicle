@@ -1628,16 +1628,72 @@ pub fn underscore_salted_nid(
     groups: &BTreeMap<String, BTreeSet<String>>,
     private: &[char],
 ) -> String {
+    underscore_salted_nid_with(plain, name, groups, private, &[], None)
+}
+/// [`underscore_salted_nid`] with private name suffixes (`_=` in Scala,
+/// `!`/`?` in Elixir) and a `leaf` that picks the part of a name whose
+/// spelling decides it (Lua judges `M._load` by `_load`), Graphify 0.9.113.
+pub fn underscore_salted_nid_with(
+    plain: &str,
+    name: &str,
+    groups: &BTreeMap<String, BTreeSet<String>>,
+    private: &[char],
+    private_suffixes: &[&str],
+    leaf: Option<fn(&str) -> &str>,
+) -> String {
     use sha1::Digest;
     let Some(names) = groups.get(plain).filter(|names| names.len() >= 2) else {
         return plain.into();
     };
-    let public: Vec<_> = names.iter().filter(|n| !n.starts_with(private)).collect();
+    let public: Vec<_> = names
+        .iter()
+        .filter(|n| {
+            let part = leaf.map_or(n.as_str(), |f| f(n));
+            !part.starts_with(private) && !private_suffixes.iter().any(|s| part.ends_with(s))
+        })
+        .collect();
     if public.len() == 1 && name == public[0] {
         return plain.into();
     }
     let hash = format!("{:x}", sha1::Sha1::digest(name.as_bytes()));
     make_id([plain, &hash[..6]])
+}
+/// `_lua_field_leaf`: the field part of `M.load`.
+pub fn lua_field_leaf(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+/// `_lua_pre_scan_field_collisions` (Graphify 0.9.113): a Lua file's
+/// table-field functions (`function M._load()` / `M.load()`, `Runner:_start`
+/// / `Runner:start`) grouped by the id they would get. A bare `_x` / `x` pair
+/// is the module-level rule's (#2810).
+pub fn lua_pre_scan_field_collisions(
+    root: Node<'_>,
+    source: &[u8],
+    stem: &str,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.kind_name() == "function_declaration"
+            && let Some(name) = n.child_by_field_name("name").filter(|x| {
+                matches!(
+                    x.kind_name(),
+                    "dot_index_expression" | "method_index_expression"
+                )
+            })
+        {
+            let text = read_text(name, source).replace(':', ".");
+            if !crate::ids::normalize_id(lua_field_leaf(&text)).is_empty() {
+                names
+                    .entry(make_id([stem, text.as_str()]))
+                    .or_default()
+                    .insert(text);
+            }
+        }
+        stack.extend(children(n));
+    }
+    names.retain(|_, ns| ns.len() >= 2);
+    names
 }
 /// `_csharp_method_signature` (Graphify 0.9.95, #4584): a C# method's
 /// parameter signature (`` `1:this Foo,ref int,params int[] ``), which tells
