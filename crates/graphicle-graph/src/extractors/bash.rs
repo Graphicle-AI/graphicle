@@ -273,12 +273,7 @@ impl<'tree> Extractor<'tree, '_> {
                     && let Some(resolved) = self.probe(&base.join(suffix))
                     && crate::inputs::is_file(&resolved)
                 {
-                    self.import_resolved(
-                        &resolved,
-                        &fsutil::path_string(&resolved),
-                        line,
-                        true,
-                    );
+                    self.import_resolved(&resolved, &fsutil::path_string(&resolved), line, true);
                 }
             } else {
                 let variable = LEADING_VAR

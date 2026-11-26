@@ -239,11 +239,7 @@ fn unverbatim(path: PathBuf) -> PathBuf {
     }
 }
 
-fn resolve_inner(
-    path: &Path,
-    active: &mut HashSet<PathBuf>,
-    remote: bool,
-) -> io::Result<PathBuf> {
+fn resolve_inner(path: &Path, active: &mut HashSet<PathBuf>, remote: bool) -> io::Result<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {

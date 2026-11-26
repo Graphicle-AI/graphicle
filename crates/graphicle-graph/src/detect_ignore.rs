@@ -211,9 +211,13 @@ fn git_dir_files_are_local(gd: &Path) -> bool {
     if alternates.lines().any(remote) {
         return false;
     }
-    [gd.join("config"), common.join("config"), gd.join("config.worktree")]
-        .iter()
-        .all(|path| git_config_is_local(path))
+    [
+        gd.join("config"),
+        common.join("config"),
+        gd.join("config.worktree"),
+    ]
+    .iter()
+    .all(|path| git_config_is_local(path))
 }
 /// Whether a git config file keeps git local: no `include.*` or
 /// `includeIf.*` key and no value naming another machine. git itself reads
@@ -247,8 +251,11 @@ fn git_config_is_local(path: &Path) -> bool {
         Duration::from_secs(10),
     );
     let local = match run {
-        Ok(output) if output.success => {
-            output.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()).all(|entry| {
+        Ok(output) if output.success => output
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|e| !e.is_empty())
+            .all(|entry| {
                 let (key, value) = match entry.iter().position(|b| *b == b'\n') {
                     Some(at) => (&entry[..at], &entry[at + 1..]),
                     None => (entry, &entry[entry.len()..]),
@@ -257,8 +264,7 @@ fn git_config_is_local(path: &Path) -> bool {
                 !key.starts_with(b"include.")
                     && !key.starts_with(b"includeif.")
                     && !fsutil::remote_spelling(value.trim_ascii())
-            })
-        }
+            }),
         // git cannot read it: do not run git on it.
         Ok(_) => false,
         // No git: nothing runs git here.
@@ -1104,13 +1110,28 @@ mod tests {
         for (file, text) in [
             ("config", "[include]\n\tpath = local.inc\n"),
             ("config", "[includeIf \"gitdir:x\"]\n\tpath = y\n"),
-            ("config", "[core]\n\texcludesFile = //graphicle-test.invalid/s/x\n"),
-            ("config", "[core]\n\texcludesFile = \"\\\\\\\\graphicle-test.invalid\\\\s\"\n"),
-            ("config", "[core]\n\tworktree = /\"/\"graphicle-test.invalid/s\n"),
-            ("config", "[core]\n\texcludesFile = \\\n//graphicle-test.invalid/s/x\n"),
+            (
+                "config",
+                "[core]\n\texcludesFile = //graphicle-test.invalid/s/x\n",
+            ),
+            (
+                "config",
+                "[core]\n\texcludesFile = \"\\\\\\\\graphicle-test.invalid\\\\s\"\n",
+            ),
+            (
+                "config",
+                "[core]\n\tworktree = /\"/\"graphicle-test.invalid/s\n",
+            ),
+            (
+                "config",
+                "[core]\n\texcludesFile = \\\n//graphicle-test.invalid/s/x\n",
+            ),
             ("config", "\u{feff}[include]\n\tpath = local.inc\n"),
             ("commondir", "//graphicle-test.invalid/s\n"),
-            ("objects/info/alternates", "//graphicle-test.invalid/s/objects\n"),
+            (
+                "objects/info/alternates",
+                "//graphicle-test.invalid/s/objects\n",
+            ),
         ] {
             fs::write(git.join(file), text).unwrap();
             assert!(!git_dir_is_local(&plain), "{file}: {text}");

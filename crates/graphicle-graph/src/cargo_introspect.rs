@@ -218,7 +218,7 @@ pub fn introspect_cargo(root: &Path) -> Result<Value> {
                         .filter(|real| real.exists())
                 };
                 let same = real(&inherited_manifest)
-                    .zip(real(&target_manifest))
+                    .zip(real(target_manifest))
                     .is_some_and(|(a, b)| a == b);
                 if !same {
                     continue;
