@@ -5058,6 +5058,11 @@ pub fn git_head(folder: &Path) -> Option<String> {
             return None;
         }
         git = folder.join(dir);
+        // A join can still land elsewhere (`\\.\C:\` plus `..`, a drive).
+        let remote = |path: &Path| names_another_host(&path.to_string_lossy());
+        if remote(&git) && !remote(folder) {
+            return None;
+        }
     }
     let head = read_git_text(&git.join("HEAD"))?;
     let head = head.trim();
@@ -5067,7 +5072,11 @@ pub fn git_head(folder: &Path) -> Option<String> {
             let name = name.trim();
             // A ref is a relative name such as refs/heads/main; an absolute
             // one would be read from wherever it points.
-            if Path::new(name).has_root() || names_another_host(name) {
+            if names_another_host(name)
+                || !Path::new(name)
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+            {
                 return None;
             }
             let common = match read_git_text(&git.join("commondir")) {
