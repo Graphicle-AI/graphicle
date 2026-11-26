@@ -305,11 +305,7 @@ pub fn community_article(
 fn footer() -> String {
     "*Part of the Graphicle knowledge wiki. See [index](index.md) to navigate.*".into()
 }
-pub fn god_node_article(
-    g: &Graph,
-    n: usize,
-    context: ArticleContext<'_>,
-) -> Result<String> {
+pub fn god_node_article(g: &Graph, n: usize, context: ArticleContext<'_>) -> Result<String> {
     let ArticleContext {
         labels,
         mapping,
@@ -558,14 +554,7 @@ pub fn to_wiki(
             .transpose()?;
         write(
             slug,
-            community_article(
-                g,
-                cid,
-                ns,
-                &community_label(labels, cid)?,
-                context,
-                score,
-            )?,
+            community_article(g, cid, ns, &community_label(labels, cid)?, context, score)?,
         )?;
     }
     for (n, slug) in &god_articles {

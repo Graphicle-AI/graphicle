@@ -18,8 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 /// `query` usage, printed for a lone `--help` (Graphify 0.9.97, #4830).
-pub const QUERY_USAGE: &str =
-    "query \"<question>\" [--dfs] [--no-doc-demotion] [--context C] [--seed X] [--budget N] [--depth N] [--graph PATH]";
+pub const QUERY_USAGE: &str = "query \"<question>\" [--dfs] [--no-doc-demotion] [--context C] [--seed X] [--budget N] [--depth N] [--graph PATH]";
 /// `explain` usage, printed for a lone `--help` (Graphify 0.9.97).
 pub const EXPLAIN_USAGE: &str = "explain \"<node>\" [--all] [--graph PATH]";
 /// `retrieve <question> [--graph PATH] [--budget N] [--root DIR] [--include-tests] [--json [--explain]]`.

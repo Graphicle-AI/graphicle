@@ -1396,7 +1396,8 @@ impl<'a, 't> Engine<'a, 't> {
                         && !call.member
                         && python_call_shadowed_by_local_import(n, name, self.source);
                     if !defer {
-                        if (self.is("python") || self.js()) && !call.member && !local_import_shadow {
+                        if (self.is("python") || self.js()) && !call.member && !local_import_shadow
+                        {
                             let mut scope = Some(caller.to_string());
                             let mut seen = BTreeSet::new();
                             while let Some(s) = scope {
@@ -1505,7 +1506,9 @@ impl<'a, 't> Engine<'a, 't> {
                         })
                         && let peers = peers
                             .iter()
-                            .filter(|(_, _, meta)| !crate::build::truthy(&meta["explicit_interface"]))
+                            .filter(|(_, _, meta)| {
+                                !crate::build::truthy(&meta["explicit_interface"])
+                            })
                             .cloned()
                             .collect::<Vec<_>>()
                         && peers.len() > 1
@@ -2737,7 +2740,13 @@ fn python_import_bound_names(node: Node<'_>, source: &[u8]) -> Vec<String> {
                 names.push(read_text(alias, source));
             }
         } else if item.kind_name() == "dotted_name" {
-            names.push(read_text(item, source).split('.').next().unwrap_or("").to_string());
+            names.push(
+                read_text(item, source)
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_string(),
+            );
         }
     }
     names

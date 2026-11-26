@@ -190,9 +190,22 @@ fn csharp_explicit_interface_implementation_is_kept_apart() {
         .iter()
         .find(|n| n["metadata"]["explicit_interface"] == "IA")
         .expect("explicit node");
-    let plain = gets.iter().find(|n| n["metadata"]["explicit_interface"].is_null()).unwrap();
+    let plain = gets
+        .iter()
+        .find(|n| n["metadata"]["explicit_interface"].is_null())
+        .unwrap();
     assert!(explicit["id"].as_str().unwrap().len() > plain["id"].as_str().unwrap().len());
-    assert!(calls(&r).iter().any(|(s, t)| s == ".Use()" && t == ".Get()"));
+    assert!(
+        calls(&r)
+            .iter()
+            .any(|(s, t)| s == ".Use()" && t == ".Get()")
+    );
     let explicit_id = explicit["id"].clone();
-    assert!(!r["edges"].as_array().unwrap().iter().any(|e| e["relation"] == "calls" && e["target"] == explicit_id));
+    assert!(
+        !r["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["relation"] == "calls" && e["target"] == explicit_id)
+    );
 }

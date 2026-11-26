@@ -20,12 +20,12 @@ fn mcp_lists_the_affected_tool_and_query_seeds() {
 #[test]
 fn cohesion_stays_within_one_on_multigraphs() {
     let data = json!({"directed": true, "multigraph": true, "graph": {},
-        "nodes": [{"id": "a"}, {"id": "b"}],
-        "links": [
-            {"source": "a", "target": "b", "relation": "calls"},
-            {"source": "b", "target": "a", "relation": "calls"},
-            {"source": "a", "target": "b", "relation": "uses"},
-        ]});
+    "nodes": [{"id": "a"}, {"id": "b"}],
+    "links": [
+        {"source": "a", "target": "b", "relation": "calls"},
+        {"source": "b", "target": "a", "relation": "calls"},
+        {"source": "a", "target": "b", "relation": "uses"},
+    ]});
     let g = graphicle::paths::load_node_link_graph(&data).unwrap();
     let score = graphicle::cluster::cohesion_score(&g, &[json!("a"), json!("b")]);
     assert!((score - 1.0).abs() < 1e-9, "{score}");
@@ -60,11 +60,9 @@ fn python_local_import_shadows_a_same_file_twin() {
             .unwrap_or(Value::Null)
     };
     let calls = |from: &str| {
-        r["edges"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["relation"] == "calls" && e["source"] == id(from) && e["target"] == id("main()"))
+        r["edges"].as_array().unwrap().iter().any(|e| {
+            e["relation"] == "calls" && e["source"] == id(from) && e["target"] == id("main()")
+        })
     };
     assert!(!calls("caller()"), "{:?}", r["edges"]);
     assert!(calls("other()"), "{:?}", r["edges"]);
@@ -101,11 +99,18 @@ fn doc_twin_fold_keeps_structure() {
         "edges": [],
     });
     let mut d = graphicle::build::Diagnostics::default();
-    let g = graphicle::build::build_from_json(&mut extraction.clone(), false, None, &mut d).unwrap();
+    let g =
+        graphicle::build::build_from_json(&mut extraction.clone(), false, None, &mut d).unwrap();
     assert!(g.node_index(&json!("notes")).is_none());
     let doc = g.node_index(&json!("notes_doc")).unwrap();
-    assert_eq!(g.nodes()[doc].attributes.get("node_kind"), Some(&json!("page")));
-    assert_eq!(g.nodes()[doc].attributes.get("_origin"), Some(&json!("semantic")));
+    assert_eq!(
+        g.nodes()[doc].attributes.get("node_kind"),
+        Some(&json!("page"))
+    );
+    assert_eq!(
+        g.nodes()[doc].attributes.get("_origin"),
+        Some(&json!("semantic"))
+    );
     // A heading is never folded into a `_doc` twin.
     assert!(g.node_index(&json!("intro")).is_some());
 }

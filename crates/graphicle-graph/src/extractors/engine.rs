@@ -802,7 +802,9 @@ impl<'a, 't> Engine<'a, 't> {
                 }
                 let group = self.csharp_overloads.entry(id.clone()).or_default();
                 let plain = id.clone();
-                if explicit.is_some() || (!group.is_empty() && !group.iter().any(|(sig, _, _)| *sig == key)) {
+                if explicit.is_some()
+                    || (!group.is_empty() && !group.iter().any(|(sig, _, _)| *sig == key))
+                {
                     use sha1::Digest;
                     let salt = format!("{:x}", sha1::Sha1::digest(key.as_bytes()));
                     id = make_id([id.as_str(), &salt[..6]]);

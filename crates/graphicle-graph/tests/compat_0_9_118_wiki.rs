@@ -17,9 +17,18 @@ fn directed_wiki_articles_include_incoming_edges() {
     let g = graphicle::paths::load_node_link_graph(&data).unwrap();
     let a = g.node_index(&json!("a")).unwrap();
     let mapping = (0..g.nodes().len())
-        .map(|i| Some(if i == a { "0".to_string() } else { "1".to_string() }))
+        .map(|i| {
+            Some(if i == a {
+                "0".to_string()
+            } else {
+                "1".to_string()
+            })
+        })
         .collect::<Vec<_>>();
-    let labels = json!({"0": "Core", "1": "Edge"}).as_object().unwrap().clone();
+    let labels = json!({"0": "Core", "1": "Edge"})
+        .as_object()
+        .unwrap()
+        .clone();
     let community_slugs = json!({"1": "Edge"}).as_object().unwrap().clone();
     let god_slugs = json!({"b": "B_god"}).as_object().unwrap().clone();
     let context = graphicle::wiki::ArticleContext {
@@ -33,7 +42,10 @@ fn directed_wiki_articles_include_incoming_edges() {
     assert!(god.contains("### uses"), "{god}");
     // The incoming call is marked and links the god article by node id
     // (Graphify 0.9.119).
-    assert!(god.contains("[B](B_god.md) `INFERRED` _(incoming)_"), "{god}");
+    assert!(
+        god.contains("[B](B_god.md) `INFERRED` _(incoming)_"),
+        "{god}"
+    );
     let article = graphicle::wiki::community_article(&g, "0", &[a], "Core", context, None).unwrap();
     assert!(article.contains("[Edge](Edge.md)"), "{article}");
     assert!(article.contains("- INFERRED: 1 (50%)"), "{article}");
