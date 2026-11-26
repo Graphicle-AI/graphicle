@@ -1949,12 +1949,57 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
             .insert(rs(e, "target").into());
     }
     let mut inherits_bases: Index = BTreeMap::new();
-    for e in edges_ro.iter().filter(|e| rs(*e, "relation") == "inherits") {
-        inherits_bases
+    let mut used_traits: Index = BTreeMap::new();
+    for e in edges_ro.iter() {
+        let index = match rs(e, "relation") {
+            "inherits" => &mut inherits_bases,
+            "mixes_in" => &mut used_traits,
+            _ => continue,
+        };
+        index
             .entry(rs(e, "source").into())
             .or_default()
             .push(rs(e, "target").into());
     }
+    // Breadth-first over `next` from `start`: the first level with a hit.
+    fn first_level(
+        start: &str,
+        next: &Index,
+        hits: &dyn Fn(&str) -> BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let mut level = vec![start.to_string()];
+        let mut seen = BTreeSet::from([start.to_string()]);
+        while !level.is_empty() {
+            let found = level.iter().flat_map(|nid| hits(nid)).collect::<BTreeSet<_>>();
+            if !found.is_empty() {
+                return found;
+            }
+            let mut bases: Vec<String> = vec![];
+            for nid in &level {
+                for base in next.get(nid).into_iter().flatten() {
+                    if seen.insert(base.clone()) && !bases.contains(base) {
+                        bases.push(base.clone());
+                    }
+                }
+            }
+            level = bases;
+        }
+        BTreeSet::new()
+    }
+    // PHP precedence (Graphify 0.9.115, #5362): a class's own method, then
+    // its traits' (through traits that use traits), then up the `inherits`
+    // chain level by level; a tie on the nearest level binds nothing.
+    let declared_from = |type_nid: &str, name: &str| -> Option<String> {
+        let own = |nid: &str| {
+            method_index
+                .get(&(nid.to_string(), name.to_string()))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let provided = |nid: &str| first_level(nid, &used_traits, &own);
+        let found = first_level(type_nid, &inherits_bases, &provided);
+        (found.len() == 1).then(|| found.into_iter().next().unwrap())
+    };
     // `php_type_table`: each file's receiver annotations (0.9.89).
     let mut tables: FxHashMap<String, &serde_json::Map<String, Value>> = FxHashMap::default();
     for r in per {
@@ -1966,16 +2011,23 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
             tables.insert(path.to_string(), table);
         }
     }
-    let mut seen: Seen = pairs(edges_ro, false);
+    // One edge per call site, not per pair (#5362).
+    let mut sites: BTreeSet<(String, String, String)> = edges_ro
+        .iter()
+        .map(|e| {
+            (
+                rs(e, "source").to_string(),
+                rs(e, "target").to_string(),
+                e.rec_get("source_location").map(string).unwrap_or_default(),
+            )
+        })
+        .collect();
     let mut parked = Vec::new();
     let mut added = vec![];
     for raw in raw_calls_of(per) {
+        // A remapped extension (`language.inc=php`) is PHP too.
         if !raw.rec_get("is_member_call").is_some_and(truthy)
-            || !raw
-                .rec_get("source_file")
-                .map(string)
-                .unwrap_or_default()
-                .ends_with(".php")
+            || family(rs(raw, "source_file")) != Some("php")
         {
             continue;
         }
@@ -2003,6 +2055,12 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
                 continue;
             };
             base[0].clone()
+        } else if lowered == "this" && !raw.rec_get("php_scoped").is_some_and(truthy) {
+            // `$this->m()`: the enclosing class, exact like `self::`.
+            let Some(owner) = enclosing.get(caller) else {
+                continue;
+            };
+            owner.clone()
         } else if !raw.rec_get("php_scoped").is_some_and(truthy) && !receiver.starts_with('$') {
             // An instance receiver (`$g->m()`, `$this->prop->m()`): typed by
             // the file's annotation table, never the call site, so INFERRED.
@@ -2054,14 +2112,16 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
             // A dynamic scope (`$var::m()`) has no declared type to bind.
             continue;
         };
-        let Some(method) = method_index
-            .get(&(type_nid, php_key(callee)))
-            .filter(|m| m.len() == 1)
-            .and_then(|m| m.iter().next())
-        else {
+        let Some(method) = declared_from(&type_nid, &php_key(callee)) else {
             continue;
         };
-        if method == caller || !seen.insert(caller, method) {
+        let method = &method;
+        let site = (
+            caller.to_string(),
+            method.clone(),
+            raw.rec_get("source_location").map(string).unwrap_or_default(),
+        );
+        if method == caller || !sites.insert(site) {
             continue;
         }
         // A table-typed receiver is the INFERRED rung (0.85); a source-named
@@ -2069,7 +2129,7 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
         added.push(json!({"source":caller,"target":method,"relation":"calls","context":"call","confidence":if inferred {"INFERRED"} else {"EXTRACTED"},"confidence_score":if inferred {0.85} else {1.0},"source_file":rs(raw,"source_file"),"source_location":raw.rec_get("source_location").cloned().unwrap_or(Value::Null),"weight":1.0}));
     }
     drop(node_by_id);
-    drop(seen);
+    drop(sites);
     drop(contained);
     append(edges, added);
     apply_parks(nodes, parked, "php");

@@ -300,12 +300,23 @@ pub fn merge_decl_def_classes(nodes: &mut Vec<Value>, edges: &mut Vec<Value>) {
     });
     let mut seen = BTreeSet::new();
     edges.retain(|e| {
+        // A repeat call site is not a merge twin: kept for the build's
+        // `also_seen` (Graphify 0.9.115, #5362).
+        let site = if s(e, "relation") == "calls" {
+            (
+                e.get("source_file").cloned().unwrap_or(Value::Null).to_string(),
+                e.get("source_location").cloned().unwrap_or(Value::Null).to_string(),
+            )
+        } else {
+            (String::new(), String::new())
+        };
         s(e, "source") != s(e, "target")
             && seen.insert((
                 s(e, "source").to_string(),
                 s(e, "target").to_string(),
                 s(e, "relation").to_string(),
                 e.get("context").cloned().unwrap_or(Value::Null).to_string(),
+                site,
             ))
     });
 }

@@ -209,3 +209,46 @@ fn csharp_static_property_receiver_uses_the_declared_property_type() {
     assert!(has_call(&r, &run, &find_id(&r, ".Click()", "other")));
     assert!(!has_call(&r, &run, &find_id(&r, ".Click()", "audio")));
 }
+
+// --- PHP member calls through inherited and trait methods (#5362) ---------
+
+#[test]
+fn php_member_calls_reach_inherited_and_trait_methods() {
+    let r = csharp(&[
+        (
+            "Base.php",
+            "<?php\nclass Base {\n    public function save() {}\n    public function log() {}\n}\n",
+        ),
+        (
+            "Loud.php",
+            "<?php\ntrait Loud {\n    public function log() {}\n}\n",
+        ),
+        (
+            "Child.php",
+            "<?php\nclass Child extends Base {\n    use Loud;\n    public function run() {\n        $this->save();\n        self::log();\n    }\n}\n",
+        ),
+    ]);
+    let run = find_id(&r, ".run()", "child");
+    let base_save = find_id(&r, ".save()", "base");
+    assert!(has_call(&r, &run, &base_save), "inherited method");
+    // The used trait's `log` outranks the inherited one.
+    assert!(has_call(&r, &run, &find_id(&r, ".log()", "loud")), "trait method");
+    assert!(!has_call(&r, &run, &find_id(&r, ".log()", "base")));
+}
+
+#[test]
+fn php_repeat_call_sites_each_keep_an_edge() {
+    let r = csharp(&[(
+        "Svc.php",
+        "<?php\nclass Svc {\n    public function a() {}\n    public function b() {\n        $this->a();\n        $this->a();\n    }\n}\n",
+    )]);
+    let (b, a) = (find_id(&r, ".b()", "svc"), find_id(&r, ".a()", "svc"));
+    let lines = r["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["relation"] == "calls" && e["source"] == b.as_str() && e["target"] == a.as_str())
+        .map(|e| e["source_location"].as_str().unwrap_or("").to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+}

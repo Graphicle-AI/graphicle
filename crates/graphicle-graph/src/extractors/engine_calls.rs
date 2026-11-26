@@ -1501,7 +1501,11 @@ impl<'a, 't> Engine<'a, 't> {
                         })
                     });
                     if let Some(target) = target.as_ref().filter(|_| !external) {
-                        if self.seen_calls.insert((caller.into(), target.clone())) {
+                        // PHP keeps every call site, not one per pair: the
+                        // build folds repeats into `also_seen` (Graphify
+                        // 0.9.115, #5362).
+                        let new_pair = self.seen_calls.insert((caller.into(), target.clone()));
+                        if new_pair || self.is("php") {
                             self.edge(
                                 caller,
                                 target,
