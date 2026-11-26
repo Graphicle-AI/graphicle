@@ -551,6 +551,11 @@ struct Extractor<'source, 'tree> {
     declared_types: HashMap<String, HashSet<String>>,
     /// The bare type name each `impl` block names, by its start byte.
     impl_bare: HashMap<usize, String>,
+    /// The id an impl member's name folds to inside its type's member set
+    /// (`make_id(file::Type, name)`) -> every spelling folding there, and the
+    /// type of the impl body being walked (Graphify 0.9.115).
+    impl_member_names: HashMap<String, HashSet<String>>,
+    impl_pre: Option<String>,
     /// Where each imported name comes from: `crate`, or the first segment of
     /// the `use` path (Graphify 0.9.96, #4699). A sourceless stub of such a
     /// name carries it, so the corpus rewire can scope the binding.
@@ -686,6 +691,23 @@ impl<'tree> Extractor<'_, 'tree> {
             "return_type",
         );
     }
+    /// `impl_member_nid` (Graphify 0.9.115): a method, const or static of an
+    /// impl block whose name folds to a sibling's id (`fn foo` / `fn _foo`)
+    /// is salted, every colliding spelling alike.
+    fn impl_member_id(&self, parent: &str, name: &str) -> String {
+        let id = make_id([parent, name]);
+        let Some(pre) = self.impl_pre.as_deref() else {
+            return id;
+        };
+        match self.impl_member_names.get(&make_id([pre, name])) {
+            Some(names) if names.len() >= 2 && names.contains(name) => {
+                use sha1::Digest;
+                let salt = format!("{:x}", sha1::Sha1::digest(name.as_bytes()));
+                make_id([id.as_str(), &salt[..6]])
+            }
+            _ => id,
+        }
+    }
     fn walk(
         &mut self,
         node: Node<'tree>,
@@ -699,7 +721,7 @@ impl<'tree> Extractor<'_, 'tree> {
                 if let Some(name) = node.child_by_field_name("name") {
                     let name = read_text(name, self.source);
                     let id = if let Some(parent) = parent.filter(|s| !s.is_empty()) {
-                        let id = make_id([parent, name.as_str()]);
+                        let id = self.impl_member_id(parent, &name);
                         self.node(&id, &format!(".{name}()"), line);
                         self.edge(parent, &id, "method", line, None);
                         if node.kind() == "function_item"
@@ -884,7 +906,7 @@ impl<'tree> Extractor<'_, 'tree> {
                         return;
                     }
                     let id = if let Some(parent) = parent.filter(|s| !s.is_empty()) {
-                        let id = make_id([parent, name.as_str()]);
+                        let id = self.impl_member_id(parent, &name);
                         self.node(&id, &format!(".{name}"), line);
                         self.edge(parent, &id, "contains", line, None);
                         id
@@ -900,6 +922,7 @@ impl<'tree> Extractor<'_, 'tree> {
                 return;
             }
             "impl_item" => {
+                let mut impl_pre = None;
                 let mut id = None;
                 let mut typ: Option<String> = None;
                 let mut key = None;
@@ -910,9 +933,11 @@ impl<'tree> Extractor<'_, 'tree> {
                         .get(&node.start_byte())
                         .cloned()
                         .unwrap_or_else(|| name.clone());
-                    let nid = self.file_item(make_id([self.stem.as_str(), name.as_str()]), &bare);
+                    let pre = make_id([self.stem.as_str(), name.as_str()]);
+                    let nid = self.file_item(pre.clone(), &bare);
                     self.node(&nid, &name, line);
                     id = Some(nid);
+                    impl_pre = Some(pre);
                     key = simple_generic_impl_key(node, self.source);
                     typ = Some(trim(name.split('<').next().unwrap_or("")).into());
                 }
@@ -957,9 +982,11 @@ impl<'tree> Extractor<'_, 'tree> {
                             }
                         }
                     }
+                    let outer = std::mem::replace(&mut self.impl_pre, impl_pre);
                     for n in children(body) {
                         self.walk(n, id.as_deref(), typ.as_deref(), key.as_deref());
                     }
+                    self.impl_pre = outer;
                 }
                 return;
             }
@@ -1257,6 +1284,7 @@ fn scan_type_items(
     items: &mut HashMap<String, HashSet<(bool, String)>>,
     declared: &mut HashMap<String, HashSet<String>>,
     impl_bare: &mut HashMap<usize, String>,
+    impl_members: &mut HashMap<String, HashSet<String>>,
 ) {
     let kind = node.kind();
     if matches!(
@@ -1299,10 +1327,29 @@ fn scan_type_items(
                 .map(|(name, _)| name)
                 .unwrap_or_else(|| type_name.clone());
             impl_bare.insert(node.start_byte(), bare.clone());
-            items
-                .entry(make_id([stem, type_name.as_str()]))
-                .or_default()
-                .insert((true, bare));
+            let pre = make_id([stem, type_name.as_str()]);
+            items.entry(pre.clone()).or_default().insert((true, bare));
+            // Each member grouped by the id its name folds to within the
+            // type, so `foo` / `_foo` of one type collide (Graphify 0.9.115).
+            for child in node.child_by_field_name("body").into_iter().flat_map(children) {
+                if !matches!(
+                    child.kind(),
+                    "function_item" | "function_signature_item" | "static_item" | "const_item"
+                ) {
+                    continue;
+                }
+                let Some(member) = child.child_by_field_name("name") else {
+                    continue;
+                };
+                let member = read_text(member, source);
+                if member.is_empty() || member == "_" {
+                    continue;
+                }
+                impl_members
+                    .entry(make_id([pre.as_str(), member.as_str()]))
+                    .or_default()
+                    .insert(member);
+            }
         }
         return;
     }
@@ -1310,7 +1357,7 @@ fn scan_type_items(
         return;
     }
     for child in children(node) {
-        scan_type_items(child, source, stem, items, declared, impl_bare);
+        scan_type_items(child, source, stem, items, declared, impl_bare, impl_members);
     }
 }
 pub fn extract_rust(path: &Path) -> Value {
@@ -1351,6 +1398,8 @@ pub fn extract_rust(path: &Path) -> Value {
         file_items: HashMap::new(),
         declared_types: HashMap::new(),
         impl_bare: HashMap::new(),
+        impl_member_names: HashMap::new(),
+        impl_pre: None,
         use_roots: HashMap::new(),
         decl: crate::ids::DeclIdRegistry::new([file.as_str()]),
         inline_mods: HashSet::new(),
@@ -1371,6 +1420,7 @@ pub fn extract_rust(path: &Path) -> Value {
     let mut items: HashMap<String, HashSet<(bool, String)>> = HashMap::new();
     let mut declared: HashMap<String, HashSet<String>> = HashMap::new();
     let mut impl_bare = HashMap::new();
+    let mut impl_members = HashMap::new();
     scan_type_items(
         tree.root_node(),
         &source,
@@ -1378,7 +1428,9 @@ pub fn extract_rust(path: &Path) -> Value {
         &mut items,
         &mut declared,
         &mut impl_bare,
+        &mut impl_members,
     );
+    ex.impl_member_names = impl_members;
     // A declared type is matched by its exact name, unless a non-type item has
     // that exact name (`struct Foo {}` beside `fn Foo()`, which share a node):
     // then a forward reference keeps its sourceless stub (0.9.92, #4468).

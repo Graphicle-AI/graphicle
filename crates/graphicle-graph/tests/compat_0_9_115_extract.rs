@@ -91,3 +91,40 @@ fn paths_outside_the_scanned_tree_are_not_followed() {
     assert!(linked(&result, &project.join("lib.sh")), "{result}");
     assert!(linked(&result, &project.join("tool.py")), "{result}");
 }
+
+/// Graphify 0.9.115: members of one impl type whose names fold to one id
+/// (`foo` / `_foo`, `e` / `E`) each get their own node, and each keeps its
+/// own calls.
+#[test]
+fn rust_colliding_impl_members_get_their_own_nodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("lib.rs");
+    std::fs::write(
+        &path,
+        "pub struct S;\nfn a() {}\nfn b() {}\nimpl S {\n    pub fn foo(&self) { a(); }\n    fn _foo(&self) { b(); }\n    const E: u8 = 1;\n    const e: u8 = 2;\n}\n",
+    )
+    .unwrap();
+    let r = graphicle::extractors::rust::extract_rust(&path);
+    let nodes = r["nodes"].as_array().unwrap();
+    let id = |label: &str| {
+        let found = nodes
+            .iter()
+            .filter(|n| n["label"] == label)
+            .map(|n| n["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(found.len(), 1, "{label}: {nodes:?}");
+        found[0].clone()
+    };
+    assert_ne!(id(".foo()"), id("._foo()"));
+    assert_ne!(id(".E"), id(".e"));
+    let calls = r["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["relation"] == "calls")
+        .map(|e| (e["source"].as_str().unwrap().to_string(), e["target"].as_str().unwrap().to_string()))
+        .collect::<Vec<_>>();
+    assert!(calls.contains(&(id(".foo()"), id("a()"))), "{calls:?}");
+    assert!(calls.contains(&(id("._foo()"), id("b()"))), "{calls:?}");
+}
