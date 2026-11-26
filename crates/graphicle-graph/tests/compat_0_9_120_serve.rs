@@ -86,3 +86,26 @@ fn exporters_make_the_destination_folder_and_take_null_labels() {
     graphicle::export::to_graphml(&g, &Vec::new(), &graphml).unwrap();
     assert!(graphml.is_file());
 }
+
+/// Graphify 0.9.112 (66a6e8df): a heading at a `_doc` id is no semantic
+/// twin of the page, and a folded page keeps its structural metadata.
+#[test]
+fn doc_twin_fold_keeps_structure() {
+    let extraction = json!({
+        "nodes": [
+            {"id": "notes", "label": "notes.md", "file_type": "document", "source_file": "notes.md", "node_kind": "page", "_origin": "ast"},
+            {"id": "notes_doc", "label": "Notes", "file_type": "document", "source_file": "notes.md", "_origin": "semantic"},
+            {"id": "intro", "label": "Intro", "file_type": "document", "source_file": "notes.md", "node_kind": "heading"},
+            {"id": "intro_doc", "label": "Intro doc", "file_type": "document", "source_file": "notes.md"},
+        ],
+        "edges": [],
+    });
+    let mut d = graphicle::build::Diagnostics::default();
+    let g = graphicle::build::build_from_json(&mut extraction.clone(), false, None, &mut d).unwrap();
+    assert!(g.node_index(&json!("notes")).is_none());
+    let doc = g.node_index(&json!("notes_doc")).unwrap();
+    assert_eq!(g.nodes()[doc].attributes.get("node_kind"), Some(&json!("page")));
+    assert_eq!(g.nodes()[doc].attributes.get("_origin"), Some(&json!("semantic")));
+    // A heading is never folded into a `_doc` twin.
+    assert!(g.node_index(&json!("intro")).is_some());
+}

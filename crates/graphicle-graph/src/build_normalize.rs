@@ -971,10 +971,18 @@ pub fn doc_twin_remap(nodes: &[Value]) -> BTreeMap<String, String> {
         let Some(bare) = by_id.get(bare_id) else {
             continue;
         };
+        // The bare record must be a page or file node; an AST record or a
+        // heading at the `_doc` id is never a semantic twin (Graphify
+        // 0.9.112, 66a6e8df).
         if truthy(&node["source_file"])
             && bare["source_file"] == node["source_file"]
             && node["file_type"] == "document"
             && bare["file_type"] == "document"
+            && node["node_kind"] != "heading"
+            && node["_origin"] != "ast"
+            && bare["node_kind"] != "heading"
+            && (bare["node_kind"] == "page"
+                || crate::build_labels::is_file_node_label(&bare["label"], &node["source_file"]))
         {
             remap.insert(bare_id.into(), nid.clone());
         }

@@ -1292,6 +1292,35 @@ fn build_core<R: Record, E: EdgeItem<Record = R>>(
             .map(Vec::as_slice)
             .unwrap_or(&[]),
     );
+    // The semantic twin keeps the structural metadata of the record it
+    // replaces, but its own id, label, location and tier (Graphify 0.9.112).
+    if !twins.is_empty()
+        && let Some(nodes) = extraction["nodes"].as_array_mut()
+    {
+        let bare = nodes
+            .iter()
+            .filter(|n| twins.contains_key(&python_compat::string(&n["id"])))
+            .map(|n| (python_compat::string(&n["id"]), n.clone()))
+            .collect::<BTreeMap<_, _>>();
+        for node in nodes.iter_mut() {
+            let id = python_compat::string(&node["id"]);
+            let Some(source) = twins
+                .iter()
+                .find(|(_, doc)| **doc == id)
+                .and_then(|(bare_id, _)| bare.get(bare_id))
+            else {
+                continue;
+            };
+            let (Some(target), Some(source)) = (node.as_object_mut(), source.as_object()) else {
+                continue;
+            };
+            for (key, value) in source {
+                if !["id", "label", "source_location", "_origin"].contains(&key.as_str()) {
+                    target.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+        }
+    }
     remap_extraction(extraction, edges, &twins, true);
     drop(profiled);
     let profiled = crate::profile::span("build.core.add_nodes");
