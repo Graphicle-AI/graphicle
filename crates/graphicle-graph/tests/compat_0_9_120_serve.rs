@@ -1,0 +1,71 @@
+// Adapted from Graphify 0.9.120, Apache-2.0; see NOTICE.md.
+// Upstream: tests/test_serve_affected.py, tests/test_cluster.py,
+// tests/test_export.py, tests/test_python_local_imports.py
+//! Changes ported from Graphify 0.9.120: the MCP `affected` tool and
+//! `seeds` on `query_graph` (#5254), cohesion bounded to [0, 1], exporters
+//! falling back to the node id for a null label, and function-local Python
+//! imports (#5421).
+use serde_json::{Value, json};
+
+#[test]
+fn mcp_lists_the_affected_tool_and_query_seeds() {
+    let tools = graphicle::serve::tools_list();
+    let tools = tools.as_array().unwrap();
+    let affected = tools.iter().find(|t| t["name"] == "affected").unwrap();
+    assert_eq!(affected["inputSchema"]["required"], json!(["target"]));
+    let query = tools.iter().find(|t| t["name"] == "query_graph").unwrap();
+    assert_eq!(query["inputSchema"]["properties"]["seeds"]["type"], "array");
+}
+
+#[test]
+fn cohesion_stays_within_one_on_multigraphs() {
+    let data = json!({"directed": true, "multigraph": true, "graph": {},
+        "nodes": [{"id": "a"}, {"id": "b"}],
+        "links": [
+            {"source": "a", "target": "b", "relation": "calls"},
+            {"source": "b", "target": "a", "relation": "calls"},
+            {"source": "a", "target": "b", "relation": "uses"},
+        ]});
+    let g = graphicle::paths::load_node_link_graph(&data).unwrap();
+    let score = graphicle::cluster::cohesion_score(&g, &[json!("a"), json!("b")]);
+    assert!((score - 1.0).abs() < 1e-9, "{score}");
+}
+
+#[test]
+fn python_local_import_shadows_a_same_file_twin() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("app.py");
+    std::fs::write(
+        &path,
+        "def main():\n    return 1\n\ndef caller():\n    from external_pkg import main\n    return main()\n\ndef other():\n    return main()\n",
+    )
+    .unwrap();
+    let r = graphicle::api::extract(
+        &[path],
+        &graphicle::api::ExtractOptions {
+            root: Some(root.clone()),
+            cache_root: Some(root.join("cache")),
+            parallel: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let nodes = r["nodes"].as_array().unwrap();
+    let id = |label: &str| {
+        nodes
+            .iter()
+            .find(|n| n["label"] == label)
+            .map(|n| n["id"].clone())
+            .unwrap_or(Value::Null)
+    };
+    let calls = |from: &str| {
+        r["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["relation"] == "calls" && e["source"] == id(from) && e["target"] == id("main()"))
+    };
+    assert!(!calls("caller()"), "{:?}", r["edges"]);
+    assert!(calls("other()"), "{:?}", r["edges"]);
+}

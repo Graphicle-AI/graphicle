@@ -398,7 +398,7 @@ fn query_loaded(
 /// beside it that names a folder wins (shared output); otherwise an exact,
 /// relative output-folder suffix without `..` is stripped
 /// (`<root>/.graphicle/graph.json`), else the file's own folder.
-fn graph_root_for(gp: &Path) -> std::path::PathBuf {
+pub(crate) fn graph_root_for(gp: &Path) -> std::path::PathBuf {
     let parent = gp.parent().unwrap_or(Path::new(""));
     if let Ok(bytes) = std::fs::read(parent.join(".graphicle_root"))
         && let Ok(text) = std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
@@ -737,9 +737,15 @@ pub fn serve(a: &Args, _out: &mut Output) -> Result<()> {
         .map_err(crate::Error::from)?;
     let mut options = options;
     options.port = listener.local_addr().map_err(crate::Error::from)?.port();
+    // An IPv6 bind host is bracketed in the printed URL (Graphify 0.9.120).
+    let display_host = if options.host.contains(':') {
+        format!("[{}]", options.host.trim_matches(['[', ']']))
+    } else {
+        options.host.clone()
+    };
     eprintln!(
         "Graphicle MCP listening on http://{}:{}{}",
-        options.host, options.port, options.path
+        display_host, options.port, options.path
     );
     let server = Arc::new(crate::serve_http::HttpServer::new(
         Arc::new(server(&p)),

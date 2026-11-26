@@ -401,6 +401,31 @@ pub fn call_graph_tool(
                 .flatten()
                 .map(string)
                 .collect::<Vec<_>>();
+            // Explicit start nodes, as `query --seed` (Graphify 0.9.120, #5254).
+            let seeds = match &args["seeds"] {
+                Value::Null => None,
+                Value::String(s) => Some(vec![s.clone()]),
+                Value::Array(items) => Some(
+                    items
+                        .iter()
+                        .map(|s| s.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                        .unwrap_or_default(),
+                ),
+                _ => Some(vec![]),
+            };
+            if seeds
+                .as_ref()
+                .is_some_and(|s| s.is_empty() || s.iter().any(|x| x.trim().is_empty()))
+                && !matches!(&args["seeds"], Value::Array(a) if a.is_empty())
+            {
+                return Ok(
+                    "error: seeds must be a list of non-empty strings (node id, label or file path)"
+                        .into(),
+                );
+            }
+            let seeds = seeds.filter(|s| !s.is_empty());
+            let root = path.map(crate::cli_commands::graph_root_for);
             let start = Instant::now();
             let output = query_text(
                 g,
@@ -412,14 +437,54 @@ pub fn call_graph_tool(
                     budget,
                     filters: &filters,
                     path: path.and_then(Path::to_str),
-                    seeds: None,
-                    seed_root: None,
+                    seeds: seeds.as_deref(),
+                    seed_root: seeds.as_ref().and(root.as_deref()),
                 },
             )?;
             crate::querylog::log_query(
                 &json!({"kind":"mcp_query","question":q,"corpus":path,"result":output,"duration_ms":start.elapsed().as_secs_f64()*1000.0,"extra":{"mode":mode,"depth":depth,"token_budget":budget}}),
             );
             Ok(output)
+        }
+        // Reverse traversal over MCP, as `affected` (Graphify 0.9.120, #5254).
+        "affected" => {
+            let Some(target) = args["target"].as_str().filter(|t| !t.trim().is_empty()) else {
+                return Ok("Provide a target (node id, label or file path).".into());
+            };
+            let depth = match &args["depth"] {
+                Value::Null => 2,
+                Value::Number(n) => match n.as_i64() {
+                    Some(d) => d,
+                    None => return Ok("error: depth must be an integer".into()),
+                },
+                Value::String(s) => match s.trim().parse::<i64>() {
+                    Ok(d) => d,
+                    Err(_) => return Ok("error: depth must be an integer".into()),
+                },
+                _ => return Ok("error: depth must be an integer".into()),
+            }
+            .clamp(1, 6);
+            let relations = match &args["relations"] {
+                Value::Null => None,
+                Value::String(s) => Some(vec![s.clone()]),
+                Value::Array(items) => match items
+                    .iter()
+                    .map(|r| r.as_str().map(str::to_string))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    Some(r) => Some(r),
+                    None => return Ok("error: relations must be a list of strings".into()),
+                },
+                _ => return Ok("error: relations must be a list of strings".into()),
+            };
+            let relations = relations.filter(|r| !r.is_empty()).unwrap_or_else(|| {
+                crate::affected::DEFAULT_AFFECTED_RELATIONS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            });
+            let root = path.map(crate::cli_commands::graph_root_for);
+            crate::affected::format_affected(g, target, &relations, depth, root.as_deref())
         }
         "get_node" => {
             // The query keeps its case: an exact spelling settles a tie

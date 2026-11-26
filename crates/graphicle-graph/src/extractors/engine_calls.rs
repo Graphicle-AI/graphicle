@@ -1375,8 +1375,15 @@ impl<'a, 't> Engine<'a, 't> {
                             name,
                         );
                     }
+                    // A function-local import shadows a same-named module
+                    // definition in its own body: neither the lexical walk
+                    // nor the file-wide fallback may name a target (Graphify
+                    // 0.9.120, #5421).
+                    let local_import_shadow = self.is("python")
+                        && !call.member
+                        && python_call_shadowed_by_local_import(n, name, self.source);
                     if !defer {
-                        if (self.is("python") || self.js()) && !call.member {
+                        if (self.is("python") || self.js()) && !call.member && !local_import_shadow {
                             let mut scope = Some(caller.to_string());
                             let mut seen = BTreeSet::new();
                             while let Some(s) = scope {
@@ -1403,7 +1410,7 @@ impl<'a, 't> Engine<'a, 't> {
                             }
                         });
                         if (self.is("python") || self.js()) && !call.member {
-                            if target.is_none() {
+                            if target.is_none() && !local_import_shadow {
                                 target = self.labels.get(name).cloned();
                             }
                             // A class-body call may name the class's own
@@ -1532,6 +1539,10 @@ impl<'a, 't> Engine<'a, 't> {
                         }
                     } else if (target.is_none() || external)
                         && !(self.is("python") && !call.member && locals.contains(name))
+                        // Shadowed by a local import with a same-named
+                        // definition here: dropped rather than left for the
+                        // cross-file pass to bind the twin (#5421).
+                        && !(local_import_shadow && self.labels.contains_key(name))
                     {
                         let mut raw = json!({"caller_nid":caller,"callee":name,"is_member_call":call.member,"source_file":self.path,"source_location":format!("L{}",n.start_position().row+1),"receiver":call.receiver});
                         if call.member
@@ -2673,6 +2684,66 @@ fn kotlin_receiver_type(call: Node<'_>, name: &str, source: &[u8], this_field: b
         node = n.parent();
     }
     None
+}
+/// `_python_import_bound_names`: the local names an import statement binds
+/// (`import x` -> `x`, `import x.y` -> `x`, an alias its alias; a wildcard
+/// none).
+fn python_import_bound_names(node: Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut names = vec![];
+    let mut past_import = false;
+    for item in children(node) {
+        if item.kind_name() == "import" {
+            past_import = true;
+            continue;
+        }
+        if !past_import {
+            continue;
+        }
+        if item.kind_name() == "aliased_import" {
+            if let Some(alias) = item.child_by_field_name("alias") {
+                names.push(read_text(alias, source));
+            }
+        } else if item.kind_name() == "dotted_name" {
+            names.push(read_text(item, source).split('.').next().unwrap_or("").to_string());
+        }
+    }
+    names
+}
+/// `_python_call_shadowed_by_local_import` (Graphify 0.9.120, #5421):
+/// whether the nearest enclosing function or class body imports `name`
+/// itself (not in a nested def, class or lambda). Reached through anything
+/// but that body (a default, a decorator), the call is left unshadowed.
+fn python_call_shadowed_by_local_import(node: Node<'_>, name: &str, source: &[u8]) -> bool {
+    let mut n = node;
+    while let Some(parent) = n.parent() {
+        if matches!(
+            parent.kind_name(),
+            "function_definition" | "class_definition"
+        ) {
+            let Some(body) = parent.child_by_field_name("body").filter(|b| *b == n) else {
+                return false;
+            };
+            let mut stack = children(body);
+            while let Some(child) = stack.pop() {
+                match child.kind_name() {
+                    "function_definition" | "class_definition" | "lambda" => {}
+                    "import_statement" | "import_from_statement" => {
+                        if python_import_bound_names(child, source)
+                            .iter()
+                            .any(|b| b == name)
+                        {
+                            return true;
+                        }
+                        stack.extend(children(child));
+                    }
+                    _ => stack.extend(children(child)),
+                }
+            }
+            return false;
+        }
+        n = parent;
+    }
+    false
 }
 /// `_swift_operand_tail` (Graphify 0.9.113): the operand a misplaced Swift
 /// call suffix applies to, through additive and multiplicative right-hand
