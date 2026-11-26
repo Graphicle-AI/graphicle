@@ -147,3 +147,26 @@ fn svelte_import_through_an_export_star_barrel() {
     });
     assert!(reached, "{:?}", r["edges"]);
 }
+
+/// Graphify 0.9.109: Swift `_flatMap` / `flatMap` of one type (with its
+/// extension) keep their own nodes; C# files are decoded before the parse
+/// (#5194).
+#[test]
+fn swift_method_twins_keep_their_own_nodes() {
+    let r = run(&[(
+        "Box.swift",
+        "class Box {\n    func flatMap() {}\n}\nextension Box {\n    func _flatMap() { flatMap() }\n}\n",
+    )]);
+    let ids = |label: &str| {
+        r["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["label"] == label)
+            .map(|n| n["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let (public, private) = (ids(".flatMap()"), ids("._flatMap()"));
+    assert_eq!((public.len(), private.len()), (1, 1), "{:?}", r["nodes"]);
+    assert_ne!(public, private);
+}

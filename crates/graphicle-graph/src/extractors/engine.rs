@@ -107,6 +107,9 @@ pub(crate) struct Engine<'a, 't> {
     /// Java static field types per class, in first-opened order
     /// (`java_static_field_types`, Graphify 0.9.108, #5149).
     pub java_static_fields: Vec<(String, Table)>,
+    /// Swift: method names under each type name in the file (Graphify
+    /// 0.9.109).
+    pub swift_methods_by_owner: Option<BTreeMap<String, BTreeSet<String>>>,
     /// Kotlin: this file's types by label, `(owner, method name)` -> method
     /// and how many callables share each name, built at the first member
     /// call (Graphify 0.9.114).
@@ -840,6 +843,14 @@ impl<'a, 't> Engine<'a, 't> {
             && matches!(n.kind_name(), "method" | "singleton_method")
         {
             id = self.ruby_member_nid(class, n, &sanitized);
+        } else if self.is("swift")
+            && let Some(class) = parent
+            && matches!(
+                n.kind_name(),
+                "function_declaration" | "protocol_function_declaration"
+            )
+        {
+            id = self.swift_member_nid(class, n, &sanitized);
         } else if self.is("scala")
             && let Some(class) = parent
             && matches!(
@@ -1286,6 +1297,91 @@ impl<'a, 't> Engine<'a, 't> {
             None,
         )
     }
+    /// `_swift_member_nid` (Graphify 0.9.109): a Swift method's id, salted
+    /// when a sibling collides (`_flatMap`/`flatMap`, `run`/`Run`). A type
+    /// and its same-file extensions share an id, so the methods of all of
+    /// them are grouped by the id their names get.
+    pub fn swift_member_nid(&mut self, class: &str, member: Node<'t>, name: &str) -> String {
+        const DECLS: [&str; 2] = ["class_declaration", "protocol_declaration"];
+        let plain = make_id([class, name]);
+        let decl_name = |decl: Node<'_>, source: &[u8]| {
+            decl.child_by_field_name("name")
+                .or_else(|| {
+                    children(decl).into_iter().find(|c| {
+                        matches!(
+                            c.kind_name(),
+                            "simple_identifier" | "type_identifier" | "user_type"
+                        )
+                    })
+                })
+                .map(|n| read_text(n, source))
+                .unwrap_or_default()
+        };
+        let mut owner = member.parent();
+        while let Some(o) = owner.filter(|o| !DECLS.contains(&o.kind_name())) {
+            owner = o.parent();
+        }
+        let Some(owner) = owner else {
+            return plain;
+        };
+        let owner_name = decl_name(owner, self.source);
+        if self.swift_methods_by_owner.is_none() {
+            let mut root = owner;
+            while let Some(p) = root.parent() {
+                root = p;
+            }
+            let mut by_owner: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut stack = vec![(root, None::<Node<'_>>)];
+            while let Some((n, decl)) = stack.pop() {
+                if matches!(
+                    n.kind_name(),
+                    "function_declaration" | "protocol_function_declaration"
+                ) {
+                    let text = n
+                        .child_by_field_name("name")
+                        .or_else(|| first_child(n, &["simple_identifier"]))
+                        .map(|x| read_text(x, self.source))
+                        .unwrap_or_default();
+                    if let Some(decl) = decl
+                        && !text.is_empty()
+                        && !crate::ids::normalize_id(&text).is_empty()
+                    {
+                        by_owner
+                            .entry(decl_name(decl, self.source))
+                            .or_default()
+                            .insert(text);
+                    }
+                    continue;
+                }
+                let decl = if DECLS.contains(&n.kind_name()) {
+                    Some(n)
+                } else {
+                    decl
+                };
+                stack.extend(children(n).into_iter().map(|c| (c, decl)));
+            }
+            self.swift_methods_by_owner = Some(by_owner);
+        }
+        let key = (format!("{class}\u{0}swift\u{0}{owner_name}"), 0, 0);
+        if !self.js_member_groups.contains_key(&key) {
+            let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for text in self
+                .swift_methods_by_owner
+                .as_ref()
+                .and_then(|m| m.get(&owner_name))
+                .into_iter()
+                .flatten()
+            {
+                names
+                    .entry(make_id([class, text.as_str()]))
+                    .or_default()
+                    .insert(text.clone());
+            }
+            names.retain(|_, names| names.len() >= 2);
+            self.js_member_groups.insert(key.clone(), names);
+        }
+        underscore_salted_nid(&plain, name, &self.js_member_groups[&key], &['_'])
+    }
     pub fn nested(&mut self, n: Node<'t>, parent: &str) {
         for c in children(n) {
             let target = if self.is("python") && c.kind_name() == "decorated_definition" {
@@ -1503,6 +1599,7 @@ pub fn extract_generic(path: &Path, config: &LanguageConfig, source: Option<&[u8
         field_order: vec![],
         java_static_fields: vec![],
         kotlin_tables: None,
+        swift_methods_by_owner: None,
         stem_id,
         stem_forward_refs: Table::new(),
         java_field_names: BTreeMap::new(),

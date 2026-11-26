@@ -2035,7 +2035,9 @@ pub fn extract_language(path: &Path, language: &str) -> Value {
     } else if language == "CSHARP" {
         // Upstream hands the raw bytes to the preprocessor blanking
         // (Graphify 0.9.103) and then to the verbatim-string repair (#3376).
-        if let Ok(s) = crate::extractors::parse_cache::read(path) {
+        // Decoded like every other read, so a Windows-1252 file with a
+        // directive is not parsed from raw bytes (Graphify 0.9.109, #5194).
+        if let Ok(s) = read_source_bytes(path, true) {
             let blanked = blank_csharp_preprocessor(&s[..]);
             source = normalize_csharp_verbatim_interpolation(blanked.as_deref().unwrap_or(&s[..]))
                 .or(blanked);
