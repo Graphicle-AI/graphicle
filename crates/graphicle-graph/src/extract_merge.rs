@@ -1106,7 +1106,7 @@ pub fn repoint_python_sys_path_imports<P: crate::extract::per_file::PerFile>(
             let mut current = file_dir.clone();
             loop {
                 let candidate = resolved(&current.join(entry));
-                if candidate.is_dir() && !dirs.contains(&candidate) {
+                if crate::inputs::is_dir(&candidate) && !dirs.contains(&candidate) {
                     dirs.push(candidate);
                 }
                 if current == root_path {
@@ -1118,7 +1118,7 @@ pub fn repoint_python_sys_path_imports<P: crate::extract::per_file::PerFile>(
                 }
             }
             let candidate = resolved(&root_path.join(entry));
-            if candidate.is_dir() && !dirs.contains(&candidate) {
+            if crate::inputs::is_dir(&candidate) && !dirs.contains(&candidate) {
                 dirs.push(candidate);
             }
         }
