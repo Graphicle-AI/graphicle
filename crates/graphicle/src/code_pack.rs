@@ -5033,13 +5033,29 @@ pub fn summary(pack: &Value) -> Value {
     summary
 }
 
-/// Whether a path a checkout's files name begins with two path separators
-/// (`\\host\share`, `//host/share`): on Windows a path on another machine,
-/// which Windows would authenticate to when it is opened
-/// (GHSA-g6c9-j4vm-mwq4). Such a pointer is not followed.
+/// Whether a path a checkout's files name is, on Windows, something other
+/// than a local drive: two path separators of either kind at the start
+/// (`\\host\share`, `//host/share`, `\\?\UNC\`, devices) or the NT prefix
+/// `\??\`, except a drive in those spellings (`\\?\C:\`). Windows would
+/// authenticate to another machine when such a path is opened
+/// (GHSA-g6c9-j4vm-mwq4), so the pointer is not followed. The same rule as
+/// the engine's `fsutil::is_unc_like`.
 fn names_another_host(path: &str) -> bool {
     let bytes = path.as_bytes();
-    bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/')
+    let sep = |b: u8| b == b'\\' || b == b'/';
+    if bytes.len() < 2 || !sep(bytes[0]) {
+        return false;
+    }
+    let nt = bytes.len() >= 4 && bytes[1] == b'?' && bytes[2] == b'?' && sep(bytes[3]);
+    if !nt && !sep(bytes[1]) {
+        return false;
+    }
+    let local_namespace = bytes.len() >= 4 && matches!(bytes[2], b'?' | b'.') && sep(bytes[3]);
+    if !nt && !local_namespace {
+        return true;
+    }
+    let rest = &bytes[4..];
+    !(rest.len() >= 2 && rest[0].is_ascii_alphabetic() && rest[1] == b':')
 }
 
 /// A git checkout's HEAD commit, read from its files.
@@ -6264,6 +6280,33 @@ mod tests {
         assert_eq!(git_head(&dir).as_deref(), Some(sha));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(git_head(&dir), None);
+    }
+
+    /// The spellings refused and kept, as the engine's `fsutil::is_unc_like`.
+    #[test]
+    fn remote_spellings() {
+        for remote in [
+            r"\\host\share",
+            "//host/share",
+            r"\/host\share",
+            r"/\host/share",
+            r"\\?\UNC\host\share",
+            r"\\.\pipe\x",
+            r"\??\UNC\host\share",
+        ] {
+            assert!(names_another_host(remote), "{remote}");
+        }
+        for local in [
+            r"\\?\C:\repo",
+            r"\\.\D:\x",
+            r"\??\C:\x",
+            r"C:\repo",
+            "/repo",
+            "repo",
+            "",
+        ] {
+            assert!(!names_another_host(local), "{local}");
+        }
     }
 
     /// A `.git` file, `commondir` or ref naming a UNC path, or a ref that is

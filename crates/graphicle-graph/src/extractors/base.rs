@@ -338,6 +338,7 @@ static WARNED_SOURCE_ENCODINGS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new
 /// ([`super::parse_cache::read`]), whose entries outlive a rewrite of the file while
 /// another extraction run in the process keeps the cache open.
 pub fn read_source_bytes(path: &Path, warn: bool) -> io::Result<Source> {
+    super::parse_cache::refuse_remote(path)?;
     let raw = std::fs::read(path)?;
     let (decoded, guessed) = match decode_source(&raw) {
         (Cow::Borrowed(_), guessed) => (None, guessed),

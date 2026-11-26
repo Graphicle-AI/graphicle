@@ -19,6 +19,14 @@ static PATHS: LazyLock<[Mutex<Paths>; SHARDS]> = LazyLock::new(|| {
     std::array::from_fn(|_| Mutex::new(LruCache::new(NonZeroUsize::new(65536 / SHARDS).unwrap())))
 });
 pub fn resolve_cached(path: &Path) -> io::Result<PathBuf> {
+    // A path on another machine that a scanned file names is not looked at
+    // (GHSA-g6c9-j4vm-mwq4); `resolve_missing_from` checks each step too.
+    if !fsutil::may_look_at(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "a path on another machine named by a scanned file is not looked at",
+        ));
+    }
     // Absolute paths are independent of the process's working directory. On
     // macOS, asking for it on every cache hit performs filesystem syscalls.
     // Relative paths still include the current directory in their identity.

@@ -92,6 +92,9 @@ pub fn parse_gitignore_line(raw: &str) -> String {
 /// empty or partial `.git`, such as one left in a home directory, is not a
 /// repository and must not become the ignore-walk ceiling. No git subprocess.
 pub fn is_valid_git_marker(dot_git: &Path) -> bool {
+    if fsutil::link_points_remote(dot_git) {
+        return false;
+    }
     if dot_git.is_dir() {
         return dot_git.join("HEAD").is_file()
             && dot_git.join("objects").is_dir()
@@ -115,7 +118,9 @@ pub fn find_vcs_root(start: &Path) -> Option<PathBuf> {
     loop {
         if detect_types::strings("_VCS_MARKERS").any(|m| {
             let marker = current.join(m);
-            if m == ".git" {
+            if fsutil::link_points_remote(&marker) {
+                false
+            } else if m == ".git" {
                 is_valid_git_marker(&marker)
             } else {
                 marker.exists()
@@ -139,8 +144,11 @@ pub fn git_dir_is_local(root: &Path) -> bool {
     let root = absolute_lexical(root);
     for folder in root.ancestors() {
         let dot_git = folder.join(".git");
+        if fsutil::link_points_remote(&dot_git) {
+            return false;
+        }
         if dot_git.is_dir() {
-            return true;
+            return git_dir_files_are_local(&dot_git);
         }
         if dot_git.is_file() {
             return git_file_is_local(folder, &dot_git);
@@ -165,9 +173,48 @@ fn git_file_is_local(root: &Path, dot_git: &Path) -> bool {
     } else {
         root.join(given)
     };
-    fs::read(gd.join("commondir"))
-        .map(|raw| !fsutil::is_unc_like(Path::new(String::from_utf8_lossy(&raw).trim())))
-        .unwrap_or(true)
+    !fsutil::link_points_remote(&gd) && git_dir_files_are_local(&gd)
+}
+/// Whether the files git reads from the git directory `gd` keep it local:
+/// no `commondir` or `objects/info/alternates` naming another machine, and no
+/// config (here or in the common directory) that includes another file or
+/// holds a value naming another machine. git follows all of them, and an
+/// archive or vendored checkout can ship any of them.
+fn git_dir_files_are_local(gd: &Path) -> bool {
+    let text = |path: PathBuf| {
+        fs::read(path)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default()
+    };
+    let remote = |value: &str| {
+        let value = value.trim().trim_matches('"').trim();
+        fsutil::remote_spelling(value.as_bytes())
+    };
+    let commondir = text(gd.join("commondir"));
+    if remote(&commondir) {
+        return false;
+    }
+    let common = match commondir.trim() {
+        "" => gd.to_path_buf(),
+        raw if Path::new(raw).is_absolute() => PathBuf::from(raw),
+        raw => gd.join(raw),
+    };
+    if fsutil::link_points_remote(&common) {
+        return false;
+    }
+    let alternates = text(common.join("objects/info/alternates"));
+    if alternates.lines().any(remote) {
+        return false;
+    }
+    [gd.join("config"), common.join("config"), gd.join("config.worktree")]
+        .into_iter()
+        .all(|path| {
+            text(path).lines().all(|line| {
+                let line = line.trim().to_ascii_lowercase();
+                let value = line.split_once('=').map(|(_, value)| value);
+                !line.starts_with("[include") && !value.is_some_and(remote)
+            })
+        })
 }
 pub fn absolute_lexical(path: &Path) -> PathBuf {
     let p = if path.is_absolute() {
@@ -366,7 +413,9 @@ pub fn git_global_excludes(vcs_root: &Path) -> Option<PathBuf> {
             .unwrap_or_else(|| home().join(".config"));
         base.join("git").join("ignore")
     };
-    path.is_file().then_some(path)
+    // A repository's own config can set core.excludesFile; one on another
+    // machine is not looked at (GHSA-g6c9-j4vm-mwq4).
+    (!fsutil::is_unc_like(&path) && path.is_file()).then_some(path)
 }
 pub fn load_ignore_file(
     root: &Path,
@@ -989,6 +1038,30 @@ mod tests {
             let (files, dirs) = git_tracked_path_keys(&checkout);
             assert!(files.is_empty() && dirs.is_empty(), "{gitdir}");
         }
+
+        // A `.git` folder whose config or pointers lead git elsewhere.
+        let plain = tmp.join("plain");
+        let git = plain.join(".git");
+        fs::create_dir_all(git.join("objects/info")).unwrap();
+        fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
+        assert!(git_dir_is_local(&plain));
+        for (file, text) in [
+            ("config", "[include]\n\tpath = local.inc\n"),
+            ("config", "[includeIf \"gitdir:x\"]\n\tpath = y\n"),
+            ("config", "[core]\n\texcludesFile = //graphicle-test.invalid/s/x\n"),
+            ("config", "[core]\n\texcludesFile = \"\\\\graphicle-test.invalid\\s\"\n"),
+            ("commondir", "//graphicle-test.invalid/s\n"),
+            ("objects/info/alternates", "//graphicle-test.invalid/s/objects\n"),
+        ] {
+            fs::write(git.join(file), text).unwrap();
+            assert!(!git_dir_is_local(&plain), "{file}: {text}");
+            assert!(!git_dir_is_local(&plain.join("sub")), "{file}: {text}");
+            fs::remove_file(git.join(file)).unwrap();
+            if file == "config" {
+                fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
+            }
+        }
+        assert!(git_dir_is_local(&plain));
     }
 }
 
