@@ -360,6 +360,10 @@ struct Patterns {
     body_event: Regex,
     body_from_not_table: Regex,
     go_line: Regex,
+    package: Regex,
+    plsql_block: Regex,
+    plsql_head_end: Regex,
+    plsql_call_spec: Regex,
 }
 static P: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     // Oracle's default DDL export writes `CREATE OR REPLACE [NON]EDITIONABLE
@@ -421,7 +425,106 @@ static P: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     )),
     // `_GO_LINE_RX` (0.9.94, #4651): a `GO [n]` batch separator alone on its line.
     go_line: compile_flags("(?m)", r"^[ \t]*(GO(?:[ \t]+\d+)?)[ \t\r]*;?[ \t\r]*$"),
+    // `_PACKAGE_RECOVERY_RX` (Graphify 0.9.110, #5168): `CREATE PACKAGE body
+    // IS` names a package called body.
+    package: compile(&format!(
+        r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?PACKAGE\s+(BODY\s+(?!(?:IS|AS)\b))?(?:IF\s+NOT\s+EXISTS\s+)?({IDENT})"
+    )),
+    // `_PLSQL_BLOCK_RX`: subprogram heads, block openers and ENDs. `END IF` /
+    // `END LOOP` close openers that are not tracked; `END CASE` is consumed
+    // whole. The lookarounds exclude `$END`, `rec.end`, `:new.end`, `"END"`.
+    plsql_block: compile(concat!(
+        r#"(?<![\w$#.:"])(?:(?:PROCEDURE|FUNCTION)\s+("(?:[^"\n]|"")+"|[\w$#]+)"#,
+        r#"|(BEGIN|CASE)|END(?:\s+(IF|LOOP)|\s+CASE)?)(?![\w$#"])"#
+    )),
+    plsql_head_end: compile(r"(?:;|(?<![\w$#.])(?:IS|AS)(?![\w$#]))"),
+    // `PROCEDURE p AS LANGUAGE JAVA NAME ...;` is a definition with no block.
+    plsql_call_spec: compile(r"^\s*(?:LANGUAGE|EXTERNAL)\b"),
 });
+/// `_package_members` (Graphify 0.9.110, #5168): `(name, offset, body span,
+/// is_definition)` for each subprogram declared at package level between
+/// `start` (the end of the package name) and `limit`. A member whose END is
+/// not found gets no span.
+type PackageMember = (String, usize, Option<(usize, usize)>, bool);
+fn package_members(masked: &str, start: usize, limit: usize) -> Result<Vec<PackageMember>> {
+    let text = &masked[..limit];
+    let Some(pkg_head) = P
+        .plsql_head_end
+        .find_from_pos(text, start)
+        .map_err(crate::Error::from)?
+    else {
+        return Ok(vec![]);
+    };
+    if pkg_head.as_str() == ";" {
+        return Ok(vec![]);
+    }
+    let mut members: Vec<PackageMember> = vec![];
+    // Per open block: true while in a declarative part.
+    let mut stack: Vec<bool> = vec![];
+    let mut open_member: Option<(usize, usize)> = None;
+    let mut in_init = false;
+    let mut pos = pkg_head.end();
+    while let Some(tok) = P
+        .plsql_block
+        .captures_from_pos(text, pos)
+        .map_err(crate::Error::from)?
+    {
+        let whole = tok.get(0).unwrap();
+        pos = whole.end().max(whole.start() + 1);
+        if let Some(name) = tok.get(1).filter(|g| !g.as_str().is_empty()) {
+            if stack.last() == Some(&false) {
+                continue;
+            }
+            let head = P
+                .plsql_head_end
+                .find_from_pos(text, whole.end())
+                .map_err(crate::Error::from)?;
+            let is_def = head.as_ref().is_some_and(|h| h.as_str() != ";");
+            if stack.is_empty() {
+                members.push((name.as_str().to_string(), whole.start(), None, is_def));
+            }
+            if let Some(head) = head.filter(|_| is_def)
+                && !P
+                    .plsql_call_spec
+                    .is_match(&text[head.end()..])
+                    .map_err(crate::Error::from)?
+            {
+                if stack.is_empty() {
+                    open_member = Some((members.len() - 1, head.end()));
+                }
+                stack.push(true);
+            }
+        } else if let Some(word) = tok.get(2).filter(|g| !g.as_str().is_empty()) {
+            let begin = word.as_str().eq_ignore_ascii_case("begin");
+            if begin && stack.last() == Some(&true) {
+                *stack.last_mut().unwrap() = false;
+            } else {
+                in_init = in_init || (stack.is_empty() && begin);
+                stack.push(false);
+            }
+        } else if tok.get(3).is_none_or(|g| g.as_str().is_empty()) {
+            if stack.is_empty() {
+                break;
+            }
+            stack.pop();
+            if stack.is_empty() && in_init {
+                break;
+            }
+            if stack.is_empty()
+                && let Some((index, body_start)) = open_member.take()
+            {
+                members[index].2 = Some((body_start, whole.start()));
+            }
+        }
+    }
+    Ok(members)
+}
+/// `_is_temp`: `#t` / `##t` / `@t`, a temp table or a table variable:
+/// session state, not a schema object (Graphify 0.9.110, #5146).
+fn is_temp(table: &str) -> bool {
+    let t = table.trim_start_matches('[');
+    t.starts_with('#') || t.starts_with('@')
+}
 /// Python's `str.isspace`.
 fn python_space(c: char) -> bool {
     c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
@@ -445,7 +548,10 @@ fn chars_before(text: &str, end: usize, count: usize) -> &str {
 /// Temp tables and variables never match the identifier atom; CTE names and
 /// keywords are dropped; the target of `UPDATE o ... FROM dbo.Orders o` is
 /// resolved through the alias (0.9.94, #4635).
-fn routine_body_refs(masked: &str) -> Result<Vec<(&'static str, String, usize)>> {
+///
+/// With `plsql` a bare `INTO` is not a write: PL/SQL's `SELECT`/`FETCH`/
+/// `RETURNING ... INTO` name a variable (Graphify 0.9.110, #5168).
+fn routine_body_refs(masked: &str, plsql: bool) -> Result<Vec<(&'static str, String, usize)>> {
     let mut non_tables: HashSet<String> = BODY_NON_TABLES.iter().map(|s| s.to_string()).collect();
     for c in captures(&P.cte, masked)? {
         non_tables.insert(norm_ident(&c[1]));
@@ -454,6 +560,9 @@ fn routine_body_refs(masked: &str) -> Result<Vec<(&'static str, String, usize)>>
     let mut writes: Vec<(usize, usize, String)> = vec![];
     for m in captures(&P.body_write, masked)? {
         let whole = m.get(0).unwrap();
+        if plsql && m[1].to_uppercase() == "INTO" {
+            continue;
+        }
         if m[1].to_uppercase() != "INTO"
             && P.body_event
                 .is_match(chars_before(masked, whole.start(), 30))
@@ -646,6 +755,12 @@ struct Extractor<'a> {
     tables: HashMap<String, String>,
     /// Function/procedure name → id, for trigger `executes` links (0.9.77).
     routines: HashMap<String, String>,
+    /// Walked routine id → 1-based line (`structured_routine_lines`,
+    /// Graphify 0.9.110 and 0.9.114): recovery drops a walked routine it
+    /// knows to be a misread.
+    routine_lines: HashMap<String, usize>,
+    /// Walked routines whose node holds an ERROR (Graphify 0.9.114, #5349).
+    error_routines: HashSet<String>,
 }
 impl Extractor<'_> {
     fn add_node(&mut self, id: &str, label: &str, line: usize) {
@@ -711,6 +826,15 @@ impl Extractor<'_> {
                 }
             };
             for (i, child) in all.iter().copied().enumerate() {
+                // `FROM #work` / `FROM @ids`: the grammar can split the `#`
+                // (or `@`) off into an ERROR node before the relation; a
+                // session object is no table (Graphify 0.9.110, #5146).
+                if child.kind() == "relation"
+                    && i > 0
+                    && matches!(read(all[i - 1], source).trim(), "#" | "##" | "@")
+                {
+                    continue;
+                }
                 if child.kind() != "relation" || failed_subquery(i) {
                     continue;
                 }
@@ -730,6 +854,9 @@ impl Extractor<'_> {
                 }
                 if let Some(table) = table.filter(|t| !t.is_empty()) {
                     let name = format!("{table}{}", link.unwrap_or_default());
+                    if is_temp(&name) {
+                        continue;
+                    }
                     if !active.contains(&norm_ident(&name)) {
                         let id = self.resolve(&name);
                         self.edge(caller, &id, "reads_from", child.start_position().row + 1);
@@ -740,6 +867,157 @@ impl Extractor<'_> {
         for child in children(node) {
             self.collect_from_refs(child, caller, &active);
         }
+    }
+    /// `_table_of`: `(table as written, alias)` of a `relation`, a bare
+    /// `from` or a naked object_reference, the three places this grammar
+    /// puts a table name. Only `relation` and `from` carry an alias.
+    fn table_of(&self, node: Node<'_>) -> (Option<String>, Option<String>) {
+        let src = self.source;
+        let has_siblings = matches!(node.kind(), "relation" | "from");
+        let obj = if has_siblings {
+            match children(node).find(|c| c.kind() == "object_reference") {
+                Some(obj) => obj,
+                None => {
+                    // `DELETE p FROM ...`: only the alias is named here.
+                    let alias = children(node)
+                        .find(|c| c.kind() == "identifier" && !read(*c, src).starts_with('@'))
+                        .map(|c| read(c, src));
+                    return (None, alias);
+                }
+            }
+        } else if node.kind() == "object_reference" {
+            node
+        } else {
+            return (None, None);
+        };
+        let name = read(obj, src);
+        let mut suffix = String::new();
+        let mut alias = None;
+        if has_siblings {
+            for c in children(node) {
+                if c == obj || c.kind() != "identifier" {
+                    continue;
+                }
+                let text = read(c, src);
+                if text.starts_with('@') {
+                    suffix = text; // a dblink suffix, part of the name
+                } else {
+                    alias = Some(text); // `dbo.Orders o`
+                }
+            }
+            // `UPDATE o SET ... FROM x o`: the relation is nothing but an
+            // alias, a single-part bare name.
+            if alias.is_none()
+                && !is_temp(&name)
+                && node.child_count() == 1
+                && obj.child_count() == 1
+                && obj.child(0).is_some_and(|c| c.kind() == "identifier")
+            {
+                return (None, Some(name));
+            }
+        }
+        if !suffix.is_empty() && name.starts_with('@') {
+            return (Some(name), alias);
+        }
+        (Some(format!("{name}{suffix}")), alias)
+    }
+    /// `_write_table`: the table a DELETE/UPDATE/INSERT/MERGE writes, as
+    /// written; a session object (`#t`, `@t`) is returned as such.
+    fn write_table(&self, node: Node<'_>) -> Option<String> {
+        let src = self.source;
+        if node.kind() == "insert" && !children(node).any(|c| c.kind() == "keyword_into") {
+            return None;
+        }
+        // `INSERT INTO ##shared` can split into an ERROR `##` followed by an
+        // object_reference `shared`: the marker is a sibling.
+        if let Some(first) =
+            children(node).find(|c| matches!(c.kind(), "object_reference" | "relation"))
+        {
+            let mut marker = first.prev_sibling();
+            while let Some(m) = marker.filter(|m| m.kind().starts_with("keyword_")) {
+                marker = m.prev_sibling();
+            }
+            if marker.is_some_and(|m| matches!(read(m, src).trim(), "#" | "##" | "@")) {
+                return Some(format!("#{}", read(first, src).trim()));
+            }
+        }
+        let target =
+            children(node).find(|c| matches!(c.kind(), "relation" | "object_reference" | "from"));
+        let (table, alias) = target.map_or((None, None), |t| self.table_of(t));
+        if table.is_some() {
+            return table;
+        }
+        let stmt = node.parent();
+        if target.is_none() {
+            // `DELETE FROM dbo.T`: the table is in the sibling FROM.
+            for clause in stmt.into_iter().flat_map(children).filter(|c| c.kind() == "from") {
+                for rel in children(clause) {
+                    if matches!(rel.kind(), "object_reference" | "relation") {
+                        return self.table_of(rel).0;
+                    }
+                }
+            }
+            return None;
+        }
+        // Only an alias was named (`UPDATE o SET ... FROM x o`): the table is
+        // the FROM relation that declares it, inside the write or beside it.
+        let stmt = stmt?;
+        let alias = alias?;
+        for scope in [node, stmt] {
+            for clause in children(scope).filter(|c| matches!(c.kind(), "from" | "join")) {
+                for rel in children(clause)
+                    .filter(|r| clause.kind() == "from" || r.kind() == "relation")
+                {
+                    if let (Some(table), Some(rel_alias)) = self.table_of(rel)
+                        && rel_alias.to_lowercase() == alias.to_lowercase()
+                    {
+                        return Some(table);
+                    }
+                }
+            }
+        }
+        None
+    }
+    /// `_walk_writes` (Graphify 0.9.110, #5146): `writes_to` for the writes
+    /// of a structurally parsed routine (DELETE/UPDATE/INSERT/MERGE and
+    /// `SELECT ... INTO`), which the masked-text scan never sees.
+    fn walk_writes(&mut self, node: Node<'_>, caller: &str) {
+        if matches!(node.kind(), "delete" | "update" | "insert" | "merge") {
+            if let Some(table) = self
+                .write_table(node)
+                .filter(|t| !t.is_empty() && !is_temp(t))
+            {
+                let target = self.resolve(&table);
+                self.edge(caller, &target, "writes_to", node.start_position().row + 1);
+            }
+        } else if node.kind() == "statement" {
+            // `SELECT ... INTO <table>`: the keyword and the target are
+            // siblings of `select`.
+            let all = children(node).collect::<Vec<_>>();
+            if let Some(i) = all.iter().position(|c| c.kind() == "keyword_into") {
+                if let Some(target) = all[i + 1..]
+                    .iter()
+                    .find(|c| c.kind() == "select_expression")
+                {
+                    let table = read(*target, self.source).trim().to_string();
+                    if !table.is_empty() && !is_temp(&table) {
+                        let id = self.resolve(&table);
+                        self.edge(caller, &id, "writes_to", all[i].start_position().row + 1);
+                    }
+                }
+            }
+        }
+        for child in children(node).collect::<Vec<_>>() {
+            self.walk_writes(child, caller);
+        }
+    }
+    /// Remove a node and every edge touching it (a misread the recovery
+    /// replaces).
+    fn drop_node(&mut self, id: &str) {
+        self.nodes.retain(|n| n["id"] != id);
+        self.edges.retain(|e| e["source"] != id && e["target"] != id);
+        self.routine_lines.remove(id);
+        self.seen.remove(id);
     }
     fn walk(&mut self, node: Node<'_>) -> Result<()> {
         let line = node.start_position().row + 1;
@@ -798,8 +1076,15 @@ impl Extractor<'_> {
                         self.tables.insert(norm_ident(&name), id.clone());
                     } else {
                         self.routines.insert(norm_ident(&name), id.clone());
+                        self.routine_lines.insert(id.clone(), line);
                     }
                     self.collect_from_refs(node, &id, &HashSet::new());
+                    if node.kind() != "create_view" {
+                        self.walk_writes(node, &id);
+                        if node.has_error() {
+                            self.error_routines.insert(id.clone());
+                        }
+                    }
                 }
             }
             "alter_table" => {
@@ -986,6 +1271,8 @@ pub fn extract_sql(path: &Path, content: Option<&[u8]>) -> Result<Value> {
         seen: HashSet::from([file_id]),
         tables: HashMap::new(),
         routines: HashMap::new(),
+        routine_lines: HashMap::new(),
+        error_routines: HashSet::new(),
     };
     extractor.collect_defined(root);
     let text = String::from_utf8_lossy(source);
@@ -1087,20 +1374,49 @@ pub fn extract_sql(path: &Path, content: Option<&[u8]>) -> Result<Value> {
     }
     if root.has_error() {
         let (masked, spans) = scan_sql(&text);
-        for c in captures(&P.routines, &masked)? {
+        let line_of = |pos: usize| masked[..pos].bytes().filter(|b| *b == b'\n').count() + 1;
+        let routine_matches = captures(&P.routines, &masked)?
+            .into_iter()
+            .filter(|c| {
+                let character = masked[..c.get(0).unwrap().start()].chars().count();
+                !spans.iter().any(|(s, e)| *s <= character && character < *e)
+            })
+            .collect::<Vec<_>>();
+        // Every routine the scan finds, by line: a walked routine on a
+        // CREATE's line is a misread only when no match there carries its id
+        // (Graphify 0.9.114, #5236).
+        let mut recovered_on_line: HashMap<usize, HashSet<String>> = HashMap::new();
+        for c in &routine_matches {
+            recovered_on_line
+                .entry(line_of(c.get(0).unwrap().start()))
+                .or_default()
+                .insert(make_id([extractor.stem.as_str(), &c[1]]));
+        }
+        for c in &routine_matches {
             let pos = c.get(0).unwrap().start();
-            let character = masked[..pos].chars().count();
-            if spans.iter().any(|(s, e)| *s <= character && character < *e) {
-                continue;
-            }
             let name = &c[1];
-            let line = masked[..pos].bytes().filter(|b| *b == b'\n').count() + 1;
+            let line = line_of(pos);
             let id = make_id([extractor.stem.as_str(), name]);
-            // A routine the tree already produced keeps its tree-based
-            // reads_from; scanning it too would double them.
+            // A T-SQL header can partially parse with a misread name; the
+            // walk then minted a second routine with its own copy of the
+            // edges (#5236): drop it and let this match own the node.
+            let mut dups = extractor
+                .routine_lines
+                .iter()
+                .filter(|(nid, ln)| **ln == line && !recovered_on_line[&line].contains(*nid))
+                .map(|(nid, _)| nid.clone())
+                .collect::<Vec<_>>();
+            dups.sort();
+            for dup in dups {
+                extractor.drop_node(&dup);
+                extractor.routines.retain(|_, v| *v != dup);
+            }
+            // A routine the tree parsed cleanly keeps its tree-based edges;
+            // one whose node holds an ERROR is scanned too, adding only the
+            // edges the walk missed (Graphify 0.9.114, #5349).
             let from_tree = extractor.seen.contains(&id);
             extractor.add_node(&id, &format!("{}()", clean_ident(name)), line);
-            if from_tree {
+            if from_tree && !extractor.error_routines.contains(&id) {
                 continue;
             }
             // The body, read as text (0.9.94, #4635): tree-sitter-sql has no
@@ -1111,8 +1427,20 @@ pub fn extract_sql(path: &Path, content: Option<&[u8]>) -> Result<Value> {
                 .find_from_pos(&masked, start)
                 .map_err(crate::Error::from)?
                 .map_or(masked.len(), |m| m.start());
-            let mut seen_refs = HashSet::new();
-            for (relation, table, offset) in routine_body_refs(&masked[start..end])? {
+            let mut seen_refs: HashSet<(&str, String)> = extractor
+                .edges
+                .iter()
+                .filter(|e| e["source"] == id.as_str())
+                .filter_map(|e| {
+                    let relation = match e["relation"].as_str()? {
+                        "reads_from" => "reads_from",
+                        "writes_to" => "writes_to",
+                        _ => return None,
+                    };
+                    Some((relation, e["target"].as_str()?.to_string()))
+                })
+                .collect();
+            for (relation, table, offset) in routine_body_refs(&masked[start..end], false)? {
                 let target = match extractor.tables.get(&norm_ident(&table)).cloned() {
                     Some(target) => target,
                     None => extractor.stub(&clean_ident(&table)),
@@ -1126,6 +1454,75 @@ pub fn extract_sql(path: &Path, content: Option<&[u8]>) -> Result<Value> {
                     .count()
                     + 1;
                 extractor.edge(&id, &target, relation, line);
+            }
+        }
+        // Oracle packages (Graphify 0.9.110, #5168): a CREATE PACKAGE [BODY]
+        // has no grammar production and its members carry no CREATE. One
+        // node per package-level subprogram, each scoped to its own END.
+        // Bodies before specs, so a member carries its definition's line.
+        let mut packages = captures(&P.package, &masked)?
+            .into_iter()
+            .filter(|c| {
+                let character = masked[..c.get(0).unwrap().start()].chars().count();
+                !spans.iter().any(|(s, e)| *s <= character && character < *e)
+            })
+            .collect::<Vec<_>>();
+        packages.sort_by_key(|c| c.get(1).is_none());
+        let mut member_refs: HashMap<String, HashSet<(&str, String)>> = HashMap::new();
+        for c in &packages {
+            let whole = c.get(0).unwrap();
+            let package = &c[2];
+            let package_id = make_id([extractor.stem.as_str(), package]);
+            let package_line = line_of(whole.start());
+            extractor.add_node(&package_id, &clean_ident(package), package_line);
+            let limit = P
+                .body_end
+                .find_from_pos(&masked, whole.end())
+                .map_err(crate::Error::from)?
+                .map_or(masked.len(), |m| m.start());
+            let limit_line = line_of(limit);
+            for (member, pos, span, is_def) in package_members(&masked, whole.end(), limit)? {
+                if c.get(1).is_some() && !is_def {
+                    continue;
+                }
+                let member_id =
+                    make_id([extractor.stem.as_str(), &format!("{package}.{member}")]);
+                // A member the walk read as a top-level routine (newer
+                // grammars) is a plain duplicate inside the package span.
+                let plain = make_id([extractor.stem.as_str(), member.as_str()]);
+                if plain != member_id
+                    && extractor
+                        .routine_lines
+                        .get(&plain)
+                        .is_some_and(|ln| package_line <= *ln && *ln <= limit_line)
+                {
+                    extractor.drop_node(&plain);
+                }
+                // Overloads share one node.
+                if extractor.seen.insert(member_id.clone()) {
+                    let member_line = line_of(pos);
+                    extractor.nodes.push(json!({"id": member_id, "label": format!("{}.{member}()", clean_ident(package)), "file_type": "code", "source_file": extractor.path, "source_location": format!("L{member_line}")}));
+                    extractor.edge(&package_id, &member_id, "contains", member_line);
+                }
+                let Some((body_start, body_end)) = span else {
+                    continue;
+                };
+                for (relation, table, offset) in
+                    routine_body_refs(&masked[body_start..body_end], true)?
+                {
+                    let target = match extractor.tables.get(&norm_ident(&table)).cloned() {
+                        Some(target) => target,
+                        None => extractor.stub(&clean_ident(&table)),
+                    };
+                    if !member_refs
+                        .entry(member_id.clone())
+                        .or_default()
+                        .insert((relation, target.clone()))
+                    {
+                        continue;
+                    }
+                    extractor.edge(&member_id, &target, relation, line_of(body_start + offset));
+                }
             }
         }
         // `_TRIGGER_RECOVERY_RX` (0.9.71): a trigger whose procedural body
