@@ -681,7 +681,9 @@ pub fn java_receiver_chain(node: Option<Node<'_>>, source: &[u8], depth: usize) 
                 Some(receiver) => java_receiver_chain(Some(receiver), source, depth + 1)?,
                 None => Value::Null,
             };
-            Some(json!(["call", read_text(name, source), inner]))
+            // The argument count tells overloads apart when the resolver types
+            // the next step from this call's return type (0.9.112, #5251).
+            Some(json!(["call", read_text(name, source), inner, java_argc(node)]))
         }
         _ => None,
     }
@@ -699,7 +701,9 @@ pub fn java_type_chain_leaf(
                 return Some(chain.clone());
             }
             let inner = java_type_chain_leaf(&chain[2], receiver_types)?;
-            Some(json!(["call", chain[1], inner]))
+            let mut out = vec![json!("call"), chain[1].clone(), inner];
+            out.extend(chain.as_array().into_iter().flatten().skip(3).cloned());
+            Some(Value::Array(out))
         }
         // `["field", f, owner]` is kept only when the owner is a class name
         // nothing in scope shadows (`AuditLog Service; Service.INSTANCE` is
@@ -1713,6 +1717,172 @@ pub fn csharp_signature_of(
         meta["variadic"] = json!(true);
     }
     (signature, meta)
+}
+/// `_java_erase_type` (Graphify 0.9.112, #5251): a Java type as written,
+/// minus generic arguments and whitespace (`List<String>` and
+/// `List<Integer>` are one signature, as in Java itself).
+pub fn java_erase_type(text: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for ch in text.chars() {
+        if ch == '<' {
+            depth += 1;
+        } else if ch == '>' {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && !ch.is_whitespace() {
+            out.push(ch);
+        }
+    }
+    out
+}
+/// `_java_type_var_bounds` (Graphify 0.9.112, #5251): each type variable in
+/// scope at a Java method -> its erased first bound (`Object` without one).
+/// The method's own variables and every enclosing type's count; an inner
+/// declaration shadows an outer one, and each scope's bounds resolve before
+/// an inner scope can shadow a name they use.
+pub fn java_type_var_bounds(node: Node<'_>, source: &[u8]) -> BTreeMap<String, String> {
+    let mut scopes = vec![];
+    let mut cur = Some(node);
+    while let Some(c) = cur {
+        if matches!(
+            c.kind_name(),
+            "class_declaration"
+                | "interface_declaration"
+                | "record_declaration"
+                | "enum_declaration"
+                | "method_declaration"
+                | "constructor_declaration"
+        ) {
+            scopes.push(c);
+        }
+        cur = c.parent();
+    }
+    let mut bounds: BTreeMap<String, String> = BTreeMap::new();
+    for owner in scopes.into_iter().rev() {
+        let Some(tparams) = children(owner)
+            .into_iter()
+            .find(|c| c.kind_name() == "type_parameters")
+        else {
+            continue;
+        };
+        let mut local: Vec<(String, String)> = vec![];
+        for tp in children(tparams) {
+            if tp.kind_name() != "type_parameter" {
+                continue;
+            }
+            let Some(name) = children(tp)
+                .into_iter()
+                .find(|c| c.kind_name() == "type_identifier")
+            else {
+                continue;
+            };
+            let first = children(tp)
+                .into_iter()
+                .find(|c| c.kind_name() == "type_bound")
+                .and_then(|b| named(b).into_iter().next());
+            let erased = first.map_or_else(
+                || "Object".to_string(),
+                |f| java_erase_type(&read_text(f, source)),
+            );
+            let erased = if erased.is_empty() {
+                "Object".to_string()
+            } else {
+                erased
+            };
+            let name = read_text(name, source);
+            match local.iter_mut().find(|(n, _)| *n == name) {
+                Some(entry) => entry.1 = erased,
+                None => local.push((name, erased)),
+            }
+        }
+        let lookup = |name: &str, bounds: &BTreeMap<String, String>| {
+            local
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, b)| b.clone())
+                .or_else(|| bounds.get(name).cloned())
+        };
+        let mut resolved = vec![];
+        for (name, bound) in &local {
+            let mut erased = bound.clone();
+            let mut seen = BTreeSet::from([name.clone()]);
+            while !seen.contains(&erased) {
+                let Some(next) = lookup(&erased, &bounds) else {
+                    break;
+                };
+                seen.insert(erased.clone());
+                erased = next;
+            }
+            resolved.push((name.clone(), erased));
+        }
+        bounds.extend(resolved);
+    }
+    bounds
+}
+/// `_java_erase_type_var`: `text` with a type variable (or an array of one)
+/// replaced by its bound.
+fn java_erase_type_var(text: &str, bounds: &BTreeMap<String, String>) -> String {
+    let base = text.trim_end_matches(['[', ']', '.']);
+    let suffix = &text[base.len()..];
+    format!(
+        "{}{suffix}",
+        bounds.get(base).map(String::as_str).unwrap_or(base)
+    )
+}
+/// `_java_method_signature` (Graphify 0.9.112, #5251): a Java method's erased
+/// parameter signature (`"String,int[]"`, type variables replaced by their
+/// bounds) and the argument counts it accepts (`arity`, plus `min_arity` and
+/// `variadic` for a `T...` parameter).
+pub fn java_method_signature(node: Node<'_>, source: &[u8]) -> (String, Value) {
+    let bounds = java_type_var_bounds(node, source);
+    let mut parts = vec![];
+    let mut arity = 0i64;
+    let mut variadic = false;
+    for c in node
+        .child_by_field_name("parameters")
+        .map(children)
+        .unwrap_or_default()
+    {
+        if c.kind_name() == "formal_parameter" {
+            let mut text = c
+                .child_by_field_name("type")
+                .map(|t| java_erase_type(&read_text(t, source)))
+                .unwrap_or_default();
+            if let Some(dims) = c.child_by_field_name("dimensions") {
+                text.extend(read_text(dims, source).split_whitespace());
+            }
+            parts.push(java_erase_type_var(&text, &bounds));
+            arity += 1;
+        } else if c.kind_name() == "spread_parameter" {
+            let text = named(c)
+                .into_iter()
+                .find(|x| !matches!(x.kind_name(), "modifiers" | "variable_declarator"))
+                .map(|t| java_erase_type(&read_text(t, source)))
+                .unwrap_or_default();
+            parts.push(format!("{}...", java_erase_type_var(&text, &bounds)));
+            arity += 1;
+            variadic = true;
+        }
+    }
+    let mut meta = json!({"arity": arity});
+    if variadic {
+        meta["variadic"] = json!(true);
+        meta["min_arity"] = json!(arity - 1);
+    }
+    (parts.join(","), meta)
+}
+/// `_java_argc`: the argument count of a Java `method_invocation`, `None`
+/// for anything else.
+pub fn java_argc(call: Node<'_>) -> Option<i64> {
+    if call.kind_name() != "method_invocation" {
+        return None;
+    }
+    Some(call.child_by_field_name("arguments").map_or(0, |args| {
+        named(args)
+            .into_iter()
+            .filter(|c| !matches!(c.kind_name(), "line_comment" | "block_comment"))
+            .count() as i64
+    }))
 }
 /// `_csharp_argc`: the argument count of a C# invocation, `None` for anything
 /// else (an object creation).

@@ -1336,7 +1336,8 @@ impl<'a, 't> Engine<'a, 't> {
                     // C#: the name found one overload; the argument count picks
                     // the one this call means, else the first declared
                     // (0.9.95, #4584).
-                    if self.is("c_sharp")
+                    // Java overloads pick theirs the same way (0.9.112, #5251).
+                    if (self.is("c_sharp") || self.is("java"))
                         && let Some(found) = target.clone()
                         && let Some(peers) = self.csharp_overloads.values().find(|group| {
                             group.len() > 1 && group.iter().any(|(_, id, _)| *id == found)
@@ -1344,7 +1345,11 @@ impl<'a, 't> Engine<'a, 't> {
                     {
                         let picked = csharp_pick_overload(
                             peers.iter().map(|(_, id, meta)| (id.as_str(), meta)),
-                            csharp_argc(n),
+                            if self.is("java") {
+                                java_argc(n)
+                            } else {
+                                csharp_argc(n)
+                            },
                         );
                         target = Some(picked.unwrap_or(peers[0].1.as_str()).to_string());
                     }
@@ -1489,6 +1494,9 @@ impl<'a, 't> Engine<'a, 't> {
                         }
                         if self.is("java") {
                             raw["lang"] = json!("java");
+                            if let Some(argc) = java_argc(n) {
+                                raw["arity"] = json!(argc);
+                            }
                             let receiver = call.receiver.as_deref().unwrap_or("");
                             if let Some(ty) = receivers.java.get(receiver).filter(|t| !t.is_empty())
                             {

@@ -57,14 +57,22 @@ pub fn park<R: Rec>(node: Option<&mut Value>, callee: &str, receiver: &str, lang
     let Some(calls) = calls.as_array_mut() else {
         return;
     };
+    // The argument count tells overloads of one name apart after the merge
+    // (Graphify 0.9.112, #5251); calls without one keep the old key.
+    let arity = raw.rec_get("arity").and_then(Value::as_i64);
     if calls.len() >= 64
-        || calls
-            .iter()
-            .any(|v| s(v, "callee") == callee && s(v, "receiver_type") == receiver)
+        || calls.iter().any(|v| {
+            s(v, "callee") == callee
+                && s(v, "receiver_type") == receiver
+                && v.get("arity").and_then(Value::as_i64) == arity
+        })
     {
         return;
     }
     let mut v = json!({"callee":callee,"receiver_type":receiver,"lang":lang});
+    if let Some(arity) = arity {
+        v["arity"] = json!(arity);
+    }
     if !rs(raw, "source_location").is_empty() {
         v["line"] = raw
             .rec_get("source_location")
@@ -1452,7 +1460,7 @@ pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
 struct JavaTables<'a> {
     enclosing: &'a BTreeMap<String, String>,
     jvm_bases: &'a dyn Fn(&str) -> Option<Vec<String>>,
-    method_on: &'a dyn Fn(&str, &str) -> Option<String>,
+    method_on: &'a dyn Fn(&str, &str, Option<i64>) -> Option<String>,
     returned: &'a dyn Fn(&str) -> Option<String>,
     type_named: &'a dyn Fn(&str, &str) -> Option<String>,
     static_field: &'a dyn Fn(&str, &str) -> Option<String>,
@@ -1479,7 +1487,10 @@ impl JavaTables<'_> {
                     self.chain_type(inner, caller, depth + 1)
                 }?;
                 let name = items.get(1).map(string).unwrap_or_default();
-                let method = (self.method_on)(&owner, &java_key(&name))?;
+                // The call's argument count, when the chain recorded one
+                // (0.9.112, #5251).
+                let argc = items.get(3).and_then(Value::as_i64);
+                let method = (self.method_on)(&owner, &java_key(&name), argc)?;
                 let ret = (self.returned)(&method)?;
                 (self.type_named)(&ret, &method)
             }
@@ -1542,6 +1553,44 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             .or_default()
             .insert(rs(e, "target").into());
     }
+    // `_one` (Graphify 0.9.112, #5251): the single method `hits` name. The
+    // overloads of one class are a node each; the call's argument count
+    // picks the one it fits, and when several fit or none does, the first
+    // declared stands for the name, as when overloads were one node.
+    // Methods of several classes stay ambiguous.
+    let one = |hits: &BTreeSet<String>, argc: Option<i64>| -> Option<String> {
+        if hits.len() == 1 {
+            return hits.iter().next().cloned();
+        }
+        let owners = hits.iter().map(|h| enclosing.get(h)).collect::<BTreeSet<_>>();
+        let argc = argc?;
+        if owners.len() != 1 {
+            return None;
+        }
+        let null = Value::Null;
+        let meta = |h: &str| node_by_id.get(h).map_or(&null, |n| &n["metadata"]);
+        let fits = hits
+            .iter()
+            .filter(|h| {
+                let meta = meta(h);
+                meta["arity"].as_i64().is_some_and(|arity| {
+                    meta["min_arity"].as_i64().unwrap_or(arity) <= argc
+                        && (argc <= arity || truthy(&meta["variadic"]))
+                })
+            })
+            .collect::<Vec<_>>();
+        if let [only] = fits.as_slice() {
+            return Some((*only).clone());
+        }
+        let line = |h: &str| {
+            let loc = node_by_id.get(h).map_or("", |n| s(n, "source_location"));
+            loc.get(1..)
+                .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|d| d.parse::<i64>().ok())
+                .unwrap_or(0)
+        };
+        hits.iter().min_by_key(|h| (line(h), (*h).clone())).cloned()
+    };
     let mut seen: Seen = pairs(edges_ro, false);
     let mut inherits_bases: Index = BTreeMap::new();
     let mut supertypes: Index = BTreeMap::new();
@@ -1569,7 +1618,7 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             .filter(|sf| !sf.is_empty())
             .map(family)
     };
-    let inherited_method = |class_nid: &str, callee_key: &str| -> Option<String> {
+    let inherited_method = |class_nid: &str, callee_key: &str, argc: Option<i64>| -> Option<String> {
         // Java's "class wins": the superclass chain first, whatever the
         // depth, then the interfaces level by level. The class itself was
         // searched in-file.
@@ -1598,7 +1647,7 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
                 .get(&(nid.clone(), callee_key.to_string()))
                 .filter(|d| !d.is_empty())
             {
-                return (declared.len() == 1).then(|| declared.iter().next().unwrap().clone());
+                return one(declared, argc);
             }
         }
         let next_level = |level: &[String], seen: &BTreeSet<String>| {
@@ -1631,7 +1680,7 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
                 );
             }
             if !hits.is_empty() {
-                return (hits.len() == 1).then(|| hits.into_iter().next().unwrap());
+                return one(&hits, argc);
             }
             level = next_level(&level, &seen);
         }
@@ -1654,7 +1703,7 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
     };
     // `_method_on_type_or_bases`: a nearer declaration hides the bases, and
     // anything ambiguous or unresolvable along the way resolves nothing.
-    let method_on_type_or_bases = |type_nid: &str, callee_key: &str| -> Option<String> {
+    let method_on_type_or_bases = |type_nid: &str, callee_key: &str, argc: Option<i64>| -> Option<String> {
         let mut hits = BTreeSet::new();
         let mut visited = BTreeSet::new();
         let mut frontier = vec![type_nid.to_string()];
@@ -1671,7 +1720,7 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             }
             frontier.extend(jvm_bases(&n)?);
         }
-        (hits.len() == 1).then(|| hits.into_iter().next().unwrap())
+        one(&hits, argc)
     };
     // A name declared more than once (a nested `Builder` in many classes) is
     // the one in the file that names it, or none.
@@ -1722,7 +1771,8 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             let Some(class_nid) = enclosing.get(caller).filter(|_| !callee.is_empty()) else {
                 continue;
             };
-            let Some(method) = inherited_method(class_nid, &java_key(callee)) else {
+            let argc = raw.rec_get("arity").and_then(Value::as_i64);
+            let Some(method) = inherited_method(class_nid, &java_key(callee), argc) else {
                 continue;
             };
             let owner_label = enclosing
@@ -1741,7 +1791,13 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
         if truthy(chain) && receiver.is_empty() && !callee.is_empty() && !caller.is_empty() {
             let type_nid = tables.chain_type(chain, caller, 0);
             if let Some(method) =
-                type_nid.and_then(|t| method_on_type_or_bases(&t, &java_key(callee)))
+                type_nid.and_then(|t| {
+                    method_on_type_or_bases(
+                        &t,
+                        &java_key(callee),
+                        raw.rec_get("arity").and_then(Value::as_i64),
+                    )
+                })
                 && method != caller
                 && seen.insert(caller, &method)
             {
@@ -1802,7 +1858,11 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             }
             defs[0].clone()
         };
-        let Some(method) = method_on_type_or_bases(&type_nid, &java_key(callee)) else {
+        let Some(method) = method_on_type_or_bases(
+            &type_nid,
+            &java_key(callee),
+            raw.rec_get("arity").and_then(Value::as_i64),
+        ) else {
             continue;
         };
         if method == caller || !seen.insert(caller, &method) {
@@ -3224,8 +3284,27 @@ pub fn kotlin_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
             .collect::<Vec<_>>();
         let mut distinct = FxHashSet::default();
         cs.retain(|id| distinct.insert(*id));
-        if cs.len() == 1 {
-            emit(&mut added, &mut seen, raw, cs[0], "calls", true);
+        // Overloads of a Java method are a node each (Graphify 0.9.112,
+        // #5251), and a Kotlin call carries no argument count to choose: the
+        // first declared stands for the name, INFERRED.
+        let overloaded = cs.len() > 1
+            && cs.iter().all(|id| {
+                by_id
+                    .get(id.as_str())
+                    .is_some_and(|n| n["metadata"]["arity"].is_i64())
+            });
+        if overloaded {
+            let line = |id: &str| {
+                let loc = by_id.get(id).map_or("", |n| s(n, "source_location"));
+                loc.get(1..)
+                    .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|d| d.parse::<i64>().ok())
+                    .unwrap_or(0)
+            };
+            cs.sort_by_key(|id| (line(id), (*id).clone()));
+        }
+        if cs.len() == 1 || overloaded {
+            emit(&mut added, &mut seen, raw, cs[0], "calls", !overloaded);
         }
     }
     drop((seen, by_id, types, methods));

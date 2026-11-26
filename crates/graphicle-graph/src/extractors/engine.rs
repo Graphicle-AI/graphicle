@@ -767,6 +767,22 @@ impl<'a, 't> Engine<'a, 't> {
             )
         {
             id = self.java_member_nid(class, n, &sanitized);
+            if n.kind_name() == "method_declaration" {
+                // Overloads shared one id and every later one vanished into
+                // the first (Graphify 0.9.112, #5251): as for C#, the first
+                // declaration keeps the plain id and each other signature is
+                // salted.
+                let (signature, mut meta) = java_method_signature(n, self.source);
+                let group = self.csharp_overloads.entry(id.clone()).or_default();
+                let plain = id.clone();
+                if !group.is_empty() && !group.iter().any(|(sig, _, _)| *sig == signature) {
+                    use sha1::Digest;
+                    let salt = format!("{:x}", sha1::Sha1::digest(signature.as_bytes()));
+                    id = make_id([id.as_str(), &salt[..6]]);
+                }
+                meta["signature"] = json!(signature);
+                overload = Some((plain, signature, meta));
+            }
         } else if self.is("kotlin")
             && let Some(class) = parent
             && n.kind_name() == "function_declaration"

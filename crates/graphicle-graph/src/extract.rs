@@ -2477,7 +2477,13 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         // An enum member or a field/property is never a C# call target, nor
         // what `new X()` constructs (#3815, #3888, #4245).
         let csharp_new = rc.rec_get("csharp_new").is_some_and(crate::build::truthy);
-        if rs(rc, "lang") == "csharp" && !csharp_new && cs.len() > 1 {
+        // Java overloads too (Graphify 0.9.112, #5251); a bare Kotlin call
+        // has no `lang` and no argument count but can reach a Java class's
+        // overloads, so the whole JVM family collapses them.
+        if (matches!(rs(rc, "lang"), "csharp" | "java") || merge::family(sf) == Some("jvm"))
+            && !csharp_new
+            && cs.len() > 1
+        {
             let (node_by_id, owner) = overload_index.get_or_insert_with(|| {
                 let node_by_id = nodes
                     .iter()
