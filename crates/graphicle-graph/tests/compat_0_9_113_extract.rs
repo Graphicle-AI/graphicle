@@ -276,7 +276,10 @@ fn tsconfig_local_extends_points_at_the_real_config() {
         ),
         (
             &[
-                ("tsconfig.base.json", "{\"compilerOptions\":{\"strict\":true}}"),
+                (
+                    "tsconfig.base.json",
+                    "{\"compilerOptions\":{\"strict\":true}}",
+                ),
                 ("tsconfig.json", "{\"extends\":\"./tsconfig.base\"}"),
             ],
             "tsconfig.json",
@@ -284,7 +287,10 @@ fn tsconfig_local_extends_points_at_the_real_config() {
         ),
         (
             &[
-                ("tsconfig.base.json", "{\"compilerOptions\":{\"strict\":true}}"),
+                (
+                    "tsconfig.base.json",
+                    "{\"compilerOptions\":{\"strict\":true}}",
+                ),
                 (
                     "pkg/tsconfig.json",
                     "{\"extends\":\"../tsconfig.base.json\"}",

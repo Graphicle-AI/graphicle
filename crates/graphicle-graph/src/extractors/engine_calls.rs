@@ -2054,6 +2054,14 @@ impl<'a, 't> Engine<'a, 't> {
                 .iter()
                 .filter_map(|n| Some((n["id"].as_str()?, n["label"].as_str().unwrap_or(""))))
                 .collect();
+            // An explicit interface implementation (`int IA.Get()`) is no
+            // unqualified call's target (Graphify 0.9.109, #5193).
+            let explicit: BTreeSet<&str> = self
+                .nodes
+                .iter()
+                .filter(|n| crate::build::truthy(&n["metadata"]["explicit_interface"]))
+                .filter_map(|n| n["id"].as_str())
+                .collect();
             for e in &self.edges {
                 let (Some(src), Some(tgt)) = (e["source"].as_str(), e["target"].as_str()) else {
                     continue;
@@ -2090,6 +2098,9 @@ impl<'a, 't> Engine<'a, 't> {
                     continue;
                 }
                 self.method_owner.insert(tgt.to_string(), src.to_string());
+                if explicit.contains(tgt) {
+                    continue;
+                }
                 let name = label_by_id
                     .get(tgt)
                     .copied()

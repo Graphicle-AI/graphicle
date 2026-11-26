@@ -129,7 +129,9 @@ const BODY: &str = "CREATE OR REPLACE PACKAGE BODY pkg_demo IS\n  PROCEDURE p IS
 const SPEC: &str = "CREATE OR REPLACE PACKAGE pkg_demo IS\n  PROCEDURE p;\n  FUNCTION f(x NUMBER) RETURN NUMBER;\nEND pkg_demo;\n/\n";
 
 /// Line by label, and every `(source, relation, target)` by label, sorted.
-fn package(src: &str) -> (BTreeMap<String, String>, Vec<(String, String, String)>) {
+type Triples = Vec<(String, String, String)>;
+
+fn package(src: &str) -> (BTreeMap<String, String>, Triples) {
     let r = extract("pkg.sql", src);
     let nodes = r["nodes"].as_array().unwrap();
     let label = |id: &Value| {
@@ -246,7 +248,8 @@ fn plpgsql(body: &str, returns: &str) -> BTreeMap<(String, String, String), usiz
 
 #[test]
 fn partly_parsed_plpgsql_body_keeps_reads_and_writes_once() {
-    let cases: [(&str, &str, &[(&str, &str)]); 10] = [
+    type Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+    let cases: [Case<'_>; 10] = [
         (
             "BEGIN\n  RETURN QUERY SELECT * FROM users WHERE id = uid;\nEND;",
             "SETOF users",
