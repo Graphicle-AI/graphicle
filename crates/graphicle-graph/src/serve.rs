@@ -425,6 +425,13 @@ pub fn call_graph_tool(
                 );
             }
             let seeds = seeds.filter(|s| !s.is_empty());
+            // `demote_docs` false for a docs-first corpus (Graphify 0.9.106,
+            // #5084).
+            let demote_docs = match &args["demote_docs"] {
+                Value::Bool(b) => *b,
+                Value::String(s) => !matches!(s.to_lowercase().as_str(), "false" | "0" | "no"),
+                _ => true,
+            };
             let root = path.map(crate::cli_commands::graph_root_for);
             let start = Instant::now();
             let output = query_text(
@@ -439,6 +446,7 @@ pub fn call_graph_tool(
                     path: path.and_then(Path::to_str),
                     seeds: seeds.as_deref(),
                     seed_root: seeds.as_ref().and(root.as_deref()),
+                    demote_docs,
                 },
             )?;
             crate::querylog::log_query(

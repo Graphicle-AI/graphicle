@@ -1390,6 +1390,7 @@ fn query_answer(path: &Path, question: &str, budget: i64) -> String {
             path: None,
             seeds: None,
             seed_root: None,
+            demote_docs: true,
         },
     )
     .unwrap()

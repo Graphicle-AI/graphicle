@@ -764,10 +764,17 @@ const QUERY_DOC_DIRS: [&str; 4] = ["doc", "docs", "example", "examples"];
 /// Tests, documents, configuration files and nodes with no source file count
 /// [`QUERY_DEMOTE_WEIGHT`], unless the question itself asks about tests (or
 /// docs); everything else counts 1. Only `query` applies it.
-pub fn query_path_weight<'a>(g: &'a Graph, terms: &[String]) -> impl Fn(usize) -> f64 + 'a {
+///
+/// `demote_docs` false keeps documents at full weight, for a docs-first
+/// corpus (Graphify 0.9.106, #5084); images count as documents (0.9.118).
+pub fn query_path_weight<'a>(
+    g: &'a Graph,
+    terms: &[String],
+    demote_docs: bool,
+) -> impl Fn(usize) -> f64 + 'a {
     let words: BTreeSet<String> = terms.iter().flat_map(|t| tokens(t)).collect();
     let keep_tests = QUERY_TEST_WORDS.iter().any(|w| words.contains(*w));
-    let keep_docs = QUERY_DOC_WORDS.iter().any(|w| words.contains(*w));
+    let keep_docs = !demote_docs || QUERY_DOC_WORDS.iter().any(|w| words.contains(*w));
     move |i: usize| {
         let attributes = &g.nodes[i].attributes;
         let path = attributes
@@ -790,7 +797,7 @@ pub fn query_path_weight<'a>(g: &'a Graph, terms: &[String]) -> impl Fn(usize) -
             && (path.is_empty()
                 || matches!(
                     attributes.get("file_type").and_then(Value::as_str),
-                    Some("document" | "paper")
+                    Some("document" | "paper" | "image")
                 )
                 || QUERY_DOC_SUFFIXES.iter().any(|s| last.ends_with(s))
                 || dirs.iter().any(|d| QUERY_DOC_DIRS.contains(d)))

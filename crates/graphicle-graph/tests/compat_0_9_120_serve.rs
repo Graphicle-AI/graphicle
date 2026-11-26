@@ -109,3 +109,17 @@ fn doc_twin_fold_keeps_structure() {
     // A heading is never folded into a `_doc` twin.
     assert!(g.node_index(&json!("intro")).is_some());
 }
+
+/// Graphify 0.9.118 (e542dd22): `demote_docs` / `query_demote_docs` in the
+/// project settings file, true or false.
+#[test]
+fn rc_file_reads_doc_demotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let rc = dir.path().join(graphicle::rcfile::RC_FILENAME);
+    std::fs::write(&rc, "demote_docs = false\nquery_demote_docs = yes\n").unwrap();
+    let settings = graphicle::rcfile::load_rc_file(dir.path()).unwrap();
+    assert_eq!(settings.demote_docs, Some(false));
+    assert_eq!(settings.query_demote_docs, Some(true));
+    std::fs::write(&rc, "demote_docs = maybe\n").unwrap();
+    assert!(graphicle::rcfile::load_rc_file(dir.path()).is_err());
+}

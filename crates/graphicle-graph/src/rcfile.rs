@@ -99,6 +99,10 @@ pub struct RcConfig {
     pub viz_node_limit: Option<i64>,
     pub query_budget: Option<i64>,
     pub query_depth: Option<i64>,
+    /// `demote_docs` / `query_demote_docs` (Graphify 0.9.118): whether
+    /// `query` soft-demotes documents; true when unset.
+    pub demote_docs: Option<bool>,
+    pub query_demote_docs: Option<bool>,
     pub languages: Vec<(String, String)>,
 }
 
@@ -118,6 +122,12 @@ impl RcConfig {
         }
         if let Some(depth) = self.query_depth {
             out.insert("query_depth".into(), json!(depth));
+        }
+        if let Some(flag) = self.demote_docs {
+            out.insert("demote_docs".into(), json!(flag));
+        }
+        if let Some(flag) = self.query_demote_docs {
+            out.insert("query_demote_docs".into(), json!(flag));
         }
         if !self.languages.is_empty() {
             let languages: Map<String, Value> = self
@@ -292,6 +302,22 @@ pub fn load_rc_file(root: &Path) -> Result<RcConfig> {
                 config.query_depth = Some(parsed);
             } else {
                 config.query_budget = Some(parsed);
+            }
+        } else if key == "demote_docs" || key == "query_demote_docs" {
+            let flag = match val.to_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => true,
+                "false" | "0" | "no" | "off" => false,
+                _ => {
+                    return Err(crate::Error::invalid(format!(
+                        "Invalid {key} in {shown_path} at line {line_num}: {}. Must be true or false.",
+                        crate::python_compat::repr_string(val)
+                    )));
+                }
+            };
+            if key == "demote_docs" {
+                config.demote_docs = Some(flag);
+            } else {
+                config.query_demote_docs = Some(flag);
             }
         } else if let Some(ext_part) = key.strip_prefix("language.") {
             let ext_part = py_strip(ext_part);

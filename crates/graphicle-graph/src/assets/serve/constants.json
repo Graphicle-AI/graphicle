@@ -182,6 +182,11 @@
             "type": "string",
             "description": "Absolute path to a project directory containing .graphicle/graph.json. Optional — defaults to the graph this server was started with."
           },
+          "demote_docs": {
+            "type": "boolean",
+            "default": true,
+            "description": "Rank source code above docs/config (default). Set false for a docs-first corpus so documents are not soft-demoted."
+          },
           "seeds": {
             "type": "array",
             "items": {

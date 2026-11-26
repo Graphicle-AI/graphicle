@@ -236,6 +236,7 @@ pub fn dispatch(r: &Value) -> Result<Value> {
                 path: r["graph_path"].as_str(),
                 seeds: r["seeds"].is_array().then_some(&list("seeds")[..]),
                 seed_root: r["seed_root"].as_str().map(Path::new),
+                demote_docs: r["demote_docs"].as_bool().unwrap_or(true),
             }
         )?),
         "scoped" => json!(

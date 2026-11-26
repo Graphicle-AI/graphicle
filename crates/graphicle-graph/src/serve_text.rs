@@ -14,6 +14,9 @@ pub struct QueryOptions<'a> {
     pub seeds: Option<&'a [String]>,
     /// The root an absolute `--seed` file path is made relative to.
     pub seed_root: Option<&'a std::path::Path>,
+    /// Soft-demote documents when seeding (the default); false for a
+    /// docs-first corpus (Graphify 0.9.106, #5084).
+    pub demote_docs: bool,
 }
 /// The answer of a query whose question matched no node.
 pub const QUERY_NO_MATCH: &str = "No matching nodes found.";
@@ -538,7 +541,7 @@ pub fn query_text(
     }
     let terms = crate::query_terms::query_terms(q);
     // Source above tests and docs (Graphify 0.9.102).
-    let weight = query_path_weight(g, &terms);
+    let weight = query_path_weight(g, &terms, options.demote_docs);
     let mut scored = score_query_weighted(g, index, &terms, true, &weight);
     let intent = CONSTANTS["_RELATIONAL_INTENT_TERMS"].as_array().unwrap();
     if terms.iter().any(|t| !intent.contains(&json!(t))) {

@@ -19,7 +19,7 @@ use std::{
 };
 /// `query` usage, printed for a lone `--help` (Graphify 0.9.97, #4830).
 pub const QUERY_USAGE: &str =
-    "query \"<question>\" [--dfs] [--context C] [--seed X] [--budget N] [--depth N] [--graph PATH]";
+    "query \"<question>\" [--dfs] [--no-doc-demotion] [--context C] [--seed X] [--budget N] [--depth N] [--graph PATH]";
 /// `explain` usage, printed for a lone `--help` (Graphify 0.9.97).
 pub const EXPLAIN_USAGE: &str = "explain \"<node>\" [--all] [--graph PATH]";
 /// `retrieve <question> [--graph PATH] [--budget N] [--root DIR] [--include-tests] [--json [--explain]]`.
@@ -122,6 +122,19 @@ fn query_loaded(
             let budget = budget.or(settings.query_budget).unwrap_or(2000);
             let depth = depth.or(settings.query_depth).unwrap_or(2);
             let seeds = a.all("seed");
+            // `--no-doc-demotion` for a docs-first corpus, else the project's
+            // `demote_docs` / `query_demote_docs` (Graphify 0.9.106, #5084;
+            // 0.9.118).
+            let demote_docs = if a.flag("no-doc-demotion") || a.flag("no-demote-docs") {
+                false
+            } else if a.flag("demote-docs") || a.flag("doc-demotion") {
+                true
+            } else {
+                settings
+                    .demote_docs
+                    .or(settings.query_demote_docs)
+                    .unwrap_or(true)
+            };
             let start = Instant::now();
             let result = crate::serve_text::query_text(
                 &g,
@@ -136,6 +149,7 @@ fn query_loaded(
                     seeds: Some(&seeds),
                     // The root `affected` derives (#2706): <root>/.graphicle/graph.json.
                     seed_root: Some(&graph_root),
+                    demote_docs,
                 },
             )?;
             crate::querylog::log_query(
