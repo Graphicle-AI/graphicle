@@ -147,12 +147,16 @@ fn the_write_ahead_log_stays_bounded_under_constant_reads() {
         "the log did not grow without the limit: {unbounded} bytes"
     );
     // With it, under the same load, the store's checkpoint cut it back
-    // (no other test's store passes the default 64 MiB limit).
+    // (no other test's store passes the default 64 MiB limit), unless every
+    // checkpoint found readers: each is then followed by `CHECKPOINT_PAUSE`
+    // without one, and on a slow machine all the commits fit in the pauses.
     assert!(ran > 0, "no checkpoint ran");
-    assert!(
-        bounded < unbounded,
-        "the limit did not cut the log back: {bounded} bytes against {unbounded} without it"
-    );
+    if busy < ran {
+        assert!(
+            bounded < unbounded,
+            "the limit did not cut the log back: {bounded} bytes against {unbounded} without it"
+        );
+    }
     // When no checkpoint found readers, the log never passed the limit by
     // more than the commits made while one ran. After one that finds
     // readers the store runs none for `CHECKPOINT_PAUSE` (so checkpoints do
