@@ -1886,11 +1886,12 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
     // A clustered build whose report is missing goes on past every
     // unchanged gate to restore it (Graphify 0.9.118, #4740).
     let report_missing = !o.no_cluster && !out.join("GRAPH_REPORT.md").exists();
+    // A tree that cannot be recorded says so first.
     let pending = match (&state, o.force) {
+        (Err(changed), _) => Err(*changed),
         (_, _) if report_missing => Err("GRAPH_REPORT.md is missing"),
         (Ok(state), false) => crate::watch_gate::before_scan(out, &watch_root, state),
         (Ok(_), true) => Err("--force"),
-        (Err(changed), _) => Err(*changed),
     };
     // The baseline an incremental `update` checks, noted after any rebuild
     // that stamps the manifest, an incremental one included.

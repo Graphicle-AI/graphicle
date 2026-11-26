@@ -65,8 +65,14 @@ fn sibling_call_is_not_bound_by_another_functions_local_import() {
         "def target():\n    return 0\n\ndef caller():\n    from .helper import target\n    target()\n\ndef other_caller():\n    target()\n",
     );
     let other = call_targets(&result, "other_caller()", "pkg/mod.py");
-    assert!(!other.is_disjoint(&ids(&result, "target()", "pkg/mod.py")), "{other:?}");
-    assert!(other.is_disjoint(&ids(&result, "target()", "pkg/helper.py")), "{other:?}");
+    assert!(
+        !other.is_disjoint(&ids(&result, "target()", "pkg/mod.py")),
+        "{other:?}"
+    );
+    assert!(
+        other.is_disjoint(&ids(&result, "target()", "pkg/helper.py")),
+        "{other:?}"
+    );
 }
 
 #[test]
@@ -75,5 +81,8 @@ fn own_local_import_still_resolves() {
         "def target():\n    return 0\n\ndef caller():\n    from .helper import target\n    target()\n",
     );
     let own = call_targets(&result, "caller()", "pkg/mod.py");
-    assert!(!own.is_disjoint(&ids(&result, "target()", "pkg/helper.py")), "{own:?}");
+    assert!(
+        !own.is_disjoint(&ids(&result, "target()", "pkg/helper.py")),
+        "{own:?}"
+    );
 }

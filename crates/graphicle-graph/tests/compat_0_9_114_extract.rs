@@ -80,11 +80,13 @@ fn membership_beats_only_an_opposite_usage_edge() {
                 let kept = member_pair(structural, usage, owner_first);
                 assert_eq!(kept["relation"], structural, "{usage}");
             }
-            for other in ["inherits", "implements", "imports_from", "custom_rel"] {
-                let kept = member_pair(structural, other, owner_first);
-                assert_eq!(kept["relation"], other, "{other}");
-            }
         }
+    }
+    // Only usage edges lose to membership: an opposite non-usage relation
+    // keeps the last write, as upstream tests it (`contains` stored first).
+    for other in ["inherits", "implements", "imports_from", "custom_rel"] {
+        let kept = member_pair("contains", other, true);
+        assert_eq!(kept["relation"], other, "{other}");
     }
 }
 

@@ -163,7 +163,10 @@ fn concurrent_first_loads_share_one_build() {
         let handles = (0..8)
             .map(|_| s.spawn(|| cache.load(&path, false).unwrap()))
             .collect::<Vec<_>>();
-        handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
     });
     assert!(
         contexts

@@ -1130,10 +1130,12 @@ impl<'a, 't> Engine<'a, 't> {
         }) {
             let name = self.text(n);
             // A lambda parameter is no function reference (Graphify 0.9.119).
+            let lambda_param =
+                self.is("python") && self.python_lambda_shadow.shadows(n, &name, self.source);
             if !locals.contains(&name)
                 && !["self", "cls"].contains(&name.as_str())
                 && !self.external.contains(&name)
-                && !(self.is("python") && self.python_lambda_shadow.shadows(n, &name, self.source))
+                && !lambda_param
             {
                 self.indirect_name(&name, n, caller, context);
             }
@@ -2655,10 +2657,8 @@ fn kotlin_receiver_type(
                         bound = kotlin_variable_binding(decl, name, None, source);
                     }
                 }
-                "catch_block" => {
-                    if kotlin_binding_name(n, source).as_deref() == Some(name) {
-                        bound = Some(String::new());
-                    }
+                "catch_block" if kotlin_binding_name(n, source).as_deref() == Some(name) => {
+                    bound = Some(String::new());
                 }
                 _ => {}
             }

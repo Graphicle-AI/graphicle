@@ -14,11 +14,15 @@ fn stored(root: &Path) -> std::path::PathBuf {
     let mut hyperedges = vec![];
     for (sf, stem) in [("b.py", "b"), ("link.py", "link")] {
         for i in 0..3 {
-            nodes.push(json!({"id": format!("{stem}_{i}"), "label": format!("{stem} {i}"),
-                "source_file": sf, "file_type": "code", "_origin": "ast"}));
+            nodes.push(
+                json!({"id": format!("{stem}_{i}"), "label": format!("{stem} {i}"),
+                "source_file": sf, "file_type": "code", "_origin": "ast"}),
+            );
         }
-        edges.push(json!({"source": format!("{stem}_0"), "target": format!("{stem}_1"),
-            "source_file": sf, "relation": "calls", "confidence": "EXTRACTED"}));
+        edges.push(
+            json!({"source": format!("{stem}_0"), "target": format!("{stem}_1"),
+            "source_file": sf, "relation": "calls", "confidence": "EXTRACTED"}),
+        );
         hyperedges.push(json!({"id": stem, "source_file": sf,
             "nodes": (0..3).map(|i| format!("{stem}_{i}")).collect::<Vec<_>>()}));
     }
@@ -52,7 +56,11 @@ fn prune_only_the_named_corpus_path() {
                     if deleted {
                         std::fs::remove_file(root.join(pruned)).unwrap();
                     }
-                    let kept = if pruned == "link.py" { "b.py" } else { "link.py" };
+                    let kept = if pruned == "link.py" {
+                        "b.py"
+                    } else {
+                        "link.py"
+                    };
                     let graph_path = stored(&root);
                     let source = if absolute {
                         root.join(pruned).to_string_lossy().into_owned()

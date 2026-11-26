@@ -560,7 +560,7 @@ fn java_receiver_chains_unbound_fields_and_return_types() {
     assert_eq!(chain("close"), Some(serde_json::json!(["type", "Store"])));
     assert_eq!(
         chain("start"),
-        Some(serde_json::json!(["call", "create", ["type", "Factory"]]))
+        Some(serde_json::json!(["call", "create", ["type", "Factory"], 0]))
     );
     let unbound = |callee: &str| raw_call(&result, callee).get("receiver_unbound").is_some();
     assert!(unbound("touch"));

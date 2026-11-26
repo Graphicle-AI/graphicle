@@ -365,26 +365,31 @@ fn an_update_right_after_a_change_is_not_recorded() {
     assert!(early.contains(EARLY), "{early}");
 }
 
-/// A file that fails to extract because of its content (a JSON file over the
-/// extractor's 1 MiB limit, a YAML file the parser refuses) fails the same
-/// way on every update: the update records it with the other files, stops
-/// early on the second update with nothing changed, and takes the full
-/// update again once the file changes.
+/// A file that fails to extract because of its content (a YAML file the
+/// parser refuses) fails the same way on every update: the update records
+/// it with the other files, stops early on the second update with nothing
+/// changed, and takes the full update again once the file changes. A JSON
+/// file over the extractor's 1 MiB limit is skipped, not failed, so it is
+/// stamped like any other file (Graphify 0.9.115, #5131).
 #[test]
 fn a_file_its_content_fails_stops_early_until_it_changes() {
     let project = Project::new();
     let big = project.root.join("big.json");
-    let json = |fill: &str| format!("{{\"data\": \"{}\"}}\n", fill.repeat(1_100_000));
-    std::fs::write(&big, json("x")).unwrap();
-    std::fs::write(project.root.join("tabbed.yaml"), "a:\n\tb: 1\n").unwrap();
-    project.full_then_early("files their content fails");
-    // Neither file extracted: the manifest stamps neither.
+    let tabbed = project.root.join("tabbed.yaml");
+    std::fs::write(
+        &big,
+        format!("{{\"data\": \"{}\"}}\n", "x".repeat(1_100_000)),
+    )
+    .unwrap();
+    std::fs::write(&tabbed, "a:\n\tb: 1\n").unwrap();
+    project.full_then_early("a file its content fails");
+    // The failed file is not stamped; the oversized JSON file is.
     let manifest = std::fs::read_to_string(project.out.join("manifest.json")).unwrap();
     assert!(
-        !manifest.contains("big.json") && !manifest.contains("tabbed.yaml"),
+        manifest.contains("big.json") && !manifest.contains("tabbed.yaml"),
         "{manifest}"
     );
-    std::fs::write(&big, json("y")).unwrap();
+    std::fs::write(&tabbed, "a:\n\tb: 2\n").unwrap();
     let changed = project.update();
     assert!(
         !changed.contains(EARLY) && changed.contains("no early stop: file"),
@@ -402,20 +407,16 @@ fn a_file_its_content_fails_stops_early_until_it_changes() {
 #[test]
 fn a_fixed_file_its_content_failed_is_extracted_again() {
     let project = Project::new();
-    let big = project.root.join("big.json");
-    std::fs::write(
-        &big,
-        format!("{{\"data\": \"{}\"}}\n", "x".repeat(1_100_000)),
-    )
-    .unwrap();
+    let tabbed = project.root.join("tabbed.yaml");
+    std::fs::write(&tabbed, "a:\n\tb: 1\n").unwrap();
     project.full_then_early("a file its content fails");
     let manifest = std::fs::read_to_string(project.out.join("manifest.json")).unwrap();
-    assert!(!manifest.contains("big.json"), "{manifest}");
-    std::fs::write(&big, "{\"data\": \"fixed\"}\n").unwrap();
+    assert!(!manifest.contains("tabbed.yaml"), "{manifest}");
+    std::fs::write(&tabbed, "a:\n  b: 1\n").unwrap();
     let fixed = project.update();
     assert!(!fixed.contains(EARLY), "{fixed}");
     let manifest = std::fs::read_to_string(project.out.join("manifest.json")).unwrap();
-    assert!(manifest.contains("big.json"), "{manifest}");
+    assert!(manifest.contains("tabbed.yaml"), "{manifest}");
 }
 
 /// A file that cannot be read fails in a way a retry may pass: while it

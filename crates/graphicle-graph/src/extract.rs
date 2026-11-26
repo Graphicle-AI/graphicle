@@ -3382,9 +3382,9 @@ mod tests {
         assert_eq!(near, far);
     }
 
-    /// The failed sources whose failure their content decides: a JSON file
-    /// over the 1 MiB limit, a YAML file the parser refuses, a pyproject.toml
-    /// without a package name. A file that cannot be read (here it is gone
+    /// The failed sources whose failure their content decides: a YAML file
+    /// the parser refuses, a pyproject.toml without a package name. A JSON
+    /// file over the 1 MiB limit is skipped, not failed (Graphify 0.9.115). A file that cannot be read (here it is gone
     /// when it is extracted) fails in a way a retry may pass, and a file that
     /// extracts is in neither list.
     #[test]
@@ -3438,11 +3438,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             sorted(&out["failed_sources"]),
-            spelled(&[&big, &tabbed, &nameless, &gone])
+            spelled(&[&tabbed, &nameless, &gone])
         );
         assert_eq!(
             sorted(&out["content_failed_sources"]),
-            spelled(&[&big, &tabbed, &nameless])
+            spelled(&[&tabbed, &nameless])
         );
     }
 }

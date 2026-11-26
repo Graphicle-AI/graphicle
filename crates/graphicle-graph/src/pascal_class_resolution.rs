@@ -27,7 +27,7 @@ fn is_pascal(source_file: &str) -> bool {
 pub fn resolve_pascal_base_classes(
     per_file: &[Value],
     nodes: &[Value],
-    edges: &mut Vec<Value>,
+    edges: &mut [Value],
 ) -> Result<()> {
     resolve_pascal_base_classes_any(per_file, nodes, edges)
 }

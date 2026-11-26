@@ -1174,11 +1174,7 @@ pub fn run(kind: &str, data: &Value, strict_flag: bool) -> String {
             } else {
                 "_SEARCH_NUDGE"
             };
-            return with_hint(
-                nudge_for_out(emit(nudge)),
-                &search_hint_terms(t),
-                None,
-            );
+            return with_hint(nudge_for_out(emit(nudge)), &search_hint_terms(t), None);
         }
         return String::new();
     }

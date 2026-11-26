@@ -12,7 +12,7 @@ pub struct ArticleContext<'a> {
     pub community_slugs: &'a Map<String, Value>,
     pub god_slugs: &'a Map<String, Value>,
 }
-fn slug_of<'m>(slugs: &'m Map<String, Value>, key: &str) -> Option<String> {
+fn slug_of(slugs: &Map<String, Value>, key: &str) -> Option<String> {
     slugs.get(key).filter(|v| !v.is_null()).map(display)
 }
 use crate::{Result, analyze, graph::Graph, paths, python_compat};

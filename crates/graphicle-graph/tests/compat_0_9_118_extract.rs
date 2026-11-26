@@ -183,7 +183,7 @@ fn csharp_explicit_interface_implementation_is_kept_apart() {
     let nodes = r["nodes"].as_array().unwrap();
     let gets = nodes
         .iter()
-        .filter(|n| n["label"] == ".Get()" && n["id"].as_str().unwrap().contains("svc"))
+        .filter(|n| n["label"] == ".Get()" && n["id"].as_str().unwrap().starts_with("svc_svc_"))
         .collect::<Vec<_>>();
     assert_eq!(gets.len(), 2, "{nodes:?}");
     let explicit = gets

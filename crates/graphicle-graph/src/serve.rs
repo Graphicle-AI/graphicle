@@ -257,7 +257,10 @@ impl GraphContextCache {
             let key = Self::stamp(&path)?;
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let current = if pinned {
-                state.pinned.get(&path).map(|e| (e.key == key, e.context.clone()))
+                state
+                    .pinned
+                    .get(&path)
+                    .map(|e| (e.key == key, e.context.clone()))
             } else if let Some(i) = state.entries.iter().position(|e| e.path == path)
                 && let Some(entry) = state.entries.remove(i)
             {

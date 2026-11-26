@@ -1599,7 +1599,8 @@ pub fn escape_csharp_contextual_names(source: &[u8]) -> Option<Vec<u8>> {
     if !has_error(source) {
         return None;
     }
-    let mut by_word: Vec<(&[u8], Vec<(usize, usize, Vec<u8>)>)> = vec![];
+    type Spans = Vec<(usize, usize, Vec<u8>)>;
+    let mut by_word: Vec<(&[u8], Spans)> = vec![];
     for start in csharp_contextual_name_offsets(source) {
         let mut stop = start;
         while stop < source.len() && source[stop].is_ascii_lowercase() {
