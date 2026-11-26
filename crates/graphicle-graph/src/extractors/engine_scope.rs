@@ -821,9 +821,7 @@ pub fn js_direct_lexical_names(n: Node<'_>, source: &[u8]) -> BTreeSet<String> {
                 .child_by_field_name("value")
                 .filter(|v| v.kind_name() == "call_expression")
                 .and_then(|v| v.child_by_field_name("function"))
-                .is_some_and(|f| {
-                    f.kind_name() == "identifier" && read_text(f, source) == "require"
-                })
+                .is_some_and(|f| f.kind_name() == "identifier" && read_text(f, source) == "require")
             {
                 continue;
             }

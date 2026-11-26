@@ -1623,10 +1623,7 @@ impl JsMemberCall {
 /// `(importing file, local name)` -> imported file of every JS/TS default
 /// import (Graphify 0.9.102, #4963), or with `imported` `"*"` of every
 /// namespace import and whole-module require (Graphify 0.9.106, #5114).
-fn js_default_imports(
-    facts: &PassFacts,
-    imported: &str,
-) -> FxHashMap<(PathBuf, String), PathBuf> {
+fn js_default_imports(facts: &PassFacts, imported: &str) -> FxHashMap<(PathBuf, String), PathBuf> {
     facts
         .imports()
         .filter(|i| {
@@ -1648,6 +1645,7 @@ fn js_default_imports(
 /// of that file has the method's label and line. Unchanged files of an
 /// incremental rebuild are found among the context nodes. Returns
 /// `(caller, target, line, source file, target file)` per edge.
+#[allow(clippy::too_many_arguments)]
 fn js_default_object_member_calls(
     paths: &[PathBuf],
     nodes: &[Value],

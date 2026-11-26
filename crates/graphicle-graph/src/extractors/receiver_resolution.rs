@@ -1325,7 +1325,10 @@ function other() { const c = new Base(); c.ping(); }
         // since Graphify 0.9.81 (#4231), which binds `this.inner.send(1)`; the
         // opt-in pass must not duplicate it.
         assert_eq!(count_calls(&on, "app_wrapper_run", "client_client_send"), 1);
-        assert!(has(&c, "app_use", "util_helper", "module_attr"), "{c:?}");
+        // `util.helper()` through `import * as util` is bound by the parity
+        // namespace-import pass since Graphify 0.9.106 (#5114); the opt-in
+        // pass must not duplicate it.
+        assert_eq!(count_calls(&on, "app_use", "util_helper"), 1);
         assert!(
             !c.iter().any(|(_, t, _)| t == "types_sender_send"),
             "interface methods are never targets"

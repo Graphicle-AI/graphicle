@@ -207,10 +207,19 @@ pub fn module_specifier(n: Node<'_>, s: &[u8]) -> Option<String> {
     n.child_by_field_name("source")
         .or_else(|| {
             if n.kind_name() == "export_statement" {
-                None
-            } else {
-                first_child(n, &["string"])
+                return None;
             }
+            // TS `import x = require("./m")`: the string sits inside
+            // import_require_clause, the first of the two a child is.
+            for c in children(n) {
+                if c.kind_name() == "string" {
+                    return Some(c);
+                }
+                if c.kind_name() == "import_require_clause" {
+                    return first_child(c, &["string"]);
+                }
+            }
+            None
         })
         .map(|n| {
             read_text(n, s)
