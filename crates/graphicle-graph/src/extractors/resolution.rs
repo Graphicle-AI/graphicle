@@ -811,10 +811,13 @@ fn apply_pass_facts(
         bind_imported_references(nodes, edges, root, &facts);
     }
     // Read before the passes below consume the facts (Graphify 0.9.102, #4963).
-    let default_imports = if js_member_calls.is_empty() {
-        FxHashMap::default()
+    let (default_imports, namespace_imports) = if js_member_calls.is_empty() {
+        (FxHashMap::default(), FxHashMap::default())
     } else {
-        js_default_imports(&facts)
+        (
+            js_default_imports(&facts, "default"),
+            js_default_imports(&facts, "*"),
+        )
     };
     let span = crate::profile::span("assemble.symbol_resolution.index");
     let mut rs = Resolver::default();
@@ -1284,6 +1287,26 @@ fn apply_pass_facts(
             }
         }
     }
+    // A member call through a namespace import or a whole-module require
+    // (`import * as m from './m'; m.f()`) names the export `f` of that
+    // module: the one symbol it resolves to, if any (Graphify 0.9.106,
+    // #5114). Whether that symbol is callable is checked with the calls.
+    let namespace_targets: Vec<Option<String>> = js_member_calls
+        .iter()
+        .map(|call| {
+            let source = js_source_path(&call.source_file, root)?;
+            let target = namespace_imports.get(&(source, call.receiver.clone()))?;
+            let name = names.get(&call.callee)?;
+            let key = (rs.get(target), name);
+            let (cs, _) = candidates(&key, &exports, &stars, &FxHashSet::default());
+            if cs.len() != 1 {
+                return None;
+            }
+            symbols
+                .get(cs.iter().next().unwrap())
+                .map(|sym| sym_id(*sym, all, context_nodes).to_string())
+        })
+        .collect();
     drop(exports);
     facts.free_imports();
     // #3777: a provisional AST `imports_from` edge whose package id collided
@@ -1406,7 +1429,7 @@ fn apply_pass_facts(
     for u in facts.take_rest_uses() {
         apply_use(UseRef::from(&u));
     }
-    if !default_imports.is_empty() {
+    if !default_imports.is_empty() || !namespace_imports.is_empty() {
         for (caller, target, line, path, target_file) in js_default_object_member_calls(
             paths,
             nodes,
@@ -1414,6 +1437,8 @@ fn apply_pass_facts(
             context_nodes,
             js_member_calls,
             &default_imports,
+            &namespace_imports,
+            &namespace_targets,
         ) {
             new.add(
                 edges,
@@ -1564,12 +1589,16 @@ impl JsMemberCall {
     }
 }
 /// `(importing file, local name)` -> imported file of every JS/TS default
-/// import (Graphify 0.9.102, #4963).
-fn js_default_imports(facts: &PassFacts) -> FxHashMap<(PathBuf, String), PathBuf> {
+/// import (Graphify 0.9.102, #4963), or with `imported` `"*"` of every
+/// namespace import and whole-module require (Graphify 0.9.106, #5114).
+fn js_default_imports(
+    facts: &PassFacts,
+    imported: &str,
+) -> FxHashMap<(PathBuf, String), PathBuf> {
     facts
         .imports()
         .filter(|i| {
-            i.imported_name == "default"
+            i.imported_name == imported
                 && JS_CACHE_BYPASS_SUFFIXES
                     .contains(&crate::rcfile::effective_suffix(i.file_path).as_str())
         })
@@ -1594,6 +1623,8 @@ fn js_default_object_member_calls(
     context_nodes: &[Value],
     calls: &[JsMemberCall],
     default_imports: &FxHashMap<(PathBuf, String), PathBuf>,
+    namespace_imports: &FxHashMap<(PathBuf, String), PathBuf>,
+    namespace_targets: &[Option<String>],
 ) -> Vec<(String, String, i64, PathBuf, PathBuf)> {
     let fresh: FxHashSet<PathBuf> = paths.iter().map(|p| resolved(p)).collect();
     let mut member_nodes: FxHashMap<(PathBuf, String, String), BTreeSet<String>> =
@@ -1601,10 +1632,14 @@ fn js_default_object_member_calls(
     let context = context_nodes
         .iter()
         .filter(|n| js_source_path(s(n, "source_file"), root).is_none_or(|p| !fresh.contains(&p)));
+    // Every callable id: a namespace member call binds only to a function,
+    // never to an exported object of the same name (#5144).
+    let mut callable_ids: FxHashSet<String> = FxHashSet::default();
     for node in nodes.iter().chain(context) {
         if !node.get("_callable").is_some_and(crate::build::truthy) {
             continue;
         }
+        callable_ids.insert(crate::python_compat::string(&node["id"]));
         let Some(source) = js_source_path(s(node, "source_file"), root) else {
             continue;
         };
@@ -1621,11 +1656,28 @@ fn js_default_object_member_calls(
     let mut members_of: FxHashMap<PathBuf, FxHashMap<String, (String, String)>> =
         FxHashMap::default();
     let mut out = Vec::new();
-    for call in calls {
+    for (index, call) in calls.iter().enumerate() {
+        if call.callee.is_empty() {
+            continue;
+        }
         let Some(source) = js_source_path(&call.source_file, root) else {
             continue;
         };
-        let Some(target) = default_imports.get(&(source, call.receiver.clone())) else {
+        let key = (source, call.receiver.clone());
+        if let Some(target) = namespace_imports.get(&key)
+            && let Some(Some(id)) = namespace_targets.get(index)
+            && callable_ids.contains(id)
+        {
+            out.push((
+                call.caller.clone(),
+                id.clone(),
+                call.line,
+                PathBuf::from(&call.source_file),
+                target.clone(),
+            ));
+            continue;
+        }
+        let Some(target) = default_imports.get(&key) else {
             continue;
         };
         let members = members_of

@@ -815,6 +815,18 @@ pub fn js_direct_lexical_names(n: Node<'_>, source: &[u8]) -> BTreeSet<String> {
             .into_iter()
             .filter(|c| c.kind_name() == "variable_declarator")
         {
+            // A whole-module `const m = require('./m')` is the import itself,
+            // not a rebinding of it (Graphify 0.9.106, #5114).
+            if declarator
+                .child_by_field_name("value")
+                .filter(|v| v.kind_name() == "call_expression")
+                .and_then(|v| v.child_by_field_name("function"))
+                .is_some_and(|f| {
+                    f.kind_name() == "identifier" && read_text(f, source) == "require"
+                })
+            {
+                continue;
+            }
             if let Some(name) = declarator.child_by_field_name("name") {
                 js_collect_pattern_idents(name, source, &mut out)
             }

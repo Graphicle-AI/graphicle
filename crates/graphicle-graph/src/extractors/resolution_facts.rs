@@ -782,12 +782,15 @@ fn js_declarations_imports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: 
                     continue;
                 };
                 let target = f.target(target);
-                f.imports.push(JsImport {
-                    local_name: local.into(),
-                    imported_name: "default".into(),
-                    target,
-                    line,
-                });
+                // Also a namespace import, for member calls (0.9.106, #5114).
+                for imported in ["*", "default"] {
+                    f.imports.push(JsImport {
+                        local_name: local.as_str().into(),
+                        imported_name: imported.into(),
+                        target,
+                        line,
+                    });
+                }
             }
             continue;
         }
@@ -807,7 +810,12 @@ fn js_declarations_imports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: 
                 .map(|name| read_text(name, s))
                 .filter(|name| !name.is_empty())
                 .collect::<Vec<_>>();
-            if specifiers.is_empty() && default.is_none() && required.is_empty() {
+            let namespace = namespace_import_name(n, s);
+            if specifiers.is_empty()
+                && default.is_none()
+                && required.is_empty()
+                && namespace.is_none()
+            {
                 continue;
             }
             let target = f.target(target);
@@ -827,13 +835,23 @@ fn js_declarations_imports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: 
                     line,
                 });
             }
-            for name in required {
+            if let Some(name) = namespace {
                 f.imports.push(JsImport {
                     local_name: name.into(),
-                    imported_name: "default".into(),
+                    imported_name: "*".into(),
                     target,
                     line,
                 });
+            }
+            for name in required {
+                for imported in ["*", "default"] {
+                    f.imports.push(JsImport {
+                        local_name: name.as_str().into(),
+                        imported_name: imported.into(),
+                        target,
+                        line,
+                    });
+                }
             }
         }
     }
@@ -871,6 +889,27 @@ fn require_call_and_specifier<'t>(value: Option<Node<'t>>, s: &[u8]) -> Option<(
                 .to_string()
         })?;
     (!raw.is_empty()).then_some((node, raw))
+}
+/// `_js_namespace_import_name` (Graphify 0.9.106, #5114): the local
+/// binding `Foo` of `import * as Foo from './x'`.
+fn namespace_import_name(n: Node<'_>, s: &[u8]) -> Option<String> {
+    for child in children(n) {
+        let namespace = match child.kind_name() {
+            "import_clause" => children(child)
+                .into_iter()
+                .find(|c| c.kind_name() == "namespace_import"),
+            "namespace_import" => Some(child),
+            _ => None,
+        };
+        if let Some(namespace) = namespace
+            && let Some(name) = children(namespace)
+                .into_iter()
+                .find(|c| c.kind_name() == "identifier")
+        {
+            return Some(read_text(name, s)).filter(|n| !n.is_empty());
+        }
+    }
+    None
 }
 /// `_js_cjs_require_bindings`: the local name of a whole-module
 /// `const X = require('./m')` declarator (not `require('./m').y` or a
@@ -943,6 +982,15 @@ fn cjs_export_facts(n: Node<'_>, s: &[u8], line: i64, f: &mut JsFileFacts) {
             for prop in children(right) {
                 if prop.kind_name() == "shorthand_property_identifier" {
                     let name = read_text(prop, s);
+                    if !name.is_empty() {
+                        export(name.clone(), name);
+                    }
+                } else if prop.kind_name() == "method_definition" {
+                    // `module.exports = { f() {} }` (0.9.106, #5114).
+                    let name = prop
+                        .child_by_field_name("name")
+                        .map(|n| read_text(n, s))
+                        .unwrap_or_default();
                     if !name.is_empty() {
                         export(name.clone(), name);
                     }
