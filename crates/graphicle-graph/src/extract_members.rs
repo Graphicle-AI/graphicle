@@ -3498,7 +3498,25 @@ pub fn go_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mu
         let owner = rs(rc, "field_owner");
         if !owner.is_empty() {
             ty = "";
-            if let Some([def]) = defs.get(&java_key(owner)).map(Vec::as_slice)
+            // The owner narrowed to the caller's own package when that is
+            // known (Graphify 0.9.118).
+            let all = defs.get(&java_key(owner)).cloned().unwrap_or_default();
+            let owners = match file_package.get(rs(rc, "source_file")) {
+                Some(own) => {
+                    let scoped = all
+                        .iter()
+                        .filter(|id| {
+                            package_paths
+                                .get(id.as_str())
+                                .is_some_and(|paths| paths.contains(*own))
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if scoped.is_empty() { all } else { scoped }
+                }
+                None => all,
+            };
+            if let [def] = owners.as_slice()
                 && let Some([declared]) = fields_by_type.get(def).map(Vec::as_slice)
             {
                 ty = declared.get(receiver).and_then(Value::as_str).unwrap_or("");

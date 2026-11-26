@@ -96,7 +96,7 @@ fn parse(
 /// own bytes (`None` for Vue, whose non-script parts are masked first).
 pub fn js_parse_tag(path: &Path) -> Option<&'static str> {
     Some(match effective_suffix(path).as_str() {
-        ".vue" => return None,
+        ".vue" | ".svelte" => return None,
         ".tsx" => "tsx",
         ".ts" | ".mts" | ".cts" => "typescript",
         _ => "javascript",
@@ -176,17 +176,25 @@ pub fn parse_js_tree(path: &Path) -> Option<parse_cache::Tree> {
     let suffix = effective_suffix(path);
     let ext = suffix.strip_prefix('.').unwrap_or("");
     let (mut source, mut vue_lang) = (None, None);
-    if ext == "vue" {
+    if ext == "vue" || ext == "svelte" {
         // `_read_source_text(path, warn=False)` (0.9.78); the other grammars
-        // parse through the run cache, which decodes the same way.
-        let (s, l) = js::vue_mask_non_script(&super::base::read_source_text(path, false).ok()?);
+        // parse through the run cache, which decodes the same way. A Svelte
+        // component's markup is blanked too, so its imports reach their
+        // declarations (Graphify 0.9.118, #5399).
+        let text = super::base::read_source_text(path, false).ok()?;
+        let (s, l) = if ext == "vue" {
+            js::vue_mask_non_script(&text)
+        } else {
+            crate::extract_languages::svelte_mask_non_script(&text)
+        };
         source = Some(s.into_bytes());
         vue_lang = l;
     }
+    let component = ext == "vue" || ext == "svelte";
     let (tag, lang) = if ext == "tsx" {
         ("tsx", tree_sitter_typescript::LANGUAGE_TSX.into())
     } else if ["ts", "mts", "cts"].contains(&ext)
-        || (ext == "vue" && !matches!(vue_lang.as_deref(), Some("js" | "jsx")))
+        || (component && !matches!(vue_lang.as_deref(), Some("js" | "jsx")))
     {
         (
             "typescript",

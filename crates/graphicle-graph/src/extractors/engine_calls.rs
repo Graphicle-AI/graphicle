@@ -948,6 +948,11 @@ impl<'a, 't> Engine<'a, 't> {
         if let Some(f) = f {
             if f.kind_name() == "identifier" {
                 c.name = Some(text(f));
+            } else if self.is("c") && f.kind_name() == "field_expression" {
+                // A C field callee is an indirect function-pointer call; its
+                // field name is no evidence for a free function (Graphify
+                // 0.9.118).
+                c.name = None;
             } else if self.config.call_accessor_node_types.contains(f.kind_name()) {
                 c.member = true;
                 let field = if self.is("cpp") && f.kind_name() == "qualified_identifier" {
