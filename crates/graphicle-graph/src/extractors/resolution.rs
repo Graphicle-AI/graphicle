@@ -119,6 +119,21 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
     raw: &mut [R],
     root: &Path,
 ) {
+    // Files whose copy of a node the Go fold absorbed into it (Graphify
+    // 0.9.119, #5304): transient, always consumed here.
+    let mut folded_files: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for (i, n) in nodes.iter_mut().enumerate() {
+        if let Some(files) = n
+            .as_object_mut()
+            .and_then(|o| o.shift_remove("_go_folded_files"))
+            .and_then(|v| v.as_array().cloned())
+        {
+            folded_files.insert(
+                i,
+                files.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            );
+        }
+    }
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, n) in nodes.iter().enumerate() {
         if ["module", "namespace"].contains(&s(n, "type")) || s(n, "id").is_empty() {
@@ -152,6 +167,10 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
                 (k, id)
             })
             .collect::<BTreeMap<_, _>>();
+        let group_keys = group
+            .iter()
+            .map(|i| source_keys.node(&nodes[*i]))
+            .collect::<BTreeSet<_>>();
         for i in group {
             let key = source_keys.node(&nodes[*i]);
             if key.is_empty() {
@@ -175,6 +194,13 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
                     .entry((old.clone(), family))
                     .or_default()
                     .insert(id.clone());
+            }
+            // The files folded into this node follow it (Graphify 0.9.119).
+            for file in folded_files.get(i).into_iter().flatten() {
+                let folded_key = source_keys.key(file);
+                if !folded_key.is_empty() && !group_keys.contains(&folded_key) {
+                    remap.entry((old.clone(), folded_key)).or_insert_with(|| id.clone());
+                }
             }
             if ["h", "hpp", "hh", "hxx"].contains(
                 &Path::new(&key)

@@ -87,6 +87,10 @@ pub(crate) struct Engine<'a, 't> {
     pub local_bases: BTreeMap<String, Vec<String>>,
     /// Receiver-shadow guard for plain external module calls (Python only).
     pub python_shadow: Option<super::engine_scope::PythonReceiverShadow>,
+    /// Python parameter and lambda-parameter shadowing of bare names
+    /// (Graphify 0.9.119, #5418).
+    pub python_param_shadow: super::engine_scope::PythonParamShadow,
+    pub python_lambda_shadow: super::engine_scope::PythonLambdaShadow,
     /// Python: module-level `name = Ctor(...)` instances and their checkers
     /// (Graphify 0.9.102).
     pub python_module_instances:
@@ -1491,6 +1495,8 @@ pub fn extract_generic(path: &Path, config: &LanguageConfig, source: Option<&[u8
         methods_by_owner: BTreeMap::new(),
         local_bases: BTreeMap::new(),
         python_shadow: None,
+        python_param_shadow: Default::default(),
+        python_lambda_shadow: Default::default(),
         python_module_instances: BTreeMap::new(),
         js_exported: None,
         js_receiver_bindings: Default::default(),

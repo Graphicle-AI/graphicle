@@ -2940,3 +2940,147 @@ fn python_import_names(node: Node<'_>, source: &[u8]) -> Option<Vec<String>> {
     }
     Some(names)
 }
+
+/// `_python_param_shadow_checker` (Graphify 0.9.119, #5418): whether a name
+/// at a call reads a parameter of an enclosing function, own or captured.
+/// A function's parameters are visible only from its body; a nested
+/// `def`/`class`, an import or `global` in a nearer scope rebinds the name
+/// and stops the walk; a class body is visible only to code directly in it.
+#[derive(Default)]
+pub struct PythonParamShadow {
+    scopes: BTreeMap<usize, (BTreeSet<String>, BTreeSet<String>)>,
+}
+impl PythonParamShadow {
+    fn rebound_names(body: Node<'_>, source: &[u8]) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        let mut pending = named(body);
+        while let Some(node) = pending.pop() {
+            match node.kind_name() {
+                "function_definition" | "class_definition" => {
+                    if let Some(name) = node.child_by_field_name("name") {
+                        names.insert(read_text(name, source));
+                    }
+                }
+                "global_statement" => {
+                    names.extend(named(node).into_iter().map(|c| read_text(c, source)));
+                }
+                kind @ ("import_statement" | "import_from_statement") => {
+                    let mut cursor = node.walk();
+                    for item in node.children_by_field_name("name", &mut cursor) {
+                        let alias = item.child_by_field_name("alias");
+                        let text = read_text(alias.unwrap_or(item), source);
+                        names.insert(if kind == "import_statement" {
+                            text.split('.').next().unwrap_or("").to_string()
+                        } else {
+                            text
+                        });
+                    }
+                }
+                "lambda" => {}
+                _ => pending.extend(named(node)),
+            }
+        }
+        names
+    }
+    pub fn is_shadowed(&mut self, call: Node<'_>, name: &str, source: &[u8]) -> bool {
+        let mut node = call;
+        let mut nearest = true;
+        while let Some(parent) = node.parent() {
+            if matches!(
+                parent.kind_name(),
+                "function_definition" | "class_definition"
+            ) && parent.child_by_field_name("body") == Some(node)
+            {
+                let is_function = parent.kind_name() == "function_definition";
+                if is_function || nearest {
+                    let (params, rebound) = self.scopes.entry(parent.id()).or_insert_with(|| {
+                        (
+                            super::engine_types::python_param_names(
+                                parent.child_by_field_name("parameters"),
+                                source,
+                            ),
+                            Self::rebound_names(node, source),
+                        )
+                    });
+                    if rebound.contains(name) {
+                        return false;
+                    }
+                    if is_function && params.contains(name) {
+                        return true;
+                    }
+                }
+                nearest = false;
+            }
+            node = parent;
+        }
+        false
+    }
+}
+/// `_python_lambda_param_shadows` (Graphify 0.9.119): whether `name` at
+/// `node` reads a parameter of an enclosing lambda (its body only: defaults
+/// cannot see the lambda's own parameters), compared by NFKC with private
+/// name mangling.
+#[derive(Default)]
+pub struct PythonLambdaShadow {
+    bindings: BTreeMap<usize, (String, BTreeSet<String>)>,
+}
+impl PythonLambdaShadow {
+    fn private_prefix(mut node: Node<'_>, source: &[u8]) -> String {
+        use unicode_normalization::UnicodeNormalization;
+        while let Some(parent) = node.parent() {
+            if parent.kind_name() == "class_definition"
+                && parent.child_by_field_name("body") == Some(node)
+            {
+                let Some(class_name) = parent.child_by_field_name("name") else {
+                    return String::new();
+                };
+                let name = read_text(class_name, source).nfkc().collect::<String>();
+                let name = name.trim_start_matches('_');
+                return if name.is_empty() {
+                    String::new()
+                } else {
+                    format!("_{name}")
+                };
+            }
+            node = parent;
+        }
+        String::new()
+    }
+    fn binding_name(name: &str, prefix: &str) -> String {
+        use unicode_normalization::UnicodeNormalization;
+        let name = name.nfkc().collect::<String>();
+        if name.starts_with("__") && !name.ends_with("__") {
+            format!("{prefix}{name}")
+        } else {
+            name
+        }
+    }
+    pub fn shadows(&mut self, mut node: Node<'_>, name: &str, source: &[u8]) -> bool {
+        while let Some(parent) = node.parent() {
+            if matches!(
+                parent.kind_name(),
+                "function_definition" | "class_definition" | "module"
+            ) {
+                break;
+            }
+            if parent.kind_name() == "lambda" && parent.child_by_field_name("body") == Some(node) {
+                let (prefix, params) = self.bindings.entry(parent.id()).or_insert_with(|| {
+                    let prefix = Self::private_prefix(parent, source);
+                    let params = super::engine_types::python_param_names(
+                        parent.child_by_field_name("parameters"),
+                        source,
+                    )
+                    .iter()
+                    .map(|p| Self::binding_name(p, &prefix))
+                    .collect();
+                    (prefix, params)
+                });
+                if params.contains(&Self::binding_name(name, prefix)) {
+                    return true;
+                }
+            }
+            node = parent;
+        }
+        false
+    }
+}

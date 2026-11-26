@@ -1116,9 +1116,11 @@ impl<'a, 't> Engine<'a, 't> {
             )
         }) {
             let name = self.text(n);
+            // A lambda parameter is no function reference (Graphify 0.9.119).
             if !locals.contains(&name)
                 && !["self", "cls"].contains(&name.as_str())
                 && !self.external.contains(&name)
+                && !(self.is("python") && self.python_lambda_shadow.shadows(n, &name, self.source))
             {
                 self.indirect_name(&name, n, caller, context);
             }
@@ -1293,7 +1295,15 @@ impl<'a, 't> Engine<'a, 't> {
             if let Some(name) = call.name.as_deref().filter(|s| !s.is_empty()) {
                 let builtin = is_language_builtin(name);
                 let php_builtin_self_call = self.is("php") && call.self_receiver == Some("this");
-                if !builtin || call.member {
+                // A bare Python call through a parameter of an enclosing
+                // function or lambda has an unknown target: neither the
+                // same-file nor the cross-file lookup may name one (Graphify
+                // 0.9.119, #5418).
+                let python_param_call = self.is("python")
+                    && !call.member
+                    && (self.python_param_shadow.is_shadowed(n, name, self.source)
+                        || self.python_lambda_shadow.shadows(n, name, self.source));
+                if (!builtin || call.member) && !python_param_call {
                     // Upstream keeps a Swift call's receiver apart
                     // (`swift_receiver`): the raw call records it, but only
                     // the other languages' receivers defer a member call.

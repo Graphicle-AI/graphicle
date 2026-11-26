@@ -154,52 +154,88 @@ fn fold_go_package_types(nodes: &mut Vec<Value>, edges: &[Value]) {
         }
     }
     let mut dropped = FxHashSet::default();
+    // keeper -> the files whose copies it absorbed (`_go_folded_files`).
+    let mut folded: Vec<(usize, Vec<String>)> = vec![];
     for (id, group) in &by_id {
-        let files = group
-            .iter()
-            .map(|&i| Path::new(s(&nodes[i], "source_file")))
-            .collect::<Vec<_>>();
-        if files.iter().any(|f| f.parent() != files[0].parent()) {
-            continue;
-        }
-        // A `_test.go` member folds only when every file's package clause
-        // names one package: an internal test file adds test-only methods to
-        // a package type, an external `package svc_test` declares its own
-        // (Graphify 0.9.110, #5209).
-        if files.iter().any(|f| {
-            f.file_name()
-                .is_some_and(|n| n.to_string_lossy().ends_with("_test.go"))
-        }) {
-            let clauses = files
-                .iter()
-                .map(|f| go_package_clause(f))
-                .collect::<FxHashSet<_>>();
-            if clauses.len() != 1 || clauses.contains(&None) {
-                continue;
+        // Each directory folds on its own: `alpha/` and `other/alpha/` share
+        // the id but are two packages, and each may spread its type over
+        // sibling files (Graphify 0.9.119, #5304).
+        let mut by_dir: Vec<(&Path, Vec<usize>)> = vec![];
+        for &i in group {
+            let dir = Path::new(s(&nodes[i], "source_file"))
+                .parent()
+                .unwrap_or(Path::new(""));
+            match by_dir.iter_mut().find(|(d, _)| *d == dir) {
+                Some((_, members)) => members.push(i),
+                None => by_dir.push((dir, vec![i])),
             }
         }
-        // A type whose declaring file is outside the corpus leaves the group
-        // method-only; it still folds, onto the lowest path.
-        let declared = declaring.get(id);
-        let mut candidates = group
-            .iter()
-            .copied()
-            .filter(|&i| declared.is_some_and(|d| d.contains(s(&nodes[i], "source_file"))))
-            .collect::<Vec<_>>();
-        if candidates.is_empty() {
-            candidates = group.clone();
+        for (_, members) in by_dir {
+            if members.len() < 2 {
+                continue;
+            }
+            let files = members
+                .iter()
+                .map(|&i| Path::new(s(&nodes[i], "source_file")))
+                .collect::<Vec<_>>();
+            // A `_test.go` member folds only when every file's package clause
+            // names one package: an internal test file adds test-only methods
+            // to a package type, an external `package svc_test` declares its
+            // own (Graphify 0.9.110, #5209).
+            if files.iter().any(|f| {
+                f.file_name()
+                    .is_some_and(|n| n.to_string_lossy().ends_with("_test.go"))
+            }) {
+                let clauses = files
+                    .iter()
+                    .map(|f| go_package_clause(f))
+                    .collect::<FxHashSet<_>>();
+                if clauses.len() != 1 || clauses.contains(&None) {
+                    continue;
+                }
+            }
+            // A type whose declaring file is outside the corpus leaves the
+            // group method-only; it still folds, onto the lowest path.
+            let declared = declaring.get(id);
+            let mut candidates = members
+                .iter()
+                .copied()
+                .filter(|&i| declared.is_some_and(|d| d.contains(s(&nodes[i], "source_file"))))
+                .collect::<Vec<_>>();
+            if candidates.is_empty() {
+                candidates = members.clone();
+            }
+            let keeper = candidates
+                .into_iter()
+                .min_by(|&a, &b| {
+                    (s(&nodes[a], "source_file"), s(&nodes[a], "source_location"))
+                        .cmp(&(s(&nodes[b], "source_file"), s(&nodes[b], "source_location")))
+                })
+                .unwrap();
+            let files = members
+                .iter()
+                .copied()
+                .filter(|&i| i != keeper)
+                .map(|i| s(&nodes[i], "source_file").to_string())
+                .collect::<Vec<_>>();
+            dropped.extend(members.iter().copied().filter(|&i| i != keeper));
+            folded.push((keeper, files));
         }
-        let keeper = candidates
-            .into_iter()
-            .min_by(|&a, &b| {
-                (s(&nodes[a], "source_file"), s(&nodes[a], "source_location"))
-                    .cmp(&(s(&nodes[b], "source_file"), s(&nodes[b], "source_location")))
-            })
-            .unwrap();
-        dropped.extend(group.iter().copied().filter(|&i| i != keeper));
     }
     drop(declaring);
     drop(by_id);
+    // The survivor lists the files it absorbed: their `method` edges name the
+    // shared id by their own path, which disambiguation must follow.
+    for (keeper, files) in folded {
+        let entry = nodes[keeper]
+            .as_object_mut()
+            .unwrap()
+            .entry("_go_folded_files")
+            .or_insert_with(|| json!([]));
+        if let Some(list) = entry.as_array_mut() {
+            list.extend(files.into_iter().map(Value::from));
+        }
+    }
     if !dropped.is_empty() {
         let mut index = 0;
         nodes.retain(|_| {
@@ -368,6 +404,7 @@ pub fn record_python_syntax(
         calls: Vec::new(),
         bodies: HashMap::new(),
         body: None,
+        param_shadow: Default::default(),
     };
     if let Some(path) = path {
         // `top_bodies(path, root, source, true)`: each top-level function's
@@ -432,6 +469,8 @@ struct SyntaxWalk<'s> {
     bodies: HashMap<usize, String>,
     /// The owner of the top-level body being walked.
     body: Option<String>,
+    /// A parameter named like an import hides it (Graphify 0.9.119, #5418).
+    param_shadow: super::engine_scope::PythonParamShadow,
 }
 impl SyntaxWalk<'_> {
     fn visit(&mut self, n: Node<'_>) {
@@ -453,6 +492,7 @@ fn record_visit(n: Node<'_>, walk: &mut SyntaxWalk<'_>) {
     let source = walk.source;
     if let Some(owner) = &walk.body
         && let Some(name) = super::resolution_facts::call_identifier(n, source, true)
+        && !walk.param_shadow.is_shadowed(n, &name, source)
     {
         walk.calls
             .push((owner.clone(), name, (n.start_position().row + 1) as i64));

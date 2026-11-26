@@ -940,7 +940,10 @@ impl<'tree> Extractor<'_, 'tree> {
                     let operand = operand_node
                         .map(|n| read_text(n, self.source))
                         .unwrap_or_default();
-                    member = !self.imports.contains_key(&operand);
+                    // A visible local binding takes precedence over a
+                    // same-named import, typed or not (Graphify 0.9.119,
+                    // #5409).
+                    member = types.contains_key(&operand) || !self.imports.contains_key(&operand);
                     if !member {
                         receiver = Some(operand.clone());
                         import_path = self
@@ -1055,7 +1058,7 @@ impl<'tree> Extractor<'_, 'tree> {
                     };
                     let (name, receiver_type, field_owner) = if operand.kind() == "identifier" {
                         let name = read_text(operand, self.source);
-                        if self.imports.contains_key(&name) {
+                        if self.imports.contains_key(&name) && !types.contains_key(&name) {
                             continue;
                         }
                         let receiver_type = typed(&*types, &name);
