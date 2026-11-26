@@ -1455,6 +1455,7 @@ struct JavaTables<'a> {
     method_on: &'a dyn Fn(&str, &str) -> Option<String>,
     returned: &'a dyn Fn(&str) -> Option<String>,
     type_named: &'a dyn Fn(&str, &str) -> Option<String>,
+    static_field: &'a dyn Fn(&str, &str) -> Option<String>,
 }
 impl JavaTables<'_> {
     /// `_chain_type`: `["type", T]`, `["this"]`, `["super"]` or
@@ -1481,6 +1482,15 @@ impl JavaTables<'_> {
                 let method = (self.method_on)(&owner, &java_key(&name))?;
                 let ret = (self.returned)(&method)?;
                 (self.type_named)(&ret, &method)
+            }
+            // `Type.FIELD`: the static field's declared type on that class
+            // or a superclass, then the chain goes on (`Type.FIELD.m()`,
+            // Graphify 0.9.108, #5149). Not an instance field.
+            "field" => {
+                let owner = self.chain_type(items.get(2)?, caller, depth + 1)?;
+                let name = items.get(1).map(string).unwrap_or_default();
+                let declared = (self.static_field)(&owner, &name).filter(|d| !d.is_empty())?;
+                (self.type_named)(&declared, &owner)
             }
             _ => None,
         }
@@ -1551,6 +1561,7 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
         }
     }
     let class_fields = bind_field_tables(per, nodes_ro, "java");
+    let static_fields = bind_field_tables(per, nodes_ro, "java_static");
     let source_family = |nid: &str| {
         node_by_id
             .get(nid)
@@ -1679,12 +1690,16 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             .filter(|r| truthy(r))
             .map(string)
     };
+    let static_field = |owner: &str, field: &str| {
+        inherited_field(&static_fields, &inherits_bases, owner, field)
+    };
     let tables = JavaTables {
         enclosing: &enclosing,
         jvm_bases: &jvm_bases,
         method_on: &method_on_type_or_bases,
         returned: &returned,
         type_named: &type_named,
+        static_field: &static_field,
     };
     let mut parked = Vec::new();
     let mut added = vec![];

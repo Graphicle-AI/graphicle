@@ -666,6 +666,12 @@ pub fn java_receiver_chain(node: Option<Node<'_>>, source: &[u8], depth: usize) 
                     "name",
                     format!("this.{}", read_text(field, source))
                 ])),
+                // `Service.INSTANCE` (0.9.108, #5149): typed later, and only
+                // when the object is a class name.
+                (Some(owner), Some(field)) => {
+                    let inner = java_receiver_chain(Some(owner), source, depth + 1)?;
+                    Some(json!(["field", read_text(field, source), inner]))
+                }
                 _ => None,
             }
         }
@@ -694,6 +700,23 @@ pub fn java_type_chain_leaf(
             }
             let inner = java_type_chain_leaf(&chain[2], receiver_types)?;
             Some(json!(["call", chain[1], inner]))
+        }
+        // `["field", f, owner]` is kept only when the owner is a class name
+        // nothing in scope shadows (`AuditLog Service; Service.INSTANCE` is
+        // not the class, 0.9.108, #5149).
+        Some("field") => {
+            let owner = &chain[2];
+            if owner[0] != "name" {
+                return None;
+            }
+            let name = owner[1].as_str().unwrap_or("");
+            if name.is_empty()
+                || receiver_types.contains_key(name)
+                || !name.chars().next().is_some_and(char::is_uppercase)
+            {
+                return None;
+            }
+            Some(json!(["field", chain[1], ["type", name]]))
         }
         Some("name") => {
             let name = chain[1].as_str().unwrap_or("");

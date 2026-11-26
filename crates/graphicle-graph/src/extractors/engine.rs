@@ -100,6 +100,9 @@ pub(crate) struct Engine<'a, 't> {
     /// Classes in the order their member field table was first opened, the
     /// order `member_field_tables` lists them (upstream dict order).
     pub field_order: Vec<String>,
+    /// Java static field types per class, in first-opened order
+    /// (`java_static_field_types`, Graphify 0.9.108, #5149).
+    pub java_static_fields: Vec<(String, Table)>,
     /// #4334: the id of the file's bare stem (`widget` for `pkg/widget.py`)
     /// and the stub a forward reference minted with it -> the same-named
     /// class's local id, settled after the walk.
@@ -1285,6 +1288,7 @@ pub fn extract_generic(path: &Path, config: &LanguageConfig, source: Option<&[u8
         js_exported: None,
         js_receiver_bindings: Default::default(),
         field_order: vec![],
+        java_static_fields: vec![],
         stem_id,
         stem_forward_refs: Table::new(),
         java_field_names: BTreeMap::new(),

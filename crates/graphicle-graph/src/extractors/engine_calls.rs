@@ -776,6 +776,10 @@ impl<'a, 't> Engine<'a, 't> {
                         {
                             c.receiver = Some(format!("this.{}", text(field)));
                             c.this_field = true;
+                        } else {
+                            // `Service.INSTANCE.get()`: typed from the static
+                            // field, not a bare `get()` (0.9.108, #5149).
+                            c.java_chain = java_receiver_chain(Some(r), self.source, 0);
                         }
                     } else {
                         // A call, `new` or cast receiver, typed by the resolver
@@ -2140,6 +2144,11 @@ impl<'a, 't> Engine<'a, 't> {
             .field_order
             .iter()
             .filter_map(|class| Some((lang, class.as_str(), json!(self.fields.get(class)?))))
+            .chain(
+                self.java_static_fields
+                    .iter()
+                    .map(|(class, table)| ("java_static", class.as_str(), json!(table))),
+            )
             .chain(
                 self.csharp_returns
                     .iter()

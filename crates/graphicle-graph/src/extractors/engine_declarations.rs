@@ -1315,8 +1315,28 @@ impl<'a, 't> Engine<'a, 't> {
             if let Some(recv) = java_receiver_type_name(ty, self.source) {
                 let names = java_declarator_names(n, self.source);
                 let table = self.field_table(parent);
-                for name in names {
-                    table.insert(name, recv.clone());
+                for name in &names {
+                    table.insert(name.clone(), recv.clone());
+                }
+                // `Type.FIELD.m()` reads a static field; an instance field of
+                // the same name is not visible through the class (#5149).
+                let is_static = children(n).into_iter().any(|c| {
+                    c.kind_name() == "modifiers"
+                        && children(c).iter().any(|m| m.kind_name() == "static")
+                });
+                if is_static {
+                    let index = match self.java_static_fields.iter().position(|(c, _)| c == parent)
+                    {
+                        Some(i) => i,
+                        None => {
+                            self.java_static_fields
+                                .push((parent.to_string(), super::engine::Table::new()));
+                            self.java_static_fields.len() - 1
+                        }
+                    };
+                    for name in names {
+                        self.java_static_fields[index].1.insert(name, recv.clone());
+                    }
                 }
             }
             self.refs(parent, ty, line, "field", false);
