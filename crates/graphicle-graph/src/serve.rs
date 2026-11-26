@@ -4,11 +4,11 @@
 use crate::{Result, graph::Graph, paths, security, serve_find, serve_search::*, serve_text::*};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{BufRead, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::Instant,
 };
 pub fn load_graph(path: &Path) -> Result<Graph> {
@@ -198,20 +198,38 @@ struct Entry {
 struct CacheState {
     entries: VecDeque<Entry>,
     pinned: BTreeMap<PathBuf, Entry>,
+    /// Paths (and whether pinned) whose context is being rebuilt outside
+    /// the lock: one build per path at a time (Graphify 0.9.120, #5177).
+    loading: BTreeSet<(PathBuf, bool)>,
+}
+/// Ends a build in [`CacheState::loading`] and wakes its waiters, also
+/// when the build panics.
+struct Landing<'a> {
+    cache: &'a GraphContextCache,
+    flight: &'a (PathBuf, bool),
+}
+impl Drop for Landing<'_> {
+    fn drop(&mut self) {
+        let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.loading.remove(self.flight);
+        self.cache.built.notify_all();
+    }
 }
 pub struct GraphContextCache {
     max: usize,
     state: Mutex<CacheState>,
+    /// Signalled whenever a build in `loading` ends.
+    built: Condvar,
 }
 impl GraphContextCache {
     pub fn new(max: usize) -> Self {
         Self {
             max: max.max(1),
             state: Mutex::new(CacheState::default()),
+            built: Condvar::new(),
         }
     }
-    pub fn load(&self, path: &Path, pinned: bool) -> Result<Arc<GraphContext>> {
-        let path = crate::extractors::resolution::resolved(path);
+    fn stamp(path: &Path) -> Result<ContextStamp> {
         let meta = path
             .metadata()
             .map_err(|e| format!("graph.json not found: {}: {e}", path.display()))?;
@@ -221,38 +239,76 @@ impl GraphContextCache {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        let key = ContextStamp {
+        Ok(ContextStamp {
             graph: meta.into(),
             learning,
-        };
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if pinned {
-            if let Some(e) = state.pinned.get(&path).filter(|e| e.key == key) {
-                return Ok(e.context.clone());
+        })
+    }
+    /// The context of `path`, rebuilt when graph.json or its learning
+    /// sidecar changed. The rebuild runs outside the lock, so it never
+    /// stalls a request for another graph; while one is in flight for this
+    /// path, a caller holding an older context gets that one back at once,
+    /// and a caller with none waits for the build instead of starting a
+    /// second one (Graphify 0.9.120, #5177).
+    pub fn load(&self, path: &Path, pinned: bool) -> Result<Arc<GraphContext>> {
+        let path = crate::extractors::resolution::resolved(path);
+        let flight = (path.clone(), pinned);
+        loop {
+            let key = Self::stamp(&path)?;
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let current = if pinned {
+                state.pinned.get(&path).map(|e| (e.key == key, e.context.clone()))
+            } else if let Some(i) = state.entries.iter().position(|e| e.path == path)
+                && let Some(entry) = state.entries.remove(i)
+            {
+                let found = (entry.key == key, entry.context.clone());
+                state.entries.push_back(entry);
+                Some(found)
+            } else {
+                None
+            };
+            if let Some((true, context)) = current {
+                return Ok(context);
             }
-        } else if let Some(i) = state.entries.iter().position(|e| e.path == path)
-            && let Some(entry) = state.entries.remove(i)
-            && entry.key == key
-        {
-            let context = entry.context.clone();
-            state.entries.push_back(entry);
+            if state.loading.contains(&flight) {
+                if let Some((_, stale)) = current {
+                    return Ok(stale);
+                }
+                let state = self
+                    .built
+                    .wait_while(state, |s| s.loading.contains(&flight))
+                    .unwrap_or_else(|e| e.into_inner());
+                drop(state);
+                // The build waited on may be for an older write, or may have
+                // failed: look again.
+                continue;
+            }
+            state.loading.insert(flight.clone());
+            drop(state);
+            let landing = Landing {
+                cache: self,
+                flight: &flight,
+            };
+            let loaded = load_context(&path);
+            drop(landing);
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let context = Arc::new(loaded?);
+            let entry = Entry {
+                path: path.clone(),
+                key,
+                context: context.clone(),
+            };
+            if pinned {
+                state.pinned.insert(path, entry);
+            } else {
+                state.entries.retain(|e| e.path != path);
+                state.entries.push_back(entry);
+                while state.entries.len() > self.max {
+                    state.entries.pop_front();
+                }
+            }
             return Ok(context);
         }
-        let context = Arc::new(load_context(&path)?);
-        let entry = Entry {
-            path: path.clone(),
-            key,
-            context: context.clone(),
-        };
-        if pinned {
-            state.pinned.insert(path, entry);
-        } else {
-            state.entries.push_back(entry);
-            while state.entries.len() > self.max {
-                state.entries.pop_front();
-            }
-        }
-        Ok(context)
     }
     pub fn cached_paths(&self) -> Vec<PathBuf> {
         self.state

@@ -143,3 +143,36 @@ fn slice_coverage_must_be_complete() {
     assert!(!is_complete_slice_coverage(&[&a], Some(100)));
     assert!(!is_complete_slice_coverage(&[&a, &b], None));
 }
+
+/// Graphify 0.9.120 (#5177): a graph reload runs outside the cache lock and
+/// once per path. Callers racing on a first load all get the one build, and
+/// a caller holding the previous context is answered after a change.
+#[test]
+fn concurrent_first_loads_share_one_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("graph.json");
+    let write = |label: &str| {
+        let data = json!({"directed": false, "multigraph": false, "graph": {},
+            "nodes": [{"id": "a", "label": label, "source_file": "a.py"}],
+            "links": []});
+        std::fs::write(&path, data.to_string()).unwrap();
+    };
+    write("first");
+    let cache = graphicle::serve::GraphContextCache::new(4);
+    let contexts = std::thread::scope(|s| {
+        let handles = (0..8)
+            .map(|_| s.spawn(|| cache.load(&path, false).unwrap()))
+            .collect::<Vec<_>>();
+        handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+    });
+    assert!(
+        contexts
+            .iter()
+            .all(|c| std::sync::Arc::ptr_eq(c, &contexts[0]))
+    );
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write("second, longer");
+    let reloaded = cache.load(&path, false).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&reloaded, &contexts[0]));
+    assert_eq!(cache.cached_paths().len(), 1);
+}
