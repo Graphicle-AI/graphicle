@@ -251,18 +251,53 @@ pub fn stem_filename_budget_with(
         limit.min(WINDOWS_MAX_PATH - 1 - absolute_dir.chars().count() as i64 - 1 - reserve - 3),
     )
 }
-pub fn stem_filename_budget(output_dir: &Path, reserve: i64, limit: i64) -> i64 {
-    if !cfg!(windows) {
-        return limit;
+/// `_component_name_max` (Graphify 0.9.118, #2109): `PC_NAME_MAX` (bytes per
+/// path component) of the filesystem holding `directory`, asked of its
+/// nearest existing ancestor when it does not exist yet; `None` when unknown.
+#[cfg(unix)]
+fn component_name_max(directory: &Path) -> Option<i64> {
+    for candidate in directory.ancestors() {
+        let probe = if candidate.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            candidate
+        };
+        if !probe.exists() {
+            continue;
+        }
+        let path = std::ffi::CString::new(probe.as_os_str().as_encoded_bytes()).ok()?;
+        // SAFETY: `path` is a valid NUL-terminated string that outlives the
+        // call, and pathconf reads it only.
+        let name_max = unsafe { nix::libc::pathconf(path.as_ptr(), nix::libc::_PC_NAME_MAX) };
+        return (name_max > 0).then_some(name_max as i64);
     }
-    let base = if output_dir.is_absolute() {
-        output_dir.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(output_dir)
-    } else {
-        return limit;
-    };
-    stem_filename_budget_with(&base.to_string_lossy(), true, reserve, limit)
+    None
+}
+pub fn stem_filename_budget(output_dir: &Path, reserve: i64, limit: i64) -> i64 {
+    // On POSIX the filesystem's NAME_MAX caps the stem, less the reserve and
+    // `.md`; under the usual 255 that is still `limit`, so output is
+    // unchanged there (eCryptfs reports 143, #2109).
+    #[cfg(unix)]
+    {
+        match component_name_max(output_dir) {
+            Some(name_max) => MIN_STEM_BUDGET.max(limit.min(name_max - reserve - 3)),
+            None => limit,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if !cfg!(windows) {
+            return limit;
+        }
+        let base = if output_dir.is_absolute() {
+            output_dir.to_path_buf()
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(output_dir)
+        } else {
+            return limit;
+        };
+        stem_filename_budget_with(&base.to_string_lossy(), true, reserve, limit)
+    }
 }
 
 pub struct ReplaceError {
