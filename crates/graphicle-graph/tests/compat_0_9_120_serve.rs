@@ -69,3 +69,20 @@ fn python_local_import_shadows_a_same_file_twin() {
     assert!(!calls("caller()"), "{:?}", r["edges"]);
     assert!(calls("other()"), "{:?}", r["edges"]);
 }
+
+#[test]
+fn exporters_make_the_destination_folder_and_take_null_labels() {
+    let data = json!({"directed": false, "multigraph": false, "graph": {},
+        "nodes": [{"id": "a", "label": null}, {"id": "b", "label": ""}],
+        "links": [{"source": "a", "target": "b", "relation": "calls", "confidence": "EXTRACTED"}]});
+    let g = graphicle::paths::load_node_link_graph(&data).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cypher = dir.path().join("nested/one/graph.cypher");
+    graphicle::export::to_cypher(&g, &cypher).unwrap();
+    let text = std::fs::read_to_string(&cypher).unwrap();
+    assert!(text.ends_with('\n'));
+    assert!(text.contains("'a'"), "{text}");
+    let graphml = dir.path().join("nested/two/graph.graphml");
+    graphicle::export::to_graphml(&g, &Vec::new(), &graphml).unwrap();
+    assert!(graphml.is_file());
+}

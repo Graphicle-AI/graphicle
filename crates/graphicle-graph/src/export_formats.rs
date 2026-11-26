@@ -177,6 +177,10 @@ pub fn to_graphml(graph: &Graph, communities: &Communities, output: &Path) -> Re
     let name = output
         .file_name()
         .map_or_else(|| "graph.graphml".into(), |n| n.to_string_lossy());
+    // The destination folder is made first (Graphify 0.9.120).
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(crate::Error::from)?;
+    }
     paths::replace_file(
         output,
         &format!(".{name}."),

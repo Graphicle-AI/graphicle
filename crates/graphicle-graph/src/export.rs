@@ -1182,7 +1182,9 @@ pub fn to_cypher(graph: &Graph, output: &Path) -> Result<()> {
             .ok_or("Cypher node ID must be a string")?;
         lines.push(format!("MATCH (a {{id: '{}'}}), (b {{id: '{}'}}) MERGE (a)-[:{rel} {{confidence: '{}'}}]->(b);",cypher_escape(u),cypher_escape(v),cypher_escape(conf)));
     }
-    fs::write(output, lines.join("\n")).map_err(crate::Error::from)
+    // Written atomically, folders made first and ending in a newline
+    // (Graphify 0.9.120).
+    paths::write_text_atomic(output, &(lines.join("\n") + "\n")).map_err(crate::Error::from)
 }
 
 #[cfg(test)]
