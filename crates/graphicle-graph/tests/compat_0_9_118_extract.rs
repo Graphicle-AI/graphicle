@@ -170,3 +170,29 @@ fn swift_method_twins_keep_their_own_nodes() {
     assert_eq!((public.len(), private.len()), (1, 1), "{:?}", r["nodes"]);
     assert_ne!(public, private);
 }
+
+/// Graphify 0.9.109 (#5193): an explicit interface implementation
+/// (`int IA.Get()`) gets its own salted node, is no call target by name,
+/// and leaves the ordinary `Get()` on the plain id.
+#[test]
+fn csharp_explicit_interface_implementation_is_kept_apart() {
+    let r = run(&[(
+        "Svc.cs",
+        "interface IA { int Get(); }\nclass Svc : IA {\n    int IA.Get() { return 1; }\n    public int Get() { return 2; }\n    public int Use() { return Get(); }\n}\n",
+    )]);
+    let nodes = r["nodes"].as_array().unwrap();
+    let gets = nodes
+        .iter()
+        .filter(|n| n["label"] == ".Get()" && n["id"].as_str().unwrap().contains("svc"))
+        .collect::<Vec<_>>();
+    assert_eq!(gets.len(), 2, "{nodes:?}");
+    let explicit = gets
+        .iter()
+        .find(|n| n["metadata"]["explicit_interface"] == "IA")
+        .expect("explicit node");
+    let plain = gets.iter().find(|n| n["metadata"]["explicit_interface"].is_null()).unwrap();
+    assert!(explicit["id"].as_str().unwrap().len() > plain["id"].as_str().unwrap().len());
+    assert!(calls(&r).iter().any(|(s, t)| s == ".Use()" && t == ".Get()"));
+    let explicit_id = explicit["id"].clone();
+    assert!(!r["edges"].as_array().unwrap().iter().any(|e| e["relation"] == "calls" && e["target"] == explicit_id));
+}

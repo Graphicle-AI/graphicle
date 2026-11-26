@@ -766,6 +766,8 @@ impl<'a, 't> Engine<'a, 't> {
         let mut id = make_id([parent.unwrap_or(&self.stem), &sanitized]);
         // C# overloads (0.9.95, #4584): `(plain id, signature, metadata)`.
         let mut overload = None;
+        // A C# explicit interface implementation's metadata (#5193).
+        let mut explicit_meta: Option<Value> = None;
         if self.is("python") {
             id = python_underscore_salted_nid(&id, &sanitized, &self.underscore);
         } else if self.is("lua") && self.underscore.contains_key(&id) {
@@ -786,15 +788,32 @@ impl<'a, 't> Engine<'a, 't> {
                 // the first: the first declaration keeps the plain id, each
                 // other signature is salted like #3302/#4415.
                 let (signature, mut meta) = csharp_method_signature(n, self.source);
+                // `int IA.Get()` is reachable only through IA: never the same
+                // member as a public `Get()`, so it always takes a salted id
+                // keyed by its specifier, and is no one's overload peer
+                // (Graphify 0.9.109, #5193).
+                let explicit = children(n)
+                    .into_iter()
+                    .find(|c| c.kind_name() == "explicit_interface_specifier")
+                    .map(|c| self.text(c).split_whitespace().collect::<String>());
+                let key = format!("{}{signature}", explicit.as_deref().unwrap_or(""));
+                if let Some(spec) = &explicit {
+                    meta["explicit_interface"] = json!(csharp_explicit_interface_name(spec));
+                }
                 let group = self.csharp_overloads.entry(id.clone()).or_default();
                 let plain = id.clone();
-                if !group.is_empty() && !group.iter().any(|(sig, _, _)| *sig == signature) {
+                if explicit.is_some() || (!group.is_empty() && !group.iter().any(|(sig, _, _)| *sig == key)) {
                     use sha1::Digest;
-                    let salt = format!("{:x}", sha1::Sha1::digest(signature.as_bytes()));
+                    let salt = format!("{:x}", sha1::Sha1::digest(key.as_bytes()));
                     id = make_id([id.as_str(), &salt[..6]]);
                 }
                 meta["signature"] = json!(signature);
-                overload = Some((plain, signature, meta));
+                // An explicit implementation stays out of the group, so it
+                // cannot push a later ordinary method onto a salted id.
+                overload = (explicit.is_none()).then_some((plain, key, meta.clone()));
+                if explicit.is_some() {
+                    explicit_meta = Some(meta);
+                }
             }
         } else if self.js()
             && let Some(class) = parent
@@ -872,6 +891,9 @@ impl<'a, 't> Engine<'a, 't> {
         let mut meta = Value::Null;
         if let Some((_, _, overload_meta)) = &overload {
             meta = overload_meta.clone();
+        }
+        if let Some(explicit) = explicit_meta.take() {
+            meta = explicit;
         }
         if self.is("ruby") && parent.is_some() {
             let kind = if n.kind_name() == "singleton_method" {

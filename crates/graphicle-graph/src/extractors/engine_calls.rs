@@ -1490,6 +1490,12 @@ impl<'a, 't> Engine<'a, 't> {
                         && let Some(peers) = self.csharp_overloads.values().find(|group| {
                             group.len() > 1 && group.iter().any(|(_, id, _)| *id == found)
                         })
+                        && let peers = peers
+                            .iter()
+                            .filter(|(_, _, meta)| !crate::build::truthy(&meta["explicit_interface"]))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                        && peers.len() > 1
                     {
                         let picked = csharp_pick_overload(
                             peers.iter().map(|(_, id, meta)| (id.as_str(), meta)),
@@ -1969,6 +1975,11 @@ impl<'a, 't> Engine<'a, 't> {
             // `new` or an initializer, never a bare call, and must not shadow
             // the type (Graphify 0.9.104, #5054).
             if self.is("c_sharp") && n["metadata"]["kind"] == "constructor" {
+                continue;
+            }
+            // An explicit interface implementation (`int IA.Get()`) is
+            // called only through the interface (Graphify 0.9.109, #5193).
+            if self.is("c_sharp") && crate::build::truthy(&n["metadata"]["explicit_interface"]) {
                 continue;
             }
             let label = n["label"]

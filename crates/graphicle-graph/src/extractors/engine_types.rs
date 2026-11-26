@@ -2034,6 +2034,23 @@ pub fn java_argc(call: Node<'_>) -> Option<i64> {
             .count() as i64
     }))
 }
+/// `_csharp_explicit_interface_name` (Graphify 0.9.109, #5193): the
+/// interface's simple name in an explicit-implementation specifier
+/// (`Ns.IStore<int>.` -> `IStore`).
+pub fn csharp_explicit_interface_name(specifier: &str) -> String {
+    let text = specifier.trim().trim_end_matches('.');
+    let mut depth = 0i32;
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.rsplit('.').next().unwrap_or("").trim().to_string()
+}
 /// `_csharp_argc`: the argument count of a C# invocation, `None` for anything
 /// else (an object creation).
 pub fn csharp_argc(call: Node<'_>) -> Option<i64> {

@@ -1113,6 +1113,14 @@ pub fn is_csharp_constructor_node(node: &Value) -> bool {
         && crate::rcfile::effective_suffix(crate::python_compat::string(&node["source_file"]))
             == ".cs"
 }
+/// `is_csharp_explicit_interface_node` (Graphify 0.9.109, #5193): a C#
+/// explicit interface implementation (`int IA.Get()`), reachable only
+/// through the interface, so the name-keyed call indexes leave it out.
+pub fn is_csharp_explicit_interface_node(node: &Value) -> bool {
+    crate::build::truthy(&node["metadata"]["explicit_interface"])
+        && crate::rcfile::effective_suffix(crate::python_compat::string(&node["source_file"]))
+            == ".cs"
+}
 pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mut Vec<E>) {
     // Case and `_` are part of a C# name: `Put` and `_Put` are two methods,
     // so `this.Put()` must not bind to `_Put` (#4415). Only the label
@@ -1174,8 +1182,9 @@ pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
         enclosing
             .entry(rs(e, "target").into())
             .or_insert_with(|| rs(e, "source").into());
-        if is_csharp_constructor_node(method) {
-            // Owns its calls (`enclosing`), but is never `x.Name()`.
+        if is_csharp_constructor_node(method) || is_csharp_explicit_interface_node(method) {
+            // Owns its calls (`enclosing`), but is never `x.Name()`; an
+            // explicit implementation is reached only through its interface.
             continue;
         }
         if method["metadata"]["kind"] == "operator" {

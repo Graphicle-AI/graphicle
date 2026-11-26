@@ -2350,6 +2350,7 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         if s(n, "file_type") != "rationale"
             && s(n, "type") != "namespace"
             && !crate::extract_members::is_csharp_constructor_node(n)
+            && !crate::extract_members::is_csharp_explicit_interface_node(n)
         {
             let name = s(n, "label")
                 .trim_matches(['(', ')'])
@@ -2560,6 +2561,7 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
                     node_by_id.get(id).is_some_and(|n| {
                         n["metadata"].get("arity").is_some()
                             && !crate::extract_members::is_csharp_constructor_node(n)
+                            && !crate::extract_members::is_csharp_explicit_interface_node(n)
                     })
                 };
                 for e in edges.iter() {
