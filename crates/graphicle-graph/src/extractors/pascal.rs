@@ -646,6 +646,120 @@ impl<'tree> Extractor<'_, 'tree> {
         }
     }
 }
+/// `_pascal_parse_health`: `(bytes inside ERROR nodes, -first error byte)`,
+/// lower is better: one ERROR wrapping a whole unit must not outrank a parse
+/// that recovered all but a few statements.
+fn parse_health(root: tree_sitter::Node<'_>) -> (usize, i64) {
+    let (mut covered, mut first) = (0usize, -1i64);
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "ERROR" || node.is_missing() {
+            covered += node.end_byte() - node.start_byte();
+            if first < 0 || (node.start_byte() as i64) < first {
+                first = node.start_byte() as i64;
+            }
+            continue;
+        }
+        stack.extend((0..node.child_count()).filter_map(|i| node.child(i)));
+    }
+    if covered == 0 { (0, 1) } else { (covered, -first) }
+}
+/// The end of a `//` or `(* *)` comment at `i`; `None` when there is none.
+fn skip_comment(source: &[u8], i: usize) -> Option<usize> {
+    let n = source.len();
+    let find = |pat: &[u8], from: usize| {
+        source[from..]
+            .windows(pat.len())
+            .position(|w| w == pat)
+            .map(|p| p + from)
+    };
+    if source[i..].starts_with(b"//") {
+        return Some(find(b"\n", i).map_or(n, |j| j + 1));
+    }
+    if source[i..].starts_with(b"(*") {
+        return Some(find(b"*)", i).map_or(n, |j| j + 2));
+    }
+    None
+}
+/// The end of the string literal opening at `i` (just past its quote).
+fn skip_string(source: &[u8], mut i: usize) -> usize {
+    let n = source.len();
+    i += 1;
+    while i < n {
+        if source[i] == b'\'' {
+            if source.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        if source[i] == b'\n' {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+/// `_normalize_pascal_escaped_string_literals`: the leading escaped
+/// apostrophe of a literal blanked at identical length.
+fn normalize_escaped_string_literals(source: &[u8]) -> Option<Vec<u8>> {
+    let mut out = source.to_vec();
+    let (mut i, n, mut changed) = (0, source.len(), false);
+    while i < n {
+        if let Some(next) = skip_comment(source, i) {
+            i = next;
+            continue;
+        }
+        if source[i] == b'{' {
+            i = source[i..]
+                .iter()
+                .position(|&b| b == b'}')
+                .map_or(n, |p| i + p + 1);
+            continue;
+        }
+        if source[i] == b'\'' {
+            let start = i;
+            let leading = source.get(i + 1..i + 3) == Some(&b"''"[..]);
+            i = skip_string(source, i);
+            if leading && i - start >= 4 {
+                out[start + 1..start + 3].copy_from_slice(b"xx");
+                changed = true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    changed.then_some(out)
+}
+/// `_normalize_pascal_compiler_directives`: `{$...}` disguised as an
+/// ordinary `{...}` comment at identical length.
+fn normalize_compiler_directives(source: &[u8]) -> Option<Vec<u8>> {
+    let mut out = source.to_vec();
+    let (mut i, n, mut changed) = (0, source.len(), false);
+    while i < n {
+        if let Some(next) = skip_comment(source, i) {
+            i = next;
+            continue;
+        }
+        if source[i] == b'\'' {
+            i = skip_string(source, i);
+            continue;
+        }
+        if source[i] == b'{' {
+            if source.get(i + 1) == Some(&b'$') {
+                out[i + 1] = b' ';
+                changed = true;
+            }
+            i = source[i..]
+                .iter()
+                .position(|&b| b == b'}')
+                .map_or(n, |p| i + p + 1);
+            continue;
+        }
+        i += 1;
+    }
+    changed.then_some(out)
+}
 pub fn extract(path: &Path) -> Result<Value> {
     let source = match super::base::read_source_bytes(path, true) {
         Ok(s) => s,
@@ -655,9 +769,24 @@ pub fn extract(path: &Path) -> Result<Value> {
     parser
         .set_language(&graphicle_tree_sitter_pascal::LANGUAGE.into())
         .map_err(crate::Error::from)?;
-    let Some(tree) = parser.parse(&source, None) else {
+    let Some(mut tree) = parser.parse(&source, None) else {
         return Ok(extract_regex(path));
     };
+    // A leading escaped apostrophe in a string, or a compiler directive
+    // between a routine header and its `begin`, makes the grammar drop the
+    // rest of the unit: those bytes are masked at identical length and the
+    // reparse kept only when it parses better. Node text is still read from
+    // the original source (Graphify 0.9.112, #5264).
+    if tree.root_node().has_error() {
+        let masked = normalize_escaped_string_literals(&source);
+        let masked = normalize_compiler_directives(masked.as_deref().unwrap_or(&source)).or(masked);
+        if let Some(masked) = masked
+            && let Some(retry) = parser.parse(&masked, None)
+            && parse_health(retry.root_node()) < parse_health(tree.root_node())
+        {
+            tree = retry;
+        }
+    }
     let mut e = Extractor {
         source: &source,
         out: Output::new(path),

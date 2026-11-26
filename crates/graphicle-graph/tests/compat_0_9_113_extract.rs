@@ -345,3 +345,30 @@ fn tsconfig_exact_paths_alias_references_its_file() {
         );
     }
 }
+
+/// Graphify 0.9.112 (#5264): a Pascal unit whose string starts with an
+/// escaped apostrophe, or with a directive between a routine header and its
+/// `begin`, keeps the declarations after it.
+#[test]
+fn pascal_units_the_grammar_cannot_parse_are_recovered() {
+    for (file, text, later) in [
+        (
+            "SqlBuilder.pas",
+            "unit SqlBuilder;\n\ninterface\n\ntype\n  TSqlBuilder = class\n    function QuotedLookup(const Name: string): string;\n    function AfterTheQuotedLiteral: Integer;\n  end;\n\nimplementation\n\nfunction TSqlBuilder.QuotedLookup(const Name: string): string;\nbegin\n  Result := 'select db_id('''+Name+''') as dbname';\nend;\n\nfunction TSqlBuilder.AfterTheQuotedLiteral: Integer;\nbegin\n  Result := 1;\nend;\n\nend.\n",
+            "AfterTheQuotedLiteral",
+        ),
+        (
+            "Guarded.pas",
+            "unit Guarded;\n\ninterface\n\ntype\n  TGuarded = class\n    procedure WithGuardedLocals;\n    function AfterTheDirective: Integer;\n  end;\n\nimplementation\n\nprocedure TGuarded.WithGuardedLocals;\n{$IFDEF SOME_BUILD}\nvar\n  Scratch: Integer;\n{$ENDIF}\nbegin\n{$IFDEF SOME_BUILD}\n  Scratch := 1;\n{$ENDIF}\nend;\n\nfunction TGuarded.AfterTheDirective: Integer;\nbegin\n  Result := 2;\nend;\n\nend.\n",
+            "AfterTheDirective",
+        ),
+    ] {
+        let r = run(&[(file, text)]);
+        let found = r["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["label"].as_str().is_some_and(|l| l.contains(later)) && n["source_location"] != "L8" && n["source_location"] != "L7");
+        assert!(found, "{file}: {:?}", r["nodes"]);
+    }
+}
