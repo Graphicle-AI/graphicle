@@ -312,3 +312,28 @@ fn plain_import_member_call_binds_to_function_node() {
     assert_eq!(imports.len(), 1, "{imports:?}");
     assert_eq!(label(&imports[0]["target"]), "b.py");
 }
+
+// --- VB.NET multi-line strings (#5320) ----------------------------------
+
+#[test]
+fn vbnet_methods_after_a_multiline_string_survive() {
+    let body = "Public Class Demo\n    Public Sub Antes()\n        Dim a = 1\n    End Sub\n    Public Sub Medio(ByVal id As String)\n        Dim s = \"\n        var el = document.getElementById('abc');\n        return el;\"\n        Antes()\n    End Sub\n\n    Public Sub Despues()\n        Antes()\n    End Sub\nEnd Class\n";
+    let r = run(&[("Demo.vb", body)]);
+    let nodes = r["nodes"].as_array().unwrap();
+    let node = |label: &str| nodes.iter().find(|n| n["label"] == label).cloned();
+    for label in ["Antes()", "Medio()", "Despues()"] {
+        assert!(node(label).is_some(), "{label}: {nodes:?}");
+    }
+    assert_eq!(node("Despues()").unwrap()["source_location"], "L12");
+    let antes = node("Antes()").unwrap()["id"].clone();
+    let callers = r["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["relation"] == "calls" && e["target"] == antes)
+        .map(|e| e["source"].clone())
+        .collect::<Vec<_>>();
+    for caller in ["Medio()", "Despues()"] {
+        assert!(callers.contains(&node(caller).unwrap()["id"]), "{caller}");
+    }
+}

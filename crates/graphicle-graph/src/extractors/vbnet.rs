@@ -400,6 +400,83 @@ impl<'t> Extractor<'t, '_> {
         }
     }
 }
+/// `_flatten_multiline_strings` (Graphify 0.9.114, #5320): VB 14 lets a
+/// string cross line breaks, but the pinned grammar only reads single-line
+/// strings; the text after the break is read as code and an unclosed `(`
+/// loses the rest of the file. Each such literal becomes `""` and every line
+/// break inside it ` _` plus the break, so the statement stays one logical
+/// line and every later line keeps its number.
+fn flatten_multiline_strings(source: &[u8]) -> Vec<u8> {
+    let n = source.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0;
+    let mut at_token_start = true;
+    while i < n {
+        let ch = source[i];
+        // A comment (`'` or REM) runs to the end of the line.
+        let rem = at_token_start
+            && source.get(i..i + 3).is_some_and(|w| w.eq_ignore_ascii_case(b"rem"))
+            && (i + 3 == n || b" \t:\r\n".contains(&source[i + 3]));
+        if ch == b'\'' || rem {
+            let end = source[i..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(n, |p| i + p);
+            out.extend_from_slice(&source[i..end]);
+            i = end;
+            continue;
+        }
+        if ch == b'"' || (ch == b'$' && source.get(i + 1) == Some(&b'"')) {
+            let start = i;
+            let interpolated = ch == b'$';
+            let mut j = i + if interpolated { 2 } else { 1 };
+            let mut depth = 0usize;
+            while j < n {
+                let c = source[j];
+                if interpolated && c == b'{' {
+                    depth += 1;
+                } else if interpolated && c == b'}' && depth > 0 {
+                    depth -= 1;
+                } else if c == b'"' && depth == 0 {
+                    if source.get(j + 1) == Some(&b'"') {
+                        j += 2;
+                        continue;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            if j >= n {
+                // Unterminated: left to the parser.
+                out.extend_from_slice(&source[start..]);
+                break;
+            }
+            let literal = &source[start..=j];
+            let breaks = literal.iter().filter(|&&b| b == b'\n').count();
+            if breaks > 0 {
+                out.extend_from_slice(b"\"\"");
+                for _ in 0..breaks {
+                    out.extend_from_slice(b" _\n");
+                }
+            } else {
+                out.extend_from_slice(literal);
+            }
+            i = j + 1;
+            at_token_start = false;
+            continue;
+        }
+        out.push(ch);
+        at_token_start = !(ch.is_ascii_alphanumeric() || ch == b'_' || ch >= 0x80);
+        i += 1;
+    }
+    out
+}
+/// `_OPEN_STRING_LINE`: a line whose last `"` opens a string the line never
+/// closes, with no `'` comment before it.
+static OPEN_STRING_LINE: std::sync::LazyLock<regex::bytes::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::bytes::Regex::new(r#"(?m)^(?:[^'"\r\n]|"[^"\r\n]*")*"[^"\r\n]*\r?$"#).unwrap()
+    });
 pub fn extract_vbnet(path: &Path) -> Value {
     let source = match super::base::read_source_bytes(path, true) {
         Ok(source) => source,
@@ -411,6 +488,13 @@ pub fn extract_vbnet(path: &Path) -> Value {
     if let Err(error) = parser.set_language(&graphicle_tree_sitter_vb_dotnet::LANGUAGE.into()) {
         return json!({"nodes":[],"edges":[],"error":format!("VB.NET grammar failed to load: {error}")});
     }
+    // Multi-line strings are flattened before the parse: the grammar's error
+    // recovery on them is lossy and slow.
+    let source = if OPEN_STRING_LINE.is_match(&source) {
+        flatten_multiline_strings(&source)
+    } else {
+        source
+    };
     let Some(tree) = parser.parse(&source, None) else {
         return json!({"nodes":[],"edges":[],"error":"VB.NET grammar failed to load: parse cancelled"});
     };
