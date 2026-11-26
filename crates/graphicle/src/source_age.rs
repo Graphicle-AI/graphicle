@@ -196,7 +196,23 @@ pub fn file_dates(
         if git_dated.contains(path) {
             continue;
         }
-        let modified = std::fs::symlink_metadata(root.join(path))
+        // A path of the tree, relative and inside it: a stored path that is
+        // absolute or names another machine is not looked at
+        // (GHSA-g6c9-j4vm-mwq4).
+        let relative = Path::new(path);
+        if relative.has_root()
+            || relative.is_absolute()
+            || graphicle::path_guard::is_unc_like(relative)
+            || path.split(['/', '\\']).any(|part| part == "..")
+        {
+            continue;
+        }
+        let full = root.join(path);
+        // Nor through a folder link to another machine.
+        if graphicle::path_guard::link_points_remote(&full) {
+            continue;
+        }
+        let modified = std::fs::symlink_metadata(&full)
             .and_then(|meta| meta.modified())
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
