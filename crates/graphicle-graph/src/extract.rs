@@ -543,6 +543,14 @@ pub fn register_resolvers() {
             &[".pas", ".pp", ".dpr", ".dpk", ".inc"],
             Arc::new(|p, n, e| crate::pascal_resolution::resolve_pascal_inherited_calls(p, n, e)),
         );
+        // Pascal calls through a global object (Graphify 0.9.112, #3101).
+        add(
+            "pascal_singleton_calls",
+            crate::pascal_resolution::PASCAL_SUFFIXES,
+            Arc::new(|p, n, e| {
+                crate::pascal_singleton_resolution::resolve_pascal_singleton_calls(p, n, e)
+            }),
+        );
         // A Delphi or Lazarus form linked to the unit that implements it
         // (Graphify 0.9.112).
         add(
@@ -665,6 +673,12 @@ pub fn register_resolvers() {
                 "pascal_inherited_calls",
                 resolver_registry::any_form!(|p, n, e| {
                     crate::pascal_resolution::resolve_pascal_inherited_calls_any(p, n, e)
+                }),
+            ),
+            (
+                "pascal_singleton_calls",
+                resolver_registry::any_form!(|p, n, e| {
+                    crate::pascal_singleton_resolution::resolve_pascal_singleton_calls_any(p, n, e)
                 }),
             ),
             (

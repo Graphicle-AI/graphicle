@@ -808,6 +808,7 @@ mod tests {
             "erlang_remote_calls",
             "pascal_base_classes",
             "pascal_inherited_calls",
+            "pascal_singleton_calls",
             "dfm_form_handlers",
             "csharp_interface_dispatch",
             "swift_protocol_dispatch",

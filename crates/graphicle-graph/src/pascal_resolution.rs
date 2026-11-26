@@ -129,6 +129,12 @@ fn inherited_calls<P: PerFile, E: Rec>(
         if !truthy(caller) || !truthy(name) {
             continue;
         }
+        // `Obj.Method` is a call on another object, not one Delphi looks up
+        // the caller's ancestors for; the global-object pass takes it
+        // (Graphify 0.9.112). `Self.Method` carries no qualifier.
+        if truthy(at(call, "qualifier")) {
+            continue;
+        }
         let Some(owner) = owners.get(&key(caller)?).filter(|v| truthy(v)) else {
             continue;
         };
