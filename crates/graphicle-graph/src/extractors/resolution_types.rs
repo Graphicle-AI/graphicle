@@ -342,8 +342,14 @@ pub fn merge_decl_def_classes(nodes: &mut Vec<Value>, edges: &mut Vec<Value>) {
         // `also_seen` (Graphify 0.9.115, #5362).
         let site = if s(e, "relation") == "calls" {
             (
-                e.get("source_file").cloned().unwrap_or(Value::Null).to_string(),
-                e.get("source_location").cloned().unwrap_or(Value::Null).to_string(),
+                e.get("source_file")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+                    .to_string(),
+                e.get("source_location")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+                    .to_string(),
             )
         } else {
             (String::new(), String::new())

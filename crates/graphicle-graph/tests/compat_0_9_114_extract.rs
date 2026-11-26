@@ -31,7 +31,10 @@ fn nodes() -> Value {
 fn ast_edge_wins_a_tie_with_its_semantic_copy() {
     let ast = json!({"source": "service_place", "target": "helpers_normalize", "relation": "calls", "confidence": "EXTRACTED", "source_file": "src/service.py", "source_location": "L6", "_origin": "ast"});
     let copy = json!({"source": "service_place", "target": "helpers_normalize", "relation": "calls", "confidence": "EXTRACTED", "confidence_score": 1.0, "source_file": "docs/notes.md", "source_location": "L3", "_origin": "semantic"});
-    for edges in [vec![ast.clone(), copy.clone()], vec![copy.clone(), ast.clone()]] {
+    for edges in [
+        vec![ast.clone(), copy.clone()],
+        vec![copy.clone(), ast.clone()],
+    ] {
         let g = build(json!({"nodes": nodes(), "edges": edges, "hyperedges": []}));
         let kept = edge(&g, "service_place", "helpers_normalize");
         assert_eq!(kept["_origin"], "ast", "{kept}");
@@ -42,7 +45,10 @@ fn ast_edge_wins_a_tie_with_its_semantic_copy() {
     let mut scored = ast.clone();
     scored["confidence_score"] = json!(0.85);
     let g = build(json!({"nodes": nodes(), "edges": [copy, scored], "hyperedges": []}));
-    assert_eq!(edge(&g, "service_place", "helpers_normalize")["_origin"], "ast");
+    assert_eq!(
+        edge(&g, "service_place", "helpers_normalize")["_origin"],
+        "ast"
+    );
 }
 
 fn member_pair(structural: &str, back: &str, owner_first: bool) -> Value {
@@ -64,7 +70,13 @@ fn member_pair(structural: &str, back: &str, owner_first: bool) -> Value {
 fn membership_beats_only_an_opposite_usage_edge() {
     for structural in ["method", "contains"] {
         for owner_first in [true, false] {
-            for usage in ["calls", "indirect_call", "instantiates", "uses_static_prop", "references_constant"] {
+            for usage in [
+                "calls",
+                "indirect_call",
+                "instantiates",
+                "uses_static_prop",
+                "references_constant",
+            ] {
                 let kept = member_pair(structural, usage, owner_first);
                 assert_eq!(kept["relation"], structural, "{usage}");
             }
@@ -79,11 +91,11 @@ fn membership_beats_only_an_opposite_usage_edge() {
 #[test]
 fn call_filter_keeps_cross_repo_calls() {
     let data = json!({"directed": false, "multigraph": false, "graph": {},
-        "nodes": [{"id": "a", "label": "a()"}, {"id": "b", "label": "b()"}, {"id": "c", "label": "C"}],
-        "links": [
-            {"source": "a", "target": "b", "relation": "calls", "context": "cross_repo"},
-            {"source": "a", "target": "c", "relation": "references", "context": "cross_repo"},
-        ]});
+    "nodes": [{"id": "a", "label": "a()"}, {"id": "b", "label": "b()"}, {"id": "c", "label": "C"}],
+    "links": [
+        {"source": "a", "target": "b", "relation": "calls", "context": "cross_repo"},
+        {"source": "a", "target": "c", "relation": "references", "context": "cross_repo"},
+    ]});
     let g = graphicle::paths::load_node_link_graph(&data).unwrap();
     let h = graphicle::serve_text::filter_contexts(&g, &["call".to_string()]).unwrap();
     let relations = h
@@ -149,7 +161,10 @@ fn lombok_getter_types_a_chain() {
         .collect::<Vec<_>>();
     let go = id(".go()").unwrap();
     assert!(calls.contains(&(go.as_str(), getter.as_str())), "{calls:?}");
-    assert!(calls.contains(&(go.as_str(), id(".work()").unwrap().as_str())), "{calls:?}");
+    assert!(
+        calls.contains(&(go.as_str(), id(".work()").unwrap().as_str())),
+        "{calls:?}"
+    );
 }
 
 // --- Kotlin member calls through the receiver's declared type -----------
@@ -197,7 +212,11 @@ fn kotlin_call_through_an_interface_typed_receiver_lands_on_the_interface() {
             .filter(|(_, t)| t.0 == ".greet()")
             .map(|(s, t)| (s.0, t.2))
             .collect::<Vec<_>>();
-        assert_eq!(calls, vec![(".use()".to_string(), "L2".to_string())], "{usage}");
+        assert_eq!(
+            calls,
+            vec![(".use()".to_string(), "L2".to_string())],
+            "{usage}"
+        );
         let mut dispatch = located(&r, "dispatches_to")
             .into_iter()
             .filter(|(s, _)| s.2 == "L2")
@@ -212,9 +231,18 @@ fn kotlin_call_through_an_interface_typed_receiver_lands_on_the_interface() {
 fn kotlin_receiver_typed_in_another_file_resolves_across_files() {
     let r = run(&[
         ("Greeter.kt", "interface Greeter {\n    fun greet()\n}\n"),
-        ("Hello.kt", "class Hello : Greeter {\n    override fun greet() {}\n}\n"),
-        ("Hi.kt", "class Hi : Greeter {\n    override fun greet() {}\n}\n"),
-        ("Use.kt", "class Use {\n    fun use(g: Greeter) {\n        g.greet()\n    }\n}\n"),
+        (
+            "Hello.kt",
+            "class Hello : Greeter {\n    override fun greet() {}\n}\n",
+        ),
+        (
+            "Hi.kt",
+            "class Hi : Greeter {\n    override fun greet() {}\n}\n",
+        ),
+        (
+            "Use.kt",
+            "class Use {\n    fun use(g: Greeter) {\n        g.greet()\n    }\n}\n",
+        ),
     ]);
     let files = located(&r, "calls")
         .into_iter()
@@ -243,7 +271,9 @@ fn kotlin_local_and_untyped_receivers() {
     // An untyped receiver does not guess between same-named methods.
     let r = run(&[(
         "a.kt",
-        &format!("{GREETERS}class Use {{\n    fun use(xs: List<Greeter>) {{\n        xs.forEach {{ it.greet() }}\n    }}\n}}\n"),
+        &format!(
+            "{GREETERS}class Use {{\n    fun use(xs: List<Greeter>) {{\n        xs.forEach {{ it.greet() }}\n    }}\n}}\n"
+        ),
     )]);
     assert!(!located(&r, "calls").iter().any(|(_, t)| t.0 == ".greet()"));
     // ... but binds a name declared once.
@@ -300,7 +330,11 @@ fn plain_import_member_call_binds_to_function_node() {
             .unwrap()
             .iter()
             .filter(|e| relations.contains(&e["relation"].as_str().unwrap_or("")))
-            .filter(|e| e["source_file"].as_str().is_some_and(|f| f.ends_with("c.py")))
+            .filter(|e| {
+                e["source_file"]
+                    .as_str()
+                    .is_some_and(|f| f.ends_with("c.py"))
+            })
             .filter(|e| e["target"] != "sys")
             .cloned()
             .collect::<Vec<_>>()

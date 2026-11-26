@@ -415,7 +415,9 @@ fn flatten_multiline_strings(source: &[u8]) -> Vec<u8> {
         let ch = source[i];
         // A comment (`'` or REM) runs to the end of the line.
         let rem = at_token_start
-            && source.get(i..i + 3).is_some_and(|w| w.eq_ignore_ascii_case(b"rem"))
+            && source
+                .get(i..i + 3)
+                .is_some_and(|w| w.eq_ignore_ascii_case(b"rem"))
             && (i + 3 == n || b" \t:\r\n".contains(&source[i + 3]));
         if ch == b'\'' || rem {
             let end = source[i..]
@@ -491,7 +493,7 @@ pub fn extract_vbnet(path: &Path) -> Value {
     // Multi-line strings are flattened before the parse: the grammar's error
     // recovery on them is lossy and slow.
     let source = if OPEN_STRING_LINE.is_match(&source) {
-        flatten_multiline_strings(&source)
+        flatten_multiline_strings(&source).into()
     } else {
         source
     };

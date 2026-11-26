@@ -31,10 +31,9 @@ pub fn resolve_kotlin_interface_dispatch_any<P: PerFile, E: Rec>(
 }
 pub fn dispatch(request: &Value) -> Result<Value> {
     match request["operation"].as_str().unwrap_or("") {
-        "kotlin_dispatch.resolve" => crate::interface_dispatch::resolve_request(
-            request,
-            resolve_kotlin_interface_dispatch,
-        ),
+        "kotlin_dispatch.resolve" => {
+            crate::interface_dispatch::resolve_request(request, resolve_kotlin_interface_dispatch)
+        }
         _ => Err("Unknown Kotlin dispatch operation".into()),
     }
 }

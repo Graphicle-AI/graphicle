@@ -372,7 +372,10 @@ pub fn finalize_raw_graph_endpoints(data: &mut Value) -> usize {
 /// reference must not bind to an unrelated `PunchType.java`.
 /// Whether a node is a file node: labelled with its source file's name.
 fn is_file_node(label: Option<&Value>, source_file: Option<&Value>) -> bool {
-    let Some(sf) = source_file.and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+    let Some(sf) = source_file
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
         return false;
     };
     Path::new(sf)
@@ -1079,7 +1082,8 @@ fn same_relation_is_weaker(
     if ast(old) != ast(new) {
         return ast(old);
     }
-    old.get("source_location").is_some_and(truthy) && !new.get("source_location").is_some_and(truthy)
+    old.get("source_location").is_some_and(truthy)
+        && !new.get("source_location").is_some_and(truthy)
         || old
             .get("confidence_score")
             .and_then(Value::as_f64)

@@ -133,7 +133,9 @@ fn a_solution_project_on_another_machine_is_not_followed() {
     }
     assert!(files.iter().any(|f| f.ends_with("app.slnx")), "{result}");
     assert!(
-        files.iter().all(|f| !f.starts_with("//") && !f.ends_with(&outside_text)),
+        files
+            .iter()
+            .all(|f| !f.starts_with("//") && !f.ends_with(&outside_text)),
         "{result}"
     );
 }
@@ -169,7 +171,12 @@ fn rust_colliding_impl_members_get_their_own_nodes() {
         .unwrap()
         .iter()
         .filter(|e| e["relation"] == "calls")
-        .map(|e| (e["source"].as_str().unwrap().to_string(), e["target"].as_str().unwrap().to_string()))
+        .map(|e| {
+            (
+                e["source"].as_str().unwrap().to_string(),
+                e["target"].as_str().unwrap().to_string(),
+            )
+        })
         .collect::<Vec<_>>();
     assert!(calls.contains(&(id(".foo()"), id("a()"))), "{calls:?}");
     assert!(calls.contains(&(id("._foo()"), id("b()"))), "{calls:?}");
@@ -233,8 +240,14 @@ fn csharp_static_property_receiver_resolves_in_every_form() {
         let menu = format!("public class Menu\n{{\n    \n    public void Run() {{ {body} }}\n}}\n");
         let r = csharp(&[("Audio.cs", AUDIO), ("Decoy.cs", DECOY), ("Menu.cs", &menu)]);
         let run = find_id(&r, ".Run()", "menu");
-        assert!(has_call(&r, &run, &find_id(&r, ".Click()", "audio")), "{body}");
-        assert!(!has_call(&r, &run, &find_id(&r, ".Click()", "decoy")), "{body}");
+        assert!(
+            has_call(&r, &run, &find_id(&r, ".Click()", "audio")),
+            "{body}"
+        );
+        assert!(
+            !has_call(&r, &run, &find_id(&r, ".Click()", "decoy")),
+            "{body}"
+        );
     }
 }
 
@@ -245,7 +258,10 @@ fn csharp_static_property_receiver_uses_the_declared_property_type() {
             "Audio.cs",
             "public class Audio\n{\n    public static Other Instance { get; private set; }\n    public void Click() { }\n}\n",
         ),
-        ("Other.cs", "public class Other\n{\n    public void Click() { }\n}\n"),
+        (
+            "Other.cs",
+            "public class Other\n{\n    public void Click() { }\n}\n",
+        ),
         (
             "Menu.cs",
             "public class Menu\n{\n    \n    public void Run() { Audio.Instance.Click(); }\n}\n",
@@ -278,7 +294,10 @@ fn php_member_calls_reach_inherited_and_trait_methods() {
     let base_save = find_id(&r, ".save()", "base");
     assert!(has_call(&r, &run, &base_save), "inherited method");
     // The used trait's `log` outranks the inherited one.
-    assert!(has_call(&r, &run, &find_id(&r, ".log()", "loud")), "trait method");
+    assert!(
+        has_call(&r, &run, &find_id(&r, ".log()", "loud")),
+        "trait method"
+    );
     assert!(!has_call(&r, &run, &find_id(&r, ".log()", "base")));
 }
 
@@ -293,7 +312,9 @@ fn php_repeat_call_sites_each_keep_an_edge() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|e| e["relation"] == "calls" && e["source"] == b.as_str() && e["target"] == a.as_str())
+        .filter(|e| {
+            e["relation"] == "calls" && e["source"] == b.as_str() && e["target"] == a.as_str()
+        })
         .map(|e| e["source_location"].as_str().unwrap_or("").to_string())
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(lines.len(), 2, "{lines:?}");

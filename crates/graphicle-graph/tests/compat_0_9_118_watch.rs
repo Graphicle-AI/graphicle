@@ -9,7 +9,11 @@ use std::fs;
 #[test]
 fn update_restores_a_missing_clustered_report() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("a.py"), "def a():\n    return b()\n\ndef b():\n    return 1\n").unwrap();
+    fs::write(
+        dir.path().join("a.py"),
+        "def a():\n    return b()\n\ndef b():\n    return 1\n",
+    )
+    .unwrap();
     let options = RebuildOptions {
         acquire_lock: false,
         ..Default::default()

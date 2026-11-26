@@ -130,7 +130,11 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
         {
             folded_files.insert(
                 i,
-                files.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+                files
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
             );
         }
     }
@@ -199,7 +203,9 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
             for file in folded_files.get(i).into_iter().flatten() {
                 let folded_key = source_keys.key(file);
                 if !folded_key.is_empty() && !group_keys.contains(&folded_key) {
-                    remap.entry((old.clone(), folded_key)).or_insert_with(|| id.clone());
+                    remap
+                        .entry((old.clone(), folded_key))
+                        .or_insert_with(|| id.clone());
                 }
             }
             if ["h", "hpp", "hh", "hxx"].contains(
@@ -246,9 +252,7 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
         // An unhinted include targets the header variant when the includer
         // is native (C, C++, ObjC) or a header, else the one file of the
         // includer's own family (Graphify 0.9.113, #5328).
-        let hinted = target_file
-            .as_ref()
-            .is_some_and(crate::build::truthy);
+        let hinted = target_file.as_ref().is_some_and(crate::build::truthy);
         if !hinted
             && ["imports", "imports_from"].contains(&s(e, "relation"))
             && headers.contains_key(s(e, "target"))

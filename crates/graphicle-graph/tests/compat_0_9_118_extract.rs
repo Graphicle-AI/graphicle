@@ -120,7 +120,11 @@ fn c_struct_callback_call_binds_no_free_function() {
         "cb.c",
         "struct ops { void (*run)(void); };\nvoid run(void) {}\nvoid go(struct ops *o) { o->run(); }\n",
     )]);
-    assert!(!calls(&r).contains(&("go()".into(), "run()".into())), "{:?}", calls(&r));
+    assert!(
+        !calls(&r).contains(&("go()".into(), "run()".into())),
+        "{:?}",
+        calls(&r)
+    );
 }
 
 #[test]
@@ -134,11 +138,7 @@ fn svelte_import_through_an_export_star_barrel() {
         ),
     ]);
     let nodes = r["nodes"].as_array().unwrap();
-    let helper = nodes
-        .iter()
-        .find(|n| n["label"] == "helper()")
-        .unwrap()["id"]
-        .clone();
+    let helper = nodes.iter().find(|n| n["label"] == "helper()").unwrap()["id"].clone();
     let reached = r["edges"].as_array().unwrap().iter().any(|e| {
         e["target"] == helper
             && e["source_file"]

@@ -197,7 +197,12 @@ impl<'a, 't> Engine<'a, 't> {
             let labels = self
                 .nodes
                 .iter()
-                .map(|n| (n["id"].as_str().unwrap_or(""), n["label"].as_str().unwrap_or("")))
+                .map(|n| {
+                    (
+                        n["id"].as_str().unwrap_or(""),
+                        n["label"].as_str().unwrap_or(""),
+                    )
+                })
                 .collect::<BTreeMap<_, _>>();
             let bare = |label: &str| {
                 label
@@ -219,7 +224,13 @@ impl<'a, 't> Engine<'a, 't> {
             let mut types: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for owner in methods.keys().map(|(o, _)| o).collect::<BTreeSet<_>>() {
                 types
-                    .entry(labels.get(owner.as_str()).copied().unwrap_or("").to_string())
+                    .entry(
+                        labels
+                            .get(owner.as_str())
+                            .copied()
+                            .unwrap_or("")
+                            .to_string(),
+                    )
                     .or_default()
                     .push(owner.clone());
             }
@@ -652,7 +663,8 @@ impl<'a, 't> Engine<'a, 't> {
                                 this_field = true;
                             }
                         }
-                        if let Some(receiver) = c.kotlin_receiver.clone().filter(|r| !r.is_empty()) {
+                        if let Some(receiver) = c.kotlin_receiver.clone().filter(|r| !r.is_empty())
+                        {
                             c.kotlin_receiver_type =
                                 kotlin_receiver_type(n, &receiver, self.source, this_field);
                         }
@@ -792,7 +804,8 @@ impl<'a, 't> Engine<'a, 't> {
                                                     n.start_byte() as i64,
                                                 ) =>
                                             {
-                                                c.csharp_chain = Some(vec![text(inner), text(field)]);
+                                                c.csharp_chain =
+                                                    Some(vec![text(inner), text(field)]);
                                             }
                                             _ => {}
                                         }
@@ -1639,7 +1652,9 @@ impl<'a, 't> Engine<'a, 't> {
                                         ) {
                                             Some(CsharpBinding::Type(t)) => Some(t),
                                             // An untyped local: no guess.
-                                            Some(CsharpBinding::Call(..) | CsharpBinding::Member(..)) => None,
+                                            Some(
+                                                CsharpBinding::Call(..) | CsharpBinding::Member(..),
+                                            ) => None,
                                             None if !upper(&recv) => None,
                                             None => Some(recv),
                                         }
@@ -1717,7 +1732,8 @@ impl<'a, 't> Engine<'a, 't> {
                                 raw["lang"] = json!("kotlin");
                                 raw["kotlin_object_receiver"] = json!(o);
                             }
-                            if let Some(t) = call.kotlin_receiver_type.as_ref().filter(|t| !t.is_empty())
+                            if let Some(t) =
+                                call.kotlin_receiver_type.as_ref().filter(|t| !t.is_empty())
                             {
                                 raw["lang"] = json!("kotlin");
                                 raw["kotlin_receiver_type"] = json!(t);
@@ -2574,7 +2590,8 @@ fn kotlin_variable_binding(
 fn kotlin_property_binding(prop: Node<'_>, name: &str, source: &[u8]) -> Option<String> {
     let named = named(prop);
     for (i, child) in named.iter().enumerate() {
-        if let Some(bound) = kotlin_variable_binding(*child, name, named.get(i + 1).copied(), source)
+        if let Some(bound) =
+            kotlin_variable_binding(*child, name, named.get(i + 1).copied(), source)
         {
             return Some(bound);
         }
@@ -2585,7 +2602,12 @@ fn kotlin_property_binding(prop: Node<'_>, name: &str, source: &[u8]) -> Option<
 /// receiver `name` at `call`, by Kotlin's lexical scoping. `Some("")`: a
 /// binding in scope hides the name but gives no type; `None`: nothing in this
 /// file binds it.
-fn kotlin_receiver_type(call: Node<'_>, name: &str, source: &[u8], this_field: bool) -> Option<String> {
+fn kotlin_receiver_type(
+    call: Node<'_>,
+    name: &str,
+    source: &[u8],
+    this_field: bool,
+) -> Option<String> {
     let mut node = call.parent();
     while let Some(n) = node {
         let t = n.kind_name();

@@ -1059,7 +1059,10 @@ pub fn repoint_python_sys_path_imports<P: crate::extract::per_file::PerFile>(
     edges: &mut [Value],
     root: &Path,
 ) {
-    if !per.iter().any(|r| crate::build::truthy(r.at("_python_sys_path_entries"))) {
+    if !per
+        .iter()
+        .any(|r| crate::build::truthy(r.at("_python_sys_path_entries")))
+    {
         return;
     }
     let ids = nodes.iter().map(|n| s(n, "id")).collect::<FxHashSet<_>>();
@@ -1077,7 +1080,9 @@ pub fn repoint_python_sys_path_imports<P: crate::extract::per_file::PerFile>(
         let sf = s(n, "source_file");
         if sf.is_empty()
             || ![".py", ".pyi"].contains(&effective_suffix(Path::new(sf)).to_lowercase().as_str())
-            || Path::new(sf).file_name().is_none_or(|f| s(n, "label") != f.to_string_lossy())
+            || Path::new(sf)
+                .file_name()
+                .is_none_or(|f| s(n, "label") != f.to_string_lossy())
         {
             continue;
         }
@@ -1126,7 +1131,8 @@ pub fn repoint_python_sys_path_imports<P: crate::extract::per_file::PerFile>(
             continue;
         }
         for e in edges.iter_mut() {
-            if !matches!(s(e, "relation"), "imports" | "imports_from") || s(e, "source_file") != sf {
+            if !matches!(s(e, "relation"), "imports" | "imports_from") || s(e, "source_file") != sf
+            {
                 continue;
             }
             let target = s(e, "target");

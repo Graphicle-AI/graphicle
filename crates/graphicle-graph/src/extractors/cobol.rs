@@ -456,7 +456,9 @@ pub fn extract_cobol(path: &Path) -> Value {
         // 0.9.119). Each statement's words run to the next GO TO.
         let jumps = GO_TO.find_iter(&masked).collect::<Vec<_>>();
         for (index, jump) in jumps.iter().enumerate() {
-            let end = jumps.get(index + 1).map_or(masked.len(), |next| next.start());
+            let end = jumps
+                .get(index + 1)
+                .map_or(masked.len(), |next| next.start());
             let Some(words) = GO_TO_WORDS.find(&masked[jump.end()..end]) else {
                 continue;
             };

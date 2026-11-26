@@ -1468,9 +1468,11 @@ pub fn csharp_receiver_is_declared(
         return false;
     };
     base.contains_key(name)
-        || bindings.get(name).into_iter().flatten().any(|(start, end, _)| {
-            *start as i64 <= call_byte && call_byte < *end as i64
-        })
+        || bindings
+            .get(name)
+            .into_iter()
+            .flatten()
+            .any(|(start, end, _)| *start as i64 <= call_byte && call_byte < *end as i64)
 }
 /// `_csharp_deferred_call` (0.9.87, #4266): the deferred binding of
 /// `var x = R.M<A>(...)`, or None for any other call shape.

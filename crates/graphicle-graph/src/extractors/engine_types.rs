@@ -924,8 +924,7 @@ fn java_lombok_getter_annotation<'t>(declaration: Node<'t>, source: &[u8]) -> Op
     static IMPORT: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
         regex::bytes::Regex::new(r"(?m)^\s*import\s+lombok\s*\.\s*(?:Getter|\*)\s*;").unwrap()
     });
-    static NONE: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"\bNONE\b").unwrap());
+    static NONE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\bNONE\b").unwrap());
     for anno in java_annotation_nodes(declaration) {
         let raw = anno
             .child_by_field_name("name")
@@ -961,8 +960,9 @@ pub fn java_lombok_getters(field: Node<'_>, source: &[u8]) -> Vec<String> {
     };
     if java_lombok_getter_annotation(field, source).is_none() {
         let named_getter = java_annotation_nodes(field).into_iter().any(|a| {
-            a.child_by_field_name("name")
-                .is_some_and(|n| matches!(read_text(n, source).as_str(), "Getter" | "lombok.Getter"))
+            a.child_by_field_name("name").is_some_and(|n| {
+                matches!(read_text(n, source).as_str(), "Getter" | "lombok.Getter")
+            })
         });
         let is_static = children(field).into_iter().any(|c| {
             c.kind_name() == "modifiers" && children(c).iter().any(|m| m.kind_name() == "static")
@@ -996,8 +996,15 @@ pub fn java_lombok_getters(field: Node<'_>, source: &[u8]) -> Vec<String> {
             name
         } else {
             let mut chars = name.chars();
-            let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
-            format!("{}{first}{}", if is_boolean { "is" } else { "get" }, chars.as_str())
+            let first = chars
+                .next()
+                .map(|c| c.to_uppercase().collect::<String>())
+                .unwrap_or_default();
+            format!(
+                "{}{first}{}",
+                if is_boolean { "is" } else { "get" },
+                chars.as_str()
+            )
         };
         if !declared.contains(&getter.to_lowercase()) {
             names.push(getter);

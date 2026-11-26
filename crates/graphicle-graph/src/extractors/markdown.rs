@@ -138,7 +138,10 @@ pub fn parse_frontmatter(lines: &[&str]) -> Map<String, Value> {
 thread_local! { static ACTIVE_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) }; }
 /// The second field keeps the scan registered process wide
 /// ([`crate::fsutil::begin_scan`]) while the guard lives.
-pub struct ScanRootGuard(Option<PathBuf>, #[allow(dead_code)] Option<crate::fsutil::ScanScope>);
+pub struct ScanRootGuard(
+    Option<PathBuf>,
+    #[allow(dead_code)] Option<crate::fsutil::ScanScope>,
+);
 impl Drop for ScanRootGuard {
     fn drop(&mut self) {
         ACTIVE_ROOT.with(|root| *root.borrow_mut() = self.0.take());

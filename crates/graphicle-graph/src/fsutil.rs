@@ -55,7 +55,9 @@ pub struct ScanScope(Option<PathBuf>);
 impl Drop for ScanScope {
     fn drop(&mut self) {
         if let Some(root) = self.0.take() {
-            let mut scans = SCANS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut scans = SCANS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(index) = scans.iter().position(|r| *r == root) {
                 scans.swap_remove(index);
             }
@@ -87,7 +89,9 @@ pub fn may_look_at(path: &Path) -> bool {
         return true;
     }
     let thread = crate::extractors::markdown::active_scan_root();
-    let scans = SCANS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scans = SCANS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if thread.is_none() && scans.is_empty() {
         return true;
     }

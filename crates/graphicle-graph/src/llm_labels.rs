@@ -180,7 +180,10 @@ impl Runtime {
             include_str!("assets/llm/label_prompt.txt"),
             lines.join("\n")
         );
-        let max = cfg::max_tokens(&self.config.env, (256 + 48 * cids.len() as i64).clamp(512, 8192));
+        let max = cfg::max_tokens(
+            &self.config.env,
+            (256 + 48 * cids.len() as i64).clamp(512, 8192),
+        );
         let result = self
             .call(&prompt, options.backend, options.model, max, usage, d)
             .and_then(|text| parse_labels(&text, cids));

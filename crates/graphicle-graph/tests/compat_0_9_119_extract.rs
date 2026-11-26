@@ -75,7 +75,10 @@ fn cobol_go_to_links_the_paragraph_it_jumps_to() {
         .map(|(_, t, _)| t.to_uppercase())
         .collect::<Vec<_>>();
     for target in ["DONE-PARA", "A-PARA", "B-PARA"] {
-        assert!(main.iter().any(|t| t.contains(target)), "{target}: {edges:?}");
+        assert!(
+            main.iter().any(|t| t.contains(target)),
+            "{target}: {edges:?}"
+        );
     }
     // `ELSE MOVE 1 TO Y` is the next statement, not a jump target.
     assert!(!main.iter().any(|t| t.contains("MOVE")), "{edges:?}");

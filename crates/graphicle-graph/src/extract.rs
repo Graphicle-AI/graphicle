@@ -577,9 +577,7 @@ pub fn register_resolvers() {
         add(
             "kotlin_interface_dispatch",
             &[".kt", ".kts"],
-            Arc::new(|p, n, e| {
-                crate::kotlin_dispatch::resolve_kotlin_interface_dispatch(p, n, e)
-            }),
+            Arc::new(|p, n, e| crate::kotlin_dispatch::resolve_kotlin_interface_dispatch(p, n, e)),
         );
         add(
             "markdown_mentions",

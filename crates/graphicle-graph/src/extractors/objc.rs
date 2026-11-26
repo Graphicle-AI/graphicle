@@ -998,7 +998,13 @@ pub fn extract_objc(path: &Path) -> Result<Value> {
         calls: HashSet::new(),
         method_groups: Default::default(),
     };
-    scan_method_groups(tree.root_node(), &source, &ex.stem.clone(), None, &mut ex.method_groups);
+    scan_method_groups(
+        tree.root_node(),
+        &source,
+        &ex.stem.clone(),
+        None,
+        &mut ex.method_groups,
+    );
     ex.method_groups.retain(|_, names| names.len() >= 2);
     ex.node(&file, &name, 1);
     let macro_enums = macro_enum_members(tree.root_node(), &source, &mut parser);

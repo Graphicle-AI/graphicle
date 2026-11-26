@@ -1394,8 +1394,7 @@ pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
         {
             // `var a = T.P; a.M()` (Graphify 0.9.115, #5376): `a` has the
             // declared type of P.
-            let mut type_nid =
-                resolve_type(var_chain[0].as_str().unwrap_or(""), caller_node, file);
+            let mut type_nid = resolve_type(var_chain[0].as_str().unwrap_or(""), caller_node, file);
             for field in &var_chain[1..] {
                 let Some(current) = type_nid else { break };
                 type_nid = field_type_nid(&current, field.as_str().unwrap_or(""));
@@ -1480,12 +1479,12 @@ pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
     apply_parks(nodes, parked, "csharp");
 }
 /// A method of a type by name and argument count.
-type MethodOn = dyn Fn(&str, &str, Option<i64>) -> Option<String>;
+type MethodOn<'a> = dyn Fn(&str, &str, Option<i64>) -> Option<String> + 'a;
 /// What `_chain_type` reads while typing a Java receiver chain.
 struct JavaTables<'a> {
     enclosing: &'a BTreeMap<String, String>,
     jvm_bases: &'a dyn Fn(&str) -> Option<Vec<String>>,
-    method_on: &'a MethodOn,
+    method_on: &'a MethodOn<'a>,
     returned: &'a dyn Fn(&str) -> Option<String>,
     type_named: &'a dyn Fn(&str, &str) -> Option<String>,
     static_field: &'a dyn Fn(&str, &str) -> Option<String>,
@@ -1983,7 +1982,10 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
         let mut level = vec![start.to_string()];
         let mut seen = BTreeSet::from([start.to_string()]);
         while !level.is_empty() {
-            let found = level.iter().flat_map(|nid| hits(nid)).collect::<BTreeSet<_>>();
+            let found = level
+                .iter()
+                .flat_map(|nid| hits(nid))
+                .collect::<BTreeSet<_>>();
             if !found.is_empty() {
                 return found;
             }
@@ -2132,7 +2134,9 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
         let site = (
             caller.to_string(),
             method.clone(),
-            raw.rec_get("source_location").map(string).unwrap_or_default(),
+            raw.rec_get("source_location")
+                .map(string)
+                .unwrap_or_default(),
         );
         if method == caller || !sites.insert(site) {
             continue;

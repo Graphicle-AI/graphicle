@@ -267,7 +267,10 @@ fn tsconfig_local_extends_points_at_the_real_config() {
             "a/tsconfig.json",
         ),
         (
-            &[("tsconfig.base.json", "{}"), ("tsconfig.json", "{\"extends\":[\"./tsconfig.base.json\"]}")],
+            &[
+                ("tsconfig.base.json", "{}"),
+                ("tsconfig.json", "{\"extends\":[\"./tsconfig.base.json\"]}"),
+            ],
             "tsconfig.json",
             "tsconfig.base.json",
         ),

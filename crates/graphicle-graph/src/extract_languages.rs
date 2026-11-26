@@ -1501,7 +1501,14 @@ fn csharp_broken_escape_offsets(source: &[u8]) -> Vec<usize> {
 /// gives the same answer as upstream's parse-first order).
 /// Contextual keywords the pinned C# grammar reads as keywords where C#
 /// reads a plain name (Graphify 0.9.118, #5043).
-const CSHARP_CONTEXTUAL_NAMES: [&[u8]; 6] = [b"partial", b"required", b"async", b"nint", b"nuint", b"with"];
+const CSHARP_CONTEXTUAL_NAMES: [&[u8]; 6] = [
+    b"partial",
+    b"required",
+    b"async",
+    b"nint",
+    b"nuint",
+    b"with",
+];
 const CSHARP_ASSIGNMENT_OPERATORS: [&[u8]; 13] = [
     b"<<=", b">>=", b"??=", b"+=", b"-=", b"*=", b"/=", b"%=", b"&=", b"|=", b"^=", b"++", b"--",
 ];

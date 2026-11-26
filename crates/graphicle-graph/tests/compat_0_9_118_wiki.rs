@@ -7,13 +7,13 @@ use serde_json::json;
 #[test]
 fn directed_wiki_articles_include_incoming_edges() {
     let data = json!({"directed": true, "multigraph": false, "graph": {},
-        "nodes": [
-            {"id": "a", "label": "A"}, {"id": "b", "label": "B"}, {"id": "c", "label": "C"},
-        ],
-        "links": [
-            {"source": "b", "target": "a", "relation": "calls", "confidence": "INFERRED"},
-            {"source": "a", "target": "c", "relation": "uses", "confidence": "EXTRACTED"},
-        ]});
+    "nodes": [
+        {"id": "a", "label": "A"}, {"id": "b", "label": "B"}, {"id": "c", "label": "C"},
+    ],
+    "links": [
+        {"source": "b", "target": "a", "relation": "calls", "confidence": "INFERRED"},
+        {"source": "a", "target": "c", "relation": "uses", "confidence": "EXTRACTED"},
+    ]});
     let g = graphicle::paths::load_node_link_graph(&data).unwrap();
     let a = g.node_index(&json!("a")).unwrap();
     let mapping = (0..g.nodes().len())
@@ -51,5 +51,8 @@ fn stem_budget_honours_name_max() {
         let budget = graphicle::paths::stem_filename_budget(&out, 6, 200);
         assert!(budget <= 200 && budget >= 16, "{budget}");
     }
-    assert_eq!(graphicle::paths::stem_filename_budget(dir.path(), 6, 100), 100);
+    assert_eq!(
+        graphicle::paths::stem_filename_budget(dir.path(), 6, 100),
+        100
+    );
 }

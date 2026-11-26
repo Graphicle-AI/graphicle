@@ -1331,7 +1331,11 @@ fn scan_type_items(
             items.entry(pre.clone()).or_default().insert((true, bare));
             // Each member grouped by the id its name folds to within the
             // type, so `foo` / `_foo` of one type collide (Graphify 0.9.115).
-            for child in node.child_by_field_name("body").into_iter().flat_map(children) {
+            for child in node
+                .child_by_field_name("body")
+                .into_iter()
+                .flat_map(children)
+            {
                 if !matches!(
                     child.kind(),
                     "function_item" | "function_signature_item" | "static_item" | "const_item"
@@ -1357,7 +1361,15 @@ fn scan_type_items(
         return;
     }
     for child in children(node) {
-        scan_type_items(child, source, stem, items, declared, impl_bare, impl_members);
+        scan_type_items(
+            child,
+            source,
+            stem,
+            items,
+            declared,
+            impl_bare,
+            impl_members,
+        );
     }
 }
 pub fn extract_rust(path: &Path) -> Value {

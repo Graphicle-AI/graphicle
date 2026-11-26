@@ -2762,10 +2762,9 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
         if report_missing {
             paths::write_text_atomic(&out.join("GRAPH_REPORT.md"), &report)
                 .map_err(crate::Error::from)?;
-            result.messages.push(format!(
-                "GRAPH_REPORT.md restored in {}",
-                out.display()
-            ));
+            result
+                .messages
+                .push(format!("GRAPH_REPORT.md restored in {}", out.display()));
             reconcile_stored_html(out, &graph_path, &mut result.messages);
         }
     } else {
