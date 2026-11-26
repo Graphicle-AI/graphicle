@@ -257,7 +257,8 @@ fn file_edges(r: &Value) -> BTreeSet<(String, String, String, String)> {
 
 #[test]
 fn tsconfig_local_extends_points_at_the_real_config() {
-    let cases: [(&[(&str, &str)], &str, &str); 4] = [
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a str);
+    let cases: [Case<'_>; 4] = [
         (
             &[
                 ("a/tsconfig.json", "{}"),
