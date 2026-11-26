@@ -1348,6 +1348,7 @@ fn append_js_facts(files: Vec<JsFileFacts>, f: &mut SymbolResolutionFacts) {
             i.imported_name.into(),
             i.line,
         )
+        .scoped(i.scope_id.map(str::to_string))
     }));
     f.aliases.extend(facts.aliases().map(|a| {
         SymbolAliasFact::new(
@@ -1407,6 +1408,8 @@ pub(crate) struct ImportRef<'a> {
     pub(crate) target_path: &'a Path,
     pub(crate) imported_name: &'a str,
     pub(crate) line: i64,
+    /// The function a Python import is local to; `None` at module level.
+    pub(crate) scope_id: Option<&'a str>,
 }
 /// A lexical alias as a resolution pass reads it.
 pub(crate) struct AliasRef<'a> {
@@ -1507,6 +1510,7 @@ impl PassFacts {
                 target_path: &f.targets[i.target as usize],
                 imported_name: &i.imported_name,
                 line: i.line,
+                scope_id: None,
             })
         });
         js.chain(self.rest.imports.iter().map(|i| ImportRef {
@@ -1515,6 +1519,7 @@ impl PassFacts {
             target_path: &i.target_path,
             imported_name: &i.imported_name,
             line: i.line,
+            scope_id: i.scope_id.as_deref(),
         }))
     }
     pub(crate) fn aliases(&self) -> impl Iterator<Item = AliasRef<'_>> {
@@ -1895,7 +1900,7 @@ struct StoredPythonSyntax {
     calls: Vec<(String, String, i64)>,
     visit: super::resolution_types::PythonVisitFacts,
 }
-const STORED_PYTHON_SYNTAX_FORMAT: u32 = 1;
+const STORED_PYTHON_SYNTAX_FORMAT: u32 = 2;
 impl PythonSyntax {
     /// The bytes the AST cache keeps for these facts, recorded for `path`.
     pub fn encode(&self, path: &Path) -> Option<Vec<u8>> {
@@ -2009,7 +2014,7 @@ pub fn collect_python(
             path,
             Box::new(visit),
         );
-        for (level, module, line, names) in imports {
+        for (level, module, line, names, scope) in imports {
             if level == 0 && ambiguous.contains(&make_id([module.as_str()])) {
                 continue;
             }
@@ -2050,13 +2055,16 @@ pub fn collect_python(
                     }
                 }
                 if let Some(t) = &target {
-                    part.imports.push(SymbolImportFact::new(
-                        path.clone(),
-                        local.clone(),
-                        t.clone(),
-                        imported.clone(),
-                        line,
-                    ));
+                    part.imports.push(
+                        SymbolImportFact::new(
+                            path.clone(),
+                            local.clone(),
+                            t.clone(),
+                            imported.clone(),
+                            line,
+                        )
+                        .scoped(scope.clone()),
+                    );
                     if path.file_stem().is_some_and(|n| n == "__init__") {
                         part.exports.push(SymbolExportFact::reexport(
                             path.clone(),

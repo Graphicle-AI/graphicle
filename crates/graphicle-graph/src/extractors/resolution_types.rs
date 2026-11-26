@@ -389,8 +389,10 @@ pub fn record_python_visit(root: Node<'_>, source: &[u8]) -> PythonVisitFacts {
     record_python_syntax(None, root, source).0
 }
 /// A Python file's `from ... import ...` statements as the symbol-resolution
-/// pass reads them: `(level, module, line, (imported, local) names)`.
-pub type PythonImportFroms = Vec<(usize, String, i64, Vec<(String, String)>)>;
+/// pass reads them: `(level, module, line, (imported, local) names, scope)`,
+/// where `scope` is the id of the top-level function body the statement is
+/// local to, `None` at module level (Graphify 0.9.120, #5421).
+pub type PythonImportFroms = Vec<(usize, String, i64, Vec<(String, String)>, Option<String>)>;
 /// Calls in top-level function bodies: `(owner id, callee, line)`.
 pub type PythonBodyCalls = Vec<(String, String, i64)>;
 /// One walk of a Python tree for both the symbol-resolution pass (its import
@@ -515,6 +517,7 @@ fn record_visit(n: Node<'_>, walk: &mut SyntaxWalk<'_>) {
                 module,
                 (n.start_position().row + 1) as i64,
                 names.clone(),
+                walk.body.clone(),
             ));
         }
         let parts = children(n)
@@ -2003,16 +2006,22 @@ mod python_syntax_tests {
     /// The separate walks `record_python_syntax` replaces.
     fn reference(path: &Path, root: Node<'_>, s: &[u8]) -> (PythonImportFroms, PythonBodyCalls) {
         let mut imports = vec![];
+        let bodies = top_bodies(path, root, s, true);
         for n in walk(root)
             .into_iter()
             .filter(|n| n.kind() == "import_from_statement")
         {
             if let Some((level, module)) = python_import_from_module(n, s) {
+                let scope = bodies
+                    .iter()
+                    .find(|(_, b)| b.start_byte() <= n.start_byte() && n.end_byte() <= b.end_byte())
+                    .map(|(id, _)| id.clone());
                 imports.push((
                     level,
                     module,
                     (n.start_position().row + 1) as i64,
                     python_imported_names(n, s),
+                    scope,
                 ));
             }
         }

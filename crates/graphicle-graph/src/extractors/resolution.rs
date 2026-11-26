@@ -1004,12 +1004,22 @@ fn apply_pass_facts(
         );
     }
     facts.free_declarations();
+    // Module-level aliases by file and name; a function-local Python
+    // import binds only uses from its own function (Graphify 0.9.120,
+    // #5421).
     let mut aliases: Origins = FxHashMap::default();
+    let mut scoped_aliases: FxHashMap<(Key, String), Key> = FxHashMap::default();
     for i in facts.imports() {
-        aliases.insert(
-            (rs.get(i.file_path), names.id(i.local_name)),
-            (rs.get(i.target_path), names.id(i.imported_name)),
-        );
+        let key = (rs.get(i.file_path), names.id(i.local_name));
+        let origin = (rs.get(i.target_path), names.id(i.imported_name));
+        match i.scope_id {
+            None => {
+                aliases.insert(key, origin);
+            }
+            Some(scope) => {
+                scoped_aliases.insert((key, scope.to_string()), origin);
+            }
+        }
     }
     loop {
         let mut changed = false;
@@ -1436,7 +1446,12 @@ fn apply_pass_facts(
         let p = rs.get(u.file_path);
         let key = names.get(u.local_name).map(|name| (p, name));
         let target = key
-            .and_then(|key| aliases.get(&key))
+            .and_then(|key| {
+                (!scoped_aliases.is_empty())
+                    .then(|| scoped_aliases.get(&(key, u.source_id.to_string())))
+                    .flatten()
+                    .or_else(|| aliases.get(&key))
+            })
             .and_then(|o| {
                 symbols.get(&origin(
                     o,
@@ -1527,6 +1542,7 @@ fn apply_pass_facts(
     let NewEdges { keys, mut added } = new;
     drop(keys);
     drop((rs, names, symbols, members, aliases, named, stars, file_ids));
+    drop(scoped_aliases);
     if !retracted.is_empty() {
         let mut i = 0;
         edges.retain(|_| {
