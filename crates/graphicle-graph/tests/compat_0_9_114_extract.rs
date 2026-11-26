@@ -257,3 +257,58 @@ fn kotlin_local_and_untyped_receivers() {
             .any(|(s, t)| s.0 == "use()" && t.0 == ".unpack()" && t.2 == "L2")
     );
 }
+
+// --- `sys.path.insert` plain imports bind member calls (#5253) ----------
+
+#[test]
+fn plain_import_member_call_binds_to_function_node() {
+    graphicle::rcfile::set_language_overrides(None);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    std::fs::create_dir_all(root.join("skills/s/scripts")).unwrap();
+    let b = root.join("bin/b.py");
+    std::fs::write(&b, "def f():\n    return 1\n").unwrap();
+    let c = root.join("skills/s/scripts/c.py");
+    std::fs::write(
+        &c,
+        "import sys\nsys.path.insert(0, '../../bin')\nimport b\n\ndef other():\n    return b.f()\n",
+    )
+    .unwrap();
+    let r = extract(
+        &[b, c],
+        &ExtractOptions {
+            root: Some(root.clone()),
+            cache_root: Some(root.join("cache")),
+            parallel: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let nodes = r["nodes"].as_array().unwrap();
+    let label = |id: &Value| {
+        nodes
+            .iter()
+            .find(|n| n["id"] == *id)
+            .and_then(|n| n["label"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let from_c = |relations: &[&str]| {
+        r["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| relations.contains(&e["relation"].as_str().unwrap_or("")))
+            .filter(|e| e["source_file"].as_str().is_some_and(|f| f.ends_with("c.py")))
+            .filter(|e| e["target"] != "sys")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let calls = from_c(&["calls"]);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(label(&calls[0]["target"]), "f()");
+    let imports = from_c(&["imports", "imports_from"]);
+    assert_eq!(imports.len(), 1, "{imports:?}");
+    assert_eq!(label(&imports[0]["target"]), "b.py");
+}

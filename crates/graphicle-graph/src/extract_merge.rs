@@ -1047,6 +1047,111 @@ pub fn resolve_c_include_edges(edges: &mut [Value], nodes: &[&Value], root: Opti
         }
     }
 }
+/// `_repoint_python_sys_path_imports` (Graphify 0.9.114, #5253): a plain
+/// import in a file that adds a directory to `sys.path` (`sys.path.insert(0,
+/// '../../bin')`) reaches the module file in that directory, so a member
+/// call through it (`b.f()`) binds to the function, not to the file node.
+/// Each entry is tried from the file's directory up to the root, then from
+/// the root; only a unique hit repoints.
+pub fn repoint_python_sys_path_imports<P: crate::extract::per_file::PerFile>(
+    per: &[P],
+    nodes: &[Value],
+    edges: &mut [Value],
+    root: &Path,
+) {
+    if !per.iter().any(|r| crate::build::truthy(r.at("_python_sys_path_entries"))) {
+        return;
+    }
+    let ids = nodes.iter().map(|n| s(n, "id")).collect::<FxHashSet<_>>();
+    let root_path = resolved(root);
+    let absolute = |sf: &str| {
+        let p = Path::new(sf);
+        resolved(&if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root_path.join(p)
+        })
+    };
+    let mut file_nodes: FxHashMap<PathBuf, &str> = FxHashMap::default();
+    for n in nodes {
+        let sf = s(n, "source_file");
+        if sf.is_empty()
+            || ![".py", ".pyi"].contains(&effective_suffix(Path::new(sf)).to_lowercase().as_str())
+            || Path::new(sf).file_name().is_none_or(|f| s(n, "label") != f.to_string_lossy())
+        {
+            continue;
+        }
+        file_nodes.insert(absolute(sf), s(n, "id"));
+    }
+    for r in per {
+        let Some(entries) = r.at("_python_sys_path_entries").as_array() else {
+            continue;
+        };
+        let Some(sf) = r
+            .nodes()
+            .into_iter()
+            .flatten()
+            .map(|n| crate::resolver_registry::rs(n, "source_file"))
+            .find(|f| !f.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let file_dir = absolute(&sf)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let mut dirs: Vec<PathBuf> = vec![];
+        for entry in entries.iter().filter_map(Value::as_str) {
+            let mut current = file_dir.clone();
+            loop {
+                let candidate = resolved(&current.join(entry));
+                if candidate.is_dir() && !dirs.contains(&candidate) {
+                    dirs.push(candidate);
+                }
+                if current == root_path {
+                    break;
+                }
+                match current.parent() {
+                    Some(parent) if parent != current => current = parent.to_path_buf(),
+                    _ => break,
+                }
+            }
+            let candidate = resolved(&root_path.join(entry));
+            if candidate.is_dir() && !dirs.contains(&candidate) {
+                dirs.push(candidate);
+            }
+        }
+        if dirs.is_empty() {
+            continue;
+        }
+        for e in edges.iter_mut() {
+            if !matches!(s(e, "relation"), "imports" | "imports_from") || s(e, "source_file") != sf {
+                continue;
+            }
+            let target = s(e, "target");
+            if ids.contains(target) || is_python_stdlib_module(target) {
+                continue;
+            }
+            let mut hits = BTreeSet::new();
+            for dir in &dirs {
+                let hit = [
+                    dir.join(format!("{target}.py")),
+                    dir.join(format!("{target}.pyi")),
+                    dir.join(target).join("__init__.py"),
+                ]
+                .iter()
+                .find_map(|c| file_nodes.get(c).copied());
+                if let Some(hit) = hit.filter(|h| *h != s(e, "source")) {
+                    hits.insert(hit.to_string());
+                }
+            }
+            if hits.len() == 1 {
+                e["target"] = json!(hits.into_iter().next().unwrap());
+            }
+        }
+    }
+}
 pub fn repoint_python_imports(
     paths: &[PathBuf],
     nodes: &[Value],

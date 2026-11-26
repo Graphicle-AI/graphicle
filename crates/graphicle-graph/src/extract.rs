@@ -1898,6 +1898,7 @@ fn assemble_records(
     drop(profiled);
     let profiled = crate::profile::span("assemble.repoint_python_imports");
     merge::repoint_python_imports(paths, &nodes, &mut edges, root);
+    per_dispatch!(&mut per, p => merge::repoint_python_sys_path_imports(&p[..], &nodes, &mut edges, root));
     drop(profiled);
     let profiled = crate::profile::span("assemble.swift_csharp_merge");
     per_dispatch!(&mut per, p => merge::merge_swift_extensions(&p[..], &mut nodes, &mut edges));

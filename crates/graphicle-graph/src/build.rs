@@ -220,6 +220,15 @@ pub fn finalize_raw_graph_endpoints(data: &mut Value) -> usize {
     // Kept apart from norm_to_id and gated on language family, as the
     // clustered build does (Graphify 0.9.101, #4941).
     let alias_to_id: FxHashMap<String, String> = index;
+    // File nodes (labelled with their source file's name), which a call
+    // never reaches through the alias index (Graphify 0.9.114, #5253).
+    let node_is_file: std::collections::HashSet<String> = data["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| is_file_node(n.get("label"), n.get("source_file")))
+        .filter_map(|n| n.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
     let node_files: FxHashMap<String, Value> = data["nodes"]
         .as_array()
         .into_iter()
@@ -256,6 +265,10 @@ pub fn finalize_raw_graph_endpoints(data: &mut Value) -> usize {
             }
             let norm = ids::normalize_id(endpoint);
             let std_include = primary == "target" && is_std_angle_include(object.get("metadata"));
+            let call = matches!(
+                object.get("relation").and_then(Value::as_str),
+                Some("calls" | "indirect_call")
+            );
             let canonical = norm_to_id.get(&norm).cloned().or_else(|| {
                 alias_to_id
                     .get(&norm)
@@ -263,6 +276,9 @@ pub fn finalize_raw_graph_endpoints(data: &mut Value) -> usize {
                     .filter(|target| {
                         alias_lang_compatible(object.get("source_file"), node_files.get(*target))
                     })
+                    // A call never lands on a file node through the alias
+                    // index (Graphify 0.9.114, #5253).
+                    .filter(|target| !(call && node_is_file.contains(target.as_str())))
                     .cloned()
             });
             if let Some(canonical) = canonical {
@@ -354,6 +370,15 @@ pub fn finalize_raw_graph_endpoints(data: &mut Value) -> usize {
 /// file are both in a known, different language family. The alias index
 /// only guards two same-stem files of one language; a Dart `PunchType`
 /// reference must not bind to an unrelated `PunchType.java`.
+/// Whether a node is a file node: labelled with its source file's name.
+fn is_file_node(label: Option<&Value>, source_file: Option<&Value>) -> bool {
+    let Some(sf) = source_file.and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    Path::new(sf)
+        .file_name()
+        .is_some_and(|name| label.and_then(Value::as_str) == Some(&*name.to_string_lossy()))
+}
 /// `_is_std_angle_include` (Graphify 0.9.112, #5218): an include edge
 /// written as `<name>` where `name` is a C/C++ standard header. Its bare-stem
 /// target stays an external stub instead of binding through the alias index
@@ -1533,14 +1558,26 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
         let mut u = graph.node_index(&src);
         let mut v = graph.node_index(&tgt);
         let std_include = is_std_angle_include(attrs.get("metadata"));
+        let relation_text = attrs
+            .get("relation")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         for (endpoint, index, is_target) in [(&mut src, &mut u, false), (&mut tgt, &mut v, true)] {
             if index.is_none() {
                 let id = endpoint.as_str().ok_or("Expected string edge endpoint")?;
                 let norm = ids::normalize_id(id);
+                let call = matches!(relation_text.as_deref(), Some("calls" | "indirect_call"));
                 let new = norm_to_id.get(&norm).cloned().or_else(|| {
                     alias_to_id
                         .get(&norm)
                         .filter(|_| !(is_target && std_include))
+                        .filter(|target| {
+                            !(call
+                                && graph.node_index(&json!(target)).is_some_and(|i| {
+                                    let a = &graph.nodes[i].attributes;
+                                    is_file_node(a.get("label"), a.get("source_file"))
+                                }))
+                        })
                         .filter(|target| {
                             alias_lang_compatible(
                                 attrs.get("source_file"),
