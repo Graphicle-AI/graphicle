@@ -132,11 +132,23 @@ fn the_write_ahead_log_stays_bounded_under_constant_reads() {
     let commits = 200;
     let limit: u64 = 4 << 20;
     let unbounded = largest_log(None, commits);
-    let before = checkpoints();
-    let busy_before = busy_checkpoints();
-    let bounded = largest_log(Some(limit), commits);
-    let ran = checkpoints() - before;
-    let busy = busy_checkpoints() - busy_before;
+    // After a checkpoint that finds readers the store runs none for
+    // `CHECKPOINT_PAUSE`, so a run whose every checkpoint found readers can
+    // fit its commits into the pauses and show no cut-back. Such a run is
+    // repeated, up to three in all; one with no checkpoint free of readers
+    // is a failure below.
+    let mut runs = 0;
+    let (bounded, ran, busy) = loop {
+        let before = checkpoints();
+        let busy_before = busy_checkpoints();
+        let bounded = largest_log(Some(limit), commits);
+        let ran = checkpoints() - before;
+        let busy = busy_checkpoints() - busy_before;
+        runs += 1;
+        if busy < ran || runs == 3 {
+            break (bounded, ran, busy);
+        }
+    };
     eprintln!(
         "largest log: {unbounded} bytes without the limit, {bounded} with a {limit}-byte limit ({ran} checkpoints, {busy} of them found readers)"
     );
@@ -147,16 +159,16 @@ fn the_write_ahead_log_stays_bounded_under_constant_reads() {
         "the log did not grow without the limit: {unbounded} bytes"
     );
     // With it, under the same load, the store's checkpoint cut it back
-    // (no other test's store passes the default 64 MiB limit), unless every
-    // checkpoint found readers: each is then followed by `CHECKPOINT_PAUSE`
-    // without one, and on a slow machine all the commits fit in the pauses.
+    // (no other test's store passes the default 64 MiB limit).
     assert!(ran > 0, "no checkpoint ran");
-    if busy < ran {
-        assert!(
-            bounded < unbounded,
-            "the limit did not cut the log back: {bounded} bytes against {unbounded} without it"
-        );
-    }
+    assert!(
+        busy < ran,
+        "every checkpoint found readers, in {runs} runs ({ran} checkpoints in the last)"
+    );
+    assert!(
+        bounded < unbounded,
+        "the limit did not cut the log back: {bounded} bytes against {unbounded} without it"
+    );
     // When no checkpoint found readers, the log never passed the limit by
     // more than the commits made while one ran. After one that finds
     // readers the store runs none for `CHECKPOINT_PAUSE` (so checkpoints do

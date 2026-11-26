@@ -281,8 +281,13 @@ pub fn resolve_missing_from(base: &Path, tail: &Path) -> io::Result<PathBuf> {
         return Err(refused());
     }
     let share = share_of(&joined);
-    resolve_components(base.to_path_buf(), tail, &mut HashSet::new(), share.as_deref())
-        .map(unverbatim)
+    resolve_components(
+        base.to_path_buf(),
+        tail,
+        &mut HashSet::new(),
+        share.as_deref(),
+    )
+    .map(unverbatim)
 }
 
 /// [`plain`] on Windows; elsewhere the path itself, moved.
@@ -461,9 +466,18 @@ mod resolve_tests {
             // A scan root on a share admits paths inside it only, and an
             // empty root admits nothing.
             let share = Path::new("//server/share/repo");
-            assert!(lexically_within(share, Path::new("//server/share/repo/a.md")));
-            assert!(!lexically_within(share, Path::new("//server/share/repo2/a.md")));
-            assert!(!lexically_within(Path::new("//"), Path::new("//server/share")));
+            assert!(lexically_within(
+                share,
+                Path::new("//server/share/repo/a.md")
+            ));
+            assert!(!lexically_within(
+                share,
+                Path::new("//server/share/repo2/a.md")
+            ));
+            assert!(!lexically_within(
+                Path::new("//"),
+                Path::new("//server/share")
+            ));
             assert_eq!(
                 share_of(Path::new(r"\\?\UNC\Server\Share\x")).as_deref(),
                 Some("//server/share")
