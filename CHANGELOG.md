@@ -3,6 +3,58 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
+## Unreleased
+
+The engine takes in more of Graphify 0.9.104 to 0.9.120 (0.1.20 followed
+0.9.103, with part of 0.9.104 to 0.9.113). The port is not complete yet,
+so the engine still reports Graphify 0.9.103. Each file is extracted
+again once: the extraction output changed (AST cache schema 13).
+
+### Extraction
+
+- JavaScript and TypeScript: a member call through `import * as m`, a
+  whole-module `require` or TS `import m = require(...)` binds to the
+  function the module exports, never to an exported object.
+- Java: calls through a class-qualified static field
+  (`Service.INSTANCE.get()`); each overload is its own node with its
+  arity and erased signature, and a call binds to the overload its
+  argument count fits; a Lombok `@Getter` field gets its getter.
+- Kotlin: a member call is resolved through the receiver's declared
+  type, and interface methods dispatch to their implementers.
+- C#: `Audio.Instance.Click()` resolves through the static member's
+  type; a local named `partial`, `required`, `async`, `nint`, `nuint`
+  or `with` no longer drops the rest of the file.
+- Python: imports of a folder added to `sys.path`, parameterized bases
+  (`Base[int]`), calls through parameters and lambda parameters, and
+  calls shadowed by a function-local import are handled.
+- Rust: a `use crate::` import stays in its own crate; impl members that
+  differ only by `_` or case get their own nodes; a prelude trait's type
+  argument is no longer read as the trait.
+- C and C++: angle includes keep their spelling, standard headers never
+  bind to a same-named project header, and a call through a struct
+  field no longer binds to a free function.
+- SQL: T-SQL procedure writes, Oracle package members, partly parsed
+  PL/pgSQL bodies and misread T-SQL headers.
+- Ruby, Lua, Scala, Elixir and Objective-C: `_name`/`name` twins keep
+  their own nodes; Ruby `private def` and `class << self` mixins.
+- PHP: `$this->m()`, inherited and trait methods, and every call site.
+- Go, Swift, Kotlin, VB.NET, COBOL, Svelte and tsconfig fixes, including
+  COBOL `GO TO` edges and tsconfig `extends` and `paths` targets.
+
+### Graph, queries and outputs
+
+- An AST edge keeps its pair against a semantic copy; a member's usage
+  edge, not any edge, loses to its membership edge.
+- `affected` treats overloads of another shape as distinct.
+- MCP: a new `affected` tool and `seeds` on `query_graph`; a `call`
+  filter keeps cross-repository calls; a path endpoint that is a node
+  id resolves directly.
+- An update restores a missing GRAPH_REPORT.md and reacts to ignore
+  file changes; an oversized JSON file is skipped, not failed.
+- Wiki articles on a directed graph include incoming edges; exports
+  honour the filesystem's filename limit, make their folders and take
+  nodes without a label; community cohesion stays within 0 to 1.
+
 ## 0.1.20 - 2026-11-26
 
 Every crate is at 0.1.20, and `graphicle --version` prints
