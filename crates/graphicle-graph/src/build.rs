@@ -799,6 +799,24 @@ fn family(extension: &str) -> Option<&'static str> {
         ".cs" => "cs",
         ".swift" => "swift",
         ".lua" => "lua",
+        // Every other extension extraction knows (Graphify 0.9.112,
+        // #5247): without a family the cross-language guard never fires.
+        ".vue" | ".svelte" | ".astro" | ".ejs" => "js",
+        ".kts" | ".gradle" => "jvm",
+        ".vb" | ".razor" | ".cshtml" | ".xaml" => "cs",
+        ".phtml" | ".php3" | ".php4" | ".php5" | ".php7" | ".phps" => "php",
+        ".luau" => "lua",
+        ".cbl" | ".cob" | ".cobol" | ".cpy" => "cobol",
+        ".r" => "r",
+        ".sol" => "solidity",
+        ".erl" | ".hrl" | ".escript" => "erlang",
+        ".zig" => "zig",
+        ".ex" | ".exs" => "elixir",
+        ".jl" => "julia",
+        ".dart" => "dart",
+        ".sql" => "sql",
+        ".sh" | ".bash" => "shell",
+        ".ps1" | ".psm1" | ".psd1" => "powershell",
         _ => return None,
     })
 }
@@ -2472,5 +2490,21 @@ mod tests {
                 &root,
             );
         }
+    }
+}
+#[cfg(test)]
+mod edge_family_tests {
+    /// Graphify 0.9.112 (#5247): every extension extraction gives a family
+    /// has one in the cross-language edge guard.
+    #[test]
+    fn edge_guard_covers_the_extract_languages() {
+        for ext in [
+            ".dart", ".vue", ".svelte", ".kts", ".vb", ".sql", ".sh", ".ps1", ".zig", ".ex", ".jl",
+            ".phtml", ".cbl", ".erl", ".sol", ".r",
+        ] {
+            assert!(super::family(ext).is_some(), "{ext}");
+        }
+        assert_eq!(super::family(".vue"), super::family(".ts"));
+        assert_eq!(super::family(".vb"), super::family(".cs"));
     }
 }
