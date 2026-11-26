@@ -13,6 +13,17 @@ pub fn read_text_lossy(path: &Path) -> io::Result<String> {
     })
 }
 
+/// Whether `path` begins with two path separators of either kind
+/// (`\\host\share`, `//host/share`, `\\?\UNC\host\share`): on Windows, a
+/// path on another machine. Opening, reading or resolving one makes Windows
+/// connect to that host and offer the user's credentials (GHSA-g6c9-j4vm-mwq4),
+/// so a path that a scanned file names is refused in this form before any
+/// filesystem call. Elsewhere such a path is local, but no repository needs one.
+pub fn is_unc_like(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/')
+}
+
 pub fn path_string(path: &Path) -> String {
     #[cfg(not(windows))]
     {

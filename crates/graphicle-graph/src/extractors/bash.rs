@@ -132,8 +132,38 @@ struct Extractor<'tree, 'source> {
     bodies: Vec<(String, Option<Node<'tree>>)>,
     defined: HashSet<String>,
     bases: HashMap<String, PathBuf>,
+    /// The scan root ([`super::markdown::active_scan_root`]), absolute, and
+    /// where it resolves to: the tree a path this script names must stay in.
+    root: Option<PathBuf>,
+    real_root: Option<PathBuf>,
 }
 impl<'tree> Extractor<'tree, '_> {
+    /// Whether a path this script names may be looked at (Graphify 0.9.115,
+    /// GHSA-g6c9-j4vm-mwq4): inside the scan root when one is known, else
+    /// not a UNC path ([`fsutil::is_unc_like`]). Purely lexical: no
+    /// filesystem call, so a refused path is never touched.
+    fn allowed(&self, path: &Path) -> bool {
+        let absolute = crate::detect_ignore::absolute_lexical(path);
+        match &self.root {
+            Some(root) => {
+                within_tree(root, &absolute)
+                    || self
+                        .real_root
+                        .as_deref()
+                        .is_some_and(|real| within_tree(real, &absolute))
+            }
+            None => !fsutil::is_unc_like(path) && !fsutil::is_unc_like(&absolute),
+        }
+    }
+    /// `candidate` resolved, when it is [`Extractor::allowed`] both before
+    /// and after its symlinks are followed.
+    fn probe(&self, candidate: &Path) -> Option<PathBuf> {
+        if !self.allowed(candidate) {
+            return None;
+        }
+        let resolved = resolve(candidate).ok()?;
+        self.allowed(&resolved).then_some(resolved)
+    }
     fn node(&mut self, id: &str, label: &str, line: usize, kind: &str) {
         if !id.is_empty() && self.seen.insert(id.into()) {
             self.nodes.push(json!({"id":id,"label":label,"file_type":"code","source_file":self.path_text,"source_location":format!("L{line}"),"metadata":security::sanitize_metadata(Some(&json!({"language":"bash","kind":kind})))}));
@@ -220,8 +250,9 @@ impl<'tree> Extractor<'tree, '_> {
     fn source_command(&mut self, raw: &str, line: usize) -> Result<()> {
         let script_dir = parent(&self.path);
         if raw.starts_with(['.', '/']) {
-            let resolved = resolve(&script_dir.join(raw))?;
-            if crate::inputs::exists(&resolved) {
+            if let Some(resolved) = self.probe(&script_dir.join(raw))
+                && crate::inputs::exists(&resolved)
+            {
                 self.import_resolved(&resolved, raw, line, false);
             }
         } else if raw.contains('$') {
@@ -240,8 +271,9 @@ impl<'tree> Extractor<'tree, '_> {
                     && !suffix.contains('$')
                     && !suffix.split('/').any(|s| s == "..")
                 {
-                    let resolved = resolve(&base.join(suffix))?;
-                    if crate::inputs::is_file(&resolved) {
+                    if let Some(resolved) = self.probe(&base.join(suffix))
+                        && crate::inputs::is_file(&resolved)
+                    {
                         self.import_resolved(
                             &resolved,
                             &fsutil::path_string(&resolved),
@@ -263,15 +295,19 @@ impl<'tree> Extractor<'tree, '_> {
                     let base = tracked.as_ref().unwrap_or(&script_dir);
                     let (resolved, ceiling) = if tracked.is_some() {
                         (
-                            PathBuf::from(paths::normpath(&fsutil::path_string(
+                            Some(PathBuf::from(paths::normpath(&fsutil::path_string(
                                 &base.join(&suffix),
-                            ))),
+                            )))),
                             parent(base),
                         )
                     } else {
-                        (resolve(&base.join(&suffix))?, base.clone())
+                        (self.probe(&base.join(&suffix)), base.clone())
                     };
-                    if within_tree(&ceiling, &resolved) && crate::inputs::is_file(&resolved) {
+                    if let Some(resolved) = resolved
+                        && within_tree(&ceiling, &resolved)
+                        && self.allowed(&resolved)
+                        && crate::inputs::is_file(&resolved)
+                    {
                         self.import_resolved(
                             &resolved,
                             &fsutil::path_string(&resolved),
@@ -282,10 +318,11 @@ impl<'tree> Extractor<'tree, '_> {
                 }
             }
         } else {
-            let sibling = if !raw.is_empty() && crate::inputs::is_file(&script_dir.join(raw)) {
-                resolve(&script_dir.join(raw)).ok()
-            } else {
+            let sibling = if raw.is_empty() {
                 None
+            } else {
+                self.probe(&script_dir.join(raw))
+                    .filter(|sibling| crate::inputs::is_file(sibling))
             };
             if let Some(sibling) = sibling {
                 self.import_resolved(&sibling, raw, line, true);
@@ -347,35 +384,35 @@ impl<'tree> Extractor<'tree, '_> {
                     raw = bash_source_suffix(candidate, false).filter(|s| !s.is_empty());
                 }
             }
-            if let Some(raw) = raw.filter(|s| !s.is_empty() && s.ends_with(".sh")) {
-                let resolved = resolve(&parent(&self.path).join(raw))?;
-                if crate::inputs::is_file(&resolved) {
-                    let mut target = resolved.clone();
-                    if !self.path.is_absolute() {
-                        let cwd = resolve(&std::env::current_dir().map_err(crate::Error::from)?)?;
-                        if let Ok(relative) = resolved.strip_prefix(cwd) {
-                            target = relative.to_path_buf();
-                        }
+            if let Some(raw) = raw.filter(|s| !s.is_empty() && s.ends_with(".sh"))
+                && let Some(resolved) = self.probe(&parent(&self.path).join(raw))
+                && crate::inputs::is_file(&resolved)
+            {
+                let mut target = resolved.clone();
+                if !self.path.is_absolute() {
+                    let cwd = resolve(&std::env::current_dir().map_err(crate::Error::from)?)?;
+                    if let Ok(relative) = resolved.strip_prefix(cwd) {
+                        target = relative.to_path_buf();
                     }
-                    let target = fsutil::path_string(&target);
-                    let id = make_id([target.as_str()]) + "__entry";
-                    let caller = if parent_id == self.file {
-                        self.entry.clone()
-                    } else {
-                        parent_id.into()
-                    };
-                    self.edge(
-                        &caller,
-                        &id,
-                        "calls",
-                        EdgeEvidence {
-                            line,
-                            inferred: false,
-                            context: Some("script_invocation"),
-                            target_file: Some(&target),
-                        },
-                    );
                 }
+                let target = fsutil::path_string(&target);
+                let id = make_id([target.as_str()]) + "__entry";
+                let caller = if parent_id == self.file {
+                    self.entry.clone()
+                } else {
+                    parent_id.into()
+                };
+                self.edge(
+                    &caller,
+                    &id,
+                    "calls",
+                    EdgeEvidence {
+                        line,
+                        inferred: false,
+                        context: Some("script_invocation"),
+                        target_file: Some(&target),
+                    },
+                );
             }
         }
         // A script run through a non-shell interpreter, or through a bare
@@ -403,38 +440,37 @@ impl<'tree> Extractor<'tree, '_> {
             && let Some(raw) = self
                 .literal(*arg)
                 .filter(|raw| INVOKABLE_SCRIPT_EXTENSIONS.iter().any(|e| raw.ends_with(e)))
+            && let Some(resolved) = self.probe(&parent(&self.path).join(&raw))
+            && crate::inputs::is_file(&resolved)
         {
-            let resolved = resolve(&parent(&self.path).join(&raw))?;
-            if crate::inputs::is_file(&resolved) {
-                let mut target = resolved.clone();
-                if !self.path.is_absolute() {
-                    let cwd = resolve(&std::env::current_dir().map_err(crate::Error::from)?)?;
-                    if let Ok(relative) = resolved.strip_prefix(cwd) {
-                        target = relative.to_path_buf();
-                    }
+            let mut target = resolved.clone();
+            if !self.path.is_absolute() {
+                let cwd = resolve(&std::env::current_dir().map_err(crate::Error::from)?)?;
+                if let Ok(relative) = resolved.strip_prefix(cwd) {
+                    target = relative.to_path_buf();
                 }
-                let target = fsutil::path_string(&target);
-                let mut id = make_id([target.as_str()]);
-                if resolved.extension().is_some_and(|e| e == "sh") {
-                    id += "__entry";
-                }
-                let caller = if parent_id == self.file {
-                    self.entry.clone()
-                } else {
-                    parent_id.into()
-                };
-                self.edge(
-                    &caller,
-                    &id,
-                    "invokes",
-                    EdgeEvidence {
-                        line,
-                        inferred: true,
-                        context: Some("script_invocation"),
-                        target_file: Some(&target),
-                    },
-                );
             }
+            let target = fsutil::path_string(&target);
+            let mut id = make_id([target.as_str()]);
+            if resolved.extension().is_some_and(|e| e == "sh") {
+                id += "__entry";
+            }
+            let caller = if parent_id == self.file {
+                self.entry.clone()
+            } else {
+                parent_id.into()
+            };
+            self.edge(
+                &caller,
+                &id,
+                "invokes",
+                EdgeEvidence {
+                    line,
+                    inferred: true,
+                    context: Some("script_invocation"),
+                    target_file: Some(&target),
+                },
+            );
         }
         Ok(())
     }
@@ -576,7 +612,14 @@ pub fn extract_bash(path: &Path) -> Result<Value> {
         bodies: vec![],
         defined: HashSet::new(),
         bases: HashMap::new(),
+        root: None,
+        real_root: None,
     };
+    if let Some(root) = super::markdown::active_scan_root() {
+        let root = crate::detect_ignore::absolute_lexical(&root);
+        ex.real_root = fsutil::resolve_missing(&root).ok();
+        ex.root = Some(root);
+    }
     ex.node(&file, name, 1, "file");
     ex.node(&entry, &format!("{name} script"), 1, "bash_entrypoint");
     ex.edge(

@@ -5033,12 +5033,24 @@ pub fn summary(pack: &Value) -> Value {
     summary
 }
 
+/// Whether a path a checkout's files name begins with two path separators
+/// (`\\host\share`, `//host/share`): on Windows a path on another machine,
+/// which Windows would authenticate to when it is opened
+/// (GHSA-g6c9-j4vm-mwq4). Such a pointer is not followed.
+fn names_another_host(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/')
+}
+
 /// A git checkout's HEAD commit, read from its files.
 pub fn git_head(folder: &Path) -> Option<String> {
     let mut git = folder.join(".git");
     if git.is_file() {
         let text = std::fs::read_to_string(&git).ok()?;
         let dir = text.trim().strip_prefix("gitdir:")?.trim().to_string();
+        if names_another_host(&dir) {
+            return None;
+        }
         git = folder.join(dir);
     }
     let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
@@ -5047,10 +5059,16 @@ pub fn git_head(folder: &Path) -> Option<String> {
         None => head.to_string(),
         Some(name) => {
             let name = name.trim();
-            let common = std::fs::read_to_string(git.join("commondir"))
-                .ok()
-                .map(|c| git.join(c.trim()))
-                .unwrap_or_else(|| git.clone());
+            // A ref is a relative name such as refs/heads/main; an absolute
+            // one would be read from wherever it points.
+            if Path::new(name).has_root() || names_another_host(name) {
+                return None;
+            }
+            let common = match std::fs::read_to_string(git.join("commondir")) {
+                Ok(common) if names_another_host(common.trim()) => return None,
+                Ok(common) => git.join(common.trim()),
+                Err(_) => git.clone(),
+            };
             match std::fs::read_to_string(git.join(name))
                 .or_else(|_| std::fs::read_to_string(common.join(name)))
             {
@@ -6246,6 +6264,45 @@ mod tests {
         assert_eq!(git_head(&dir).as_deref(), Some(sha));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(git_head(&dir), None);
+    }
+
+    /// A `.git` file, `commondir` or ref naming a UNC path, or a ref that is
+    /// an absolute path, is not followed (GHSA-g6c9-j4vm-mwq4). On Unix `//x`
+    /// is the local path `/x`, so a real folder reached that way shows the
+    /// check comes before any read.
+    #[test]
+    fn git_heads_do_not_follow_unc_pointers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.git");
+        std::fs::create_dir_all(real.join("refs/heads")).unwrap();
+        std::fs::write(real.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        std::fs::write(real.join("refs/heads/main"), format!("{sha}\n")).unwrap();
+        let checkout = tmp.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let dot_git = checkout.join(".git");
+        let real_text = real.to_string_lossy().into_owned();
+        std::fs::write(&dot_git, format!("gitdir: {real_text}\n")).unwrap();
+        assert_eq!(git_head(&checkout).as_deref(), Some(sha));
+
+        let unc = [r"\\graphicle-test.invalid\share\x".to_string()]
+            .into_iter()
+            .chain(cfg!(unix).then(|| format!("/{real_text}")));
+        for gitdir in unc {
+            std::fs::write(&dot_git, format!("gitdir: {gitdir}\n")).unwrap();
+            assert_eq!(git_head(&checkout), None, "{gitdir}");
+        }
+        std::fs::write(&dot_git, format!("gitdir: {real_text}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::write(real.join("commondir"), format!("/{real_text}\n")).unwrap();
+            assert_eq!(git_head(&checkout), None);
+            std::fs::remove_file(real.join("commondir")).unwrap();
+        }
+        let main = real.join("refs/heads/main");
+        let absolute = format!("ref: {}\n", main.to_string_lossy());
+        std::fs::write(real.join("HEAD"), absolute).unwrap();
+        assert_eq!(git_head(&checkout), None);
     }
 
     /// With a tokenizer, every chunk and the whole pack are counted exactly,

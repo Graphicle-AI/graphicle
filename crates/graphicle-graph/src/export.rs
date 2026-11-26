@@ -335,6 +335,15 @@ pub fn attach_hyperedges(graph: &mut Graph, hyperedges: &[Value]) -> Result<()> 
     Ok(())
 }
 pub fn git_head(cwd: Option<&Path>) -> Option<String> {
+    // Not in a checkout whose `.git` points git at a UNC path
+    // (GHSA-g6c9-j4vm-mwq4).
+    let folder = match cwd {
+        Some(cwd) => cwd.to_path_buf(),
+        None => std::env::current_dir().ok()?,
+    };
+    if !crate::detect_ignore::git_dir_is_local(&folder) {
+        return None;
+    }
     let mut command = Command::new("git");
     command.args(["rev-parse", "HEAD"]);
     if let Some(cwd) = cwd {

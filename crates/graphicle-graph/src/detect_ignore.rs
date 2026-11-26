@@ -129,6 +129,46 @@ pub fn find_vcs_root(start: &Path) -> Option<PathBuf> {
         current = current.parent()?.to_path_buf();
     }
 }
+/// Whether git may be run in `root` (GHSA-g6c9-j4vm-mwq4): false when the
+/// `.git` git would find there, in `root` or the nearest folder above it, is
+/// a file whose `gitdir:`, or the `commondir` that directory holds, names a
+/// UNC path ([`fsutil::is_unc_like`]). git would open that path, and Windows
+/// would then authenticate to the host it names. A repository whose `.git`
+/// points there is read without git, as one with no git at all.
+pub fn git_dir_is_local(root: &Path) -> bool {
+    let root = absolute_lexical(root);
+    for folder in root.ancestors() {
+        let dot_git = folder.join(".git");
+        if dot_git.is_dir() {
+            return true;
+        }
+        if dot_git.is_file() {
+            return git_file_is_local(folder, &dot_git);
+        }
+    }
+    true
+}
+fn git_file_is_local(root: &Path, dot_git: &Path) -> bool {
+    let Ok(text) = fs::read(dot_git) else {
+        return true;
+    };
+    let text = String::from_utf8_lossy(&text);
+    let Some(value) = text.trim().strip_prefix("gitdir:") else {
+        return true;
+    };
+    let given = Path::new(value.trim());
+    if fsutil::is_unc_like(given) {
+        return false;
+    }
+    let gd = if given.is_absolute() {
+        given.to_path_buf()
+    } else {
+        root.join(given)
+    };
+    fs::read(gd.join("commondir"))
+        .map(|raw| !fsutil::is_unc_like(Path::new(String::from_utf8_lossy(&raw).trim())))
+        .unwrap_or(true)
+}
 pub fn absolute_lexical(path: &Path) -> PathBuf {
     let p = if path.is_absolute() {
         path.to_path_buf()
@@ -156,7 +196,7 @@ pub fn git_tracked_path_keys(root: &Path) -> (HashSet<String>, HashSet<String>) 
     let Some(vcs) = find_vcs_root(&root) else {
         return (files, dirs);
     };
-    if !vcs.join(".git").exists() {
+    if !vcs.join(".git").exists() || !git_dir_is_local(&vcs) {
         return (files, dirs);
     }
     let run = process::capture(
@@ -213,6 +253,12 @@ pub fn git_info_exclude(root: &Path) -> Option<PathBuf> {
             .strip_prefix("gitdir:")?
             .trim_matches(detect_types::py_space);
         let given = Path::new(value);
+        // A UNC gitdir or commondir would make Windows authenticate to the
+        // host it names when looked at (Graphify 0.9.115, GHSA-g6c9-j4vm-mwq4):
+        // such a repository has no exclude file.
+        if fsutil::is_unc_like(given) {
+            return None;
+        }
         let gd = if given.is_absolute() {
             given.to_path_buf()
         } else {
@@ -232,6 +278,9 @@ pub fn git_info_exclude(root: &Path) -> Option<PathBuf> {
             gd
         } else {
             let cd = Path::new(raw);
+            if fsutil::is_unc_like(cd) {
+                return None;
+            }
             if cd.is_absolute() {
                 cd.to_path_buf()
             } else {
@@ -273,7 +322,7 @@ pub fn load_dir_own_ignore(
 /// default `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`. Only inside
 /// a git repo, like git; `None` when there is no such file.
 pub fn git_global_excludes(vcs_root: &Path) -> Option<PathBuf> {
-    if !vcs_root.join(".git").exists() {
+    if !vcs_root.join(".git").exists() || !git_dir_is_local(vcs_root) {
         return None;
     }
     let configured = process::capture(
@@ -807,6 +856,10 @@ pub fn linked_worktree_main_root(directory: &Path) -> Option<PathBuf> {
     let content = content.trim();
     let gitdir = content.strip_prefix("gitdir:")?.trim();
     let mut gd = PathBuf::from(gitdir);
+    // Never look under a UNC gitdir or commondir (GHSA-g6c9-j4vm-mwq4).
+    if fsutil::is_unc_like(&gd) {
+        return None;
+    }
     if !gd.is_absolute() {
         gd = fsutil::resolve_missing(&directory.join(gd)).ok()?;
     }
@@ -817,6 +870,9 @@ pub fn linked_worktree_main_root(directory: &Path) -> Option<PathBuf> {
         return None;
     }
     let mut cd = PathBuf::from(raw);
+    if fsutil::is_unc_like(&cd) {
+        return None;
+    }
     if !cd.is_absolute() {
         cd = fsutil::resolve_missing(&gd.join(cd)).ok()?;
     }
@@ -878,6 +934,61 @@ mod tests {
             &mut cache
         ));
         assert_eq!(cache, original);
+    }
+
+    /// A `.git` file whose `gitdir:` or `commondir` names a UNC path is
+    /// never followed, and git is not run beside it (Graphify 0.9.115,
+    /// GHSA-g6c9-j4vm-mwq4). On Unix `//x` is the local path `/x`, so a real
+    /// folder reached that way shows the check comes before any look.
+    #[test]
+    fn a_unc_gitdir_or_commondir_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let text = |path: &Path| fsutil::path_string(path);
+        let main = tmp.join("main");
+        fs::create_dir_all(main.join(".git/info")).unwrap();
+        fs::write(main.join(".git/info/exclude"), "*.tmp\n").unwrap();
+        let worktree = main.join(".git/worktrees/w");
+        fs::create_dir_all(&worktree).unwrap();
+        let checkout = tmp.join("checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        let dot_git = checkout.join(".git");
+
+        // A linked worktree: gitdir, then commondir back to the main .git.
+        fs::write(&dot_git, format!("gitdir: {}\n", text(&worktree))).unwrap();
+        fs::write(worktree.join("commondir"), "../..\n").unwrap();
+        assert_eq!(
+            git_info_exclude(&checkout),
+            Some(main.join(".git/info/exclude"))
+        );
+        assert_eq!(linked_worktree_main_root(&checkout), Some(main.clone()));
+        assert!(git_dir_is_local(&checkout));
+        assert!(git_dir_is_local(&checkout.join("sub/folder")));
+
+        // A UNC commondir.
+        #[cfg(unix)]
+        {
+            let unc = format!("/{}\n", text(&main.join(".git")));
+            fs::write(worktree.join("commondir"), unc).unwrap();
+            assert_eq!(git_info_exclude(&checkout), None);
+            assert_eq!(linked_worktree_main_root(&checkout), None);
+            assert!(!git_dir_is_local(&checkout));
+            assert!(!git_dir_is_local(&checkout.join("sub/folder")));
+            fs::write(worktree.join("commondir"), "../..\n").unwrap();
+        }
+
+        // A UNC gitdir, in both spellings.
+        let unc = [r"\\graphicle-test.invalid\share\w".to_string()]
+            .into_iter()
+            .chain(cfg!(unix).then(|| format!("/{}", text(&worktree))));
+        for gitdir in unc {
+            fs::write(&dot_git, format!("gitdir: {gitdir}\n")).unwrap();
+            assert_eq!(git_info_exclude(&checkout), None, "{gitdir}");
+            assert_eq!(linked_worktree_main_root(&checkout), None, "{gitdir}");
+            assert!(!git_dir_is_local(&checkout), "{gitdir}");
+            let (files, dirs) = git_tracked_path_keys(&checkout);
+            assert!(files.is_empty() && dirs.is_empty(), "{gitdir}");
+        }
     }
 }
 
