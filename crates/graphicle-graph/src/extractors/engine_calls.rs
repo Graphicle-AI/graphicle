@@ -773,14 +773,28 @@ impl<'a, 't> Engine<'a, 't> {
                                     (Some(inner), Some(field))
                                         if inner.kind_name() == "identifier" =>
                                     {
-                                        if let Some(CsharpBinding::Type(root)) =
-                                            csharp_scoped_receiver_type(
-                                                receivers.csharp.as_ref(),
-                                                Some(&text(inner)),
-                                                n.start_byte() as i64,
-                                            )
-                                        {
-                                            c.csharp_chain = Some(vec![root, text(field)]);
+                                        match csharp_scoped_receiver_type(
+                                            receivers.csharp.as_ref(),
+                                            Some(&text(inner)),
+                                            n.start_byte() as i64,
+                                        ) {
+                                            Some(CsharpBinding::Type(root)) => {
+                                                c.csharp_chain = Some(vec![root, text(field)]);
+                                            }
+                                            // `T.P.M()` / `T.P?.M()` (0.9.115,
+                                            // #5376): nothing named T is in
+                                            // scope, so T is a type and P a
+                                            // static member of it.
+                                            None if receivers.csharp.is_some()
+                                                && !csharp_receiver_is_declared(
+                                                    receivers.csharp.as_ref(),
+                                                    &text(inner),
+                                                    n.start_byte() as i64,
+                                                ) =>
+                                            {
+                                                c.csharp_chain = Some(vec![text(inner), text(field)]);
+                                            }
+                                            _ => {}
                                         }
                                     }
                                     _ => {}
@@ -1589,7 +1603,7 @@ impl<'a, 't> Engine<'a, 't> {
                                         ) {
                                             Some(CsharpBinding::Type(t)) => Some(t),
                                             // An untyped local: no guess.
-                                            Some(CsharpBinding::Call(..)) => None,
+                                            Some(CsharpBinding::Call(..) | CsharpBinding::Member(..)) => None,
                                             None if !upper(&recv) => None,
                                             None => Some(recv),
                                         }
@@ -1600,6 +1614,30 @@ impl<'a, 't> Engine<'a, 't> {
                                 }
                                 Some(CsharpBinding::Type(ty)) if !ty.is_empty() => {
                                     raw["receiver_type"] = json!(ty);
+                                }
+                                // `var a = T.P; a.M()` (0.9.115, #5376): `a` has
+                                // P's declared type. T is a typed value here,
+                                // else a type when nothing named T is in scope.
+                                Some(CsharpBinding::Member(recv, member)) => {
+                                    match csharp_scoped_receiver_type(
+                                        receivers.csharp.as_ref(),
+                                        Some(&recv),
+                                        at,
+                                    ) {
+                                        Some(CsharpBinding::Type(t)) => {
+                                            raw["receiver_var_chain"] = json!([t, member]);
+                                        }
+                                        None if receivers.csharp.is_some()
+                                            && !csharp_receiver_is_declared(
+                                                receivers.csharp.as_ref(),
+                                                &recv,
+                                                at,
+                                            ) =>
+                                        {
+                                            raw["receiver_var_chain"] = json!([recv, member]);
+                                        }
+                                        _ => {}
+                                    }
                                 }
                                 _ => {}
                             }

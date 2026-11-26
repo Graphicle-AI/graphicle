@@ -128,3 +128,84 @@ fn rust_colliding_impl_members_get_their_own_nodes() {
     assert!(calls.contains(&(id(".foo()"), id("a()"))), "{calls:?}");
     assert!(calls.contains(&(id("._foo()"), id("b()"))), "{calls:?}");
 }
+
+// --- C# `Audio.Instance.Click()` (Graphify 0.9.115, #5376) ----------------
+
+fn csharp(files: &[(&str, &str)]) -> serde_json::Value {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let paths = files
+        .iter()
+        .map(|(name, body)| {
+            let p = root.join(name);
+            std::fs::write(&p, body).unwrap();
+            p
+        })
+        .collect::<Vec<_>>();
+    graphicle::api::extract(
+        &paths,
+        &graphicle::api::ExtractOptions {
+            root: Some(root.clone()),
+            cache_root: Some(root.join("cache")),
+            parallel: false,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn find_id(r: &serde_json::Value, label: &str, id_contains: &str) -> String {
+    r["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["label"] == label && n["id"].as_str().unwrap().contains(id_contains))
+        .unwrap_or_else(|| panic!("{label} {id_contains}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn has_call(r: &serde_json::Value, a: &str, b: &str) -> bool {
+    r["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["relation"] == "calls" && e["source"] == a && e["target"] == b)
+}
+
+const AUDIO: &str = "public class Audio\n{\n    public static Audio Instance { get; private set; }\n    public void Click() { }\n}\n";
+const DECOY: &str = "public class Decoy\n{\n    public static Decoy Instance { get; private set; }\n    public void Click() { }\n}\n";
+
+#[test]
+fn csharp_static_property_receiver_resolves_in_every_form() {
+    for body in [
+        "Audio.Instance.Click();",
+        "Audio.Instance?.Click();",
+        "var a = Audio.Instance; a.Click();",
+    ] {
+        let menu = format!("public class Menu\n{{\n    \n    public void Run() {{ {body} }}\n}}\n");
+        let r = csharp(&[("Audio.cs", AUDIO), ("Decoy.cs", DECOY), ("Menu.cs", &menu)]);
+        let run = find_id(&r, ".Run()", "menu");
+        assert!(has_call(&r, &run, &find_id(&r, ".Click()", "audio")), "{body}");
+        assert!(!has_call(&r, &run, &find_id(&r, ".Click()", "decoy")), "{body}");
+    }
+}
+
+#[test]
+fn csharp_static_property_receiver_uses_the_declared_property_type() {
+    let r = csharp(&[
+        (
+            "Audio.cs",
+            "public class Audio\n{\n    public static Other Instance { get; private set; }\n    public void Click() { }\n}\n",
+        ),
+        ("Other.cs", "public class Other\n{\n    public void Click() { }\n}\n"),
+        (
+            "Menu.cs",
+            "public class Menu\n{\n    \n    public void Run() { Audio.Instance.Click(); }\n}\n",
+        ),
+    ]);
+    let run = find_id(&r, ".Run()", "menu");
+    assert!(has_call(&r, &run, &find_id(&r, ".Click()", "other")));
+    assert!(!has_call(&r, &run, &find_id(&r, ".Click()", "audio")));
+}

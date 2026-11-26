@@ -1439,6 +1439,38 @@ pub enum CsharpBinding {
     /// empty for an unqualified call), method and type arguments; the
     /// variable is typed cross-file from M's declared return type.
     Call(String, String, Vec<Option<String>>),
+    /// `var a = T.P` (Graphify 0.9.115, #5376): receiver and member; the
+    /// variable is typed cross-file from P's declared type.
+    Member(String, String),
+}
+/// `_csharp_deferred_member` (Graphify 0.9.115, #5376): the deferred binding
+/// of `var x = T.P`, for a plain `identifier.identifier` access only.
+pub fn csharp_deferred_member(access: Node<'_>, source: &[u8]) -> Option<CsharpBinding> {
+    let inner = access
+        .child_by_field_name("expression")
+        .filter(|i| i.kind_name() == "identifier")?;
+    let name = access
+        .child_by_field_name("name")
+        .filter(|n| n.kind_name() == "identifier")?;
+    Some(CsharpBinding::Member(
+        read_text(inner, source),
+        read_text(name, source),
+    ))
+}
+/// `_csharp_receiver_is_declared` (Graphify 0.9.115): whether `name` is a
+/// local, parameter, field or property at `call_byte`, typed or not.
+pub fn csharp_receiver_is_declared(
+    table: Option<&CsharpReceiverTable>,
+    name: &str,
+    call_byte: i64,
+) -> bool {
+    let Some((bindings, base)) = table else {
+        return false;
+    };
+    base.contains_key(name)
+        || bindings.get(name).into_iter().flatten().any(|(start, end, _)| {
+            *start as i64 <= call_byte && call_byte < *end as i64
+        })
 }
 /// `_csharp_deferred_call` (0.9.87, #4266): the deferred binding of
 /// `var x = R.M<A>(...)`, or None for any other call shape.
@@ -1620,6 +1652,11 @@ pub fn csharp_method_receiver_types(
                                     ),
                                     "invocation_expression" => {
                                         Some(csharp_deferred_call(g, source))
+                                    }
+                                    // `var a = T.P`, typed cross-file from P's
+                                    // declared type (0.9.115, #5376).
+                                    "member_access_expression" => {
+                                        Some(csharp_deferred_member(g, source))
                                     }
                                     _ => None,
                                 })

@@ -1379,6 +1379,20 @@ pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
                 continue;
             };
             (base[0].clone(), true)
+        } else if let Some(var_chain) = at(rc, "receiver_var_chain")
+            .as_array()
+            .filter(|c| !c.is_empty())
+        {
+            // `var a = T.P; a.M()` (Graphify 0.9.115, #5376): `a` has the
+            // declared type of P.
+            let mut type_nid =
+                resolve_type(var_chain[0].as_str().unwrap_or(""), caller_node, file);
+            for field in &var_chain[1..] {
+                let Some(current) = type_nid else { break };
+                type_nid = field_type_nid(&current, field.as_str().unwrap_or(""));
+            }
+            let Some(type_nid) = type_nid else { continue };
+            (type_nid, false)
         } else if upper(receiver) {
             // `Type.M()` names the type, but a same-named field, property or
             // local in scope shadows it: its declared type wins (#3797).
