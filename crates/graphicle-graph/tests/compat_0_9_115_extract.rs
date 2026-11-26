@@ -133,7 +133,9 @@ fn a_solution_project_on_another_machine_is_not_followed() {
     }
     assert!(files.iter().any(|f| f.ends_with("app.slnx")), "{result}");
     assert!(
-        files.iter().all(|f| !f.starts_with("//") && !f.ends_with(&outside_text)),
+        files
+            .iter()
+            .all(|f| !f.starts_with("//") && !f.ends_with(&outside_text)),
         "{result}"
     );
 }
