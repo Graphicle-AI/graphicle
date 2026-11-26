@@ -69,7 +69,58 @@ fn go_package_clause(path: &Path) -> Option<String> {
 /// them. Only `.go` nodes of one directory fold (the id holds only the
 /// directory's name), and a `_test.go` member only when every file names one
 /// package (Graphify 0.9.110, #5209). Edges already point at the shared id.
-pub fn merge_go_package_types(nodes: &mut Vec<Value>, edges: &[Value]) {
+pub fn merge_go_package_types(nodes: &mut Vec<Value>, edges: &mut [Value]) {
+    fold_go_package_types(nodes, edges);
+    rename_go_qualified_stubs(nodes, edges);
+}
+/// Graphify 0.9.113 (#5304): a file in another package that names a type
+/// (`svc *alpha.Service`) mints a sourceless `alpha.Service` stub whose id
+/// folds onto the declaration's own (`alpha_service`); disambiguation then
+/// salted both apart and the `method` edges a sibling file emitted were left
+/// on the dead id. The stub moves to an id of its own; it stays a qualified
+/// stub, so the Go type pass still re-points its edges through the
+/// referencing file's import.
+fn rename_go_qualified_stubs(nodes: &mut [Value], edges: &mut [Value]) {
+    let types = nodes
+        .iter()
+        .filter(|n| {
+            let label = s(n, "label");
+            !s(n, "id").is_empty()
+                && s(n, "file_type") == "code"
+                && !label.is_empty()
+                && !label.contains('.')
+                && !label.contains('(')
+                && Path::new(s(n, "source_file"))
+                    .extension()
+                    .is_some_and(|e| e.to_string_lossy().to_lowercase() == "go")
+        })
+        .map(|n| s(n, "id").to_string())
+        .collect::<FxHashSet<_>>();
+    let mut renames: FxHashMap<(String, String), String> = FxHashMap::default();
+    for n in nodes.iter_mut() {
+        let origin = s(n, "origin_file").to_string();
+        if types.contains(s(n, "id"))
+            && !crate::build::truthy(&n["source_file"])
+            && s(n, "label").contains('.')
+            && Path::new(&origin)
+                .extension()
+                .is_some_and(|e| e.to_string_lossy().to_lowercase() == "go")
+        {
+            let new_id = make_id(["go", "ref", s(n, "label")]);
+            renames.insert((s(n, "id").to_string(), origin), new_id.clone());
+            n["id"] = json!(new_id);
+        }
+    }
+    if renames.is_empty() {
+        return;
+    }
+    for e in edges.iter_mut() {
+        if let Some(new_id) = renames.get(&(s(e, "target").to_string(), s(e, "source_file").to_string())) {
+            e["target"] = json!(new_id);
+        }
+    }
+}
+fn fold_go_package_types(nodes: &mut Vec<Value>, edges: &[Value]) {
     let mut by_id: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
     for (i, n) in nodes.iter().enumerate() {
         let id = s(n, "id");

@@ -199,3 +199,120 @@ fn twins_keep_their_own_nodes() {
         assert!(a[0].starts_with(&format!("{}_", b[0])), "{file}: {a:?} {b:?}");
     }
 }
+
+// --- tsconfig `extends` and exact `paths` reach scanned files (#5223) -----
+
+fn run_tree(files: &[(&str, &str)]) -> Value {
+    graphicle::rcfile::set_language_overrides(None);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let paths = files
+        .iter()
+        .map(|(name, body)| {
+            let p = root.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
+            p
+        })
+        .collect::<Vec<PathBuf>>();
+    extract(
+        &paths,
+        &ExtractOptions {
+            root: Some(root.clone()),
+            cache_root: Some(dir.path().join("cache")),
+            parallel: false,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+/// `(source file, relation, target file, target file_type)` of the edges
+/// that are not `contains`, files root-relative.
+fn file_edges(r: &Value) -> BTreeSet<(String, String, String, String)> {
+    let nodes = r["nodes"].as_array().unwrap();
+    let node = |id: &Value| nodes.iter().find(|n| n["id"] == *id);
+    r["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["relation"] != "contains")
+        .filter_map(|e| {
+            let (a, b) = (node(&e["source"])?, node(&e["target"])?);
+            Some((
+                a["source_file"].as_str()?.to_string(),
+                e["relation"].as_str()?.to_string(),
+                b["source_file"].as_str().unwrap_or("").to_string(),
+                b["file_type"].as_str().unwrap_or("").to_string(),
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn tsconfig_local_extends_points_at_the_real_config() {
+    let cases: [(&[(&str, &str)], &str, &str); 4] = [
+        (
+            &[("a/tsconfig.json", "{}"), ("a/tsconfig.build.json", "{\"extends\":\"./tsconfig.json\"}")],
+            "a/tsconfig.build.json",
+            "a/tsconfig.json",
+        ),
+        (
+            &[("base.json", "{}"), ("tsconfig.json", "{\"extends\":[\"./base.json\"]}")],
+            "tsconfig.json",
+            "base.json",
+        ),
+        (
+            &[("tsconfig.base.json", "{}"), ("tsconfig.json", "{\"extends\":\"./tsconfig.base\"}")],
+            "tsconfig.json",
+            "tsconfig.base.json",
+        ),
+        (
+            &[("tsconfig.base.json", "{}"), ("pkg/tsconfig.json", "{\"extends\":\"../tsconfig.base.json\"}")],
+            "pkg/tsconfig.json",
+            "tsconfig.base.json",
+        ),
+    ];
+    for (files, citing, target) in cases {
+        let edges = file_edges(&run_tree(files));
+        assert!(
+            edges.contains(&(citing.into(), "extends".into(), target.into(), "code".into())),
+            "{citing}: {edges:?}"
+        );
+    }
+}
+
+#[test]
+fn tsconfig_exact_paths_alias_references_its_file() {
+    for config in [
+        "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@demo\":[\"src/index.ts\"]}}}",
+        "{\"compilerOptions\":{\"paths\":{\"@demo\":[\"./src/index.ts\"]}}}",
+        "{\"compilerOptions\":{\"baseUrl\":\"./src\",\"paths\":{\"@demo\":[\"index.ts\"]}}}",
+        "{\"compilerOptions\":{\"paths\":{\"@demo\":[\"gone.ts\",\"src/index.ts\"]}}}",
+        "{\"compilerOptions\":{\"paths\":{\"@demo\":[\"src/index\"]}}}",
+    ] {
+        let edges = file_edges(&run_tree(&[
+            ("tsconfig.json", config),
+            ("src/index.ts", "export const a = 1;"),
+        ]));
+        assert!(
+            edges.contains(&(
+                "tsconfig.json".into(),
+                "references".into(),
+                "src/index.ts".into(),
+                "code".into()
+            )),
+            "{config}: {edges:?}"
+        );
+    }
+    for config in [
+        "{\"compilerOptions\":{\"paths\":{\"@/*\":[\"src/*\"]}}}",
+        "{\"compilerOptions\":{\"paths\":{\"@demo\":[\"gone.ts\"]}}}",
+    ] {
+        let edges = file_edges(&run_tree(&[
+            ("tsconfig.json", config),
+            ("src/index.ts", "export const a = 1;"),
+        ]));
+        assert!(!edges.iter().any(|e| e.1 == "references"), "{config}: {edges:?}");
+    }
+}

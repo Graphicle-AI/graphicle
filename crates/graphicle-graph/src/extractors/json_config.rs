@@ -4,7 +4,11 @@
 use super::base::{file_stem, make_id, read_text};
 use crate::{fsutil, ids::normalize_id, io_compat};
 use serde_json::{Value, json};
-use std::{collections::HashSet, io::Read, path::Path};
+use std::{
+    collections::HashSet,
+    io::Read,
+    path::{Path, PathBuf},
+};
 use tree_sitter::Node;
 
 pub const CONFIG_JSON_NAMES: &[&str] = &[
@@ -119,6 +123,63 @@ pub fn is_config_json(path: &Path, object: Node<'_>, source: &[u8]) -> bool {
     CONFIG_JSON_KEYS.iter().any(|key| root_keys.contains(*key))
 }
 
+/// `_local_extends_target` (Graphify 0.9.113, #5223): the on-disk config a
+/// relative or absolute `extends` names, retried with `.json` appended as
+/// tsc does; a package specifier stays a stub.
+fn local_extends_target(config: &Path, reference: &str) -> Option<PathBuf> {
+    if !(reference.starts_with("./")
+        || reference.starts_with("../")
+        || Path::new(reference).is_absolute())
+    {
+        return None;
+    }
+    let joined = config.parent().unwrap_or(Path::new("")).join(reference);
+    let candidate = PathBuf::from(crate::paths::normpath(&joined.to_string_lossy()));
+    if crate::inputs::is_file(&candidate) {
+        return Some(candidate);
+    }
+    if !reference.ends_with(".json") {
+        let mut name = candidate.file_name()?.to_os_string();
+        name.push(".json");
+        let with_json = candidate.with_file_name(name);
+        if crate::inputs::is_file(&with_json) {
+            return Some(with_json);
+        }
+    }
+    None
+}
+/// `_paths_base` (Graphify 0.9.113, #5223): the directory a config's
+/// `compilerOptions.paths` targets resolve against: the `baseUrl` in effect
+/// (its own, else the nearest one inherited through local `extends`), else
+/// the declaring config's directory; `None` when a package `extends` hides
+/// it.
+fn paths_base(config: &Path) -> Option<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut current = config.to_path_buf();
+    while seen.insert(current.clone()) {
+        let data = super::resolution_js::read_json_config(&current).unwrap_or(Value::Null);
+        if let Some(base) = data["compilerOptions"]["baseUrl"]
+            .as_str()
+            .filter(|b| !b.is_empty())
+        {
+            let joined = current.parent().unwrap_or(Path::new("")).join(base);
+            return Some(PathBuf::from(crate::paths::normpath(
+                &joined.to_string_lossy(),
+            )));
+        }
+        let extends = &data["extends"];
+        if !crate::build::truthy(extends) {
+            return config.parent().map(Path::to_path_buf);
+        }
+        // TS 5 array: the last entry wins.
+        let extends = match extends {
+            Value::Array(items) => items.iter().rev().find_map(Value::as_str),
+            other => other.as_str(),
+        };
+        current = local_extends_target(&current, extends?)?;
+    }
+    None
+}
 struct Extractor<'a> {
     source: &'a [u8],
     path: String,
@@ -128,6 +189,8 @@ struct Extractor<'a> {
     edges: Vec<Value>,
     seen: HashSet<String>,
     pairs: usize,
+    /// `paths_base` of this config, computed once.
+    paths_base: Option<Option<PathBuf>>,
 }
 
 impl Extractor<'_> {
@@ -152,6 +215,16 @@ impl Extractor<'_> {
             edge["context"] = json!(context);
         }
         self.edges.push(edge);
+    }
+    /// [`Self::edge`] stamped with the file it reaches, for extract's
+    /// target-file pass.
+    fn edge_to_file(&mut self, source: &str, target: &Path, relation: &str, line: usize, context: Option<&str>) {
+        let before = self.edges.len();
+        let id = make_id([target.to_string_lossy().as_ref()]);
+        self.edge(source, &id, relation, line, context);
+        if self.edges.len() > before {
+            self.edges.last_mut().unwrap()["target_file"] = json!(target.to_string_lossy());
+        }
     }
     fn object(&mut self, object: Node<'_>, parent: &str, parent_key: Option<&str>, depth: usize) {
         if depth > 6 {
@@ -189,10 +262,40 @@ impl Extractor<'_> {
                     if reference.is_empty() {
                         continue;
                     }
+                    if let Some(local) = local_extends_target(Path::new(&self.path), &reference) {
+                        self.edge_to_file(&nid, &local, "extends", line, Some("import"));
+                        continue;
+                    }
                     let reference_id = make_id(["ref", reference.as_str()]);
                     if !reference_id.is_empty() {
                         self.node(&reference_id, &reference, line, "concept");
                         self.edge(&nid, &reference_id, "extends", line, Some("import"));
+                    }
+                }
+            } else if value.kind() == "array"
+                && parent_key == Some("paths")
+                && !key.contains('*')
+            {
+                // An exact `paths` alias references the first target that
+                // exists; wildcard aliases get no edge (0.9.113, #5223).
+                let base = self
+                    .paths_base
+                    .get_or_insert_with(|| paths_base(Path::new(&self.path)))
+                    .clone();
+                let Some(base) = base else { continue };
+                for item in children(value).filter(|node| node.kind() == "string") {
+                    let target = string_text(item, self.source);
+                    if target.is_empty() || target.contains('*') {
+                        continue;
+                    }
+                    let joined = base.join(&target);
+                    let hit = super::resolution_js::resolve_js_import_path(Path::new(
+                        &crate::paths::normpath(&joined.to_string_lossy()),
+                    ));
+                    if crate::inputs::is_file(&hit) {
+                        let file = self.file_nid.clone();
+                        self.edge_to_file(&file, &hit, "references", line, None);
+                        break;
                     }
                 }
             } else if value.kind() == "string" {
@@ -200,7 +303,15 @@ impl Extractor<'_> {
                 if text.is_empty() {
                     continue;
                 }
-                if key == "extends" {
+                let local = (key == "extends")
+                    .then(|| local_extends_target(Path::new(&self.path), &text))
+                    .flatten();
+                if let Some(local) = local {
+                    // A local config: an edge only, stamped so extract's
+                    // target-file pass lands it on that file's node (#5223).
+                    let file = self.file_nid.clone();
+                    self.edge_to_file(&file, &local, "extends", line, Some("import"));
+                } else if key == "extends" {
                     let reference_id = make_id(["ref", text.as_str()]);
                     if !reference_id.is_empty() {
                         self.node(&reference_id, &text, line, "concept");
@@ -305,6 +416,7 @@ pub fn extract_json(path: &Path) -> Value {
         edges: Vec::new(),
         seen: HashSet::new(),
         pairs: 0,
+        paths_base: None,
     };
     extractor.node(&file_nid, name, 1, "code");
     extractor.object(object, &file_nid, None, 0);

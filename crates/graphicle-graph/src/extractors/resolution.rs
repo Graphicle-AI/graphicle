@@ -128,6 +128,10 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
     }
     let mut remap = BTreeMap::new();
     let mut headers = BTreeMap::new();
+    // A file node's salted id per (old id, language family): an include
+    // from a non-native file reaches its own family's file (Graphify
+    // 0.9.113, #5328).
+    let mut file_remaps: BTreeMap<(String, &'static str), BTreeSet<String>> = BTreeMap::new();
     let mut source_keys = SourceKeys::new(root);
     for (old, group) in &groups {
         if group.len() < 2 {
@@ -162,6 +166,16 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
             };
             nodes[*i]["id"] = json!(id);
             remap.insert((old.clone(), key.clone()), id.clone());
+            if let Some(family) = crate::extract_merge::family(&key)
+                && Path::new(&key)
+                    .file_name()
+                    .is_some_and(|name| s(&nodes[*i], "label") == name.to_string_lossy())
+            {
+                file_remaps
+                    .entry((old.clone(), family))
+                    .or_default()
+                    .insert(id.clone());
+            }
             if ["h", "hpp", "hh", "hxx"].contains(
                 &Path::new(&key)
                     .extension()
@@ -203,10 +217,28 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
         if let Some(id) = remap.get(&source) {
             e["source"] = json!(id);
         }
-        if ["imports", "imports_from"].contains(&s(e, "relation"))
+        // An unhinted include targets the header variant when the includer
+        // is native (C, C++, ObjC) or a header, else the one file of the
+        // includer's own family (Graphify 0.9.113, #5328).
+        let hinted = target_file
+            .as_ref()
+            .is_some_and(|t| crate::build::truthy(t));
+        if !hinted
+            && ["imports", "imports_from"].contains(&s(e, "relation"))
             && headers.contains_key(s(e, "target"))
         {
-            e["target"] = json!(headers[s(e, "target")]);
+            let family = crate::extract_merge::family(&target.1);
+            let suffix = crate::rcfile::effective_suffix(&target.1);
+            if family == Some("native") || [".h", ".hpp", ".hh", ".hxx"].contains(&suffix.as_str())
+            {
+                e["target"] = json!(headers[s(e, "target")]);
+            } else if let Some(family) = family
+                && let Some(ids) = file_remaps
+                    .get(&(s(e, "target").to_string(), family))
+                    .filter(|ids| ids.len() == 1)
+            {
+                e["target"] = json!(ids.iter().next().unwrap());
+            }
         } else if let Some(id) = remap.get(&target) {
             e["target"] = json!(id);
         }

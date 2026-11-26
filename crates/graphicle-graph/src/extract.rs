@@ -1868,7 +1868,7 @@ fn assemble_records(
     types::merge_decl_def_classes(&mut nodes, &mut edges);
     // The same fold for a Go package's type, which every file declaring a
     // method on it mints again under one id (#3399).
-    types::merge_go_package_types(&mut nodes, &edges);
+    types::merge_go_package_types(&mut nodes, &mut edges);
     drop(profiled);
     let profiled = crate::profile::span("assemble.normalize_ids");
     // The Markdown sidecars of Office documents sit in the output folder:
