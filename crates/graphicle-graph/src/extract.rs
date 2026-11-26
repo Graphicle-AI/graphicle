@@ -1844,6 +1844,23 @@ fn assemble_records(
     let _corpus = extractors::resolution_js::enter_source_corpus(corpus);
     let (failed, skipped) = per_dispatch!(&per, p => failed_sources(&p[..], paths));
     per_dispatch!(&per, p => warn_symbolless_files(&p[..], paths, root));
+    // A failed producer's partial payload must not overwrite the saved
+    // definitions when the successful files are merged (Graphify 0.9.109,
+    // #5189): only its error is kept.
+    let failed_set = failed.all.iter().cloned().collect::<BTreeSet<_>>();
+    for (i, p) in paths.iter().enumerate() {
+        if failed_set.contains(p.to_string_lossy().as_ref()) {
+            per.edit_json(i, |r| {
+                if crate::build::truthy(&r["error"]) {
+                    let mut kept = json!({"nodes": [], "edges": [], "error": r["error"].clone()});
+                    if !r[CONTENT_FAILURE].is_null() {
+                        kept[CONTENT_FAILURE] = r[CONTENT_FAILURE].clone();
+                    }
+                    *r = kept;
+                }
+            });
+        }
+    }
     for (i, p) in paths.iter().enumerate() {
         if [".tf", ".tfvars", ".hcl"].contains(&languages::suffix(p).as_str()) {
             per.edit_json(i, |r| extractors::terraform::prepare_terraform(r, p, root))?;
@@ -2133,7 +2150,13 @@ fn assemble_records(
     result.insert("failed_sources".into(), json!(failed.all));
     result.insert("content_failed_sources".into(), json!(failed.content));
     result.insert("skipped_sources".into(), json!(skipped));
-    result.insert("extracted_sources".into(), json!(paths));
+    // Only a successful extraction (a deliberate decline included) may
+    // replace a source's saved records (Graphify 0.9.109, #5189).
+    let extracted = paths
+        .iter()
+        .filter(|p| !failed_set.contains(p.to_string_lossy().as_ref()))
+        .collect::<Vec<_>>();
+    result.insert("extracted_sources".into(), json!(extracted));
     let mut result = Value::Object(result);
     if let Some(mut unresolved) = unresolved_calls {
         for u in &mut unresolved {

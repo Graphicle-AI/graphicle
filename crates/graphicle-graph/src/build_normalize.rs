@@ -1100,6 +1100,18 @@ pub fn tier_replacement_sources(
             set.insert(norm);
         }
     };
+    // A failed source keeps its last good records: failure metadata
+    // overrides dispatch provenance (Graphify 0.9.109, #5189).
+    let failed = chunks
+        .iter()
+        .flat_map(|c| c["failed_sources"].as_array().into_iter().flatten())
+        .filter(|v| truthy(v))
+        .flat_map(|v| {
+            let s = python_compat::string(v);
+            [norm_path(&s, root), s]
+        })
+        .filter(|s| !s.is_empty())
+        .collect::<BTreeSet<_>>();
     for sf in explicit {
         add(&mut ast, sf);
     }
@@ -1116,6 +1128,9 @@ pub fn tier_replacement_sources(
                 add(&mut semantic, python_compat::string(&n["source_file"]));
             }
         }
+    }
+    if !failed.is_empty() {
+        ast.retain(|s| !failed.contains(s) && !failed.contains(&norm_path(s, root)));
     }
     (ast, semantic)
 }
