@@ -541,7 +541,7 @@ pub fn query_text(
     }
     let terms = crate::query_terms::query_terms(q);
     // Source above tests and docs (Graphify 0.9.102).
-    let weight = query_path_weight(g, &terms, options.demote_docs);
+    let weight = query_path_weight(g, &terms, context.demote_docs);
     let mut scored = score_query_weighted(g, index, &terms, true, &weight);
     let intent = CONSTANTS["_RELATIONAL_INTENT_TERMS"].as_array().unwrap();
     if terms.iter().any(|t| !intent.contains(&json!(t))) {

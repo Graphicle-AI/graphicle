@@ -369,7 +369,7 @@ pub fn god_node_article(
                     "{}{suffix}{}",
                     md_link_to(
                         &label(g, other),
-                        slug_of(god_slugs, &string(&g.nodes[other].id)).as_deref()
+                        slug_of(god_slugs, &python_compat::string(&g.nodes[other].id)).as_deref()
                     ),
                     // On a directed graph an entry where this node is the
                     // target is marked, so a `calls` is not read backwards
@@ -533,7 +533,7 @@ pub fn to_wiki(
         {
             let name = text(data.get("label").ok_or("KeyError: label")?)?;
             let slug = unique(safe_filename(name, limit));
-            god_slug_map.insert(string(&g.nodes[n].id), json!(&slug));
+            god_slug_map.insert(python_compat::string(&g.nodes[n].id), json!(&slug));
             god_articles.push((n, slug));
         }
     }
