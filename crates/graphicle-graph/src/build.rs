@@ -246,9 +246,11 @@ pub fn finalize_raw_graph_endpoints(data: &mut Value) -> usize {
                 continue;
             }
             let norm = ids::normalize_id(endpoint);
+            let std_include = primary == "target" && is_std_angle_include(object.get("metadata"));
             let canonical = norm_to_id.get(&norm).cloned().or_else(|| {
                 alias_to_id
                     .get(&norm)
+                    .filter(|_| !std_include)
                     .filter(|target| {
                         alias_lang_compatible(object.get("source_file"), node_files.get(*target))
                     })
@@ -343,6 +345,45 @@ pub fn finalize_raw_graph_endpoints(data: &mut Value) -> usize {
 /// file are both in a known, different language family. The alias index
 /// only guards two same-stem files of one language; a Dart `PunchType`
 /// reference must not bind to an unrelated `PunchType.java`.
+/// `_is_std_angle_include` (Graphify 0.9.112, #5218): an include edge
+/// written as `<name>` where `name` is a C/C++ standard header. Its bare-stem
+/// target stays an external stub instead of binding through the alias index
+/// to a same-named project header, as the Python stdlib guard does (#4261).
+pub fn is_std_angle_include(metadata: Option<&Value>) -> bool {
+    let Some(md) = metadata.and_then(Value::as_object) else {
+        return false;
+    };
+    if md.get("include_kind").and_then(Value::as_str) != Some("angle") {
+        return false;
+    }
+    md.get("raw_include")
+        .and_then(Value::as_str)
+        .is_some_and(|raw| C_STANDARD_INCLUDE_NAMES.contains(&raw.trim()))
+}
+/// C and C++ standard library header names as written in an angle include
+/// (`C_STANDARD_INCLUDE_NAMES`, Graphify 0.9.112).
+const C_STANDARD_INCLUDE_NAMES: &[&str] = &[
+    "assert.h", "complex.h", "ctype.h", "errno.h", "fenv.h", "float.h", "inttypes.h", "iso646.h",
+    "limits.h", "locale.h", "math.h", "setjmp.h", "signal.h", "stdalign.h", "stdarg.h",
+    "stdatomic.h", "stdbit.h", "stdbool.h", "stdckdint.h", "stddef.h", "stdint.h", "stdio.h",
+    "stdlib.h", "stdnoreturn.h", "string.h", "tgmath.h", "threads.h", "time.h", "uchar.h",
+    "wchar.h", "wctype.h", "algorithm", "any", "array", "atomic", "barrier", "bit", "bitset",
+    "charconv", "chrono", "codecvt", "compare", "complex", "concepts", "condition_variable",
+    "coroutine", "debugging", "deque", "exception", "execution", "expected", "filesystem",
+    "flat_map", "flat_set", "format", "forward_list", "fstream", "functional", "future",
+    "generator", "hazard_pointer", "initializer_list", "inplace_vector", "iomanip", "ios",
+    "iosfwd", "iostream", "istream", "iterator", "latch", "limits", "linalg", "list", "locale",
+    "map", "mdspan", "memory", "memory_resource", "mutex", "new", "numbers", "numeric",
+    "optional", "ostream", "print", "queue", "random", "ranges", "ratio", "rcu", "regex",
+    "scoped_allocator", "semaphore", "set", "shared_mutex", "simd", "source_location", "span",
+    "spanstream", "sstream", "stack", "stacktrace", "stdexcept", "stdfloat", "stop_token",
+    "streambuf", "string", "string_view", "strstream", "syncstream", "system_error",
+    "text_encoding", "thread", "tuple", "type_traits", "typeindex", "typeinfo", "unordered_map",
+    "unordered_set", "utility", "valarray", "variant", "vector", "version", "cassert",
+    "ccomplex", "cctype", "cerrno", "cfenv", "cfloat", "cinttypes", "ciso646", "climits",
+    "clocale", "cmath", "csetjmp", "csignal", "cstdalign", "cstdarg", "cstdbool", "cstddef",
+    "cstdint", "cstdio", "cstdlib", "cstring", "ctgmath", "ctime", "cuchar", "cwchar", "cwctype",
+];
 pub fn alias_lang_compatible(
     edge_source_file: Option<&Value>,
     alias_source_file: Option<&Value>,
@@ -1472,13 +1513,15 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
         }
         let mut u = graph.node_index(&src);
         let mut v = graph.node_index(&tgt);
-        for (endpoint, index) in [(&mut src, &mut u), (&mut tgt, &mut v)] {
+        let std_include = is_std_angle_include(attrs.get("metadata"));
+        for (endpoint, index, is_target) in [(&mut src, &mut u, false), (&mut tgt, &mut v, true)] {
             if index.is_none() {
                 let id = endpoint.as_str().ok_or("Expected string edge endpoint")?;
                 let norm = ids::normalize_id(id);
                 let new = norm_to_id.get(&norm).cloned().or_else(|| {
                     alias_to_id
                         .get(&norm)
+                        .filter(|_| !(is_target && std_include))
                         .filter(|target| {
                             alias_lang_compatible(
                                 attrs.get("source_file"),

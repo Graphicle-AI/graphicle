@@ -194,12 +194,19 @@ pub fn import(
                     .unwrap_or("");
                 if !name.is_empty() {
                     let mut e = edge(make_id([name]), "imports", "import");
-                    // A quoted include that does not resolve beside the file
-                    // keeps its spelling for the corpus include pass (#4354).
-                    if c.kind_name() != "system_lib_string" {
-                        let m = json!({"raw_include": raw, "include_kind": "quoted"});
-                        e["metadata"] = Value::Object(crate::security::sanitize_metadata(Some(&m)));
-                    }
+                    // An include that does not resolve beside the file keeps
+                    // its spelling for the corpus include pass (#4354). Angle
+                    // includes too (Graphify 0.9.112, #5218): `<liba/Bus.h>`
+                    // can then reach a corpus header, and an unresolved
+                    // standard header (`<functional>`) stays off the alias
+                    // index.
+                    let kind = if c.kind_name() != "system_lib_string" {
+                        "quoted"
+                    } else {
+                        "angle"
+                    };
+                    let m = json!({"raw_include": raw, "include_kind": kind});
+                    e["metadata"] = Value::Object(crate::security::sanitize_metadata(Some(&m)));
                     edges.push(e);
                 }
             }

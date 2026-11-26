@@ -963,7 +963,8 @@ pub fn resolve_c_include_edges(edges: &mut [Value], nodes: &[&Value], root: Opti
             continue;
         }
         let md = &e["metadata"];
-        if !md.is_object() || md["include_kind"] != "quoted" {
+        let angle = md["include_kind"] == "angle";
+        if !md.is_object() || (md["include_kind"] != "quoted" && !angle) {
             continue;
         }
         let Some(raw) = md["raw_include"].as_str().filter(|r| !r.is_empty()) else {
@@ -971,6 +972,11 @@ pub fn resolve_c_include_edges(edges: &mut [Value], nodes: &[&Value], root: Opti
         };
         let wanted = raw.replace('\\', "/");
         let wanted = wanted.trim_matches(crate::dedup_strings::whitespace);
+        // An angle include without a directory (`<functional>`,
+        // `<config.h>`) names no path to match (Graphify 0.9.112, #5218).
+        if angle && !wanted.contains('/') {
+            continue;
+        }
         if wanted.is_empty()
             || wanted.starts_with("./")
             || wanted.starts_with("../")
