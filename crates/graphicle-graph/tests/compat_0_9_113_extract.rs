@@ -364,11 +364,11 @@ fn pascal_units_the_grammar_cannot_parse_are_recovered() {
         ),
     ] {
         let r = run(&[(file, text)]);
-        let found = r["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|n| n["label"].as_str().is_some_and(|l| l.contains(later)) && n["source_location"] != "L8" && n["source_location"] != "L7");
+        let found = r["nodes"].as_array().unwrap().iter().any(|n| {
+            n["label"].as_str().is_some_and(|l| l.contains(later))
+                && n["source_location"] != "L8"
+                && n["source_location"] != "L7"
+        });
         assert!(found, "{file}: {:?}", r["nodes"]);
     }
 }

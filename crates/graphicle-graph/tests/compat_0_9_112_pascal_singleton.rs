@@ -50,13 +50,26 @@ fn calls(graph: &Value) -> BTreeSet<(String, String, String, String)> {
             .trim_start_matches('.')
             .to_string()
     };
-    let file = |id: &Value| base(find(id).and_then(|n| n["source_file"].as_str()).unwrap_or(""));
+    let file = |id: &Value| {
+        base(
+            find(id)
+                .and_then(|n| n["source_file"].as_str())
+                .unwrap_or(""),
+        )
+    };
     graph["edges"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|e| e["relation"] == "calls")
-        .map(|e| (file(&e["source"]), label(&e["source"]), label(&e["target"]), file(&e["target"])))
+        .map(|e| {
+            (
+                file(&e["source"]),
+                label(&e["source"]),
+                label(&e["target"]),
+                file(&e["target"]),
+            )
+        })
         .collect()
 }
 
@@ -86,7 +99,10 @@ fn calls_through_a_global_reach_the_method() {
         .iter()
         .filter(|c| c.2 == "OpenPeriod()")
         .collect::<Vec<_>>();
-    assert_eq!(reaching, [&call("Caller.pas", "Run()", "OpenPeriod()", "Data.pas")]);
+    assert_eq!(
+        reaching,
+        [&call("Caller.pas", "Run()", "OpenPeriod()", "Data.pas")]
+    );
 }
 
 #[test]

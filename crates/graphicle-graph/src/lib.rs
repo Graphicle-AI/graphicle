@@ -124,6 +124,10 @@ pub mod prs_render;
 mod prs_triage;
 // Internal helpers shared with first-party extension crates. They are not
 // part of the documented API and may change without notice.
+pub mod dfm_resolution;
+pub mod kotlin_dispatch;
+pub mod pascal_class_resolution;
+pub mod pascal_singleton_resolution;
 #[doc(hidden)]
 pub mod python_compat;
 mod python_datetime;
@@ -150,10 +154,6 @@ pub mod serve_http;
 /// Opt-in `serve --watch`: resident graph updated in memory on file changes.
 pub mod serve_live;
 mod serve_prs;
-pub mod dfm_resolution;
-pub mod pascal_class_resolution;
-pub mod pascal_singleton_resolution;
-pub mod kotlin_dispatch;
 // Internal search/traversal stages shared with first-party extension crates;
 // not part of the documented API.
 #[doc(hidden)]

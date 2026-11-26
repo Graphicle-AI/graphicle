@@ -303,7 +303,10 @@ impl Runtime {
             let mut whole: BTreeSet<PathBuf> = BTreeSet::new();
             for unit in chunks.iter().flatten() {
                 match unit {
-                    Unit::Slice(s) => by_parent.entry(unit_path(unit).to_path_buf()).or_default().push(s),
+                    Unit::Slice(s) => by_parent
+                        .entry(unit_path(unit).to_path_buf())
+                        .or_default()
+                        .push(s),
                     Unit::Path(p) => {
                         whole.insert(p.clone());
                     }

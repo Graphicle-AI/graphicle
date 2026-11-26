@@ -30,9 +30,17 @@ fn sibling_unit_files(form_file: &str, known: &BTreeSet<&str>) -> Vec<String> {
 fn method_name(label: &str) -> String {
     let label = label.trim();
     let label = label.strip_suffix("()").unwrap_or(label);
-    label.strip_prefix('.').unwrap_or(label).trim().to_lowercase()
+    label
+        .strip_prefix('.')
+        .unwrap_or(label)
+        .trim()
+        .to_lowercase()
 }
-pub fn resolve_dfm_handlers(per_file: &[Value], nodes: &[Value], edges: &mut Vec<Value>) -> Result<()> {
+pub fn resolve_dfm_handlers(
+    per_file: &[Value],
+    nodes: &[Value],
+    edges: &mut Vec<Value>,
+) -> Result<()> {
     resolve_dfm_handlers_any(per_file, nodes, edges)
 }
 /// [`resolve_dfm_handlers`] over the edges in either form.
@@ -52,7 +60,10 @@ pub fn resolve_dfm_handlers_any<P: PerFile, E: Rec>(
     if by_file.is_empty() {
         return Ok(());
     }
-    let node_by_id = nodes.iter().map(|n| (s(n, "id"), n)).collect::<BTreeMap<_, _>>();
+    let node_by_id = nodes
+        .iter()
+        .map(|n| (s(n, "id"), n))
+        .collect::<BTreeMap<_, _>>();
     // class id -> method name -> method ids, deduplicated (a unit emits one
     // `method` edge for the declaration and one for the implementation).
     let mut methods_of: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
@@ -115,9 +126,18 @@ pub fn resolve_dfm_handlers_any<P: PerFile, E: Rec>(
             if label.ends_with("()") {
                 continue;
             }
-            if let Some([class]) = unit_classes.get(&label.trim().to_lowercase()).map(Vec::as_slice) {
+            if let Some([class]) = unit_classes
+                .get(&label.trim().to_lowercase())
+                .map(Vec::as_slice)
+            {
                 matched.push(class.clone());
-                emit(s(n, "id"), class.clone(), "form class", form_file, &n["source_location"]);
+                emit(
+                    s(n, "id"),
+                    class.clone(),
+                    "form class",
+                    form_file,
+                    &n["source_location"],
+                );
             }
         }
         if matched.is_empty() {
@@ -131,14 +151,25 @@ pub fn resolve_dfm_handlers_any<P: PerFile, E: Rec>(
             let name = method_name(&label);
             let mut targets: Vec<String> = vec![];
             for class in &matched {
-                for m in methods_of.get(class).and_then(|ms| ms.get(&name)).into_iter().flatten() {
+                for m in methods_of
+                    .get(class)
+                    .and_then(|ms| ms.get(&name))
+                    .into_iter()
+                    .flatten()
+                {
                     if !targets.contains(m) {
                         targets.push(m.clone());
                     }
                 }
             }
             if let [target] = targets.as_slice() {
-                emit(s(n, "id"), target.clone(), "event impl", form_file, &n["source_location"]);
+                emit(
+                    s(n, "id"),
+                    target.clone(),
+                    "event impl",
+                    form_file,
+                    &n["source_location"],
+                );
             }
         }
     }

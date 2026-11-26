@@ -69,9 +69,13 @@ fn target<'a>(graph: &'a Value, edge: &Value) -> &'a Value {
 #[test]
 fn form_without_its_unit_gets_no_invented_link() {
     let graph = run(false);
-    assert!(!graph["edges"].as_array().unwrap().iter().any(|e| {
-        e["context"] == "event impl" || e["context"] == "form class"
-    }));
+    assert!(
+        !graph["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| { e["context"] == "event impl" || e["context"] == "form class" })
+    );
 }
 
 #[test]
@@ -82,7 +86,12 @@ fn handlers_link_to_their_implementation() {
         let edges = linked(&graph, stub, "event impl");
         assert_eq!(edges.len(), 1, "{handler}");
         let method = target(&graph, edges[0]);
-        assert!(method["source_file"].as_str().unwrap().ends_with("Sample.pas"));
+        assert!(
+            method["source_file"]
+                .as_str()
+                .unwrap()
+                .ends_with("Sample.pas")
+        );
         assert!(
             method["label"]
                 .as_str()

@@ -358,24 +358,21 @@ pub fn god_node_article(g: &Graph, n: usize, context: ArticleContext<'_>) -> Res
                 .filter(|v| truthy(v))
                 .map(|c| format!(" `{}`", display(c)))
                 .unwrap_or_default();
-            by_relation
-                .entry(relation)
-                .or_default()
-                .push(format!(
-                    "{}{suffix}{}",
-                    md_link_to(
-                        &label(g, other),
-                        slug_of(god_slugs, &python_compat::string(&g.nodes[other].id)).as_deref()
-                    ),
-                    // On a directed graph an entry where this node is the
-                    // target is marked, so a `calls` is not read backwards
-                    // (Graphify 0.9.118, #5369).
-                    if g.directed && incoming {
-                        " _(incoming)_"
-                    } else {
-                        ""
-                    }
-                ));
+            by_relation.entry(relation).or_default().push(format!(
+                "{}{suffix}{}",
+                md_link_to(
+                    &label(g, other),
+                    slug_of(god_slugs, &python_compat::string(&g.nodes[other].id)).as_deref()
+                ),
+                // On a directed graph an entry where this node is the
+                // target is marked, so a `calls` is not read backwards
+                // (Graphify 0.9.118, #5369).
+                if g.directed && incoming {
+                    " _(incoming)_"
+                } else {
+                    ""
+                }
+            ));
         }
     }
     lines.extend(["## Connections by Relation".into(), "".into()]);

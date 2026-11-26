@@ -526,7 +526,7 @@ fn plain_type_name(decl: Node<'_>, source: &[u8]) -> Option<String> {
         .map(|c| read_text(c, source))
         .last()
 }
-fn declared_names(decl: Node<'_>, source: &[u8]) -> impl Iterator<Item = String> + '_ {
+fn declared_names<'a>(decl: Node<'a>, source: &'a [u8]) -> impl Iterator<Item = String> + 'a {
     children(decl)
         .filter(|c| c.kind() == "identifier")
         .map(move |c| read_text(c, source).to_lowercase())
@@ -700,17 +700,22 @@ impl<'tree> Extractor<'_, 'tree> {
                         None,
                     );
                     if let Some(body) = children(node).find(|c| c.kind() == "block") {
-                        let mut shadowed = self.fields_of.get(&container).cloned().unwrap_or_default();
+                        let mut shadowed =
+                            self.fields_of.get(&container).cloned().unwrap_or_default();
                         for scope in [header, node] {
                             for member in children(scope) {
                                 match member.kind() {
                                     "declArgs" => {
-                                        for arg in children(member).filter(|c| c.kind() == "declArg") {
+                                        for arg in
+                                            children(member).filter(|c| c.kind() == "declArg")
+                                        {
                                             shadowed.extend(declared_names(arg, self.source));
                                         }
                                     }
                                     "declVars" => {
-                                        for decl in children(member).filter(|c| c.kind() == "declVar") {
+                                        for decl in
+                                            children(member).filter(|c| c.kind() == "declVar")
+                                        {
                                             shadowed.extend(declared_names(decl, self.source));
                                         }
                                     }
@@ -739,7 +744,11 @@ impl<'tree> Extractor<'_, 'tree> {
     /// names the routine declares itself are dropped.
     fn visible_qualifier(&self, caller: &str, qualifier: Option<String>) -> Option<String> {
         qualifier.filter(|q| {
-            q != "self" && !self.shadow.get(caller).is_some_and(|names| names.contains(q))
+            q != "self"
+                && !self
+                    .shadow
+                    .get(caller)
+                    .is_some_and(|names| names.contains(q))
         })
     }
     fn calls(&mut self, node: Node<'tree>, caller: &str, resolver: &CalleeResolver) {
@@ -796,7 +805,11 @@ fn parse_health(root: tree_sitter::Node<'_>) -> (usize, i64) {
         }
         stack.extend((0..node.child_count()).filter_map(|i| node.child(i)));
     }
-    if covered == 0 { (0, 1) } else { (covered, -first) }
+    if covered == 0 {
+        (0, 1)
+    } else {
+        (covered, -first)
+    }
 }
 /// The end of a `//` or `(* *)` comment at `i`; `None` when there is none.
 fn skip_comment(source: &[u8], i: usize) -> Option<usize> {

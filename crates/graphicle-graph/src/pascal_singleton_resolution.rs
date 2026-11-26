@@ -30,7 +30,9 @@ fn basename(path: &str) -> &str {
 }
 fn unit_stem(path: &str) -> String {
     let base = basename(path);
-    base.rsplit_once('.').map_or(base, |(stem, _)| stem).to_lowercase()
+    base.rsplit_once('.')
+        .map_or(base, |(stem, _)| stem)
+        .to_lowercase()
 }
 /// The path a per-file result carries, as the extractor wrote it.
 fn raw_path_of<P: PerFile>(result: &P) -> Option<String> {
@@ -58,7 +60,10 @@ pub fn resolve_pascal_singleton_calls_any<P: PerFile, E: Rec>(
     edges: &mut Vec<E>,
 ) -> Result<()> {
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    let node_by_id = nodes.iter().map(|n| (s(n, "id"), n)).collect::<BTreeMap<_, _>>();
+    let node_by_id = nodes
+        .iter()
+        .map(|n| (s(n, "id"), n))
+        .collect::<BTreeMap<_, _>>();
     let mut corpus: BTreeSet<String> = BTreeSet::new();
     let mut files_by_stem: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for n in nodes {
@@ -87,7 +92,10 @@ pub fn resolve_pascal_singleton_calls_any<P: PerFile, E: Rec>(
     // a relative one: match by base name, then by tail, never ambiguously.
     let mut by_name: BTreeMap<String, Vec<&String>> = BTreeMap::new();
     for f in &corpus {
-        by_name.entry(basename(f).to_lowercase()).or_default().push(f);
+        by_name
+            .entry(basename(f).to_lowercase())
+            .or_default()
+            .push(f);
     }
     let to_corpus = |raw: &str| -> Option<String> {
         let candidates = by_name.get(&basename(raw).to_lowercase())?;
@@ -135,7 +143,10 @@ pub fn resolve_pascal_singleton_calls_any<P: PerFile, E: Rec>(
                 declared.insert(target.to_string());
             }
             "imports" => {
-                let source_file = node_by_id.get(source).map(|n| s(n, "source_file")).unwrap_or_default();
+                let source_file = node_by_id
+                    .get(source)
+                    .map(|n| s(n, "source_file"))
+                    .unwrap_or_default();
                 if !is_pascal(&source_file) {
                     continue;
                 }
@@ -188,7 +199,10 @@ pub fn resolve_pascal_singleton_calls_any<P: PerFile, E: Rec>(
             && !label.is_empty()
             && !label.ends_with("()")
         {
-            types_by_name.entry(label.to_lowercase()).or_default().push(id);
+            types_by_name
+                .entry(label.to_lowercase())
+                .or_default()
+                .push(id);
         }
     }
     if types_by_name.is_empty() {
@@ -196,7 +210,13 @@ pub fn resolve_pascal_singleton_calls_any<P: PerFile, E: Rec>(
     }
     let empty = BTreeSet::new();
     let visible_type = |qualifier: &str, from: &str| -> Option<String> {
-        let units = std::iter::once(from).chain(uses_of.get(from).unwrap_or(&empty).iter().map(String::as_str));
+        let units = std::iter::once(from).chain(
+            uses_of
+                .get(from)
+                .unwrap_or(&empty)
+                .iter()
+                .map(String::as_str),
+        );
         let found = units
             .filter_map(|unit| globals_of.get(unit)?.get(qualifier).cloned())
             .collect::<BTreeSet<_>>();
@@ -210,7 +230,11 @@ pub fn resolve_pascal_singleton_calls_any<P: PerFile, E: Rec>(
         let visible = uses_of.get(from).unwrap_or(&empty);
         let scoped = candidates
             .iter()
-            .filter(|id| node_by_id.get(*id).is_some_and(|n| visible.contains(&s(n, "source_file"))))
+            .filter(|id| {
+                node_by_id
+                    .get(*id)
+                    .is_some_and(|n| visible.contains(&s(n, "source_file")))
+            })
             .collect::<Vec<_>>();
         match scoped.as_slice() {
             [only] => Some((*only).clone()),
@@ -240,8 +264,11 @@ pub fn resolve_pascal_singleton_calls_any<P: PerFile, E: Rec>(
     let mut added: Vec<E> = vec![];
     for result in per_file {
         for call in result.raw_calls().into_iter().flatten() {
-            let (qualifier, caller, callee) =
-                (rs(call, "qualifier"), rs(call, "caller_nid"), rs(call, "callee"));
+            let (qualifier, caller, callee) = (
+                rs(call, "qualifier"),
+                rs(call, "caller_nid"),
+                rs(call, "callee"),
+            );
             if qualifier.is_empty() || caller.is_empty() || callee.is_empty() {
                 continue;
             }
@@ -262,7 +289,10 @@ pub fn resolve_pascal_singleton_calls_any<P: PerFile, E: Rec>(
             if target == caller || !existing.insert((caller.to_string(), target.clone())) {
                 continue;
             }
-            let location = call.rec_get("source_location").cloned().unwrap_or(Value::Null);
+            let location = call
+                .rec_get("source_location")
+                .cloned()
+                .unwrap_or(Value::Null);
             added.push(edge_record(json!({
                 "source": caller, "target": target, "relation": "calls",
                 "context": "global object call", "confidence": "EXTRACTED",

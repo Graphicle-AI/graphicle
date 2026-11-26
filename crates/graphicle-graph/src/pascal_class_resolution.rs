@@ -38,7 +38,10 @@ pub fn resolve_pascal_base_classes_any<P: PerFile, E: Rec>(
     edges: &mut [E],
 ) -> Result<()> {
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    let node_by_id = nodes.iter().map(|n| (s(n, "id"), n)).collect::<BTreeMap<_, _>>();
+    let node_by_id = nodes
+        .iter()
+        .map(|n| (s(n, "id"), n))
+        .collect::<BTreeMap<_, _>>();
     let file_of = |id: &str| node_by_id.get(id).map(|n| s(n, "source_file"));
     let mut declared: BTreeSet<String> = BTreeSet::new();
     let mut imports_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -101,8 +104,10 @@ pub fn resolve_pascal_base_classes_any<P: PerFile, E: Rec>(
         if rs(e, "relation") != "inherits" || declared.contains(rs(e, "target")) {
             continue;
         }
-        let (Some(stub), Some(source)) = (node_by_id.get(rs(e, "target")), node_by_id.get(rs(e, "source")))
-        else {
+        let (Some(stub), Some(source)) = (
+            node_by_id.get(rs(e, "target")),
+            node_by_id.get(rs(e, "source")),
+        ) else {
             continue;
         };
         let source_file = s(source, "source_file");

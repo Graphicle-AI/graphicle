@@ -548,7 +548,13 @@ impl TokenPacker {
                     && let Some(&total) = counts.get(&s.path)
                 {
                     let index = next.entry(s.path.clone()).or_default();
-                    *s = crate::file_slice::FileSlice::new(s.path.clone(), s.start, s.end, *index, total);
+                    *s = crate::file_slice::FileSlice::new(
+                        s.path.clone(),
+                        s.start,
+                        s.end,
+                        *index,
+                        total,
+                    );
                     *index += 1;
                 }
             }
