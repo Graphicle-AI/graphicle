@@ -392,6 +392,11 @@ fn rewire_unique_stub_edges_with(
     }
     let empty = vec![];
     let mut map = FxHashMap::default();
+    // Every crate's `use crate::x::X` names the same bare stub id, but each
+    // stub resolves within its own file's crate: a Rust edge takes its own
+    // file's answer, `None` when that file's stub found no unique match or
+    // two of its stubs disagree (Graphify 0.9.112, #5240).
+    let mut file_map: FxHashMap<(String, String), Option<String>> = FxHashMap::default();
     for n in stubs {
         let id = s(n, "id");
         if id.is_empty() {
@@ -447,11 +452,24 @@ fn rewire_unique_stub_edges_with(
                 }
             }
         }
+        let mut resolved = None;
         if candidates.len() == 1 {
             let target = s(candidates[0], "id");
             if !target.is_empty() && target != id {
-                map.insert(id.to_string(), target.to_string());
+                resolved = Some(target.to_string());
             }
+        }
+        let origin = s(n, "origin_file");
+        if origin.ends_with(".rs") {
+            let key = (id.to_string(), origin.to_string());
+            let kept = match file_map.get(&key) {
+                Some(old) if *old != resolved => None,
+                _ => resolved.clone(),
+            };
+            file_map.insert(key, kept);
+        }
+        if let Some(target) = resolved {
+            map.insert(id.to_string(), target);
         }
     }
     // SQL (Graphify 0.9.94, #4653): a table no file defines is one table however
@@ -534,7 +552,17 @@ fn rewire_unique_stub_edges_with(
             && ["inherits", "implements", "references", "imports"].contains(&s(e, "relation"));
         for endpoint in ["source", "target"] {
             let old = s(e, endpoint);
-            let Some(new) = map.get(old) else { continue };
+            let own = if endpoint == "target" && !file_map.is_empty() {
+                file_map.get(&(old.to_string(), sf.clone()))
+            } else {
+                None
+            };
+            let Some(new) = (match own {
+                Some(answer) => answer.as_ref(),
+                None => map.get(old),
+            }) else {
+                continue;
+            };
             let target = by_id.get(new.as_str());
             if scoped && target.is_some_and(|n| is_cs_file(&n["source_file"])) {
                 continue;

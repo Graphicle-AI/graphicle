@@ -1515,14 +1515,30 @@ fn language_passes<P: PerFile>(
         // imported name that has none. Neither is kept, so an unresolved
         // import dangles as before.
         let fresh = nodes.iter().map(|n| s(n, "id")).collect::<FxHashSet<_>>();
+        // One stub per importing file, not per name (Graphify 0.9.112,
+        // #5240): another file's stub resolves within that file's crate, so
+        // it cannot answer for this one.
+        let real = nodes
+            .iter()
+            .filter(|n| !s(n, "source_file").is_empty())
+            .map(|n| s(n, "id"))
+            .collect::<FxHashSet<_>>();
+        let stubbed = nodes
+            .iter()
+            .filter(|n| s(n, "source_file").is_empty())
+            .map(|n| (s(n, "id"), s(n, "origin_file")))
+            .collect::<FxHashSet<_>>();
         let mut use_stubs: Vec<Value> = vec![];
-        let mut use_stub_index: FxHashMap<String, usize> = FxHashMap::default();
+        let mut use_stub_index: FxHashMap<(String, String), usize> = FxHashMap::default();
         for e in edges.iter() {
             let Some(name) = e.get("_rust_use_name").and_then(Value::as_str) else {
                 continue;
             };
             let target = s(e, "target");
-            if !extract_python::is_identifier(name) || fresh.contains(target) {
+            if !extract_python::is_identifier(name)
+                || real.contains(target)
+                || stubbed.contains(&(target, s(e, "source_file")))
+            {
                 continue;
             }
             // `crate`: the `use` names this crate (Graphify 0.9.96, #4699).
@@ -1534,14 +1550,17 @@ fn language_passes<P: PerFile>(
                 "origin_file": e.get("source_file").cloned().unwrap_or(Value::Null),
                 "_rust_use_roots": ["crate"],
             });
-            match use_stub_index.get(target) {
+            let key = (target.to_string(), s(e, "source_file").to_string());
+            match use_stub_index.get(&key) {
                 Some(&i) => use_stubs[i] = stub,
                 None => {
-                    use_stub_index.insert(target.to_string(), use_stubs.len());
+                    use_stub_index.insert(key, use_stubs.len());
                     use_stubs.push(stub);
                 }
             }
         }
+        drop(real);
+        drop(stubbed);
         let context = options
             .resolution_context_nodes
             .iter()

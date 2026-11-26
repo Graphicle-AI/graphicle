@@ -621,3 +621,78 @@ fn ts_parenthesized_decorator_chain_names_the_outermost_call() {
         .count();
     assert!(decorated > 0, "{:?}", pairs(&r, "references"));
 }
+
+// --- Rust `use crate::` stays in its own crate (Graphify 0.9.112, #5240) ---
+// Both crates import their own `ApiError` with `use crate::...`, so every
+// import targets the same bare stub id; one crate's answer must not stand
+// in for the other's.
+
+const CLIENT_API: &str = "pub enum ApiError { Network }\n";
+const SERVER_ERROR: &str = "pub enum ApiError { NotFound }\n";
+const CLIENT_IMPORT: &str = "use crate::api::ApiError;\n";
+const SERVER_IMPORT: &str =
+    "use crate::error::ApiError;\n\npub fn check() -> Option<ApiError> { None }\n";
+
+fn imports_between<'a>(r: &'a Value, src: &str, dst: &str) -> Vec<&'a Value> {
+    between(r, src, dst)
+        .into_iter()
+        .filter(|e| e["relation"] == "imports_from")
+        .collect()
+}
+
+#[test]
+fn rust_crate_use_ignores_another_crates_test_module_import() {
+    let f = Fixture::new();
+    let r = rust_run(
+        &f,
+        &[
+            ("client/src/api.rs", CLIENT_API),
+            ("client/src/calls.rs", CLIENT_IMPORT),
+            ("server/src/error.rs", SERVER_ERROR),
+            (
+                "server/src/dpop.rs",
+                "pub fn check() {}\n\n#[cfg(test)]\nmod tests {\n  use crate::error::ApiError;\n\n  fn t() -> Option<ApiError> { None }\n}\n",
+            ),
+        ],
+        true,
+    );
+    assert!(!imports_between(&r, "client", "client").is_empty());
+    assert!(between(&r, "client", "server").is_empty());
+}
+
+#[test]
+fn rust_two_crates_importing_the_same_name_each_reach_their_own() {
+    for server_import in [SERVER_IMPORT, "use crate::error::ApiError;\n"] {
+        let f = Fixture::new();
+        let r = rust_run(
+            &f,
+            &[
+                ("client/src/api.rs", CLIENT_API),
+                ("client/src/calls.rs", CLIENT_IMPORT),
+                ("server/src/error.rs", SERVER_ERROR),
+                ("server/src/dpop.rs", server_import),
+            ],
+            true,
+        );
+        assert!(!imports_between(&r, "client", "client").is_empty());
+        assert!(!imports_between(&r, "server", "server").is_empty());
+        assert!(between(&r, "client", "server").is_empty());
+        assert!(between(&r, "server", "client").is_empty());
+    }
+}
+
+#[test]
+fn rust_crate_use_with_no_match_in_its_crate_stays_unbound() {
+    let f = Fixture::new();
+    let r = rust_run(
+        &f,
+        &[
+            ("client/src/calls.rs", CLIENT_IMPORT),
+            ("server/src/error.rs", SERVER_ERROR),
+            ("server/src/dpop.rs", SERVER_IMPORT),
+        ],
+        true,
+    );
+    assert!(!imports_between(&r, "server", "server").is_empty());
+    assert!(between(&r, "client", "server").is_empty());
+}
