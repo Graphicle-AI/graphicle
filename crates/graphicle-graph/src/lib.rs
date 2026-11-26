@@ -44,6 +44,12 @@ mod dedup_strings;
 pub mod detect;
 mod detect_documents;
 mod detect_ignore;
+/// The checks that keep a path a scanned repository names from reaching
+/// another machine (GHSA-g6c9-j4vm-mwq4), for the program as well.
+pub mod path_guard {
+    pub use crate::detect_ignore::git_dir_is_local;
+    pub use crate::fsutil::{is_unc_like, link_points_remote, may_look_at, read_local};
+}
 mod detect_manifest;
 mod detect_types;
 pub mod diagnostics;

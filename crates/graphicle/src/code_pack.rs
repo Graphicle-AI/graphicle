@@ -5033,43 +5033,33 @@ pub fn summary(pack: &Value) -> Value {
     summary
 }
 
-/// Whether a path a checkout's files name is, on Windows, something other
-/// than a local drive: two path separators of either kind at the start
-/// (`\\host\share`, `//host/share`, `\\?\UNC\`, devices) or the NT prefix
-/// `\??\`, except a drive in those spellings (`\\?\C:\`). Windows would
-/// authenticate to another machine when such a path is opened
-/// (GHSA-g6c9-j4vm-mwq4), so the pointer is not followed. The same rule as
-/// the engine's `fsutil::is_unc_like`.
+/// Whether a path a checkout's files name is, on Windows, on another
+/// machine or a device (GHSA-g6c9-j4vm-mwq4): such a pointer is not followed.
 fn names_another_host(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    let sep = |b: u8| b == b'\\' || b == b'/';
-    if bytes.len() < 2 || !sep(bytes[0]) {
-        return false;
-    }
-    let nt = bytes.len() >= 4 && bytes[1] == b'?' && bytes[2] == b'?' && sep(bytes[3]);
-    if !nt && !sep(bytes[1]) {
-        return false;
-    }
-    let local_namespace = bytes.len() >= 4 && matches!(bytes[2], b'?' | b'.') && sep(bytes[3]);
-    if !nt && !local_namespace {
-        return true;
-    }
-    let rest = &bytes[4..];
-    !(rest.len() >= 2 && rest[0].is_ascii_alphabetic() && rest[1] == b':')
+    graphicle::path_guard::is_unc_like(Path::new(path))
+}
+
+/// A file of a checkout's git folder, read without following a link to
+/// another machine.
+fn read_git_text(path: &Path) -> Option<String> {
+    String::from_utf8(graphicle::path_guard::read_local(path).ok()?).ok()
 }
 
 /// A git checkout's HEAD commit, read from its files.
 pub fn git_head(folder: &Path) -> Option<String> {
     let mut git = folder.join(".git");
+    if graphicle::path_guard::link_points_remote(&git) {
+        return None;
+    }
     if git.is_file() {
-        let text = std::fs::read_to_string(&git).ok()?;
+        let text = read_git_text(&git)?;
         let dir = text.trim().strip_prefix("gitdir:")?.trim().to_string();
         if names_another_host(&dir) {
             return None;
         }
         git = folder.join(dir);
     }
-    let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+    let head = read_git_text(&git.join("HEAD"))?;
     let head = head.trim();
     let sha = match head.strip_prefix("ref:") {
         None => head.to_string(),
@@ -5080,17 +5070,15 @@ pub fn git_head(folder: &Path) -> Option<String> {
             if Path::new(name).has_root() || names_another_host(name) {
                 return None;
             }
-            let common = match std::fs::read_to_string(git.join("commondir")) {
-                Ok(common) if names_another_host(common.trim()) => return None,
-                Ok(common) => git.join(common.trim()),
-                Err(_) => git.clone(),
+            let common = match read_git_text(&git.join("commondir")) {
+                Some(common) if names_another_host(common.trim()) => return None,
+                Some(common) => git.join(common.trim()),
+                None => git.clone(),
             };
-            match std::fs::read_to_string(git.join(name))
-                .or_else(|_| std::fs::read_to_string(common.join(name)))
-            {
-                Ok(sha) => sha.trim().to_string(),
-                Err(_) => {
-                    let packed = std::fs::read_to_string(common.join("packed-refs")).ok()?;
+            match read_git_text(&git.join(name)).or_else(|| read_git_text(&common.join(name))) {
+                Some(sha) => sha.trim().to_string(),
+                None => {
+                    let packed = read_git_text(&common.join("packed-refs"))?;
                     packed
                         .lines()
                         .filter_map(|line| line.split_once(' '))
@@ -6293,6 +6281,8 @@ mod tests {
             r"\\?\UNC\host\share",
             r"\\.\pipe\x",
             r"\??\UNC\host\share",
+            r"\\.\C:\..\UNC\host\share",
+            "//./C:/../UNC/host/share",
         ] {
             assert!(names_another_host(remote), "{remote}");
         }

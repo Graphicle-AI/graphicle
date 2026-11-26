@@ -231,6 +231,30 @@ fn redact_rationale_labels(mut result: Value) -> Value {
     }
     result
 }
+/// Blank a path field of a file's records that names another machine and
+/// may not be looked at ([`crate::fsutil::may_look_at`]), such as a project
+/// reference resolved to `\\host\share\x.csproj`: the reference stays in the
+/// graph as text, but no later pass, cache check or reader opens the path
+/// (GHSA-g6c9-j4vm-mwq4).
+fn strip_remote_paths(mut value: Value) -> Value {
+    const KEYS: [&str; 3] = ["source_file", "target_file", "target_path"];
+    let refused = |text: &str| {
+        let path = Path::new(text);
+        crate::fsutil::is_unc_like(path) && !crate::fsutil::may_look_at(path)
+    };
+    if let Some(map) = value.as_object_mut() {
+        for items in map.values_mut().filter_map(Value::as_array_mut) {
+            for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                for key in KEYS {
+                    if item.get(key).and_then(Value::as_str).is_some_and(refused) {
+                        item.insert(key.into(), Value::String(String::new()));
+                    }
+                }
+            }
+        }
+    }
+    value
+}
 pub fn extract_file(path: &Path, root: Option<&Path>) -> Value {
     let _markdown_root = extractors::markdown::enter_scan_root(root);
     let _python_root = extractors::engine::enter_scan_root(root);
@@ -256,7 +280,7 @@ pub fn extract_file(path: &Path, root: Option<&Path>) -> Value {
         }
     }));
     match result {
-        Ok(Ok(value)) => redact_rationale_labels(value),
+        Ok(Ok(value)) => strip_remote_paths(redact_rationale_labels(value)),
         Ok(Err(e)) => {
             log::warn!("skipped {}: {e}", path.display());
             json!({"nodes":[],"edges":[],"error":e})
@@ -702,6 +726,7 @@ pub fn extract_with_report(
             .or(options.cache_root.as_deref())
             .unwrap_or(&default_root(paths)),
     );
+    let _scan = crate::fsutil::begin_scan(&root);
     let started = std::time::Instant::now();
     let (per, report) = records_list(paths, options, paths)?;
     if std::env::var("GRAPHICLE_WATCH_TIMING").is_ok_and(|v| v == "1")
@@ -731,6 +756,7 @@ pub(crate) fn extract_assembled(paths: &[PathBuf], options: &ExtractOptions) -> 
             .or(options.cache_root.as_deref())
             .unwrap_or(&default_root(paths)),
     );
+    let _scan = crate::fsutil::begin_scan(&root);
     let started = std::time::Instant::now();
     let (per, _) = records_list(paths, options, paths)?;
     if std::env::var("GRAPHICLE_WATCH_TIMING").is_ok_and(|v| v == "1")
@@ -1737,6 +1763,7 @@ fn assemble_list(
     options: &ExtractOptions,
     corpus_paths: &[PathBuf],
 ) -> Result<Value> {
+    let _scan = crate::fsutil::begin_scan(root);
     assemble_records(paths, per, root, options, corpus_paths).map(Assembled::into_value)
 }
 

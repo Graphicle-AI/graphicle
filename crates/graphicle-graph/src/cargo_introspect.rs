@@ -88,7 +88,7 @@ pub fn discover_root_manifest(root: &Path) -> Option<PathBuf> {
         let mut dirs = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            if !crate::fsutil::link_points_remote(&path) && path.is_dir() {
                 dirs.push(path);
             } else if depth > 0 && path.file_name().is_some_and(|n| n == "Cargo.toml") {
                 found.push(path);
@@ -209,10 +209,16 @@ pub fn introspect_cargo(root: &Path) -> Result<Value> {
                 // name alone cannot prove a registry/git dep is local.
                 let shared_path = spec.get("path").and_then(toml::Value::as_str).unwrap_or("");
                 let inherited_manifest = member_root.join(shared_path).join("Cargo.toml");
-                let same = inherited_manifest
-                    .canonicalize()
-                    .ok()
-                    .zip(target_manifest.canonicalize().ok())
+                // A manifest's path may name another machine; it is not
+                // looked at (GHSA-g6c9-j4vm-mwq4).
+                let real = |manifest: &Path| {
+                    (!crate::fsutil::is_unc_like(manifest))
+                        .then(|| crate::fsutil::resolve_missing(manifest).ok())
+                        .flatten()
+                        .filter(|real| real.exists())
+                };
+                let same = real(&inherited_manifest)
+                    .zip(real(&target_manifest))
                     .is_some_and(|(a, b)| a == b);
                 if !same {
                     continue;

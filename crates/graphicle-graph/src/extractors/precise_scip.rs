@@ -509,8 +509,11 @@ pub fn resolve(
             callers
                 .sort_by_key(|((sl, sc, el, ec), _, _)| (*sl, *sc, std::cmp::Reverse((*el, *ec))));
             let lines = sources.entry(keys[di].clone()).or_insert_with(|| {
-                std::fs::read_to_string(base.join(&doc.path))
+                // An index names its documents; one on another machine is
+                // not read (GHSA-g6c9-j4vm-mwq4).
+                crate::fsutil::read_local(&base.join(&doc.path))
                     .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
                     .map(|t| t.lines().map(str::to_string).collect())
             });
             let Some(lines) = lines.as_ref() else {

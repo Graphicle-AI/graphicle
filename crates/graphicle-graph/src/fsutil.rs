@@ -41,7 +41,38 @@ pub fn remote_spelling(bytes: &[u8]) -> bool {
         return true;
     }
     let rest = &bytes[4..];
-    !(rest.len() >= 2 && rest[0].is_ascii_alphabetic() && rest[1] == b':')
+    let drive = rest.len() >= 2 && rest[0].is_ascii_alphabetic() && rest[1] == b':';
+    // These spellings are passed to Windows as they are, and `..` there can
+    // climb out of the drive (`\\.\C:\..\UNC\host\share`).
+    !drive || rest.split(|b| sep(*b)).any(|part| part == b"..")
+}
+
+/// The roots of the scans in progress in this process ([`begin_scan`]).
+static SCANS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// A scan in progress, for [`may_look_at`]; dropping it ends the scan.
+pub struct ScanScope(Option<PathBuf>);
+impl Drop for ScanScope {
+    fn drop(&mut self) {
+        if let Some(root) = self.0.take() {
+            let mut scans = SCANS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(index) = scans.iter().position(|r| *r == root) {
+                scans.swap_remove(index);
+            }
+        }
+    }
+}
+/// Begin a scan of `root`: until the scope is dropped, every thread treats
+/// a path on another machine as [`may_look_at`] does during a scan. Process
+/// wide, so the passes after extraction (assembly, normalisation, caches)
+/// and other threads are covered as well as the extractor's own thread.
+pub fn begin_scan(root: &Path) -> ScanScope {
+    let root = crate::detect_ignore::absolute_lexical(root);
+    SCANS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(root.clone());
+    ScanScope(Some(root))
 }
 
 /// Whether a reader may look at `path` (GHSA-g6c9-j4vm-mwq4). A local path
@@ -55,10 +86,15 @@ pub fn may_look_at(path: &Path) -> bool {
     if !is_unc_like(path) {
         return true;
     }
-    match crate::extractors::markdown::active_scan_root() {
-        None => true,
-        Some(root) => is_unc_like(&root) && lexically_within(&root, path),
+    let thread = crate::extractors::markdown::active_scan_root();
+    let scans = SCANS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if thread.is_none() && scans.is_empty() {
+        return true;
     }
+    thread
+        .iter()
+        .chain(scans.iter())
+        .any(|root| is_unc_like(root) && lexically_within(root, path))
 }
 
 /// Whether `path` is `root` or below it, compared as normalised text (no
@@ -73,13 +109,23 @@ pub fn lexically_within(root: &Path, path: &Path) -> bool {
             .is_some_and(|rest| rest.starts_with(['/', '\\']))
 }
 
-/// Whether `path` is a symbolic link that leads, directly or through other
-/// links, to another machine ([`resolve_missing`] refuses it): following it
-/// with `is_dir` or `exists` would connect there. Only the links themselves
-/// are read.
+/// Whether `path`, through a symbolic link anywhere on the way (its last
+/// part or a folder above it), leads to another machine ([`resolve_missing`]
+/// refuses it): following it with `is_dir` or `exists` would connect there.
+/// Only the links themselves are read.
 pub fn link_points_remote(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-        && resolve_missing(path).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+    resolve_missing(path).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+}
+
+/// Read a file whose path, or a link on the way to it, a scanned repository
+/// may have chosen: resolved first ([`resolve_missing`] refuses a link to
+/// another machine), then read only when [`may_look_at`] allows the result.
+pub fn read_local(path: &Path) -> io::Result<Vec<u8>> {
+    let real = resolve_missing(path)?;
+    if !may_look_at(&real) {
+        return Err(refused());
+    }
+    std::fs::read(real)
 }
 
 /// The error a resolver returns for a path [`may_look_at`] refuses.
@@ -302,6 +348,8 @@ mod resolve_tests {
             r"\\?\UNC\host\share",
             r"\\.\pipe\x",
             r"\??\UNC\host\share",
+            r"\\.\C:\..\UNC\host\share",
+            "//./C:/../UNC/host/share",
         ] {
             assert!(is_unc_like(Path::new(remote)), "{remote}");
         }
