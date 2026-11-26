@@ -42,8 +42,15 @@ again once: the extraction output changed (AST cache schema 13).
 - PHP: `$this->m()`, inherited and trait methods, and every call site.
 - Go, Swift, Kotlin, VB.NET, COBOL, Svelte and tsconfig fixes, including
   COBOL `GO TO` edges and tsconfig `extends` and `paths` targets.
-- Pascal: a unit with a leading escaped apostrophe in a string, or a
-  directive before a routine's `begin`, keeps its later declarations.
+- Pascal and Delphi: a unit with a leading escaped apostrophe in a
+  string, or a directive before a routine's `begin`, keeps its later
+  declarations; a base class declared in a unit not named after it
+  resolves to its declaration; a call through a global object
+  (`DM.Open`) reaches the method of the object's class; a form
+  (`.dfm`, `.lfm`) links its class and event handlers to the unit that
+  implements them.
+- Python: a function-local import no longer resolves a same-named call
+  in a sibling function.
 - A source whose extraction fails keeps its last good records, and
   only arms the shrink guard when it had records to protect.
 - The cross-language edge guard covers every extraction language.
@@ -62,6 +69,11 @@ again once: the extraction output changed (AST cache schema 13).
   id resolves directly.
 - An update restores a missing GRAPH_REPORT.md and reacts to ignore
   file changes; an oversized JSON file is skipped, not failed.
+- Excluding a symlink inside the corpus prunes only that entry, not
+  the file it points at.
+- MCP: reloading a changed graph no longer stalls requests for other
+  graphs or callers already holding the previous one.
+- The search hook softens its reminder when the graph may be stale.
 - Semantic extraction: incomplete precomputed slices never save a file
   as complete, and a failing progress callback stops queued chunks.
 - Wiki articles on a directed graph include and mark incoming edges and
