@@ -8,7 +8,7 @@ pub struct ArticleContext<'a> {
     pub mapping: &'a [Option<String>],
     pub resolver: &'a Map<String, Value>,
 }
-use crate::{Result, analyze, graph::Graph, graph_algorithms, paths, python_compat};
+use crate::{Result, analyze, graph::Graph, paths, python_compat};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -118,6 +118,37 @@ fn node_mapping(g: &Graph, v: Option<&Value>) -> Result<Vec<Option<String>>> {
     }
     Ok(out)
 }
+/// `_incident_edges` (Graphify 0.9.118, #5369): each edge incident to
+/// `nodes` once, parallel ones included: on a directed graph the outgoing
+/// edges, then the incoming ones from outside `nodes`.
+fn incident_edges<'g>(
+    g: &'g Graph,
+    nodes: &[usize],
+) -> Vec<(usize, usize, &'g crate::graph::Edge)> {
+    let selected = nodes.iter().copied().collect::<HashSet<_>>();
+    let mut out = vec![];
+    let mut visited = HashSet::new();
+    for &n in nodes {
+        for (u, v, e) in g.out_edges(n) {
+            // An undirected edge is reported from its first endpoint only.
+            if !g.directed && visited.contains(&v) {
+                continue;
+            }
+            out.push((u, v, e));
+        }
+        visited.insert(n);
+    }
+    if g.directed {
+        for &n in nodes {
+            out.extend(
+                g.in_edges(n)
+                    .into_iter()
+                    .filter(|(u, _, _)| !selected.contains(u)),
+            );
+        }
+    }
+    out
+}
 pub fn cross_community_links(
     g: &Graph,
     nodes: &[usize],
@@ -125,10 +156,11 @@ pub fn cross_community_links(
     labels: &Map<String, Value>,
     mapping: &[Option<String>],
 ) -> Result<Vec<(String, usize)>> {
-    let adj = graph_algorithms::neighbors(g);
+    let selected = nodes.iter().copied().collect::<HashSet<_>>();
     let mut counts: Vec<(String, usize)> = Vec::new();
-    for &node in nodes {
-        for &other in &adj[node] {
+    for (u, v, _) in incident_edges(g, nodes) {
+        let other = if selected.contains(&u) { v } else { u };
+        {
             if let Some(other_cid) = &mapping[other]
                 && other_cid != cid
             {
@@ -162,17 +194,16 @@ pub fn community_article(
     top.sort_by_key(|n| std::cmp::Reverse(analyze::degree(g, *n)));
     top.truncate(25);
     let cross = cross_community_links(g, nodes, cid, labels, mapping)?;
-    let members = nodes.iter().copied().collect::<HashSet<_>>();
+    // Every incident edge, incoming ones on a directed graph too (Graphify
+    // 0.9.118, #5369).
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for (u, v, e) in g.iter_edges() {
-        if members.contains(&u) || (!g.directed && members.contains(&v)) {
-            let conf = e
-                .attributes
-                .get("confidence")
-                .map(display)
-                .unwrap_or("EXTRACTED".into());
-            *counts.entry(conf).or_default() += 1;
-        }
+    for (_, _, e) in incident_edges(g, nodes) {
+        let conf = e
+            .attributes
+            .get("confidence")
+            .map(display)
+            .unwrap_or("EXTRACTED".into());
+        *counts.entry(conf).or_default() += 1;
     }
     let total = counts.values().sum::<usize>().max(1);
     let mut sources = BTreeSet::new();
@@ -279,16 +310,15 @@ pub fn god_node_article(
         }
     }
     let mut by_relation: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut neighbors = graph_algorithms::neighbors(g)[n].clone();
-    neighbors.sort_by_key(|n| std::cmp::Reverse(analyze::degree(g, *n)));
-    for other in neighbors {
-        let edges = g.edges_between(&g.nodes[n].id, &g.nodes[other].id);
-        if edges.is_empty() {
-            return Err("Missing neighbor edge".into());
-        }
-        // Every parallel relation to the neighbour is listed (Graphify
-        // 0.9.101, 1954192a).
-        for edge in edges {
+    // Every incident edge, parallel and (on a directed graph) incoming ones
+    // included (Graphify 0.9.101, 1954192a; 0.9.118, #5369).
+    let mut connections = incident_edges(g, &[n])
+        .into_iter()
+        .map(|(u, v, e)| (if u == n { v } else { u }, e))
+        .collect::<Vec<_>>();
+    connections.sort_by_key(|(other, _)| std::cmp::Reverse(analyze::degree(g, *other)));
+    for (other, edge) in connections {
+        {
             let relation = edge
                 .attributes
                 .get("relation")
