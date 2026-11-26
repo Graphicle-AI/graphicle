@@ -487,14 +487,70 @@ impl TokenPacker {
         Ok(chunks)
     }
     pub fn expand(&mut self, units: &[Unit]) -> Result<Vec<Unit>> {
+        let cap = FILE_CHAR_CAP as i64;
         let mut result = vec![];
+        // Files whose slices were split here: their slices are re-indexed so
+        // no two share an index (Graphify 0.9.106, #5106).
+        let mut resplit = std::collections::BTreeSet::new();
         for unit in units {
             match unit {
+                // A precomputed slice under the cap passes through untouched;
+                // an oversized one is split within its own range.
+                Unit::Slice(s)
+                    if s.end - s.start > cap && crate::file_slice::is_splittable_text(&s.path) =>
+                {
+                    let Ok(text) = self.source.unit_source_text(&s.path) else {
+                        result.push(unit.clone());
+                        continue;
+                    };
+                    let inner = text
+                        .chars()
+                        .skip(s.start.max(0) as usize)
+                        .take((s.end - s.start).max(0) as usize)
+                        .collect::<String>();
+                    let ranges = crate::file_slice::slice_boundaries(&inner, cap)?;
+                    resplit.insert(s.path.clone());
+                    let total = ranges.len() as i64;
+                    result.extend(ranges.into_iter().enumerate().map(|(i, (a, b))| {
+                        Unit::Slice(crate::file_slice::FileSlice::new(
+                            s.path.clone(),
+                            s.start + a,
+                            s.start + b,
+                            i as i64,
+                            total,
+                        ))
+                    }));
+                }
                 Unit::Slice(_) => result.push(unit.clone()),
-                Unit::Path(p) => result.extend(
-                    self.source
-                        .expand_oversized_files(std::slice::from_ref(p), FILE_CHAR_CAP as i64)?,
-                ),
+                Unit::Path(p) => {
+                    let expanded = self
+                        .source
+                        .expand_oversized_files(std::slice::from_ref(p), cap)?;
+                    if expanded.iter().any(|u| matches!(u, Unit::Slice(_))) {
+                        resplit.insert(p.clone());
+                    }
+                    result.extend(expanded);
+                }
+            }
+        }
+        if !resplit.is_empty() {
+            let mut counts = std::collections::BTreeMap::<std::path::PathBuf, i64>::new();
+            for u in &result {
+                if let Unit::Slice(s) = u
+                    && resplit.contains(&s.path)
+                {
+                    *counts.entry(s.path.clone()).or_default() += 1;
+                }
+            }
+            let mut next = std::collections::BTreeMap::<std::path::PathBuf, i64>::new();
+            for u in &mut result {
+                if let Unit::Slice(s) = u
+                    && let Some(&total) = counts.get(&s.path)
+                {
+                    let index = next.entry(s.path.clone()).or_default();
+                    *s = crate::file_slice::FileSlice::new(s.path.clone(), s.start, s.end, *index, total);
+                    *index += 1;
+                }
             }
         }
         Ok(result)
