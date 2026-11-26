@@ -6288,6 +6288,7 @@ mod tests {
         }
         for local in [
             r"\\?\C:\repo",
+            r"\\?\C:\repo\..\a",
             r"\\.\D:\x",
             r"\??\C:\x",
             r"C:\repo",

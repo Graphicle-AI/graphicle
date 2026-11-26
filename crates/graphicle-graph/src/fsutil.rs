@@ -41,16 +41,20 @@ pub fn remote_spelling(bytes: &[u8]) -> bool {
         return true;
     }
     let rest = &bytes[4..];
-    let drive = rest.len() >= 2 && rest[0].is_ascii_alphabetic() && rest[1] == b':';
-    // These spellings are passed to Windows as they are, and `..` there can
-    // climb out of the drive (`\\.\C:\..\UNC\host\share`).
-    !drive || rest.split(|b| sep(*b)).any(|part| part == b"..")
+    // A drive with its folder separator: `C:\`, not the raw volume `C:`.
+    let drive = rest.len() >= 3 && rest[0].is_ascii_alphabetic() && rest[1] == b':' && sep(rest[2]);
+    // Windows normalises a `\\.\` path, and the NT prefix is passed on as it
+    // is, so `..` there can climb out of the drive (`\\.\C:\..\UNC\host`).
+    // A verbatim `\\?\C:\..` is not normalised and stays on the drive.
+    let climbs = (nt || bytes[2] == b'.') && rest.split(|b| sep(*b)).any(|part| part == b"..");
+    !drive || climbs
 }
 
 /// The roots of the scans in progress in this process ([`begin_scan`]).
 static SCANS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// A scan in progress, for [`may_look_at`]; dropping it ends the scan.
+#[must_use = "the scan ends when the scope is dropped"]
 pub struct ScanScope(Option<PathBuf>);
 impl Drop for ScanScope {
     fn drop(&mut self) {
@@ -68,6 +72,7 @@ impl Drop for ScanScope {
 /// a path on another machine as [`may_look_at`] does during a scan. Process
 /// wide, so the passes after extraction (assembly, normalisation, caches)
 /// and other threads are covered as well as the extractor's own thread.
+#[must_use = "the scan ends when the scope is dropped"]
 pub fn begin_scan(root: &Path) -> ScanScope {
     let root = crate::detect_ignore::absolute_lexical(root);
     SCANS
@@ -88,25 +93,37 @@ pub fn may_look_at(path: &Path) -> bool {
     if !is_unc_like(path) {
         return true;
     }
-    let thread = crate::extractors::markdown::active_scan_root();
+    // An extractor's own scan root decides for its thread; the process-wide
+    // scans decide elsewhere (assembly and the passes after it).
+    if let Some(root) = crate::extractors::markdown::active_scan_root() {
+        return is_unc_like(&root) && lexically_within(&root, path);
+    }
     let scans = SCANS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if thread.is_none() && scans.is_empty() {
-        return true;
-    }
-    thread
-        .iter()
-        .chain(scans.iter())
-        .any(|root| is_unc_like(root) && lexically_within(root, path))
+    scans.is_empty()
+        || scans
+            .iter()
+            .any(|root| is_unc_like(root) && lexically_within(root, path))
 }
 
 /// Whether `path` is `root` or below it, compared as normalised text (no
 /// filesystem call).
 pub fn lexically_within(root: &Path, path: &Path) -> bool {
-    let root = crate::paths::normpath(&path_string(root));
-    let path = crate::paths::normpath(&path_string(path));
+    let text = |p: &Path| {
+        let text = crate::paths::normpath(&path_string(p));
+        // Windows compares paths without regard to case.
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    };
+    let (root, path) = (text(root), text(path));
     let root = root.trim_end_matches(['/', '\\']);
+    if root.is_empty() {
+        return false;
+    }
     path == root
         || path
             .strip_prefix(root)
@@ -118,7 +135,7 @@ pub fn lexically_within(root: &Path, path: &Path) -> bool {
 /// refuses it): following it with `is_dir` or `exists` would connect there.
 /// Only the links themselves are read.
 pub fn link_points_remote(path: &Path) -> bool {
-    resolve_missing(path).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+    resolve_missing(path).is_err_and(|e| is_refusal(&e))
 }
 
 /// Read a file whose path, or a link on the way to it, a scanned repository
@@ -132,12 +149,41 @@ pub fn read_local(path: &Path) -> io::Result<Vec<u8>> {
     std::fs::read(real)
 }
 
-/// The error a resolver returns for a path [`may_look_at`] refuses.
-fn refused() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "a path on another machine named by a scanned file is not looked at",
-    )
+/// `//server/share` (lower case) of a path on another machine
+/// ([`is_unc_like`]), in any of its spellings; `None` for a local path.
+fn share_of(path: &Path) -> Option<String> {
+    if !is_unc_like(path) {
+        return None;
+    }
+    let text = path_string(path).replace('\\', "/").to_lowercase();
+    let text = text.trim_start_matches('/');
+    let text = ["?/unc/", "./unc/", "??/unc/"]
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+        .unwrap_or(text);
+    let mut parts = text.split('/').filter(|part| !part.is_empty());
+    Some(format!("//{}/{}", parts.next()?, parts.next()?))
+}
+
+/// What a refused path's error carries, so [`is_refusal`] tells it from an
+/// ordinary permission error.
+#[derive(Debug)]
+struct Refused;
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a path on another machine named by a scanned file is not looked at")
+    }
+}
+impl std::error::Error for Refused {}
+
+/// The error a reader returns for a path [`may_look_at`] refuses.
+pub fn refused() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, Refused)
+}
+
+/// Whether `error` is a [`refused`] path's, not another failure.
+pub fn is_refusal(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Refused>())
 }
 
 pub fn path_string(path: &Path) -> String {
@@ -211,11 +257,18 @@ pub fn path_starts_with(path: &Path, root: &Path) -> bool {
 /// On Windows the result never carries a verbatim prefix (junction targets
 /// and `\\?\` arguments come back as `C:\...`), as `Path.resolve()` does.
 pub fn resolve_missing(path: &Path) -> io::Result<PathBuf> {
-    if !may_look_at(path) {
+    // Checked on the absolute path: a relative one under a working folder on
+    // a share is on that share.
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if !may_look_at(&absolute) {
         return Err(refused());
     }
-    let remote = is_unc_like(path);
-    resolve_inner(path, &mut HashSet::new(), remote).map(unverbatim)
+    let share = share_of(&absolute);
+    resolve_inner(&absolute, &mut HashSet::new(), share.as_deref()).map(unverbatim)
 }
 
 /// Resolve `tail` starting from an already-resolved `base`. Because path
@@ -227,8 +280,9 @@ pub fn resolve_missing_from(base: &Path, tail: &Path) -> io::Result<PathBuf> {
     if !may_look_at(&joined) {
         return Err(refused());
     }
-    let remote = is_unc_like(&joined);
-    resolve_components(base.to_path_buf(), tail, &mut HashSet::new(), remote).map(unverbatim)
+    let share = share_of(&joined);
+    resolve_components(base.to_path_buf(), tail, &mut HashSet::new(), share.as_deref())
+        .map(unverbatim)
 }
 
 /// [`plain`] on Windows; elsewhere the path itself, moved.
@@ -243,23 +297,28 @@ fn unverbatim(path: PathBuf) -> PathBuf {
     }
 }
 
-fn resolve_inner(path: &Path, active: &mut HashSet<PathBuf>, remote: bool) -> io::Result<PathBuf> {
+fn resolve_inner(
+    path: &Path,
+    active: &mut HashSet<PathBuf>,
+    share: Option<&str>,
+) -> io::Result<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()?.join(path)
     };
-    resolve_components(PathBuf::new(), &absolute, active, remote)
+    resolve_components(PathBuf::new(), &absolute, active, share)
 }
 
-/// `remote`: the path being resolved is itself on another machine (a share
-/// the user named), so a link may lead elsewhere on one; otherwise a link to
-/// another machine is refused before it is followed (GHSA-g6c9-j4vm-mwq4).
+/// `share`: the share the path being resolved is on, when it is on another
+/// machine (one the user named): a link may lead elsewhere on that share and
+/// nowhere else; a link from a local path to another machine is refused
+/// before it is followed (GHSA-g6c9-j4vm-mwq4).
 fn resolve_components(
     mut result: PathBuf,
     path: &Path,
     active: &mut HashSet<PathBuf>,
-    remote: bool,
+    share: Option<&str>,
 ) -> io::Result<PathBuf> {
     for component in path.components() {
         match component {
@@ -281,10 +340,13 @@ fn resolve_components(
                     } else {
                         result.parent().unwrap_or(Path::new(".")).join(target)
                     };
-                    if is_unc_like(&target) && !(remote && may_look_at(&target)) {
-                        return Err(refused());
+                    if is_unc_like(&target) {
+                        let same_share = share.is_some() && share_of(&target).as_deref() == share;
+                        if !same_share || !may_look_at(&target) {
+                            return Err(refused());
+                        }
                     }
-                    result = resolve_inner(&target, active, remote)?;
+                    result = resolve_inner(&target, active, share)?;
                     active.remove(&link);
                 }
             }
@@ -350,16 +412,22 @@ mod resolve_tests {
             r"\??\UNC\host\share",
             r"\\.\C:\..\UNC\host\share",
             "//./C:/../UNC/host/share",
+            r"\??\C:\..\UNC\host\share",
+            r"\\?\GLOBALROOT\Device\Mup\host\share",
+            r"\\.\C:",
+            r"\\?\C:",
         ] {
             assert!(is_unc_like(Path::new(remote)), "{remote}");
         }
         for local in [
             r"\\?\C:\repo",
+            r"\\?\C:\repo\src\..\a.rs",
             r"\\.\D:\x",
             r"\??\C:\x",
             r"C:\repo",
             "/repo",
             "repo",
+            r"\??",
             "",
         ] {
             assert!(!is_unc_like(Path::new(local)), "{local}");
@@ -371,8 +439,8 @@ mod resolve_tests {
             let file = root.join("a.md");
             std::fs::write(&file, "x").unwrap();
             let remote = PathBuf::from(format!("/{}", file.display()));
-            // Outside a scan, the paths the user gives are looked at.
-            assert!(crate::inputs::is_file(&remote));
+            // (Outside a scan the paths the user gives are looked at; not
+            // asserted here, since other tests may hold a scan meanwhile.)
             let scan = crate::extractors::markdown::enter_scan_root(Some(&root));
             assert!(crate::inputs::is_file(&file));
             assert!(!crate::inputs::is_file(&remote));
@@ -390,6 +458,21 @@ mod resolve_tests {
             drop(scan);
             assert!(link_points_remote(&link));
             assert!(!link_points_remote(&file));
+            // A scan root on a share admits paths inside it only, and an
+            // empty root admits nothing.
+            let share = Path::new("//server/share/repo");
+            assert!(lexically_within(share, Path::new("//server/share/repo/a.md")));
+            assert!(!lexically_within(share, Path::new("//server/share/repo2/a.md")));
+            assert!(!lexically_within(Path::new("//"), Path::new("//server/share")));
+            assert_eq!(
+                share_of(Path::new(r"\\?\UNC\Server\Share\x")).as_deref(),
+                Some("//server/share")
+            );
+            assert_eq!(share_of(&file), None);
+            let _share = crate::extractors::markdown::enter_scan_root(Some(share));
+            assert!(may_look_at(Path::new("//server/share/repo/a.md")));
+            assert!(!may_look_at(Path::new("//server/share/other/a.md")));
+            assert!(!may_look_at(Path::new("//elsewhere/share/a.md")));
         }
     }
 

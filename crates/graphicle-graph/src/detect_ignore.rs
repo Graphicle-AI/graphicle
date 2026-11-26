@@ -184,7 +184,7 @@ fn git_dir_files_are_local(gd: &Path) -> bool {
     // `None`: the file, or a link on the way to it, is on another machine.
     let text = |path: PathBuf| match fsutil::read_local(&path) {
         Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
+        Err(e) if fsutil::is_refusal(&e) => None,
         Err(_) => Some(String::new()),
     };
     let remote = |value: &str| {
@@ -379,7 +379,7 @@ pub fn git_info_exclude(root: &Path) -> Option<PathBuf> {
         let common = gd.join("commondir");
         let text = match fsutil::read_local(&common) {
             Ok(bytes) => detect_documents::decode_ignore(&bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return None,
+            Err(e) if fsutil::is_refusal(&e) => return None,
             Err(_) => String::new(),
         };
         let raw = text.trim_matches(detect_types::py_space);

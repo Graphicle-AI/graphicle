@@ -133,10 +133,7 @@ pub fn refuse_remote(path: &Path) -> io::Result<()> {
     if crate::fsutil::may_look_at(path) {
         Ok(())
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "a path on another machine named by a scanned file is not looked at",
-        ))
+        Err(crate::fsutil::refused())
     }
 }
 
