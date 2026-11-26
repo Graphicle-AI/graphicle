@@ -6,7 +6,14 @@
 pub struct ArticleContext<'a> {
     pub labels: &'a Map<String, Value>,
     pub mapping: &'a [Option<String>],
-    pub resolver: &'a Map<String, Value>,
+    /// The slug of each community's article by community id, and of each
+    /// god node's article by node id: body links resolve by id, since labels
+    /// can repeat (Graphify 0.9.119).
+    pub community_slugs: &'a Map<String, Value>,
+    pub god_slugs: &'a Map<String, Value>,
+}
+fn slug_of<'m>(slugs: &'m Map<String, Value>, key: &str) -> Option<String> {
+    slugs.get(key).filter(|v| !v.is_null()).map(display)
 }
 use crate::{Result, analyze, graph::Graph, paths, python_compat};
 use serde_json::{Map, Value, json};
@@ -149,6 +156,31 @@ fn incident_edges<'g>(
     }
     out
 }
+/// The other communities the incident edges reach, by community id, most
+/// shared connections first.
+fn cross_community_ids(
+    g: &Graph,
+    nodes: &[usize],
+    cid: &str,
+    mapping: &[Option<String>],
+) -> Vec<(String, usize)> {
+    let selected = nodes.iter().copied().collect::<HashSet<_>>();
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for (u, v, _) in incident_edges(g, nodes) {
+        let other = if selected.contains(&u) { v } else { u };
+        if let Some(other_cid) = &mapping[other]
+            && other_cid != cid
+        {
+            if let Some((_, n)) = counts.iter_mut().find(|(c, _)| c == other_cid) {
+                *n += 1;
+            } else {
+                counts.push((other_cid.clone(), 1));
+            }
+        }
+    }
+    counts.sort_by_key(|item| std::cmp::Reverse(item.1));
+    counts
+}
 pub fn cross_community_links(
     g: &Graph,
     nodes: &[usize],
@@ -156,21 +188,13 @@ pub fn cross_community_links(
     labels: &Map<String, Value>,
     mapping: &[Option<String>],
 ) -> Result<Vec<(String, usize)>> {
-    let selected = nodes.iter().copied().collect::<HashSet<_>>();
     let mut counts: Vec<(String, usize)> = Vec::new();
-    for (u, v, _) in incident_edges(g, nodes) {
-        let other = if selected.contains(&u) { v } else { u };
-        {
-            if let Some(other_cid) = &mapping[other]
-                && other_cid != cid
-            {
-                let lab = community_label(labels, other_cid)?;
-                if let Some((_, n)) = counts.iter_mut().find(|(l, _)| *l == lab) {
-                    *n += 1;
-                } else {
-                    counts.push((lab, 1));
-                }
-            }
+    for (other, n) in cross_community_ids(g, nodes, cid, mapping) {
+        let lab = community_label(labels, &other)?;
+        if let Some((_, total)) = counts.iter_mut().find(|(l, _)| *l == lab) {
+            *total += n;
+        } else {
+            counts.push((lab, n));
         }
     }
     counts.sort_by_key(|item| std::cmp::Reverse(item.1));
@@ -187,13 +211,14 @@ pub fn community_article(
     let ArticleContext {
         labels,
         mapping,
-        resolver,
+        community_slugs,
+        ..
     } = context;
 
     let mut top = nodes.to_vec();
     top.sort_by_key(|n| std::cmp::Reverse(analyze::degree(g, *n)));
     top.truncate(25);
-    let cross = cross_community_links(g, nodes, cid, labels, mapping)?;
+    let cross = cross_community_ids(g, nodes, cid, mapping);
     // Every incident edge, incoming ones on a directed graph too (Graphify
     // 0.9.118, #5369).
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -251,10 +276,11 @@ pub fn community_article(
     if cross.is_empty() {
         lines.push("- No strong cross-community connections detected".into());
     } else {
-        for (l, n) in cross.into_iter().take(12) {
+        for (other, n) in cross.into_iter().take(12) {
+            let l = community_label(labels, &other)?;
             lines.push(format!(
                 "- {} ({n} shared connections)",
-                md_link(&l, resolver)?
+                md_link_to(&l, slug_of(community_slugs, &other).as_deref())
             ));
         }
     }
@@ -282,10 +308,14 @@ fn footer() -> String {
 pub fn god_node_article(
     g: &Graph,
     n: usize,
-    labels: &Map<String, Value>,
-    mapping: &[Option<String>],
-    resolver: &Map<String, Value>,
+    context: ArticleContext<'_>,
 ) -> Result<String> {
+    let ArticleContext {
+        labels,
+        mapping,
+        community_slugs,
+        god_slugs,
+    } = context;
     let src = g.nodes[n]
         .attributes
         .get("source_file")
@@ -304,7 +334,10 @@ pub fn god_node_article(
         let name = community_label(labels, cid)?;
         if !name.is_empty() {
             lines.extend([
-                format!("**Community:** {}", md_link(&name, resolver)?),
+                format!(
+                    "**Community:** {}",
+                    md_link_to(&name, slug_of(community_slugs, cid).as_deref())
+                ),
                 "".into(),
             ]);
         }
@@ -314,10 +347,10 @@ pub fn god_node_article(
     // included (Graphify 0.9.101, 1954192a; 0.9.118, #5369).
     let mut connections = incident_edges(g, &[n])
         .into_iter()
-        .map(|(u, v, e)| (if u == n { v } else { u }, e))
+        .map(|(u, v, e)| (if u == n { v } else { u }, u != n, e))
         .collect::<Vec<_>>();
-    connections.sort_by_key(|(other, _)| std::cmp::Reverse(analyze::degree(g, *other)));
-    for (other, edge) in connections {
+    connections.sort_by_key(|(other, _, _)| std::cmp::Reverse(analyze::degree(g, *other)));
+    for (other, incoming, edge) in connections {
         {
             let relation = edge
                 .attributes
@@ -332,7 +365,21 @@ pub fn god_node_article(
             by_relation
                 .entry(relation)
                 .or_default()
-                .push(format!("{}{suffix}", md_link(&label(g, other), resolver)?));
+                .push(format!(
+                    "{}{suffix}{}",
+                    md_link_to(
+                        &label(g, other),
+                        slug_of(god_slugs, &string(&g.nodes[other].id)).as_deref()
+                    ),
+                    // On a directed graph an entry where this node is the
+                    // target is marked, so a `calls` is not read backwards
+                    // (Graphify 0.9.118, #5369).
+                    if g.directed && incoming {
+                        " _(incoming)_"
+                    } else {
+                        ""
+                    }
+                ));
         }
     }
     lines.extend(["## Connections by Relation".into(), "".into()]);
@@ -468,25 +515,34 @@ pub fn to_wiki(
         used.insert(crate::dedup_strings::casefold(&slug));
         slug
     };
-    let mut resolver = Map::new();
+    // Body links resolve by community and node id, since labels can repeat
+    // (Graphify 0.9.119).
+    let mut community_slug_map = Map::new();
     let mut community_slugs = Vec::new();
     for (cid, _) in &communities {
         let name = community_label(labels, cid)?;
         let slug = unique(safe_filename(&name, limit));
-        resolver.entry(name).or_insert(json!(&slug));
+        community_slug_map.insert(cid.clone(), json!(&slug));
         community_slugs.push(slug);
     }
     let mut god_articles = Vec::new();
+    let mut god_slug_map = Map::new();
     for data in gods {
         if truthy(&data["id"])
             && let Some(n) = g.node_index(&data["id"])
         {
             let name = text(data.get("label").ok_or("KeyError: label")?)?;
             let slug = unique(safe_filename(name, limit));
-            resolver.entry(name).or_insert(json!(&slug));
+            god_slug_map.insert(string(&g.nodes[n].id), json!(&slug));
             god_articles.push((n, slug));
         }
     }
+    let context = ArticleContext {
+        labels,
+        mapping: &mapping,
+        community_slugs: &community_slug_map,
+        god_slugs: &god_slug_map,
+    };
     let mut produced = HashSet::new();
     let mut write = |name: &str, text: String| -> Result<()> {
         let name = format!("{name}.md");
@@ -507,17 +563,13 @@ pub fn to_wiki(
                 cid,
                 ns,
                 &community_label(labels, cid)?,
-                ArticleContext {
-                    labels,
-                    mapping: &mapping,
-                    resolver: &resolver,
-                },
+                context,
                 score,
             )?,
         )?;
     }
     for (n, slug) in &god_articles {
-        write(slug, god_node_article(g, *n, labels, &mapping, &resolver)?)?;
+        write(slug, god_node_article(g, *n, context)?)?;
     }
     write(
         "index",
@@ -611,6 +663,9 @@ pub fn dispatch(r: &Value) -> Result<Value> {
         )));
     }
     let resolver = optional_object(r.get("resolver"))?;
+    // Article body links by id (Graphify 0.9.119).
+    let community_slugs = optional_object(r.get("community_slugs"))?;
+    let god_slugs = optional_object(r.get("god_slugs"))?;
     if op == "wiki.link" {
         return Ok(json!(md_link(text(&r["label"])?, &resolver)?));
     }
@@ -673,9 +728,12 @@ pub fn dispatch(r: &Value) -> Result<Value> {
         "wiki.god" => Ok(json!(god_node_article(
             &g,
             g.node_index(&r["nid"]).ok_or("KeyError: node")?,
-            &labels,
-            &mapping,
-            &resolver
+            ArticleContext {
+                labels: &labels,
+                mapping: &mapping,
+                community_slugs: &community_slugs,
+                god_slugs: &god_slugs,
+            },
         )?)),
         "wiki.cross" | "wiki.community" => {
             let ns = r["nodes"]
@@ -705,7 +763,8 @@ pub fn dispatch(r: &Value) -> Result<Value> {
                     ArticleContext {
                         labels: &labels,
                         mapping: &mapping,
-                        resolver: &resolver
+                        community_slugs: &community_slugs,
+                        god_slugs: &god_slugs,
                     },
                     r["cohesion"].as_f64()
                 )?))
