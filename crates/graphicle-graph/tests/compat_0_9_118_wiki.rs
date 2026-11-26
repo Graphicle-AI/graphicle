@@ -61,7 +61,7 @@ fn stem_budget_honours_name_max() {
     let dir = tempfile::tempdir().unwrap();
     for out in [dir.path().to_path_buf(), dir.path().join("not/yet/made")] {
         let budget = graphicle::paths::stem_filename_budget(&out, 6, 200);
-        assert!(budget <= 200 && budget >= 16, "{budget}");
+        assert!((16..=200).contains(&budget), "{budget}");
     }
     assert_eq!(
         graphicle::paths::stem_filename_budget(dir.path(), 6, 100),
