@@ -150,9 +150,10 @@ pub mod serve_http;
 /// Opt-in `serve --watch`: resident graph updated in memory on file changes.
 pub mod serve_live;
 mod serve_prs;
+pub mod dfm_resolution;
+pub mod kotlin_dispatch;
 // Internal search/traversal stages shared with first-party extension crates;
 // not part of the documented API.
-pub mod kotlin_dispatch;
 #[doc(hidden)]
 pub mod serve_search;
 pub mod serve_socket;

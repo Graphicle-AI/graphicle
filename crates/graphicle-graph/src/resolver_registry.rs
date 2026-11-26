@@ -807,6 +807,7 @@ mod tests {
             "solidity_inherited_calls",
             "erlang_remote_calls",
             "pascal_inherited_calls",
+            "dfm_form_handlers",
             "csharp_interface_dispatch",
             "swift_protocol_dispatch",
             "markdown_mentions",

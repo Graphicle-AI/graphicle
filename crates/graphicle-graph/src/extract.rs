@@ -534,6 +534,13 @@ pub fn register_resolvers() {
             &[".pas", ".pp", ".dpr", ".dpk", ".inc"],
             Arc::new(|p, n, e| crate::pascal_resolution::resolve_pascal_inherited_calls(p, n, e)),
         );
+        // A Delphi or Lazarus form linked to the unit that implements it
+        // (Graphify 0.9.112).
+        add(
+            "dfm_form_handlers",
+            &[".dfm", ".lfm"],
+            Arc::new(|p, n, e| crate::dfm_resolution::resolve_dfm_handlers(p, n, e)),
+        );
         member_pass!("kotlin_qualified_calls", [".kt", ".kts"], |p, n, e| {
             members::qualified_calls("kotlin", p, n, e)
         });
@@ -643,6 +650,12 @@ pub fn register_resolvers() {
                 "pascal_inherited_calls",
                 resolver_registry::any_form!(|p, n, e| {
                     crate::pascal_resolution::resolve_pascal_inherited_calls_any(p, n, e)
+                }),
+            ),
+            (
+                "dfm_form_handlers",
+                resolver_registry::any_form!(|p, n, e| {
+                    crate::dfm_resolution::resolve_dfm_handlers_any(p, n, e)
                 }),
             ),
             (
