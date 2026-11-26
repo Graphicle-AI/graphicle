@@ -380,9 +380,10 @@ pub fn extract_json(path: &Path) -> Value {
         return json!({"nodes":[],"edges":[],"error":io_compat::read_error(&error,path)});
     }
     if source.len() > JSON_MAX_BYTES {
-        return crate::extract::content_failure(
-            json!({"nodes":[],"edges":[],"error":"json file too large to index"}),
-        );
+        // Declined by design, like the data-JSON branch: as an error the file
+        // was a failed source the manifest never stamps, re-extracted on every
+        // update (Graphify 0.9.115, #5131).
+        return json!({"nodes":[],"edges":[],"skipped":"json file over 1 MiB (not indexed)"});
     }
     let mut parser = tree_sitter::Parser::new();
     if let Err(error) = parser.set_language(&tree_sitter_json::LANGUAGE.into()) {

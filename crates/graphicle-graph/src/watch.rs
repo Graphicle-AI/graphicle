@@ -2180,8 +2180,18 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             .map(|p| crate::detect_ignore::absolute_lexical(p))
             .collect::<BTreeSet<_>>();
         let mut wanted = vec![];
+        // An ignore-file change can bring in sources the prior graph never
+        // had (Graphify 0.9.115, #5329).
+        let mut ignore_rules_changed = false;
         for raw in changed {
             let cs = changed_candidates(raw, &resolved(Path::new(".")), &watch_root);
+            if cs.iter().any(|p| {
+                p.starts_with(&watch_root)
+                    && p.file_name()
+                        .is_some_and(|n| n == ".graphicleignore" || n == ".gitignore")
+            }) {
+                ignore_rules_changed = true;
+            }
             if let Some(p) = cs.iter().find(|p| p.exists() && code_set.contains(*p)) {
                 if !wanted.contains(p) && !semantic_docs.contains(p) {
                     wanted.push(p.clone());
@@ -2202,8 +2212,19 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                 }
             }
         }
-        let wanted = crate::extractors::terraform::refresh_terraform_paths(&wanted, &code, changed);
-        if wanted.is_empty() && deleted.is_empty() {
+        let mut wanted =
+            crate::extractors::terraform::refresh_terraform_paths(&wanted, &code, changed);
+        // Cached extraction still avoids reparsing unchanged files.
+        if ignore_rules_changed {
+            wanted = code
+                .iter()
+                .map(|p| crate::detect_ignore::absolute_lexical(p))
+                .filter(|p| !semantic_docs.contains(p))
+                .collect();
+        }
+        // With an existing graph an empty batch can still have stale sources
+        // (a rename to an unsupported suffix), so only a first build skips.
+        if wanted.is_empty() && deleted.is_empty() && !graph_path.exists() {
             result.success = true;
             result
                 .messages
