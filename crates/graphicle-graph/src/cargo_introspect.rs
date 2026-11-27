@@ -88,7 +88,11 @@ pub fn discover_root_manifest(root: &Path) -> Option<PathBuf> {
         let mut dirs = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if !crate::fsutil::link_points_remote(&path) && path.is_dir() {
+            // A link to another machine is not followed (GHSA-g6c9-j4vm-mwq4).
+            if crate::fsutil::entry_points_remote(&entry) {
+                continue;
+            }
+            if path.is_dir() {
                 dirs.push(path);
             } else if depth > 0 && path.file_name().is_some_and(|n| n == "Cargo.toml") {
                 found.push(path);

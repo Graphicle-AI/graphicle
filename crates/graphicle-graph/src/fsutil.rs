@@ -45,11 +45,19 @@ pub fn remote_spelling(bytes: &[u8]) -> bool {
     let rest = &bytes[4..];
     // A drive with its folder separator: `C:\`, not the raw volume `C:`.
     let drive = rest.len() >= 3 && rest[0].is_ascii_alphabetic() && rest[1] == b':' && sep(rest[2]);
+    // A local volume by its GUID, with its folder separator
+    // (`\\?\Volume{...}\`): a volume mounted on a folder, such as a Dev Drive.
+    let volume = rest.len() > 7
+        && rest[..7].eq_ignore_ascii_case(b"volume{")
+        && rest
+            .iter()
+            .position(|b| *b == b'}')
+            .is_some_and(|at| rest.get(at + 1).copied().is_some_and(sep));
     // Windows normalises a `\\.\` path, and the NT prefix is passed on as it
     // is, so `..` there can climb out of the drive (`\\.\C:\..\UNC\host`).
     // A verbatim `\\?\C:\..` is not normalised and stays on the drive.
     let climbs = (nt || bytes[2] == b'.') && rest.split(|b| sep(*b)).any(|part| part == b"..");
-    !drive || climbs
+    !(drive || volume) || climbs
 }
 
 /// The roots of the scans in progress in this process ([`begin_scan`]).
@@ -141,6 +149,17 @@ pub fn lexically_within(root: &Path, path: &Path) -> bool {
 pub fn link_points_remote(path: &Path) -> bool {
     resolve_missing(path).is_err_and(|e| is_refusal(&e))
 }
+
+/// Options for every git run in a repository being indexed: git does not
+/// take the folder itself for a bare repository it finds there (whose config
+/// an archive could ship), and does not start a file-system monitor that a
+/// shipped config names.
+pub const GIT_SAFE_ARGS: [&str; 4] = [
+    "-c",
+    "safe.bareRepository=explicit",
+    "-c",
+    "core.fsmonitor=false",
+];
 
 /// Whether a folder entry is a symbolic link to another machine: a walk
 /// skips it rather than follow it with `is_dir` or `metadata`
@@ -494,12 +513,15 @@ mod resolve_tests {
             r"\\?\GLOBALROOT\Device\Mup\host\share",
             r"\\.\C:",
             r"\\?\C:",
+            r"\\?\Volume{0b1c2d3e-0000-0000-0000-100000000000}",
+            r"\\.\Volume{x}\..\UNC\host\share",
         ] {
             assert!(is_unc_like(Path::new(remote)), "{remote}");
         }
         for local in [
             r"\\?\C:\repo",
             r"\\?\C:\repo\src\..\a.rs",
+            r"\\?\Volume{0b1c2d3e-0000-0000-0000-100000000000}\repo",
             r"\\.\D:\x",
             r"\??\C:\x",
             r"C:\repo",

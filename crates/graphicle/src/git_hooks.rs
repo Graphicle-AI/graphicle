@@ -46,6 +46,7 @@ fn git(folder: &Path, args: &[&str]) -> Option<String> {
     }
     // Git refuses Windows' verbatim `\\?\` paths.
     let output = crate::platform::program("git")
+        .args(graphicle::path_guard::GIT_SAFE_ARGS)
         .arg("-C")
         .arg(crate::platform::simplified(folder.to_path_buf()))
         .args(args)

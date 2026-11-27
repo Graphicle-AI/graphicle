@@ -94,7 +94,11 @@ pub(crate) struct GitOutput {
 }
 pub(crate) fn git(root: &Path, args: &[&str]) -> Result<GitOutput> {
     let out = process::capture(
-        Command::new("git").arg("-C").arg(root).args(args),
+        Command::new("git")
+            .args(crate::fsutil::GIT_SAFE_ARGS)
+            .arg("-C")
+            .arg(root)
+            .args(args),
         Duration::from_secs(10),
     )
     .map_err(crate::Error::from)?;

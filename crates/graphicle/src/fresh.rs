@@ -768,6 +768,7 @@ pub(crate) fn git(folder: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut command = crate::platform::program("git");
     // Git refuses Windows' verbatim `\\?\` paths.
     command
+        .args(graphicle::path_guard::GIT_SAFE_ARGS)
         .arg("-C")
         .arg(crate::platform::simplified(folder.to_path_buf()))
         .args(args);

@@ -187,9 +187,11 @@ fn git_dir_files_are_local(gd: &Path) -> bool {
         Err(e) if fsutil::is_refusal(&e) => None,
         Err(_) => Some(String::new()),
     };
+    // A quoted line is C-unquoted by git (`\134` is a backslash): refused
+    // rather than unquoted here.
     let remote = |value: &str| {
-        let value = value.trim().trim_matches('"').trim();
-        fsutil::remote_spelling(value.as_bytes())
+        let value = value.trim();
+        value.starts_with('"') || fsutil::remote_spelling(value.as_bytes())
     };
     let Some(commondir) = text(gd.join("commondir")) else {
         return false;
@@ -246,6 +248,7 @@ fn git_config_is_local(path: &Path) -> bool {
     }
     let run = process::capture(
         Command::new("git")
+            .args(fsutil::GIT_SAFE_ARGS)
             .args(["config", "--no-includes", "--list", "-z", "--file"])
             .arg(&real),
         Duration::from_secs(10),
@@ -263,17 +266,29 @@ fn git_config_is_local(path: &Path) -> bool {
                 let key = key.to_ascii_lowercase();
                 !key.starts_with(b"include.")
                     && !key.starts_with(b"includeif.")
-                    && !fsutil::remote_spelling(value.trim_ascii())
+                    && !fsutil::remote_spelling(without_path_magic(value.trim_ascii()))
             }),
         // git cannot read it: do not run git on it.
         Ok(_) => false,
-        // No git: nothing runs git here.
-        Err(_) => true,
+        // No git, a timeout or a failed start: git is not run on it, and the
+        // answer is not kept, so a later call asks again.
+        Err(_) => return false,
     };
     if let Ok(mut seen) = SEEN.lock() {
         seen.insert(key, local);
     }
     local
+}
+/// A config path value without git's leading path magic, such as
+/// `:(optional)` (git 2.52), which git strips before it reads the path.
+fn without_path_magic(value: &[u8]) -> &[u8] {
+    match value.strip_prefix(b":(") {
+        Some(rest) => rest
+            .iter()
+            .position(|b| *b == b')')
+            .map_or(value, |at| rest[at + 1..].trim_ascii_start()),
+        None => value,
+    }
 }
 pub fn absolute_lexical(path: &Path) -> PathBuf {
     let p = if path.is_absolute() {
@@ -302,11 +317,12 @@ pub fn git_tracked_path_keys(root: &Path) -> (HashSet<String>, HashSet<String>) 
     let Some(vcs) = find_vcs_root(&root) else {
         return (files, dirs);
     };
-    if !vcs.join(".git").exists() || !git_dir_is_local(&vcs) {
+    if !git_dir_is_local(&vcs) || !vcs.join(".git").exists() {
         return (files, dirs);
     }
     let run = process::capture(
         Command::new("git")
+            .args(fsutil::GIT_SAFE_ARGS)
             .arg("-C")
             .arg(&vcs)
             .args(["ls-files", "-z", "--cached"])
@@ -431,11 +447,12 @@ pub fn load_dir_own_ignore(
 /// default `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`. Only inside
 /// a git repo, like git; `None` when there is no such file.
 pub fn git_global_excludes(vcs_root: &Path) -> Option<PathBuf> {
-    if !vcs_root.join(".git").exists() || !git_dir_is_local(vcs_root) {
+    if !git_dir_is_local(vcs_root) || !vcs_root.join(".git").exists() {
         return None;
     }
     let configured = process::capture(
         Command::new("git")
+            .args(fsutil::GIT_SAFE_ARGS)
             .arg("-C")
             .arg(vcs_root)
             .args(["config", "--path", "--get", "core.excludesFile"])
@@ -477,7 +494,8 @@ pub fn git_global_excludes(vcs_root: &Path) -> Option<PathBuf> {
     };
     // A repository's own config can set core.excludesFile; one on another
     // machine is not looked at (GHSA-g6c9-j4vm-mwq4).
-    (!fsutil::is_unc_like(&path) && path.is_file()).then_some(path)
+    (!fsutil::is_unc_like(&path) && !fsutil::link_points_remote(&path) && path.is_file())
+        .then_some(path)
 }
 pub fn load_ignore_file(
     root: &Path,
@@ -1127,6 +1145,14 @@ mod tests {
                 "[core]\n\texcludesFile = \\\n//graphicle-test.invalid/s/x\n",
             ),
             ("config", "\u{feff}[include]\n\tpath = local.inc\n"),
+            (
+                "config",
+                "[core]\n\texcludesFile = :(optional)//graphicle-test.invalid/s/x\n",
+            ),
+            (
+                "objects/info/alternates",
+                "\"\\134\\134graphicle-test.invalid\\134s\"\n",
+            ),
             ("commondir", "//graphicle-test.invalid/s\n"),
             (
                 "objects/info/alternates",

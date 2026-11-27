@@ -61,6 +61,7 @@ fn rfc3339(at: i64) -> Value {
 fn git(root: &Path) -> std::process::Command {
     let mut command = crate::platform::program("git");
     command
+        .args(graphicle::path_guard::GIT_SAFE_ARGS)
         .arg("-C")
         .arg(root)
         .args(["--literal-pathspecs", "-c", "core.quotePath=false"])

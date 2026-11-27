@@ -22,7 +22,11 @@ pub fn changed_files(root: &Path) -> Result<Vec<PathBuf>> {
 fn changed_files_since(root: &Path, base: Option<&str>) -> Result<Vec<PathBuf>> {
     let diff = |args: &[&str]| {
         crate::process::capture(
-            Command::new("git").arg("-C").arg(root).args(args),
+            Command::new("git")
+                .args(crate::fsutil::GIT_SAFE_ARGS)
+                .arg("-C")
+                .arg(root)
+                .args(args),
             Duration::from_secs(10),
         )
         .map_err(crate::Error::from)

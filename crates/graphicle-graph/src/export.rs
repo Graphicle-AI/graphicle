@@ -345,7 +345,9 @@ pub fn git_head(cwd: Option<&Path>) -> Option<String> {
         return None;
     }
     let mut command = Command::new("git");
-    command.args(["rev-parse", "HEAD"]);
+    command
+        .args(crate::fsutil::GIT_SAFE_ARGS)
+        .args(["rev-parse", "HEAD"]);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
