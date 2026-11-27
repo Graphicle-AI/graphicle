@@ -4,8 +4,8 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub fn read_text_lossy(path: &Path) -> io::Result<String> {
     crate::extractors::parse_cache::read(path).map(|bytes| {

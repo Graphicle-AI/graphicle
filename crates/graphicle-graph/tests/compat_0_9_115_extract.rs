@@ -105,11 +105,7 @@ fn a_link_to_another_machine_is_not_followed() {
     std::os::unix::fs::symlink(format!("/{}", real.display()), project.join("lib.sh")).unwrap();
     std::fs::write(project.join("plain.sh"), "other() { :; }\n").unwrap();
     let script = project.join("run.sh");
-    std::fs::write(
-        &script,
-        "#!/bin/bash\nsource ./lib.sh\nsource ./plain.sh\n",
-    )
-    .unwrap();
+    std::fs::write(&script, "#!/bin/bash\nsource ./lib.sh\nsource ./plain.sh\n").unwrap();
     let _root = enter_scan_root(Some(&project));
     let result = extract_bash(&script).unwrap();
     assert!(!linked(&result, &project.join("lib.sh")), "{result}");

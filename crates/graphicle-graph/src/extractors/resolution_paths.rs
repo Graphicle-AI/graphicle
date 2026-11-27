@@ -145,7 +145,8 @@ pub fn resolve_c_include_path(raw: &str, source: &str) -> io::Result<Option<Path
     if !path_syntax::posix_name(&parts).is_empty() {
         parts.pop();
     }
-    let candidate = match resolve_cached(&PathBuf::from(path_syntax::posix_join(&parts)).join(raw)) {
+    let candidate = match resolve_cached(&PathBuf::from(path_syntax::posix_join(&parts)).join(raw))
+    {
         Ok(candidate) => candidate,
         // An include on another machine is left unresolved, not an error that
         // drops the whole file (GHSA-g6c9-j4vm-mwq4).
@@ -179,7 +180,10 @@ mod tests {
         for (root, share) in [
             (r"\\server\share\repo\src\a.py", r"\\server\share"),
             (r"\\server\share", r"\\server\share"),
-            (r"\\wsl.localhost\Ubuntu\home\u\repo\a.py", r"\\wsl.localhost\Ubuntu"),
+            (
+                r"\\wsl.localhost\Ubuntu\home\u\repo\a.py",
+                r"\\wsl.localhost\Ubuntu",
+            ),
             (r"\\?\UNC\server\share\repo\a.py", r"\\?\UNC\server\share"),
         ] {
             // A scan of the share itself, so a scan another test holds

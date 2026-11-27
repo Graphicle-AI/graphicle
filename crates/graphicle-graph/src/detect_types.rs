@@ -436,7 +436,8 @@ pub fn has_coverage_artifacts(path: &Path) -> bool {
     // A link to another machine is not followed (GHSA-g6c9-j4vm-mwq4).
     let follow = |p: std::path::PathBuf| crate::fsutil::may_follow(&p).then_some(p);
     strings("_COVERAGE_ARTIFACT_FILES").any(|s| follow(path.join(s)).is_some_and(|p| p.is_file()))
-        || strings("_COVERAGE_ARTIFACT_DIRS").any(|s| follow(path.join(s)).is_some_and(|p| p.is_dir()))
+        || strings("_COVERAGE_ARTIFACT_DIRS")
+            .any(|s| follow(path.join(s)).is_some_and(|p| p.is_dir()))
 }
 /// Files only MSBuild and NuGet write: `obj/` gets the restore outputs and
 /// a legacy project's FileListAbsolute.txt, `bin/` the runtime manifests and
@@ -662,10 +663,10 @@ pub fn is_noise_dir(part: &str, parent: Option<&Path>) -> bool {
                 &p.file_name().unwrap_or_default().to_string_lossy(),
             ) || crate::fsutil::may_follow(&p.join(part))
                 && fs::read_dir(p.join(part)).is_ok_and(|entries| {
-                entries
-                    .flatten()
-                    .any(|e| e.file_name().to_string_lossy().ends_with(".snap"))
-            })
+                    entries
+                        .flatten()
+                        .any(|e| e.file_name().to_string_lossy().ends_with(".snap"))
+                })
         });
     }
     part.ends_with("_venv")
