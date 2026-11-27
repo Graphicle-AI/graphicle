@@ -59,6 +59,14 @@ extraction cache is kept per version).
   "not writable", and on Linux an empty `XDG_DATA_HOME` put the store in
   the folder the command ran from. The Python SDK already read them this
   way (#47, by @leninworld).
+- An empty `CLAUDE_CONFIG_DIR` or `CODEX_HOME` counts as unset in
+  `graphicle sessions import`, which failed with "Transcript path not
+  found", and in `setup` and `connect codex --hooks`, which wrote Codex's
+  `hooks.json` to the current folder (#48, by @leninworld).
+- An empty `CARGO_HOME` counts as unset, as in Cargo: `graphicle update`
+  and `graphicle uninstall` did not recognise a `cargo install` and gave
+  the install script and `rm` commands instead of Cargo's (#49, by
+  @leninworld).
 
 ## 0.1.19 - 2026-11-21
 
