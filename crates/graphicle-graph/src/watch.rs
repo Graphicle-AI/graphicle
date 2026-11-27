@@ -2967,6 +2967,10 @@ fn watch_snapshot(root: &Path, ignore: &mut detect::IgnoreState, ignores: &mut S
             continue;
         };
         for e in entries.flatten() {
+            // A link to another machine is not followed (GHSA-g6c9-j4vm-mwq4).
+            if crate::fsutil::entry_points_remote(&e) {
+                continue;
+            }
             let p = e.path();
             let name = e.file_name();
             let name = name.to_string_lossy();

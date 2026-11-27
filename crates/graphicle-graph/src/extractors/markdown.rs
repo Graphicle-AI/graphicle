@@ -182,6 +182,10 @@ pub fn build_link_index(root: &Path) -> crate::Result<LinkIndex> {
         };
         let mut dirs = Vec::new();
         for entry in entries.flatten() {
+            // A link to another machine is not followed (GHSA-g6c9-j4vm-mwq4).
+            if fsutil::entry_points_remote(&entry) {
+                continue;
+            }
             let path = entry.path();
             // IgnoreState anchors rules at the canonical scan root. Keep the
             // caller's path spelling in links, but compare the same relative

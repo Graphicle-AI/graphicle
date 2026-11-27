@@ -127,10 +127,11 @@ fn active(cache: &Cache) -> bool {
     cache.active > 0
 }
 
-/// An error for a path [`crate::fsutil::may_look_at`] refuses: a file on
-/// another machine that a scanned file names is not read.
+/// An error for a path [`crate::fsutil::may_follow`] refuses: a file on
+/// another machine that a scanned file names, or a symbolic link to one, is
+/// not read.
 pub fn refuse_remote(path: &Path) -> io::Result<()> {
-    if crate::fsutil::may_look_at(path) {
+    if crate::fsutil::may_follow(path) {
         Ok(())
     } else {
         Err(crate::fsutil::refused())

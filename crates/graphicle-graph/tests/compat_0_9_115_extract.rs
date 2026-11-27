@@ -92,6 +92,30 @@ fn paths_outside_the_scanned_tree_are_not_followed() {
     assert!(linked(&result, &project.join("tool.py")), "{result}");
 }
 
+/// A file in the scanned tree that is a symbolic link to another machine is
+/// not followed: a script's `source` line naming it is not linked, while a
+/// plain file beside it is.
+#[cfg(unix)]
+#[test]
+fn a_link_to_another_machine_is_not_followed() {
+    let (_dir, base) = tree();
+    let project = base.join("project");
+    let real = base.join("real.sh");
+    std::fs::write(&real, "helper() { :; }\n").unwrap();
+    std::os::unix::fs::symlink(format!("/{}", real.display()), project.join("lib.sh")).unwrap();
+    std::fs::write(project.join("plain.sh"), "other() { :; }\n").unwrap();
+    let script = project.join("run.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/bash\nsource ./lib.sh\nsource ./plain.sh\n",
+    )
+    .unwrap();
+    let _root = enter_scan_root(Some(&project));
+    let result = extract_bash(&script).unwrap();
+    assert!(!linked(&result, &project.join("lib.sh")), "{result}");
+    assert!(linked(&result, &project.join("plain.sh")), "{result}");
+}
+
 /// A solution's project path spelled as a UNC path is not resolved or read,
 /// and no record names it as a file afterwards, when the passes after
 /// extraction run without the extractor's own scan root.

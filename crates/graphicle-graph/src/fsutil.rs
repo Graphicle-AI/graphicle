@@ -1,8 +1,10 @@
 // Adapted from Graphify 0.9.103 (16218bfc), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/sln.py
 //! Native filesystem helpers for the translated application modules.
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::path::{Component, Path, PathBuf};
 
 pub fn read_text_lossy(path: &Path) -> io::Result<String> {
@@ -65,6 +67,7 @@ impl Drop for ScanScope {
             if let Some(index) = scans.iter().position(|r| *r == root) {
                 scans.swap_remove(index);
             }
+            SCAN_GENERATION.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -79,6 +82,7 @@ pub fn begin_scan(root: &Path) -> ScanScope {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(root.clone());
+    SCAN_GENERATION.fetch_add(1, Ordering::Relaxed);
     ScanScope(Some(root))
 }
 
@@ -136,6 +140,75 @@ pub fn lexically_within(root: &Path, path: &Path) -> bool {
 /// Only the links themselves are read.
 pub fn link_points_remote(path: &Path) -> bool {
     resolve_missing(path).is_err_and(|e| is_refusal(&e))
+}
+
+/// Whether a folder entry is a symbolic link to another machine: a walk
+/// skips it rather than follow it with `is_dir` or `metadata`
+/// (GHSA-g6c9-j4vm-mwq4). Only links are resolved.
+pub fn entry_points_remote(entry: &std::fs::DirEntry) -> bool {
+    entry.file_type().is_ok_and(|kind| kind.is_symlink()) && link_points_remote(&entry.path())
+}
+
+/// Bumped whenever a scan begins or ends, so the folders each thread has
+/// found free of links to another machine ([`may_follow`]) are checked again.
+static SCAN_GENERATION: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static LINK_FREE: RefCell<(u64, HashSet<PathBuf>)> = RefCell::new((0, HashSet::new()));
+}
+
+/// [`may_look_at`], and no symbolic link on the way to `path` leads to
+/// another machine, so a check such as `is_file` may follow it. Inside the
+/// scan root that `path` lies in, every part below the root is checked; the
+/// root and the folders above it are the user's choice. A path in no scan
+/// root is checked whole. Each part already found plain is remembered by the
+/// thread until a scan begins or ends, so repeated checks under the same
+/// folders read nothing.
+pub fn may_follow(path: &Path) -> bool {
+    if !may_look_at(path) {
+        return false;
+    }
+    let path = crate::detect_ignore::absolute_lexical(path);
+    let skip = scan_root_of(&path).map_or(0, |root| root.components().count());
+    let generation = SCAN_GENERATION.load(Ordering::Relaxed);
+    LINK_FREE.with(|known| {
+        let mut known = known.borrow_mut();
+        if known.0 != generation || known.1.len() > 200_000 {
+            *known = (generation, HashSet::new());
+        }
+        let mut current = PathBuf::new();
+        for (index, part) in path.components().enumerate() {
+            current.push(part);
+            if index < skip || !matches!(part, Component::Normal(_)) || known.1.contains(&current) {
+                continue;
+            }
+            match std::fs::symlink_metadata(&current) {
+                // Nothing below a missing part exists to be followed.
+                Err(_) => return true,
+                Ok(meta) if meta.file_type().is_symlink() && link_points_remote(&current) => {
+                    return false;
+                }
+                Ok(_) => {
+                    known.1.insert(current.clone());
+                }
+            }
+        }
+        true
+    })
+}
+
+/// The scan root `path` (absolute, normalised) lies in: the thread's own when
+/// it has one, otherwise a process-wide one.
+fn scan_root_of(path: &Path) -> Option<PathBuf> {
+    if let Some(root) = crate::extractors::markdown::active_scan_root() {
+        let root = crate::detect_ignore::absolute_lexical(&root);
+        return lexically_within(&root, path).then_some(root);
+    }
+    SCANS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|root| lexically_within(root, path))
+        .cloned()
 }
 
 /// Read a file whose path, or a link on the way to it, a scanned repository
@@ -460,6 +533,25 @@ mod resolve_tests {
             std::os::unix::fs::symlink(format!("/{}", root.display()), &link).unwrap();
             assert!(link_points_remote(&link));
             assert!(resolve_missing(&link.join("a.md")).is_err());
+            // The shared readers and walks do not follow such a link either:
+            // a folder link, a file below it, and a file link.
+            let file_link = root.join("b.md");
+            std::os::unix::fs::symlink(format!("/{}", file.display()), &file_link).unwrap();
+            assert!(!crate::inputs::is_dir(&link));
+            assert!(!crate::inputs::exists(&link.join("a.md")));
+            assert!(!crate::inputs::is_file(&file_link));
+            assert!(crate::extractors::parse_cache::read(&file_link).is_err());
+            assert!(crate::inputs::is_file(&file));
+            let entry = |name: &str| {
+                std::fs::read_dir(&root)
+                    .unwrap()
+                    .flatten()
+                    .find(|e| e.file_name() == name)
+                    .unwrap()
+            };
+            assert!(entry_points_remote(&entry("link")));
+            assert!(entry_points_remote(&entry("b.md")));
+            assert!(!entry_points_remote(&entry("a.md")));
             drop(scan);
             assert!(link_points_remote(&link));
             assert!(!link_points_remote(&file));

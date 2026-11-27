@@ -492,7 +492,10 @@ pub fn codebehind_path(path: &Path) -> Option<PathBuf> {
     std::fs::read_dir(path.parent().unwrap_or(Path::new(".")))
         .ok()?
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().to_lowercase() == name)
+        .filter(|e| {
+            e.file_name().to_string_lossy().to_lowercase() == name
+                && !crate::fsutil::entry_points_remote(e)
+        })
         .map(|e| e.path())
         .min_by(|a, b| a.file_name().cmp(&b.file_name()))
 }
@@ -642,6 +645,9 @@ pub fn csharp_viewmodels(path: &Path, boundary: Option<&Path>) -> BTreeMap<Strin
         }
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for e in entries.flatten() {
+                if crate::fsutil::entry_points_remote(&e) {
+                    continue;
+                }
                 let name = e.file_name().to_string_lossy().into_owned();
                 if e.file_type().is_ok_and(|t| t.is_dir())
                     && !name.starts_with('.')

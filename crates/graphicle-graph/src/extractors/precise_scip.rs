@@ -37,7 +37,7 @@ pub fn index_paths(root: &Path) -> Vec<PathBuf> {
         })
         .unwrap_or_default();
     let default = root.join("index.scip");
-    if default.is_file() && !out.contains(&default) {
+    if crate::fsutil::may_follow(&default) && default.is_file() && !out.contains(&default) {
         out.push(default);
     }
     out
