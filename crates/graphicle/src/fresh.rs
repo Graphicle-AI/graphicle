@@ -658,21 +658,27 @@ fn submodules_are_local_at(folder: &Path, depth: usize, visits: &mut usize) -> b
             if *visits > 256 {
                 return false;
             }
-            // A work tree moved elsewhere (`core.worktree`) would list names
-            // relative to another folder: the check scans instead.
-            let top = git(&submodule, &["rev-parse", "--show-toplevel"]);
-            let top = top.as_deref().map(|out| {
-                String::from_utf8_lossy(out)
-                    .trim_end_matches(['\n', '\r'])
-                    .to_owned()
-            });
-            let same_top = top.is_some_and(|top| {
-                let here = graphicle::path_guard::resolve_missing(&submodule);
-                let there = graphicle::path_guard::resolve_missing(Path::new(&top));
-                matches!((here, there), (Ok(here), Ok(there)) if here == there)
-            });
-            same_top && submodules_are_local_at(&submodule, depth + 1, visits)
+            work_tree_is(&submodule, &submodule)
+                && submodules_are_local_at(&submodule, depth + 1, visits)
         })
+}
+
+/// Whether git, run in `folder`, takes `root` for the top of its work tree.
+/// A work tree moved elsewhere (`core.worktree`), or a `.git` folder git
+/// passes over, would list names relative to another folder, so a caller
+/// scans instead when this is false.
+fn work_tree_is(folder: &Path, root: &Path) -> bool {
+    let top = git(folder, &["rev-parse", "--show-toplevel"]);
+    let top = top.as_deref().map(|out| {
+        String::from_utf8_lossy(out)
+            .trim_end_matches(['\n', '\r'])
+            .to_owned()
+    });
+    top.is_some_and(|top| {
+        let here = graphicle::path_guard::resolve_missing(root);
+        let there = graphicle::path_guard::resolve_missing(Path::new(&top));
+        matches!((here, there), (Ok(here), Ok(there)) if here == there)
+    })
 }
 
 /// A folder's git state.
@@ -707,7 +713,9 @@ fn git_state(folder: &Path, store: &Path) -> Option<GitState> {
         .ok()?
         .to_string_lossy()
         .replace('\\', "/");
-    if !submodules_are_local(folder) {
+    // Paths are checked under `root`, so git must work in that same tree
+    // before it lists submodules or reads status there.
+    if !work_tree_is(folder, root) || !submodules_are_local(folder) {
         return None;
     }
     let output = git(
@@ -1824,6 +1832,33 @@ mod tests {
         let mut quiet = reply.clone();
         Outcome::default().attach_mcp(&mut quiet);
         assert_eq!(quiet, reply);
+    }
+
+    #[test]
+    fn a_work_tree_moved_elsewhere_is_scanned_instead() {
+        let ok = |dir: &Path, args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .is_ok_and(|out| out.status.success())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = graphicle::path_guard::resolve_missing(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let repo = tmp.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        if !ok(&repo, &["init", "-q"]) {
+            return;
+        }
+        std::fs::write(repo.join("lib.rs"), "fn main() {}\n").unwrap();
+        assert!(git_state(&repo, store.path()).is_some());
+        // git would work in `app/wt` and list names relative to it, while
+        // the check reads them under `app`.
+        std::fs::create_dir_all(repo.join("wt")).unwrap();
+        assert!(ok(&repo, &["config", "core.worktree", "../wt"]));
+        assert!(git_state(&repo, store.path()).is_none());
     }
 
     #[test]

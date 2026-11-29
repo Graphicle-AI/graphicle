@@ -185,7 +185,9 @@ fn git_dir_is_local_from(root: &Path) -> bool {
 /// end, where git and a trimmed reading would name different folders.
 fn pointer_value(raw: &str) -> Option<&str> {
     let value = raw.trim_end_matches(['\n', '\r']);
-    (!value.is_empty() && value == value.trim()).then_some(value)
+    // git reads the value as a C string, which ends at a NUL byte: a value
+    // holding one names some other folder than the one checked here.
+    (!value.is_empty() && value == value.trim() && !value.contains('\0')).then_some(value)
 }
 /// Whether git would stop its search at the `.git` folder `dot_git`, as
 /// git's own test does: `HEAD` is a symbolic ref (`ref: refs/...`) or an
@@ -512,13 +514,16 @@ fn folder_identity(path: &Path) -> Option<Option<(u64, u64)>> {
 /// A config path value without git's leading path magic, such as
 /// `:(optional)` (git 2.52), which git strips before it reads the path.
 fn without_path_magic(value: &[u8]) -> &[u8] {
-    match value.strip_prefix(b":(") {
+    let value = match value.strip_prefix(b":(") {
         Some(rest) => rest
             .iter()
             .position(|b| *b == b')')
             .map_or(value, |at| rest[at + 1..].trim_ascii_start()),
         None => value,
-    }
+    };
+    // git puts its install folder in place of `%(prefix)/`, but keeps the
+    // rest as written when the rest is itself absolute (`//host/share`).
+    value.strip_prefix(b"%(prefix)/").unwrap_or(value)
 }
 pub fn absolute_lexical(path: &Path) -> PathBuf {
     let p = if path.is_absolute() {
@@ -1380,6 +1385,14 @@ mod tests {
                 "[core]\n\texcludesFile = :(optional)//graphicle-test.invalid/s/x\n",
             ),
             (
+                "config",
+                "[core]\n\texcludesFile = %(prefix)///graphicle-test.invalid/s/x\n",
+            ),
+            (
+                "config",
+                "[core]\n\tworktree = :(optional)%(prefix)///graphicle-test.invalid/s\n",
+            ),
+            (
                 "objects/info/alternates",
                 "\"\\134\\134graphicle-test.invalid\\134s\"\n",
             ),
@@ -1536,6 +1549,16 @@ mod tests {
         )
         .unwrap();
         assert!(!git_dir_is_local(&sub));
+        // git ends a `.git` file's value at a NUL byte, so names another
+        // folder than the one the check would read.
+        let nul = tmp.join("nul");
+        fs::create_dir_all(nul.join(".g/objects")).unwrap();
+        fs::create_dir_all(nul.join(".g/refs")).unwrap();
+        fs::write(nul.join(".g/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(nul.join(".git"), "gitdir: .g\n").unwrap();
+        assert!(git_dir_is_local(&nul));
+        fs::write(nul.join(".git"), "gitdir: .g\0x\n").unwrap();
+        assert!(!git_dir_is_local(&nul));
         // A real repository below stops the climb, as it stops git.
         for part in ["objects", "refs"] {
             fs::create_dir_all(sub.join(".git").join(part)).unwrap();
