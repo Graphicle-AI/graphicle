@@ -154,7 +154,13 @@ pub fn git_dir_is_local(root: &Path) -> bool {
             return false;
         }
         if dot_git.is_dir() {
-            if !git_dir_files_are_local(&dot_git) {
+            // git looks at these while it decides whether the folder is a
+            // repository: a link from one to another machine is refused,
+            // not climbed past.
+            let linked_away = ["HEAD", "objects", "refs", "commondir"]
+                .iter()
+                .any(|part| fsutil::link_points_remote(&dot_git.join(part)));
+            if linked_away || !git_dir_files_are_local(&dot_git) {
                 return false;
             }
             // git passes over a `.git` folder that is not a repository and
@@ -186,21 +192,27 @@ fn git_takes_as_repository(dot_git: &Path) -> bool {
     // git accepts a `HEAD` link only when it points into `refs/`.
     let head_path = dot_git.join("HEAD");
     if fs::symlink_metadata(&head_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return fs::read_link(&head_path).is_ok_and(|target| target.starts_with("refs/"))
-            && ["objects", "refs"].iter().all(|part| {
-                let path = dot_git.join(part);
-                !fsutil::link_points_remote(&path) && path.is_dir()
-            });
-    }
-    let Ok(head) = fsutil::read_local(&head_path) else {
-        return false;
-    };
-    let head = String::from_utf8_lossy(&head);
-    let head = head.trim_end();
-    let object_name =
-        (head.len() == 40 || head.len() == 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
-    if !head.starts_with("ref: refs/") && !object_name {
-        return false;
+        // The link's own text, compared as text (`refs` alone or `refs\x`
+        // does not count).
+        let into_refs = fs::read_link(&head_path).is_ok_and(|target| {
+            target
+                .to_str()
+                .is_some_and(|text| text.starts_with("refs/") && !text.contains('\\'))
+        });
+        if !into_refs {
+            return false;
+        }
+    } else {
+        let Ok(head) = fsutil::read_local(&head_path) else {
+            return false;
+        };
+        let head = String::from_utf8_lossy(&head);
+        let head = head.trim_end();
+        let object_name =
+            (head.len() == 40 || head.len() == 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
+        if !head.starts_with("ref: refs/") && !object_name {
+            return false;
+        }
     }
     let common = match fsutil::read_local(&dot_git.join("commondir")) {
         Ok(raw) => {
@@ -363,8 +375,8 @@ fn git_config_is_local(path: &Path) -> bool {
             .args(fsutil::GIT_SAFE_ARGS)
             .args(["config", "--no-includes", "--list", "-z", "--file"])
             .arg(&real)
-            .current_dir(probe)
-            .env("GIT_CEILING_DIRECTORIES", probe.parent().unwrap_or(probe)),
+            .current_dir(&probe)
+            .env("GIT_CEILING_DIRECTORIES", probe.parent().unwrap_or(&probe)),
         Duration::from_secs(10),
     );
     let local = match run {
@@ -423,17 +435,18 @@ fn runs_a_command(key: &[u8], value: &[u8]) -> bool {
 /// An empty folder of this process's own, created with a random name in the
 /// temporary folder (left there, empty, at exit), for running `git config --file` outside
 /// any repository.
-fn git_probe_folder() -> Option<&'static Path> {
-    static FOLDER: LazyLock<Option<tempfile::TempDir>> = LazyLock::new(|| {
-        tempfile::Builder::new()
+fn git_probe_folder() -> Option<PathBuf> {
+    static FOLDER: Mutex<Option<tempfile::TempDir>> = Mutex::new(None);
+    let mut folder = FOLDER.lock().ok()?;
+    // Made again, under a new random name, when a temporary-folder cleaner
+    // has removed it: never re-created under a name others have seen.
+    if !folder.as_ref().is_some_and(|dir| dir.path().is_dir()) {
+        *folder = tempfile::Builder::new()
             .prefix("graphicle-git-probe-")
             .tempdir()
-            .ok()
-    });
-    let folder = FOLDER.as_ref().map(tempfile::TempDir::path)?;
-    // A temporary-folder cleaner may have removed it since.
-    fs::create_dir_all(folder).ok()?;
-    Some(folder)
+            .ok();
+    }
+    folder.as_ref().map(|dir| dir.path().to_path_buf())
 }
 /// A config path value without git's leading path magic, such as
 /// `:(optional)` (git 2.52), which git strips before it reads the path.

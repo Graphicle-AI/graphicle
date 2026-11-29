@@ -2922,10 +2922,11 @@ pub fn has_non_code(batch: &[PathBuf]) -> bool {
 /// Whether a changed path is there, without following a symbolic link that
 /// leads to another machine (GHSA-g6c9-j4vm-mwq4): such a file counts as
 /// removed.
-fn present(p: &Path) -> bool {
-    // Uncached: watch runs outside a scan, where a folder remembered as
-    // plain could since have become a link.
-    crate::fsutil::may_look_at(p) && !crate::fsutil::link_points_remote(p) && p.exists()
+pub(crate) fn present(p: &Path) -> bool {
+    // The link checks are remembered only within one batch or rebuild
+    // (`forget_link_checks` at the start of each), so a folder that has
+    // since become a link is seen.
+    crate::fsutil::may_follow(p) && p.exists()
 }
 pub fn batch_triggers_rebuild(batch: &[PathBuf]) -> bool {
     batch.iter().any(|p| {
@@ -3099,6 +3100,7 @@ pub fn watch(
             let batch = std::mem::take(&mut changed).into_iter().collect::<Vec<_>>();
             let config_event = std::mem::take(&mut config_changed);
             announce(&format!("{} file(s) changed", batch.len()));
+            crate::fsutil::forget_link_checks();
             if config_event || batch_triggers_rebuild(&batch) {
                 // Each rebuild is bounded by GRAPHICLE_REBUILD_TIMEOUT, as
                 // the hook rebuild is (Graphify 0.9.96, #2173).

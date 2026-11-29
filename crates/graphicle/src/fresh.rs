@@ -623,6 +623,15 @@ fn submodules_are_local(folder: &Path) -> bool {
                 Ok(name) => std::ffi::OsString::from(name),
                 Err(_) => return false,
             };
+            // Only a plain relative name is joined: on Windows a listed name
+            // such as `\\host\share\x` would replace the folder.
+            let plain = (!cfg!(windows) || !name.to_string_lossy().contains(['\\', ':']))
+                && Path::new(&name)
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)));
+            if !plain {
+                return false;
+            }
             let submodule = folder.join(name);
             !graphicle::path_guard::link_points_remote(&submodule)
                 && graphicle::path_guard::git_dir_is_local(&submodule)

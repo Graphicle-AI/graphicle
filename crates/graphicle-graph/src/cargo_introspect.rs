@@ -5,7 +5,7 @@
 use crate::Result;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub fn load_toml(path: &Path) -> Result<toml::Value> {
     // A link to another machine is refused, not followed (GHSA-g6c9-j4vm-mwq4).
@@ -71,13 +71,27 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
         require_literal_separator: true,
         require_literal_leading_dot: false,
     };
-    let parts = pattern
-        .split('/')
+    // Both separators split, as `glob` split them on Windows; a part that
+    // would leave the folder (a drive, a UNC or device spelling) matches
+    // nothing; repeated `**` count once.
+    let mut parts = pattern
+        .split(|c| c == '/' || (cfg!(windows) && c == '\\'))
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>();
+    parts.dedup_by(|a, b| *a == "**" && *b == "**");
+    if parts.iter().any(|part| {
+        (cfg!(windows) && part.contains(':'))
+            || !Path::new(part)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir | Component::ParentDir))
+    }) {
+        return Ok(Vec::new());
+    }
     let mut current = vec![root.to_path_buf()];
     for (index, part) in parts.iter().enumerate() {
         let last = index + 1 == parts.len();
+        current.sort();
+        current.dedup();
         let mut next = Vec::new();
         let wildcard = part.contains(['*', '?', '[']);
         let matcher = if wildcard {

@@ -180,6 +180,13 @@ pub fn entry_points_remote(entry: &std::fs::DirEntry) -> bool {
     entry.file_type().is_ok_and(|kind| kind.is_symlink()) && link_points_remote(&entry.path())
 }
 
+/// Forget the folders every thread has found free of links to another
+/// machine ([`may_follow`]), for work outside a scan that must see links
+/// made since (each watch batch and rebuild).
+pub fn forget_link_checks() {
+    SCAN_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Bumped whenever a scan of a new root begins or the last scan of a root
 /// ends, so the folders each thread has
 /// found free of links to another machine ([`may_follow`]) are checked again.
