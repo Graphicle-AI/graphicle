@@ -55,8 +55,10 @@ pub fn remote_spelling(bytes: &[u8]) -> bool {
             .is_some_and(|at| rest.get(at + 1).copied().is_some_and(sep));
     // Windows normalises a `\\.\` path, and the NT prefix is passed on as it
     // is, so `..` there can climb out of the drive (`\\.\C:\..\UNC\host`).
-    // A verbatim `\\?\C:\..` is not normalised and stays on the drive.
-    let climbs = (nt || bytes[2] == b'.') && rest.split(|b| sep(*b)).any(|part| part == b"..");
+    // Only the exact bytes `\\?\` make a verbatim path, which is not
+    // normalised and stays on the drive; `//?/` is normalised like `\\.\`.
+    let verbatim = !nt && &bytes[..4] == br"\\?\";
+    let climbs = !verbatim && rest.split(|b| sep(*b)).any(|part| part == b"..");
     !(drive || volume) || climbs
 }
 
@@ -75,7 +77,11 @@ impl Drop for ScanScope {
             if let Some(index) = scans.iter().position(|r| *r == root) {
                 scans.swap_remove(index);
             }
-            SCAN_GENERATION.fetch_add(1, Ordering::Relaxed);
+            // Only when the last scan of this root ends: an extractor's own
+            // scan of a file inside a running scan changes nothing.
+            if !scans.contains(&root) {
+                SCAN_GENERATION.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -86,11 +92,13 @@ impl Drop for ScanScope {
 #[must_use = "the scan ends when the scope is dropped"]
 pub fn begin_scan(root: &Path) -> ScanScope {
     let root = crate::detect_ignore::absolute_lexical(root);
-    SCANS
+    let mut scans = SCANS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(root.clone());
-    SCAN_GENERATION.fetch_add(1, Ordering::Relaxed);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !scans.contains(&root) {
+        SCAN_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+    scans.push(root.clone());
     ScanScope(Some(root))
 }
 
@@ -132,6 +140,10 @@ pub fn lexically_within(root: &Path, path: &Path) -> bool {
         }
     };
     let (root, path) = (text(root), text(path));
+    // On Unix, the root folder `/` holds every path but the `//` spelling.
+    if cfg!(unix) && root == "/" {
+        return path.starts_with('/') && !path.starts_with("//");
+    }
     let root = root.trim_end_matches(['/', '\\']);
     if root.is_empty() {
         return false;
@@ -168,7 +180,8 @@ pub fn entry_points_remote(entry: &std::fs::DirEntry) -> bool {
     entry.file_type().is_ok_and(|kind| kind.is_symlink()) && link_points_remote(&entry.path())
 }
 
-/// Bumped whenever a scan begins or ends, so the folders each thread has
+/// Bumped whenever a scan of a new root begins or the last scan of a root
+/// ends, so the folders each thread has
 /// found free of links to another machine ([`may_follow`]) are checked again.
 static SCAN_GENERATION: AtomicU64 = AtomicU64::new(0);
 thread_local! {
@@ -360,6 +373,7 @@ pub fn resolve_missing(path: &Path) -> io::Result<PathBuf> {
         return Err(refused());
     }
     let share = share_of(&absolute);
+    EXPANSIONS.with(|count| count.set(0));
     resolve_inner(&absolute, &mut HashSet::new(), share.as_deref()).map(unverbatim)
 }
 
@@ -373,6 +387,7 @@ pub fn resolve_missing_from(base: &Path, tail: &Path) -> io::Result<PathBuf> {
         return Err(refused());
     }
     let share = share_of(&joined);
+    EXPANSIONS.with(|count| count.set(0));
     resolve_components(
         base.to_path_buf(),
         tail,
@@ -407,6 +422,14 @@ fn resolve_inner(
     resolve_components(PathBuf::new(), &absolute, active, share)
 }
 
+/// Links followed while resolving one path. A chain such as `s1 -> s0/s0`,
+/// `s2 -> s1/s1`, ... doubles the work at each step without a loop or a deep
+/// chain, so the total is capped as well as the depth.
+const MAX_EXPANSIONS: u32 = 4096;
+thread_local! {
+    static EXPANSIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// `share`: the share the path being resolved is on, when it is on another
 /// machine (one the user named): a link may lead elsewhere on that share and
 /// nowhere else; a link from a local path to another machine is refused
@@ -428,7 +451,14 @@ fn resolve_components(
                 result.push(name);
                 if std::fs::symlink_metadata(&result).is_ok_and(|m| m.file_type().is_symlink()) {
                     let link = result.clone();
-                    if active.len() >= 64 || !active.insert(link.clone()) {
+                    let expansions = EXPANSIONS.with(|count| {
+                        count.set(count.get() + 1);
+                        count.get()
+                    });
+                    if expansions > MAX_EXPANSIONS
+                        || active.len() >= 64
+                        || !active.insert(link.clone())
+                    {
                         return Err(io::Error::other("Symlink loop"));
                     }
                     let target = std::fs::read_link(&result)?;
@@ -601,6 +631,54 @@ mod resolve_tests {
             assert!(may_look_at(Path::new("//server/share/repo/a.md")));
             assert!(!may_look_at(Path::new("//server/share/other/a.md")));
             assert!(!may_look_at(Path::new("//elsewhere/share/a.md")));
+        }
+    }
+
+    /// Review round 3: only the exact bytes `\\?\` make a verbatim path; a
+    /// root of `/` holds every local path; a chain of links that doubles at
+    /// each step stops; and a folder found plain is checked again when a
+    /// new scan begins.
+    #[test]
+    fn verbatim_spelling_root_folder_link_chains_and_scan_generations() {
+        for remote in ["//?/C:/../UNC/host/share", r"\\?/C:\..\UNC\host\share"] {
+            assert!(is_unc_like(Path::new(remote)), "{remote}");
+        }
+        assert!(!is_unc_like(Path::new(r"\\?\C:\repo\..\a.rs")));
+        assert!(!is_unc_like(Path::new("//?/C:/repo/a.rs")));
+        #[cfg(unix)]
+        {
+            assert!(lexically_within(Path::new("/"), Path::new("/app/lib.sh")));
+            assert!(lexically_within(Path::new("/"), Path::new("/")));
+            assert!(!lexically_within(Path::new("/"), Path::new("//host/share")));
+
+            let dir = tempfile::tempdir().unwrap();
+            let root = resolve_missing(dir.path()).unwrap();
+            std::os::unix::fs::symlink(".", root.join("s0")).unwrap();
+            for step in 1..=24 {
+                let prior = format!("s{}", step - 1);
+                std::os::unix::fs::symlink(
+                    format!("{prior}/{prior}"),
+                    root.join(format!("s{step}")),
+                )
+                .unwrap();
+            }
+            let started = std::time::Instant::now();
+            assert!(resolve_missing(&root.join("s24/x")).is_err());
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+
+            let folder = root.join("a");
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("f.txt"), "x").unwrap();
+            {
+                let _scan = begin_scan(&root);
+                assert!(may_follow(&folder.join("f.txt")));
+            }
+            std::fs::rename(&folder, root.join("real")).unwrap();
+            std::os::unix::fs::symlink(format!("/{}", root.join("real").display()), &folder)
+                .unwrap();
+            let _scan = begin_scan(&root);
+            assert!(!may_follow(&folder.join("f.txt")));
+            assert!(!crate::inputs::is_file(&folder.join("f.txt")));
         }
     }
 

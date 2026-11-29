@@ -215,10 +215,7 @@ fn git_dir_files_are_local(gd: &Path) -> bool {
     if fsutil::link_points_remote(&common) {
         return false;
     }
-    let Some(alternates) = text(common.join("objects/info/alternates")) else {
-        return false;
-    };
-    if alternates.lines().any(remote) {
+    if !alternates_are_local(&common.join("objects"), 0, &text, &remote) {
         return false;
     }
     [
@@ -228,6 +225,36 @@ fn git_dir_files_are_local(gd: &Path) -> bool {
     ]
     .iter()
     .all(|path| git_config_is_local(path))
+}
+/// Whether the alternate object folders git reads from `objects` stay
+/// local: each line of `info/alternates`, taken relative to `objects` as git
+/// takes it, may not name another machine or pass through a link to one, and
+/// the alternates of each alternate are checked in turn, to the depth git
+/// follows (5).
+fn alternates_are_local(
+    objects: &Path,
+    depth: usize,
+    text: &dyn Fn(PathBuf) -> Option<String>,
+    remote: &dyn Fn(&str) -> bool,
+) -> bool {
+    if depth > 5 {
+        return true;
+    }
+    let Some(alternates) = text(objects.join("info/alternates")) else {
+        return false;
+    };
+    alternates.lines().all(|line| {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() || line.starts_with('#') {
+            return true;
+        }
+        if remote(line) {
+            return false;
+        }
+        let alternate = objects.join(line.trim());
+        !fsutil::link_points_remote(&alternate)
+            && alternates_are_local(&alternate, depth + 1, text, remote)
+    })
 }
 /// Whether a git config file keeps git local: no `include.*` or
 /// `includeIf.*` key and no value naming another machine. git itself reads
@@ -379,7 +406,8 @@ pub fn git_tracked_path_keys(root: &Path) -> (HashSet<String>, HashSet<String>) 
         #[cfg(not(unix))]
         let name = std::ffi::OsString::from(String::from_utf8_lossy(raw).into_owned());
         let path = absolute_lexical(&vcs.join(name));
-        if !path.starts_with(&root) || !path.is_file() {
+        // A tracked symbolic link to another machine is not followed.
+        if !path.starts_with(&root) || !fsutil::may_follow(&path) || !path.is_file() {
             continue;
         }
         files.insert(path_identity(&path));
@@ -1217,6 +1245,64 @@ mod tests {
         fs::write(git.join("config"), lfs).unwrap();
         assert!(git_dir_is_local(&plain));
         fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
+    }
+
+    /// Alternates are taken relative to `objects`, as git takes them, and the
+    /// alternates of an alternate are checked too; a tracked link to another
+    /// machine is not followed when git lists the tracked files.
+    #[test]
+    fn chained_alternates_and_tracked_links_stay_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let plain = tmp.join("plain");
+        let git = plain.join(".git");
+        fs::create_dir_all(git.join("objects/info")).unwrap();
+        fs::create_dir_all(plain.join("alt1/info")).unwrap();
+        fs::write(git.join("objects/info/alternates"), "# note\n../../alt1\n").unwrap();
+        assert!(git_dir_is_local(&plain));
+        fs::write(
+            plain.join("alt1/info/alternates"),
+            "//graphicle-test.invalid/s/objects\n",
+        )
+        .unwrap();
+        assert!(!git_dir_is_local(&plain));
+        fs::remove_file(plain.join("alt1/info/alternates")).unwrap();
+        #[cfg(unix)]
+        {
+            fs::remove_dir_all(plain.join("alt1")).unwrap();
+            std::os::unix::fs::symlink(format!("/{}", tmp.display()), plain.join("alt1")).unwrap();
+            assert!(!git_dir_is_local(&plain));
+            fs::remove_file(plain.join("alt1")).unwrap();
+        }
+        fs::remove_file(git.join("objects/info/alternates")).unwrap();
+
+        #[cfg(unix)]
+        {
+            let repo = tmp.join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let ok = Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success();
+                assert!(ok, "git {args:?}");
+            };
+            git(&["init", "-q"]);
+            fs::write(repo.join("plain.txt"), "x").unwrap();
+            fs::write(tmp.join("target.txt"), "x").unwrap();
+            std::os::unix::fs::symlink(format!("/{}", tmp.join("target.txt").display()), repo.join("leak"))
+                .unwrap();
+            git(&["add", "plain.txt", "leak"]);
+            git(&["commit", "-qm", "x"]);
+            let (files, _) = git_tracked_path_keys(&repo);
+            assert!(files.contains(&path_identity(&repo.join("plain.txt"))));
+            assert!(!files.contains(&path_identity(&repo.join("leak"))));
+        }
     }
 
     /// git passes over a `.git` folder that is not a repository and climbs

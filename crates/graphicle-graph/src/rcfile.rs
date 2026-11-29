@@ -238,7 +238,8 @@ fn utf8_error(bytes: &[u8], error: std::str::Utf8Error) -> String {
 /// A malformed line is an error naming the line.
 pub fn load_rc_file(root: &Path) -> Result<RcConfig> {
     let rc_path = root.join(RC_FILENAME);
-    if !rc_path.is_file() {
+    // A link to another machine is not followed (GHSA-g6c9-j4vm-mwq4).
+    if fsutil::link_points_remote(&rc_path) || !rc_path.is_file() {
         return Ok(RcConfig::default());
     }
     let shown_path = fsutil::path_string(&rc_path);

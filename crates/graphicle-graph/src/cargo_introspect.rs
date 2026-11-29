@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub fn load_toml(path: &Path) -> Result<toml::Value> {
-    let bytes =
-        std::fs::read(path).map_err(|error| format!("OSError: {}: {error}", path.display()))?;
+    // A link to another machine is refused, not followed (GHSA-g6c9-j4vm-mwq4).
+    let bytes = crate::fsutil::read_local(path)
+        .map_err(|error| format!("OSError: {}: {error}", path.display()))?;
     let text =
         std::str::from_utf8(&bytes).map_err(|error| format!("UnicodeDecodeError: {error}"))?;
     toml::from_str(text)
@@ -66,12 +67,18 @@ pub fn member_manifest_paths(root: &Path, data: &toml::Value) -> Result<Vec<Path
         matches.sort();
         for member in matches {
             let manifest = member.join("Cargo.toml");
-            if manifest.is_file() && !paths.contains(&manifest) {
+            if local_file(&manifest) && !paths.contains(&manifest) {
                 paths.push(manifest);
             }
         }
     }
     Ok(paths)
+}
+
+/// Whether `path` is a file reached without a symbolic link to another
+/// machine (GHSA-g6c9-j4vm-mwq4).
+pub fn local_file(path: &Path) -> bool {
+    !crate::fsutil::link_points_remote(path) && path.is_file()
 }
 
 /// Bounded-depth search for a `Cargo.toml` below *root* (0.9.66, #3678),
@@ -123,7 +130,7 @@ pub fn introspect_cargo(root: &Path) -> Result<Value> {
         .map_err(|error| format!("OSError: {}: {error}", root.display()))?;
     let mut root_manifest = root.join("Cargo.toml");
     // #3678: discover a manifest below the scan root when none sits at it.
-    if !root_manifest.is_file()
+    if !local_file(&root_manifest)
         && let Some(discovered) = discover_root_manifest(&root)
     {
         root_manifest = discovered;

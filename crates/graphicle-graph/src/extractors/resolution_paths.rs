@@ -57,9 +57,14 @@ fn resolve_key(key: &Path) -> io::Result<PathBuf> {
     };
     // Stop when the parent is not shorter: on Windows a UNC share
     // (`\\server\share`) yields `Prefix, RootDir` and is its own parent.
-    // On Unix a parent is always shorter.
+    // On Unix a parent is always shorter. Stop at a root too (`Prefix,
+    // RootDir`): a bare prefix such as `\\?\Volume{...}`, with no folder
+    // separator, is refused as a device during a scan.
     let resolved = match parent {
-        Some((parent, tail)) if parent.as_os_str().len() < key.as_os_str().len() => {
+        Some((parent, tail))
+            if !matches!(tail, std::path::Component::RootDir)
+                && parent.as_os_str().len() < key.as_os_str().len() =>
+        {
             let base = resolve_key(&parent)?;
             fsutil::resolve_missing_from(&base, Path::new(tail.as_os_str()))?
         }

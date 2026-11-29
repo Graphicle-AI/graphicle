@@ -611,9 +611,11 @@ struct GitState {
 /// git is missing, fails or takes longer than five seconds: the check then
 /// scans.
 fn git_state(folder: &Path, store: &Path) -> Option<GitState> {
+    // `symlink_metadata`, not `exists`: a `.git` link is not followed before
+    // `git` checks where it leads (GHSA-g6c9-j4vm-mwq4).
     let root = folder
         .ancestors()
-        .find(|ancestor| ancestor.join(".git").exists())?;
+        .find(|ancestor| ancestor.join(".git").symlink_metadata().is_ok())?;
     let prefix = folder
         .strip_prefix(root)
         .ok()?

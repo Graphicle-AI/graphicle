@@ -2182,13 +2182,13 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
         let mut wanted = vec![];
         for raw in changed {
             let cs = changed_candidates(raw, &resolved(Path::new(".")), &watch_root);
-            if let Some(p) = cs.iter().find(|p| p.exists() && code_set.contains(*p)) {
+            if let Some(p) = cs.iter().find(|p| present(p) && code_set.contains(*p)) {
                 if !wanted.contains(p) && !semantic_docs.contains(p) {
                     wanted.push(p.clone());
                 }
                 continue;
             }
-            if cs.iter().any(|p| p.exists() && p.starts_with(&watch_root)) {
+            if cs.iter().any(|p| present(p) && p.starts_with(&watch_root)) {
                 continue;
             }
             if let Some(p) = cs.iter().find(|p| p.starts_with(&watch_root)) {
@@ -2919,16 +2919,22 @@ pub fn has_non_code(batch: &[PathBuf]) -> bool {
         .iter()
         .any(|p| !crate::detect_types::contains("CODE_EXTENSIONS", &watched_suffix(p)))
 }
+/// Whether a changed path is there, without following a symbolic link that
+/// leads to another machine (GHSA-g6c9-j4vm-mwq4): such a file counts as
+/// removed.
+fn present(p: &Path) -> bool {
+    crate::fsutil::may_follow(p) && p.exists()
+}
 pub fn batch_triggers_rebuild(batch: &[PathBuf]) -> bool {
     batch.iter().any(|p| {
-        !p.exists() || crate::detect_types::contains("CODE_EXTENSIONS", &watched_suffix(p))
+        !present(p) || crate::detect_types::contains("CODE_EXTENSIONS", &watched_suffix(p))
     })
 }
 pub fn batch_needs_llm_flag(batch: &[PathBuf]) -> bool {
     has_non_code(
         &batch
             .iter()
-            .filter(|p| p.exists())
+            .filter(|p| present(p))
             .cloned()
             .collect::<Vec<_>>(),
     )
@@ -3025,6 +3031,10 @@ pub fn watch(
     // changes; a change rebuilds and flags semantic re-extraction (0.9.87).
     let rc_path = root.join(crate::rcfile::RC_FILENAME);
     let rc_state = |path: &Path| {
+        // A link to another machine is not followed (GHSA-g6c9-j4vm-mwq4).
+        if crate::fsutil::link_points_remote(path) {
+            return None;
+        }
         fs::metadata(path).ok().map(|m| {
             let ns = m
                 .modified()
