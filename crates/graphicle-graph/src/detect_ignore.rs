@@ -148,7 +148,15 @@ pub fn git_dir_is_local(root: &Path) -> bool {
             return false;
         }
         if dot_git.is_dir() {
-            return git_dir_files_are_local(&dot_git);
+            if !git_dir_files_are_local(&dot_git) {
+                return false;
+            }
+            // git passes over a `.git` folder that is not a repository and
+            // keeps climbing, so the folders above are checked too.
+            if is_valid_git_marker(&dot_git) {
+                return true;
+            }
+            continue;
         }
         if dot_git.is_file() {
             return git_file_is_local(folder, &dot_git);
@@ -266,6 +274,7 @@ fn git_config_is_local(path: &Path) -> bool {
                 let key = key.to_ascii_lowercase();
                 !key.starts_with(b"include.")
                     && !key.starts_with(b"includeif.")
+                    && !runs_a_command(&key, value.trim_ascii())
                     && !fsutil::remote_spelling(without_path_magic(value.trim_ascii()))
             }),
         // git cannot read it: do not run git on it.
@@ -278,6 +287,32 @@ fn git_config_is_local(path: &Path) -> bool {
         seen.insert(key, local);
     }
     local
+}
+/// Whether a config key (lowercased) names a command that the git commands
+/// Graphicle runs (`status`, `ls-files`, `rev-parse`, `config`) may start: a
+/// filter driver, which `git status` runs on changed files. Settings those
+/// commands never use, such as `core.sshCommand`, stay allowed so ordinary
+/// checkouts keep git. Git LFS's
+/// own filter lines, as `git lfs install` writes them, are allowed.
+fn runs_a_command(key: &[u8], value: &[u8]) -> bool {
+    let Ok(key) = std::str::from_utf8(key) else {
+        return true;
+    };
+    if let Some(rest) = key.strip_prefix("filter.") {
+        let lfs = match rest {
+            "lfs.clean" => &b"git-lfs clean -- %f"[..],
+            "lfs.smudge" => b"git-lfs smudge -- %f",
+            "lfs.process" => b"git-lfs filter-process",
+            _ => b"",
+        };
+        let command = [".clean", ".smudge", ".process"]
+            .iter()
+            .any(|end| rest.ends_with(end));
+        return command && value != lfs;
+    }
+    // `core.fsmonitor` is turned off on every spawn (`GIT_SAFE_ARGS`), so a
+    // checkout that sets it keeps git.
+    false
 }
 /// A config path value without git's leading path magic, such as
 /// `:(optional)` (git 2.52), which git strips before it reads the path.
@@ -1168,6 +1203,43 @@ mod tests {
             }
         }
         assert!(git_dir_is_local(&plain));
+
+        // A shipped config that names a command git could run.
+        for text in [
+            "[filter \"x\"]\n\tclean = cmd /c dir \\\\h\\s\n",
+            "[filter \"x\"]\n\tprocess = sh -c true\n",
+            "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f && x\n",
+        ] {
+            fs::write(git.join("config"), text).unwrap();
+            assert!(!git_dir_is_local(&plain), "{text}");
+        }
+        let lfs = "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\tprocess = git-lfs filter-process\n\trequired = true\n";
+        fs::write(git.join("config"), lfs).unwrap();
+        assert!(git_dir_is_local(&plain));
+        fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
+    }
+
+    /// git passes over a `.git` folder that is not a repository and climbs
+    /// on, so the check must climb too: a parent whose `.git` file points to
+    /// another machine stops git there.
+    #[test]
+    fn a_folder_that_is_not_a_repository_does_not_stop_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let sub = tmp.join("p/sub");
+        fs::create_dir_all(sub.join(".git")).unwrap();
+        fs::write(
+            tmp.join("p/.git"),
+            "gitdir: \\\\graphicle-test.invalid\\share\\g\n",
+        )
+        .unwrap();
+        assert!(!git_dir_is_local(&sub));
+        // A real repository below stops the climb, as it stops git.
+        for part in ["objects", "refs"] {
+            fs::create_dir_all(sub.join(".git").join(part)).unwrap();
+        }
+        fs::write(sub.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(git_dir_is_local(&sub));
     }
 }
 
