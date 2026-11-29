@@ -1844,6 +1844,8 @@ fn stamp_manifest(
     )
 }
 fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildResult> {
+    // Links made since the last batch or rebuild are seen ([`present`]).
+    crate::fsutil::forget_link_checks();
     let watch_root = resolved(path);
     let project_root = if path.is_absolute() {
         watch_root.clone()
@@ -2923,17 +2925,21 @@ pub fn has_non_code(batch: &[PathBuf]) -> bool {
 /// leads to another machine (GHSA-g6c9-j4vm-mwq4): such a file counts as
 /// removed.
 pub(crate) fn present(p: &Path) -> bool {
-    // The link checks are remembered only within one batch or rebuild
-    // (`forget_link_checks` at the start of each), so a folder that has
+    // The link checks are remembered only within one batch or rebuild: each
+    // caller forgets them first (`forget_link_checks`), so a folder that has
     // since become a link is seen.
     crate::fsutil::may_follow(p) && p.exists()
 }
+/// Whether `p` has a code file's extension.
+pub(crate) fn is_code(p: &Path) -> bool {
+    crate::detect_types::contains("CODE_EXTENSIONS", &watched_suffix(p))
+}
 pub fn batch_triggers_rebuild(batch: &[PathBuf]) -> bool {
-    batch.iter().any(|p| {
-        !present(p) || crate::detect_types::contains("CODE_EXTENSIONS", &watched_suffix(p))
-    })
+    crate::fsutil::forget_link_checks();
+    batch.iter().any(|p| !present(p) || is_code(p))
 }
 pub fn batch_needs_llm_flag(batch: &[PathBuf]) -> bool {
+    crate::fsutil::forget_link_checks();
     has_non_code(
         &batch
             .iter()
@@ -3100,7 +3106,6 @@ pub fn watch(
             let batch = std::mem::take(&mut changed).into_iter().collect::<Vec<_>>();
             let config_event = std::mem::take(&mut config_changed);
             announce(&format!("{} file(s) changed", batch.len()));
-            crate::fsutil::forget_link_checks();
             if config_event || batch_triggers_rebuild(&batch) {
                 // Each rebuild is bounded by GRAPHICLE_REBUILD_TIMEOUT, as
                 // the hook rebuild is (Graphify 0.9.96, #2173).

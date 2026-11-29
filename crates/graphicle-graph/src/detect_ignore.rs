@@ -147,20 +147,20 @@ pub fn find_vcs_root(start: &Path) -> Option<PathBuf> {
 /// would then authenticate to the host it names. A repository whose `.git`
 /// points there is read without git, as one with no git at all.
 pub fn git_dir_is_local(root: &Path) -> bool {
-    let root = absolute_lexical(root);
+    // The folders git climbs through after `git -C root`: its working folder
+    // with links resolved, not the path as spelled.
+    let Ok(root) = fsutil::resolve_missing(root) else {
+        return false;
+    };
     for folder in root.ancestors() {
         let dot_git = folder.join(".git");
         if fsutil::link_points_remote(&dot_git) {
             return false;
         }
         if dot_git.is_dir() {
-            // git looks at these while it decides whether the folder is a
-            // repository: a link from one to another machine is refused,
-            // not climbed past.
-            let linked_away = ["HEAD", "objects", "refs", "commondir"]
-                .iter()
-                .any(|part| fsutil::link_points_remote(&dot_git.join(part)));
-            if linked_away || !git_dir_files_are_local(&dot_git) {
+            // Links from the parts git looks at to another machine are
+            // refused here, not climbed past.
+            if !git_dir_files_are_local(&dot_git) {
                 return false;
             }
             // git passes over a `.git` folder that is not a repository and
@@ -207,9 +207,11 @@ fn git_takes_as_repository(dot_git: &Path) -> bool {
             return false;
         };
         let head = String::from_utf8_lossy(&head);
-        let head = head.trim_end();
+        // git takes an object name only when the line ends right after it
+        // (no space or `\r`).
+        let name = head.split(['\n', '\0']).next().unwrap_or_default();
         let object_name =
-            (head.len() == 40 || head.len() == 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
+            (name.len() == 40 || name.len() == 64) && name.bytes().all(|b| b.is_ascii_hexdigit());
         if !head.starts_with("ref: refs/") && !object_name {
             return false;
         }
@@ -258,11 +260,21 @@ fn git_file_is_local(root: &Path, dot_git: &Path) -> bool {
     !fsutil::link_points_remote(&gd) && git_dir_files_are_local(&gd)
 }
 /// Whether the files git reads from the git directory `gd` keep it local:
-/// no `commondir` or `objects/info/alternates` naming another machine, and no
-/// config (here or in the common directory) that includes another file or
-/// holds a value naming another machine. git follows all of them, and an
-/// archive or vendored checkout can ship any of them.
+/// none of the parts git opens first (`HEAD`, `objects`, `refs`, `index`,
+/// `packed-refs`, here or in the common directory) is a link to another
+/// machine, no `commondir` or `objects/info/alternates` names another
+/// machine, and no config (here or in the common directory) includes another
+/// file or holds a value naming another machine. git follows all of them, and
+/// an archive or vendored checkout can ship any of them.
 fn git_dir_files_are_local(gd: &Path) -> bool {
+    let linked_away = |dir: &Path| {
+        ["HEAD", "objects", "refs", "commondir", "index", "packed-refs"]
+            .iter()
+            .any(|part| fsutil::link_points_remote(&dir.join(part)))
+    };
+    if linked_away(gd) {
+        return false;
+    }
     // `None`: the file, or a link on the way to it, is on another machine.
     let text = |path: PathBuf| match fsutil::read_local(&path) {
         Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
@@ -286,7 +298,7 @@ fn git_dir_files_are_local(gd: &Path) -> bool {
         raw if Path::new(raw).is_absolute() => PathBuf::from(raw),
         raw => gd.join(raw),
     };
-    if fsutil::link_points_remote(&common) {
+    if fsutil::link_points_remote(&common) || linked_away(&common) {
         return false;
     }
     let mut seen = HashSet::new();
@@ -436,17 +448,45 @@ fn runs_a_command(key: &[u8], value: &[u8]) -> bool {
 /// temporary folder (left there, empty, at exit), for running `git config --file` outside
 /// any repository.
 fn git_probe_folder() -> Option<PathBuf> {
-    static FOLDER: Mutex<Option<tempfile::TempDir>> = Mutex::new(None);
+    static FOLDER: Mutex<Option<(tempfile::TempDir, Option<(u64, u64)>)>> = Mutex::new(None);
     let mut folder = FOLDER.lock().ok()?;
     // Made again, under a new random name, when a temporary-folder cleaner
-    // has removed it: never re-created under a name others have seen.
-    if !folder.as_ref().is_some_and(|dir| dir.path().is_dir()) {
+    // has removed it: never re-created under a name others have seen, and
+    // never a folder or link someone else has since put under that name.
+    let same = folder
+        .as_ref()
+        .is_some_and(|(dir, made)| folder_identity(dir.path()).is_some_and(|now| now == *made));
+    if !same {
+        // What now has the old name may belong to someone else: it is left
+        // alone, not removed.
+        if let Some((old, _)) = folder.take() {
+            std::mem::forget(old);
+        }
         *folder = tempfile::Builder::new()
             .prefix("graphicle-git-probe-")
             .tempdir()
-            .ok();
+            .ok()
+            .and_then(|dir| folder_identity(dir.path()).map(|made| (dir, made)));
     }
-    folder.as_ref().map(|dir| dir.path().to_path_buf())
+    folder.as_ref().map(|(dir, _)| dir.path().to_path_buf())
+}
+/// `Some` when `path` is a folder itself (not a link to one), with its device
+/// and inode number on Unix, which tell one folder from another made later
+/// under the same name.
+fn folder_identity(path: &Path) -> Option<Option<(u64, u64)>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(Some((meta.dev(), meta.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(None)
+    }
 }
 /// A config path value without git's leading path magic, such as
 /// `:(optional)` (git 2.52), which git strips before it reads the path.
@@ -1481,6 +1521,96 @@ mod tests {
         }
         fs::write(sub.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         assert!(git_dir_is_local(&sub));
+        // git does not take an object name followed by a space or `\r`, and
+        // climbs on.
+        for head in [
+            "0000000000000000000000000000000000000000 \n",
+            "0000000000000000000000000000000000000000\r\n",
+        ] {
+            fs::write(sub.join(".git/HEAD"), head).unwrap();
+            assert!(!git_dir_is_local(&sub), "{head:?}");
+        }
+        fs::write(
+            sub.join(".git/HEAD"),
+            "0000000000000000000000000000000000000000\n",
+        )
+        .unwrap();
+        assert!(git_dir_is_local(&sub));
+    }
+
+    /// A link to another machine among the parts git opens first, in the
+    /// git directory or in the common directory it names, is refused, not
+    /// climbed past.
+    #[cfg(unix)]
+    #[test]
+    fn links_inside_the_git_directory_and_common_directory_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let away = tmp.join("away");
+        fs::create_dir_all(&away).unwrap();
+        let remote = format!("/{}", away.display());
+        for part in ["HEAD", "refs", "objects", "index", "packed-refs"] {
+            let repo = tmp.join(format!("direct-{part}"));
+            let git = repo.join(".git");
+            fs::create_dir_all(&git).unwrap();
+            for made in ["objects", "refs"] {
+                if made != part {
+                    fs::create_dir_all(git.join(made)).unwrap();
+                }
+            }
+            if part != "HEAD" {
+                fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            }
+            std::os::unix::fs::symlink(&remote, git.join(part)).unwrap();
+            assert!(!git_dir_is_local(&repo), "{part}");
+        }
+        for part in ["refs", "objects"] {
+            let repo = tmp.join(format!("common-{part}"));
+            let git = repo.join(".git");
+            for made in ["objects", "refs", "common"] {
+                fs::create_dir_all(git.join(made)).unwrap();
+            }
+            fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            fs::write(git.join("commondir"), "common\n").unwrap();
+            let other = if part == "refs" { "objects" } else { "refs" };
+            fs::create_dir_all(git.join("common").join(other)).unwrap();
+            std::os::unix::fs::symlink(&remote, git.join("common").join(part)).unwrap();
+            assert!(!git_dir_is_local(&repo), "common {part}");
+        }
+        // The same through a `.git` file.
+        let repo = tmp.join("file");
+        fs::create_dir_all(repo.join(".g/objects")).unwrap();
+        fs::write(repo.join(".git"), "gitdir: .g\n").unwrap();
+        std::os::unix::fs::symlink(&remote, repo.join(".g/HEAD")).unwrap();
+        assert!(!git_dir_is_local(&repo));
+    }
+
+    /// The folder git's config check runs from is told apart from a link or
+    /// a folder made later under the same name, so it is made again under a
+    /// new name rather than reused.
+    #[test]
+    fn the_probe_folder_is_told_apart_from_a_replacement() {
+        let probe = git_probe_folder().unwrap();
+        assert!(probe.is_dir());
+        assert_eq!(git_probe_folder().unwrap(), probe);
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let folder = tmp.join("f");
+        fs::create_dir(&folder).unwrap();
+        let made = folder_identity(&folder).unwrap();
+        #[cfg(unix)]
+        {
+            // The first folder still exists elsewhere, so the new one is
+            // another inode.
+            let old = tmp.join("old");
+            fs::rename(&folder, &old).unwrap();
+            fs::create_dir(&folder).unwrap();
+            assert_ne!(folder_identity(&folder), Some(made));
+            fs::remove_dir(&folder).unwrap();
+            std::os::unix::fs::symlink(&old, &folder).unwrap();
+            assert_eq!(folder_identity(&folder), None);
+        }
+        let _ = made;
     }
 }
 

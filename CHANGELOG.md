@@ -37,7 +37,8 @@ extraction cache is kept per version).
   - a shell script's paths must also stay inside the folder being
     indexed, so a script's link to a file outside it is no longer made;
   - git is not run in a checkout whose git files (`.git` file or folder,
-    `commondir`, alternates, config) lead it to another machine, include
+    `commondir`, alternates, config, submodules) lead it to another
+    machine, include
     other config files or define a filter command (Git LFS's own filter
     is allowed), looking past a `.git` folder that is not a repository as
     git does; such a checkout is indexed without git,

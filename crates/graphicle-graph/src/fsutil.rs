@@ -188,7 +188,7 @@ pub fn forget_link_checks() {
 }
 
 /// Bumped whenever a scan of a new root begins or the last scan of a root
-/// ends, so the folders each thread has
+/// ends, and by [`forget_link_checks`], so the folders each thread has
 /// found free of links to another machine ([`may_follow`]) are checked again.
 static SCAN_GENERATION: AtomicU64 = AtomicU64::new(0);
 thread_local! {
@@ -200,8 +200,8 @@ thread_local! {
 /// scan root that `path` lies in, every part below the root is checked; the
 /// root and the folders above it are the user's choice. A path in no scan
 /// root is checked whole. Each part already found plain is remembered by the
-/// thread until a scan begins or ends, so repeated checks under the same
-/// folders read nothing.
+/// thread until a scan begins or ends or [`forget_link_checks`] runs, so
+/// repeated checks under the same folders read nothing.
 pub fn may_follow(path: &Path) -> bool {
     if !may_look_at(path) {
         return false;
@@ -686,6 +686,24 @@ mod resolve_tests {
             let _scan = begin_scan(&root);
             assert!(!may_follow(&folder.join("f.txt")));
             assert!(!crate::inputs::is_file(&folder.join("f.txt")));
+        }
+    }
+
+    #[test]
+    fn forgotten_link_checks_see_a_folder_made_into_a_link() {
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = resolve_missing(dir.path()).unwrap();
+            let folder = root.join("a");
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("f.txt"), "x").unwrap();
+            assert!(may_follow(&folder.join("f.txt")));
+            std::fs::rename(&folder, root.join("real")).unwrap();
+            std::os::unix::fs::symlink(format!("/{}", root.join("real").display()), &folder)
+                .unwrap();
+            forget_link_checks();
+            assert!(!may_follow(&folder.join("f.txt")));
         }
     }
 

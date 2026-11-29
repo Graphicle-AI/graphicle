@@ -600,8 +600,16 @@ fn same_content(folder: &Path, relative: &str, name: &str, head: Option<&String>
 /// Whether every submodule recorded under `folder` keeps git local:
 /// `git status` reads each one's own `.git` (GHSA-g6c9-j4vm-mwq4), so a
 /// submodule whose `.git` file or folder leads to another machine stops the
-/// check, which then scans instead.
+/// check, which then scans instead. `git status` goes on into the
+/// submodules of a checked-out submodule, so those are checked too, to a
+/// depth of 8.
 fn submodules_are_local(folder: &Path) -> bool {
+    submodules_are_local_at(folder, 0)
+}
+fn submodules_are_local_at(folder: &Path, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
     let Some(staged) = git(folder, &["ls-files", "--stage", "-z", "--", "."]) else {
         return false;
     };
@@ -633,8 +641,14 @@ fn submodules_are_local(folder: &Path) -> bool {
                 return false;
             }
             let submodule = folder.join(name);
-            !graphicle::path_guard::link_points_remote(&submodule)
-                && graphicle::path_guard::git_dir_is_local(&submodule)
+            if graphicle::path_guard::link_points_remote(&submodule)
+                || !graphicle::path_guard::git_dir_is_local(&submodule)
+            {
+                return false;
+            }
+            // Checked out: its own submodules are read by `git status` too.
+            let checked_out = submodule.join(".git").symlink_metadata().is_ok();
+            !checked_out || submodules_are_local_at(&submodule, depth + 1)
         })
 }
 
@@ -719,6 +733,10 @@ fn git_state(folder: &Path, store: &Path) -> Option<GitState> {
             return None;
         }
         let path = folder.join(relative);
+        // `symlink_metadata` follows links on the way to the last part.
+        if graphicle::path_guard::link_points_remote(&path) {
+            return None;
+        }
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_dir() => {
                 // A nested repository or a submodule: git lists the folder,
