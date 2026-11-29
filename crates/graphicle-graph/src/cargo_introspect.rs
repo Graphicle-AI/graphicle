@@ -81,9 +81,12 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     parts.dedup_by(|a, b| *a == "**" && *b == "**");
     if parts.iter().any(|part| {
         (cfg!(windows) && part.contains(':'))
-            || !Path::new(part)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir | Component::ParentDir))
+            || !Path::new(part).components().all(|c| {
+                matches!(
+                    c,
+                    Component::Normal(_) | Component::CurDir | Component::ParentDir
+                )
+            })
     }) {
         return Ok(Vec::new());
     }

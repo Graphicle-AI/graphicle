@@ -536,7 +536,8 @@ impl LiveGraph {
                         name.starts_with('.') || name == crate::paths::OUT_DIR_NAME.as_str()
                     })
                     && !ignore.predicate(p, &mut warnings).unwrap_or(false)
-                    && (!watch::present(p) || watch::batch_triggers_rebuild(std::slice::from_ref(p)))
+                    && (!watch::present(p)
+                        || watch::batch_triggers_rebuild(std::slice::from_ref(p)))
             })
             .collect()
     }
