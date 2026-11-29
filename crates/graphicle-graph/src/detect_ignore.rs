@@ -147,11 +147,15 @@ pub fn find_vcs_root(start: &Path) -> Option<PathBuf> {
 /// would then authenticate to the host it names. A repository whose `.git`
 /// points there is read without git, as one with no git at all.
 pub fn git_dir_is_local(root: &Path) -> bool {
-    // The folders git climbs through after `git -C root`: its working folder
-    // with links resolved, not the path as spelled.
-    let Ok(root) = fsutil::resolve_missing(root) else {
+    // git climbs from its working folder after `git -C root`: with links
+    // resolved on Unix, as spelled on Windows. Both are checked.
+    let Ok(resolved) = fsutil::resolve_missing(root) else {
         return false;
     };
+    let spelled = absolute_lexical(root);
+    git_dir_is_local_from(&resolved) && (spelled == resolved || git_dir_is_local_from(&spelled))
+}
+fn git_dir_is_local_from(root: &Path) -> bool {
     for folder in root.ancestors() {
         let dot_git = folder.join(".git");
         if fsutil::link_points_remote(&dot_git) {
@@ -448,27 +452,37 @@ fn runs_a_command(key: &[u8], value: &[u8]) -> bool {
 /// temporary folder (left there, empty, at exit), for running `git config --file` outside
 /// any repository.
 fn git_probe_folder() -> Option<PathBuf> {
-    static FOLDER: Mutex<Option<(tempfile::TempDir, Option<(u64, u64)>)>> = Mutex::new(None);
+    // The folder is held open on Unix, so its inode number is not given to
+    // a folder made later under the same name.
+    type Held = (tempfile::TempDir, Option<(u64, u64)>, Option<fs::File>);
+    static FOLDER: Mutex<Option<Held>> = Mutex::new(None);
     let mut folder = FOLDER.lock().ok()?;
     // Made again, under a new random name, when a temporary-folder cleaner
     // has removed it: never re-created under a name others have seen, and
     // never a folder or link someone else has since put under that name.
     let same = folder
         .as_ref()
-        .is_some_and(|(dir, made)| folder_identity(dir.path()).is_some_and(|now| now == *made));
+        .is_some_and(|(dir, made, _)| folder_identity(dir.path()).is_some_and(|now| now == *made));
     if !same {
         // What now has the old name may belong to someone else: it is left
         // alone, not removed.
-        if let Some((old, _)) = folder.take() {
+        if let Some((old, _, _)) = folder.take() {
             std::mem::forget(old);
         }
         *folder = tempfile::Builder::new()
             .prefix("graphicle-git-probe-")
             .tempdir()
             .ok()
-            .and_then(|dir| folder_identity(dir.path()).map(|made| (dir, made)));
+            .and_then(|dir| {
+                let open = if cfg!(unix) {
+                    fs::File::open(dir.path()).ok()
+                } else {
+                    None
+                };
+                folder_identity(dir.path()).map(|made| (dir, made, open))
+            });
     }
-    folder.as_ref().map(|(dir, _)| dir.path().to_path_buf())
+    folder.as_ref().map(|(dir, _, _)| dir.path().to_path_buf())
 }
 /// `Some` when `path` is a folder itself (not a link to one), with its device
 /// and inode number on Unix, which tell one folder from another made later
@@ -1583,6 +1597,20 @@ mod tests {
         fs::write(repo.join(".git"), "gitdir: .g\n").unwrap();
         std::os::unix::fs::symlink(&remote, repo.join(".g/HEAD")).unwrap();
         assert!(!git_dir_is_local(&repo));
+
+        // A folder reached through a local link is checked where the link
+        // leads as well as where it is.
+        let hostile = tmp.join("hostile");
+        fs::create_dir_all(hostile.join("sub")).unwrap();
+        fs::write(
+            hostile.join(".git"),
+            "gitdir: \\\\graphicle-test.invalid\\share\\g\n",
+        )
+        .unwrap();
+        let clean = tmp.join("clean");
+        fs::create_dir_all(&clean).unwrap();
+        std::os::unix::fs::symlink(hostile.join("sub"), clean.join("link")).unwrap();
+        assert!(!git_dir_is_local(&clean.join("link")));
     }
 
     /// The folder git's config check runs from is told apart from a link or

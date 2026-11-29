@@ -3030,6 +3030,8 @@ pub fn watch(
         return Err("debounce must be a finite nonnegative number".into());
     }
     let root = resolved(path);
+    // Building the rules checks tracked paths for links ([`present`]).
+    crate::fsutil::forget_link_checks();
     let mut ignore = detect::IgnoreState::new(
         &root,
         &[],
@@ -3058,6 +3060,7 @@ pub fn watch(
     let mut rc_prior = rc_state(&rc_path);
     let mut config_changed = false;
     let new_ignore = |root: &Path| {
+        crate::fsutil::forget_link_checks();
         detect::IgnoreState::new(
             root,
             &[],

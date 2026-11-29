@@ -604,9 +604,10 @@ fn same_content(folder: &Path, relative: &str, name: &str, head: Option<&String>
 /// submodules of a checked-out submodule, so those are checked too, to a
 /// depth of 8.
 fn submodules_are_local(folder: &Path) -> bool {
-    submodules_are_local_at(folder, 0)
+    submodules_are_local_at(folder, 0, &mut 0)
 }
-fn submodules_are_local_at(folder: &Path, depth: usize) -> bool {
+/// `visits`: submodules checked so far in this check, at most 256.
+fn submodules_are_local_at(folder: &Path, depth: usize, visits: &mut usize) -> bool {
     if depth > 8 {
         return false;
     }
@@ -646,9 +647,29 @@ fn submodules_are_local_at(folder: &Path, depth: usize) -> bool {
             {
                 return false;
             }
-            // Checked out: its own submodules are read by `git status` too.
-            let checked_out = submodule.join(".git").symlink_metadata().is_ok();
-            !checked_out || submodules_are_local_at(&submodule, depth + 1)
+            // Checked out (a real folder, as git requires, holding `.git`):
+            // its own submodules are read by `git status` too.
+            let checked_out = submodule.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+                && submodule.join(".git").symlink_metadata().is_ok();
+            if !checked_out {
+                return true;
+            }
+            *visits += 1;
+            if *visits > 256 {
+                return false;
+            }
+            // A work tree moved elsewhere (`core.worktree`) would list names
+            // relative to another folder: the check scans instead.
+            let top = git(&submodule, &["rev-parse", "--show-toplevel"]);
+            let top = top
+                .as_deref()
+                .map(|out| String::from_utf8_lossy(out).trim_end_matches(['\n', '\r']).to_owned());
+            let same_top = top.is_some_and(|top| {
+                let here = graphicle::path_guard::resolve_missing(&submodule);
+                let there = graphicle::path_guard::resolve_missing(Path::new(&top));
+                matches!((here, there), (Ok(here), Ok(there)) if here == there)
+            });
+            same_top && submodules_are_local_at(&submodule, depth + 1, visits)
         })
 }
 
@@ -666,6 +687,8 @@ struct GitState {
 /// git is missing, fails or takes longer than five seconds: the check then
 /// scans.
 fn git_state(folder: &Path, store: &Path) -> Option<GitState> {
+    // Link checks below see links made since the last check.
+    graphicle::path_guard::forget_link_checks();
     // `symlink_metadata`, not `exists`: a `.git` link is not followed before
     // `git` checks where it leads (GHSA-g6c9-j4vm-mwq4).
     let root = folder
@@ -734,7 +757,7 @@ fn git_state(folder: &Path, store: &Path) -> Option<GitState> {
         }
         let path = folder.join(relative);
         // `symlink_metadata` follows links on the way to the last part.
-        if graphicle::path_guard::link_points_remote(&path) {
+        if !graphicle::path_guard::may_follow(&path) {
             return None;
         }
         match std::fs::symlink_metadata(&path) {
