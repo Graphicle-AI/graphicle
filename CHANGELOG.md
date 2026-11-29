@@ -67,6 +67,10 @@ extraction cache is kept per version).
   and `graphicle uninstall` did not recognise a `cargo install` and gave
   the install script and `rm` commands instead of Cargo's (#49, by
   @leninworld).
+- An empty `PGPASSFILE` or `HOME` counts as unset when reading the
+  PostgreSQL password file, as in libpq: an empty `PGPASSFILE` looked for a
+  file named "" instead of `~/.pgpass`, and an empty `HOME` read `.pgpass`
+  from the current folder (#50, by @leninworld).
 
 ## 0.1.19 - 2026-11-21
 
