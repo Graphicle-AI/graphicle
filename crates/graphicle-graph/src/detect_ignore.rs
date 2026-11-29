@@ -272,9 +272,16 @@ fn git_file_is_local(root: &Path, dot_git: &Path) -> bool {
 /// an archive or vendored checkout can ship any of them.
 fn git_dir_files_are_local(gd: &Path) -> bool {
     let linked_away = |dir: &Path| {
-        ["HEAD", "objects", "refs", "commondir", "index", "packed-refs"]
-            .iter()
-            .any(|part| fsutil::link_points_remote(&dir.join(part)))
+        [
+            "HEAD",
+            "objects",
+            "refs",
+            "commondir",
+            "index",
+            "packed-refs",
+        ]
+        .iter()
+        .any(|part| fsutil::link_points_remote(&dir.join(part)))
     };
     if linked_away(gd) {
         return false;
@@ -1611,6 +1618,12 @@ mod tests {
         fs::create_dir_all(&clean).unwrap();
         std::os::unix::fs::symlink(hostile.join("sub"), clean.join("link")).unwrap();
         assert!(!git_dir_is_local(&clean.join("link")));
+        // And the other way: a link under the hostile folder into a clean
+        // one (git on Windows climbs the folders as spelled).
+        fs::create_dir_all(clean.join("sub")).unwrap();
+        assert!(git_dir_is_local(&clean.join("sub")));
+        std::os::unix::fs::symlink(clean.join("sub"), hostile.join("link")).unwrap();
+        assert!(!git_dir_is_local(&hostile.join("link")));
     }
 
     /// The folder git's config check runs from is told apart from a link or

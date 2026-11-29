@@ -661,9 +661,11 @@ fn submodules_are_local_at(folder: &Path, depth: usize, visits: &mut usize) -> b
             // A work tree moved elsewhere (`core.worktree`) would list names
             // relative to another folder: the check scans instead.
             let top = git(&submodule, &["rev-parse", "--show-toplevel"]);
-            let top = top
-                .as_deref()
-                .map(|out| String::from_utf8_lossy(out).trim_end_matches(['\n', '\r']).to_owned());
+            let top = top.as_deref().map(|out| {
+                String::from_utf8_lossy(out)
+                    .trim_end_matches(['\n', '\r'])
+                    .to_owned()
+            });
             let same_top = top.is_some_and(|top| {
                 let here = graphicle::path_guard::resolve_missing(&submodule);
                 let there = graphicle::path_guard::resolve_missing(Path::new(&top));
