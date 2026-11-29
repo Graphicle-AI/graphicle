@@ -96,7 +96,13 @@ pub fn is_valid_git_marker(dot_git: &Path) -> bool {
         return false;
     }
     if dot_git.is_dir() {
-        return dot_git.join("HEAD").is_file()
+        // Each part is checked for a link to another machine before it is
+        // followed (GHSA-g6c9-j4vm-mwq4).
+        let local = |part: &str| !fsutil::link_points_remote(&dot_git.join(part));
+        return local("HEAD")
+            && local("objects")
+            && local("refs")
+            && dot_git.join("HEAD").is_file()
             && dot_git.join("objects").is_dir()
             && dot_git.join("refs").is_dir();
     }
@@ -153,7 +159,7 @@ pub fn git_dir_is_local(root: &Path) -> bool {
             }
             // git passes over a `.git` folder that is not a repository and
             // keeps climbing, so the folders above are checked too.
-            if is_valid_git_marker(&dot_git) {
+            if git_takes_as_repository(&dot_git) {
                 return true;
             }
             continue;
@@ -163,6 +169,38 @@ pub fn git_dir_is_local(root: &Path) -> bool {
         }
     }
     true
+}
+/// Whether git would stop its search at the `.git` folder `dot_git`, as
+/// git's own test does: `HEAD` is a symbolic ref (`ref: refs/...`) or an
+/// object name, and `objects/` and `refs/` exist (in the common directory
+/// when `commondir` names one). Stricter than [`is_valid_git_marker`]: a
+/// folder in doubt lets the check climb on, which only checks more.
+fn git_takes_as_repository(dot_git: &Path) -> bool {
+    let Ok(head) = fsutil::read_local(&dot_git.join("HEAD")) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&head);
+    let head = head.trim_end();
+    let object_name = (head.len() == 40 || head.len() == 64)
+        && head.bytes().all(|b| b.is_ascii_hexdigit());
+    if !head.starts_with("ref: refs/") && !object_name {
+        return false;
+    }
+    let common = match fsutil::read_local(&dot_git.join("commondir")) {
+        Ok(raw) => {
+            let raw = String::from_utf8_lossy(&raw).trim().to_owned();
+            match fsutil::resolve_missing(&dot_git.join(raw)) {
+                Ok(common) => common,
+                Err(_) => return false,
+            }
+        }
+        Err(e) if fsutil::is_refusal(&e) => return false,
+        Err(_) => dot_git.to_path_buf(),
+    };
+    ["objects", "refs"].iter().all(|part| {
+        let path = common.join(part);
+        !fsutil::link_points_remote(&path) && path.is_dir()
+    })
 }
 fn git_file_is_local(root: &Path, dot_git: &Path) -> bool {
     let Ok(text) = fsutil::read_local(dot_git) else {
@@ -244,16 +282,18 @@ fn alternates_are_local(
         return false;
     };
     alternates.lines().all(|line| {
-        let line = line.trim_end_matches('\r');
-        if line.trim().is_empty() || line.starts_with('#') {
+        if line.is_empty() || line.starts_with('#') {
             return true;
         }
-        if remote(line) {
+        // git takes the line as it is, spaces included: a line that does
+        // not equal its trimmed form is refused rather than guessed at.
+        if line != line.trim() || remote(line) {
             return false;
         }
-        let alternate = objects.join(line.trim());
-        !fsutil::link_points_remote(&alternate)
-            && alternates_are_local(&alternate, depth + 1, text, remote)
+        match fsutil::resolve_missing(&objects.join(line)) {
+            Ok(alternate) => alternates_are_local(&alternate, depth + 1, text, remote),
+            Err(_) => false,
+        }
     })
 }
 /// Whether a git config file keeps git local: no `include.*` or
@@ -281,11 +321,19 @@ fn git_config_is_local(path: &Path) -> bool {
     if let Some(local) = SEEN.lock().ok().and_then(|seen| seen.get(&key).copied()) {
         return local;
     }
+    // Run from an empty folder of our own, with git's search stopped above
+    // it: `git config` looks for a repository in its working folder first,
+    // and the process's own working folder may be the repository itself.
+    let Some(probe) = git_probe_folder() else {
+        return false;
+    };
     let run = process::capture(
         Command::new("git")
             .args(fsutil::GIT_SAFE_ARGS)
             .args(["config", "--no-includes", "--list", "-z", "--file"])
-            .arg(&real),
+            .arg(&real)
+            .current_dir(probe)
+            .env("GIT_CEILING_DIRECTORIES", probe.parent().unwrap_or(probe)),
         Duration::from_secs(10),
     );
     let local = match run {
@@ -340,6 +388,18 @@ fn runs_a_command(key: &[u8], value: &[u8]) -> bool {
     // `core.fsmonitor` is turned off on every spawn (`GIT_SAFE_ARGS`), so a
     // checkout that sets it keeps git.
     false
+}
+/// An empty folder of this process's own, created with a random name in the
+/// temporary folder (left there, empty, at exit), for running `git config --file` outside
+/// any repository.
+fn git_probe_folder() -> Option<&'static Path> {
+    static FOLDER: LazyLock<Option<tempfile::TempDir>> = LazyLock::new(|| {
+        tempfile::Builder::new()
+            .prefix("graphicle-git-probe-")
+            .tempdir()
+            .ok()
+    });
+    FOLDER.as_ref().map(tempfile::TempDir::path)
 }
 /// A config path value without git's leading path magic, such as
 /// `:(optional)` (git 2.52), which git strips before it reads the path.
@@ -1052,9 +1112,8 @@ pub fn linked_worktree_main_root(directory: &Path) -> Option<PathBuf> {
     if fsutil::is_unc_like(&gd) {
         return None;
     }
-    if !gd.is_absolute() {
-        gd = fsutil::resolve_missing(&directory.join(gd)).ok()?;
-    }
+    // Resolved whether absolute or not, so a link on the way is checked.
+    gd = fsutil::resolve_missing(&directory.join(gd)).ok()?;
     let raw = fsutil::read_local(&gd.join("commondir")).ok()?;
     let raw = String::from_utf8_lossy(&raw);
     let raw = raw.trim();
@@ -1065,9 +1124,7 @@ pub fn linked_worktree_main_root(directory: &Path) -> Option<PathBuf> {
     if fsutil::is_unc_like(&cd) {
         return None;
     }
-    if !cd.is_absolute() {
-        cd = fsutil::resolve_missing(&gd.join(cd)).ok()?;
-    }
+    cd = fsutil::resolve_missing(&gd.join(cd)).ok()?;
     if cd.file_name()? != ".git" || !cd.is_dir() {
         return None;
     }
@@ -1186,6 +1243,8 @@ mod tests {
         let plain = tmp.join("plain");
         let git = plain.join(".git");
         fs::create_dir_all(git.join("objects/info")).unwrap();
+        fs::create_dir_all(git.join("refs")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
         assert!(git_dir_is_local(&plain));
         for (file, text) in [
@@ -1257,6 +1316,8 @@ mod tests {
         let plain = tmp.join("plain");
         let git = plain.join(".git");
         fs::create_dir_all(git.join("objects/info")).unwrap();
+        fs::create_dir_all(git.join("refs")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::create_dir_all(plain.join("alt1/info")).unwrap();
         fs::write(git.join("objects/info/alternates"), "# note\n../../alt1\n").unwrap();
         assert!(git_dir_is_local(&plain));
@@ -1285,6 +1346,9 @@ mod tests {
                     .arg("-C")
                     .arg(&repo)
                     .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                    .args(["-c", "commit.gpgsign=false"])
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
                     .args(args)
                     .output()
                     .unwrap()

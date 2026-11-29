@@ -597,6 +597,38 @@ fn same_content(folder: &Path, relative: &str, name: &str, head: Option<&String>
     }
 }
 
+/// Whether every submodule recorded under `folder` keeps git local:
+/// `git status` reads each one's own `.git` (GHSA-g6c9-j4vm-mwq4), so a
+/// submodule whose `.git` file or folder leads to another machine stops the
+/// check, which then scans instead.
+fn submodules_are_local(folder: &Path) -> bool {
+    let Some(staged) = git(folder, &["ls-files", "--stage", "-z", "--", "."]) else {
+        return false;
+    };
+    staged
+        .split(|b| *b == 0)
+        .filter(|entry| entry.starts_with(b"160000 "))
+        .all(|entry| {
+            let Some(at) = entry.iter().position(|b| *b == b'\t') else {
+                return false;
+            };
+            let name = &entry[at + 1..];
+            #[cfg(unix)]
+            let name = {
+                use std::os::unix::ffi::OsStrExt;
+                std::ffi::OsStr::from_bytes(name).to_os_string()
+            };
+            #[cfg(not(unix))]
+            let name = match std::str::from_utf8(name) {
+                Ok(name) => std::ffi::OsString::from(name),
+                Err(_) => return false,
+            };
+            let submodule = folder.join(name);
+            !graphicle::path_guard::link_points_remote(&submodule)
+                && graphicle::path_guard::git_dir_is_local(&submodule)
+        })
+}
+
 /// A folder's git state.
 struct GitState {
     signature: String,
@@ -621,6 +653,9 @@ fn git_state(folder: &Path, store: &Path) -> Option<GitState> {
         .ok()?
         .to_string_lossy()
         .replace('\\', "/");
+    if !submodules_are_local(folder) {
+        return None;
+    }
     let output = git(
         folder,
         &[
