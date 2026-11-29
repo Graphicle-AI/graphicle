@@ -1359,8 +1359,11 @@ mod tests {
             git(&["init", "-q"]);
             fs::write(repo.join("plain.txt"), "x").unwrap();
             fs::write(tmp.join("target.txt"), "x").unwrap();
-            std::os::unix::fs::symlink(format!("/{}", tmp.join("target.txt").display()), repo.join("leak"))
-                .unwrap();
+            std::os::unix::fs::symlink(
+                format!("/{}", tmp.join("target.txt").display()),
+                repo.join("leak"),
+            )
+            .unwrap();
             git(&["add", "plain.txt", "leak"]);
             git(&["commit", "-qm", "x"]);
             let (files, _) = git_tracked_path_keys(&repo);
