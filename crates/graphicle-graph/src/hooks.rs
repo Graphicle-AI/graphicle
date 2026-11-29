@@ -148,6 +148,15 @@ fn hooks_path_allowed(root: &Path, candidate: &Path) -> bool {
             .is_some_and(|builtin| crate::extractors::resolution::resolved(candidate) == builtin)
 }
 pub fn hooks_dir(root: &Path) -> Result<PathBuf> {
+    // Nothing under a `.git` that leads to another machine is touched, the
+    // default hooks folder included (GHSA-g6c9-j4vm-mwq4).
+    if !crate::detect_ignore::git_dir_is_local(root) {
+        return Err(format!(
+            "git hooks are not used in {}: its git files point to another machine, include other config files or define a filter command",
+            root.display()
+        )
+        .into());
+    }
     if let Ok(out) = git(root, &["rev-parse", "--git-path", "hooks"]) {
         let raw = out.stdout.trim();
         if out.code != 0 {

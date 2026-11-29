@@ -648,6 +648,12 @@ fn git_state(folder: &Path, store: &Path) -> Option<GitState> {
     let root = folder
         .ancestors()
         .find(|ancestor| ancestor.join(".git").symlink_metadata().is_ok())?;
+    // A `.git` link that leads to another machine, or nowhere, is not a
+    // repository root to trust: the check scans instead.
+    let dot_git = root.join(".git");
+    if graphicle::path_guard::link_points_remote(&dot_git) || !dot_git.exists() {
+        return None;
+    }
     let prefix = folder
         .strip_prefix(root)
         .ok()?
@@ -693,6 +699,16 @@ fn git_state(folder: &Path, store: &Path) -> Option<GitState> {
         }
         digest.update(record);
         digest.update([0]);
+        // Only plain relative names are joined: on Windows a listed name such
+        // as `\\host\share\x` or `C:x` would replace the folder
+        // (GHSA-g6c9-j4vm-mwq4). Such a listing makes the check scan.
+        let plain = (!cfg!(windows) || !relative.contains(['\\', ':']))
+            && Path::new(relative)
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)));
+        if !plain {
+            return None;
+        }
         let path = folder.join(relative);
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_dir() => {

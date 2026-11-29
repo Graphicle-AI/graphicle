@@ -504,7 +504,10 @@ pub fn plan(
         let (alive, is_ignored) = match file_state.get(&id) {
             Some(&state) => state,
             None => {
-                let alive = Path::new(&id).exists();
+                // A stored file now a link to another machine counts as gone
+                // (GHSA-g6c9-j4vm-mwq4).
+                let alive = !crate::fsutil::link_points_remote(Path::new(&id))
+                    && Path::new(&id).exists();
                 let is_ignored = alive && ignored(Path::new(&id), o.full);
                 file_state.insert(id.clone(), (alive, is_ignored));
                 (alive, is_ignored)
@@ -578,7 +581,10 @@ pub fn plan(
         let (alive, is_ignored) = match file_state.get(&id) {
             Some(&state) => state,
             None => {
-                let alive = Path::new(&id).exists();
+                // A stored file now a link to another machine counts as gone
+                // (GHSA-g6c9-j4vm-mwq4).
+                let alive = !crate::fsutil::link_points_remote(Path::new(&id))
+                    && Path::new(&id).exists();
                 let is_ignored = alive && ignored(Path::new(&id), o.full);
                 file_state.insert(id.clone(), (alive, is_ignored));
                 (alive, is_ignored)

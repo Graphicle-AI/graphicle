@@ -2923,7 +2923,9 @@ pub fn has_non_code(batch: &[PathBuf]) -> bool {
 /// leads to another machine (GHSA-g6c9-j4vm-mwq4): such a file counts as
 /// removed.
 fn present(p: &Path) -> bool {
-    crate::fsutil::may_follow(p) && p.exists()
+    // Uncached: watch runs outside a scan, where a folder remembered as
+    // plain could since have become a link.
+    crate::fsutil::may_look_at(p) && !crate::fsutil::link_points_remote(p) && p.exists()
 }
 pub fn batch_triggers_rebuild(batch: &[PathBuf]) -> bool {
     batch.iter().any(|p| {
