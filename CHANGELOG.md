@@ -3,7 +3,7 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
-## 0.1.20 - 2026-11-26
+## 0.1.20 - 2026-11-29
 
 Every crate is at 0.1.20, and `graphicle --version` prints
 `graphicle 0.1.20 (core)`. The Python and TypeScript SDKs are at 0.1.20 too.
@@ -42,6 +42,12 @@ extraction cache is kept per version).
     so its `info/exclude` and `core.excludesFile` rules are not applied.
   Two path separators of either kind at the start count as another
   machine, as do Windows device and `\??\` paths other than a local drive.
+  A path is also refused when one of its folders below the folder being
+  indexed (or anywhere in it, outside every indexed folder) is a link to
+  another machine. Known limits, to be lifted in a later release: a
+  repository on a network share whose git files point into the same share
+  is indexed without git, and Cargo workspace links between crates on a
+  share can be missing.
 - url goes from 2.5.8 to 2.5.9 in every crate (with form_urlencoded
   1.2.3), for RUSTSEC-2026-0592: `Url::origin()` recursed once per nested
   `blob:` prefix, so one crafted URL, such as a next-page link from a
