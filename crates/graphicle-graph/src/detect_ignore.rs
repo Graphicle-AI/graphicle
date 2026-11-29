@@ -349,6 +349,10 @@ fn alternates_are_local(
     let Some(alternates) = text(objects.join("info/alternates")) else {
         return false;
     };
+    // git reads the file as a C string, which ends at a NUL byte.
+    if alternates.contains('\0') {
+        return false;
+    }
     alternates.lines().all(|line| {
         if line.is_empty() || line.starts_with('#') {
             return true;
@@ -1401,6 +1405,7 @@ mod tests {
                 "objects/info/alternates",
                 "//graphicle-test.invalid/s/objects\n",
             ),
+            ("objects/info/alternates", "../../alt\0x\n"),
         ] {
             fs::write(git.join(file), text).unwrap();
             assert!(!git_dir_is_local(&plain), "{file}: {text}");
@@ -1551,7 +1556,7 @@ mod tests {
         assert!(!git_dir_is_local(&sub));
         // git ends a `.git` file's value at a NUL byte, so names another
         // folder than the one the check would read.
-        let nul = tmp.join("nul");
+        let nul = tmp.join("nul-byte");
         fs::create_dir_all(nul.join(".g/objects")).unwrap();
         fs::create_dir_all(nul.join(".g/refs")).unwrap();
         fs::write(nul.join(".g/HEAD"), "ref: refs/heads/main\n").unwrap();
@@ -1559,6 +1564,8 @@ mod tests {
         assert!(git_dir_is_local(&nul));
         fs::write(nul.join(".git"), "gitdir: .g\0x\n").unwrap();
         assert!(!git_dir_is_local(&nul));
+        assert_eq!(pointer_value(".g\0x\n"), None);
+        assert_eq!(pointer_value(".g\n"), Some(".g"));
         // A real repository below stops the climb, as it stops git.
         for part in ["objects", "refs"] {
             fs::create_dir_all(sub.join(".git").join(part)).unwrap();

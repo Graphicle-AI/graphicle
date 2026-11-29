@@ -668,17 +668,27 @@ fn submodules_are_local_at(folder: &Path, depth: usize, visits: &mut usize) -> b
 /// passes over, would list names relative to another folder, so a caller
 /// scans instead when this is false.
 fn work_tree_is(folder: &Path, root: &Path) -> bool {
-    let top = git(folder, &["rev-parse", "--show-toplevel"]);
-    let top = top.as_deref().map(|out| {
-        String::from_utf8_lossy(out)
-            .trim_end_matches(['\n', '\r'])
-            .to_owned()
-    });
-    top.is_some_and(|top| {
-        let here = graphicle::path_guard::resolve_missing(root);
-        let there = graphicle::path_guard::resolve_missing(Path::new(&top));
-        matches!((here, there), (Ok(here), Ok(there)) if here == there)
-    })
+    let Some(out) = git(folder, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    // git ends the path with one line ending; any other text is not taken.
+    let Some(top) = std::str::from_utf8(&out)
+        .ok()
+        .and_then(|out| out.strip_suffix('\n'))
+    else {
+        return false;
+    };
+    #[cfg(windows)]
+    let top = top.strip_suffix('\r').unwrap_or(top);
+    let top = Path::new(top);
+    // A top on another machine is not looked at, unless the folder itself
+    // is on one (GHSA-g6c9-j4vm-mwq4).
+    if graphicle::path_guard::is_unc_like(top) && !graphicle::path_guard::is_unc_like(root) {
+        return false;
+    }
+    // git prints the real path (on Windows with long names and the case on
+    // disk), so both sides are compared in that form.
+    matches!((root.canonical(), top.canonical()), (Ok(here), Ok(there)) if here == there)
 }
 
 /// A folder's git state.
@@ -1838,6 +1848,9 @@ mod tests {
     fn a_work_tree_moved_elsewhere_is_scanned_instead() {
         let ok = |dir: &Path, args: &[&str]| {
             std::process::Command::new("git")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
                 .arg("-C")
                 .arg(dir)
                 .args(args)
@@ -1859,6 +1872,14 @@ mod tests {
         std::fs::create_dir_all(repo.join("wt")).unwrap();
         assert!(ok(&repo, &["config", "core.worktree", "../wt"]));
         assert!(git_state(&repo, store.path()).is_none());
+        assert!(ok(&repo, &["config", "--unset", "core.worktree"]));
+        assert!(git_state(&repo, store.path()).is_some());
+        // An empty `.git` folder that git passes over: git works in `app`,
+        // while the check would take `app/inner` for the top.
+        let inner = repo.join("inner");
+        std::fs::create_dir_all(inner.join(".git")).unwrap();
+        std::fs::write(inner.join("a.rs"), "fn a() {}\n").unwrap();
+        assert!(git_state(&inner, store.path()).is_none());
     }
 
     #[test]
