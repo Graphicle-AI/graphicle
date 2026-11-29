@@ -71,7 +71,10 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
         require_literal_separator: true,
         require_literal_leading_dot: false,
     };
-    let parts = pattern.split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>();
+    let parts = pattern
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
     let mut current = vec![root.to_path_buf()];
     for (index, part) in parts.iter().enumerate() {
         let last = index + 1 == parts.len();

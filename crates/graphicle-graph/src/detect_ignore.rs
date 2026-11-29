@@ -197,8 +197,8 @@ fn git_takes_as_repository(dot_git: &Path) -> bool {
     };
     let head = String::from_utf8_lossy(&head);
     let head = head.trim_end();
-    let object_name = (head.len() == 40 || head.len() == 64)
-        && head.bytes().all(|b| b.is_ascii_hexdigit());
+    let object_name =
+        (head.len() == 40 || head.len() == 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
     if !head.starts_with("ref: refs/") && !object_name {
         return false;
     }
