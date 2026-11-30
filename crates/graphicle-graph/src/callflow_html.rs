@@ -1131,7 +1131,7 @@ pub fn write_callflow_html(options: &CallflowOptions, now: Option<&str>) -> Resu
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(crate::Error::from)?;
     }
-    std::fs::write(&output, &html).map_err(crate::Error::from)?;
+    crate::paths::write_output_text(&output, &html).map_err(crate::Error::from)?;
     if options.verbose {
         stdout.push(format!(
             "Call-flow HTML written: {}",

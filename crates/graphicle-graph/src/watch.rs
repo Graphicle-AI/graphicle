@@ -2789,7 +2789,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
     if unchanged {
         drop(tmp);
         if report_missing {
-            paths::write_text_atomic(&out.join("GRAPH_REPORT.md"), &report)
+            paths::write_output_text(&out.join("GRAPH_REPORT.md"), &report)
                 .map_err(crate::Error::from)?;
             result
                 .messages
@@ -2816,16 +2816,16 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
         paths::os_replace_with_fallback(&tmp, &graph_path).map_err(crate::Error::from)?;
         // Renamed into place: there is nothing left to remove.
         tmp.disable_cleanup(true);
-        paths::write_text_atomic(&out.join("GRAPH_REPORT.md"), &report)
+        paths::write_output_text(&out.join("GRAPH_REPORT.md"), &report)
             .map_err(crate::Error::from)?;
         // Split back into the tracked (curated) file and the pending
         // (hub-fallback) sidecar (#3334); the report and graph.json above used
         // the merged labels.
         let (curated, pending) = split_labels(&labels, &pending_cids);
-        paths::write_text_atomic(&label_file, &labels_text(&curated)?)
+        paths::write_output_text(&label_file, &labels_text(&curated)?)
             .map_err(crate::Error::from)?;
         if pending.as_object().is_some_and(|m| !m.is_empty()) {
-            paths::write_text_atomic(&pending_file, &labels_text(&pending)?)
+            paths::write_output_text(&pending_file, &labels_text(&pending)?)
                 .map_err(crate::Error::from)?;
         } else {
             // Every community has a curated name, or none is pending this run:
@@ -2837,7 +2837,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                 _ => {}
             }
         }
-        paths::write_json_atomic(&sig_file, &cur_sigs, None, false).map_err(crate::Error::from)?;
+        paths::write_output_json(&sig_file, &cur_sigs, None, false).map_err(crate::Error::from)?;
     }
     timer.mark("write_outputs");
     // A full rebuild writes the new graph's query snapshot (see `rebuild`)

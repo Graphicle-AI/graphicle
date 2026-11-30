@@ -9,6 +9,10 @@ pub fn read(path: &Path) -> Result<String> {
         .map(|s| s.replace("\r\n", "\n").replace('\r', "\n"))
         .map_err(crate::Error::from)
 }
+/// Write an installer file (agent settings, hooks, instructions). A link at
+/// `path` is followed, so a file the user keeps in a dotfiles folder stays
+/// linked; files in the output or cache folder use
+/// [`paths::write_output_text`] instead, which never writes through a link.
 pub fn write(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(crate::Error::from)?;

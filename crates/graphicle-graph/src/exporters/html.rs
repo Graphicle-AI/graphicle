@@ -464,7 +464,7 @@ pub fn to_html(
     // The page `render` assembles from the document and script templates
     // (`html_script`), streamed into the file: neither the node and edge JSON
     // nor the page is held as a string.
-    paths::atomic_replace_with(
+    paths::atomic_replace_output_with(
         output,
         |file| {
             let mut out = std::io::BufWriter::with_capacity(1 << 16, file);

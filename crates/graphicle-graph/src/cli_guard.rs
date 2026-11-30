@@ -369,7 +369,7 @@ pub fn strict(flag: bool) -> bool {
     }
 }
 pub fn touch_query(graph: &Path) {
-    let _ = crate::install_fs::write(
+    let _ = crate::paths::write_output_text(
         &graph
             .parent()
             .unwrap_or(Path::new("."))
@@ -386,9 +386,7 @@ pub fn query_fresh() -> bool {
         .unwrap_or("1800".into())
         .parse::<f64>()
         .unwrap_or(0.0);
-    out()
-        .join("cache/last_query_stamp")
-        .metadata()
+    crate::fsutil::local_metadata(&out().join("cache/last_query_stamp"))
         .and_then(|m| m.modified())
         .is_ok_and(|t| {
             SystemTime::now()
@@ -517,8 +515,9 @@ pub fn nudge_allowed(payload: &Map<String, Value>) -> bool {
         return !stamp;
     }
     let marker = dir.join(format!("{key}.nudges"));
-    let count = fs::read_to_string(&marker)
+    let count = crate::fsutil::read_local(&marker)
         .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .map(|s| {
             let s = s.trim_matches(crate::dedup_strings::whitespace);
             if s.is_empty() {
@@ -535,7 +534,7 @@ pub fn nudge_allowed(payload: &Map<String, Value>) -> bool {
     if 0 < cap && cap <= count {
         return false;
     }
-    if crate::paths::write_text_atomic(&marker, &(count.saturating_add(1)).to_string()).is_err() {
+    if crate::paths::write_output_text(&marker, &(count.saturating_add(1)).to_string()).is_err() {
         return !stamp;
     }
     if count == 0 {

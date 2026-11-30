@@ -755,7 +755,7 @@ fn write_record(
         edges,
     };
     let text = serde_json::to_string(&record).map_err(|_| "record not written")?;
-    paths::write_text_atomic(&out.join(STATE_FILE), &(text + "\n"))
+    paths::write_output_text(&out.join(STATE_FILE), &(text + "\n"))
         .map_err(|_| "record not written")
 }
 
@@ -1207,7 +1207,7 @@ pub fn note_base(out: &Path, state: Option<&State>, failed: &BTreeMap<String, Fi
     };
     let written = serde_json::to_string(&base)
         .ok()
-        .is_some_and(|text| paths::write_text_atomic(&out.join(BASE_FILE), &(text + "\n")).is_ok());
+        .is_some_and(|text| paths::write_output_text(&out.join(BASE_FILE), &(text + "\n")).is_ok());
     if !written {
         let _ = std::fs::remove_file(out.join(BASE_FILE));
     }

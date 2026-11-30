@@ -218,7 +218,8 @@ pub fn run(command: &str, a: &Args, out: &mut Output) -> Result<()> {
                 "out",
                 Path::new(paths::OUT_DIR.as_str()).join("merged-graph.json"),
             );
-            crate::cli_state::write_json_compact(&target, &data).map_err(crate::Error::from)?;
+            paths::write_output_json_with(&target, &data, None, true, true)
+                .map_err(crate::Error::from)?;
             let unified = input_nodes.saturating_sub(g.nodes.len());
             if unified > 0 {
                 out.line(format!(
@@ -307,7 +308,8 @@ pub fn run(command: &str, a: &Args, out: &mut Output) -> Result<()> {
                 data["input_tokens"] = json!(input);
                 data["output_tokens"] = json!(output);
             }
-            crate::install_fs::write(&target, &crate::serve_text::json_text(&data, None, false))?;
+            paths::write_output_text(&target, &crate::serve_text::json_text(&data, None, false))
+                .map_err(crate::Error::from)?;
             out.line(if chunks{format!("Merged {valid} of {total} chunks: {} nodes, {} edges, {input} in / {output} out tokens",ar(&data["nodes"]).len(),ar(&data["edges"]).len())}else{format!("Merged: {} nodes, {} edges",ar(&data["nodes"]).len(),ar(&data["edges"]).len())});
         }
         _ => return Err("Unknown merge command".into()),

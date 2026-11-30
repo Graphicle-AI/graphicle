@@ -539,7 +539,7 @@ pub fn to_wiki(
     let mut produced = HashSet::new();
     let mut write = |name: &str, text: String| -> Result<()> {
         let name = format!("{name}.md");
-        paths::write_text_atomic_if_changed(&out.join(&name), &text)?;
+        paths::write_output_text_if_changed(&out.join(&name), &text)?;
         produced.insert(name);
         Ok(())
     };

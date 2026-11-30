@@ -204,7 +204,7 @@ pub fn run(command: &str, a: &Args, out: &mut Output) -> Result<()> {
     export::backup_if_protected(&dir, &mut d);
     let stale = dir.join(crate::exporters::html::HTML_STALE_MARKER);
     let existed = stale.exists();
-    crate::install_fs::write(&stale, "")?;
+    paths::write_output_text(&stale, "").map_err(crate::Error::from)?;
     if !export::to_json(
         &g,
         &comm,
@@ -230,11 +230,11 @@ pub fn run(command: &str, a: &Args, out: &mut Output) -> Result<()> {
         &g,
         &json!({"communities":cluster::communities_to_json(&comm),"cohesion_scores":cohesion,"community_labels":labels,"god_node_list":gods,"surprise_list":surprises,"detection_result":{"warning":"cluster-only mode — file stats not available"},"token_cost":{"input":usage.input,"output":usage.output},"root":root,"suggested_questions":questions,"min_community_size":a.number("min-community-size",3)?,"built_at_commit":commit,"learning":crate::report::load_learning_for_report(&target)}),
     )?;
-    crate::install_fs::write(&dir.join("GRAPH_REPORT.md"), &report)?;
-    paths::write_json_atomic(&dir.join(".graphicle_analysis.json"),&json!({"communities":cluster::communities_to_json(&comm),"cohesion":cohesion,"gods":gods,"surprises":surprises,"questions":questions}),Some(2),false).map_err(|e|e.to_string())?;
+    paths::write_output_text(&dir.join("GRAPH_REPORT.md"), &report).map_err(crate::Error::from)?;
+    paths::write_output_json(&dir.join(".graphicle_analysis.json"),&json!({"communities":cluster::communities_to_json(&comm),"cohesion":cohesion,"gods":gods,"surprises":surprises,"questions":questions}),Some(2),false).map_err(|e|e.to_string())?;
     if !placeholders {
-        paths::write_json_atomic(&lp, &labels, None, false).map_err(crate::Error::from)?;
-        paths::write_json_atomic(&sigp, &current, None, true).map_err(crate::Error::from)?;
+        paths::write_output_json(&lp, &labels, None, false).map_err(crate::Error::from)?;
+        paths::write_output_json(&sigp, &current, None, true).map_err(crate::Error::from)?;
     }
     timer.mark("report", &mut d.stderr);
     let html = dir.join("graph.html");
