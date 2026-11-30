@@ -295,6 +295,11 @@ pub fn open_no_follow(real: &Path) -> io::Result<std::fs::File> {
     if !may_look_at(real) {
         return Err(refused());
     }
+    open_no_follow_unchecked(real)
+}
+
+/// [`open_no_follow`] without [`may_look_at`]: for a path the user chose.
+fn open_no_follow_unchecked(real: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -380,6 +385,60 @@ pub fn chosen_folder_leads_away(folder: &Path) -> bool {
     EXPANSIONS.with(|count| count.set(0));
     resolve_inner(&absolute, &mut HashSet::new(), share.as_deref())
         .is_err_and(|error| is_refusal(&error))
+}
+/// The share (`//server/share`, lower case) a folder the user named lies on,
+/// as spelled (made absolute, not resolved); `None` for a local folder.
+/// Links cannot move a folder off that share: [`resolve_missing`] and
+/// [`chosen_folder_leads_away`] refuse a link from it to another share.
+pub fn share_home(folder: &Path) -> Option<String> {
+    share_of(&crate::detect_ignore::absolute_lexical(folder))
+}
+/// Whether `path`, a path a repository named (a git pointer, a config
+/// value) or one git printed, is on another machine than the share `home`
+/// ([`share_home`] of the folder the user chose): any network spelling when
+/// that folder is local, and on a share any path on another host or share,
+/// or one with a `..` part, which Windows may apply to the text before
+/// the share is known (`\\.\UNC\host\share\..\..\other`). A path on the
+/// user's own share reaches no machine the user did not choose
+/// (GHSA-g6c9-j4vm-mwq4).
+pub fn leaves_share(home: Option<&str>, path: &Path) -> bool {
+    spelling_leaves_share(home, path.as_os_str().as_encoded_bytes())
+}
+/// [`leaves_share`] on the bytes of a path; text that is not Unicode leaves
+/// the share.
+pub fn spelling_leaves_share(home: Option<&str>, bytes: &[u8]) -> bool {
+    if !remote_spelling(bytes) {
+        return false;
+    }
+    let Some(home) = home else {
+        return true;
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return true;
+    };
+    text.split(['/', '\\']).any(|part| part == "..")
+        || share_of(Path::new(text)).as_deref() != Some(home)
+}
+/// Read a file the user chose (git's user-wide excludes file under a home
+/// folder on a share, for example), during a scan of another folder as well:
+/// unlike [`read_local`], a file on a share is not refused for its own
+/// spelling, but a link on the way that leads to another machine is, as
+/// [`chosen_folder_leads_away`] decides. The resolved path is opened
+/// without following a link at its last part ([`open_no_follow`]).
+pub fn read_chosen(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let absolute = crate::detect_ignore::absolute_lexical(path);
+    let share = share_of(&absolute);
+    EXPANSIONS.with(|count| count.set(0));
+    let real = resolve_inner(&absolute, &mut HashSet::new(), share.as_deref()).map(unverbatim)?;
+    // Resolving does not leave the share; checked again on the result.
+    if is_unc_like(&real) && share_of(&real) != share {
+        return Err(refused());
+    }
+    let mut file = open_no_follow_unchecked(&real)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 thread_local! {
     static OUTPUT_FOLDERS: RefCell<(u64, std::collections::HashMap<PathBuf, bool>)> =
@@ -1055,6 +1114,37 @@ mod resolve_tests {
             assert!(may_use_output(&share_spelled));
             assert!(!may_follow(&share_spelled));
         }
+    }
+
+    /// 0.1.21 (C9): a path a repository names stays on the share the
+    /// chosen folder is on only with the same host and share, in any of
+    /// Windows' spellings, and without `..`; from a local folder every
+    /// network path leaves. Text only: nothing is looked at.
+    #[test]
+    fn only_paths_on_the_chosen_share_stay_on_it() {
+        let home = share_home(Path::new("//Nas/Team/repo"));
+        assert_eq!(home.as_deref(), Some("//nas/team"));
+        let home = home.as_deref();
+        for path in [
+            "//nas/team/main/.git",
+            r"\\NAS\team\main\.git",
+            r"\\?\UNC\nas\team\main",
+            "relative/path",
+        ] {
+            assert!(!leaves_share(home, Path::new(path)), "{path}");
+        }
+        for path in [
+            "//nas/other/x",
+            "//evil/team/x",
+            "//nas/team/../other/x",
+            r"\\.\UNC\nas\team\..\..\evil\s\x",
+            r"\\.\pipe\x",
+        ] {
+            assert!(leaves_share(home, Path::new(path)), "{path}");
+        }
+        assert!(spelling_leaves_share(home, b"//nas/team/\xff"));
+        assert!(leaves_share(None, Path::new("//nas/team/x")));
+        assert!(!leaves_share(None, Path::new("/local/x")));
     }
 
     #[test]

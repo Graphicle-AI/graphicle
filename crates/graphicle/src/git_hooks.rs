@@ -61,16 +61,25 @@ fn git(folder: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// A path `git` printed, resolved against `folder` and made canonical.
-/// A path on another machine (unless `folder` is on one too), or one a link
-/// leads there from, is left as it is: making it canonical would connect
-/// there (GHSA-g6c9-j4vm-mwq4).
+/// A path on another machine (unless it is on the share `folder` is on), or
+/// one a link leads there from, is left as it is: making it canonical would
+/// connect there (GHSA-g6c9-j4vm-mwq4).
 fn resolved(folder: &Path, printed: &str) -> PathBuf {
-    use graphicle::path_guard::{is_unc_like, link_points_remote};
     let path = folder.join(printed);
-    if link_points_remote(&path) || (is_unc_like(&path) && !is_unc_like(folder)) {
+    if leads_away(folder, &path) {
         return path;
     }
     path.canonical().unwrap_or(path)
+}
+
+/// Whether `path`, which git printed for `folder`, leads to another machine:
+/// through a link, or by its spelling when it is not on the share `folder`
+/// itself is on ([`graphicle::path_guard::leaves_share`]). A repository on a
+/// share keeps its hooks there; a path to any other host or share is not
+/// followed.
+fn leads_away(folder: &Path, path: &Path) -> bool {
+    use graphicle::path_guard::{leaves_share, link_points_remote, share_home};
+    link_points_remote(path) || leaves_share(share_home(folder).as_deref(), path)
 }
 
 /// Whether `path` names its folder without `.`, `..` or a link at its last
@@ -101,10 +110,9 @@ pub fn repository(folder: &Path) -> Option<Repository> {
         None => Err("git did not report the hooks folder".to_string()),
         Some(printed) => {
             let hooks = resolved(&root, &printed);
-            // On another machine, unless the repository itself is on one.
-            let remote = graphicle::path_guard::link_points_remote(&hooks)
-                || (graphicle::path_guard::is_unc_like(&hooks)
-                    && !graphicle::path_guard::is_unc_like(&root));
+            // On another machine, unless on the share the repository
+            // itself is on.
+            let remote = leads_away(&root, &hooks);
             match &common {
                 _ if remote => Err(format!(
                     "the hooks folder {} leads to another machine",
@@ -458,6 +466,33 @@ mod tests {
             let found = repository(&repo).unwrap();
             assert!(found.hooks.is_err(), "{:?}", found.hooks);
         }
+    }
+
+    /// 0.1.21 (C9): a path git prints for a repository on a network share
+    /// (its top, its hooks folder) is followed when it is on that same
+    /// share; one on another host or share, or climbing out with `..`, is
+    /// not, and from a local repository no network path is. On Unix `//x`
+    /// is the local `/x`, so nothing here reaches a network.
+    #[cfg(unix)]
+    #[test]
+    fn paths_git_prints_may_stay_on_the_repositorys_share() {
+        let share = Path::new("//graphicle-test.invalid/share");
+        // Looked at as a scan of that share looks, whatever other tests
+        // scan meanwhile.
+        let _scan = graphicle::extractors::markdown::enter_scan_root(Some(share));
+        let repo = share.join("repo");
+        assert!(!leads_away(&repo, &repo.join(".git/hooks")));
+        assert!(!leads_away(&repo, &share.join("main/.git/hooks")));
+        for away in [
+            "//graphicle-test.invalid/other/hooks",
+            "//elsewhere.invalid/share/hooks",
+            "//graphicle-test.invalid/share/../other/hooks",
+        ] {
+            assert!(leads_away(&repo, Path::new(away)), "{away}");
+        }
+        let local = Path::new("/graphicle-test-local/repo");
+        assert!(leads_away(local, &repo.join(".git/hooks")));
+        assert!(!leads_away(local, &local.join(".git/hooks")));
     }
 
     fn sample() -> String {

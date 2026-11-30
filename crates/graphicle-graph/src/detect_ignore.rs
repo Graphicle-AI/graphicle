@@ -22,6 +22,16 @@ impl EncodingWarnings {
         // A link on the way to another machine is refused, not followed
         // (GHSA-g6c9-j4vm-mwq4).
         let raw = fsutil::read_local(path).map_err(|e| io_compat::read_error(&e, path))?;
+        self.decode(path, raw)
+    }
+    /// [`Self::read`] for a file the user chose rather than one a repository
+    /// names ([`fsutil::read_chosen`]): one on the user's own network share
+    /// is read during a scan of another folder too.
+    fn read_chosen(&mut self, path: &Path) -> Result<String> {
+        let raw = fsutil::read_chosen(path).map_err(|e| io_compat::read_error(&e, path))?;
+        self.decode(path, raw)
+    }
+    fn decode(&mut self, path: &Path, raw: Vec<u8>) -> Result<String> {
         let utf8 = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
         if let Ok(text) = std::str::from_utf8(utf8) {
             return Ok(text.into());
@@ -146,6 +156,13 @@ pub fn find_vcs_root(start: &Path) -> Option<PathBuf> {
 /// UNC path ([`fsutil::is_unc_like`]). git would open that path, and Windows
 /// would then authenticate to the host it names. A repository whose `.git`
 /// points there is read without git, as one with no git at all.
+///
+/// When `root` itself is on a network share (a folder the user chose
+/// there; during a scan, [`fsutil::resolve_missing`] lets only the scan
+/// root's own share through), git pointers and config values on that same
+/// share are allowed ([`fsutil::leaves_share`]): git then reaches no machine
+/// beyond the one the user chose. A pointer to any other host or share is
+/// refused as before.
 pub fn git_dir_is_local(root: &Path) -> bool {
     // git climbs from its working folder after `git -C root`: with links
     // resolved on Unix, as spelled on Windows. Both are checked.
@@ -153,9 +170,14 @@ pub fn git_dir_is_local(root: &Path) -> bool {
         return false;
     };
     let spelled = absolute_lexical(root);
-    git_dir_is_local_from(&resolved) && (spelled == resolved || git_dir_is_local_from(&spelled))
+    // The share as spelled: resolving keeps a path on its own share, and on
+    // Unix (where `//x` is the local `/x`) it drops the spelling.
+    let home = fsutil::share_home(&spelled);
+    let home = home.as_deref();
+    git_dir_is_local_from(&resolved, home)
+        && (spelled == resolved || git_dir_is_local_from(&spelled, home))
 }
-fn git_dir_is_local_from(root: &Path) -> bool {
+fn git_dir_is_local_from(root: &Path, home: Option<&str>) -> bool {
     for folder in root.ancestors() {
         let dot_git = folder.join(".git");
         if fsutil::link_points_remote(&dot_git) {
@@ -164,7 +186,7 @@ fn git_dir_is_local_from(root: &Path) -> bool {
         if dot_git.is_dir() {
             // Links from the parts git looks at to another machine are
             // refused here, not climbed past.
-            if !git_dir_files_are_local(&dot_git, folder) {
+            if !git_dir_files_are_local(&dot_git, folder, home) {
                 return false;
             }
             // git passes over a `.git` folder that is not a repository and
@@ -175,7 +197,7 @@ fn git_dir_is_local_from(root: &Path) -> bool {
             continue;
         }
         if dot_git.is_file() {
-            return git_file_is_local(folder, &dot_git);
+            return git_file_is_local(folder, &dot_git, home);
         }
     }
     true
@@ -266,7 +288,7 @@ fn both_forms(path: &Path) -> Vec<PathBuf> {
         vec![path.to_path_buf(), lexical]
     }
 }
-fn git_file_is_local(root: &Path, dot_git: &Path) -> bool {
+fn git_file_is_local(root: &Path, dot_git: &Path, home: Option<&str>) -> bool {
     let text = match fsutil::read_local(dot_git) {
         Ok(text) => text,
         Err(e) if fsutil::is_refusal(&e) => return false,
@@ -282,7 +304,9 @@ fn git_file_is_local(root: &Path, dot_git: &Path) -> bool {
         return false;
     };
     let given = Path::new(value);
-    if fsutil::is_unc_like(given) {
+    // A linked worktree on a share names its git folder there, by its
+    // network path: allowed on the user's own share only.
+    if fsutil::leaves_share(home, given) {
         return false;
     }
     let gd = if given.is_absolute() {
@@ -294,7 +318,7 @@ fn git_file_is_local(root: &Path, dot_git: &Path) -> bool {
     // another when `..` is applied to the text (Windows): both are checked.
     both_forms(&gd)
         .iter()
-        .all(|gd| !fsutil::link_points_remote(gd) && git_dir_files_are_local(gd, root))
+        .all(|gd| !fsutil::link_points_remote(gd) && git_dir_files_are_local(gd, root, home))
 }
 /// Whether the files git reads from the git directory `gd` (whose work tree
 /// is `top`) keep it local: none of the parts git opens first (`HEAD`,
@@ -306,8 +330,9 @@ fn git_file_is_local(root: &Path, dot_git: &Path) -> bool {
 /// another machine; and no path-valued setting git reads (`core.worktree`,
 /// `core.excludesFile`, `core.attributesFile`, `core.hooksPath`) leads there
 /// through a link. git follows all of them, and an archive or vendored
-/// checkout can ship any of them.
-fn git_dir_files_are_local(gd: &Path, top: &Path) -> bool {
+/// checkout can ship any of them. `home`: the share the folder the user
+/// chose is on, where pointers and values may lead ([`git_dir_is_local`]).
+fn git_dir_files_are_local(gd: &Path, top: &Path, home: Option<&str>) -> bool {
     let linked_away = |dir: &Path| {
         [
             "HEAD",
@@ -333,7 +358,7 @@ fn git_dir_files_are_local(gd: &Path, top: &Path) -> bool {
     // rather than unquoted here.
     let remote = |value: &str| {
         let value = value.trim();
-        value.starts_with('"') || fsutil::remote_spelling(value.as_bytes())
+        value.starts_with('"') || fsutil::spelling_leaves_share(home, value.as_bytes())
     };
     let Some(commondir) = text(gd.join("commondir")) else {
         return false;
@@ -363,12 +388,19 @@ fn git_dir_files_are_local(gd: &Path, top: &Path) -> bool {
     }
     let mut settings = Vec::new();
     for config in &configs {
-        let Some(paths) = git_config_paths(config) else {
+        let Some(facts) = git_config_paths(config) else {
             return false;
         };
-        settings.extend(paths.iter().cloned());
+        if facts
+            .remote
+            .iter()
+            .any(|value| fsutil::spelling_leaves_share(home, value))
+        {
+            return false;
+        }
+        settings.extend(facts.paths.iter().cloned());
     }
-    config_paths_are_local(&settings, gd, top)
+    config_paths_are_local(&settings, gd, top, home)
 }
 /// Entries one check of a repository's git folders looks at, at most; a
 /// git folder holding more is refused rather than walked further (git is
@@ -542,6 +574,16 @@ fn alternates_are_local(
 }
 /// One path-valued setting: its key (lowercased) and value.
 type ConfigPath = (Vec<u8>, Vec<u8>);
+/// What [`git_config_paths`] finds in a config file that keeps git local.
+#[derive(Default)]
+struct ConfigFacts {
+    /// The path-valued settings ([`PATH_KEYS`]).
+    paths: Vec<ConfigPath>,
+    /// Every value (without git's path magic) spelled as a path on another
+    /// machine: the caller refuses the file unless each one is on the share
+    /// the user chose ([`fsutil::spelling_leaves_share`]).
+    remote: Vec<Vec<u8>>,
+}
 /// The path-valued settings checked for links ([`config_paths_are_local`]):
 /// `git status` reads the excludes and attributes files and works in
 /// `core.worktree`; the hook commands use `core.hooksPath`.
@@ -552,14 +594,15 @@ const PATH_KEYS: [&[u8]; 4] = [
     b"core.hookspath",
 ];
 /// Whether a git config file keeps git local: no `include.*` or
-/// `includeIf.*` key and no value naming another machine. git itself reads
+/// `includeIf.*` key and no command git could run. git itself reads
 /// it (`--no-includes`, so nothing else is opened), since its quoting,
 /// continued lines and byte order mark are easy to read differently. `Some`
 /// holds the file's path-valued settings ([`PATH_KEYS`]), checked by the
-/// caller against links. The answer is kept per file content, as a sync and
-/// each answer ask again.
-fn git_config_paths(path: &Path) -> Option<std::sync::Arc<Vec<ConfigPath>>> {
-    type Known = HashMap<(PathBuf, u64), Option<std::sync::Arc<Vec<ConfigPath>>>>;
+/// caller against links, and its values that name a network path, which the
+/// caller refuses unless they are on the user's own share. The answer is
+/// kept per file content, as a sync and each answer ask again.
+fn git_config_paths(path: &Path) -> Option<std::sync::Arc<ConfigFacts>> {
+    type Known = HashMap<(PathBuf, u64), Option<std::sync::Arc<ConfigFacts>>>;
     static SEEN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
     let real = fsutil::resolve_missing(path).ok()?;
     if !real.is_file() {
@@ -597,6 +640,7 @@ fn git_config_paths(path: &Path) -> Option<std::sync::Arc<Vec<ConfigPath>>> {
     let known = match run {
         Ok(output) if output.success => {
             let mut paths = Vec::new();
+            let mut remote = Vec::new();
             let local = output
                 .stdout
                 .split(|b| *b == 0)
@@ -610,12 +654,15 @@ fn git_config_paths(path: &Path) -> Option<std::sync::Arc<Vec<ConfigPath>>> {
                     if PATH_KEYS.contains(&key.as_slice()) {
                         paths.push((key.clone(), value.to_vec()));
                     }
+                    let path = without_path_magic(value.trim_ascii());
+                    if fsutil::remote_spelling(path) {
+                        remote.push(path.to_vec());
+                    }
                     !key.starts_with(b"include.")
                         && !key.starts_with(b"includeif.")
                         && !runs_a_command(&key, value.trim_ascii())
-                        && !fsutil::remote_spelling(without_path_magic(value.trim_ascii()))
                 });
-            local.then(|| std::sync::Arc::new(paths))
+            local.then(|| std::sync::Arc::new(ConfigFacts { paths, remote }))
         }
         // git cannot read it: do not run git on it.
         Ok(_) => None,
@@ -643,7 +690,12 @@ fn ceiling_value(folder: &Path) -> Option<&std::ffi::OsStr> {
 /// readings ([`both_forms`]). A value under the user's home (`~`) or git's
 /// own install folder (`%(prefix)/` with a relative rest) is not the
 /// repository's to point elsewhere.
-fn config_paths_are_local(settings: &[ConfigPath], gd: &Path, top: &Path) -> bool {
+fn config_paths_are_local(
+    settings: &[ConfigPath],
+    gd: &Path,
+    top: &Path,
+    home: Option<&str>,
+) -> bool {
     // `Err`: refused (a value that cannot be read as a path here).
     let value_path = |value: &[u8]| -> std::result::Result<Option<PathBuf>, ()> {
         let value = without_optional_magic(value.trim_ascii());
@@ -691,7 +743,9 @@ fn config_paths_are_local(settings: &[ConfigPath], gd: &Path, top: &Path) -> boo
         bases.iter().all(|base| {
             both_forms(&base.join(&path))
                 .iter()
-                .all(|form| !fsutil::is_unc_like(form) && !fsutil::link_points_remote(form))
+                .all(|form| {
+                    !fsutil::leaves_share(home, form) && !fsutil::link_points_remote(form)
+                })
         })
     })
 }
@@ -880,8 +934,10 @@ pub fn git_info_exclude(root: &Path) -> Option<PathBuf> {
         let given = Path::new(&gd);
         // A UNC gitdir or commondir would make Windows authenticate to the
         // host it names when looked at (Graphify 0.9.115, GHSA-g6c9-j4vm-mwq4):
-        // such a repository has no exclude file.
-        if fsutil::is_unc_like(given) {
+        // such a repository has no exclude file, unless it stays on the
+        // share the repository itself is on ([`git_dir_is_local`]).
+        let home = fsutil::share_home(root);
+        if fsutil::leaves_share(home.as_deref(), given) {
             return None;
         }
         let gd = if given.is_absolute() {
@@ -902,7 +958,7 @@ pub fn git_info_exclude(root: &Path) -> Option<PathBuf> {
             gd
         } else {
             let cd = Path::new(pointer_value(&text)?);
-            if fsutil::is_unc_like(cd) {
+            if fsutil::leaves_share(home.as_deref(), cd) {
                 return None;
             }
             if cd.is_absolute() {
@@ -948,60 +1004,149 @@ pub fn load_dir_own_ignore(
 /// default `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`. Only inside
 /// a git repo, like git; `None` when there is no such file.
 pub fn git_global_excludes(vcs_root: &Path) -> Option<PathBuf> {
+    global_excludes(vcs_root, &UserConfig::current()).map(|found| found.path)
+}
+/// Where git finds the user's own settings: the home folder, the XDG
+/// config folder and, for tests only, the user-wide config file.
+#[derive(Clone, Default)]
+struct UserConfig {
+    home: Option<std::ffi::OsString>,
+    xdg: Option<std::ffi::OsString>,
+    /// `GIT_CONFIG_GLOBAL` for git (with no system config), and `HOME` and
+    /// `XDG_CONFIG_HOME` from the fields above; `None`: git's own
+    /// environment.
+    global: Option<std::ffi::OsString>,
+}
+impl UserConfig {
+    fn current() -> Self {
+        Self {
+            home: std::env::var_os("HOME"),
+            xdg: std::env::var_os("XDG_CONFIG_HOME"),
+            global: None,
+        }
+    }
+}
+/// The excludes file [`git_global_excludes`] finds, and whether the user
+/// chose it.
+struct GlobalExcludes {
+    path: PathBuf,
+    users: bool,
+}
+/// Who chose the excludes file decides where it may be (GHSA-g6c9-j4vm-mwq4).
+///
+/// - The user: a `core.excludesFile` set with an absolute path (or `~`) in
+///   the user's own config (git's `global`, `system` or `command` scope:
+///   `~/.gitconfig`, the system file, `-c` or `GIT_CONFIG_*` variables), or
+///   git's default file under `$XDG_CONFIG_HOME` or `$HOME`. A repository
+///   cannot set any of these. Such a file may be on a network share (a home
+///   folder on a share is common on Windows domains): it is looked at and
+///   read during a scan of another folder too, and only a link on the way to
+///   another machine or share is refused ([`fsutil::chosen_folder_leads_away`]).
+///   Refusing it would drop the user's own excludes without a word, so files
+///   the user excluded would be indexed.
+/// - The repository: a value from its own config (`local` or `worktree`
+///   scope, or a scope this git does not report), and any relative value,
+///   which git takes under the repository. Such a file is never looked at on
+///   another machine, and a link to one is refused, as before.
+fn global_excludes(vcs_root: &Path, user: &UserConfig) -> Option<GlobalExcludes> {
     if !git_dir_is_local(vcs_root) || !vcs_root.join(".git").exists() {
         return None;
     }
-    let configured = process::capture(
-        Command::new("git")
+    let run = |show_scope: bool| {
+        let mut command = Command::new("git");
+        command
             .args(fsutil::GIT_SAFE_ARGS)
             .arg("-C")
             .arg(vcs_root)
-            .args(["config", "--path", "--get", "core.excludesFile"])
-            .env("GIT_OPTIONAL_LOCKS", "0"),
-        Duration::from_secs(10),
-    )
-    .ok()
-    .filter(|output| output.success)
-    .map(|output| {
-        String::from_utf8_lossy(&output.stdout)
+            .arg("config")
+            .args(show_scope.then_some("--show-scope"))
+            .args(["--path", "--get", "core.excludesFile"])
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        if let Some(global) = &user.global {
+            command
+                .env("GIT_CONFIG_GLOBAL", global)
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            for (name, value) in [("HOME", &user.home), ("XDG_CONFIG_HOME", &user.xdg)] {
+                match value {
+                    Some(value) => command.env(name, value),
+                    None => command.env_remove(name),
+                };
+            }
+        }
+        process::capture(&mut command, Duration::from_secs(10)).ok()
+    };
+    let text = |stdout: &[u8]| {
+        String::from_utf8_lossy(stdout)
             .trim_matches(detect_types::py_space)
             .to_owned()
-    })
-    .unwrap_or_default();
-    let home = || {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default()
     };
-    let path = if !configured.is_empty() {
-        let path = if configured == "~" {
-            home()
-        } else if let Some(rest) = configured.strip_prefix("~/") {
-            home().join(rest)
-        } else {
-            PathBuf::from(&configured)
-        };
-        if path.is_absolute() {
-            path
-        } else {
-            vcs_root.join(path)
+    // (scope, value). git before 2.26 has no `--show-scope` (a usage error,
+    // status 129): the value is then asked without it and counts as the
+    // repository's. Status 1: no value is set.
+    let configured = match run(true) {
+        Some(output) if output.success => {
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            stdout
+                .split_once('\t')
+                .map(|(scope, value)| (scope.to_owned(), text(value.as_bytes())))
         }
-    } else {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|xdg| !xdg.is_empty() && Path::new(xdg).is_absolute())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home().join(".config"));
-        base.join("git").join("ignore")
+        Some(output) if output.code == Some(1) => None,
+        _ => run(false)
+            .filter(|output| output.success)
+            .map(|output| (String::new(), text(&output.stdout))),
+    }
+    .filter(|(_, value)| !value.is_empty());
+    let home = || user.home.clone().map(PathBuf::from).unwrap_or_default();
+    let (path, users) = match configured {
+        Some((scope, configured)) => {
+            let users = matches!(scope.as_str(), "global" | "system" | "command");
+            let path = if configured == "~" {
+                home()
+            } else if let Some(rest) = configured.strip_prefix("~/") {
+                home().join(rest)
+            } else {
+                PathBuf::from(&configured)
+            };
+            if path.is_absolute() {
+                (path, users)
+            } else {
+                (vcs_root.join(path), false)
+            }
+        }
+        None => {
+            let base = user
+                .xdg
+                .clone()
+                .filter(|xdg| !xdg.is_empty() && Path::new(xdg).is_absolute())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home().join(".config"));
+            let path = base.join("git").join("ignore");
+            // Without a home folder the default is a relative path, which
+            // would be taken in the working folder: not the user's choice.
+            let users = path.is_absolute();
+            (path, users)
+        }
     };
-    // A repository's own config can set core.excludesFile; one on another
-    // machine is not looked at (GHSA-g6c9-j4vm-mwq4).
-    (!fsutil::is_unc_like(&path) && !fsutil::link_points_remote(&path) && path.is_file())
-        .then_some(path)
+    let usable = if users {
+        !fsutil::chosen_folder_leads_away(&path) && path.is_file()
+    } else {
+        !fsutil::is_unc_like(&path) && !fsutil::link_points_remote(&path) && path.is_file()
+    };
+    usable.then_some(GlobalExcludes { path, users })
 }
 pub fn load_ignore_file(
     root: &Path,
     gitignore: bool,
     warnings: &mut EncodingWarnings,
+) -> Result<Patterns> {
+    load_ignore_file_for(root, gitignore, warnings, &UserConfig::current())
+}
+/// [`load_ignore_file`] with the user's settings found in `user`.
+fn load_ignore_file_for(
+    root: &Path,
+    gitignore: bool,
+    warnings: &mut EncodingWarnings,
+    user: &UserConfig,
 ) -> Result<Patterns> {
     let root = fsutil::resolve_missing(root).map_err(crate::Error::from)?;
     let ceiling = find_vcs_root(&root).unwrap_or_else(|| root.clone());
@@ -1021,8 +1166,16 @@ pub fn load_ignore_file(
     let mut patterns = vec![];
     // git's user-wide excludes rank below info/exclude: first of all,
     // anchored at the VCS root like info/exclude (0.9.86, #4335).
-    if let Some(global) = gitignore.then(|| git_global_excludes(&ceiling)).flatten() {
-        for raw in fsutil::split_lines(&warnings.read(&global)?) {
+    if let Some(global) = gitignore
+        .then(|| global_excludes(&ceiling, user))
+        .flatten()
+    {
+        let text = if global.users {
+            warnings.read_chosen(&global.path)?
+        } else {
+            warnings.read(&global.path)?
+        };
+        for raw in fsutil::split_lines(&text) {
             let line = parse_gitignore_line(raw);
             if !line.is_empty() {
                 patterns.push((ceiling.clone(), line));
@@ -1484,8 +1637,10 @@ pub fn linked_worktree_main_root(directory: &Path) -> Option<PathBuf> {
     // Both values are read as git reads them, not trimmed: a value git would
     // read differently names no main checkout.
     let mut gd = PathBuf::from(gitdir_value(&dot_git)?);
-    // Never look under a UNC gitdir or commondir (GHSA-g6c9-j4vm-mwq4).
-    if fsutil::is_unc_like(&gd) {
+    // Never look under a UNC gitdir or commondir (GHSA-g6c9-j4vm-mwq4),
+    // unless it stays on the share the checkout itself is on.
+    let home = fsutil::share_home(directory);
+    if fsutil::leaves_share(home.as_deref(), &gd) {
         return None;
     }
     // Resolved whether absolute or not, so a link on the way is checked.
@@ -1493,7 +1648,7 @@ pub fn linked_worktree_main_root(directory: &Path) -> Option<PathBuf> {
     let raw = fsutil::read_local(&gd.join("commondir")).ok()?;
     let raw = String::from_utf8_lossy(&raw);
     let mut cd = PathBuf::from(pointer_value(&raw)?);
-    if fsutil::is_unc_like(&cd) {
+    if fsutil::leaves_share(home.as_deref(), &cd) {
         return None;
     }
     cd = fsutil::resolve_missing(&gd.join(cd)).ok()?;
@@ -2320,6 +2475,162 @@ mod tests {
         if junction(&refs, &repo.join(".git/refs")) {
             assert!(git_dir_is_local(&repo));
         }
+    }
+
+    /// 0.1.21 (C9): in a repository on a network share the user chose, git
+    /// pointers and config values on that same share keep git (a linked
+    /// worktree there names its git folder by the share's path); one on
+    /// another host or share, or climbing out with `..`, does not, and a
+    /// local folder still refuses them all. On Unix `//x` is the local
+    /// `/x`, so a real folder spelled that way stands in for a share.
+    #[cfg(unix)]
+    #[test]
+    fn git_pointers_on_the_chosen_share_keep_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let share = |path: &Path| PathBuf::from(format!("/{}", path.display()));
+        // Looked at as a scan of that share looks, whatever other tests
+        // scan meanwhile.
+        let _scan = crate::extractors::markdown::enter_scan_root(Some(&share(&tmp)));
+        let main = tmp.join("main");
+        bare_git_folder(&main.join(".git"));
+        fs::create_dir_all(main.join(".git/info")).unwrap();
+        fs::write(main.join(".git/info/exclude"), "*.tmp\n").unwrap();
+        let worktree = main.join(".git/worktrees/w");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(worktree.join("commondir"), "../..\n").unwrap();
+        let checkout = tmp.join("checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        let dot_git = checkout.join(".git");
+        fs::write(
+            &dot_git,
+            format!("gitdir: {}\n", share(&worktree).display()),
+        )
+        .unwrap();
+        let chosen = share(&checkout);
+        assert!(git_dir_is_local(&chosen));
+        assert!(git_dir_is_local(&chosen.join("sub/folder")));
+        assert_eq!(
+            git_info_exclude(&chosen),
+            Some(main.join(".git/info/exclude"))
+        );
+        assert_eq!(linked_worktree_main_root(&chosen), Some(main.clone()));
+        // The same checkout chosen as a local folder.
+        assert!(!git_dir_is_local(&checkout));
+        for away in [
+            "//graphicle-test.invalid/share/w".to_string(),
+            format!("{}/../../graphicle-test.invalid/s/w", share(&tmp).display()),
+        ] {
+            fs::write(&dot_git, format!("gitdir: {away}\n")).unwrap();
+            assert!(!git_dir_is_local(&chosen), "{away}");
+            assert_eq!(git_info_exclude(&chosen), None, "{away}");
+            assert_eq!(linked_worktree_main_root(&chosen), None, "{away}");
+        }
+
+        // A config value naming a place on the share.
+        let plain = tmp.join("plain");
+        bare_git_folder(&plain.join(".git"));
+        let on_share = format!("[core]\n\texcludesFile = {}\n", share(&tmp.join("x")).display());
+        fs::write(plain.join(".git/config"), &on_share).unwrap();
+        assert!(git_dir_is_local(&share(&plain)));
+        assert!(!git_dir_is_local(&plain));
+        for text in [
+            "[core]\n\texcludesFile = //graphicle-test.invalid/s/x\n",
+            "[remote \"origin\"]\n\turl = //graphicle-test.invalid/s/x.git\n",
+        ] {
+            fs::write(plain.join(".git/config"), text).unwrap();
+            assert!(!git_dir_is_local(&share(&plain)), "{text}");
+        }
+    }
+
+    /// 0.1.21 (C9): git's user-wide excludes file is the user's choice, read
+    /// from a home folder or config on a network share during a scan of
+    /// another folder (it was skipped, so files the user excluded were
+    /// indexed); a link on the way to another machine is still refused, and
+    /// a repository's own config never makes it look at the share. On Unix
+    /// `//x` is the local `/x`, which stands in for a share.
+    #[cfg(unix)]
+    #[test]
+    fn the_users_excludes_file_on_a_share_is_read_and_a_repositorys_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let share = |path: &Path| PathBuf::from(format!("/{}", path.display()));
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .is_ok_and(|out| out.status.success())
+        };
+        if !git(&["init", "-q"]) {
+            return;
+        }
+        let home = tmp.join("home");
+        fs::create_dir_all(home.join(".config/git")).unwrap();
+        fs::write(home.join("excludes"), "*.secret\n").unwrap();
+        fs::write(home.join(".config/git/ignore"), "*.private\n").unwrap();
+        let gitconfig = tmp.join("gitconfig");
+        let configure = |value: &str| {
+            let text = if value.is_empty() {
+                String::new()
+            } else {
+                format!("[core]\n\texcludesFile = {value}\n")
+            };
+            fs::write(&gitconfig, text).unwrap();
+        };
+        let user = UserConfig {
+            home: Some(share(&home).into()),
+            xdg: None,
+            global: Some(gitconfig.clone().into()),
+        };
+        let lines = |user: &UserConfig| {
+            load_ignore_file_for(&repo, true, &mut EncodingWarnings::default(), user)
+                .unwrap()
+                .into_iter()
+                .map(|(_, line)| line)
+                .collect::<Vec<_>>()
+        };
+        // A scan of the local repository, which refuses network paths that
+        // a scanned file names.
+        let scan = crate::extractors::markdown::enter_scan_root(Some(&repo));
+        let excludes = share(&home.join("excludes"));
+        assert!(!fsutil::may_look_at(&excludes));
+        configure(&excludes.display().to_string());
+        assert_eq!(lines(&user), ["*.secret"]);
+        configure("~/excludes");
+        assert_eq!(lines(&user), ["*.secret"]);
+        // git's default file, under the home folder or the XDG folder.
+        configure("");
+        assert_eq!(lines(&user), ["*.private"]);
+        let xdg = UserConfig {
+            home: None,
+            xdg: Some(share(&home.join(".config")).into()),
+            ..user.clone()
+        };
+        assert_eq!(lines(&xdg), ["*.private"]);
+        // A link on the way from the share to another machine.
+        std::os::unix::fs::symlink("//graphicle-test.invalid/s/x", home.join("away")).unwrap();
+        configure(&share(&home.join("away")).display().to_string());
+        assert!(lines(&user).is_empty());
+        drop(scan);
+
+        // The repository is on the share too: its own config may name a
+        // file there, which is not the user's choice and is not read.
+        let _scan = crate::extractors::markdown::enter_scan_root(Some(&share(&tmp)));
+        let chosen = share(&repo);
+        configure(&excludes.display().to_string());
+        let found = global_excludes(&chosen, &user).unwrap();
+        assert!(found.users);
+        assert!(git(&["config", "core.excludesFile", &excludes.display().to_string()]));
+        assert!(git_dir_is_local(&chosen));
+        assert!(global_excludes(&chosen, &user).is_none());
     }
 }
 
