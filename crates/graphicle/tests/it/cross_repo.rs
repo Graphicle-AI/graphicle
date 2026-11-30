@@ -300,7 +300,10 @@ fn a_credential_expiry_that_is_not_a_timestamp_is_refused() {
     let f = Fixture::new();
     for bad in [json!(4102444800_i64), json!(true), json!({"at": "x"})] {
         let args = json!({"role": "reader", "label": "bad", "expires_at": bad});
-        assert!(f.store.grant(&f.workspace, &f.key, &args).is_err(), "{args}");
+        assert!(
+            f.store.grant(&f.workspace, &f.key, &args).is_err(),
+            "{args}"
+        );
     }
     let open = f
         .store
