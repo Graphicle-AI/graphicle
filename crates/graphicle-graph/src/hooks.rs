@@ -157,6 +157,10 @@ pub fn hooks_dir(root: &Path) -> Result<PathBuf> {
         )
         .into());
     }
+    // A repository on a network share the user chose keeps its hooks
+    // there; a hooks folder on any other host or share is refused.
+    let home = crate::fsutil::share_home(root);
+    let home = home.as_deref();
     if let Ok(out) = git(root, &["rev-parse", "--git-path", "hooks"]) {
         let raw = out.stdout.trim();
         if out.code != 0 {
@@ -177,7 +181,7 @@ pub fn hooks_dir(root: &Path) -> Result<PathBuf> {
             // is refused (GHSA-g6c9-j4vm-mwq4). Everything below uses the
             // resolved path, so a `..` in git's answer is applied where
             // links lead, as it was checked.
-            let path = local_hooks_folder(&root.join(raw));
+            let path = hooks_folder_on(home, &root.join(raw));
             // Upstream treats an OSError while creating the directory like any
             // other git failure and falls back to `.git/hooks`.
             if let Ok(path) = path.as_ref()
@@ -198,7 +202,7 @@ pub fn hooks_dir(root: &Path) -> Result<PathBuf> {
                     ),
                 }
                 if let Some(default) = builtin_hooks_dir(root)
-                    && let Ok(default) = local_hooks_folder(&default)
+                    && let Ok(default) = hooks_folder_on(home, &default)
                     && fs::create_dir_all(&default).is_ok()
                 {
                     return Ok(default);
@@ -206,15 +210,23 @@ pub fn hooks_dir(root: &Path) -> Result<PathBuf> {
             }
         }
     }
-    let path = local_hooks_folder(&root.join(".git/hooks"))?;
+    let path = hooks_folder_on(home, &root.join(".git/hooks"))?;
     fs::create_dir_all(&path).map_err(crate::Error::from)?;
     Ok(path)
 }
-/// `path` resolved, or an error when it is on another machine or a link on
-/// the way leads there (GHSA-g6c9-j4vm-mwq4): a hooks folder is never
-/// created, listed or written there.
+/// [`hooks_folder_on`] for a repository on a local drive.
+#[cfg(all(test, unix))]
 fn local_hooks_folder(path: &Path) -> Result<PathBuf> {
-    if crate::fsutil::is_unc_like(path) {
+    hooks_folder_on(None, path)
+}
+/// `path` resolved, or an error when it is on another machine than the
+/// share `home` the repository itself is on ([`crate::fsutil::share_home`];
+/// `None` for a local one), or a link on the way leads there
+/// (GHSA-g6c9-j4vm-mwq4): a hooks folder is never created, listed or
+/// written there. A repository the user chose on a share keeps its hooks
+/// on that share.
+fn hooks_folder_on(home: Option<&str>, path: &Path) -> Result<PathBuf> {
+    if crate::fsutil::leaves_share(home, path) {
         return Err(format!(
             "git hooks are not used in {}: it is on another machine",
             path.display()
@@ -230,9 +242,11 @@ fn local_hooks_folder(path: &Path) -> Result<PathBuf> {
     })
 }
 /// Whether the hook file `path` is a link (or lies behind one) to another
-/// machine: it is then neither probed, read nor written.
+/// machine, or is spelled on another share than its hooks folder (which
+/// [`hooks_dir`] chose): it is then neither probed, read nor written.
 fn hook_points_remote(path: &Path) -> bool {
-    crate::fsutil::is_unc_like(path) || crate::fsutil::link_points_remote(path)
+    let home = path.parent().and_then(crate::fsutil::share_home);
+    crate::fsutil::leaves_share(home.as_deref(), path) || crate::fsutil::link_points_remote(path)
 }
 pub fn user_hooks_dir(path: &Path) -> PathBuf {
     if path.file_name().and_then(|s| s.to_str()) == Some("_") {
@@ -775,6 +789,52 @@ mod tests {
         assert!(hooks_dir(&repo).is_err());
         assert!(status(&repo).is_err());
         assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
+    }
+
+    /// 0.1.21 review (r2): `status` leaves a hook in an in-tree hooks folder
+    /// (`core.hooksPath = .husky`) that links to another machine alone; and
+    /// a repository on a network share keeps a hooks folder on that share,
+    /// not one on another. On Unix `//x` is the local path `/x`.
+    #[cfg(unix)]
+    #[test]
+    fn status_leaves_a_linked_hook_alone_and_a_share_keeps_its_hooks() {
+        use super::{hook_points_remote, hooks_folder_on};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = crate::fsutil::resolve_missing(tmp.path()).unwrap();
+        let mine = "#!/bin/sh\necho mine\n";
+        let target = base.join("target");
+        std::fs::write(&target, mine).unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".husky")).unwrap();
+        git_repo(&repo);
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["config", "core.hooksPath", ".husky"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        std::os::unix::fs::symlink(
+            format!("/{}", target.display()),
+            repo.join(".husky/post-commit"),
+        )
+        .unwrap();
+        let report = status(&repo).unwrap();
+        assert!(
+            report.contains("post-commit: not installed (the hook leads to another machine"),
+            "{report}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), mine);
+        // Looked at as a scan of that share looks, whatever other tests scan.
+        let share = Path::new("//graphicle-test.invalid/s");
+        let _scan = crate::extractors::markdown::enter_scan_root(Some(share));
+        let home = Some("//graphicle-test.invalid/s");
+        assert!(hooks_folder_on(home, &share.join("repo/.git/hooks")).is_ok());
+        assert!(hooks_folder_on(home, Path::new("//graphicle-test.invalid/t/hooks")).is_err());
+        assert!(hooks_folder_on(None, &share.join("repo/.git/hooks")).is_err());
+        assert!(!hook_points_remote(
+            &share.join("repo/.git/hooks/post-commit")
+        ));
     }
 
     /// Hook blocks name the executable that installed them. A block another

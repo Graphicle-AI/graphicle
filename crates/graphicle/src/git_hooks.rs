@@ -84,6 +84,10 @@ fn leads_away(folder: &Path, path: &Path) -> bool {
 
 /// Whether `path` names its folder without `.`, `..` or a link at its last
 /// part: canonical, or a missing last part under a canonical folder.
+/// `Path::components` drops a trailing separator and a `.` part, while the
+/// system follows a link before either (`lstat` of `.git/link/` or
+/// `.git/link/.` looks where the link leads, and sees no link), so every
+/// check runs on the path rebuilt from its parts.
 fn plain_canonical(path: &Path) -> bool {
     let plain = path.components().all(|part| {
         !matches!(
@@ -91,10 +95,11 @@ fn plain_canonical(path: &Path) -> bool {
             std::path::Component::CurDir | std::path::Component::ParentDir
         )
     });
+    let clean: std::path::PathBuf = path.components().collect();
     plain
-        && !path.is_symlink()
-        && (path.canonical().is_ok_and(|real| real == path)
-            || path
+        && !clean.is_symlink()
+        && (clean.canonical().is_ok_and(|real| real == clean)
+            || clean
                 .parent()
                 .is_some_and(|parent| parent.canonical().is_ok_and(|real| real == parent)))
 }
@@ -465,6 +470,50 @@ mod tests {
             ]));
             let found = repository(&repo).unwrap();
             assert!(found.hooks.is_err(), "{:?}", found.hooks);
+        }
+    }
+
+    /// 0.1.21 review (r2): a link that leads nowhere, named with a trailing
+    /// separator or `/.` (where the system follows it before `lstat`
+    /// looks), is still seen as a link, directly and as the hooks folder of
+    /// a repository.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_with_a_trailing_separator_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonical().unwrap();
+        std::fs::create_dir_all(base.join("git")).unwrap();
+        std::os::unix::fs::symlink(base.join("nowhere"), base.join("git/dangling")).unwrap();
+        for spelled in ["git/dangling/", "git/dangling/.", "git/dangling//"] {
+            let path = PathBuf::from(format!("{}/{spelled}", base.display()));
+            assert!(!plain_canonical(&path), "{spelled}");
+        }
+        assert!(plain_canonical(&PathBuf::from(format!(
+            "{}/git/",
+            base.display()
+        ))));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .is_ok_and(|out| out.status.success())
+        };
+        if !git(&["init", "-q"]) {
+            return;
+        }
+        std::os::unix::fs::symlink(base.join("nowhere"), repo.join(".git/dangling")).unwrap();
+        for value in [".git/dangling/", ".git/dangling/."] {
+            assert!(git(&["config", "core.hooksPath", value]));
+            let found = repository(&repo).unwrap();
+            assert!(found.hooks.is_err(), "{value}: {:?}", found.hooks);
         }
     }
 

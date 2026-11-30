@@ -194,13 +194,59 @@ fn git_dir_is_local_from(root: &Path, home: Option<&str>) -> bool {
             if git_takes_as_repository(&dot_git) {
                 return true;
             }
-            continue;
-        }
-        if dot_git.is_file() {
+        } else if dot_git.is_file() {
             return git_file_is_local(folder, &dot_git, home);
+        }
+        if !bare_probe_is_local(folder, home) {
+            return false;
         }
     }
     true
+}
+/// Whether git's test of `folder` itself as a bare repository stays local.
+/// Where no `.git` stops its search, git tries each folder it climbs
+/// through as a bare repository before it refuses one it was not told
+/// about (`safe.bareRepository=explicit`): it reads `HEAD`, then the
+/// `commondir` file, and looks at `objects/` and `refs/` in the folder that
+/// file names. Any folder of a checkout can hold such files (a subfolder of
+/// a plain clone included), so a `commondir` naming another machine, or a
+/// link to one among those parts, is refused (GHSA-g6c9-j4vm-mwq4). Only a
+/// folder holding a `HEAD` is looked at further.
+fn bare_probe_is_local(folder: &Path, home: Option<&str>) -> bool {
+    if fs::symlink_metadata(folder.join("HEAD")).is_err() {
+        return true;
+    }
+    let mut commons = vec![folder.to_path_buf()];
+    match fsutil::read_local(&folder.join("commondir")) {
+        Ok(raw) => {
+            // git drops the line endings only, and makes the rest a real
+            // path (following links); text that is not Unicode is refused
+            // rather than read differently.
+            let Ok(text) = std::str::from_utf8(&raw) else {
+                return false;
+            };
+            let value = text.trim_end_matches(['\n', '\r']);
+            if value.contains('\0')
+                || fsutil::spelling_leaves_share(home, value.as_bytes())
+                || fsutil::spelling_leaves_share(home, value.trim().as_bytes())
+            {
+                return false;
+            }
+            if !value.is_empty() {
+                commons = both_forms(&folder.join(value));
+            }
+        }
+        Err(e) if fsutil::is_refusal(&e) => return false,
+        Err(_) => (),
+    }
+    commons.iter().all(|common| {
+        !fsutil::link_points_remote(common)
+            && ["objects", "refs"].iter().all(|part| {
+                both_forms(&common.join(part))
+                    .iter()
+                    .all(|path| !fsutil::link_points_remote(path))
+            })
+    })
 }
 /// A pointer file's value (`gitdir:`, `commondir`) as git reads it: the
 /// line ending removed, nothing else. `None` when spaces remain at either
@@ -218,7 +264,9 @@ fn pointer_value(raw: &str) -> Option<&str> {
 /// would read differently.
 fn gitdir_value(dot_git: &Path) -> Option<String> {
     let text = fsutil::read_local(dot_git).ok()?;
-    let text = String::from_utf8_lossy(&text);
+    // Text that is not Unicode names another folder than its replacement
+    // characters would: no value.
+    let text = String::from_utf8(text).ok()?;
     let value = text.strip_prefix("gitdir:")?;
     pointer_value(value.strip_prefix(' ').unwrap_or(value)).map(str::to_owned)
 }
@@ -257,7 +305,9 @@ fn git_takes_as_repository(dot_git: &Path) -> bool {
     }
     let commons = match fsutil::read_local(&dot_git.join("commondir")) {
         Ok(raw) => {
-            let raw = String::from_utf8_lossy(&raw).into_owned();
+            let Ok(raw) = String::from_utf8(raw) else {
+                return false;
+            };
             let Some(raw) = pointer_value(&raw) else {
                 return false;
             };
@@ -294,7 +344,12 @@ fn git_file_is_local(root: &Path, dot_git: &Path, home: Option<&str>) -> bool {
         Err(e) if fsutil::is_refusal(&e) => return false,
         Err(_) => return true,
     };
-    let text = String::from_utf8_lossy(&text);
+    // git reads the bytes as they are: a value that is not Unicode would be
+    // checked here under replacement characters, a folder git never opens,
+    // so it is refused.
+    let Ok(text) = String::from_utf8(text) else {
+        return false;
+    };
     let Some(value) = text.strip_prefix("gitdir:") else {
         return true;
     };
@@ -348,9 +403,11 @@ fn git_dir_files_are_local(gd: &Path, top: &Path, home: Option<&str>) -> bool {
     if linked_away(gd) {
         return false;
     }
-    // `None`: the file, or a link on the way to it, is on another machine.
+    // `None`: the file, or a link on the way to it, is on another machine,
+    // or its text is not Unicode (git would open the bytes as they are, not
+    // the folder their replacement characters name).
     let text = |path: PathBuf| match fsutil::read_local(&path) {
-        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Ok(bytes) => String::from_utf8(bytes).ok(),
         Err(e) if fsutil::is_refusal(&e) => None,
         Err(_) => Some(String::new()),
     };
@@ -418,12 +475,15 @@ const GIT_TREE_DEPTH: usize = 32;
 /// folder is walked where it leads. Each folder is walked once per check.
 #[derive(Default)]
 struct GitTreeWalk {
-    seen: HashSet<PathBuf>,
+    /// Each folder with the place it was walked as: a folder listed only in
+    /// part where it was first reached (an LFS fan-out folder) is walked
+    /// again in full when a link elsewhere in the git folder leads to it.
+    seen: HashSet<(PathBuf, GitPlace)>,
     entries: usize,
 }
 /// Where a folder lies in a git folder, for the parts the walk does not
 /// list.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum GitPlace {
     Top,
     Other,
@@ -464,7 +524,7 @@ impl GitTreeWalk {
         if depth > GIT_TREE_DEPTH {
             return false;
         }
-        if !self.seen.insert(dir.to_path_buf()) {
+        if !self.seen.insert((dir.to_path_buf(), place)) {
             return true;
         }
         let entries = match fs::read_dir(dir) {
@@ -548,7 +608,9 @@ fn alternates_are_local(
     let Ok(base) = fsutil::resolve_missing(objects) else {
         return false;
     };
-    alternates.lines().all(|line| {
+    // git splits the file at `\n` only: a `\r` stays part of the line,
+    // which is then refused below as one that differs from its trimmed form.
+    alternates.split('\n').all(|line| {
         if line.is_empty() || line.starts_with('#') {
             return true;
         }
@@ -689,7 +751,10 @@ fn ceiling_value(folder: &Path) -> Option<&std::ffi::OsStr> {
 /// the configured `core.worktree`), as git takes them, each in both its
 /// readings ([`both_forms`]). A value under the user's home (`~`) or git's
 /// own install folder (`%(prefix)/` with a relative rest) is not the
-/// repository's to point elsewhere.
+/// repository's to point elsewhere; git expands those in the paths it reads
+/// as path names only, not in `core.worktree`, which it takes as written.
+/// `git config --list` prints a value with its quoted spaces, which git
+/// keeps: the value is checked as printed and trimmed.
 fn config_paths_are_local(
     settings: &[ConfigPath],
     gd: &Path,
@@ -697,53 +762,84 @@ fn config_paths_are_local(
     home: Option<&str>,
 ) -> bool {
     // `Err`: refused (a value that cannot be read as a path here).
-    let value_path = |value: &[u8]| -> std::result::Result<Option<PathBuf>, ()> {
-        let value = without_optional_magic(value.trim_ascii());
-        let (value, prefixed) = match value.strip_prefix(b"%(prefix)/") {
-            Some(rest) => (rest, true),
-            None => (value, false),
-        };
-        let git_absolute = value.first() == Some(&b'/')
-            || (cfg!(windows)
-                && (value.first() == Some(&b'\\')
-                    || (value.len() >= 2 && value[0].is_ascii_alphabetic() && value[1] == b':')));
-        if value.is_empty() || value.starts_with(b"~") || (prefixed && !git_absolute) {
-            return Ok(None);
+    let readings = |key: &[u8], value: &[u8]| -> std::result::Result<Vec<PathBuf>, ()> {
+        let mut forms: Vec<&[u8]> = vec![value];
+        let trimmed = value.trim_ascii();
+        if trimmed != value {
+            forms.push(trimmed);
         }
-        #[cfg(unix)]
-        let path = {
-            use std::os::unix::ffi::OsStrExt;
-            PathBuf::from(std::ffi::OsStr::from_bytes(value))
-        };
-        #[cfg(not(unix))]
-        let path = PathBuf::from(std::str::from_utf8(value).map_err(|_| ())?);
-        Ok(Some(path))
+        let worktree = key == b"core.worktree";
+        if !worktree {
+            // `:(optional)` and the like, with and without the spaces after it.
+            for form in forms.clone() {
+                if let Some(rest) = form.strip_prefix(b":(")
+                    && let Some(at) = rest.iter().position(|b| *b == b')')
+                {
+                    forms.push(&rest[at + 1..]);
+                    forms.push(rest[at + 1..].trim_ascii_start());
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        for form in forms {
+            let form = if worktree {
+                form
+            } else {
+                let (rest, prefixed) = match form.strip_prefix(b"%(prefix)/") {
+                    Some(rest) => (rest, true),
+                    None => (form, false),
+                };
+                let git_absolute = rest.first() == Some(&b'/')
+                    || (cfg!(windows)
+                        && (rest.first() == Some(&b'\\')
+                            || (rest.len() >= 2
+                                && rest[0].is_ascii_alphabetic()
+                                && rest[1] == b':')));
+                if rest.starts_with(b"~") || (prefixed && !git_absolute) {
+                    continue;
+                }
+                rest
+            };
+            if form.is_empty() {
+                continue;
+            }
+            #[cfg(unix)]
+            let path = {
+                use std::os::unix::ffi::OsStrExt;
+                PathBuf::from(std::ffi::OsStr::from_bytes(form))
+            };
+            #[cfg(not(unix))]
+            let path = PathBuf::from(std::str::from_utf8(form).map_err(|_| ())?);
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        Ok(paths)
     };
     let mut tops = vec![top.to_path_buf()];
     for (key, value) in settings {
         if key == b"core.worktree" {
-            match value_path(value) {
-                Ok(Some(path)) => tops.push(gd.join(path)),
-                Ok(None) => (),
+            match readings(key, value) {
+                Ok(paths) => tops.extend(paths.iter().map(|path| gd.join(path))),
                 Err(()) => return false,
             }
         }
     }
     settings.iter().all(|(key, value)| {
-        let path = match value_path(value) {
-            Ok(Some(path)) => path,
-            Ok(None) => return true,
-            Err(()) => return false,
+        let Ok(paths) = readings(key, value) else {
+            return false;
         };
         let bases = if key == b"core.worktree" {
             vec![gd.to_path_buf()]
         } else {
             tops.clone()
         };
-        bases.iter().all(|base| {
-            both_forms(&base.join(&path))
-                .iter()
-                .all(|form| !fsutil::leaves_share(home, form) && !fsutil::link_points_remote(form))
+        paths.iter().all(|path| {
+            bases.iter().all(|base| {
+                both_forms(&base.join(path)).iter().all(|form| {
+                    !fsutil::leaves_share(home, form) && !fsutil::link_points_remote(form)
+                })
+            })
         })
     })
 }
@@ -948,7 +1044,7 @@ pub fn git_info_exclude(root: &Path) -> Option<PathBuf> {
         }
         let common = gd.join("commondir");
         let text = match fsutil::read_local(&common) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Ok(bytes) => String::from_utf8(bytes).ok()?,
             Err(e) if fsutil::is_refusal(&e) => return None,
             Err(_) => String::new(),
         };
@@ -969,7 +1065,13 @@ pub fn git_info_exclude(root: &Path) -> Option<PathBuf> {
         return None;
     };
     let exclude = directory.join("info/exclude");
-    (!fsutil::link_points_remote(&exclude) && exclude.is_file()).then_some(exclude)
+    // An absolute `gitdir:` or `commondir` is kept as written, so a `..` in
+    // it is applied where links lead here and to the text by Windows: both
+    // readings must stay local before the file is looked at.
+    let local = both_forms(&exclude)
+        .iter()
+        .all(|form| !fsutil::link_points_remote(form));
+    (local && exclude.is_file()).then_some(exclude)
 }
 pub fn load_dir_own_ignore(
     path: &Path,
@@ -1641,7 +1743,7 @@ pub fn linked_worktree_main_root(directory: &Path) -> Option<PathBuf> {
     // Resolved whether absolute or not, so a link on the way is checked.
     gd = fsutil::resolve_missing(&directory.join(gd)).ok()?;
     let raw = fsutil::read_local(&gd.join("commondir")).ok()?;
-    let raw = String::from_utf8_lossy(&raw);
+    let raw = String::from_utf8(raw).ok()?;
     let mut cd = PathBuf::from(pointer_value(&raw)?);
     if fsutil::leaves_share(home.as_deref(), &cd) {
         return None;
@@ -2633,6 +2735,163 @@ mod tests {
         ]));
         assert!(git_dir_is_local(&chosen));
         assert!(global_excludes(&chosen, &user).is_none());
+    }
+
+    /// 0.1.21 review (r2): a folder below the checkout's top that holds a
+    /// `HEAD` is tested by git as a bare repository before git refuses it
+    /// (`safe.bareRepository=explicit`): its `commondir` is read and the
+    /// `objects/` and `refs/` it names are looked at, so a plain clone can
+    /// ship such files. One that leads to another machine is refused; one
+    /// that stays local keeps git. On Unix `//x` is the local path `/x`.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_git_tests_as_a_bare_repository_is_checked() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let away = tmp.join("away");
+        bare_git_folder(&away);
+        let repo = tmp.join("repo");
+        bare_git_folder(&repo.join(".git"));
+        let sub = repo.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(git_dir_is_local(&sub));
+        for value in [
+            "//graphicle-test.invalid/share/c\n",
+            "\\\\graphicle-test.invalid\\share\\c\n",
+        ] {
+            fs::write(sub.join("commondir"), value).unwrap();
+            assert!(!git_dir_is_local(&sub), "{value:?}");
+        }
+        fs::write(sub.join("commondir"), b"\x80\n").unwrap();
+        assert!(!git_dir_is_local(&sub));
+        fs::write(sub.join("commondir"), "common\n").unwrap();
+        fs::create_dir_all(sub.join("common")).unwrap();
+        assert!(git_dir_is_local(&sub));
+        symlink(
+            format!("/{}", away.join("refs").display()),
+            sub.join("common/refs"),
+        )
+        .unwrap();
+        assert!(!git_dir_is_local(&sub));
+        fs::remove_file(sub.join("commondir")).unwrap();
+        assert!(git_dir_is_local(&sub));
+        symlink(
+            format!("/{}", away.join("objects").display()),
+            sub.join("objects"),
+        )
+        .unwrap();
+        assert!(!git_dir_is_local(&sub));
+        // The checkout's top itself is not tested that way: its `.git` stops git.
+        assert!(git_dir_is_local(&repo));
+    }
+
+    /// 0.1.21 review (r2): a folder first walked as part of an LFS object
+    /// store (whose deeper folders are not listed) is walked in full when a
+    /// link elsewhere in the git folder leads to it, whichever comes first.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_walked_in_part_is_walked_again_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let fan = tmp.join("lfs/objects/ab");
+        fs::create_dir_all(fan.join("heads")).unwrap();
+        std::os::unix::fs::symlink("//graphicle-test.invalid/share/x", fan.join("heads/main"))
+            .unwrap();
+        let mut walk = GitTreeWalk::default();
+        assert!(walk.folder_is_local(&fan, 3, GitPlace::LfsFanOut));
+        assert!(!walk.folder_is_local(&fan, 1, GitPlace::Other));
+    }
+
+    /// 0.1.21 review (r2): pointer files and alternates are read as git
+    /// reads their bytes. A `gitdir:` that is not Unicode is refused (it
+    /// would be checked under replacement characters, a folder git never
+    /// opens), and an alternates line ending in `\r` keeps it, as git does.
+    #[cfg(unix)]
+    #[test]
+    fn pointers_are_read_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let checkout = tmp.join("checkout");
+        bare_git_folder(&checkout.join(".g"));
+        fs::write(checkout.join(".git"), "gitdir: .g\n").unwrap();
+        assert!(git_dir_is_local(&checkout));
+        fs::write(checkout.join(".git"), b"gitdir: \x80\n").unwrap();
+        assert!(!git_dir_is_local(&checkout));
+        assert!(linked_worktree_main_root(&checkout).is_none());
+        let plain = tmp.join("plain");
+        bare_git_folder(&plain.join(".git"));
+        let alternates = plain.join(".git/objects/info/alternates");
+        fs::create_dir_all(tmp.join("alt")).unwrap();
+        fs::write(&alternates, format!("{}\n", tmp.join("alt").display())).unwrap();
+        assert!(git_dir_is_local(&plain));
+        fs::write(&alternates, format!("{}\r\n", tmp.join("alt").display())).unwrap();
+        assert!(!git_dir_is_local(&plain));
+    }
+
+    /// 0.1.21 review (r2): `core.worktree` is taken as written (git expands
+    /// `~` and `%(prefix)/` only in the values it reads as path names), and
+    /// a value's quoted spaces, which `git config --list` keeps, are kept
+    /// when it is checked.
+    #[cfg(unix)]
+    #[test]
+    fn config_values_are_checked_as_git_reads_them() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let away = tmp.join("away");
+        fs::create_dir_all(&away).unwrap();
+        let repo = tmp.join("repo");
+        let git = repo.join(".git");
+        bare_git_folder(&git);
+        fs::create_dir_all(git.join("~")).unwrap();
+        fs::create_dir_all(git.join("%(prefix)")).unwrap();
+        fs::create_dir_all(repo.join("linked")).unwrap();
+        symlink(format!("/{}", away.display()), repo.join("away")).unwrap();
+        symlink(format!("/{}", away.display()), repo.join(" linked")).unwrap();
+        let config = |text: &str| fs::write(git.join("config"), text).unwrap();
+        config("[core]\n\texcludesFile = linked/x\n");
+        assert!(git_dir_is_local(&repo));
+        for text in [
+            "[core]\n\tworktree = ~/../../away\n",
+            "[core]\n\tworktree = %(prefix)/../../away\n",
+            "[core]\n\texcludesFile = \" linked/x\"\n",
+            "[core]\n\tattributesFile = \":(optional) linked/x\"\n",
+        ] {
+            config(text);
+            assert!(!git_dir_is_local(&repo), "{text}");
+        }
+    }
+
+    /// 0.1.21 review (r2): an absolute `gitdir:` with `..` in it names one
+    /// folder when links are followed first and another when Windows
+    /// applies `..` to the text: the exclude file is looked at only when
+    /// both stay local.
+    #[cfg(unix)]
+    #[test]
+    fn the_exclude_file_is_found_only_when_both_readings_stay_local() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let away = tmp.join("away");
+        fs::create_dir_all(away.join("info")).unwrap();
+        fs::write(away.join("info/exclude"), "*.x\n").unwrap();
+        let elsewhere = tmp.join("elsewhere");
+        fs::create_dir_all(elsewhere.join("x")).unwrap();
+        fs::create_dir_all(elsewhere.join("g/info")).unwrap();
+        fs::write(elsewhere.join("g/info/exclude"), "*.y\n").unwrap();
+        let checkout = tmp.join("checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        symlink(elsewhere.join("x"), checkout.join("lnk")).unwrap();
+        let gitdir = format!("gitdir: {}/lnk/../g\n", checkout.display());
+        fs::write(checkout.join(".git"), &gitdir).unwrap();
+        fs::create_dir_all(checkout.join("g/info")).unwrap();
+        fs::write(checkout.join("g/info/exclude"), "*.z\n").unwrap();
+        assert!(git_info_exclude(&checkout).is_some());
+        fs::remove_dir_all(checkout.join("g")).unwrap();
+        symlink(format!("/{}", away.display()), checkout.join("g")).unwrap();
+        assert!(git_info_exclude(&checkout).is_none());
     }
 }
 
