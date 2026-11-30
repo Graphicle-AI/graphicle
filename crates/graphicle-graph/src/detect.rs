@@ -250,8 +250,12 @@ impl Detector {
             &mut self.warnings,
         )?;
         let memory = root.join(&self.output).join("memory");
+        // The output folder can come with the repository: its `memory`
+        // folder is not looked at through a link to another machine
+        // (GHSA-g6c9-j4vm-mwq4).
+        let memory_exists = fsutil::may_follow(&memory) && memory.exists();
         let mut scan_roots = vec![root.clone()];
-        if memory.exists() {
+        if memory_exists {
             scan_roots.push(memory.clone());
         }
         let mut walk = Walk {
@@ -267,7 +271,7 @@ impl Detector {
         };
         let profiled = crate::profile::span("detect.walk");
         for path in scan_roots {
-            let in_memory = walk.memory.exists()
+            let in_memory = memory_exists
                 && fsutil::path_string(&path).starts_with(&fsutil::path_string(&walk.memory));
             self.walk(
                 &path,
@@ -315,7 +319,6 @@ impl Detector {
             Unclassified(String),
             Admit(FileType),
         }
-        let memory_exists = walk.memory.exists();
         let memory_prefix = fsutil::path_string(&walk.memory);
         let converted_prefix = fsutil::path_string(&converted);
         let resolved_root = fsutil::resolve_missing(&root).ok();
@@ -378,6 +381,18 @@ impl Detector {
             let suffix = ty::suffix(&p);
             let is_google = gw::GOOGLE_WORKSPACE_EXTENSIONS.contains(&suffix.as_str());
             let is_office = ty::contains("OFFICE_EXTENSIONS", &suffix);
+            // A converted copy is written in the output folder, which can
+            // come with the repository: not through a link to another
+            // machine there (GHSA-g6c9-j4vm-mwq4).
+            if (is_office || (is_google && enabled))
+                && gw::sidecar_path(&p, &converted, Some(&root))
+                    .is_ok_and(|sidecar| !fsutil::may_follow(&sidecar))
+            {
+                walk.sensitive.push(format!(
+                    "{path} [converted copy not written: the output folder leads to another machine]"
+                ));
+                continue;
+            }
             let admitted = if is_google {
                 if !enabled {
                     walk.sensitive.push(format!("{path} [Google Workspace shortcut skipped - pass --google-workspace or set GRAPHICLE_GOOGLE_WORKSPACE=1]"));
@@ -786,5 +801,37 @@ mod tests {
             5
         );
         assert_eq!(detector.cache.computed_word_counts, 2);
+    }
+
+    /// 0.1.21: the output folder's `memory` and `converted` folders, which
+    /// a repository can ship as links to another machine, are neither
+    /// walked nor written to (on Unix `//x` is the local `/x`, so a walk
+    /// through it would find the notes there).
+    #[cfg(unix)]
+    #[test]
+    fn output_folders_linked_to_another_machine_are_not_used() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fsutil::resolve_missing(temp.path()).unwrap();
+        let out = root.join(paths::OUT_DIR.as_str());
+        fs::create_dir_all(&out).unwrap();
+        let notes = root.join("notes-elsewhere");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("note.md"), "a remembered note").unwrap();
+        let sidecars = root.join("sidecars-elsewhere");
+        fs::create_dir_all(&sidecars).unwrap();
+        std::os::unix::fs::symlink(format!("/{}", notes.display()), out.join("memory")).unwrap();
+        std::os::unix::fs::symlink(format!("/{}", sidecars.display()), out.join("converted"))
+            .unwrap();
+        fs::write(root.join("report.docx"), "not really a document").unwrap();
+        fs::write(root.join("kept.md"), "one two three").unwrap();
+        let options = DetectOptions {
+            gitignore: false,
+            ..Default::default()
+        };
+        let result = Detector::default().detect(&root, &options).unwrap();
+        let text = result.to_string();
+        assert!(!text.contains("note.md"), "{text}");
+        assert!(text.contains("converted copy not written"), "{text}");
+        assert_eq!(fs::read_dir(&sidecars).unwrap().count(), 0);
     }
 }
