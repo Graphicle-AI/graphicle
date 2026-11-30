@@ -99,10 +99,29 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
         return Ok(Vec::new());
     }
     let mut current = vec![root.to_path_buf()];
+    // Folders listed for the whole pattern, by `*` parts as well as `**`:
+    // `*/*/*/...` beside `a -> .` and `b -> .` would otherwise list 2^parts.
+    let mut listed = 0usize;
+    let mut list = |folder: &Path| -> Result<Option<std::fs::ReadDir>> {
+        listed += 1;
+        if listed > MAX_FOLDERS_LISTED {
+            return Err(format!(
+                "ValueError: workspace member pattern {pattern:?} lists more than {MAX_FOLDERS_LISTED} folders"
+            )
+            .into());
+        }
+        Ok(std::fs::read_dir(folder).ok())
+    };
     for (index, part) in parts.iter().enumerate() {
         let last = index + 1 == parts.len();
         current.sort();
         current.dedup();
+        if current.len() > MAX_FOLDERS_LISTED {
+            return Err(format!(
+                "ValueError: workspace member pattern {pattern:?} lists more than {MAX_FOLDERS_LISTED} folders"
+            )
+            .into());
+        }
         let mut next = Vec::new();
         let wildcard = part.contains(['*', '?', '[']);
         let matcher = if wildcard {
@@ -122,27 +141,41 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
                 if let Ok(real) = crate::fsutil::resolve_missing(base) {
                     entered.insert(real);
                 }
-                let mut listed = 0usize;
-                let mut stack = vec![(base.clone(), 0usize)];
-                while let Some((folder, depth)) = stack.pop() {
-                    listed += 1;
-                    if listed > MAX_FOLDERS_LISTED {
-                        return Err(format!(
-                            "ValueError: workspace member pattern {pattern:?} lists more than {MAX_FOLDERS_LISTED} folders"
+                // The real folders are walked before any link is entered,
+                // so a link to a folder (an alias beside it, or one deep in
+                // the tree) never takes the folder's own path from it; each
+                // link's folders are walked before the next link's.
+                let mut folders = vec![(base.clone(), 0usize)];
+                let mut links = std::collections::VecDeque::new();
+                loop {
+                    let popped = folders.pop().or_else(|| {
+                        // Every real folder is walked: the first link listed
+                        // to a folder not walked yet is entered.
+                        std::iter::from_fn(|| links.pop_front()).find_map(
+                            |(path, real, depth): (PathBuf, PathBuf, usize)| {
+                                entered.insert(real).then_some((path, depth))
+                            },
                         )
-                        .into());
-                    }
-                    let Ok(entries) = std::fs::read_dir(&folder) else {
+                    });
+                    let Some((folder, depth)) = popped else {
+                        break;
+                    };
+                    let Some(entries) = list(&folder)? else {
                         continue;
                     };
-                    for entry in entries.flatten() {
-                        if depth >= 32 || crate::fsutil::entry_points_remote(&entry) {
+                    if depth >= 32 {
+                        continue;
+                    }
+                    let mut entries = entries.flatten().collect::<Vec<_>>();
+                    entries.sort_by_key(std::fs::DirEntry::file_name);
+                    for entry in entries {
+                        if crate::fsutil::entry_points_remote(&entry) {
                             continue;
                         }
                         let path = entry.path();
-                        let is_dir = match entry.file_type() {
-                            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
-                            _ => path.is_dir(),
+                        let (is_dir, is_link) = match entry.file_type() {
+                            Ok(kind) if !kind.is_symlink() => (kind.is_dir(), false),
+                            _ => (path.is_dir(), true),
                         };
                         if !is_dir {
                             continue;
@@ -151,13 +184,15 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
                         let Ok(real) = crate::fsutil::resolve_missing(&path) else {
                             continue;
                         };
-                        if entered.insert(real) {
-                            stack.push((path, depth + 1));
+                        if is_link {
+                            links.push_back((path, real, depth + 1));
+                        } else if entered.insert(real) {
+                            folders.push((path, depth + 1));
                         }
                     }
                 }
             } else if let Some(matcher) = &matcher {
-                let Ok(entries) = std::fs::read_dir(base) else {
+                let Some(entries) = list(base)? else {
                     continue;
                 };
                 for entry in entries.flatten() {
@@ -189,8 +224,22 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     Ok(current)
 }
 
-/// The most folders one `**` part of a workspace member pattern lists.
+/// The most folders one workspace member pattern lists (and the most paths
+/// it matches at one part).
 const MAX_FOLDERS_LISTED: usize = 100_000;
+
+/// The resolved manifest a `[workspace.dependencies]` path names, when it
+/// is there: not one on another machine than the workspace's share `home`
+/// (none for a local workspace), nor one through a link to another machine
+/// (GHSA-g6c9-j4vm-mwq4). Its own metadata, without following it again.
+fn shared_manifest(home: &Option<String>, manifest: &Path) -> Option<PathBuf> {
+    if crate::fsutil::leaves_share(home.as_deref(), manifest) {
+        return None;
+    }
+    crate::fsutil::resolve_missing(manifest)
+        .ok()
+        .filter(|real| std::fs::symlink_metadata(real).is_ok())
+}
 
 /// Whether `path` is a file reached without a symbolic link to another
 /// machine (GHSA-g6c9-j4vm-mwq4), judged from the resolved file's own
@@ -251,6 +300,8 @@ pub fn introspect_cargo(root: &Path) -> Result<Value> {
         .canonicalize()
         .map(|root| crate::fsutil::plain(&root))
         .map_err(|error| format!("OSError: {}: {error}", root.display()))?;
+    // A workspace on a share the user chose keeps its manifests there.
+    let home = crate::fsutil::share_home(&root);
     let mut root_manifest = root.join("Cargo.toml");
     // #3678: discover a manifest below the scan root when none sits at it.
     if !local_file(&root_manifest)
@@ -345,12 +396,7 @@ pub fn introspect_cargo(root: &Path) -> Result<Value> {
                 let inherited_manifest = member_root.join(shared_path).join("Cargo.toml");
                 // A manifest's path may name another machine; it is not
                 // looked at (GHSA-g6c9-j4vm-mwq4).
-                let real = |manifest: &Path| {
-                    (!crate::fsutil::is_unc_like(manifest))
-                        .then(|| crate::fsutil::resolve_missing(manifest).ok())
-                        .flatten()
-                        .filter(|real| real.exists())
-                };
+                let real = |manifest: &Path| shared_manifest(&home, manifest);
                 let same = real(&inherited_manifest)
                     .zip(real(target_manifest))
                     .is_some_and(|(a, b)| a == b);
@@ -446,6 +492,47 @@ mod tests {
         assert_eq!(
             discover_root_manifest(&root),
             Some(root.join("b/Cargo.toml"))
+        );
+    }
+
+    /// 0.1.21 review (r3): `*` parts count toward the folders a pattern
+    /// lists, so `*/*/...` beside two links to `.` stops instead of listing
+    /// 2^parts folders; a real folder's own path wins over a link beside it;
+    /// a `[workspace.dependencies]` manifest on the workspace's own share is
+    /// looked at, one on another machine is not.
+    #[cfg(unix)]
+    #[test]
+    fn wildcards_are_bounded_real_paths_win_and_shared_manifests_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        std::os::unix::fs::symlink(".", root.join("a")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("b")).unwrap();
+        let stars = vec!["*"; 25].join("/");
+        let started = std::time::Instant::now();
+        let error = member_manifest_paths(&root, &members(&[stars.as_str()])).unwrap_err();
+        assert!(error.to_string().contains("lists more than"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        manifest(&root.join("crates/x/Cargo.toml"));
+        manifest(&root.join("crates/x/inner/y/Cargo.toml"));
+        std::os::unix::fs::symlink("crates/x", root.join("alias")).unwrap();
+        let found = member_manifest_paths(&root, &members(&["**"])).unwrap();
+        for real in ["crates/x/Cargo.toml", "crates/x/inner/y/Cargo.toml"] {
+            assert!(found.contains(&root.join(real)), "{real}: {found:?}");
+        }
+
+        manifest(&root.join("crates/core/Cargo.toml"));
+        let share = PathBuf::from(format!("/{}", root.display()));
+        let _scan = crate::fsutil::begin_scan(&share);
+        let home = crate::fsutil::share_home(&share);
+        assert!(home.is_some());
+        let shared = share.join("crates/core/Cargo.toml");
+        assert!(shared_manifest(&home, &shared).is_some());
+        assert!(shared_manifest(&None, &shared).is_none());
+        assert!(
+            shared_manifest(&home, Path::new("//another-host/share/Cargo.toml")).is_none()
         );
     }
 }

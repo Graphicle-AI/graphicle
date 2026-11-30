@@ -50,8 +50,13 @@ pub fn changed_candidates(raw: &Path, change_root: &Path, watch_root: &Path) -> 
     } else {
         vec![change_root.join(raw), watch_root.join(raw)]
     };
+    // A changed path on another machine than the watched folder's share is
+    // taken as spelled, not resolved (GHSA-g6c9-j4vm-mwq4).
+    let home = crate::fsutil::share_home(watch_root);
     for p in bases {
-        for p in [absolute_lexical(&p), resolved(&p)] {
+        let spelled = absolute_lexical(&p);
+        let real = (!crate::fsutil::leaves_share(home.as_deref(), &p)).then(|| resolved(&p));
+        for p in std::iter::once(spelled).chain(real) {
             if !out.contains(&p) {
                 out.push(p);
             }
@@ -60,13 +65,17 @@ pub fn changed_candidates(raw: &Path, change_root: &Path, watch_root: &Path) -> 
     out
 }
 pub fn relativize(payload: &mut Value, root: &Path, scope: Option<&Path>) {
+    let home = crate::fsutil::share_home(root);
     for bucket in ["nodes", "edges", "hyperedges"] {
         if let Some(a) = payload.get_mut(bucket).and_then(Value::as_array_mut) {
             for item in a {
                 for key in ["source_file", "definition_file"] {
                     let source = text(item, key);
                     let path = Path::new(&source);
-                    if !path.is_absolute() {
+                    // A path on another machine than the root's share is
+                    // not resolved (GHSA-g6c9-j4vm-mwq4): it is no path
+                    // under the root either.
+                    if !path.is_absolute() || crate::fsutil::leaves_share(home.as_deref(), path) {
                         continue;
                     }
                     let full = resolved(path);
@@ -91,10 +100,16 @@ pub fn rebase(payload: &mut Value, source_root: &Path, target_root: &Path) {
     // path under the scan root, so it stays as it is.
     let converted = crate::extract_normalize::converted_dir(source_root, None);
     let mut sidecars: HashMap<String, bool> = HashMap::new();
+    // Looked at as a scan of the folder looks: not through a link to another
+    // machine, in the output folder (one a repository shipped) or in the
+    // folder (GHSA-g6c9-j4vm-mwq4).
     let mut is_sidecar = |name: &str| {
-        *sidecars
-            .entry(name.to_string())
-            .or_insert_with(|| converted.join(name).is_file() && !source_root.join(name).exists())
+        *sidecars.entry(name.to_string()).or_insert_with(|| {
+            let (sidecar, here) = (converted.join(name), source_root.join(name));
+            crate::fsutil::may_follow(&sidecar)
+                && sidecar.is_file()
+                && !(crate::fsutil::may_follow(&here) && here.exists())
+        })
     };
     for bucket in ["nodes", "edges", "hyperedges"] {
         if let Some(a) = payload.get_mut(bucket).and_then(Value::as_array_mut) {
@@ -104,7 +119,8 @@ pub fn rebase(payload: &mut Value, source_root: &Path, target_root: &Path) {
                     if source.is_empty() || Path::new(&source).is_absolute() {
                         continue;
                     }
-                    if !source.contains('/') && is_sidecar(&source) {
+                    // A bare file name only: `\` separates too on Windows.
+                    if !source.contains(['/', '\\']) && source != ".." && is_sidecar(&source) {
                         continue;
                     }
                     if let Ok(rel) = source_root.join(source).strip_prefix(target_root) {
@@ -149,7 +165,14 @@ impl StoredSourcePaths {
         // which a repository can ship: they are looked at as a scan of the
         // watched folder looks (a path on another machine outside it is not;
         // GHSA-g6c9-j4vm-mwq4).
-        let _scan = crate::fsutil::begin_scan(watch_root);
+        // The project's folder when the watched one lies in it: the output
+        // folder and the recorded root there are on the same share.
+        let scanned = if watch_root.starts_with(project_root) {
+            project_root
+        } else {
+            watch_root
+        };
+        let _scan = crate::fsutil::begin_scan(scanned);
         let marker = crate::fsutil::read_local(&out.join(".graphicle_root"))
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok());
@@ -436,5 +459,38 @@ mod tests {
             paths().identity("notes_0a1b2c3d.md"),
             absolute(&root.join("notes_0a1b2c3d.md"))
         );
+    }
+
+    /// 0.1.21 review (r3): a converted copy that is a link to another
+    /// machine (a shipped output folder) is no sidecar and is not looked at,
+    /// and a stored path on another machine is not resolved to make it
+    /// relative (on Unix `//x` is the local `/x`: a look would find it).
+    #[cfg(unix)]
+    #[test]
+    fn rebase_and_relativize_do_not_look_at_another_machine() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = crate::fsutil::resolve_missing(temp.path()).unwrap();
+        let (project, elsewhere) = (base.join("project"), base.join("elsewhere"));
+        let src = project.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let name = "notes_0a1b2c3d.md";
+        std::fs::write(elsewhere.join(name), "# notes\n").unwrap();
+        let converted = crate::extract_normalize::converted_dir(&src, None);
+        std::fs::create_dir_all(&converted).unwrap();
+        std::os::unix::fs::symlink(
+            format!("/{}", elsewhere.join(name).display()),
+            converted.join(name),
+        )
+        .unwrap();
+        let mut payload = json!({"nodes": [{"id": "n", "source_file": name}]});
+        super::rebase(&mut payload, &src, &project);
+        assert_eq!(payload["nodes"][0]["source_file"], format!("src/{name}"));
+
+        std::fs::write(project.join("a.py"), "x = 1\n").unwrap();
+        let remote = format!("/{}", project.join("a.py").display());
+        let mut payload = json!({"nodes": [{"id": "a", "source_file": remote}]});
+        super::relativize(&mut payload, &project, None);
+        assert_eq!(payload["nodes"][0]["source_file"], remote);
     }
 }

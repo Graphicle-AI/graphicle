@@ -203,10 +203,17 @@ thread_local! {
 /// thread until a scan begins or ends or [`forget_link_checks`] runs, so
 /// repeated checks under the same folders read nothing.
 pub fn may_follow(path: &Path) -> bool {
+    // Checked as spelled (Windows applies `..` in a `\\.\` path before the
+    // drive is known) and on the absolute path, as [`resolve_missing`]
+    // checks it: a relative one under a working folder on a share is on
+    // that share.
     if !may_look_at(path) {
         return false;
     }
     let path = crate::detect_ignore::absolute_lexical(path);
+    if !may_look_at(&path) {
+        return false;
+    }
     let skip = scan_root_of(&path).map_or(0, |root| root.components().count());
     let generation = SCAN_GENERATION.load(Ordering::Relaxed);
     LINK_FREE.with(|known| {
@@ -256,7 +263,10 @@ fn scan_root_of(path: &Path) -> Option<PathBuf> {
 pub fn read_local(path: &Path) -> io::Result<Vec<u8>> {
     use std::io::Read;
     let mut file = open_local(path)?;
-    let mut bytes = Vec::with_capacity(
+    let mut bytes = Vec::new();
+    // A size hint only: a sparse or lying size that cannot be allocated is
+    // no reason to abort (`read_to_end` reports running out of memory).
+    let _ = bytes.try_reserve_exact(
         file.metadata()
             .map_or(0, |m| usize::try_from(m.len()).unwrap_or(0)),
     );
@@ -305,7 +315,10 @@ fn open_no_follow_unchecked(real: &Path) -> io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NOFOLLOW);
+        // Not blocking either: a named pipe a repository ships in a file's
+        // place would otherwise hang the open until a writer comes. A
+        // regular file reads as usual.
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -367,7 +380,13 @@ pub fn output_leads_away(out: &Path) -> bool {
     let mut count = 0usize;
     for entry in entries.flatten() {
         count += 1;
-        if count > OUTPUT_ENTRIES_CHECKED || entry_points_remote(&entry) {
+        // An entry's link is judged as the folder is (the user's choice): a
+        // link on the folder's own share is no link away, during a scan of
+        // another folder too.
+        if count > OUTPUT_ENTRIES_CHECKED
+            || (entry.file_type().is_ok_and(|kind| kind.is_symlink())
+                && chosen_folder_leads_away(&entry.path()))
+        {
             return true;
         }
     }
@@ -383,7 +402,7 @@ pub fn chosen_folder_leads_away(folder: &Path) -> bool {
     let absolute = crate::detect_ignore::absolute_lexical(folder);
     let share = share_of(&absolute);
     EXPANSIONS.with(|count| count.set(0));
-    resolve_inner(&absolute, &mut HashSet::new(), share.as_deref())
+    resolve_inner(&absolute, &mut HashSet::new(), Home::chosen(share.as_deref()))
         .is_err_and(|error| is_refusal(&error))
 }
 /// The share (`//server/share`, lower case) a folder the user named lies on,
@@ -430,7 +449,8 @@ pub fn read_chosen(path: &Path) -> io::Result<Vec<u8>> {
     let absolute = crate::detect_ignore::absolute_lexical(path);
     let share = share_of(&absolute);
     EXPANSIONS.with(|count| count.set(0));
-    let real = resolve_inner(&absolute, &mut HashSet::new(), share.as_deref()).map(unverbatim)?;
+    let real = resolve_inner(&absolute, &mut HashSet::new(), Home::chosen(share.as_deref()))
+        .map(unverbatim)?;
     // Resolving does not leave the share; checked again on the result.
     if is_unc_like(&real) && share_of(&real) != share {
         return Err(refused());
@@ -597,7 +617,7 @@ pub fn resolve_missing(path: &Path) -> io::Result<PathBuf> {
     }
     let share = share_of(&absolute);
     EXPANSIONS.with(|count| count.set(0));
-    resolve_inner(&absolute, &mut HashSet::new(), share.as_deref()).map(unverbatim)
+    resolve_inner(&absolute, &mut HashSet::new(), Home::scanned(share.as_deref())).map(unverbatim)
 }
 
 /// Resolve `tail` starting from an already-resolved `base`. Because path
@@ -615,7 +635,7 @@ pub fn resolve_missing_from(base: &Path, tail: &Path) -> io::Result<PathBuf> {
         base.to_path_buf(),
         tail,
         &mut HashSet::new(),
-        share.as_deref(),
+        Home::scanned(share.as_deref()),
     )
     .map(unverbatim)
 }
@@ -636,17 +656,55 @@ fn unverbatim(path: PathBuf) -> PathBuf {
     }
 }
 
-fn resolve_inner(
-    path: &Path,
-    active: &mut HashSet<PathBuf>,
-    share: Option<&str>,
-) -> io::Result<PathBuf> {
+/// Where the path being resolved lies, for the links on the way: `share`,
+/// the share it is on when it is on another machine; `chosen`, whether the
+/// user chose it (a watched or output folder, a file of the user's own), so
+/// that a link elsewhere on that share is followed during a scan of another
+/// folder too ([`chosen_folder_leads_away`]).
+#[derive(Clone, Copy)]
+struct Home<'a> {
+    share: Option<&'a str>,
+    chosen: bool,
+}
+impl<'a> Home<'a> {
+    fn scanned(share: Option<&'a str>) -> Self {
+        Self {
+            share,
+            chosen: false,
+        }
+    }
+    fn chosen(share: Option<&'a str>) -> Self {
+        Self {
+            share,
+            chosen: true,
+        }
+    }
+}
+
+fn resolve_inner(path: &Path, active: &mut HashSet<PathBuf>, home: Home) -> io::Result<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()?.join(path)
     };
-    resolve_components(PathBuf::new(), &absolute, active, share)
+    // `\\?\C:/repo/link`: std takes `C:/repo/link` for the verbatim prefix
+    // itself, so its parts would be no components to follow; the plain
+    // spelling ([`unverbatim`]) splits at each `/`.
+    #[cfg(windows)]
+    let absolute = verbatim_backslashed(&absolute).unwrap_or(absolute);
+    resolve_components(PathBuf::new(), &absolute, active, home)
+}
+
+/// A verbatim path (`\\?\`) spelled with `/` anywhere, with `\` instead:
+/// what its plain spelling names, which [`resolve_components`] walks part by
+/// part (a `/` inside a part already separates there). `None` for any other
+/// path, and for one that is not Unicode (refused later, part by part).
+#[cfg(any(windows, test))]
+fn verbatim_backslashed(path: &Path) -> Option<PathBuf> {
+    let text = path.to_str()?;
+    let rest = text.strip_prefix(r"\\?\")?;
+    rest.contains('/')
+        .then(|| PathBuf::from(format!(r"\\?\{}", rest.replace('/', "\\"))))
 }
 
 /// Links followed while resolving one path. A chain such as `s1 -> s0/s0`,
@@ -665,7 +723,7 @@ fn resolve_components(
     mut result: PathBuf,
     path: &Path,
     active: &mut HashSet<PathBuf>,
-    share: Option<&str>,
+    home: Home,
 ) -> io::Result<PathBuf> {
     for component in path.components() {
         match component {
@@ -687,12 +745,12 @@ fn resolve_components(
                             }
                             part => {
                                 result =
-                                    follow_part(result, std::ffi::OsStr::new(part), active, share)?;
+                                    follow_part(result, std::ffi::OsStr::new(part), active, home)?;
                             }
                         }
                     }
                 }
-                None => result = follow_part(result, name, active, share)?,
+                None => result = follow_part(result, name, active, home)?,
             },
         }
     }
@@ -718,7 +776,7 @@ fn follow_part(
     mut result: PathBuf,
     name: &std::ffi::OsStr,
     active: &mut HashSet<PathBuf>,
-    share: Option<&str>,
+    home: Home,
 ) -> io::Result<PathBuf> {
     result.push(name);
     if std::fs::symlink_metadata(&result).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -736,16 +794,48 @@ fn follow_part(
         } else {
             result.parent().unwrap_or(Path::new(".")).join(target)
         };
-        if is_unc_like(&target) {
-            let same_share = share.is_some() && share_of(&target).as_deref() == share;
-            if !same_share || !may_look_at(&target) {
-                return Err(refused());
-            }
+        if link_target_refused(&target, home) {
+            return Err(refused());
         }
-        result = resolve_inner(&target, active, share)?;
+        result = resolve_inner(&target, active, home)?;
         active.remove(&link);
     }
     Ok(result)
+}
+
+/// Whether a link's target (joined to the link's folder when relative)
+/// leads away from `home`: a target on another machine is followed only on
+/// the share the resolved path is on, judged after its `..` parts climb
+/// (`\\.\UNC\host\share\..\..\other` names `other`), and, unless the
+/// user chose the path, only where [`may_look_at`] allows it.
+fn link_target_refused(target: &Path, home: Home) -> bool {
+    if !is_unc_like(target) {
+        return false;
+    }
+    let same_share = home.share.is_some() && lexical_share(target).as_deref() == home.share;
+    !same_share || (!home.chosen && !may_look_at(target))
+}
+
+/// [`share_of`] of a link's target as resolving it reaches the share: when
+/// the host and share sit in the path's prefix (`\\host\share`,
+/// `\\?\UNC\host\share`), `..` stops at the share; in any other spelling
+/// (`\\.\UNC\host\share`, `\??\UNC\...`) they are plain parts that a
+/// `..` removes, so such a target with a `..` part is on no known share.
+fn lexical_share(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    let bytes = text.as_bytes();
+    let sep = |b: u8| b == b'\\' || b == b'/';
+    let share_in_prefix = (bytes.len() > 2
+        && sep(bytes[0])
+        && sep(bytes[1])
+        && !sep(bytes[2])
+        && !matches!(bytes[2], b'?' | b'.'))
+        || bytes.starts_with(br"\\?\UNC\");
+    let climbs = text.split(['/', '\\']).any(|part| part == "..");
+    if climbs && !share_in_prefix {
+        return None;
+    }
+    share_of(path)
 }
 
 /// Whether dropping the verbatim prefix of `text` (`\\?\`) would make it
@@ -1145,6 +1235,114 @@ mod resolve_tests {
         assert!(spelling_leaves_share(home, b"//nas/team/\xff"));
         assert!(leaves_share(None, Path::new("//nas/team/x")));
         assert!(!leaves_share(None, Path::new("/local/x")));
+    }
+
+    /// 0.1.21 review (r3): a link's target is on the folder's share only as
+    /// resolving it reaches the share (`..` removes a host and share that
+    /// are no prefix); a folder the user chose on a share keeps its links on
+    /// that share during a scan of another folder; a verbatim path spelled
+    /// with `/` is walked part by part; a named pipe in a file's place is not
+    /// waited on; the no-follow open refuses a link at the last part.
+    #[test]
+    fn link_targets_chosen_shares_verbatim_slashes_and_pipes() {
+        let home = Home::chosen(Some("//good/share"));
+        for target in [
+            r"\\.\UNC\good\share\..\..\evil\x",
+            "//./UNC/good/share/../../evil/x",
+            r"\??\UNC\good\share\..\..\evil\x",
+            r"\\?\unc\good\share\..\..\evil\x",
+            "//evil/share/x",
+            "//good/other/x",
+        ] {
+            assert!(link_target_refused(Path::new(target), home), "{target}");
+        }
+        for target in [
+            "//good/share/other/x",
+            r"\\good\share\repo\..\b",
+            r"\\?\UNC\good\share\..\b",
+            "//GOOD/Share/x",
+            "/local/x",
+        ] {
+            assert!(!link_target_refused(Path::new(target), home), "{target}");
+        }
+        assert!(link_target_refused(
+            Path::new("//good/share/x"),
+            Home::chosen(None)
+        ));
+        assert_eq!(
+            verbatim_backslashed(Path::new(r"\\?\C:/repo/link\f")),
+            Some(PathBuf::from(r"\\?\C:\repo\link\f"))
+        );
+        assert_eq!(verbatim_backslashed(Path::new(r"\\?\C:\repo\a")), None);
+        assert_eq!(verbatim_backslashed(Path::new("/repo/a/b")), None);
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = resolve_missing(dir.path()).unwrap();
+            let release = root.join("releases/v1");
+            std::fs::create_dir_all(release.join("out")).unwrap();
+            std::fs::write(release.join("out/graph.json"), "{}").unwrap();
+            // On the "share" `//<root>` (on Unix `//x` is `/x`): a link to
+            // another folder on it, and a link inside the output folder.
+            std::os::unix::fs::symlink(format!("/{}", release.display()), root.join("current"))
+                .unwrap();
+            std::os::unix::fs::symlink("graph.json", release.join("out/latest.json")).unwrap();
+            let out = PathBuf::from(format!("/{}", root.join("current/out").display()));
+            let _scan = begin_scan(&root.join("another-repo"));
+            assert!(!chosen_folder_leads_away(&out));
+            assert!(may_use_output(&out));
+            assert!(!output_leads_away(&out));
+            // A link from it to another share still leads away.
+            std::os::unix::fs::symlink("//another-host/share/x", release.join("out/away"))
+                .unwrap();
+            assert!(output_leads_away(&out));
+
+            let pipe = root.join("pipe");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&pipe)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(read_local(&pipe).map(|bytes| bytes.len()).ok());
+            });
+            assert!(
+                finished
+                    .recv_timeout(std::time::Duration::from_secs(20))
+                    .is_ok(),
+                "reading a named pipe waited for a writer"
+            );
+
+            let link = root.join("graph-link");
+            std::os::unix::fs::symlink(release.join("out/graph.json"), &link).unwrap();
+            assert!(is_refusal(&open_no_follow(&link).unwrap_err()));
+        }
+        #[cfg(windows)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = resolve_missing(dir.path()).unwrap();
+            std::fs::create_dir(root.join("x")).unwrap();
+            // Creating a link needs Developer Mode or the privilege.
+            if std::os::windows::fs::symlink_dir(
+                r"\\graphicle-test.invalid\share",
+                root.join("link"),
+            )
+            .is_ok()
+            {
+                let climbed = format!(r"\\?\{}\x\..\.\link\f", root.display());
+                let error = resolve_missing(Path::new(&climbed)).unwrap_err();
+                assert!(is_refusal(&error), "{error}");
+                let slashed = format!(
+                    r"\\?\{}/link/f",
+                    root.display().to_string().replace('\\', "/")
+                );
+                let error = resolve_missing(Path::new(&slashed)).unwrap_err();
+                assert!(is_refusal(&error), "{error}");
+            }
+        }
     }
 
     #[test]

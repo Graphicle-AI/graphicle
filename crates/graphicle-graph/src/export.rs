@@ -279,6 +279,11 @@ pub fn is_generated_note(path: &Path) -> bool {
     false
 }
 pub fn adopt_pre_manifest_notes(out: &Path) -> BTreeSet<String> {
+    // The vault folder itself is not listed through a link to another
+    // machine (GHSA-g6c9-j4vm-mwq4).
+    if !fsutil::may_use_output(out) {
+        return BTreeSet::new();
+    }
     fs::read_dir(out)
         .into_iter()
         .flatten()
@@ -373,7 +378,9 @@ pub fn existing_graph_node_count(path: &Path) -> ExistingGraph {
     {
         Ok(s) => s,
         Err(_) => {
-            return if fs::metadata(path).is_ok_and(|m| m.len() > 0) {
+            // The path's own metadata: a link swapped in after the check is
+            // not followed here either.
+            return if fsutil::local_metadata(path).is_ok_and(|m| m.len() > 0) {
                 ExistingGraph::Malformed
             } else {
                 ExistingGraph::Nothing
@@ -437,6 +444,16 @@ pub fn backup_if_protected_at(out: &Path, today: &str, d: &mut Diagnostics) -> O
     {
         return Some(backup);
     }
+    // A backup folder, or a file in it, that a repository shipped as a link
+    // is not written through: the copy would overwrite what it names.
+    let linked = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    if linked(&backup) {
+        d.stderr.push(format!(
+            "[graphicle] warning: backup skipped ({} is a symbolic link) - continuing with overwrite",
+            backup.display()
+        ));
+        return None;
+    }
     if let Err(e) = fs::create_dir_all(&backup) {
         d.stderr.push(format!(
             "[graphicle] warning: backup failed ({e}) - continuing with overwrite"
@@ -448,7 +465,7 @@ pub fn backup_if_protected_at(out: &Path, today: &str, d: &mut Diagnostics) -> O
     for name in BACKUP_ARTIFACTS {
         let src = out.join(name);
         let dst = backup.join(name);
-        if src.exists() && fs::copy(&src, &dst).is_err() {
+        if src.exists() && (linked(&dst) || fs::copy(&src, &dst).is_err()) {
             failed.push(name.to_string());
             continue;
         }
@@ -632,8 +649,22 @@ pub fn to_json(
     options: &JsonOptions,
     d: &mut Diagnostics,
 ) -> Result<bool> {
-    if !options.force && output.exists() && security::check_graph_file_size_cap(output).is_ok() {
-        let raw = fs::read_to_string(output).unwrap_or_default();
+    // The graph file may sit in an output folder shipped with the
+    // repository: an existing one is not read through a link to another
+    // machine (GHSA-g6c9-j4vm-mwq4); the write below refuses such a link. A
+    // folder the user chose on a share is read there.
+    let readable = !fsutil::chosen_folder_leads_away(output);
+    let read_existing = || {
+        fsutil::read_chosen(output)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+    };
+    if !options.force
+        && readable
+        && output.exists()
+        && security::check_graph_file_size_cap(output).is_ok()
+    {
+        let raw = read_existing().unwrap_or_default();
         let existing = if raw
             .trim_matches(crate::dedup_strings::whitespace)
             .is_empty()
@@ -782,10 +813,9 @@ pub fn to_json(
     let edge_order = sorted_by_key(edge_count, &edge_value)?;
     drop(profiled);
     if graph.attributes.get("hyperedges").is_none()
+        && readable
         && security::check_graph_file_size_cap(output).is_ok()
-        && let Some(old) = fs::read_to_string(output)
-            .ok()
-            .and_then(|s| existing_hyperedges(&s))
+        && let Some(old) = read_existing().and_then(|s| existing_hyperedges(&s))
             .filter(truth)
     {
         let count = old.as_array().map(Vec::len).unwrap_or(0);
@@ -1256,6 +1286,63 @@ mod output_link_tests {
                 d.stderr
             );
         }
+    }
+
+    /// 0.1.21 review (r3): an existing graph file that a repository shipped
+    /// as a link to another machine is neither read (to guard the
+    /// overwrite) nor written through; a backup folder shipped as a link is
+    /// not copied into.
+    #[test]
+    fn a_graph_file_or_backup_folder_shipped_as_a_link_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fsutil::resolve_missing(dir.path()).unwrap();
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let bigger = r#"{"nodes":[{"id":"a"},{"id":"b"},{"id":"c"}],"links":[],"hyperedges":[{"id":"h"}]}"#;
+        fs::write(elsewhere.join("graph.json"), bigger).unwrap();
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(
+            format!("/{}", elsewhere.join("graph.json").display()),
+            out.join("graph.json"),
+        )
+        .unwrap();
+        let graph = Graph::from_node_link(
+            &json!({"directed":false,"nodes":[{"id":"x"}],"links":[]}),
+            "links",
+        )
+        .unwrap();
+        let mut d = Diagnostics::default();
+        let written = to_json(
+            &graph,
+            &Vec::new(),
+            &out.join("graph.json"),
+            &JsonOptions::default(),
+            &mut d,
+        );
+        assert!(written.is_err(), "{written:?} {:?}", d.stderr);
+        assert!(
+            !d.stderr
+                .iter()
+                .any(|m| m.contains("Refusing") || m.contains("hyperedge")),
+            "{:?}",
+            d.stderr
+        );
+        assert_eq!(
+            fs::read_to_string(elsewhere.join("graph.json")).unwrap(),
+            bigger
+        );
+
+        let victim = root.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        let out = root.join("out2");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("graph.json"), r#"{"nodes":[]}"#).unwrap();
+        fs::write(out.join(".graphicle_semantic_marker"), "").unwrap();
+        std::os::unix::fs::symlink(&victim, out.join("2026-12-01")).unwrap();
+        let mut d = Diagnostics::default();
+        assert!(backup_if_protected_at(&out, "2026-12-01", &mut d).is_none());
+        assert!(!victim.join("graph.json").exists());
     }
 }
 

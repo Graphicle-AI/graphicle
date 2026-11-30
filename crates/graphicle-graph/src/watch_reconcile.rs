@@ -313,7 +313,10 @@ pub fn referenced_unscanned_identities(
     live_sources: &BTreeSet<String>,
     rebuilt_sources: &BTreeSet<String>,
 ) -> BTreeSet<String> {
-    let Some(scanned) = std::fs::read(out.join("manifest.json"))
+    // The output folder can come with the repository: not read through a
+    // link to another machine (GHSA-g6c9-j4vm-mwq4); one the user chose on a
+    // share is read there.
+    let Some(scanned) = crate::fsutil::read_chosen(&out.join("manifest.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
     else {
@@ -454,7 +457,14 @@ pub fn plan(
     // at them: on a share the user chose, its own files are there to be
     // checked even while a scan of another folder runs in this process; a
     // path on another machine outside it is not looked at.
-    let _scan = crate::fsutil::begin_scan(o.watch_root);
+    // The project's folder when the watched one lies in it (a subfolder
+    // watch): its output folder and stored files are on the same share.
+    let scanned = if o.watch_root.starts_with(o.project_root) {
+        o.project_root
+    } else {
+        o.watch_root
+    };
+    let _scan = crate::fsutil::begin_scan(scanned);
     let sp = StoredSourcePaths::new(existing, o.out, o.project_root, o.watch_root)
         .with_scan(o.code_files);
     let current = o
@@ -1227,6 +1237,43 @@ mod tests {
             .map(|n| n["id"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>();
         assert_eq!(ids, ["keep"]);
+    }
+
+    /// 0.1.21 review (r3): the previous scan's manifest, which a repository
+    /// can ship in its output folder, is not read through a link to another
+    /// machine (on Unix `//x` is the local `/x`: a read would find it).
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_linked_to_another_machine_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        fs::write(root.join("a.py"), "x = 1\n").unwrap();
+        let out = root.join("graphify-out");
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        let existing = json!({
+            "nodes": [
+                {"id": "a", "label": "a", "source_file": "a.py", "_origin": "ast"},
+                {"id": "ghost", "label": "ghost", "source_file": "ghost.py", "_origin": "ast"}
+            ],
+            "links": [{"source": "a", "target": "ghost", "relation": "imports",
+                "source_file": "a.py", "_origin": "ast"}],
+        });
+        let sp = StoredSourcePaths::new(&existing, &out, &root, &root);
+        let live = BTreeSet::from([sp.absolute_identity("a.py", &root)]);
+        let referenced = || {
+            referenced_unscanned_identities(&existing, &sp, &out, &root, &live, &BTreeSet::new())
+        };
+        fs::write(out.join("manifest.json"), r#"{"a.py": {}}"#).unwrap();
+        assert!(!referenced().is_empty());
+        fs::rename(out.join("manifest.json"), elsewhere.join("manifest.json")).unwrap();
+        std::os::unix::fs::symlink(
+            format!("/{}", elsewhere.join("manifest.json").display()),
+            out.join("manifest.json"),
+        )
+        .unwrap();
+        assert!(referenced().is_empty());
     }
 
     // Graphify 0.9.101, #4896: test_sourceless_ast_collision_keeps_semantic_tier.
