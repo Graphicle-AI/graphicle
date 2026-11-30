@@ -17,7 +17,7 @@ use std::{
     ffi::OsString,
     io::IsTerminal,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use tokio::io::AsyncWriteExt;
 
@@ -759,7 +759,8 @@ enum Command {
     /// Create a consistent, private SQLite backup without stopping the app.
     ///
     /// Without PATH, the backup goes to the data folder's `backups` folder,
-    /// where `graphicle offboard` finds it.
+    /// where `graphicle offboard` finds it. Read-only mode needs a PATH
+    /// outside the data folder.
     Backup { path: Option<PathBuf> },
     /// Restore a database into a new data directory; existing data is never overwritten.
     Restore { path: PathBuf },
@@ -1102,6 +1103,34 @@ fn notice_allowed(command: Option<&Command>) -> bool {
     };
     crate::terminal::human(json)
 }
+/// Whether a backup would enter the data folder; canonicalization errors fail closed.
+fn backup_writes_into_data_folder(path: Option<&Path>, data_folder: &Path) -> bool {
+    let Some(path) = path else {
+        return true;
+    };
+    let Ok(data_folder) = std::fs::canonicalize(data_folder) else {
+        return true;
+    };
+    let mut parent = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    loop {
+        let existing = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &parent
+        };
+        match std::fs::canonicalize(existing) {
+            Ok(existing) => return existing.starts_with(&data_folder),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+        if !parent.pop() {
+            return true;
+        }
+    }
+}
 /// Run one command line (`args` includes the program name). Usage errors,
 /// `--help` and `--version` print and end the process, as clap does.
 pub async fn run<I, T>(args: I) -> Result<()>
@@ -1226,6 +1255,16 @@ where
         )
     {
         return Err(Error::bad(crate::db::READ_ONLY_REFUSAL));
+    }
+    if crate::db::read_only()
+        && let Command::Backup { path } = &command
+        && backup_writes_into_data_folder(path.as_deref(), &directory)
+    {
+        return Err(Error::bad(
+            "This store is open read-only (--read-only or GRAPHICLE_READ_ONLY=1); a backup would \
+             be written into the data folder: name a backup file outside it, as in graphicle \
+             backup /safe/place/graphicle.sqlite3",
+        ));
     }
     if let Command::Hook {
         client,

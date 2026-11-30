@@ -40,6 +40,7 @@ write, such as `sync`, `login` and `config set`, are refused with a message.
 Use it to serve a store from read-only media, or to query the only copy of
 one. A project whose saved query files were written by another version is
 read from the store instead, more slowly.
+`backup` in read-only mode needs a PATH outside the data folder.
 
 - The folder must hold a SQLite store last used by this version of
   Graphicle (its `version.json`), and its write-ahead log
