@@ -1,9 +1,7 @@
 // Adapted from Graphify 0.9.103 (16218bfc), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/detect.py
 //! Anchored ignore rules, tracked-file exemptions and reusable path predicates.
-use crate::{
-    Result, detect_documents, detect_types, fsutil, io_compat, path_syntax, paths, process,
-};
+use crate::{Result, detect_types, fsutil, io_compat, path_syntax, paths, process};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -21,7 +19,9 @@ pub struct EncodingWarnings {
 }
 impl EncodingWarnings {
     pub fn read(&mut self, path: &Path) -> Result<String> {
-        let raw = fs::read(path).map_err(|e| io_compat::read_error(&e, path))?;
+        // A link on the way to another machine is refused, not followed
+        // (GHSA-g6c9-j4vm-mwq4).
+        let raw = fsutil::read_local(path).map_err(|e| io_compat::read_error(&e, path))?;
         let utf8 = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
         if let Ok(text) = std::str::from_utf8(utf8) {
             return Ok(text.into());
@@ -164,7 +164,7 @@ fn git_dir_is_local_from(root: &Path) -> bool {
         if dot_git.is_dir() {
             // Links from the parts git looks at to another machine are
             // refused here, not climbed past.
-            if !git_dir_files_are_local(&dot_git) {
+            if !git_dir_files_are_local(&dot_git, folder) {
                 return false;
             }
             // git passes over a `.git` folder that is not a repository and
@@ -188,6 +188,17 @@ fn pointer_value(raw: &str) -> Option<&str> {
     // git reads the value as a C string, which ends at a NUL byte: a value
     // holding one names some other folder than the one checked here.
     (!value.is_empty() && value == value.trim() && !value.contains('\0')).then_some(value)
+}
+/// The `gitdir:` value of the `.git` file `dot_git`, read as
+/// [`git_file_is_local`] reads it: one space after `gitdir:` at most, then
+/// [`pointer_value`]. `None` when the file cannot be read (or lies behind a
+/// link to another machine), has no `gitdir:` line, or holds a value git
+/// would read differently.
+fn gitdir_value(dot_git: &Path) -> Option<String> {
+    let text = fsutil::read_local(dot_git).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    let value = text.strip_prefix("gitdir:")?;
+    pointer_value(value.strip_prefix(' ').unwrap_or(value)).map(str::to_owned)
 }
 /// Whether git would stop its search at the `.git` folder `dot_git`, as
 /// git's own test does: `HEAD` is a symbolic ref (`ref: refs/...`) or an
@@ -222,28 +233,44 @@ fn git_takes_as_repository(dot_git: &Path) -> bool {
             return false;
         }
     }
-    let common = match fsutil::read_local(&dot_git.join("commondir")) {
+    let commons = match fsutil::read_local(&dot_git.join("commondir")) {
         Ok(raw) => {
             let raw = String::from_utf8_lossy(&raw).into_owned();
             let Some(raw) = pointer_value(&raw) else {
                 return false;
             };
-            match fsutil::resolve_missing(&dot_git.join(raw)) {
-                Ok(common) => common,
-                Err(_) => return false,
-            }
+            // Both readings of a value with `..` in it (see [`both_forms`])
+            // must hold the repository for the climb to stop.
+            both_forms(&dot_git.join(raw))
         }
         Err(e) if fsutil::is_refusal(&e) => return false,
-        Err(_) => dot_git.to_path_buf(),
+        Err(_) => vec![dot_git.to_path_buf()],
     };
-    ["objects", "refs"].iter().all(|part| {
-        let path = common.join(part);
-        !fsutil::link_points_remote(&path) && path.is_dir()
+    commons.iter().all(|common| {
+        ["objects", "refs"].iter().all(|part| {
+            let path = common.join(part);
+            !fsutil::link_points_remote(&path) && path.is_dir()
+        })
     })
 }
+/// `path` and, when it differs, its lexical form (`..` applied to the text,
+/// as Windows applies it before any link is followed, and as git applies it
+/// to alternates on every platform). A check that follows links first
+/// ([`fsutil::resolve_missing`]) reads the first; Windows opens the second.
+/// Both are checked.
+fn both_forms(path: &Path) -> Vec<PathBuf> {
+    let lexical = absolute_lexical(path);
+    if lexical == path {
+        vec![lexical]
+    } else {
+        vec![path.to_path_buf(), lexical]
+    }
+}
 fn git_file_is_local(root: &Path, dot_git: &Path) -> bool {
-    let Ok(text) = fsutil::read_local(dot_git) else {
-        return true;
+    let text = match fsutil::read_local(dot_git) {
+        Ok(text) => text,
+        Err(e) if fsutil::is_refusal(&e) => return false,
+        Err(_) => return true,
     };
     let text = String::from_utf8_lossy(&text);
     let Some(value) = text.strip_prefix("gitdir:") else {
@@ -263,16 +290,24 @@ fn git_file_is_local(root: &Path, dot_git: &Path) -> bool {
     } else {
         root.join(given)
     };
-    !fsutil::link_points_remote(&gd) && git_dir_files_are_local(&gd)
+    // A value with `..` names one folder when links are followed first and
+    // another when `..` is applied to the text (Windows): both are checked.
+    both_forms(&gd)
+        .iter()
+        .all(|gd| !fsutil::link_points_remote(gd) && git_dir_files_are_local(gd, root))
 }
-/// Whether the files git reads from the git directory `gd` keep it local:
-/// none of the parts git opens first (`HEAD`, `objects`, `refs`, `index`,
-/// `packed-refs`, here or in the common directory) is a link to another
-/// machine, no `commondir` or `objects/info/alternates` names another
-/// machine, and no config (here or in the common directory) includes another
-/// file or holds a value naming another machine. git follows all of them, and
-/// an archive or vendored checkout can ship any of them.
-fn git_dir_files_are_local(gd: &Path) -> bool {
+/// Whether the files git reads from the git directory `gd` (whose work tree
+/// is `top`) keep it local: none of the parts git opens first (`HEAD`,
+/// `objects`, `refs`, `index`, `packed-refs`, here or in the common
+/// directory) is a link to another machine, nor is any entry deeper in
+/// either folder ([`GitTreeWalk`]); no `commondir` or
+/// `objects/info/alternates` names another machine; no config (here or in
+/// the common directory) includes another file or holds a value naming
+/// another machine; and no path-valued setting git reads (`core.worktree`,
+/// `core.excludesFile`, `core.attributesFile`, `core.hooksPath`) leads there
+/// through a link. git follows all of them, and an archive or vendored
+/// checkout can ship any of them.
+fn git_dir_files_are_local(gd: &Path, top: &Path) -> bool {
     let linked_away = |dir: &Path| {
         [
             "HEAD",
@@ -306,134 +341,358 @@ fn git_dir_files_are_local(gd: &Path) -> bool {
     if remote(&commondir) || (!commondir.is_empty() && pointer_value(&commondir).is_none()) {
         return false;
     }
-    let common = match commondir.trim() {
-        "" => gd.to_path_buf(),
-        raw if Path::new(raw).is_absolute() => PathBuf::from(raw),
-        raw => gd.join(raw),
+    let commons = match commondir.trim() {
+        "" => vec![gd.to_path_buf()],
+        raw if Path::new(raw).is_absolute() => both_forms(Path::new(raw)),
+        raw => both_forms(&gd.join(raw)),
     };
-    if fsutil::link_points_remote(&common) || linked_away(&common) {
+    let mut walk = GitTreeWalk::default();
+    if !walk.is_local(gd) {
         return false;
     }
-    let mut seen = HashSet::new();
-    if !alternates_are_local(&common.join("objects"), 0, &mut seen, &text, &remote) {
-        return false;
+    let mut configs = vec![gd.join("config"), gd.join("config.worktree")];
+    for common in &commons {
+        if fsutil::link_points_remote(common) || linked_away(common) || !walk.is_local(common) {
+            return false;
+        }
+        let objects = common.join("objects");
+        if !alternates_are_local(&objects, 0, &mut HashMap::new(), &mut walk, &text, &remote) {
+            return false;
+        }
+        configs.push(common.join("config"));
     }
-    [
-        gd.join("config"),
-        common.join("config"),
-        gd.join("config.worktree"),
-    ]
-    .iter()
-    .all(|path| git_config_is_local(path))
+    let mut settings = Vec::new();
+    for config in &configs {
+        let Some(paths) = git_config_paths(config) else {
+            return false;
+        };
+        settings.extend(paths.iter().cloned());
+    }
+    config_paths_are_local(&settings, gd, top)
+}
+/// Entries one check of a repository's git folders looks at, at most; a
+/// git folder holding more is refused rather than walked further (git is
+/// then not run there, and the caller reads the folder without it).
+const GIT_TREE_ENTRIES: usize = 200_000;
+/// Folders deep, at most, below a git folder.
+const GIT_TREE_DEPTH: usize = 32;
+/// A walk of git folders (the git directory, the common directory and the
+/// alternate object folders) that refuses any entry that is a link to
+/// another machine (GHSA-g6c9-j4vm-mwq4). git opens files anywhere in them:
+/// refs under `refs/`, packs and loose objects by name under `objects/`,
+/// `info/*`, `shallow`, `sharedindex.*`, the state of a rebase or merge, and
+/// any of them through a link. Only names and entry types are read (no
+/// `stat` of plain entries); each link is resolved, and a local one to a
+/// folder is walked where it leads. Each folder is walked once per check.
+#[derive(Default)]
+struct GitTreeWalk {
+    seen: HashSet<PathBuf>,
+    entries: usize,
+}
+/// Where a folder lies in a git folder, for the parts the walk does not
+/// list.
+#[derive(Clone, Copy, PartialEq)]
+enum GitPlace {
+    Top,
+    Other,
+    Lfs,
+    LfsObjects,
+    LfsFanOut,
+    /// Checked as an entry (a link is resolved), not listed.
+    Unlisted,
+}
+impl GitPlace {
+    fn child(self, name: &std::ffi::OsStr) -> GitPlace {
+        match (self, name.to_str()) {
+            // A submodule's or a linked worktree's own git folder is read
+            // through that checkout's `.git`, and checked there.
+            (GitPlace::Top, Some("modules" | "worktrees")) => GitPlace::Unlisted,
+            (GitPlace::Top, Some("lfs")) => GitPlace::Lfs,
+            (GitPlace::Lfs, Some("objects")) => GitPlace::LfsObjects,
+            (GitPlace::LfsObjects, _) => GitPlace::LfsFanOut,
+            // Git LFS's object files (`lfs/objects/ab/cd/<hash>`) are not
+            // listed: git never opens them, and a large store would cost
+            // more than the rest of the walk.
+            (GitPlace::LfsFanOut | GitPlace::Unlisted, _) => GitPlace::Unlisted,
+            _ => GitPlace::Other,
+        }
+    }
+}
+impl GitTreeWalk {
+    /// Whether no entry under the git folder `dir` (resolved first) is a
+    /// link to another machine, within the walk's bounds.
+    fn is_local(&mut self, dir: &Path) -> bool {
+        match fsutil::resolve_missing(dir) {
+            Ok(real) => self.folder_is_local(&real, 0, GitPlace::Top),
+            Err(_) => false,
+        }
+    }
+    fn folder_is_local(&mut self, dir: &Path, depth: usize, place: GitPlace) -> bool {
+        if depth > GIT_TREE_DEPTH {
+            return false;
+        }
+        if !self.seen.insert(dir.to_path_buf()) {
+            return true;
+        }
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            // A file is not walked; a folder that cannot be listed is not
+            // taken as free of links.
+            Err(_) => return !dir.is_dir(),
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            self.entries += 1;
+            if self.entries > GIT_TREE_ENTRIES {
+                return false;
+            }
+            let Ok(kind) = entry.file_type() else {
+                return false;
+            };
+            let next = place.child(&entry.file_name());
+            let real = if kind.is_symlink() {
+                // A link that leads to another machine, or that cannot be
+                // resolved (a loop), is refused.
+                match fsutil::resolve_missing(&entry.path()) {
+                    Ok(real) => real,
+                    Err(_) => return false,
+                }
+            } else if kind.is_dir() {
+                entry.path()
+            } else {
+                continue;
+            };
+            if next != GitPlace::Unlisted
+                && real.is_dir()
+                && !self.folder_is_local(&real, depth + 1, next)
+            {
+                return false;
+            }
+        }
+        true
+    }
 }
 /// Whether the alternate object folders git reads from `objects` stay
 /// local: each line of `info/alternates`, taken relative to `objects` as git
-/// takes it, may not name another machine or pass through a link to one, and
+/// takes it, may not name another machine or pass through a link to one, no
+/// entry of an alternate folder may be a link to one ([`GitTreeWalk`]), and
 /// the alternates of each alternate are checked in turn, to the depth git
-/// follows (5).
+/// follows: git reads the file of an alternate five levels down, then
+/// ignores its lines.
 fn alternates_are_local(
     objects: &Path,
     depth: usize,
-    seen: &mut HashSet<PathBuf>,
+    seen: &mut HashMap<PathBuf, usize>,
+    walk: &mut GitTreeWalk,
     text: &dyn Fn(PathBuf) -> Option<String>,
     remote: &dyn Fn(&str) -> bool,
 ) -> bool {
-    // Each folder is checked once; more than 256 in all is refused rather
-    // than walked (a file of `.` lines would otherwise multiply the work).
-    if depth > 5 || !seen.insert(objects.to_path_buf()) {
+    // Each folder is checked again only when reached at a smaller depth,
+    // where git follows more of the chain; more than 256 folders in all are
+    // refused rather than walked.
+    if seen.get(objects).is_some_and(|known| *known <= depth) {
         return true;
     }
+    seen.insert(objects.to_path_buf(), depth);
     if seen.len() > 256 {
         return false;
     }
     let Some(alternates) = text(objects.join("info/alternates")) else {
         return false;
     };
+    if depth > 5 {
+        return true;
+    }
     // git reads the file as a C string, which ends at a NUL byte.
     if alternates.contains('\0') {
         return false;
     }
+    // git appends a relative line to the folder's real path and then
+    // applies `..` to the text.
+    let Ok(base) = fsutil::resolve_missing(objects) else {
+        return false;
+    };
     alternates.lines().all(|line| {
         if line.is_empty() || line.starts_with('#') {
             return true;
+        }
+        walk.entries += 1;
+        if walk.entries > GIT_TREE_ENTRIES {
+            return false;
         }
         // git takes the line as it is, spaces included: a line that does
         // not equal its trimmed form is refused rather than guessed at.
         if line != line.trim() || remote(line) {
             return false;
         }
-        match fsutil::resolve_missing(&objects.join(line)) {
-            Ok(alternate) => alternates_are_local(&alternate, depth + 1, seen, text, remote),
-            Err(_) => false,
-        }
+        both_forms(&base.join(line))
+            .iter()
+            .all(|form| match fsutil::resolve_missing(form) {
+                Ok(alternate) => {
+                    walk.is_local(&alternate)
+                        && alternates_are_local(&alternate, depth + 1, seen, walk, text, remote)
+                }
+                Err(_) => false,
+            })
     })
 }
+/// One path-valued setting: its key (lowercased) and value.
+type ConfigPath = (Vec<u8>, Vec<u8>);
+/// The path-valued settings checked for links ([`config_paths_are_local`]):
+/// `git status` reads the excludes and attributes files and works in
+/// `core.worktree`; the hook commands use `core.hooksPath`.
+const PATH_KEYS: [&[u8]; 4] = [
+    b"core.worktree",
+    b"core.excludesfile",
+    b"core.attributesfile",
+    b"core.hookspath",
+];
 /// Whether a git config file keeps git local: no `include.*` or
 /// `includeIf.*` key and no value naming another machine. git itself reads
 /// it (`--no-includes`, so nothing else is opened), since its quoting,
-/// continued lines and byte order mark are easy to read differently. The
-/// answer is kept per file content, as a sync and each answer ask again.
-fn git_config_is_local(path: &Path) -> bool {
-    static SEEN: LazyLock<Mutex<HashMap<(PathBuf, u64), bool>>> = LazyLock::new(Default::default);
-    let Ok(real) = fsutil::resolve_missing(path) else {
-        return false;
-    };
+/// continued lines and byte order mark are easy to read differently. `Some`
+/// holds the file's path-valued settings ([`PATH_KEYS`]), checked by the
+/// caller against links. The answer is kept per file content, as a sync and
+/// each answer ask again.
+fn git_config_paths(path: &Path) -> Option<std::sync::Arc<Vec<ConfigPath>>> {
+    type Known = HashMap<(PathBuf, u64), Option<std::sync::Arc<Vec<ConfigPath>>>>;
+    static SEEN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
+    let real = fsutil::resolve_missing(path).ok()?;
     if !real.is_file() {
-        return true;
+        return Some(Default::default());
     }
-    let Ok(content) = fs::read(&real) else {
-        return false;
-    };
+    let content = fs::read(&real).ok()?;
     let key = (real.clone(), {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         content.hash(&mut hasher);
         hasher.finish()
     });
-    if let Some(local) = SEEN.lock().ok().and_then(|seen| seen.get(&key).copied()) {
-        return local;
+    if let Some(known) = SEEN.lock().ok().and_then(|seen| seen.get(&key).cloned()) {
+        return known;
     }
-    // Run from an empty folder of our own, with git's search stopped above
-    // it: `git config` looks for a repository in its working folder first,
-    // and the process's own working folder may be the repository itself.
-    let Some(probe) = git_probe_folder() else {
-        return false;
+    // Run from an empty folder of our own, which is also given as the git
+    // folder: `git config` looks for a repository in its working folder
+    // first, and the process's own working folder may be the repository
+    // itself. With `GIT_DIR` set git searches nowhere, so no folder above is
+    // read either (the search limit stays as a second guard where its
+    // value cannot be split).
+    let probe = git_probe_folder()?;
+    let mut command = Command::new("git");
+    command
+        .args(fsutil::GIT_SAFE_ARGS)
+        .args(["config", "--no-includes", "--list", "-z", "--file"])
+        .arg(&real)
+        .current_dir(&probe)
+        .env("GIT_DIR", &probe);
+    match ceiling_value(probe.parent().unwrap_or(&probe)) {
+        Some(ceiling) => command.env("GIT_CEILING_DIRECTORIES", ceiling),
+        None => command.env_remove("GIT_CEILING_DIRECTORIES"),
     };
-    let run = process::capture(
-        Command::new("git")
-            .args(fsutil::GIT_SAFE_ARGS)
-            .args(["config", "--no-includes", "--list", "-z", "--file"])
-            .arg(&real)
-            .current_dir(&probe)
-            .env("GIT_CEILING_DIRECTORIES", probe.parent().unwrap_or(&probe)),
-        Duration::from_secs(10),
-    );
-    let local = match run {
-        Ok(output) if output.success => output
-            .stdout
-            .split(|b| *b == 0)
-            .filter(|e| !e.is_empty())
-            .all(|entry| {
-                let (key, value) = match entry.iter().position(|b| *b == b'\n') {
-                    Some(at) => (&entry[..at], &entry[at + 1..]),
-                    None => (entry, &entry[entry.len()..]),
-                };
-                let key = key.to_ascii_lowercase();
-                !key.starts_with(b"include.")
-                    && !key.starts_with(b"includeif.")
-                    && !runs_a_command(&key, value.trim_ascii())
-                    && !fsutil::remote_spelling(without_path_magic(value.trim_ascii()))
-            }),
+    let run = process::capture(&mut command, Duration::from_secs(10));
+    let known = match run {
+        Ok(output) if output.success => {
+            let mut paths = Vec::new();
+            let local = output
+                .stdout
+                .split(|b| *b == 0)
+                .filter(|e| !e.is_empty())
+                .all(|entry| {
+                    let (key, value) = match entry.iter().position(|b| *b == b'\n') {
+                        Some(at) => (&entry[..at], &entry[at + 1..]),
+                        None => (entry, &entry[entry.len()..]),
+                    };
+                    let key = key.to_ascii_lowercase();
+                    if PATH_KEYS.contains(&key.as_slice()) {
+                        paths.push((key.clone(), value.to_vec()));
+                    }
+                    !key.starts_with(b"include.")
+                        && !key.starts_with(b"includeif.")
+                        && !runs_a_command(&key, value.trim_ascii())
+                        && !fsutil::remote_spelling(without_path_magic(value.trim_ascii()))
+                });
+            local.then(|| std::sync::Arc::new(paths))
+        }
         // git cannot read it: do not run git on it.
-        Ok(_) => false,
+        Ok(_) => None,
         // No git, a timeout or a failed start: git is not run on it, and the
         // answer is not kept, so a later call asks again.
-        Err(_) => return false,
+        Err(_) => return None,
     };
     if let Ok(mut seen) = SEEN.lock() {
-        seen.insert(key, local);
+        seen.insert(key, known.clone());
     }
-    local
+    known
+}
+/// `GIT_CEILING_DIRECTORIES` for `folder`, or `None` when its text holds
+/// the list separator (`:` on Unix, `;` on Windows) and git would read it as
+/// several folders.
+fn ceiling_value(folder: &Path) -> Option<&std::ffi::OsStr> {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    let text = folder.as_os_str();
+    (!text.to_string_lossy().contains(separator)).then_some(text)
+}
+/// Whether the path-valued settings of a git directory `gd` (work tree
+/// `top`) lead nowhere through a link to another machine: `core.worktree`
+/// taken relative to `gd`, the others relative to the work tree (`top`, or
+/// the configured `core.worktree`), as git takes them, each in both its
+/// readings ([`both_forms`]). A value under the user's home (`~`) or git's
+/// own install folder (`%(prefix)/` with a relative rest) is not the
+/// repository's to point elsewhere.
+fn config_paths_are_local(settings: &[ConfigPath], gd: &Path, top: &Path) -> bool {
+    // `Err`: refused (a value that cannot be read as a path here).
+    let value_path = |value: &[u8]| -> std::result::Result<Option<PathBuf>, ()> {
+        let value = without_optional_magic(value.trim_ascii());
+        let (value, prefixed) = match value.strip_prefix(b"%(prefix)/") {
+            Some(rest) => (rest, true),
+            None => (value, false),
+        };
+        let git_absolute = value.first() == Some(&b'/')
+            || (cfg!(windows)
+                && (value.first() == Some(&b'\\')
+                    || (value.len() >= 2 && value[0].is_ascii_alphabetic() && value[1] == b':')));
+        if value.is_empty() || value.starts_with(b"~") || (prefixed && !git_absolute) {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(std::ffi::OsStr::from_bytes(value))
+        };
+        #[cfg(not(unix))]
+        let path = PathBuf::from(std::str::from_utf8(value).map_err(|_| ())?);
+        Ok(Some(path))
+    };
+    let mut tops = vec![top.to_path_buf()];
+    for (key, value) in settings {
+        if key == b"core.worktree" {
+            match value_path(value) {
+                Ok(Some(path)) => tops.push(gd.join(path)),
+                Ok(None) => (),
+                Err(()) => return false,
+            }
+        }
+    }
+    settings.iter().all(|(key, value)| {
+        let path = match value_path(value) {
+            Ok(Some(path)) => path,
+            Ok(None) => return true,
+            Err(()) => return false,
+        };
+        let bases = if key == b"core.worktree" {
+            vec![gd.to_path_buf()]
+        } else {
+            tops.clone()
+        };
+        bases.iter().all(|base| {
+            both_forms(&base.join(&path))
+                .iter()
+                .all(|form| !fsutil::is_unc_like(form) && !fsutil::link_points_remote(form))
+        })
+    })
 }
 /// Whether a config key (lowercased) names a command that the git commands
 /// Graphicle runs (`status`, `ls-files`, `rev-parse`, `config`) may start: a
@@ -518,16 +777,20 @@ fn folder_identity(path: &Path) -> Option<Option<(u64, u64)>> {
 /// A config path value without git's leading path magic, such as
 /// `:(optional)` (git 2.52), which git strips before it reads the path.
 fn without_path_magic(value: &[u8]) -> &[u8] {
-    let value = match value.strip_prefix(b":(") {
+    let value = without_optional_magic(value);
+    // git puts its install folder in place of `%(prefix)/`, but keeps the
+    // rest as written when the rest is itself absolute (`//host/share`).
+    value.strip_prefix(b"%(prefix)/").unwrap_or(value)
+}
+/// A config path value without a leading `:(...)` magic (git 2.52).
+fn without_optional_magic(value: &[u8]) -> &[u8] {
+    match value.strip_prefix(b":(") {
         Some(rest) => rest
             .iter()
             .position(|b| *b == b')')
             .map_or(value, |at| rest[at + 1..].trim_ascii_start()),
         None => value,
-    };
-    // git puts its install folder in place of `%(prefix)/`, but keeps the
-    // rest as written when the rest is itself absolute (`//host/share`).
-    value.strip_prefix(b"%(prefix)/").unwrap_or(value)
+    }
 }
 pub fn absolute_lexical(path: &Path) -> PathBuf {
     let p = if path.is_absolute() {
@@ -609,15 +872,11 @@ pub fn git_info_exclude(root: &Path) -> Option<PathBuf> {
     let directory = if git.is_dir() {
         git
     } else if git.is_file() {
-        let text = fs::read(&git)
-            .ok()
-            .map(|b| detect_documents::decode_ignore(&b))
-            .unwrap_or_default();
-        let value = text
-            .trim_matches(detect_types::py_space)
-            .strip_prefix("gitdir:")?
-            .trim_matches(detect_types::py_space);
-        let given = Path::new(value);
+        // The `gitdir:` and `commondir` values are read as git reads them
+        // ([`gitdir_value`], [`pointer_value`]): a value git would read
+        // differently names no exclude file.
+        let gd = gitdir_value(&git)?;
+        let given = Path::new(&gd);
         // A UNC gitdir or commondir would make Windows authenticate to the
         // host it names when looked at (Graphify 0.9.115, GHSA-g6c9-j4vm-mwq4):
         // such a repository has no exclude file.
@@ -634,15 +893,14 @@ pub fn git_info_exclude(root: &Path) -> Option<PathBuf> {
         }
         let common = gd.join("commondir");
         let text = match fsutil::read_local(&common) {
-            Ok(bytes) => detect_documents::decode_ignore(&bytes),
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(e) if fsutil::is_refusal(&e) => return None,
             Err(_) => String::new(),
         };
-        let raw = text.trim_matches(detect_types::py_space);
-        if raw.is_empty() {
+        if text.is_empty() {
             gd
         } else {
-            let cd = Path::new(raw);
+            let cd = Path::new(pointer_value(&text)?);
             if fsutil::is_unc_like(cd) {
                 return None;
             }
@@ -671,7 +929,9 @@ pub fn load_dir_own_ignore(
     };
     for name in names {
         let file = path.join(name);
-        if file.exists() {
+        // An ignore file that is, or lies behind, a link to another machine
+        // is neither followed nor read (GHSA-g6c9-j4vm-mwq4).
+        if !fsutil::link_points_remote(&file) && file.exists() {
             for raw in fsutil::split_lines(&warnings.read(&file)?) {
                 let line = parse_gitignore_line(raw);
                 if !line.is_empty() {
@@ -1220,11 +1480,9 @@ pub fn linked_worktree_main_root(directory: &Path) -> Option<PathBuf> {
     if fsutil::link_points_remote(&dot_git) || !dot_git.is_file() {
         return None;
     }
-    let content = fs::read(&dot_git).ok()?;
-    let content = String::from_utf8_lossy(&content);
-    let content = content.trim();
-    let gitdir = content.strip_prefix("gitdir:")?.trim();
-    let mut gd = PathBuf::from(gitdir);
+    // Both values are read as git reads them, not trimmed: a value git would
+    // read differently names no main checkout.
+    let mut gd = PathBuf::from(gitdir_value(&dot_git)?);
     // Never look under a UNC gitdir or commondir (GHSA-g6c9-j4vm-mwq4).
     if fsutil::is_unc_like(&gd) {
         return None;
@@ -1233,11 +1491,7 @@ pub fn linked_worktree_main_root(directory: &Path) -> Option<PathBuf> {
     gd = fsutil::resolve_missing(&directory.join(gd)).ok()?;
     let raw = fsutil::read_local(&gd.join("commondir")).ok()?;
     let raw = String::from_utf8_lossy(&raw);
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let mut cd = PathBuf::from(raw);
+    let mut cd = PathBuf::from(pointer_value(&raw)?);
     if fsutil::is_unc_like(&cd) {
         return None;
     }
@@ -1682,6 +1936,387 @@ mod tests {
             assert_eq!(folder_identity(&folder), None);
         }
         let _ = made;
+    }
+
+    /// A `.git` folder git takes for a repository, made by hand.
+    fn bare_git_folder(git: &Path) {
+        fs::create_dir_all(git.join("objects/info")).unwrap();
+        fs::create_dir_all(git.join("refs/heads")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
+    /// A link to another machine anywhere in the git directory or the
+    /// common directory (refs, packs, loose objects, `info/*`, `shallow`,
+    /// `sharedindex.*`, logs, hooks), directly or behind a local link to a
+    /// folder, is refused; a local link is walked where it leads, and the
+    /// walk is bounded in depth. On Unix `//x` is the local path `/x`, so
+    /// the targets exist, and only the check keeps them from being followed.
+    #[cfg(unix)]
+    #[test]
+    fn links_deep_inside_git_folders_are_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let away = tmp.join("away");
+        fs::create_dir_all(&away).unwrap();
+        fs::write(away.join("f"), "x").unwrap();
+        let remote = format!("/{}", away.display());
+        let remote_file = format!("/{}", away.join("f").display());
+        for (n, part) in [
+            "refs/heads/main",
+            "refs/tags",
+            "objects/pack",
+            "objects/info/packs",
+            "objects/ab/cdef0123456789abcdef0123456789abcdef01",
+            "info/exclude",
+            "shallow",
+            "sharedindex.0123456789abcdef0123456789abcdef01234567",
+            "logs/HEAD",
+            "hooks/post-commit",
+            "rebase-merge/head-name",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let repo = tmp.join(format!("deep-{n}"));
+            let git = repo.join(".git");
+            bare_git_folder(&git);
+            let link = git.join(part);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            assert!(git_dir_is_local(&repo), "{part}: before");
+            symlink(&remote_file, &link).unwrap();
+            assert!(!git_dir_is_local(&repo), "{part}");
+            assert!(!git_dir_is_local(&repo.join("sub")), "{part}");
+        }
+        // Behind a local link to a folder.
+        let repo = tmp.join("behind");
+        let git = repo.join(".git");
+        bare_git_folder(&git);
+        let elsewhere = tmp.join("elsewhere-refs");
+        fs::create_dir_all(elsewhere.join("heads")).unwrap();
+        fs::remove_dir_all(git.join("refs")).unwrap();
+        symlink(&elsewhere, git.join("refs")).unwrap();
+        assert!(git_dir_is_local(&repo));
+        symlink(&remote, elsewhere.join("heads/main")).unwrap();
+        assert!(!git_dir_is_local(&repo));
+        // In the common directory of a linked worktree.
+        let main = tmp.join("main");
+        bare_git_folder(&main.join(".git"));
+        let worktree = main.join(".git/worktrees/w");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(worktree.join("HEAD"), "ref: refs/heads/w\n").unwrap();
+        fs::write(worktree.join("commondir"), "../..\n").unwrap();
+        let checkout = tmp.join("checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        fs::write(
+            checkout.join(".git"),
+            format!("gitdir: {}\n", worktree.display()),
+        )
+        .unwrap();
+        assert!(git_dir_is_local(&checkout));
+        symlink(&remote_file, main.join(".git/refs/heads/w")).unwrap();
+        assert!(!git_dir_is_local(&checkout));
+        // A walk deeper than its bound is refused rather than finished.
+        let repo = tmp.join("depth");
+        let git = repo.join(".git");
+        bare_git_folder(&git);
+        let mut deep = git.join("refs/heads");
+        for i in 0..12 {
+            deep.push(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        assert!(git_dir_is_local(&repo));
+        for i in 12..GIT_TREE_DEPTH + 4 {
+            deep.push(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        assert!(!git_dir_is_local(&repo));
+    }
+
+    /// git reads the alternates file of an alternate five levels down, then
+    /// ignores its lines: that file is checked too, and every alternate
+    /// folder is walked for links. A NUL byte after a comment is refused, as
+    /// git's reading stops there.
+    #[cfg(unix)]
+    #[test]
+    fn the_last_alternates_file_git_reads_is_checked() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let away = tmp.join("away");
+        fs::create_dir_all(&away).unwrap();
+        fs::write(away.join("a"), "\n").unwrap();
+        let repo = tmp.join("repo");
+        let git = repo.join(".git");
+        bare_git_folder(&git);
+        let mut previous = git.join("objects");
+        for i in 1..=6 {
+            let alt = tmp.join(format!("alt{i}"));
+            fs::create_dir_all(alt.join("info")).unwrap();
+            fs::write(
+                previous.join("info/alternates"),
+                format!("{}\n", alt.display()),
+            )
+            .unwrap();
+            previous = alt;
+        }
+        assert!(git_dir_is_local(&repo));
+        // Lines at that depth are ignored by git, and here.
+        fs::write(
+            tmp.join("alt6/info/alternates"),
+            "//graphicle-test.invalid/s/objects\n",
+        )
+        .unwrap();
+        assert!(git_dir_is_local(&repo));
+        fs::remove_file(tmp.join("alt6/info/alternates")).unwrap();
+        // The file itself is read.
+        symlink(
+            format!("/{}", away.join("a").display()),
+            tmp.join("alt6/info/alternates"),
+        )
+        .unwrap();
+        assert!(!git_dir_is_local(&repo));
+        fs::remove_file(tmp.join("alt6/info/alternates")).unwrap();
+        // A link inside an alternate folder.
+        fs::create_dir_all(tmp.join("alt3/pack")).unwrap();
+        assert!(git_dir_is_local(&repo));
+        symlink(
+            format!("/{}", away.join("a").display()),
+            tmp.join("alt3/pack/x.pack"),
+        )
+        .unwrap();
+        assert!(!git_dir_is_local(&repo));
+        fs::remove_file(tmp.join("alt3/pack/x.pack")).unwrap();
+        // A folder reached first five levels down is checked again when it
+        // is reached nearer.
+        fs::write(
+            git.join("objects/info/alternates"),
+            format!(
+                "{}\n{}\n",
+                tmp.join("alt1").display(),
+                tmp.join("alt6").display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("alt6/info/alternates"),
+            "//graphicle-test.invalid/s/objects\n",
+        )
+        .unwrap();
+        assert!(!git_dir_is_local(&repo));
+        // NUL after a comment line.
+        let plain = tmp.join("plain");
+        bare_git_folder(&plain.join(".git"));
+        fs::create_dir_all(plain.join("alt1/info")).unwrap();
+        fs::write(
+            plain.join(".git/objects/info/alternates"),
+            "# note\n../../alt1\n",
+        )
+        .unwrap();
+        assert!(git_dir_is_local(&plain));
+        fs::write(
+            plain.join(".git/objects/info/alternates"),
+            "# note\0\n../../alt1\n",
+        )
+        .unwrap();
+        assert!(!git_dir_is_local(&plain));
+    }
+
+    /// `core.worktree` (relative to the git folder) and `core.excludesFile`,
+    /// `core.attributesFile` and `core.hooksPath` (relative to the work
+    /// tree) that lead to another machine through a link in the repository
+    /// are refused; values under the user's home or plain local files are
+    /// not.
+    #[cfg(unix)]
+    #[test]
+    fn config_paths_through_a_link_to_another_machine_are_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let away = tmp.join("away");
+        fs::create_dir_all(&away).unwrap();
+        fs::write(away.join("x"), "*.tmp\n").unwrap();
+        let repo = tmp.join("repo");
+        let git = repo.join(".git");
+        bare_git_folder(&git);
+        symlink(format!("/{}", away.display()), repo.join("linked")).unwrap();
+        fs::write(repo.join("plain-excludes"), "*.tmp\n").unwrap();
+        let config = |text: &str| fs::write(git.join("config"), text).unwrap();
+        for text in [
+            "[core]\n\tworktree = ../linked\n",
+            "[core]\n\texcludesFile = linked/x\n",
+            "[core]\n\tattributesFile = linked/x\n",
+            "[core]\n\thooksPath = linked\n",
+            "[core]\n\texcludesFile = :(optional)linked/x\n",
+        ] {
+            config(text);
+            assert!(!git_dir_is_local(&repo), "{text}");
+        }
+        for text in [
+            "[core]\n\texcludesFile = plain-excludes\n",
+            "[core]\n\texcludesFile = ~/graphicle-test-excludes\n",
+            "[core]\n\thooksPath = .husky\n",
+        ] {
+            config(text);
+            assert!(git_dir_is_local(&repo), "{text}");
+        }
+        // Through the work tree `core.worktree` names.
+        fs::create_dir_all(repo.join("tree")).unwrap();
+        symlink(format!("/{}", away.display()), repo.join("tree/other")).unwrap();
+        config("[core]\n\tworktree = ../tree\n\texcludesFile = plain-excludes\n");
+        assert!(git_dir_is_local(&repo));
+        config("[core]\n\tworktree = ../tree\n\texcludesFile = other/x\n");
+        assert!(!git_dir_is_local(&repo));
+        assert!(ceiling_value(Path::new("/tmp/plain")).is_some());
+        let split = if cfg!(windows) { "/a;b" } else { "/a:b" };
+        assert!(ceiling_value(Path::new(split)).is_none());
+    }
+
+    /// A `gitdir:` or `commondir` value with `..` names one folder when
+    /// links are followed first and another when `..` is applied to the
+    /// text, as Windows applies it: a link to another machine in either is
+    /// refused.
+    #[cfg(unix)]
+    #[test]
+    fn both_readings_of_a_pointer_with_dot_dot_are_checked() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let away = tmp.join("away");
+        bare_git_folder(&away);
+        // Followed first, `lnk/..` is `elsewhere`, which holds a real git
+        // folder `g`; read as text it is the checkout, where `g` leads away.
+        let elsewhere = tmp.join("elsewhere");
+        bare_git_folder(&elsewhere.join("g"));
+        fs::create_dir_all(elsewhere.join("x")).unwrap();
+        let checkout = tmp.join("checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        symlink(elsewhere.join("x"), checkout.join("lnk")).unwrap();
+        fs::write(checkout.join(".git"), "gitdir: lnk/../g\n").unwrap();
+        bare_git_folder(&checkout.join("g"));
+        assert!(git_dir_is_local(&checkout));
+        fs::remove_dir_all(checkout.join("g")).unwrap();
+        symlink(format!("/{}", away.display()), checkout.join("g")).unwrap();
+        assert!(!git_dir_is_local(&checkout));
+        // The same for `commondir`.
+        let repo = tmp.join("repo");
+        let git = repo.join(".git");
+        bare_git_folder(&git);
+        symlink(elsewhere.join("x"), git.join("lnk")).unwrap();
+        fs::write(git.join("commondir"), "lnk/../c\n").unwrap();
+        bare_git_folder(&elsewhere.join("c"));
+        bare_git_folder(&git.join("c"));
+        assert!(git_dir_is_local(&repo));
+        fs::remove_dir_all(git.join("c")).unwrap();
+        symlink(format!("/{}", away.display()), git.join("c")).unwrap();
+        assert!(!git_dir_is_local(&repo));
+    }
+
+    /// `linked_worktree_main_root` and `git_info_exclude` read `gitdir:` and
+    /// `commondir` as git does: a value with stray spaces names no main
+    /// checkout and no exclude file.
+    #[test]
+    fn worktree_pointers_are_read_as_git_reads_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let main = tmp.join("main");
+        bare_git_folder(&main.join(".git"));
+        fs::create_dir_all(main.join(".git/info")).unwrap();
+        fs::write(main.join(".git/info/exclude"), "*.tmp\n").unwrap();
+        let worktree = main.join(".git/worktrees/w");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(worktree.join("commondir"), "../..\n").unwrap();
+        let checkout = tmp.join("checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        let path = fsutil::path_string(&worktree);
+        fs::write(checkout.join(".git"), format!("gitdir: {path}\r\n")).unwrap();
+        assert_eq!(linked_worktree_main_root(&checkout), Some(main.clone()));
+        assert!(git_info_exclude(&checkout).is_some());
+        for text in [format!("gitdir:  {path}\n"), format!("gitdir: {path} \n")] {
+            fs::write(checkout.join(".git"), &text).unwrap();
+            assert_eq!(linked_worktree_main_root(&checkout), None, "{text:?}");
+            assert_eq!(git_info_exclude(&checkout), None, "{text:?}");
+        }
+        fs::write(checkout.join(".git"), format!("gitdir: {path}\n")).unwrap();
+        fs::write(worktree.join("commondir"), " ../..\n").unwrap();
+        assert_eq!(linked_worktree_main_root(&checkout), None);
+        assert_eq!(git_info_exclude(&checkout), None);
+    }
+
+    /// An ignore file that is a link to another machine is neither read
+    /// nor followed, and the encoding-aware reader refuses such a link.
+    #[cfg(unix)]
+    #[test]
+    fn ignore_files_linked_to_another_machine_are_not_read() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        fs::write(tmp.join("rules"), "*.tmp\n").unwrap();
+        let root = tmp.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let remote = format!("/{}", tmp.join("rules").display());
+        symlink(&remote, root.join(".gitignore")).unwrap();
+        symlink(&remote, root.join(".graphicleignore")).unwrap();
+        let mut warnings = EncodingWarnings::default();
+        assert!(
+            load_dir_own_ignore(&root, true, &mut warnings)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(warnings.read(&root.join(".gitignore")).is_err());
+        // A local link is read as before.
+        fs::remove_file(root.join(".gitignore")).unwrap();
+        symlink(tmp.join("rules"), root.join(".gitignore")).unwrap();
+        assert_eq!(
+            load_dir_own_ignore(&root, true, &mut warnings).unwrap().len(),
+            1
+        );
+    }
+
+    /// The spelled-climb check with a Windows junction: a folder reached
+    /// through a junction is checked where it leads and where it is spelled.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_on_the_way_is_checked_both_ways() {
+        let junction = |target: &Path, link: &Path| {
+            Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|out| out.status.success())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let hostile = tmp.join("hostile");
+        fs::create_dir_all(hostile.join("sub")).unwrap();
+        fs::write(
+            hostile.join(".git"),
+            "gitdir: \\\\graphicle-test.invalid\\share\\g\n",
+        )
+        .unwrap();
+        let clean = tmp.join("clean");
+        fs::create_dir_all(clean.join("sub")).unwrap();
+        if !junction(&hostile.join("sub"), &clean.join("link")) {
+            return;
+        }
+        assert!(!git_dir_is_local(&clean.join("link")));
+        assert!(git_dir_is_local(&clean.join("sub")));
+        if junction(&clean.join("sub"), &hostile.join("link")) {
+            assert!(!git_dir_is_local(&hostile.join("link")));
+        }
+        // A junction inside `.git` to a local folder is walked where it
+        // leads.
+        let repo = tmp.join("repo");
+        bare_git_folder(&repo.join(".git"));
+        let refs = tmp.join("refs-elsewhere");
+        fs::create_dir_all(refs.join("heads")).unwrap();
+        fs::remove_dir_all(repo.join(".git/refs")).unwrap();
+        if junction(&refs, &repo.join(".git/refs")) {
+            assert!(git_dir_is_local(&repo));
+        }
     }
 }
 
