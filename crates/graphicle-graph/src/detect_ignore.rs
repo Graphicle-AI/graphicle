@@ -795,6 +795,14 @@ fn config_paths_are_local(
                             || (rest.len() >= 2
                                 && rest[0].is_ascii_alphabetic()
                                 && rest[1] == b':')));
+                // `~/...`: under the user's home, which may be on a share;
+                // a `..` or a link there must not lead to another machine.
+                if !prefixed && let Some(below) = below_home(rest) {
+                    if !home_value_stays(below) {
+                        return Err(());
+                    }
+                    continue;
+                }
                 if rest.starts_with(b"~") || (prefixed && !git_absolute) {
                     continue;
                 }
@@ -842,6 +850,44 @@ fn config_paths_are_local(
             })
         })
     })
+}
+/// The rest of a config value git expands under the user's home (`~` or
+/// `~/rest`; `~\rest` on Windows too), or `None` for any other value.
+fn below_home(value: &[u8]) -> Option<&[u8]> {
+    if value == b"~" {
+        return Some(&[]);
+    }
+    let rest = value.strip_prefix(b"~")?;
+    let sep = rest.first() == Some(&b'/') || (cfg!(windows) && rest.first() == Some(&b'\\'));
+    sep.then(|| &rest[1..])
+}
+/// Whether `rest`, a path a repository's config names under the user's
+/// home (`~/rest`, which git expands from `HOME`), stays off other
+/// machines in both its readings ([`both_forms`]): the home is the user's
+/// own and may be on a share, but a `..` or a link below it must not lead
+/// to another machine or share ([`fsutil::chosen_folder_leads_away`]). With
+/// no home known, git cannot expand the value either.
+fn home_value_stays(rest: &[u8]) -> bool {
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+    // Git for Windows takes the profile folder when `HOME` is not set.
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()));
+    let Some(home) = home else {
+        return true;
+    };
+    #[cfg(unix)]
+    let rest = {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(std::ffi::OsStr::from_bytes(rest))
+    };
+    #[cfg(not(unix))]
+    let Ok(rest) = std::str::from_utf8(rest).map(Path::new) else {
+        return false;
+    };
+    let path = PathBuf::from(home).join(rest);
+    both_forms(&path)
+        .iter()
+        .all(|form| !fsutil::chosen_folder_leads_away(form))
 }
 /// Whether a config key (lowercased) names a command that the git commands
 /// Graphicle runs (`status`, `ls-files`, `rev-parse`, `config`) may start: a
@@ -1039,7 +1085,12 @@ pub fn git_info_exclude(root: &Path) -> Option<PathBuf> {
         } else {
             fsutil::resolve_missing(&root.join(given)).ok()?
         };
-        if fsutil::link_points_remote(&gd) {
+        // Both readings of a `..` in an absolute `gitdir:` (links first,
+        // and the text as Windows reads it), as for the exclude file below.
+        if both_forms(&gd)
+            .iter()
+            .any(|form| fsutil::link_points_remote(form))
+        {
             return None;
         }
         let common = gd.join("commondir");
@@ -2892,6 +2943,70 @@ mod tests {
         fs::remove_dir_all(checkout.join("g")).unwrap();
         symlink(format!("/{}", away.display()), checkout.join("g")).unwrap();
         assert!(git_info_exclude(&checkout).is_none());
+    }
+
+    /// 0.1.21 review (s2): an absolute `gitdir:` with `..` whose text form
+    /// is a link to another machine names no exclude file, though links
+    /// followed first lead to a git folder whose absolute `commondir` stays
+    /// local; and a repository's `~/` path setting that climbs out of the
+    /// home to a link to another machine keeps git out, while one under the
+    /// home keeps git. On Unix `//x` is the local path `/x`.
+    #[cfg(unix)]
+    #[test]
+    fn both_readings_of_a_gitdir_and_home_paths_are_checked() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let away = tmp.join("away");
+        fs::create_dir_all(&away).unwrap();
+        let common = tmp.join("common");
+        fs::create_dir_all(common.join("info")).unwrap();
+        fs::write(common.join("info/exclude"), "*.c\n").unwrap();
+        let elsewhere = tmp.join("elsewhere");
+        fs::create_dir_all(elsewhere.join("x")).unwrap();
+        fs::create_dir_all(elsewhere.join("g")).unwrap();
+        fs::write(
+            elsewhere.join("g/commondir"),
+            format!("{}\n", common.display()),
+        )
+        .unwrap();
+        let checkout = tmp.join("checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        symlink(elsewhere.join("x"), checkout.join("lnk")).unwrap();
+        let gitdir = format!("gitdir: {}/lnk/../g\n", checkout.display());
+        fs::write(checkout.join(".git"), &gitdir).unwrap();
+        fs::create_dir_all(checkout.join("g")).unwrap();
+        assert_eq!(
+            git_info_exclude(&checkout),
+            Some(common.join("info/exclude"))
+        );
+        fs::remove_dir_all(checkout.join("g")).unwrap();
+        symlink(format!("/{}", away.display()), checkout.join("g")).unwrap();
+        assert!(git_info_exclude(&checkout).is_none());
+
+        // `~/` values, expanded from HOME as git expands them.
+        let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
+            return;
+        };
+        let home = PathBuf::from(home);
+        assert_eq!(below_home(b"~"), Some(&b""[..]));
+        assert_eq!(below_home(b"~/x"), Some(&b"x"[..]));
+        assert_eq!(below_home(b"~user/x"), None);
+        assert_eq!(below_home(b"x/~"), None);
+        assert!(home_value_stays(b".gitignore"));
+        let repo = tmp.join("repo");
+        let git = repo.join(".git");
+        bare_git_folder(&git);
+        let link = repo.join("away");
+        symlink(format!("/{}", away.display()), &link).unwrap();
+        let up = "../".repeat(home.components().count().saturating_sub(1));
+        let climb = format!("{up}{}", link.display().to_string().trim_start_matches('/'));
+        assert!(!home_value_stays(climb.as_bytes()), "{climb}");
+        let config = |text: &str| fs::write(git.join("config"), text).unwrap();
+        config("[core]\n\texcludesFile = ~/.gitignore\n");
+        assert!(git_dir_is_local(&repo));
+        config(&format!("[core]\n\texcludesFile = ~/{climb}\n"));
+        assert!(!git_dir_is_local(&repo));
     }
 }
 
