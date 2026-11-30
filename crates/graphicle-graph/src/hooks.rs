@@ -172,20 +172,33 @@ pub fn hooks_dir(root: &Path) -> Result<PathBuf> {
             );
         } else if !raw.is_empty() && !raw.contains(['\n', '\r', '\0']) {
             reject_windows_path(raw, "git rev-parse --git-path hooks")?;
-            let path = crate::extractors::resolution::resolved(&root.join(raw));
+            // The folder is resolved before anything looks at it, and one
+            // that is on another machine, or that a link leads there from,
+            // is refused (GHSA-g6c9-j4vm-mwq4). Everything below uses the
+            // resolved path, so a `..` in git's answer is applied where
+            // links lead, as it was checked.
+            let path = local_hooks_folder(&root.join(raw));
             // Upstream treats an OSError while creating the directory like any
             // other git failure and falls back to `.git/hooks`.
-            if hooks_path_allowed(root, &path) {
-                if fs::create_dir_all(&path).is_ok() {
-                    return Ok(path);
+            if let Ok(path) = path.as_ref()
+                && hooks_path_allowed(root, path)
+            {
+                if fs::create_dir_all(path).is_ok() {
+                    return Ok(path.clone());
                 }
             } else {
-                eprintln!(
-                    "[graphicle hooks] refusing hooks path {}: it is outside {}. Installing into the default git hooks directory instead (#3869).",
-                    path.display(),
-                    crate::extractors::resolution::resolved(root).display()
-                );
+                match &path {
+                    Ok(path) => eprintln!(
+                        "[graphicle hooks] refusing hooks path {}: it is outside {}. Installing into the default git hooks directory instead (#3869).",
+                        path.display(),
+                        crate::extractors::resolution::resolved(root).display()
+                    ),
+                    Err(e) => eprintln!(
+                        "[graphicle hooks] refusing hooks path: {e}. Installing into the default git hooks directory instead."
+                    ),
+                }
                 if let Some(default) = builtin_hooks_dir(root)
+                    && let Ok(default) = local_hooks_folder(&default)
                     && fs::create_dir_all(&default).is_ok()
                 {
                     return Ok(default);
@@ -193,9 +206,33 @@ pub fn hooks_dir(root: &Path) -> Result<PathBuf> {
             }
         }
     }
-    let path = root.join(".git/hooks");
+    let path = local_hooks_folder(&root.join(".git/hooks"))?;
     fs::create_dir_all(&path).map_err(crate::Error::from)?;
     Ok(path)
+}
+/// `path` resolved, or an error when it is on another machine or a link on
+/// the way leads there (GHSA-g6c9-j4vm-mwq4): a hooks folder is never
+/// created, listed or written there.
+fn local_hooks_folder(path: &Path) -> Result<PathBuf> {
+    if crate::fsutil::is_unc_like(path) {
+        return Err(format!(
+            "git hooks are not used in {}: it is on another machine",
+            path.display()
+        )
+        .into());
+    }
+    crate::fsutil::resolve_missing(path).map_err(|_| {
+        format!(
+            "git hooks are not used in {}: a link on the way leads to another machine or cannot be resolved",
+            path.display()
+        )
+        .into()
+    })
+}
+/// Whether the hook file `path` is a link (or lies behind one) to another
+/// machine: it is then neither probed, read nor written.
+fn hook_points_remote(path: &Path) -> bool {
+    crate::fsutil::is_unc_like(path) || crate::fsutil::link_points_remote(path)
 }
 pub fn user_hooks_dir(path: &Path) -> PathBuf {
     if path.file_name().and_then(|s| s.to_str()) == Some("_") {
@@ -234,6 +271,12 @@ pub fn install_hook(
     end: &str,
 ) -> Result<String> {
     let path = dir.join(name);
+    if hook_points_remote(&path) {
+        return Ok(format!(
+            "left alone: {} leads to another machine",
+            path.display()
+        ));
+    }
     if path.exists() {
         let content = read_hook(&path)?;
         if content.contains(marker) {
@@ -275,6 +318,12 @@ pub fn install_hook(
 }
 pub fn uninstall_hook(dir: &Path, name: &str, marker: &str, end: &str) -> Result<String> {
     let path = dir.join(name);
+    if hook_points_remote(&path) {
+        return Ok(format!(
+            "left alone: {} leads to another machine",
+            path.display()
+        ));
+    }
     if !path.exists() {
         return Ok(format!("no {name} hook found - nothing to remove."));
     }
@@ -599,6 +648,9 @@ pub fn status(path: &Path) -> Result<String> {
     let check = |kind: HookKind| {
         let (marker, end) = kind.markers();
         let p = dir.join(kind.name());
+        if hook_points_remote(&p) {
+            return "not installed (the hook leads to another machine, left alone)".into();
+        }
         if !p.exists() {
             return "not installed".into();
         }
@@ -673,6 +725,53 @@ mod tests {
         // Pin the hooks dir locally so a global core.hooksPath never leaks in.
         let hooks = root.join(".git/hooks");
         git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    }
+
+    /// A hook file that is a link to another machine is neither probed,
+    /// read nor written, and a hooks folder git names through an in-tree
+    /// link to another machine is not used. On Unix `//x` is the local path
+    /// `/x`, so the targets exist, and only the check keeps them unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn hooks_linked_to_another_machine_are_left_alone() {
+        use super::{hooks_dir, install_hook, local_hooks_folder, uninstall_hook};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = crate::fsutil::resolve_missing(tmp.path()).unwrap();
+        let mine = "#!/bin/sh\necho mine\n";
+        let target = base.join("target");
+        std::fs::write(&target, mine).unwrap();
+        let dir = base.join("hooks");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(
+            format!("/{}", target.display()),
+            dir.join("post-commit"),
+        )
+        .unwrap();
+        let (start, end) = ("# graphicle-hook-start", "# graphicle-hook-end");
+        let message =
+            install_hook(&dir, "post-commit", &format!("{start}\nx\n{end}\n"), start, end).unwrap();
+        assert!(message.starts_with("left alone"), "{message}");
+        let message = uninstall_hook(&dir, "post-commit", start, end).unwrap();
+        assert!(message.starts_with("left alone"), "{message}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), mine);
+        assert!(local_hooks_folder(Path::new("//graphicle-test.invalid/s/hooks")).is_err());
+        // `core.hooksPath` naming an in-tree folder that links away.
+        let away = base.join("away");
+        std::fs::create_dir_all(&away).unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_repo(&repo);
+        std::os::unix::fs::symlink(format!("/{}", away.display()), repo.join(".husky")).unwrap();
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["config", "core.hooksPath", ".husky"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(hooks_dir(&repo).is_err());
+        assert!(status(&repo).is_err());
+        assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
     }
 
     /// Hook blocks name the executable that installed them. A block another

@@ -73,6 +73,23 @@ fn resolved(folder: &Path, printed: &str) -> PathBuf {
     path.canonical().unwrap_or(path)
 }
 
+/// Whether `path` names its folder without `.`, `..` or a link at its last
+/// part: canonical, or a missing last part under a canonical folder.
+fn plain_canonical(path: &Path) -> bool {
+    let plain = path.components().all(|part| {
+        !matches!(
+            part,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    });
+    plain
+        && !path.is_symlink()
+        && (path.canonical().is_ok_and(|real| real == path)
+            || path
+                .parent()
+                .is_some_and(|parent| parent.canonical().is_ok_and(|real| real == parent)))
+}
+
 /// The repository containing `folder` (`None` outside one, or without
 /// `git`), and the hooks folder setup may write: the one Git runs
 /// (`git rev-parse --git-path hooks`, which follows `core.hooksPath`) when
@@ -91,6 +108,14 @@ pub fn repository(folder: &Path) -> Option<Repository> {
             match &common {
                 _ if remote => Err(format!(
                     "the hooks folder {} leads to another machine",
+                    hooks.display()
+                )),
+                // A path that could not be made canonical (a link that
+                // leads nowhere, or a missing folder with `..` in its path)
+                // is compared as text, where `x/..` would pass for a folder
+                // inside the Git folder: such a hooks folder is not used.
+                _ if !plain_canonical(&hooks) => Err(format!(
+                    "the hooks folder {} could not be resolved",
                     hooks.display()
                 )),
                 Some(common) if hooks.starts_with(common) => Ok(hooks),
@@ -390,6 +415,49 @@ mod tests {
         );
         assert!(block.contains("graphicle='C:/Program Files/Graphicle/graphicle.exe'"));
         assert!(block.contains("--data-dir 'D:/Profile/AppData/Local/Graphicle' sync '"));
+    }
+
+    /// A hooks folder git names with `..` in it, or through a link that
+    /// leads nowhere, could not be made canonical and is compared as text:
+    /// it is not used.
+    #[test]
+    fn hooks_folders_with_dot_dot_or_a_dangling_link_are_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonical().unwrap();
+        std::fs::create_dir_all(base.join("git/hooks")).unwrap();
+        assert!(plain_canonical(&base.join("git/hooks")));
+        assert!(plain_canonical(&base.join("git/missing")));
+        assert!(!plain_canonical(&base.join("git/../elsewhere/hooks")));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("nowhere"), base.join("git/dangling")).unwrap();
+            assert!(!plain_canonical(&base.join("git/dangling")));
+            // In a repository: git prints the configured path as it is.
+            let repo = base.join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            let git = |args: &[&str]| {
+                std::process::Command::new("git")
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(args)
+                    .output()
+                    .is_ok_and(|out| out.status.success())
+            };
+            if !git(&["init", "-q"]) {
+                return;
+            }
+            assert!(git(&[
+                "config",
+                "core.hooksPath",
+                ".git/hooks/../../../outside-missing"
+            ]));
+            let found = repository(&repo).unwrap();
+            assert!(found.hooks.is_err(), "{:?}", found.hooks);
+        }
     }
 
     fn sample() -> String {
