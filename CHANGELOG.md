@@ -81,7 +81,7 @@ again once: the extraction output changed (AST cache schema 13).
   honour the filesystem's filename limit, make their folders and take
   nodes without a label; community cohesion stays within 0 to 1.
 
-## 0.1.20 - 2026-11-26
+## 0.1.20 - 2026-11-29
 
 Every crate is at 0.1.20, and `graphicle --version` prints
 `graphicle 0.1.20 (core)`. The Python and TypeScript SDKs are at 0.1.20 too.
@@ -115,11 +115,20 @@ extraction cache is kept per version).
   - a shell script's paths must also stay inside the folder being
     indexed, so a script's link to a file outside it is no longer made;
   - git is not run in a checkout whose git files (`.git` file or folder,
-    `commondir`, alternates, config) lead it to another machine or
-    include other config files; such a checkout is indexed without git,
+    `commondir`, alternates, config, submodules) lead it to another
+    machine, include
+    other config files or define a filter command (Git LFS's own filter
+    is allowed), looking past a `.git` folder that is not a repository as
+    git does; such a checkout is indexed without git,
     so its `info/exclude` and `core.excludesFile` rules are not applied.
   Two path separators of either kind at the start count as another
   machine, as do Windows device and `\??\` paths other than a local drive.
+  A path is also refused when one of its folders below the folder being
+  indexed (or anywhere in it, outside every indexed folder) is a link to
+  another machine. Known limits, to be lifted in a later release: a
+  repository on a network share whose git files point into the same share
+  is indexed without git, and Cargo workspace links between crates on a
+  share can be missing.
 - url goes from 2.5.8 to 2.5.9 in every crate (with form_urlencoded
   1.2.3), for RUSTSEC-2026-0592: `Url::origin()` recursed once per nested
   `blob:` prefix, so one crafted URL, such as a next-page link from a
@@ -137,6 +146,18 @@ extraction cache is kept per version).
   "not writable", and on Linux an empty `XDG_DATA_HOME` put the store in
   the folder the command ran from. The Python SDK already read them this
   way (#47, by @leninworld).
+- An empty `CLAUDE_CONFIG_DIR` or `CODEX_HOME` counts as unset in
+  `graphicle sessions import`, which failed with "Transcript path not
+  found", and in `setup` and `connect codex --hooks`, which wrote Codex's
+  `hooks.json` to the current folder (#48, by @leninworld).
+- An empty `CARGO_HOME` counts as unset, as in Cargo: `graphicle update`
+  and `graphicle uninstall` did not recognise a `cargo install` and gave
+  the install script and `rm` commands instead of Cargo's (#49, by
+  @leninworld).
+- An empty `PGPASSFILE` or `HOME` counts as unset when reading the
+  PostgreSQL password file, as in libpq: an empty `PGPASSFILE` looked for a
+  file named "" instead of `~/.pgpass`, and an empty `HOME` read `.pgpass`
+  from the current folder (#50, by @leninworld).
 
 ## 0.1.19 - 2026-11-21
 

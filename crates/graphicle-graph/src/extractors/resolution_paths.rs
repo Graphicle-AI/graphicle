@@ -22,10 +22,7 @@ pub fn resolve_cached(path: &Path) -> io::Result<PathBuf> {
     // A path on another machine that a scanned file names is not looked at
     // (GHSA-g6c9-j4vm-mwq4); `resolve_missing_from` checks each step too.
     if !fsutil::may_look_at(path) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "a path on another machine named by a scanned file is not looked at",
-        ));
+        return Err(fsutil::refused());
     }
     // Absolute paths are independent of the process's working directory. On
     // macOS, asking for it on every cache hit performs filesystem syscalls.
@@ -60,9 +57,14 @@ fn resolve_key(key: &Path) -> io::Result<PathBuf> {
     };
     // Stop when the parent is not shorter: on Windows a UNC share
     // (`\\server\share`) yields `Prefix, RootDir` and is its own parent.
-    // On Unix a parent is always shorter.
+    // On Unix a parent is always shorter. Stop at a root too (`Prefix,
+    // RootDir`): a bare prefix such as `\\?\Volume{...}`, with no folder
+    // separator, is refused as a device during a scan.
     let resolved = match parent {
-        Some((parent, tail)) if parent.as_os_str().len() < key.as_os_str().len() => {
+        Some((parent, tail))
+            if !matches!(tail, std::path::Component::RootDir)
+                && parent.as_os_str().len() < key.as_os_str().len() =>
+        {
             let base = resolve_key(&parent)?;
             fsutil::resolve_missing_from(&base, Path::new(tail.as_os_str()))?
         }
@@ -148,7 +150,14 @@ pub fn resolve_c_include_path(raw: &str, source: &str) -> io::Result<Option<Path
     if !path_syntax::posix_name(&parts).is_empty() {
         parts.pop();
     }
-    let candidate = resolve_cached(&PathBuf::from(path_syntax::posix_join(&parts)).join(raw))?;
+    let candidate = match resolve_cached(&PathBuf::from(path_syntax::posix_join(&parts)).join(raw))
+    {
+        Ok(candidate) => candidate,
+        // An include on another machine is left unresolved, not an error that
+        // drops the whole file (GHSA-g6c9-j4vm-mwq4).
+        Err(e) if fsutil::is_refusal(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     Ok(crate::inputs::is_file(&candidate).then_some(candidate))
 }
 
@@ -173,12 +182,18 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn unc_wsl_and_verbatim_roots_terminate() {
-        for root in [
-            r"\\server\share\repo\src\a.py",
-            r"\\server\share",
-            r"\\wsl.localhost\Ubuntu\home\u\repo\a.py",
-            r"\\?\UNC\server\share\repo\a.py",
+        for (root, share) in [
+            (r"\\server\share\repo\src\a.py", r"\\server\share"),
+            (r"\\server\share", r"\\server\share"),
+            (
+                r"\\wsl.localhost\Ubuntu\home\u\repo\a.py",
+                r"\\wsl.localhost\Ubuntu",
+            ),
+            (r"\\?\UNC\server\share\repo\a.py", r"\\?\UNC\server\share"),
         ] {
+            // A scan of the share itself, so a scan another test holds
+            // meanwhile cannot refuse the path (this thread's root decides).
+            let _scan = crate::extractors::markdown::enter_scan_root(Some(Path::new(share)));
             let resolved = resolve_cached(Path::new(root)).unwrap();
             assert!(
                 resolved.to_string_lossy().starts_with(r"\\"),

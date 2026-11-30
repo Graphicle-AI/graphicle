@@ -96,7 +96,13 @@ pub fn is_valid_git_marker(dot_git: &Path) -> bool {
         return false;
     }
     if dot_git.is_dir() {
-        return dot_git.join("HEAD").is_file()
+        // Each part is checked for a link to another machine before it is
+        // followed (GHSA-g6c9-j4vm-mwq4).
+        let local = |part: &str| !fsutil::link_points_remote(&dot_git.join(part));
+        return local("HEAD")
+            && local("objects")
+            && local("refs")
+            && dot_git.join("HEAD").is_file()
             && dot_git.join("objects").is_dir()
             && dot_git.join("refs").is_dir();
     }
@@ -141,14 +147,32 @@ pub fn find_vcs_root(start: &Path) -> Option<PathBuf> {
 /// would then authenticate to the host it names. A repository whose `.git`
 /// points there is read without git, as one with no git at all.
 pub fn git_dir_is_local(root: &Path) -> bool {
-    let root = absolute_lexical(root);
+    // git climbs from its working folder after `git -C root`: with links
+    // resolved on Unix, as spelled on Windows. Both are checked.
+    let Ok(resolved) = fsutil::resolve_missing(root) else {
+        return false;
+    };
+    let spelled = absolute_lexical(root);
+    git_dir_is_local_from(&resolved) && (spelled == resolved || git_dir_is_local_from(&spelled))
+}
+fn git_dir_is_local_from(root: &Path) -> bool {
     for folder in root.ancestors() {
         let dot_git = folder.join(".git");
         if fsutil::link_points_remote(&dot_git) {
             return false;
         }
         if dot_git.is_dir() {
-            return git_dir_files_are_local(&dot_git);
+            // Links from the parts git looks at to another machine are
+            // refused here, not climbed past.
+            if !git_dir_files_are_local(&dot_git) {
+                return false;
+            }
+            // git passes over a `.git` folder that is not a repository and
+            // keeps climbing, so the folders above are checked too.
+            if git_takes_as_repository(&dot_git) {
+                return true;
+            }
+            continue;
         }
         if dot_git.is_file() {
             return git_file_is_local(folder, &dot_git);
@@ -156,15 +180,81 @@ pub fn git_dir_is_local(root: &Path) -> bool {
     }
     true
 }
+/// A pointer file's value (`gitdir:`, `commondir`) as git reads it: the
+/// line ending removed, nothing else. `None` when spaces remain at either
+/// end, where git and a trimmed reading would name different folders.
+fn pointer_value(raw: &str) -> Option<&str> {
+    let value = raw.trim_end_matches(['\n', '\r']);
+    // git reads the value as a C string, which ends at a NUL byte: a value
+    // holding one names some other folder than the one checked here.
+    (!value.is_empty() && value == value.trim() && !value.contains('\0')).then_some(value)
+}
+/// Whether git would stop its search at the `.git` folder `dot_git`, as
+/// git's own test does: `HEAD` is a symbolic ref (`ref: refs/...`) or an
+/// object name, and `objects/` and `refs/` exist (in the common directory
+/// when `commondir` names one). Stricter than [`is_valid_git_marker`]: a
+/// folder in doubt lets the check climb on, which only checks more.
+fn git_takes_as_repository(dot_git: &Path) -> bool {
+    // git accepts a `HEAD` link only when it points into `refs/`.
+    let head_path = dot_git.join("HEAD");
+    if fs::symlink_metadata(&head_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        // The link's own text, compared as text (`refs` alone or `refs\x`
+        // does not count).
+        let into_refs = fs::read_link(&head_path).is_ok_and(|target| {
+            target
+                .to_str()
+                .is_some_and(|text| text.starts_with("refs/") && !text.contains('\\'))
+        });
+        if !into_refs {
+            return false;
+        }
+    } else {
+        let Ok(head) = fsutil::read_local(&head_path) else {
+            return false;
+        };
+        let head = String::from_utf8_lossy(&head);
+        // git takes an object name only when the line ends right after it
+        // (no space or `\r`).
+        let name = head.split(['\n', '\0']).next().unwrap_or_default();
+        let object_name =
+            (name.len() == 40 || name.len() == 64) && name.bytes().all(|b| b.is_ascii_hexdigit());
+        if !head.starts_with("ref: refs/") && !object_name {
+            return false;
+        }
+    }
+    let common = match fsutil::read_local(&dot_git.join("commondir")) {
+        Ok(raw) => {
+            let raw = String::from_utf8_lossy(&raw).into_owned();
+            let Some(raw) = pointer_value(&raw) else {
+                return false;
+            };
+            match fsutil::resolve_missing(&dot_git.join(raw)) {
+                Ok(common) => common,
+                Err(_) => return false,
+            }
+        }
+        Err(e) if fsutil::is_refusal(&e) => return false,
+        Err(_) => dot_git.to_path_buf(),
+    };
+    ["objects", "refs"].iter().all(|part| {
+        let path = common.join(part);
+        !fsutil::link_points_remote(&path) && path.is_dir()
+    })
+}
 fn git_file_is_local(root: &Path, dot_git: &Path) -> bool {
     let Ok(text) = fsutil::read_local(dot_git) else {
         return true;
     };
     let text = String::from_utf8_lossy(&text);
-    let Some(value) = text.trim().strip_prefix("gitdir:") else {
+    let Some(value) = text.strip_prefix("gitdir:") else {
         return true;
     };
-    let given = Path::new(value.trim());
+    // git keeps any further spaces as part of the path: a value with stray
+    // spaces is refused rather than read differently from git.
+    let Some(value) = pointer_value(value.strip_prefix(' ').unwrap_or(value)) else {
+        return false;
+    };
+    let given = Path::new(value);
     if fsutil::is_unc_like(given) {
         return false;
     }
@@ -176,25 +266,44 @@ fn git_file_is_local(root: &Path, dot_git: &Path) -> bool {
     !fsutil::link_points_remote(&gd) && git_dir_files_are_local(&gd)
 }
 /// Whether the files git reads from the git directory `gd` keep it local:
-/// no `commondir` or `objects/info/alternates` naming another machine, and no
-/// config (here or in the common directory) that includes another file or
-/// holds a value naming another machine. git follows all of them, and an
-/// archive or vendored checkout can ship any of them.
+/// none of the parts git opens first (`HEAD`, `objects`, `refs`, `index`,
+/// `packed-refs`, here or in the common directory) is a link to another
+/// machine, no `commondir` or `objects/info/alternates` names another
+/// machine, and no config (here or in the common directory) includes another
+/// file or holds a value naming another machine. git follows all of them, and
+/// an archive or vendored checkout can ship any of them.
 fn git_dir_files_are_local(gd: &Path) -> bool {
+    let linked_away = |dir: &Path| {
+        [
+            "HEAD",
+            "objects",
+            "refs",
+            "commondir",
+            "index",
+            "packed-refs",
+        ]
+        .iter()
+        .any(|part| fsutil::link_points_remote(&dir.join(part)))
+    };
+    if linked_away(gd) {
+        return false;
+    }
     // `None`: the file, or a link on the way to it, is on another machine.
     let text = |path: PathBuf| match fsutil::read_local(&path) {
         Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
+        Err(e) if fsutil::is_refusal(&e) => None,
         Err(_) => Some(String::new()),
     };
+    // A quoted line is C-unquoted by git (`\134` is a backslash): refused
+    // rather than unquoted here.
     let remote = |value: &str| {
-        let value = value.trim().trim_matches('"').trim();
-        fsutil::remote_spelling(value.as_bytes())
+        let value = value.trim();
+        value.starts_with('"') || fsutil::remote_spelling(value.as_bytes())
     };
     let Some(commondir) = text(gd.join("commondir")) else {
         return false;
     };
-    if remote(&commondir) {
+    if remote(&commondir) || (!commondir.is_empty() && pointer_value(&commondir).is_none()) {
         return false;
     }
     let common = match commondir.trim() {
@@ -202,13 +311,11 @@ fn git_dir_files_are_local(gd: &Path) -> bool {
         raw if Path::new(raw).is_absolute() => PathBuf::from(raw),
         raw => gd.join(raw),
     };
-    if fsutil::link_points_remote(&common) {
+    if fsutil::link_points_remote(&common) || linked_away(&common) {
         return false;
     }
-    let Some(alternates) = text(common.join("objects/info/alternates")) else {
-        return false;
-    };
-    if alternates.lines().any(remote) {
+    let mut seen = HashSet::new();
+    if !alternates_are_local(&common.join("objects"), 0, &mut seen, &text, &remote) {
         return false;
     }
     [
@@ -218,6 +325,48 @@ fn git_dir_files_are_local(gd: &Path) -> bool {
     ]
     .iter()
     .all(|path| git_config_is_local(path))
+}
+/// Whether the alternate object folders git reads from `objects` stay
+/// local: each line of `info/alternates`, taken relative to `objects` as git
+/// takes it, may not name another machine or pass through a link to one, and
+/// the alternates of each alternate are checked in turn, to the depth git
+/// follows (5).
+fn alternates_are_local(
+    objects: &Path,
+    depth: usize,
+    seen: &mut HashSet<PathBuf>,
+    text: &dyn Fn(PathBuf) -> Option<String>,
+    remote: &dyn Fn(&str) -> bool,
+) -> bool {
+    // Each folder is checked once; more than 256 in all is refused rather
+    // than walked (a file of `.` lines would otherwise multiply the work).
+    if depth > 5 || !seen.insert(objects.to_path_buf()) {
+        return true;
+    }
+    if seen.len() > 256 {
+        return false;
+    }
+    let Some(alternates) = text(objects.join("info/alternates")) else {
+        return false;
+    };
+    // git reads the file as a C string, which ends at a NUL byte.
+    if alternates.contains('\0') {
+        return false;
+    }
+    alternates.lines().all(|line| {
+        if line.is_empty() || line.starts_with('#') {
+            return true;
+        }
+        // git takes the line as it is, spaces included: a line that does
+        // not equal its trimmed form is refused rather than guessed at.
+        if line != line.trim() || remote(line) {
+            return false;
+        }
+        match fsutil::resolve_missing(&objects.join(line)) {
+            Ok(alternate) => alternates_are_local(&alternate, depth + 1, seen, text, remote),
+            Err(_) => false,
+        }
+    })
 }
 /// Whether a git config file keeps git local: no `include.*` or
 /// `includeIf.*` key and no value naming another machine. git itself reads
@@ -244,10 +393,19 @@ fn git_config_is_local(path: &Path) -> bool {
     if let Some(local) = SEEN.lock().ok().and_then(|seen| seen.get(&key).copied()) {
         return local;
     }
+    // Run from an empty folder of our own, with git's search stopped above
+    // it: `git config` looks for a repository in its working folder first,
+    // and the process's own working folder may be the repository itself.
+    let Some(probe) = git_probe_folder() else {
+        return false;
+    };
     let run = process::capture(
         Command::new("git")
+            .args(fsutil::GIT_SAFE_ARGS)
             .args(["config", "--no-includes", "--list", "-z", "--file"])
-            .arg(&real),
+            .arg(&real)
+            .current_dir(&probe)
+            .env("GIT_CEILING_DIRECTORIES", probe.parent().unwrap_or(&probe)),
         Duration::from_secs(10),
     );
     let local = match run {
@@ -263,17 +421,113 @@ fn git_config_is_local(path: &Path) -> bool {
                 let key = key.to_ascii_lowercase();
                 !key.starts_with(b"include.")
                     && !key.starts_with(b"includeif.")
-                    && !fsutil::remote_spelling(value.trim_ascii())
+                    && !runs_a_command(&key, value.trim_ascii())
+                    && !fsutil::remote_spelling(without_path_magic(value.trim_ascii()))
             }),
         // git cannot read it: do not run git on it.
         Ok(_) => false,
-        // No git: nothing runs git here.
-        Err(_) => true,
+        // No git, a timeout or a failed start: git is not run on it, and the
+        // answer is not kept, so a later call asks again.
+        Err(_) => return false,
     };
     if let Ok(mut seen) = SEEN.lock() {
         seen.insert(key, local);
     }
     local
+}
+/// Whether a config key (lowercased) names a command that the git commands
+/// Graphicle runs (`status`, `ls-files`, `rev-parse`, `config`) may start: a
+/// filter driver, which `git status` runs on changed files. Settings those
+/// commands never use, such as `core.sshCommand`, stay allowed so ordinary
+/// checkouts keep git. Git LFS's
+/// own filter lines, as `git lfs install` writes them, are allowed.
+fn runs_a_command(key: &[u8], value: &[u8]) -> bool {
+    let Ok(key) = std::str::from_utf8(key) else {
+        return true;
+    };
+    if let Some(rest) = key.strip_prefix("filter.") {
+        let lfs = match rest {
+            "lfs.clean" => &b"git-lfs clean -- %f"[..],
+            "lfs.smudge" => b"git-lfs smudge -- %f",
+            "lfs.process" => b"git-lfs filter-process",
+            _ => b"",
+        };
+        let command = [".clean", ".smudge", ".process"]
+            .iter()
+            .any(|end| rest.ends_with(end));
+        return command && value != lfs;
+    }
+    // `core.fsmonitor` is turned off on every spawn (`GIT_SAFE_ARGS`), so a
+    // checkout that sets it keeps git.
+    false
+}
+/// An empty folder of this process's own, created with a random name in the
+/// temporary folder (left there, empty, at exit), for running `git config --file` outside
+/// any repository.
+fn git_probe_folder() -> Option<PathBuf> {
+    // The folder is held open on Unix, so its inode number is not given to
+    // a folder made later under the same name.
+    type Held = (tempfile::TempDir, Option<(u64, u64)>, Option<fs::File>);
+    static FOLDER: Mutex<Option<Held>> = Mutex::new(None);
+    let mut folder = FOLDER.lock().ok()?;
+    // Made again, under a new random name, when a temporary-folder cleaner
+    // has removed it: never re-created under a name others have seen, and
+    // never a folder or link someone else has since put under that name.
+    let same = folder
+        .as_ref()
+        .is_some_and(|(dir, made, _)| folder_identity(dir.path()).is_some_and(|now| now == *made));
+    if !same {
+        // What now has the old name may belong to someone else: it is left
+        // alone, not removed.
+        if let Some((old, _, _)) = folder.take() {
+            std::mem::forget(old);
+        }
+        *folder = tempfile::Builder::new()
+            .prefix("graphicle-git-probe-")
+            .tempdir()
+            .ok()
+            .and_then(|dir| {
+                let open = if cfg!(unix) {
+                    fs::File::open(dir.path()).ok()
+                } else {
+                    None
+                };
+                folder_identity(dir.path()).map(|made| (dir, made, open))
+            });
+    }
+    folder.as_ref().map(|(dir, _, _)| dir.path().to_path_buf())
+}
+/// `Some` when `path` is a folder itself (not a link to one), with its device
+/// and inode number on Unix, which tell one folder from another made later
+/// under the same name.
+fn folder_identity(path: &Path) -> Option<Option<(u64, u64)>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(Some((meta.dev(), meta.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(None)
+    }
+}
+/// A config path value without git's leading path magic, such as
+/// `:(optional)` (git 2.52), which git strips before it reads the path.
+fn without_path_magic(value: &[u8]) -> &[u8] {
+    let value = match value.strip_prefix(b":(") {
+        Some(rest) => rest
+            .iter()
+            .position(|b| *b == b')')
+            .map_or(value, |at| rest[at + 1..].trim_ascii_start()),
+        None => value,
+    };
+    // git puts its install folder in place of `%(prefix)/`, but keeps the
+    // rest as written when the rest is itself absolute (`//host/share`).
+    value.strip_prefix(b"%(prefix)/").unwrap_or(value)
 }
 pub fn absolute_lexical(path: &Path) -> PathBuf {
     let p = if path.is_absolute() {
@@ -302,11 +556,12 @@ pub fn git_tracked_path_keys(root: &Path) -> (HashSet<String>, HashSet<String>) 
     let Some(vcs) = find_vcs_root(&root) else {
         return (files, dirs);
     };
-    if !vcs.join(".git").exists() || !git_dir_is_local(&vcs) {
+    if !git_dir_is_local(&vcs) || !vcs.join(".git").exists() {
         return (files, dirs);
     }
     let run = process::capture(
         Command::new("git")
+            .args(fsutil::GIT_SAFE_ARGS)
             .arg("-C")
             .arg(&vcs)
             .args(["ls-files", "-z", "--cached"])
@@ -328,7 +583,8 @@ pub fn git_tracked_path_keys(root: &Path) -> (HashSet<String>, HashSet<String>) 
         #[cfg(not(unix))]
         let name = std::ffi::OsString::from(String::from_utf8_lossy(raw).into_owned());
         let path = absolute_lexical(&vcs.join(name));
-        if !path.starts_with(&root) || !path.is_file() {
+        // A tracked symbolic link to another machine is not followed.
+        if !path.starts_with(&root) || !fsutil::may_follow(&path) || !path.is_file() {
             continue;
         }
         files.insert(path_identity(&path));
@@ -379,7 +635,7 @@ pub fn git_info_exclude(root: &Path) -> Option<PathBuf> {
         let common = gd.join("commondir");
         let text = match fsutil::read_local(&common) {
             Ok(bytes) => detect_documents::decode_ignore(&bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return None,
+            Err(e) if fsutil::is_refusal(&e) => return None,
             Err(_) => String::new(),
         };
         let raw = text.trim_matches(detect_types::py_space);
@@ -431,11 +687,12 @@ pub fn load_dir_own_ignore(
 /// default `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`. Only inside
 /// a git repo, like git; `None` when there is no such file.
 pub fn git_global_excludes(vcs_root: &Path) -> Option<PathBuf> {
-    if !vcs_root.join(".git").exists() || !git_dir_is_local(vcs_root) {
+    if !git_dir_is_local(vcs_root) || !vcs_root.join(".git").exists() {
         return None;
     }
     let configured = process::capture(
         Command::new("git")
+            .args(fsutil::GIT_SAFE_ARGS)
             .arg("-C")
             .arg(vcs_root)
             .args(["config", "--path", "--get", "core.excludesFile"])
@@ -477,7 +734,8 @@ pub fn git_global_excludes(vcs_root: &Path) -> Option<PathBuf> {
     };
     // A repository's own config can set core.excludesFile; one on another
     // machine is not looked at (GHSA-g6c9-j4vm-mwq4).
-    (!fsutil::is_unc_like(&path) && path.is_file()).then_some(path)
+    (!fsutil::is_unc_like(&path) && !fsutil::link_points_remote(&path) && path.is_file())
+        .then_some(path)
 }
 pub fn load_ignore_file(
     root: &Path,
@@ -971,9 +1229,8 @@ pub fn linked_worktree_main_root(directory: &Path) -> Option<PathBuf> {
     if fsutil::is_unc_like(&gd) {
         return None;
     }
-    if !gd.is_absolute() {
-        gd = fsutil::resolve_missing(&directory.join(gd)).ok()?;
-    }
+    // Resolved whether absolute or not, so a link on the way is checked.
+    gd = fsutil::resolve_missing(&directory.join(gd)).ok()?;
     let raw = fsutil::read_local(&gd.join("commondir")).ok()?;
     let raw = String::from_utf8_lossy(&raw);
     let raw = raw.trim();
@@ -984,9 +1241,7 @@ pub fn linked_worktree_main_root(directory: &Path) -> Option<PathBuf> {
     if fsutil::is_unc_like(&cd) {
         return None;
     }
-    if !cd.is_absolute() {
-        cd = fsutil::resolve_missing(&gd.join(cd)).ok()?;
-    }
+    cd = fsutil::resolve_missing(&gd.join(cd)).ok()?;
     if cd.file_name()? != ".git" || !cd.is_dir() {
         return None;
     }
@@ -1105,6 +1360,8 @@ mod tests {
         let plain = tmp.join("plain");
         let git = plain.join(".git");
         fs::create_dir_all(git.join("objects/info")).unwrap();
+        fs::create_dir_all(git.join("refs")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
         assert!(git_dir_is_local(&plain));
         for (file, text) in [
@@ -1127,11 +1384,28 @@ mod tests {
                 "[core]\n\texcludesFile = \\\n//graphicle-test.invalid/s/x\n",
             ),
             ("config", "\u{feff}[include]\n\tpath = local.inc\n"),
+            (
+                "config",
+                "[core]\n\texcludesFile = :(optional)//graphicle-test.invalid/s/x\n",
+            ),
+            (
+                "config",
+                "[core]\n\texcludesFile = %(prefix)///graphicle-test.invalid/s/x\n",
+            ),
+            (
+                "config",
+                "[core]\n\tworktree = :(optional)%(prefix)///graphicle-test.invalid/s\n",
+            ),
+            (
+                "objects/info/alternates",
+                "\"\\134\\134graphicle-test.invalid\\134s\"\n",
+            ),
             ("commondir", "//graphicle-test.invalid/s\n"),
             (
                 "objects/info/alternates",
                 "//graphicle-test.invalid/s/objects\n",
             ),
+            ("objects/info/alternates", "../../alt\0x\n"),
         ] {
             fs::write(git.join(file), text).unwrap();
             assert!(!git_dir_is_local(&plain), "{file}: {text}");
@@ -1142,6 +1416,272 @@ mod tests {
             }
         }
         assert!(git_dir_is_local(&plain));
+
+        // A shipped config that names a command git could run.
+        for text in [
+            "[filter \"x\"]\n\tclean = cmd /c dir \\\\h\\s\n",
+            "[filter \"x\"]\n\tprocess = sh -c true\n",
+            "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f && x\n",
+        ] {
+            fs::write(git.join("config"), text).unwrap();
+            assert!(!git_dir_is_local(&plain), "{text}");
+        }
+        let lfs = "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\tprocess = git-lfs filter-process\n\trequired = true\n";
+        fs::write(git.join("config"), lfs).unwrap();
+        assert!(git_dir_is_local(&plain));
+        fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
+    }
+
+    /// Alternates are taken relative to `objects`, as git takes them, and the
+    /// alternates of an alternate are checked too; a tracked link to another
+    /// machine is not followed when git lists the tracked files.
+    #[test]
+    fn chained_alternates_and_tracked_links_stay_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let plain = tmp.join("plain");
+        let git = plain.join(".git");
+        fs::create_dir_all(git.join("objects/info")).unwrap();
+        fs::create_dir_all(git.join("refs")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(plain.join("alt1/info")).unwrap();
+        fs::write(git.join("objects/info/alternates"), "# note\n../../alt1\n").unwrap();
+        assert!(git_dir_is_local(&plain));
+        fs::write(
+            plain.join("alt1/info/alternates"),
+            "//graphicle-test.invalid/s/objects\n",
+        )
+        .unwrap();
+        assert!(!git_dir_is_local(&plain));
+        fs::remove_file(plain.join("alt1/info/alternates")).unwrap();
+        #[cfg(unix)]
+        {
+            fs::remove_dir_all(plain.join("alt1")).unwrap();
+            std::os::unix::fs::symlink(format!("/{}", tmp.display()), plain.join("alt1")).unwrap();
+            assert!(!git_dir_is_local(&plain));
+            fs::remove_file(plain.join("alt1")).unwrap();
+        }
+        fs::remove_file(git.join("objects/info/alternates")).unwrap();
+
+        #[cfg(unix)]
+        {
+            let repo = tmp.join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let ok = Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                    .args(["-c", "commit.gpgsign=false"])
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success();
+                assert!(ok, "git {args:?}");
+            };
+            git(&["init", "-q"]);
+            fs::write(repo.join("plain.txt"), "x").unwrap();
+            fs::write(tmp.join("target.txt"), "x").unwrap();
+            std::os::unix::fs::symlink(
+                format!("/{}", tmp.join("target.txt").display()),
+                repo.join("leak"),
+            )
+            .unwrap();
+            git(&["add", "plain.txt", "leak"]);
+            git(&["commit", "-qm", "x"]);
+            let (files, _) = git_tracked_path_keys(&repo);
+            assert!(files.contains(&path_identity(&repo.join("plain.txt"))));
+            assert!(!files.contains(&path_identity(&repo.join("leak"))));
+        }
+    }
+
+    /// Review round 4: a pointer with stray spaces is refused, an alternates
+    /// file that repeats a folder is walked once, and a `HEAD` link outside
+    /// `refs/` does not stop the climb.
+    #[test]
+    fn pointer_spacing_alternate_fan_out_and_head_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let checkout = tmp.join("checkout");
+        fs::create_dir_all(checkout.join(" .g")).unwrap();
+        fs::write(checkout.join(".git"), "gitdir:  .g\n").unwrap();
+        assert!(!git_dir_is_local(&checkout));
+        fs::write(checkout.join(".git"), "gitdir: .g \n").unwrap();
+        assert!(!git_dir_is_local(&checkout));
+
+        let plain = tmp.join("plain");
+        let git = plain.join(".git");
+        fs::create_dir_all(git.join("objects/info")).unwrap();
+        fs::create_dir_all(git.join("refs")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(git.join("objects/info/alternates"), ".\n".repeat(20)).unwrap();
+        let started = std::time::Instant::now();
+        assert!(git_dir_is_local(&plain));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        fs::write(git.join("objects/info/alternates"), " .\n").unwrap();
+        assert!(!git_dir_is_local(&plain));
+        fs::remove_file(git.join("objects/info/alternates")).unwrap();
+
+        #[cfg(unix)]
+        {
+            let sub = plain.join("sub");
+            fs::create_dir_all(sub.join(".git/objects")).unwrap();
+            fs::create_dir_all(sub.join(".git/refs")).unwrap();
+            fs::write(sub.join("head.txt"), "ref: refs/heads/main\n").unwrap();
+            std::os::unix::fs::symlink(sub.join("head.txt"), sub.join(".git/HEAD")).unwrap();
+            fs::write(git.join("config"), "[include]\n\tpath = x\n").unwrap();
+            assert!(!git_dir_is_local(&sub));
+            fs::remove_file(git.join("config")).unwrap();
+            assert!(git_dir_is_local(&sub));
+        }
+    }
+
+    /// git passes over a `.git` folder that is not a repository and climbs
+    /// on, so the check must climb too: a parent whose `.git` file points to
+    /// another machine stops git there.
+    #[test]
+    fn a_folder_that_is_not_a_repository_does_not_stop_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let sub = tmp.join("p/sub");
+        fs::create_dir_all(sub.join(".git")).unwrap();
+        fs::write(
+            tmp.join("p/.git"),
+            "gitdir: \\\\graphicle-test.invalid\\share\\g\n",
+        )
+        .unwrap();
+        assert!(!git_dir_is_local(&sub));
+        // git ends a `.git` file's value at a NUL byte, so names another
+        // folder than the one the check would read.
+        let nul = tmp.join("nul-byte");
+        fs::create_dir_all(nul.join(".g/objects")).unwrap();
+        fs::create_dir_all(nul.join(".g/refs")).unwrap();
+        fs::write(nul.join(".g/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(nul.join(".git"), "gitdir: .g\n").unwrap();
+        assert!(git_dir_is_local(&nul));
+        fs::write(nul.join(".git"), "gitdir: .g\0x\n").unwrap();
+        assert!(!git_dir_is_local(&nul));
+        assert_eq!(pointer_value(".g\0x\n"), None);
+        assert_eq!(pointer_value(".g\n"), Some(".g"));
+        // A real repository below stops the climb, as it stops git.
+        for part in ["objects", "refs"] {
+            fs::create_dir_all(sub.join(".git").join(part)).unwrap();
+        }
+        fs::write(sub.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(git_dir_is_local(&sub));
+        // git does not take an object name followed by a space or `\r`, and
+        // climbs on.
+        for head in [
+            "0000000000000000000000000000000000000000 \n",
+            "0000000000000000000000000000000000000000\r\n",
+        ] {
+            fs::write(sub.join(".git/HEAD"), head).unwrap();
+            assert!(!git_dir_is_local(&sub), "{head:?}");
+        }
+        fs::write(
+            sub.join(".git/HEAD"),
+            "0000000000000000000000000000000000000000\n",
+        )
+        .unwrap();
+        assert!(git_dir_is_local(&sub));
+    }
+
+    /// A link to another machine among the parts git opens first, in the
+    /// git directory or in the common directory it names, is refused, not
+    /// climbed past.
+    #[cfg(unix)]
+    #[test]
+    fn links_inside_the_git_directory_and_common_directory_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let away = tmp.join("away");
+        fs::create_dir_all(&away).unwrap();
+        let remote = format!("/{}", away.display());
+        for part in ["HEAD", "refs", "objects", "index", "packed-refs"] {
+            let repo = tmp.join(format!("direct-{part}"));
+            let git = repo.join(".git");
+            fs::create_dir_all(&git).unwrap();
+            for made in ["objects", "refs"] {
+                if made != part {
+                    fs::create_dir_all(git.join(made)).unwrap();
+                }
+            }
+            if part != "HEAD" {
+                fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            }
+            std::os::unix::fs::symlink(&remote, git.join(part)).unwrap();
+            assert!(!git_dir_is_local(&repo), "{part}");
+        }
+        for part in ["refs", "objects"] {
+            let repo = tmp.join(format!("common-{part}"));
+            let git = repo.join(".git");
+            for made in ["objects", "refs", "common"] {
+                fs::create_dir_all(git.join(made)).unwrap();
+            }
+            fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            fs::write(git.join("commondir"), "common\n").unwrap();
+            let other = if part == "refs" { "objects" } else { "refs" };
+            fs::create_dir_all(git.join("common").join(other)).unwrap();
+            std::os::unix::fs::symlink(&remote, git.join("common").join(part)).unwrap();
+            assert!(!git_dir_is_local(&repo), "common {part}");
+        }
+        // The same through a `.git` file.
+        let repo = tmp.join("file");
+        fs::create_dir_all(repo.join(".g/objects")).unwrap();
+        fs::write(repo.join(".git"), "gitdir: .g\n").unwrap();
+        std::os::unix::fs::symlink(&remote, repo.join(".g/HEAD")).unwrap();
+        assert!(!git_dir_is_local(&repo));
+
+        // A folder reached through a local link is checked where the link
+        // leads as well as where it is.
+        let hostile = tmp.join("hostile");
+        fs::create_dir_all(hostile.join("sub")).unwrap();
+        fs::write(
+            hostile.join(".git"),
+            "gitdir: \\\\graphicle-test.invalid\\share\\g\n",
+        )
+        .unwrap();
+        let clean = tmp.join("clean");
+        fs::create_dir_all(&clean).unwrap();
+        std::os::unix::fs::symlink(hostile.join("sub"), clean.join("link")).unwrap();
+        assert!(!git_dir_is_local(&clean.join("link")));
+        // And the other way: a link under the hostile folder into a clean
+        // one (git on Windows climbs the folders as spelled).
+        fs::create_dir_all(clean.join("sub")).unwrap();
+        assert!(git_dir_is_local(&clean.join("sub")));
+        std::os::unix::fs::symlink(clean.join("sub"), hostile.join("link")).unwrap();
+        assert!(!git_dir_is_local(&hostile.join("link")));
+    }
+
+    /// The folder git's config check runs from is told apart from a link or
+    /// a folder made later under the same name, so it is made again under a
+    /// new name rather than reused.
+    #[test]
+    fn the_probe_folder_is_told_apart_from_a_replacement() {
+        let probe = git_probe_folder().unwrap();
+        assert!(probe.is_dir());
+        assert_eq!(git_probe_folder().unwrap(), probe);
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let folder = tmp.join("f");
+        fs::create_dir(&folder).unwrap();
+        let made = folder_identity(&folder).unwrap();
+        #[cfg(unix)]
+        {
+            // The first folder still exists elsewhere, so the new one is
+            // another inode.
+            let old = tmp.join("old");
+            fs::rename(&folder, &old).unwrap();
+            fs::create_dir(&folder).unwrap();
+            assert_ne!(folder_identity(&folder), Some(made));
+            fs::remove_dir(&folder).unwrap();
+            std::os::unix::fs::symlink(&old, &folder).unwrap();
+            assert_eq!(folder_identity(&folder), None);
+        }
+        let _ = made;
     }
 }
 

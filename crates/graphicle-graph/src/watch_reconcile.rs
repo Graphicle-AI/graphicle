@@ -447,6 +447,9 @@ pub fn plan(
     o: &ReconcileOptions<'_>,
     mut ignored: impl FnMut(&Path, bool) -> bool,
 ) -> Plan {
+    // Links made since the last plan are seen; within it, folders already
+    // checked are remembered.
+    crate::fsutil::forget_link_checks();
     let sp = StoredSourcePaths::new(existing, o.out, o.project_root, o.watch_root)
         .with_scan(o.code_files);
     let current = o
@@ -504,7 +507,9 @@ pub fn plan(
         let (alive, is_ignored) = match file_state.get(&id) {
             Some(&state) => state,
             None => {
-                let alive = Path::new(&id).exists();
+                // A stored file now a link to another machine counts as gone
+                // (GHSA-g6c9-j4vm-mwq4).
+                let alive = crate::fsutil::may_follow(Path::new(&id)) && Path::new(&id).exists();
                 let is_ignored = alive && ignored(Path::new(&id), o.full);
                 file_state.insert(id.clone(), (alive, is_ignored));
                 (alive, is_ignored)
@@ -578,7 +583,9 @@ pub fn plan(
         let (alive, is_ignored) = match file_state.get(&id) {
             Some(&state) => state,
             None => {
-                let alive = Path::new(&id).exists();
+                // A stored file now a link to another machine counts as gone
+                // (GHSA-g6c9-j4vm-mwq4).
+                let alive = crate::fsutil::may_follow(Path::new(&id)) && Path::new(&id).exists();
                 let is_ignored = alive && ignored(Path::new(&id), o.full);
                 file_state.insert(id.clone(), (alive, is_ignored));
                 (alive, is_ignored)

@@ -597,6 +597,100 @@ fn same_content(folder: &Path, relative: &str, name: &str, head: Option<&String>
     }
 }
 
+/// Whether every submodule recorded under `folder` keeps git local:
+/// `git status` reads each one's own `.git` (GHSA-g6c9-j4vm-mwq4), so a
+/// submodule whose `.git` file or folder leads to another machine stops the
+/// check, which then scans instead. `git status` goes on into the
+/// submodules of a checked-out submodule, so those are checked too, to a
+/// depth of 8.
+fn submodules_are_local(folder: &Path) -> bool {
+    submodules_are_local_at(folder, 0, &mut 0)
+}
+/// `visits`: submodules checked so far in this check, at most 256.
+fn submodules_are_local_at(folder: &Path, depth: usize, visits: &mut usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let Some(staged) = git(folder, &["ls-files", "--stage", "-z", "--", "."]) else {
+        return false;
+    };
+    staged
+        .split(|b| *b == 0)
+        .filter(|entry| entry.starts_with(b"160000 "))
+        .all(|entry| {
+            let Some(at) = entry.iter().position(|b| *b == b'\t') else {
+                return false;
+            };
+            let name = &entry[at + 1..];
+            #[cfg(unix)]
+            let name = {
+                use std::os::unix::ffi::OsStrExt;
+                std::ffi::OsStr::from_bytes(name).to_os_string()
+            };
+            #[cfg(not(unix))]
+            let name = match std::str::from_utf8(name) {
+                Ok(name) => std::ffi::OsString::from(name),
+                Err(_) => return false,
+            };
+            // Only a plain relative name is joined: on Windows a listed name
+            // such as `\\host\share\x` would replace the folder.
+            let plain = (!cfg!(windows) || !name.to_string_lossy().contains(['\\', ':']))
+                && Path::new(&name)
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)));
+            if !plain {
+                return false;
+            }
+            let submodule = folder.join(name);
+            if graphicle::path_guard::link_points_remote(&submodule)
+                || !graphicle::path_guard::git_dir_is_local(&submodule)
+            {
+                return false;
+            }
+            // Checked out (a real folder, as git requires, holding `.git`):
+            // its own submodules are read by `git status` too.
+            let checked_out = submodule.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+                && submodule.join(".git").symlink_metadata().is_ok();
+            if !checked_out {
+                return true;
+            }
+            *visits += 1;
+            if *visits > 256 {
+                return false;
+            }
+            work_tree_is(&submodule, &submodule)
+                && submodules_are_local_at(&submodule, depth + 1, visits)
+        })
+}
+
+/// Whether git, run in `folder`, takes `root` for the top of its work tree.
+/// A work tree moved elsewhere (`core.worktree`), or a `.git` folder git
+/// passes over, would list names relative to another folder, so a caller
+/// scans instead when this is false.
+fn work_tree_is(folder: &Path, root: &Path) -> bool {
+    let Some(out) = git(folder, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    // git ends the path with one line ending; any other text is not taken.
+    let Some(top) = std::str::from_utf8(&out)
+        .ok()
+        .and_then(|out| out.strip_suffix('\n'))
+    else {
+        return false;
+    };
+    #[cfg(windows)]
+    let top = top.strip_suffix('\r').unwrap_or(top);
+    let top = Path::new(top);
+    // A top on another machine is not looked at, unless the folder itself
+    // is on one (GHSA-g6c9-j4vm-mwq4).
+    if graphicle::path_guard::is_unc_like(top) && !graphicle::path_guard::is_unc_like(root) {
+        return false;
+    }
+    // git prints the real path (on Windows with long names and the case on
+    // disk), so both sides are compared in that form.
+    matches!((root.canonical(), top.canonical()), (Ok(here), Ok(there)) if here == there)
+}
+
 /// A folder's git state.
 struct GitState {
     signature: String,
@@ -611,14 +705,29 @@ struct GitState {
 /// git is missing, fails or takes longer than five seconds: the check then
 /// scans.
 fn git_state(folder: &Path, store: &Path) -> Option<GitState> {
+    // Link checks below see links made since the last check.
+    graphicle::path_guard::forget_link_checks();
+    // `symlink_metadata`, not `exists`: a `.git` link is not followed before
+    // `git` checks where it leads (GHSA-g6c9-j4vm-mwq4).
     let root = folder
         .ancestors()
-        .find(|ancestor| ancestor.join(".git").exists())?;
+        .find(|ancestor| ancestor.join(".git").symlink_metadata().is_ok())?;
+    // A `.git` link that leads to another machine, or nowhere, is not a
+    // repository root to trust: the check scans instead.
+    let dot_git = root.join(".git");
+    if graphicle::path_guard::link_points_remote(&dot_git) || !dot_git.exists() {
+        return None;
+    }
     let prefix = folder
         .strip_prefix(root)
         .ok()?
         .to_string_lossy()
         .replace('\\', "/");
+    // Paths are checked under `root`, so git must work in that same tree
+    // before it lists submodules or reads status there.
+    if !work_tree_is(folder, root) || !submodules_are_local(folder) {
+        return None;
+    }
     let output = git(
         folder,
         &[
@@ -656,7 +765,21 @@ fn git_state(folder: &Path, store: &Path) -> Option<GitState> {
         }
         digest.update(record);
         digest.update([0]);
+        // Only plain relative names are joined: on Windows a listed name such
+        // as `\\host\share\x` or `C:x` would replace the folder
+        // (GHSA-g6c9-j4vm-mwq4). Such a listing makes the check scan.
+        let plain = (!cfg!(windows) || !relative.contains(['\\', ':']))
+            && Path::new(relative)
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)));
+        if !plain {
+            return None;
+        }
         let path = folder.join(relative);
+        // `symlink_metadata` follows links on the way to the last part.
+        if !graphicle::path_guard::may_follow(&path) {
+            return None;
+        }
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_dir() => {
                 // A nested repository or a submodule: git lists the folder,
@@ -768,6 +891,7 @@ pub(crate) fn git(folder: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut command = crate::platform::program("git");
     // Git refuses Windows' verbatim `\\?\` paths.
     command
+        .args(graphicle::path_guard::GIT_SAFE_ARGS)
         .arg("-C")
         .arg(crate::platform::simplified(folder.to_path_buf()))
         .args(args);
@@ -1718,6 +1842,44 @@ mod tests {
         let mut quiet = reply.clone();
         Outcome::default().attach_mcp(&mut quiet);
         assert_eq!(quiet, reply);
+    }
+
+    #[test]
+    fn a_work_tree_moved_elsewhere_is_scanned_instead() {
+        let ok = |dir: &Path, args: &[&str]| {
+            std::process::Command::new("git")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .is_ok_and(|out| out.status.success())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = graphicle::path_guard::resolve_missing(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let repo = tmp.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        if !ok(&repo, &["init", "-q"]) {
+            return;
+        }
+        std::fs::write(repo.join("lib.rs"), "fn main() {}\n").unwrap();
+        assert!(git_state(&repo, store.path()).is_some());
+        // git would work in `app/wt` and list names relative to it, while
+        // the check reads them under `app`.
+        std::fs::create_dir_all(repo.join("wt")).unwrap();
+        assert!(ok(&repo, &["config", "core.worktree", "../wt"]));
+        assert!(git_state(&repo, store.path()).is_none());
+        assert!(ok(&repo, &["config", "--unset", "core.worktree"]));
+        assert!(git_state(&repo, store.path()).is_some());
+        // An empty `.git` folder that git passes over: git works in `app`,
+        // while the check would take `app/inner` for the top.
+        let inner = repo.join("inner");
+        std::fs::create_dir_all(inner.join(".git")).unwrap();
+        std::fs::write(inner.join("a.rs"), "fn a() {}\n").unwrap();
+        assert!(git_state(&inner, store.path()).is_none());
     }
 
     #[test]

@@ -20,9 +20,15 @@ pub fn changed_files(root: &Path) -> Result<Vec<PathBuf>> {
 /// with no fallback (Graphify 0.9.92, #4490: the last step of a pick range
 /// covers every commit picked since the sequence began).
 fn changed_files_since(root: &Path, base: Option<&str>) -> Result<Vec<PathBuf>> {
+    // No `git_dir_is_local` check here: this runs from git's own post-commit
+    // hook, after git has read the same files to make the commit.
     let diff = |args: &[&str]| {
         crate::process::capture(
-            Command::new("git").arg("-C").arg(root).args(args),
+            Command::new("git")
+                .args(crate::fsutil::GIT_SAFE_ARGS)
+                .arg("-C")
+                .arg(root)
+                .args(args),
             Duration::from_secs(10),
         )
         .map_err(crate::Error::from)

@@ -433,8 +433,11 @@ pub fn classify_file(path: &Path) -> Option<FileType> {
     contains("VIDEO_EXTENSIONS", &ext).then_some(FileType::Video)
 }
 pub fn has_coverage_artifacts(path: &Path) -> bool {
-    strings("_COVERAGE_ARTIFACT_FILES").any(|s| path.join(s).is_file())
-        || strings("_COVERAGE_ARTIFACT_DIRS").any(|s| path.join(s).is_dir())
+    // A link to another machine is not followed (GHSA-g6c9-j4vm-mwq4).
+    let follow = |p: std::path::PathBuf| crate::fsutil::may_follow(&p).then_some(p);
+    strings("_COVERAGE_ARTIFACT_FILES").any(|s| follow(path.join(s)).is_some_and(|p| p.is_file()))
+        || strings("_COVERAGE_ARTIFACT_DIRS")
+            .any(|s| follow(path.join(s)).is_some_and(|p| p.is_dir()))
 }
 /// Files only MSBuild and NuGet write: `obj/` gets the restore outputs and
 /// a legacy project's FileListAbsolute.txt, `bin/` the runtime manifests and
@@ -451,6 +454,9 @@ const MSBUILD_BIN_MARKERS: [&str; 3] = [".deps.json", ".runtimeconfig.json", ".p
 /// `max_depth` folder levels below `dir`. The walk is bounded by 4000
 /// entries scanned.
 pub fn has_msbuild_markers(dir: &Path, markers: &[&str], max_depth: usize) -> bool {
+    if !crate::fsutil::may_follow(dir) {
+        return false;
+    }
     let mut budget = 4000i64;
     let mut pending = vec![(dir.to_path_buf(), 0usize)];
     while let Some((current, depth)) = pending.pop() {
@@ -461,6 +467,9 @@ pub fn has_msbuild_markers(dir: &Path, markers: &[&str], max_depth: usize) -> bo
             budget -= 1;
             if budget <= 0 {
                 return false;
+            }
+            if crate::fsutil::entry_points_remote(&entry) {
+                continue;
             }
             let path = entry.path();
             if path.is_file() {
@@ -476,7 +485,13 @@ pub fn has_msbuild_markers(dir: &Path, markers: &[&str], max_depth: usize) -> bo
     false
 }
 pub fn has_build_output_markers(path: &Path) -> bool {
-    if path.join("production").is_dir() || path.join("_next").is_dir() {
+    if !crate::fsutil::may_follow(path) {
+        return false;
+    }
+    let follow = |p: std::path::PathBuf| crate::fsutil::may_follow(&p).then_some(p);
+    if follow(path.join("production")).is_some_and(|p| p.is_dir())
+        || follow(path.join("_next")).is_some_and(|p| p.is_dir())
+    {
         return true;
     }
     let Ok(entries) = fs::read_dir(path) else {
@@ -487,6 +502,9 @@ pub fn has_build_output_markers(path: &Path) -> bool {
         let Ok(entry) = entry else {
             return false;
         };
+        if crate::fsutil::entry_points_remote(&entry) {
+            continue;
+        }
         let path = entry.path();
         if path.is_file()
             && strings("_BUILD_OUTPUT_SUFFIXES").any(|s| {
@@ -516,7 +534,8 @@ pub fn has_build_output_markers(path: &Path) -> bool {
                 return false;
             };
             budget -= 1;
-            if entry.path().is_file()
+            if !crate::fsutil::entry_points_remote(&entry)
+                && entry.path().is_file()
                 && strings("_BUILD_OUTPUT_SUFFIXES").any(|s| {
                     entry
                         .file_name()
@@ -535,14 +554,17 @@ pub fn has_build_output_markers(path: &Path) -> bool {
     false
 }
 pub fn has_venv_markers(path: &Path) -> bool {
-    path.join("pyvenv.cfg").is_file()
-        || path.join("bin/activate").is_file()
-        || path.join("Scripts/activate").is_file()
-        || path.join("conda-meta").is_dir()
-        || fs::read_dir(path.join("lib")).is_ok_and(|entries| {
-            entries
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().starts_with("python"))
+    let follow = |p: std::path::PathBuf| crate::fsutil::may_follow(&p).then_some(p);
+    follow(path.join("pyvenv.cfg")).is_some_and(|p| p.is_file())
+        || follow(path.join("bin/activate")).is_some_and(|p| p.is_file())
+        || follow(path.join("Scripts/activate")).is_some_and(|p| p.is_file())
+        || follow(path.join("conda-meta")).is_some_and(|p| p.is_dir())
+        || follow(path.join("lib")).is_some_and(|lib| {
+            fs::read_dir(lib).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().starts_with("python"))
+            })
         })
 }
 /// Platforms whose project-scope skills dir sits one level below the hidden
@@ -639,11 +661,12 @@ pub fn is_noise_dir(part: &str, parent: Option<&Path>) -> bool {
             contains(
                 "_JS_SNAPSHOT_TEST_ROOTS",
                 &p.file_name().unwrap_or_default().to_string_lossy(),
-            ) || fs::read_dir(p.join(part)).is_ok_and(|entries| {
-                entries
-                    .flatten()
-                    .any(|e| e.file_name().to_string_lossy().ends_with(".snap"))
-            })
+            ) || crate::fsutil::may_follow(&p.join(part))
+                && fs::read_dir(p.join(part)).is_ok_and(|entries| {
+                    entries
+                        .flatten()
+                        .any(|e| e.file_name().to_string_lossy().ends_with(".snap"))
+                })
         });
     }
     part.ends_with("_venv")

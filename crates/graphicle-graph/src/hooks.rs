@@ -66,9 +66,11 @@ pub fn load_rc(root: &Path) -> Result<Value> {
     crate::rcfile::load_rc_file(root).map(|config| config.to_json())
 }
 pub fn git_root(path: &Path) -> Option<PathBuf> {
+    // `symlink_metadata`, not `exists`: a `.git` link is not followed before
+    // `git` checks where it leads (GHSA-g6c9-j4vm-mwq4).
     crate::extractors::resolution::resolved(path)
         .ancestors()
-        .find(|p| p.join(".git").exists())
+        .find(|p| p.join(".git").symlink_metadata().is_ok())
         .map(Path::to_path_buf)
 }
 pub fn reject_windows_path(value: &str, source: &str) -> Result<()> {
@@ -93,8 +95,21 @@ pub(crate) struct GitOutput {
     pub stderr: String,
 }
 pub(crate) fn git(root: &Path, args: &[&str]) -> Result<GitOutput> {
+    // git is not run where its files lead it to another machine
+    // (GHSA-g6c9-j4vm-mwq4).
+    if !crate::detect_ignore::git_dir_is_local(root) {
+        return Err(format!(
+            "git is not run in {}: its git files point to another machine, include other config files or define a filter command",
+            root.display()
+        )
+        .into());
+    }
     let out = process::capture(
-        Command::new("git").arg("-C").arg(root).args(args),
+        Command::new("git")
+            .args(crate::fsutil::GIT_SAFE_ARGS)
+            .arg("-C")
+            .arg(root)
+            .args(args),
         Duration::from_secs(10),
     )
     .map_err(crate::Error::from)?;
@@ -133,6 +148,15 @@ fn hooks_path_allowed(root: &Path, candidate: &Path) -> bool {
             .is_some_and(|builtin| crate::extractors::resolution::resolved(candidate) == builtin)
 }
 pub fn hooks_dir(root: &Path) -> Result<PathBuf> {
+    // Nothing under a `.git` that leads to another machine is touched, the
+    // default hooks folder included (GHSA-g6c9-j4vm-mwq4).
+    if !crate::detect_ignore::git_dir_is_local(root) {
+        return Err(format!(
+            "git hooks are not used in {}: its git files point to another machine, include other config files or define a filter command",
+            root.display()
+        )
+        .into());
+    }
     if let Ok(out) = git(root, &["rev-parse", "--git-path", "hooks"]) {
         let raw = out.stdout.trim();
         if out.code != 0 {

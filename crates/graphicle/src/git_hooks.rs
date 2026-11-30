@@ -46,6 +46,7 @@ fn git(folder: &Path, args: &[&str]) -> Option<String> {
     }
     // Git refuses Windows' verbatim `\\?\` paths.
     let output = crate::platform::program("git")
+        .args(graphicle::path_guard::GIT_SAFE_ARGS)
         .arg("-C")
         .arg(crate::platform::simplified(folder.to_path_buf()))
         .args(args)
@@ -60,8 +61,15 @@ fn git(folder: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// A path `git` printed, resolved against `folder` and made canonical.
+/// A path on another machine (unless `folder` is on one too), or one a link
+/// leads there from, is left as it is: making it canonical would connect
+/// there (GHSA-g6c9-j4vm-mwq4).
 fn resolved(folder: &Path, printed: &str) -> PathBuf {
+    use graphicle::path_guard::{is_unc_like, link_points_remote};
     let path = folder.join(printed);
+    if link_points_remote(&path) || (is_unc_like(&path) && !is_unc_like(folder)) {
+        return path;
+    }
     path.canonical().unwrap_or(path)
 }
 
@@ -76,7 +84,15 @@ pub fn repository(folder: &Path) -> Option<Repository> {
         None => Err("git did not report the hooks folder".to_string()),
         Some(printed) => {
             let hooks = resolved(&root, &printed);
+            // On another machine, unless the repository itself is on one.
+            let remote = graphicle::path_guard::link_points_remote(&hooks)
+                || (graphicle::path_guard::is_unc_like(&hooks)
+                    && !graphicle::path_guard::is_unc_like(&root));
             match &common {
+                _ if remote => Err(format!(
+                    "the hooks folder {} leads to another machine",
+                    hooks.display()
+                )),
                 Some(common) if hooks.starts_with(common) => Ok(hooks),
                 _ => Err(format!(
                     "core.hooksPath points to {}, outside this repository's Git folder",

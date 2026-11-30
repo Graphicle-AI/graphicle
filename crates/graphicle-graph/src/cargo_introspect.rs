@@ -5,11 +5,12 @@
 use crate::Result;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub fn load_toml(path: &Path) -> Result<toml::Value> {
-    let bytes =
-        std::fs::read(path).map_err(|error| format!("OSError: {}: {error}", path.display()))?;
+    // A link to another machine is refused, not followed (GHSA-g6c9-j4vm-mwq4).
+    let bytes = crate::fsutil::read_local(path)
+        .map_err(|error| format!("OSError: {}: {error}", path.display()))?;
     let text =
         std::str::from_utf8(&bytes).map_err(|error| format!("UnicodeDecodeError: {error}"))?;
     toml::from_str(text)
@@ -46,32 +47,117 @@ pub fn member_manifest_paths(root: &Path, data: &toml::Value) -> Result<Vec<Path
         if pattern.is_empty() {
             return Err("ValueError: Unacceptable pattern: ''".into());
         }
-        let pattern = format!(
-            "{}/{}",
-            glob::Pattern::escape(&root.to_string_lossy()),
-            pattern
-        );
-        let matches = glob::glob_with(
-            &pattern,
-            glob::MatchOptions {
-                case_sensitive: true,
-                require_literal_separator: true,
-                require_literal_leading_dot: false,
-            },
-        )
-        .map_err(|error| format!("ValueError: {error}"))?;
-        let mut matches = matches
-            .filter_map(std::result::Result::ok)
-            .collect::<Vec<_>>();
+        // Expanded here rather than by `glob`, which follows a matched link
+        // with `fs::metadata` (GHSA-g6c9-j4vm-mwq4).
+        let mut matches = expand_member_pattern(root, pattern)?;
         matches.sort();
         for member in matches {
             let manifest = member.join("Cargo.toml");
-            if manifest.is_file() && !paths.contains(&manifest) {
+            if local_file(&manifest) && !paths.contains(&manifest) {
                 paths.push(manifest);
             }
         }
     }
     Ok(paths)
+}
+
+/// The paths a workspace `members` pattern matches below `root`, as `glob`
+/// with `require_literal_separator` finds them, without following a link to
+/// another machine: each wildcard part lists its folder and skips such an
+/// entry, and each literal part is checked before it is used.
+fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+    let options = glob::MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+    };
+    // Both separators split, as `glob` split them on Windows; a part that
+    // would leave the folder (a drive, a UNC or device spelling) matches
+    // nothing; repeated `**` count once.
+    let mut parts = pattern
+        .split(|c| c == '/' || (cfg!(windows) && c == '\\'))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    parts.dedup_by(|a, b| *a == "**" && *b == "**");
+    if parts.iter().any(|part| {
+        (cfg!(windows) && part.contains(':'))
+            || !Path::new(part).components().all(|c| {
+                matches!(
+                    c,
+                    Component::Normal(_) | Component::CurDir | Component::ParentDir
+                )
+            })
+    }) {
+        return Ok(Vec::new());
+    }
+    let mut current = vec![root.to_path_buf()];
+    for (index, part) in parts.iter().enumerate() {
+        let last = index + 1 == parts.len();
+        current.sort();
+        current.dedup();
+        let mut next = Vec::new();
+        let wildcard = part.contains(['*', '?', '[']);
+        let matcher = if wildcard {
+            Some(glob::Pattern::new(part).map_err(|error| format!("ValueError: {error}"))?)
+        } else {
+            None
+        };
+        for base in &current {
+            let mut candidates = Vec::new();
+            if *part == "**" {
+                candidates.push(base.clone());
+                let mut stack = vec![(base.clone(), 0usize)];
+                while let Some((folder, depth)) = stack.pop() {
+                    let Ok(entries) = std::fs::read_dir(&folder) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        if crate::fsutil::entry_points_remote(&entry) || depth >= 32 {
+                            continue;
+                        }
+                        if entry.path().is_dir() {
+                            candidates.push(entry.path());
+                            stack.push((entry.path(), depth + 1));
+                        }
+                    }
+                }
+            } else if let Some(matcher) = &matcher {
+                let Ok(entries) = std::fs::read_dir(base) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if crate::fsutil::entry_points_remote(&entry)
+                        || !matcher.matches_with(&name.to_string_lossy(), options)
+                    {
+                        continue;
+                    }
+                    candidates.push(entry.path());
+                }
+            } else {
+                let path = base.join(part);
+                if !crate::fsutil::link_points_remote(&path) {
+                    candidates.push(path);
+                }
+            }
+            for path in candidates {
+                if last || path.is_dir() {
+                    if last && !path.exists() {
+                        continue;
+                    }
+                    next.push(path);
+                }
+            }
+        }
+        current = next;
+    }
+    Ok(current)
+}
+
+/// Whether `path` is a file reached without a symbolic link to another
+/// machine (GHSA-g6c9-j4vm-mwq4).
+pub fn local_file(path: &Path) -> bool {
+    !crate::fsutil::link_points_remote(path) && path.is_file()
 }
 
 /// Bounded-depth search for a `Cargo.toml` below *root* (0.9.66, #3678),
@@ -88,7 +174,11 @@ pub fn discover_root_manifest(root: &Path) -> Option<PathBuf> {
         let mut dirs = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if !crate::fsutil::link_points_remote(&path) && path.is_dir() {
+            // A link to another machine is not followed (GHSA-g6c9-j4vm-mwq4).
+            if crate::fsutil::entry_points_remote(&entry) {
+                continue;
+            }
+            if path.is_dir() {
                 dirs.push(path);
             } else if depth > 0 && path.file_name().is_some_and(|n| n == "Cargo.toml") {
                 found.push(path);
@@ -119,7 +209,7 @@ pub fn introspect_cargo(root: &Path) -> Result<Value> {
         .map_err(|error| format!("OSError: {}: {error}", root.display()))?;
     let mut root_manifest = root.join("Cargo.toml");
     // #3678: discover a manifest below the scan root when none sits at it.
-    if !root_manifest.is_file()
+    if !local_file(&root_manifest)
         && let Some(discovered) = discover_root_manifest(&root)
     {
         root_manifest = discovered;

@@ -296,7 +296,13 @@ pub fn patch_with(
                     .as_str()
                     .is_some_and(|s| forms.iter().any(|f| f == s))
         });
-        if path.is_file() && extract::get_extractor(path).is_some() && !semantic {
+        // A path that is now a link to another machine counts as removed and
+        // is not followed (GHSA-g6c9-j4vm-mwq4).
+        if !crate::fsutil::link_points_remote(path)
+            && path.is_file()
+            && extract::get_extractor(path).is_some()
+            && !semantic
+        {
             targets.push(path.clone());
         }
         touched.extend(forms);
@@ -523,6 +529,8 @@ impl LiveGraph {
     fn relevant(&self, paths: BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
         let mut ignore = self.ignore.lock().unwrap_or_else(|e| e.into_inner());
         let mut warnings = EncodingWarnings::default();
+        // Link checks are remembered within this batch only ([`watch::present`]).
+        crate::fsutil::forget_link_checks();
         paths
             .into_iter()
             .map(|p| crate::detect_ignore::absolute_lexical(&p))
@@ -536,7 +544,7 @@ impl LiveGraph {
                         name.starts_with('.') || name == crate::paths::OUT_DIR_NAME.as_str()
                     })
                     && !ignore.predicate(p, &mut warnings).unwrap_or(false)
-                    && (!p.exists() || watch::batch_triggers_rebuild(std::slice::from_ref(p)))
+                    && (!watch::present(p) || watch::is_code(p))
             })
             .collect()
     }

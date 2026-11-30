@@ -331,6 +331,10 @@ pub fn collect_files(
             continue;
         };
         for entry in entries.flatten() {
+            // A link to another machine is not followed (GHSA-g6c9-j4vm-mwq4).
+            if crate::fsutil::entry_points_remote(&entry) {
+                continue;
+            }
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             if path.is_dir() {

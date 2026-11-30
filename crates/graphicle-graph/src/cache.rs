@@ -132,16 +132,10 @@ pub fn grammar_fingerprint() -> &'static str {
 }
 /// `_target_file_present`: `target` (relative ones under `root`) is a file.
 pub fn target_file_present(target: &str, root: &Path) -> bool {
-    let candidate = Path::new(target);
-    // A stamp naming another machine is never checked (GHSA-g6c9-j4vm-mwq4).
-    if !crate::fsutil::may_look_at(candidate) {
-        return false;
-    }
-    if candidate.is_absolute() {
-        candidate.is_file()
-    } else {
-        root.join(candidate).is_file()
-    }
+    // A stamp naming another machine, or a link to one, is never checked
+    // (GHSA-g6c9-j4vm-mwq4).
+    let path = root.join(target);
+    crate::fsutil::may_follow(&path) && path.is_file()
 }
 /// The path a `target_file` stamp names (relative ones under `root`).
 pub fn target_file_path(target: &str, root: &Path) -> std::path::PathBuf {

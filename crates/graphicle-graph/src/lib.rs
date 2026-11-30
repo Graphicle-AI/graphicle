@@ -48,7 +48,10 @@ mod detect_ignore;
 /// another machine (GHSA-g6c9-j4vm-mwq4), for the program as well.
 pub mod path_guard {
     pub use crate::detect_ignore::git_dir_is_local;
-    pub use crate::fsutil::{is_unc_like, link_points_remote, may_look_at, read_local};
+    pub use crate::fsutil::{
+        GIT_SAFE_ARGS, forget_link_checks, is_unc_like, link_points_remote, may_follow,
+        may_look_at, read_local, resolve_missing,
+    };
 }
 mod detect_manifest;
 mod detect_types;

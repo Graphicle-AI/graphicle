@@ -59,10 +59,11 @@ pub fn bash_source_suffix(raw: &str, allow_dotdot: bool) -> Option<String> {
         Some(suffix.into())
     }
 }
+/// Whether `target` is `ceiling` or below it, as normalised text. On
+/// Windows `normpath` writes `/`, so the platform separator cannot be used
+/// to compare ([`fsutil::lexically_within`] takes both, and case).
 pub fn within_tree(ceiling: &Path, target: &Path) -> bool {
-    let c = paths::normpath(&fsutil::path_string(ceiling));
-    let t = paths::normpath(&fsutil::path_string(target));
-    t == c || t.starts_with(&format!("{c}{}", std::path::MAIN_SEPARATOR))
+    fsutil::lexically_within(ceiling, target)
 }
 pub fn bash_assignment_base(value: &str, script_dir: &Path) -> Option<PathBuf> {
     let value = trim(value).trim_matches(['\'', '"']);
@@ -654,6 +655,19 @@ pub fn extract_bash(path: &Path) -> Result<Value> {
 }
 #[cfg(test)]
 mod tests {
+    /// `within_tree` compares normalised text, which uses `/` on Windows too.
+    #[test]
+    fn within_tree_takes_the_platform_spelling() {
+        use std::path::Path;
+        let (root, inside, beside) = if cfg!(windows) {
+            (r"C:\repo", r"C:\Repo\lib\a.sh", r"C:\repository\a.sh")
+        } else {
+            ("/repo", "/repo/lib/a.sh", "/repository/a.sh")
+        };
+        assert!(super::within_tree(Path::new(root), Path::new(inside)));
+        assert!(super::within_tree(Path::new(root), Path::new(root)));
+        assert!(!super::within_tree(Path::new(root), Path::new(beside)));
+    }
     #[test]
     fn grammar_matches_pinned_reference() {
         let l: tree_sitter::Language = tree_sitter_bash::LANGUAGE.into();

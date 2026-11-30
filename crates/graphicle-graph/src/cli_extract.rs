@@ -872,7 +872,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
         empty()
     };
     let cargo = if a.flag("cargo") {
-        let manifest_missing = !target.join("Cargo.toml").is_file()
+        let manifest_missing = !crate::cargo_introspect::local_file(&target.join("Cargo.toml"))
             && crate::cargo_introspect::discover_root_manifest(&target).is_none();
         if manifest_missing {
             // #3677: a missing manifest degrades instead of aborting.
