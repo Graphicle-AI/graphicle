@@ -37,6 +37,31 @@ static COPY: LazyLock<Regex> = LazyLock::new(|| {
 });
 // Python: `CALL\s+(['"])([A-Z0-9-]+)\1` — the regex crate has no backreferences,
 // so both quote styles are spelled out.
+/// `_GO_TO` / `_GO_TO_WORDS` (Graphify 0.9.119): a `GO TO` statement, and
+/// the words that follow it, separated by spaces or commas.
+static GO_TO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bGO\s+TO\s+").unwrap());
+static GO_TO_WORDS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"(?i)^{NAME}(?:[\s,]+{NAME})*")).unwrap());
+/// `_go_to_targets`: a plain `GO TO A` has one target (the rest of the line
+/// is the next statement); `GO TO A B C DEPENDING ON X` has each name before
+/// DEPENDING, the section of a qualified `A OF SEC` left out.
+fn go_to_targets(words: &[&str]) -> Vec<String> {
+    let Some(depending) = words.iter().position(|w| *w == "DEPENDING") else {
+        return words.iter().take(1).map(|w| w.to_string()).collect();
+    };
+    let mut targets = vec![];
+    let mut skip = false;
+    for word in &words[..depending] {
+        if skip {
+            skip = false;
+        } else if matches!(*word, "OF" | "IN") {
+            skip = true;
+        } else {
+            targets.push(word.to_string());
+        }
+    }
+    targets
+}
 static CALL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)\bCALL\s+(?:'([A-Z0-9-]+)'|"([A-Z0-9-]+)")"#).unwrap());
 static DATA_ITEM: LazyLock<Regex> = LazyLock::new(|| {
@@ -266,6 +291,7 @@ pub fn extract_cobol(path: &Path) -> Value {
     let mut in_exec = false;
     let mut paragraphs: HashMap<(String, String), String> = HashMap::new();
     let mut pending_performs: Vec<(String, String, String, usize)> = Vec::new();
+    let mut pending_go_tos: Vec<(String, String, String, usize)> = Vec::new();
     // Each PROGRAM-ID pushes the program it is nested under and END PROGRAM
     // pops back to it, so code after a contained program's end belongs to
     // the enclosing one again (Graphify 0.9.97).
@@ -425,6 +451,27 @@ pub fn extract_cobol(path: &Path) -> Value {
             }
         }
 
+        // `GO TO X` transfers control to paragraph X: without an edge, a
+        // paragraph reached only by a jump looks like dead code (Graphify
+        // 0.9.119). Each statement's words run to the next GO TO.
+        let jumps = GO_TO.find_iter(&masked).collect::<Vec<_>>();
+        for (index, jump) in jumps.iter().enumerate() {
+            let end = jumps
+                .get(index + 1)
+                .map_or(masked.len(), |next| next.start());
+            let Some(words) = GO_TO_WORDS.find(&masked[jump.end()..end]) else {
+                continue;
+            };
+            let words = words
+                .as_str()
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>();
+            for name in go_to_targets(&words) {
+                pending_go_tos.push((current_scope.clone(), current_program.clone(), name, line));
+            }
+        }
+
         for found in CALL.captures_iter(&upper) {
             let whole = found.get(0).unwrap();
             if starts_inside_string(&upper, whole.start()) {
@@ -449,6 +496,18 @@ pub fn extract_cobol(path: &Path) -> Value {
         if let Some(target_id) = paragraphs.get(&(program_id, name.to_lowercase())) {
             let target_id = target_id.clone();
             ex.add_edge(&caller_id, &target_id, "calls", line, None);
+        }
+    }
+    // After the PERFORMs: a paragraph that both performs and jumps to one
+    // target keeps its plain PERFORM edge (one edge per pair).
+    for (caller_id, program_id, name, line) in pending_go_tos {
+        if let Some(target_id) = paragraphs.get(&(program_id, name.to_lowercase())) {
+            let target_id = target_id.clone();
+            let before = ex.edges.len();
+            ex.add_edge(&caller_id, &target_id, "calls", line, None);
+            if ex.edges.len() > before {
+                ex.edges.last_mut().unwrap()["context"] = json!("go_to");
+            }
         }
     }
 

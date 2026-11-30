@@ -679,6 +679,12 @@ pub fn resolve_path_endpoint(
     index: &SearchIndex,
     query: &str,
 ) -> (Option<usize>, Vec<(f64, usize)>, Option<String>) {
+    // An exact node id wins outright: it cannot name another node, so the
+    // tiers below must not make it a tie with a label of the same words
+    // (Graphify 0.9.115, #5361).
+    if let Some(i) = g.node_index(&serde_json::json!(query)) {
+        return (Some(i), vec![], None);
+    }
     let [source_exact, exact, _, _] = tiers(g, index, query);
     // A `path::symbol` hit also lands in the source tier; only a plain path
     // query makes that tier a file lookup.
@@ -1367,5 +1373,35 @@ mod tests {
         }
         assert!(ask(&cached, "c()", "f.py", false).contains("Shortest path (3 hops)"));
         assert!(ask(&cached, "f.py", "c()", false).starts_with("No directed path found"));
+    }
+
+    /// Graphify 0.9.115 (#5361): an exact node id resolves before the tiers.
+    #[test]
+    fn path_accepts_exact_node_id_over_normalizing_decoy() {
+        let data = json!({"directed": true, "multigraph": true, "graph": {},
+            "nodes": [
+                {"id": "demo::src_alpha_prepare", "label": "prepare()", "source_file": "alpha.py", "source_location": "L1"},
+                {"id": "demo::src_beta_finish", "label": "finish()", "source_file": "beta.py", "source_location": "L1"},
+                {"id": "decoy", "label": "demo src alpha prepare", "source_file": "notes.md", "source_location": "L1"},
+            ],
+            "links": [{"source": "demo::src_alpha_prepare", "target": "demo::src_beta_finish", "relation": "calls", "confidence": "EXTRACTED"}]});
+        let g = crate::paths::load_node_link_graph(&data).unwrap();
+        let index = SearchIndex::new(&g);
+        for id in ["demo::src_alpha_prepare", "demo::src_beta_finish"] {
+            let (hit, _, refusal) = super::resolve_path_endpoint(&g, &index, id);
+            assert!(refusal.is_none(), "{id}: {refusal:?}");
+            assert_eq!(hit.map(|i| g.nodes()[i].id.clone()), Some(json!(id)));
+        }
+        // A genuine label tie is still refused.
+        let data = json!({"directed": true, "multigraph": true, "graph": {},
+            "nodes": [
+                {"id": "a_prepare", "label": "prepare()", "source_file": "alpha.py", "source_location": "L1"},
+                {"id": "b_prepare", "label": "prepare()", "source_file": "beta.py", "source_location": "L1"},
+            ],
+            "links": []});
+        let g = crate::paths::load_node_link_graph(&data).unwrap();
+        let index = SearchIndex::new(&g);
+        let (hit, _, refusal) = super::resolve_path_endpoint(&g, &index, "prepare()");
+        assert!(hit.is_none() && refusal.is_some());
     }
 }

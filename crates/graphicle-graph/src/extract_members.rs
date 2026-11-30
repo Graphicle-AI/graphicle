@@ -57,14 +57,22 @@ pub fn park<R: Rec>(node: Option<&mut Value>, callee: &str, receiver: &str, lang
     let Some(calls) = calls.as_array_mut() else {
         return;
     };
+    // The argument count tells overloads of one name apart after the merge
+    // (Graphify 0.9.112, #5251); calls without one keep the old key.
+    let arity = raw.rec_get("arity").and_then(Value::as_i64);
     if calls.len() >= 64
-        || calls
-            .iter()
-            .any(|v| s(v, "callee") == callee && s(v, "receiver_type") == receiver)
+        || calls.iter().any(|v| {
+            s(v, "callee") == callee
+                && s(v, "receiver_type") == receiver
+                && v.get("arity").and_then(Value::as_i64) == arity
+        })
     {
         return;
     }
     let mut v = json!({"callee":callee,"receiver_type":receiver,"lang":lang});
+    if let Some(arity) = arity {
+        v["arity"] = json!(arity);
+    }
     if !rs(raw, "source_location").is_empty() {
         v["line"] = raw
             .rec_get("source_location")
@@ -1105,6 +1113,14 @@ pub fn is_csharp_constructor_node(node: &Value) -> bool {
         && crate::rcfile::effective_suffix(crate::python_compat::string(&node["source_file"]))
             == ".cs"
 }
+/// `is_csharp_explicit_interface_node` (Graphify 0.9.109, #5193): a C#
+/// explicit interface implementation (`int IA.Get()`), reachable only
+/// through the interface, so the name-keyed call indexes leave it out.
+pub fn is_csharp_explicit_interface_node(node: &Value) -> bool {
+    crate::build::truthy(&node["metadata"]["explicit_interface"])
+        && crate::rcfile::effective_suffix(crate::python_compat::string(&node["source_file"]))
+            == ".cs"
+}
 pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mut Vec<E>) {
     // Case and `_` are part of a C# name: `Put` and `_Put` are two methods,
     // so `this.Put()` must not bind to `_Put` (#4415). Only the label
@@ -1166,8 +1182,9 @@ pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
         enclosing
             .entry(rs(e, "target").into())
             .or_insert_with(|| rs(e, "source").into());
-        if is_csharp_constructor_node(method) {
-            // Owns its calls (`enclosing`), but is never `x.Name()`.
+        if is_csharp_constructor_node(method) || is_csharp_explicit_interface_node(method) {
+            // Owns its calls (`enclosing`), but is never `x.Name()`; an
+            // explicit implementation is reached only through its interface.
             continue;
         }
         if method["metadata"]["kind"] == "operator" {
@@ -1371,6 +1388,19 @@ pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
                 continue;
             };
             (base[0].clone(), true)
+        } else if let Some(var_chain) = at(rc, "receiver_var_chain")
+            .as_array()
+            .filter(|c| !c.is_empty())
+        {
+            // `var a = T.P; a.M()` (Graphify 0.9.115, #5376): `a` has the
+            // declared type of P.
+            let mut type_nid = resolve_type(var_chain[0].as_str().unwrap_or(""), caller_node, file);
+            for field in &var_chain[1..] {
+                let Some(current) = type_nid else { break };
+                type_nid = field_type_nid(&current, field.as_str().unwrap_or(""));
+            }
+            let Some(type_nid) = type_nid else { continue };
+            (type_nid, false)
         } else if upper(receiver) {
             // `Type.M()` names the type, but a same-named field, property or
             // local in scope shadows it: its declared type wins (#3797).
@@ -1448,13 +1478,16 @@ pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
     append(edges, added);
     apply_parks(nodes, parked, "csharp");
 }
+/// A method of a type by name and argument count.
+type MethodOn<'a> = dyn Fn(&str, &str, Option<i64>) -> Option<String> + 'a;
 /// What `_chain_type` reads while typing a Java receiver chain.
 struct JavaTables<'a> {
     enclosing: &'a BTreeMap<String, String>,
     jvm_bases: &'a dyn Fn(&str) -> Option<Vec<String>>,
-    method_on: &'a dyn Fn(&str, &str) -> Option<String>,
+    method_on: &'a MethodOn<'a>,
     returned: &'a dyn Fn(&str) -> Option<String>,
     type_named: &'a dyn Fn(&str, &str) -> Option<String>,
+    static_field: &'a dyn Fn(&str, &str) -> Option<String>,
 }
 impl JavaTables<'_> {
     /// `_chain_type`: `["type", T]`, `["this"]`, `["super"]` or
@@ -1478,9 +1511,21 @@ impl JavaTables<'_> {
                     self.chain_type(inner, caller, depth + 1)
                 }?;
                 let name = items.get(1).map(string).unwrap_or_default();
-                let method = (self.method_on)(&owner, &java_key(&name))?;
+                // The call's argument count, when the chain recorded one
+                // (0.9.112, #5251).
+                let argc = items.get(3).and_then(Value::as_i64);
+                let method = (self.method_on)(&owner, &java_key(&name), argc)?;
                 let ret = (self.returned)(&method)?;
                 (self.type_named)(&ret, &method)
+            }
+            // `Type.FIELD`: the static field's declared type on that class
+            // or a superclass, then the chain goes on (`Type.FIELD.m()`,
+            // Graphify 0.9.108, #5149). Not an instance field.
+            "field" => {
+                let owner = self.chain_type(items.get(2)?, caller, depth + 1)?;
+                let name = items.get(1).map(string).unwrap_or_default();
+                let declared = (self.static_field)(&owner, &name).filter(|d| !d.is_empty())?;
+                (self.type_named)(&declared, &owner)
             }
             _ => None,
         }
@@ -1532,6 +1577,47 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             .or_default()
             .insert(rs(e, "target").into());
     }
+    // `_one` (Graphify 0.9.112, #5251): the single method `hits` name. The
+    // overloads of one class are a node each; the call's argument count
+    // picks the one it fits, and when several fit or none does, the first
+    // declared stands for the name, as when overloads were one node.
+    // Methods of several classes stay ambiguous.
+    let one = |hits: &BTreeSet<String>, argc: Option<i64>| -> Option<String> {
+        if hits.len() == 1 {
+            return hits.iter().next().cloned();
+        }
+        let owners = hits
+            .iter()
+            .map(|h| enclosing.get(h))
+            .collect::<BTreeSet<_>>();
+        let argc = argc?;
+        if owners.len() != 1 {
+            return None;
+        }
+        let null = Value::Null;
+        let meta = |h: &str| node_by_id.get(h).map_or(&null, |n| &n["metadata"]);
+        let fits = hits
+            .iter()
+            .filter(|h| {
+                let meta = meta(h);
+                meta["arity"].as_i64().is_some_and(|arity| {
+                    meta["min_arity"].as_i64().unwrap_or(arity) <= argc
+                        && (argc <= arity || truthy(&meta["variadic"]))
+                })
+            })
+            .collect::<Vec<_>>();
+        if let [only] = fits.as_slice() {
+            return Some((*only).clone());
+        }
+        let line = |h: &str| {
+            let loc = node_by_id.get(h).map_or("", |n| s(n, "source_location"));
+            loc.get(1..)
+                .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|d| d.parse::<i64>().ok())
+                .unwrap_or(0)
+        };
+        hits.iter().min_by_key(|h| (line(h), (*h).clone())).cloned()
+    };
     let mut seen: Seen = pairs(edges_ro, false);
     let mut inherits_bases: Index = BTreeMap::new();
     let mut supertypes: Index = BTreeMap::new();
@@ -1551,6 +1637,7 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
         }
     }
     let class_fields = bind_field_tables(per, nodes_ro, "java");
+    let static_fields = bind_field_tables(per, nodes_ro, "java_static");
     let source_family = |nid: &str| {
         node_by_id
             .get(nid)
@@ -1558,74 +1645,75 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             .filter(|sf| !sf.is_empty())
             .map(family)
     };
-    let inherited_method = |class_nid: &str, callee_key: &str| -> Option<String> {
-        // Java's "class wins": the superclass chain first, whatever the
-        // depth, then the interfaces level by level. The class itself was
-        // searched in-file.
-        let mut seen = BTreeSet::from([class_nid.to_string()]);
-        let mut chain = vec![];
-        let mut cls = class_nid.to_string();
-        loop {
-            let parents = inherits_bases
-                .get(&cls)
-                .into_iter()
-                .flatten()
-                .filter(|b| !seen.contains(*b))
-                .collect::<Vec<_>>();
-            let [parent] = parents.as_slice() else {
-                break;
-            };
-            cls = (*parent).clone();
-            seen.insert(cls.clone());
-            chain.push(cls.clone());
-        }
-        for nid in &chain {
-            if source_family(nid).is_some_and(|f| f != Some("jvm")) {
-                return None;
+    let inherited_method =
+        |class_nid: &str, callee_key: &str, argc: Option<i64>| -> Option<String> {
+            // Java's "class wins": the superclass chain first, whatever the
+            // depth, then the interfaces level by level. The class itself was
+            // searched in-file.
+            let mut seen = BTreeSet::from([class_nid.to_string()]);
+            let mut chain = vec![];
+            let mut cls = class_nid.to_string();
+            loop {
+                let parents = inherits_bases
+                    .get(&cls)
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| !seen.contains(*b))
+                    .collect::<Vec<_>>();
+                let [parent] = parents.as_slice() else {
+                    break;
+                };
+                cls = (*parent).clone();
+                seen.insert(cls.clone());
+                chain.push(cls.clone());
             }
-            if let Some(declared) = method_index
-                .get(&(nid.clone(), callee_key.to_string()))
-                .filter(|d| !d.is_empty())
-            {
-                return (declared.len() == 1).then(|| declared.iter().next().unwrap().clone());
-            }
-        }
-        let next_level = |level: &[String], seen: &BTreeSet<String>| {
-            let mut out: Vec<String> = vec![];
-            for nid in level {
-                for base in supertypes.get(nid).into_iter().flatten() {
-                    if !seen.contains(base) && !out.contains(base) {
-                        out.push(base.clone());
-                    }
-                }
-            }
-            out
-        };
-        let mut start = vec![class_nid.to_string()];
-        start.extend(chain.iter().cloned());
-        let mut level = next_level(&start, &seen);
-        while !level.is_empty() {
-            let mut hits = BTreeSet::new();
-            for nid in &level {
-                seen.insert(nid.clone());
+            for nid in &chain {
                 if source_family(nid).is_some_and(|f| f != Some("jvm")) {
                     return None;
                 }
-                hits.extend(
-                    method_index
-                        .get(&(nid.clone(), callee_key.to_string()))
-                        .into_iter()
-                        .flatten()
-                        .cloned(),
-                );
+                if let Some(declared) = method_index
+                    .get(&(nid.clone(), callee_key.to_string()))
+                    .filter(|d| !d.is_empty())
+                {
+                    return one(declared, argc);
+                }
             }
-            if !hits.is_empty() {
-                return (hits.len() == 1).then(|| hits.into_iter().next().unwrap());
+            let next_level = |level: &[String], seen: &BTreeSet<String>| {
+                let mut out: Vec<String> = vec![];
+                for nid in level {
+                    for base in supertypes.get(nid).into_iter().flatten() {
+                        if !seen.contains(base) && !out.contains(base) {
+                            out.push(base.clone());
+                        }
+                    }
+                }
+                out
+            };
+            let mut start = vec![class_nid.to_string()];
+            start.extend(chain.iter().cloned());
+            let mut level = next_level(&start, &seen);
+            while !level.is_empty() {
+                let mut hits = BTreeSet::new();
+                for nid in &level {
+                    seen.insert(nid.clone());
+                    if source_family(nid).is_some_and(|f| f != Some("jvm")) {
+                        return None;
+                    }
+                    hits.extend(
+                        method_index
+                            .get(&(nid.clone(), callee_key.to_string()))
+                            .into_iter()
+                            .flatten()
+                            .cloned(),
+                    );
+                }
+                if !hits.is_empty() {
+                    return one(&hits, argc);
+                }
+                level = next_level(&level, &seen);
             }
-            level = next_level(&level, &seen);
-        }
-        None
-    };
+            None
+        };
     // `_jvm_bases`: a type's `inherits` targets, or None when any base is the
     // type itself or is declared outside the JVM family (or nowhere), so a
     // base whose methods this corpus cannot see never yields a guess.
@@ -1643,25 +1731,26 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
     };
     // `_method_on_type_or_bases`: a nearer declaration hides the bases, and
     // anything ambiguous or unresolvable along the way resolves nothing.
-    let method_on_type_or_bases = |type_nid: &str, callee_key: &str| -> Option<String> {
-        let mut hits = BTreeSet::new();
-        let mut visited = BTreeSet::new();
-        let mut frontier = vec![type_nid.to_string()];
-        while let Some(n) = frontier.pop() {
-            if !visited.insert(n.clone()) {
-                continue;
+    let method_on_type_or_bases =
+        |type_nid: &str, callee_key: &str, argc: Option<i64>| -> Option<String> {
+            let mut hits = BTreeSet::new();
+            let mut visited = BTreeSet::new();
+            let mut frontier = vec![type_nid.to_string()];
+            while let Some(n) = frontier.pop() {
+                if !visited.insert(n.clone()) {
+                    continue;
+                }
+                if let Some(ms) = method_index
+                    .get(&(n.clone(), callee_key.to_string()))
+                    .filter(|m| !m.is_empty())
+                {
+                    hits.extend(ms.iter().cloned());
+                    continue;
+                }
+                frontier.extend(jvm_bases(&n)?);
             }
-            if let Some(ms) = method_index
-                .get(&(n.clone(), callee_key.to_string()))
-                .filter(|m| !m.is_empty())
-            {
-                hits.extend(ms.iter().cloned());
-                continue;
-            }
-            frontier.extend(jvm_bases(&n)?);
-        }
-        (hits.len() == 1).then(|| hits.into_iter().next().unwrap())
-    };
+            one(&hits, argc)
+        };
     // A name declared more than once (a nested `Builder` in many classes) is
     // the one in the file that names it, or none.
     let type_named = |name: &str, near: &str| -> Option<String> {
@@ -1679,12 +1768,15 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             .filter(|r| truthy(r))
             .map(string)
     };
+    let static_field =
+        |owner: &str, field: &str| inherited_field(&static_fields, &inherits_bases, owner, field);
     let tables = JavaTables {
         enclosing: &enclosing,
         jvm_bases: &jvm_bases,
         method_on: &method_on_type_or_bases,
         returned: &returned,
         type_named: &type_named,
+        static_field: &static_field,
     };
     let mut parked = Vec::new();
     let mut added = vec![];
@@ -1707,7 +1799,8 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             let Some(class_nid) = enclosing.get(caller).filter(|_| !callee.is_empty()) else {
                 continue;
             };
-            let Some(method) = inherited_method(class_nid, &java_key(callee)) else {
+            let argc = raw.rec_get("arity").and_then(Value::as_i64);
+            let Some(method) = inherited_method(class_nid, &java_key(callee), argc) else {
                 continue;
             };
             let owner_label = enclosing
@@ -1725,9 +1818,13 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
         let chain = at(raw, "java_receiver_chain");
         if truthy(chain) && receiver.is_empty() && !callee.is_empty() && !caller.is_empty() {
             let type_nid = tables.chain_type(chain, caller, 0);
-            if let Some(method) =
-                type_nid.and_then(|t| method_on_type_or_bases(&t, &java_key(callee)))
-                && method != caller
+            if let Some(method) = type_nid.and_then(|t| {
+                method_on_type_or_bases(
+                    &t,
+                    &java_key(callee),
+                    raw.rec_get("arity").and_then(Value::as_i64),
+                )
+            }) && method != caller
                 && seen.insert(caller, &method)
             {
                 push(&mut added, caller, &method, raw, false);
@@ -1787,7 +1884,11 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             }
             defs[0].clone()
         };
-        let Some(method) = method_on_type_or_bases(&type_nid, &java_key(callee)) else {
+        let Some(method) = method_on_type_or_bases(
+            &type_nid,
+            &java_key(callee),
+            raw.rec_get("arity").and_then(Value::as_i64),
+        ) else {
             continue;
         };
         if method == caller || !seen.insert(caller, &method) {
@@ -1860,12 +1961,60 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
             .insert(rs(e, "target").into());
     }
     let mut inherits_bases: Index = BTreeMap::new();
-    for e in edges_ro.iter().filter(|e| rs(*e, "relation") == "inherits") {
-        inherits_bases
+    let mut used_traits: Index = BTreeMap::new();
+    for e in edges_ro.iter() {
+        let index = match rs(e, "relation") {
+            "inherits" => &mut inherits_bases,
+            "mixes_in" => &mut used_traits,
+            _ => continue,
+        };
+        index
             .entry(rs(e, "source").into())
             .or_default()
             .push(rs(e, "target").into());
     }
+    // Breadth-first over `next` from `start`: the first level with a hit.
+    fn first_level(
+        start: &str,
+        next: &Index,
+        hits: &dyn Fn(&str) -> BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let mut level = vec![start.to_string()];
+        let mut seen = BTreeSet::from([start.to_string()]);
+        while !level.is_empty() {
+            let found = level
+                .iter()
+                .flat_map(|nid| hits(nid))
+                .collect::<BTreeSet<_>>();
+            if !found.is_empty() {
+                return found;
+            }
+            let mut bases: Vec<String> = vec![];
+            for nid in &level {
+                for base in next.get(nid).into_iter().flatten() {
+                    if seen.insert(base.clone()) && !bases.contains(base) {
+                        bases.push(base.clone());
+                    }
+                }
+            }
+            level = bases;
+        }
+        BTreeSet::new()
+    }
+    // PHP precedence (Graphify 0.9.115, #5362): a class's own method, then
+    // its traits' (through traits that use traits), then up the `inherits`
+    // chain level by level; a tie on the nearest level binds nothing.
+    let declared_from = |type_nid: &str, name: &str| -> Option<String> {
+        let own = |nid: &str| {
+            method_index
+                .get(&(nid.to_string(), name.to_string()))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let provided = |nid: &str| first_level(nid, &used_traits, &own);
+        let found = first_level(type_nid, &inherits_bases, &provided);
+        (found.len() == 1).then(|| found.into_iter().next().unwrap())
+    };
     // `php_type_table`: each file's receiver annotations (0.9.89).
     let mut tables: FxHashMap<String, &serde_json::Map<String, Value>> = FxHashMap::default();
     for r in per {
@@ -1877,16 +2026,23 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
             tables.insert(path.to_string(), table);
         }
     }
-    let mut seen: Seen = pairs(edges_ro, false);
+    // One edge per call site, not per pair (#5362).
+    let mut sites: BTreeSet<(String, String, String)> = edges_ro
+        .iter()
+        .map(|e| {
+            (
+                rs(e, "source").to_string(),
+                rs(e, "target").to_string(),
+                e.rec_get("source_location").map(string).unwrap_or_default(),
+            )
+        })
+        .collect();
     let mut parked = Vec::new();
     let mut added = vec![];
     for raw in raw_calls_of(per) {
+        // A remapped extension (`language.inc=php`) is PHP too.
         if !raw.rec_get("is_member_call").is_some_and(truthy)
-            || !raw
-                .rec_get("source_file")
-                .map(string)
-                .unwrap_or_default()
-                .ends_with(".php")
+            || family(rs(raw, "source_file")) != Some("php")
         {
             continue;
         }
@@ -1914,6 +2070,12 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
                 continue;
             };
             base[0].clone()
+        } else if lowered == "this" && !raw.rec_get("php_scoped").is_some_and(truthy) {
+            // `$this->m()`: the enclosing class, exact like `self::`.
+            let Some(owner) = enclosing.get(caller) else {
+                continue;
+            };
+            owner.clone()
         } else if !raw.rec_get("php_scoped").is_some_and(truthy) && !receiver.starts_with('$') {
             // An instance receiver (`$g->m()`, `$this->prop->m()`): typed by
             // the file's annotation table, never the call site, so INFERRED.
@@ -1965,14 +2127,18 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
             // A dynamic scope (`$var::m()`) has no declared type to bind.
             continue;
         };
-        let Some(method) = method_index
-            .get(&(type_nid, php_key(callee)))
-            .filter(|m| m.len() == 1)
-            .and_then(|m| m.iter().next())
-        else {
+        let Some(method) = declared_from(&type_nid, &php_key(callee)) else {
             continue;
         };
-        if method == caller || !seen.insert(caller, method) {
+        let method = &method;
+        let site = (
+            caller.to_string(),
+            method.clone(),
+            raw.rec_get("source_location")
+                .map(string)
+                .unwrap_or_default(),
+        );
+        if method == caller || !sites.insert(site) {
             continue;
         }
         // A table-typed receiver is the INFERRED rung (0.85); a source-named
@@ -1980,7 +2146,7 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
         added.push(json!({"source":caller,"target":method,"relation":"calls","context":"call","confidence":if inferred {"INFERRED"} else {"EXTRACTED"},"confidence_score":if inferred {0.85} else {1.0},"source_file":rs(raw,"source_file"),"source_location":raw.rec_get("source_location").cloned().unwrap_or(Value::Null),"weight":1.0}));
     }
     drop(node_by_id);
-    drop(seen);
+    drop(sites);
     drop(contained);
     append(edges, added);
     apply_parks(nodes, parked, "php");
@@ -3171,14 +3337,18 @@ pub fn kotlin_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
     let mut seen = pairs(edges_ro, false);
     let mut added = vec![];
     for raw in raw_calls_of(per) {
+        // A receiver variable's declared type too (Graphify 0.9.114).
+        let receiver = match rs(raw, "kotlin_object_receiver") {
+            "" => rs(raw, "kotlin_receiver_type"),
+            object => object,
+        };
         if rs(raw, "lang") != "kotlin"
-            || rs(raw, "kotlin_object_receiver").is_empty()
+            || receiver.is_empty()
             || rs(raw, "callee").is_empty()
             || rs(raw, "caller_nid").is_empty()
         {
             continue;
         }
-        let receiver = rs(raw, "kotlin_object_receiver");
         let found = types.get(receiver).filter(|t| !t.is_empty());
         let Some(ts) = found.filter(|t| t.len() == 1) else {
             // Declared nowhere here: usually in a repo this build does not
@@ -3209,8 +3379,27 @@ pub fn kotlin_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
             .collect::<Vec<_>>();
         let mut distinct = FxHashSet::default();
         cs.retain(|id| distinct.insert(*id));
-        if cs.len() == 1 {
-            emit(&mut added, &mut seen, raw, cs[0], "calls", true);
+        // Overloads of a Java method are a node each (Graphify 0.9.112,
+        // #5251), and a Kotlin call carries no argument count to choose: the
+        // first declared stands for the name, INFERRED.
+        let overloaded = cs.len() > 1
+            && cs.iter().all(|id| {
+                by_id
+                    .get(id.as_str())
+                    .is_some_and(|n| n["metadata"]["arity"].is_i64())
+            });
+        if overloaded {
+            let line = |id: &str| {
+                let loc = by_id.get(id).map_or("", |n| s(n, "source_location"));
+                loc.get(1..)
+                    .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|d| d.parse::<i64>().ok())
+                    .unwrap_or(0)
+            };
+            cs.sort_by_key(|id| (line(id), (*id).clone()));
+        }
+        if cs.len() == 1 || overloaded {
+            emit(&mut added, &mut seen, raw, cs[0], "calls", !overloaded);
         }
     }
     drop((seen, by_id, types, methods));
@@ -3326,7 +3515,25 @@ pub fn go_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mu
         let owner = rs(rc, "field_owner");
         if !owner.is_empty() {
             ty = "";
-            if let Some([def]) = defs.get(&java_key(owner)).map(Vec::as_slice)
+            // The owner narrowed to the caller's own package when that is
+            // known (Graphify 0.9.118).
+            let all = defs.get(&java_key(owner)).cloned().unwrap_or_default();
+            let owners = match file_package.get(rs(rc, "source_file")) {
+                Some(own) => {
+                    let scoped = all
+                        .iter()
+                        .filter(|id| {
+                            package_paths
+                                .get(id.as_str())
+                                .is_some_and(|paths| paths.contains(*own))
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if scoped.is_empty() { all } else { scoped }
+                }
+                None => all,
+            };
+            if let [def] = owners.as_slice()
                 && let Some([declared]) = fields_by_type.get(def).map(Vec::as_slice)
             {
                 ty = declared.get(receiver).and_then(Value::as_str).unwrap_or("");

@@ -127,6 +127,10 @@ pub mod prs_render;
 mod prs_triage;
 // Internal helpers shared with first-party extension crates. They are not
 // part of the documented API and may change without notice.
+pub mod dfm_resolution;
+pub mod kotlin_dispatch;
+pub mod pascal_class_resolution;
+pub mod pascal_singleton_resolution;
 #[doc(hidden)]
 pub mod python_compat;
 mod python_datetime;
@@ -1261,6 +1265,9 @@ fn dispatch_inner(request: &Value) -> Result<Value> {
         }
         Some(operation) if operation.starts_with("interface_dispatch.") => {
             interface_dispatch::dispatch(request)
+        }
+        Some(operation) if operation.starts_with("kotlin_dispatch.") => {
+            kotlin_dispatch::dispatch(request)
         }
         Some(operation) if operation.starts_with("swift_dispatch.") => {
             swift_dispatch::dispatch(request)

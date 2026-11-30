@@ -46,13 +46,13 @@ impl<'a> OwnedFiles<'a> {
         Ok(true)
     }
 }
+/// A node's label, else its id: a null, empty or missing label falls back
+/// (Graphify 0.9.120).
 fn node_label(graph: &Graph, i: usize) -> String {
-    string(
-        graph.nodes[i]
-            .attributes
-            .get("label")
-            .unwrap_or(&graph.nodes[i].id),
-    )
+    string(crate::export::label_or_id(
+        graph.nodes[i].attributes.get("label"),
+        &graph.nodes[i].id,
+    ))
 }
 fn data_text(graph: &Graph, i: usize, key: &str) -> String {
     string(graph.nodes[i].attributes.get(key).unwrap_or(&json!("")))

@@ -115,13 +115,60 @@ record!(SymbolDeclarationFact {
     name: String,
     line: i64
 });
-record!(SymbolImportFact {
-    file_path: PathBuf,
-    local_name: String,
-    target_path: PathBuf,
-    imported_name: String,
-    line: i64
-});
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SymbolImportFact {
+    pub(crate) file_path: PathBuf,
+    pub(crate) local_name: String,
+    pub(crate) target_path: PathBuf,
+    pub(crate) imported_name: String,
+    pub(crate) line: i64,
+    /// The plain id of the function a Python import is local to, `None`
+    /// at module level: its alias binds only uses from that function
+    /// (Graphify 0.9.120, #5421). JS and TS imports leave it `None`.
+    #[serde(default)]
+    pub(crate) scope_id: Option<String>,
+}
+impl SymbolImportFact {
+    pub fn new(
+        file_path: PathBuf,
+        local_name: String,
+        target_path: PathBuf,
+        imported_name: String,
+        line: i64,
+    ) -> Self {
+        Self {
+            file_path,
+            local_name,
+            target_path,
+            imported_name,
+            line,
+            scope_id: None,
+        }
+    }
+    /// The fact local to the function `scope_id` (`None`: module level).
+    pub fn scoped(mut self, scope_id: Option<String>) -> Self {
+        self.scope_id = scope_id;
+        self
+    }
+    pub fn file_path(&self) -> &PathBuf {
+        &self.file_path
+    }
+    pub fn local_name(&self) -> &String {
+        &self.local_name
+    }
+    pub fn target_path(&self) -> &PathBuf {
+        &self.target_path
+    }
+    pub fn imported_name(&self) -> &String {
+        &self.imported_name
+    }
+    pub fn line(&self) -> &i64 {
+        &self.line
+    }
+    pub fn scope_id(&self) -> Option<&str> {
+        self.scope_id.as_deref()
+    }
+}
 record!(SymbolAliasFact {
     file_path: PathBuf,
     alias: String,

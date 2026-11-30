@@ -185,6 +185,54 @@ fn objc_union_definition(
     }
     (definitions.len() == 1).then(|| definitions[0])
 }
+/// `_java_overload_target` (Graphify 0.9.112, #5251): the one Java overload
+/// among `targets` (the same-named methods of one type) a call with `arity`
+/// arguments means; when several or none accept it, or the parked entry has
+/// no count, the first declared. Anything without a recorded arity stays
+/// ambiguous.
+fn java_overload_target(graph: &Graph, targets: &[usize], arity: Option<&Value>) -> Option<usize> {
+    let null = Value::Null;
+    let meta = |t: usize| {
+        graph.nodes[t]
+            .attributes
+            .get("metadata")
+            .filter(|m| m.is_object())
+            .unwrap_or(&null)
+    };
+    let line = |t: usize| {
+        let loc = graph.nodes[t]
+            .attributes
+            .get("source_location")
+            .map(crate::python_compat::string)
+            .unwrap_or_default();
+        loc.get(1..)
+            .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|d| d.parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+    if !targets.iter().all(|&t| meta(t)["arity"].is_i64()) {
+        return None;
+    }
+    if let Some(arity) = arity.and_then(Value::as_i64) {
+        let accepting = targets
+            .iter()
+            .copied()
+            .filter(|&t| {
+                let m = meta(t);
+                let max = m["arity"].as_i64().unwrap_or(0);
+                m["min_arity"].as_i64().unwrap_or(max) <= arity
+                    && (arity <= max || truthy(&m["variadic"]))
+            })
+            .collect::<Vec<_>>();
+        if let [only] = accepting.as_slice() {
+            return Some(*only);
+        }
+    }
+    targets
+        .iter()
+        .copied()
+        .min_by_key(|&t| (line(t), crate::python_compat::string(&graph.nodes[t].id)))
+}
 pub fn link_cross_repo_member_calls(graph: &mut Graph) -> Result<usize> {
     drop_previous_output(graph);
     let parked: Vec<_> = graph
@@ -282,10 +330,19 @@ pub fn link_cross_repo_member_calls(graph: &mut Graph) -> Result<usize> {
                         break;
                     }
                 }
-                if targets.len() != 1 {
+                if targets.len() > 1 && lang == "java" {
+                    // Overloads of one method are a node each (Graphify
+                    // 0.9.112, #5251): the parked argument count picks one,
+                    // else the first declared stands for the name.
+                    match java_overload_target(graph, &targets, entry.get("arity")) {
+                        Some(target) => target,
+                        None => continue,
+                    }
+                } else if targets.len() != 1 {
                     continue;
+                } else {
+                    targets[0]
                 }
-                targets[0]
             };
             if target == caller
                 || graph.number_of_edges(&graph.nodes[caller].id, &graph.nodes[target].id) > 0

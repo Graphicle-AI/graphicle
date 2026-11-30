@@ -115,12 +115,13 @@ impl<'a, 't> Engine<'a, 't> {
             && let Some(bases) = n.child_by_field_name("superclasses")
             && children(bases).iter().any(|c| {
                 c.is_named()
-                    && !matches!(c.kind_name(), "identifier" | "keyword_argument" | "comment")
+                    && !matches!(c.kind_name(), "keyword_argument" | "comment")
+                    && python_base_name_node(*c).is_none()
             })
         {
-            // Only a bare-name base becomes an `inherits` edge; a base the
-            // edges cannot show (`mod.Base`, `Generic[T]`, a call) still sits
-            // in the MRO (0.9.81).
+            // Only a bare or parameterized name base (`Base`, `Base[T]`,
+            // Graphify 0.9.113) becomes an `inherits` edge; a base the edges
+            // cannot show (`mod.Base`, a call) still sits in the MRO (0.9.81).
             meta["python_opaque_bases"] = json!(true);
         }
         if self.is("ruby") {
@@ -179,10 +180,7 @@ impl<'a, 't> Engine<'a, 't> {
         if self.is("python")
             && let Some(args) = n.child_by_field_name("superclasses")
         {
-            for base in children(args)
-                .into_iter()
-                .filter(|c| c.kind_name() == "identifier")
-            {
+            for base in children(args).into_iter().filter_map(python_base_name_node) {
                 let name = self.text(base);
                 let target = self.ensure(&name, true);
                 self.edge(&id, &target, "inherits", line, None, Value::Null);
@@ -339,7 +337,21 @@ impl<'a, 't> Engine<'a, 't> {
                 }
             }
             if let Some(b) = find_body(n, self.config) {
-                for stmt in children(b) {
+                // An `include`/`prepend` in a `class << self` block mixes in
+                // like `extend` in the body; `class << other` is another
+                // object's singleton (Graphify 0.9.113).
+                let mut stmts = children(b);
+                for sc in children(b) {
+                    if sc.kind_name() == "singleton_class"
+                        && sc
+                            .child_by_field_name("value")
+                            .is_some_and(|v| v.kind_name() == "self")
+                        && let Some(body) = sc.child_by_field_name("body")
+                    {
+                        stmts.extend(children(body));
+                    }
+                }
+                for stmt in stmts {
                     if stmt.kind_name() != "call" || stmt.child_by_field_name("receiver").is_some()
                     {
                         continue;
@@ -1315,8 +1327,49 @@ impl<'a, 't> Engine<'a, 't> {
             if let Some(recv) = java_receiver_type_name(ty, self.source) {
                 let names = java_declarator_names(n, self.source);
                 let table = self.field_table(parent);
-                for name in names {
-                    table.insert(name, recv.clone());
+                for name in &names {
+                    table.insert(name.clone(), recv.clone());
+                }
+                // `Type.FIELD.m()` reads a static field; an instance field of
+                // the same name is not visible through the class (#5149).
+                let is_static = children(n).into_iter().any(|c| {
+                    c.kind_name() == "modifiers"
+                        && children(c).iter().any(|m| m.kind_name() == "static")
+                });
+                if is_static {
+                    let index = match self
+                        .java_static_fields
+                        .iter()
+                        .position(|(c, _)| c == parent)
+                    {
+                        Some(i) => i,
+                        None => {
+                            self.java_static_fields
+                                .push((parent.to_string(), super::engine::Table::new()));
+                            self.java_static_fields.len() - 1
+                        }
+                    };
+                    for name in names {
+                        self.java_static_fields[index].1.insert(name, recv.clone());
+                    }
+                }
+                // Lombok `@Getter` (Graphify 0.9.114, #5148): the getter is
+                // real at compile time, so it gets the node a hand-written one
+                // would, and its return type types a chain.
+                for getter in java_lombok_getters(n, self.source) {
+                    let id = make_id([parent, getter.as_str()]);
+                    if self.nodes.iter().any(|x| x["id"] == id.as_str()) {
+                        continue;
+                    }
+                    self.add_node(
+                        &id,
+                        &format!(".{getter}()"),
+                        line,
+                        None,
+                        json!({"arity": 0, "signature": "", "lombok": "Getter"}),
+                    );
+                    self.edge(parent, &id, "method", line, None, Value::Null);
+                    self.java_returns.insert(id, recv.clone());
                 }
             }
             self.refs(parent, ty, line, "field", false);
@@ -1700,4 +1753,15 @@ fn scala_base_name(n: Node<'_>, s: &[u8]) -> Option<String> {
             .and_then(|n| scala_base_name(n, s)),
         _ => None,
     }
+}
+/// `_python_base_name_node` (Graphify 0.9.113): the `identifier` a Python
+/// class base names; a parameterized base (`Base[T]`) is a `subscript` whose
+/// `value` is the base. `mod.Base`, `mod.Base[T]` and calls name none.
+fn python_base_name_node(arg: Node<'_>) -> Option<Node<'_>> {
+    let arg = if arg.kind_name() == "subscript" {
+        arg.child_by_field_name("value")?
+    } else {
+        arg
+    };
+    (arg.kind_name() == "identifier").then_some(arg)
 }

@@ -5,13 +5,41 @@ use super::base::{file_stem, is_language_builtin, make_id, read_text};
 use crate::{fsutil, io_compat, path_syntax, regex_compat};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::LazyLock,
 };
 use tree_sitter::Node;
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     (0..node.child_count()).filter_map(move |i| node.child(i))
+}
+/// `_call_keyword`: the identifier a call starts with (`def`, `defmodule`).
+fn call_keyword(node: Node<'_>, source: &[u8]) -> Option<String> {
+    children(node)
+        .find(|c| c.kind() == "identifier")
+        .map(|c| read_text(c, source))
+}
+/// `_def_name`: the name a def's arguments declare, through guards and
+/// defaults.
+fn def_name(arguments: Node<'_>, source: &[u8]) -> Option<String> {
+    for mut child in children(arguments) {
+        while child.kind() == "binary_operator" {
+            let Some(head) = children(child)
+                .find(|n| matches!(n.kind(), "call" | "identifier" | "binary_operator"))
+            else {
+                break;
+            };
+            child = head;
+        }
+        if child.kind() == "call" {
+            if let Some(sub) = children(child).find(|n| n.kind() == "identifier") {
+                return Some(read_text(sub, source));
+            }
+        } else if child.kind() == "identifier" {
+            return Some(read_text(child, source));
+        }
+    }
+    None
 }
 const IMPORTS: &[&str] = &["alias", "import", "require", "use"];
 const SKIP: &[&str] = &[
@@ -58,6 +86,9 @@ struct Extractor<'tree, 'source> {
     module_names: Vec<(String, String)>,
     aliases: HashMap<Option<String>, HashMap<String, String>>,
     module_defs: HashMap<(String, String), String>,
+    /// `(container, scope span)` -> `{plain id: names minting it}` (Graphify
+    /// 0.9.113).
+    def_groups: HashMap<(String, usize, usize), BTreeMap<String, BTreeSet<String>>>,
 }
 impl<'tree> Extractor<'tree, '_> {
     /// import/use targets visible to a call inside `caller`: its own module's,
@@ -279,6 +310,75 @@ impl<'tree> Extractor<'tree, '_> {
         }
         vec![]
     }
+    /// `_def_nid` (Graphify 0.9.113): a def's id, salted when a sibling def
+    /// of its module (or of the file, outside any module) differs only by
+    /// `_`, case, `!` or `?` (`__schema__`/`schema`, `get`/`get!`). The plain
+    /// name keeps the plain id; clauses of one function are one name.
+    fn def_nid(&mut self, container: &str, def: Node<'tree>, name: &str) -> String {
+        let mut scope = def.parent();
+        while let Some(s) = scope {
+            if s.kind() == "call"
+                && call_keyword(s, self.source)
+                    .is_some_and(|k| matches!(k.as_str(), "defmodule" | "defprotocol" | "defimpl"))
+            {
+                break;
+            }
+            scope = s.parent();
+        }
+        let scope = scope.unwrap_or_else(|| {
+            let mut top = def;
+            while let Some(p) = top.parent() {
+                top = p;
+            }
+            top
+        });
+        let key = (container.to_string(), scope.start_byte(), scope.end_byte());
+        if !self.def_groups.contains_key(&key) {
+            let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut stack = children(scope).collect::<Vec<_>>();
+            while let Some(n) = stack.pop() {
+                if n.kind() == "call" {
+                    let keyword = call_keyword(n, self.source).unwrap_or_default();
+                    if matches!(keyword.as_str(), "defmodule" | "defprotocol" | "defimpl") {
+                        continue;
+                    }
+                    if matches!(
+                        keyword.as_str(),
+                        "def"
+                            | "defp"
+                            | "defmacro"
+                            | "defmacrop"
+                            | "defguard"
+                            | "defguardp"
+                            | "defdelegate"
+                    ) {
+                        if let Some(name) = children(n)
+                            .find(|c| c.kind() == "arguments")
+                            .and_then(|a| def_name(a, self.source))
+                            .filter(|s| !crate::ids::normalize_id(s).is_empty())
+                        {
+                            names
+                                .entry(make_id([container, name.as_str()]))
+                                .or_default()
+                                .insert(name);
+                        }
+                        continue;
+                    }
+                }
+                stack.extend(children(n));
+            }
+            names.retain(|_, names| names.len() >= 2);
+            self.def_groups.insert(key.clone(), names);
+        }
+        super::engine_types::underscore_salted_nid_with(
+            &make_id([container, name]),
+            name,
+            &self.def_groups[&key],
+            &['_'],
+            &["!", "?"],
+            None,
+        )
+    }
     fn walk(&mut self, node: Node<'tree>, parent: Option<&str>) {
         if node.kind() != "call" {
             for child in children(node) {
@@ -415,7 +515,7 @@ impl<'tree> Extractor<'tree, '_> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&self.file)
                 .to_string();
-            let id = make_id([container.as_str(), name.as_str()]);
+            let id = self.def_nid(&container, node, &name);
             self.node(&id, &format!("{name}()"), line, false);
             self.enclosing
                 .insert(id.clone(), parent.map(str::to_string));
@@ -625,6 +725,7 @@ pub fn extract_elixir(path: &Path) -> Value {
         module_names: vec![],
         aliases: HashMap::new(),
         module_defs: HashMap::new(),
+        def_groups: HashMap::new(),
     };
     ex.node(&file, name, 1, false);
     ex.walk(tree.root_node(), None);

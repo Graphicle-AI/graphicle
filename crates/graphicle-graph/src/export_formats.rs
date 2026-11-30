@@ -177,6 +177,10 @@ pub fn to_graphml(graph: &Graph, communities: &Communities, output: &Path) -> Re
     let name = output
         .file_name()
         .map_or_else(|| "graph.graphml".into(), |n| n.to_string_lossy());
+    // The destination folder is made first (Graphify 0.9.120).
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(crate::Error::from)?;
+    }
     paths::replace_file(
         output,
         &format!(".{name}."),
@@ -406,11 +410,14 @@ pub fn to_svg(
         .nodes
         .iter()
         .map(|n| {
-            strip_xml_illegal(&string(n.attributes.get("label").unwrap_or(&n.id)))
-                .split('\n')
-                .map(|line| line.chars().count())
-                .max()
-                .unwrap_or(0)
+            strip_xml_illegal(&string(crate::export::label_or_id(
+                n.attributes.get("label"),
+                &n.id,
+            )))
+            .split('\n')
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0)
         })
         .max()
         .unwrap_or(0);
@@ -446,13 +453,19 @@ pub fn to_svg(
         let p = point(i);
         let size = 300.0 + 1200.0 * degree[i] as f64 / max;
         let color = COMMUNITY_COLORS[assign[i].unwrap_or(0).rem_euclid(10) as usize];
-        let label = strip_xml_illegal(&string(n.attributes.get("label").unwrap_or(&n.id)));
+        let label = strip_xml_illegal(&string(crate::export::label_or_id(
+            n.attributes.get("label"),
+            &n.id,
+        )));
         svg.push_str(&format!("<g data-node-id=\"{}\"><title>{}</title><circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"{color}\" opacity=\"0.9\"/></g>\n",xml_attr(&strip_xml_illegal(&string(&n.id))),xml(&label),p[0],p[1],size.sqrt()*0.5));
     }
     svg.push_str("</g>\n<g id=\"labels\" font-family=\"DejaVu Sans, sans-serif\" font-size=\"7\" fill=\"white\" text-anchor=\"middle\" dominant-baseline=\"central\">\n");
     for (i, n) in graph.nodes.iter().enumerate() {
         let p = point(i);
-        let label = strip_xml_illegal(&string(n.attributes.get("label").unwrap_or(&n.id)));
+        let label = strip_xml_illegal(&string(crate::export::label_or_id(
+            n.attributes.get("label"),
+            &n.id,
+        )));
         let lines = label.split('\n').collect::<Vec<_>>();
         for (j, line) in lines.iter().enumerate() {
             let y = p[1] + (j as f64 - (lines.len() - 1) as f64 / 2.0) * 8.4;

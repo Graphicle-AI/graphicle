@@ -119,6 +119,25 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
     raw: &mut [R],
     root: &Path,
 ) {
+    // Files whose copy of a node the Go fold absorbed into it (Graphify
+    // 0.9.119, #5304): transient, always consumed here.
+    let mut folded_files: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for (i, n) in nodes.iter_mut().enumerate() {
+        if let Some(files) = n
+            .as_object_mut()
+            .and_then(|o| o.shift_remove("_go_folded_files"))
+            .and_then(|v| v.as_array().cloned())
+        {
+            folded_files.insert(
+                i,
+                files
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+            );
+        }
+    }
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, n) in nodes.iter().enumerate() {
         if ["module", "namespace"].contains(&s(n, "type")) || s(n, "id").is_empty() {
@@ -128,6 +147,10 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
     }
     let mut remap = BTreeMap::new();
     let mut headers = BTreeMap::new();
+    // A file node's salted id per (old id, language family): an include
+    // from a non-native file reaches its own family's file (Graphify
+    // 0.9.113, #5328).
+    let mut file_remaps: BTreeMap<(String, &'static str), BTreeSet<String>> = BTreeMap::new();
     let mut source_keys = SourceKeys::new(root);
     for (old, group) in &groups {
         if group.len() < 2 {
@@ -148,6 +171,10 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
                 (k, id)
             })
             .collect::<BTreeMap<_, _>>();
+        let group_keys = group
+            .iter()
+            .map(|i| source_keys.node(&nodes[*i]))
+            .collect::<BTreeSet<_>>();
         for i in group {
             let key = source_keys.node(&nodes[*i]);
             if key.is_empty() {
@@ -162,6 +189,25 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
             };
             nodes[*i]["id"] = json!(id);
             remap.insert((old.clone(), key.clone()), id.clone());
+            if let Some(family) = crate::extract_merge::family(&key)
+                && Path::new(&key)
+                    .file_name()
+                    .is_some_and(|name| s(&nodes[*i], "label") == name.to_string_lossy())
+            {
+                file_remaps
+                    .entry((old.clone(), family))
+                    .or_default()
+                    .insert(id.clone());
+            }
+            // The files folded into this node follow it (Graphify 0.9.119).
+            for file in folded_files.get(i).into_iter().flatten() {
+                let folded_key = source_keys.key(file);
+                if !folded_key.is_empty() && !group_keys.contains(&folded_key) {
+                    remap
+                        .entry((old.clone(), folded_key))
+                        .or_insert_with(|| id.clone());
+                }
+            }
             if ["h", "hpp", "hh", "hxx"].contains(
                 &Path::new(&key)
                     .extension()
@@ -203,10 +249,26 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
         if let Some(id) = remap.get(&source) {
             e["source"] = json!(id);
         }
-        if ["imports", "imports_from"].contains(&s(e, "relation"))
+        // An unhinted include targets the header variant when the includer
+        // is native (C, C++, ObjC) or a header, else the one file of the
+        // includer's own family (Graphify 0.9.113, #5328).
+        let hinted = target_file.as_ref().is_some_and(crate::build::truthy);
+        if !hinted
+            && ["imports", "imports_from"].contains(&s(e, "relation"))
             && headers.contains_key(s(e, "target"))
         {
-            e["target"] = json!(headers[s(e, "target")]);
+            let family = crate::extract_merge::family(&target.1);
+            let suffix = crate::rcfile::effective_suffix(&target.1);
+            if family == Some("native") || [".h", ".hpp", ".hh", ".hxx"].contains(&suffix.as_str())
+            {
+                e["target"] = json!(headers[s(e, "target")]);
+            } else if let Some(family) = family
+                && let Some(ids) = file_remaps
+                    .get(&(s(e, "target").to_string(), family))
+                    .filter(|ids| ids.len() == 1)
+            {
+                e["target"] = json!(ids.iter().next().unwrap());
+            }
         } else if let Some(id) = remap.get(&target) {
             e["target"] = json!(id);
         }
@@ -811,10 +873,13 @@ fn apply_pass_facts(
         bind_imported_references(nodes, edges, root, &facts);
     }
     // Read before the passes below consume the facts (Graphify 0.9.102, #4963).
-    let default_imports = if js_member_calls.is_empty() {
-        FxHashMap::default()
+    let (default_imports, namespace_imports) = if js_member_calls.is_empty() {
+        (FxHashMap::default(), FxHashMap::default())
     } else {
-        js_default_imports(&facts)
+        (
+            js_default_imports(&facts, "default"),
+            js_default_imports(&facts, "*"),
+        )
     };
     let span = crate::profile::span("assemble.symbol_resolution.index");
     let mut rs = Resolver::default();
@@ -939,12 +1004,22 @@ fn apply_pass_facts(
         );
     }
     facts.free_declarations();
+    // Module-level aliases by file and name; a function-local Python
+    // import binds only uses from its own function (Graphify 0.9.120,
+    // #5421).
     let mut aliases: Origins = FxHashMap::default();
+    let mut scoped_aliases: FxHashMap<(Key, String), Key> = FxHashMap::default();
     for i in facts.imports() {
-        aliases.insert(
-            (rs.get(i.file_path), names.id(i.local_name)),
-            (rs.get(i.target_path), names.id(i.imported_name)),
-        );
+        let key = (rs.get(i.file_path), names.id(i.local_name));
+        let origin = (rs.get(i.target_path), names.id(i.imported_name));
+        match i.scope_id {
+            None => {
+                aliases.insert(key, origin);
+            }
+            Some(scope) => {
+                scoped_aliases.insert((key, scope.to_string()), origin);
+            }
+        }
     }
     loop {
         let mut changed = false;
@@ -1284,6 +1359,26 @@ fn apply_pass_facts(
             }
         }
     }
+    // A member call through a namespace import or a whole-module require
+    // (`import * as m from './m'; m.f()`) names the export `f` of that
+    // module: the one symbol it resolves to, if any (Graphify 0.9.106,
+    // #5114). Whether that symbol is callable is checked with the calls.
+    let namespace_targets: Vec<Option<String>> = js_member_calls
+        .iter()
+        .map(|call| {
+            let source = js_source_path(&call.source_file, root)?;
+            let target = namespace_imports.get(&(source, call.receiver.clone()))?;
+            let name = names.get(&call.callee)?;
+            let key = (rs.get(target), name);
+            let (cs, _) = candidates(&key, &exports, &stars, &FxHashSet::default());
+            if cs.len() != 1 {
+                return None;
+            }
+            symbols
+                .get(cs.iter().next().unwrap())
+                .map(|sym| sym_id(*sym, all, context_nodes).to_string())
+        })
+        .collect();
     drop(exports);
     facts.free_imports();
     // #3777: a provisional AST `imports_from` edge whose package id collided
@@ -1351,7 +1446,12 @@ fn apply_pass_facts(
         let p = rs.get(u.file_path);
         let key = names.get(u.local_name).map(|name| (p, name));
         let target = key
-            .and_then(|key| aliases.get(&key))
+            .and_then(|key| {
+                (!scoped_aliases.is_empty())
+                    .then(|| scoped_aliases.get(&(key, u.source_id.to_string())))
+                    .flatten()
+                    .or_else(|| aliases.get(&key))
+            })
             .and_then(|o| {
                 symbols.get(&origin(
                     o,
@@ -1406,7 +1506,7 @@ fn apply_pass_facts(
     for u in facts.take_rest_uses() {
         apply_use(UseRef::from(&u));
     }
-    if !default_imports.is_empty() {
+    if !default_imports.is_empty() || !namespace_imports.is_empty() {
         for (caller, target, line, path, target_file) in js_default_object_member_calls(
             paths,
             nodes,
@@ -1414,6 +1514,8 @@ fn apply_pass_facts(
             context_nodes,
             js_member_calls,
             &default_imports,
+            &namespace_imports,
+            &namespace_targets,
         ) {
             new.add(
                 edges,
@@ -1440,6 +1542,7 @@ fn apply_pass_facts(
     let NewEdges { keys, mut added } = new;
     drop(keys);
     drop((rs, names, symbols, members, aliases, named, stars, file_ids));
+    drop(scoped_aliases);
     if !retracted.is_empty() {
         let mut i = 0;
         edges.retain(|_| {
@@ -1564,12 +1667,13 @@ impl JsMemberCall {
     }
 }
 /// `(importing file, local name)` -> imported file of every JS/TS default
-/// import (Graphify 0.9.102, #4963).
-fn js_default_imports(facts: &PassFacts) -> FxHashMap<(PathBuf, String), PathBuf> {
+/// import (Graphify 0.9.102, #4963), or with `imported` `"*"` of every
+/// namespace import and whole-module require (Graphify 0.9.106, #5114).
+fn js_default_imports(facts: &PassFacts, imported: &str) -> FxHashMap<(PathBuf, String), PathBuf> {
     facts
         .imports()
         .filter(|i| {
-            i.imported_name == "default"
+            i.imported_name == imported
                 && JS_CACHE_BYPASS_SUFFIXES
                     .contains(&crate::rcfile::effective_suffix(i.file_path).as_str())
         })
@@ -1587,6 +1691,7 @@ fn js_default_imports(facts: &PassFacts) -> FxHashMap<(PathBuf, String), PathBuf
 /// of that file has the method's label and line. Unchanged files of an
 /// incremental rebuild are found among the context nodes. Returns
 /// `(caller, target, line, source file, target file)` per edge.
+#[allow(clippy::too_many_arguments)]
 fn js_default_object_member_calls(
     paths: &[PathBuf],
     nodes: &[Value],
@@ -1594,6 +1699,8 @@ fn js_default_object_member_calls(
     context_nodes: &[Value],
     calls: &[JsMemberCall],
     default_imports: &FxHashMap<(PathBuf, String), PathBuf>,
+    namespace_imports: &FxHashMap<(PathBuf, String), PathBuf>,
+    namespace_targets: &[Option<String>],
 ) -> Vec<(String, String, i64, PathBuf, PathBuf)> {
     let fresh: FxHashSet<PathBuf> = paths.iter().map(|p| resolved(p)).collect();
     let mut member_nodes: FxHashMap<(PathBuf, String, String), BTreeSet<String>> =
@@ -1601,10 +1708,14 @@ fn js_default_object_member_calls(
     let context = context_nodes
         .iter()
         .filter(|n| js_source_path(s(n, "source_file"), root).is_none_or(|p| !fresh.contains(&p)));
+    // Every callable id: a namespace member call binds only to a function,
+    // never to an exported object of the same name (#5144).
+    let mut callable_ids: FxHashSet<String> = FxHashSet::default();
     for node in nodes.iter().chain(context) {
         if !node.get("_callable").is_some_and(crate::build::truthy) {
             continue;
         }
+        callable_ids.insert(crate::python_compat::string(&node["id"]));
         let Some(source) = js_source_path(s(node, "source_file"), root) else {
             continue;
         };
@@ -1621,11 +1732,28 @@ fn js_default_object_member_calls(
     let mut members_of: FxHashMap<PathBuf, FxHashMap<String, (String, String)>> =
         FxHashMap::default();
     let mut out = Vec::new();
-    for call in calls {
+    for (index, call) in calls.iter().enumerate() {
+        if call.callee.is_empty() {
+            continue;
+        }
         let Some(source) = js_source_path(&call.source_file, root) else {
             continue;
         };
-        let Some(target) = default_imports.get(&(source, call.receiver.clone())) else {
+        let key = (source, call.receiver.clone());
+        if let Some(target) = namespace_imports.get(&key)
+            && let Some(Some(id)) = namespace_targets.get(index)
+            && callable_ids.contains(id)
+        {
+            out.push((
+                call.caller.clone(),
+                id.clone(),
+                call.line,
+                PathBuf::from(&call.source_file),
+                target.clone(),
+            ));
+            continue;
+        }
+        let Some(target) = default_imports.get(&key) else {
             continue;
         };
         let members = members_of

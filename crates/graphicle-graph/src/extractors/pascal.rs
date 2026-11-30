@@ -301,6 +301,9 @@ struct Output {
     edge_keys: HashSet<(String, String, String)>,
     call_pairs: HashSet<(String, String)>,
     raw: Vec<Value>,
+    /// Unit-level `var` name to its type name, both lowercased, for the
+    /// global-object call pass; `None` on the regex path (Graphify 0.9.112).
+    globals: Option<serde_json::Map<String, Value>>,
 }
 impl Output {
     fn new(path: &Path) -> Self {
@@ -317,6 +320,7 @@ impl Output {
             edge_keys: HashSet::new(),
             call_pairs: HashSet::new(),
             raw: vec![],
+            globals: None,
         };
         out.node(
             &id,
@@ -352,20 +356,43 @@ impl Output {
         self.edge(class, &id, "inherits", line, None);
     }
     fn emit_call(&mut self, resolver: &CalleeResolver, caller: &str, name: &str, line: usize) {
+        self.emit_qualified(resolver, caller, name, line, None);
+    }
+    /// A call, reported with the `Obj` of `Obj.Method` when it may name a
+    /// global object (`qualifier` already filtered for shadowing).
+    fn emit_qualified(
+        &mut self,
+        resolver: &CalleeResolver,
+        caller: &str,
+        name: &str,
+        line: usize,
+        qualifier: Option<&str>,
+    ) {
         let target = resolver.resolve(caller, name);
         if target.as_deref() == Some(caller) {
             return;
         }
         let Some(target) = target else {
-            self.raw.push(json!({"source_file":self.path,"source_location":format!("L{line}"),"caller_nid":caller,"callee":name}));
+            self.raw_call(caller, name, line, qualifier);
             return;
         };
         if self.call_pairs.insert((caller.into(), target.clone())) {
             self.edge(caller, &target, "calls", line, Some("call"));
         }
     }
+    fn raw_call(&mut self, caller: &str, name: &str, line: usize, qualifier: Option<&str>) {
+        let mut raw = json!({"source_file":self.path,"source_location":format!("L{line}"),"caller_nid":caller,"callee":name});
+        if let Some(qualifier) = qualifier {
+            raw["qualifier"] = json!(qualifier);
+        }
+        self.raw.push(raw);
+    }
     fn finish(self) -> Value {
-        json!({"nodes":self.nodes,"edges":self.edges,"input_tokens":0,"output_tokens":0,"raw_calls":self.raw})
+        let mut out = json!({"nodes":self.nodes,"edges":self.edges,"input_tokens":0,"output_tokens":0,"raw_calls":self.raw});
+        if let Some(globals) = self.globals {
+            out["global_vars"] = Value::Object(globals);
+        }
+        out
     }
 }
 fn line(s: &str, byte: usize) -> usize {
@@ -483,6 +510,43 @@ struct Extractor<'a, 'tree> {
     source: &'a [u8],
     out: Output,
     bodies: Vec<(String, Node<'tree>, String, String)>,
+    /// Class id to the field names it declares (lowercased).
+    fields_of: HashMap<String, HashSet<String>>,
+    /// Routine id to the names its parameters, locals and class fields
+    /// declare: a qualifier of one of them is no global object.
+    shadow: HashMap<String, HashSet<String>>,
+}
+/// The type of a `declVar` or `declField` when it is a plain typeref
+/// (`Data.TDM` gives `TDM`); arrays, records and pointers give `None`.
+fn plain_type_name(decl: Node<'_>, source: &[u8]) -> Option<String> {
+    let ty = children(decl).find(|c| c.kind() == "type")?;
+    let typeref = children(ty).find(|c| c.kind() == "typeref")?;
+    children(typeref)
+        .filter(|c| c.kind() == "identifier")
+        .map(|c| read_text(c, source))
+        .last()
+}
+fn declared_names<'a>(decl: Node<'a>, source: &'a [u8]) -> impl Iterator<Item = String> + 'a {
+    children(decl)
+        .filter(|c| c.kind() == "identifier")
+        .map(move |c| read_text(c, source).to_lowercase())
+}
+/// `(qualifier, member)`, lowercased, for a plain `Ident.Ident` exprDot. A
+/// chain (`Grid.Columns.Add`) nests another exprDot and gives `None`.
+fn qualified_pair(node: Node<'_>, source: &[u8]) -> Option<(String, String)> {
+    if node.kind() != "exprDot" {
+        return None;
+    }
+    let parts = children(node)
+        .filter(|c| c.is_named() && c.kind() != "kDot")
+        .collect::<Vec<_>>();
+    match parts.as_slice() {
+        [a, b] if a.kind() == "identifier" && b.kind() == "identifier" => Some((
+            read_text(*a, source).to_lowercase(),
+            read_text(*b, source).to_lowercase(),
+        )),
+        _ => None,
+    }
 }
 impl<'tree> Extractor<'_, 'tree> {
     fn walk(&mut self, node: Node<'tree>, parent: &str) {
@@ -506,6 +570,22 @@ impl<'tree> Extractor<'_, 'tree> {
                 self.out.module = id.clone();
                 for child in children(node) {
                     self.walk(child, &id);
+                }
+                return;
+            }
+            // Only a var block directly under the unit is global (Graphify
+            // 0.9.112, #3101).
+            "declVars" if parent == self.out.module => {
+                for decl in children(node).filter(|c| c.kind() == "declVar") {
+                    let Some(type_name) = plain_type_name(decl, self.source) else {
+                        continue;
+                    };
+                    for name in declared_names(decl, self.source) {
+                        self.out
+                            .globals
+                            .get_or_insert_default()
+                            .insert(name, json!(type_name.to_lowercase()));
+                    }
                 }
                 return;
             }
@@ -558,6 +638,20 @@ impl<'tree> Extractor<'_, 'tree> {
                     let id = make_id([self.out.stem.as_str(), &name]);
                     self.out.node(&id, &name, n);
                     self.out.edge(parent, &id, "contains", n, None);
+                    // A form publishes its components as fields, so inside
+                    // its methods `Query.Open` is the component.
+                    let mut fields = HashSet::new();
+                    let mut scopes = vec![kind];
+                    while let Some(scope) = scopes.pop() {
+                        for member in children(scope) {
+                            match member.kind() {
+                                "declField" => fields.extend(declared_names(member, self.source)),
+                                "declSection" | "declVars" => scopes.push(member),
+                                _ => {}
+                            }
+                        }
+                    }
+                    self.fields_of.insert(id.clone(), fields);
                     for child in children(kind).filter(|c| c.kind() == "typeref") {
                         self.out.inherit(&id, &read_text(child, self.source), n);
                     }
@@ -606,6 +700,30 @@ impl<'tree> Extractor<'_, 'tree> {
                         None,
                     );
                     if let Some(body) = children(node).find(|c| c.kind() == "block") {
+                        let mut shadowed =
+                            self.fields_of.get(&container).cloned().unwrap_or_default();
+                        for scope in [header, node] {
+                            for member in children(scope) {
+                                match member.kind() {
+                                    "declArgs" => {
+                                        for arg in
+                                            children(member).filter(|c| c.kind() == "declArg")
+                                        {
+                                            shadowed.extend(declared_names(arg, self.source));
+                                        }
+                                    }
+                                    "declVars" => {
+                                        for decl in
+                                            children(member).filter(|c| c.kind() == "declVar")
+                                        {
+                                            shadowed.extend(declared_names(decl, self.source));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        self.shadow.insert(id.clone(), shadowed);
                         self.bodies.push((
                             id,
                             body,
@@ -622,15 +740,32 @@ impl<'tree> Extractor<'_, 'tree> {
             self.walk(child, parent);
         }
     }
+    /// The qualifier, kept only when it may name a global object: `Self` and
+    /// names the routine declares itself are dropped.
+    fn visible_qualifier(&self, caller: &str, qualifier: Option<String>) -> Option<String> {
+        qualifier.filter(|q| {
+            q != "self"
+                && !self
+                    .shadow
+                    .get(caller)
+                    .is_some_and(|names| names.contains(q))
+        })
+    }
     fn calls(&mut self, node: Node<'tree>, caller: &str, resolver: &CalleeResolver) {
         let n = node.start_position().row + 1;
         if node.kind() == "exprCall" {
             if let Some(child) = children(node).find(|c| c.is_named() && c.kind() != "exprArgs") {
-                let text = read_text(child, self.source);
-                let name = text.rsplit('.').next().unwrap_or("");
+                let (qualifier, name) = match qualified_pair(child, self.source) {
+                    Some((q, m)) => (Some(q), m),
+                    None => {
+                        let text = read_text(child, self.source);
+                        (None, text.rsplit('.').next().unwrap_or("").to_lowercase())
+                    }
+                };
                 if !name.is_empty() {
+                    let qualifier = self.visible_qualifier(caller, qualifier);
                     self.out
-                        .emit_call(resolver, caller, &name.to_lowercase(), n);
+                        .emit_qualified(resolver, caller, &name, n, qualifier.as_deref());
                 }
             }
         } else if node.kind() == "statement" {
@@ -639,12 +774,138 @@ impl<'tree> Extractor<'_, 'tree> {
                 let text = read_text(named[0], self.source);
                 self.out
                     .emit_call(resolver, caller, &text.to_lowercase(), n);
+            } else if named.len() == 1
+                && let Some((qualifier, name)) = qualified_pair(named[0], self.source)
+                && let Some(qualifier) = self.visible_qualifier(caller, Some(qualifier))
+            {
+                // `DM.Open;`: a parameterless qualified call has no exprCall
+                // wrapper; it is reported for the global-object pass rather
+                // than resolved by bare name here (Graphify 0.9.112).
+                self.out.raw_call(caller, &name, n, Some(&qualifier));
             }
         }
         for child in children(node) {
             self.calls(child, caller, resolver);
         }
     }
+}
+/// `_pascal_parse_health`: `(bytes inside ERROR nodes, -first error byte)`,
+/// lower is better: one ERROR wrapping a whole unit must not outrank a parse
+/// that recovered all but a few statements.
+fn parse_health(root: tree_sitter::Node<'_>) -> (usize, i64) {
+    let (mut covered, mut first) = (0usize, -1i64);
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "ERROR" || node.is_missing() {
+            covered += node.end_byte() - node.start_byte();
+            if first < 0 || (node.start_byte() as i64) < first {
+                first = node.start_byte() as i64;
+            }
+            continue;
+        }
+        stack.extend((0..node.child_count()).filter_map(|i| node.child(i)));
+    }
+    if covered == 0 {
+        (0, 1)
+    } else {
+        (covered, -first)
+    }
+}
+/// The end of a `//` or `(* *)` comment at `i`; `None` when there is none.
+fn skip_comment(source: &[u8], i: usize) -> Option<usize> {
+    let n = source.len();
+    let find = |pat: &[u8], from: usize| {
+        source[from..]
+            .windows(pat.len())
+            .position(|w| w == pat)
+            .map(|p| p + from)
+    };
+    if source[i..].starts_with(b"//") {
+        return Some(find(b"\n", i).map_or(n, |j| j + 1));
+    }
+    if source[i..].starts_with(b"(*") {
+        return Some(find(b"*)", i).map_or(n, |j| j + 2));
+    }
+    None
+}
+/// The end of the string literal opening at `i` (just past its quote).
+fn skip_string(source: &[u8], mut i: usize) -> usize {
+    let n = source.len();
+    i += 1;
+    while i < n {
+        if source[i] == b'\'' {
+            if source.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        if source[i] == b'\n' {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+/// `_normalize_pascal_escaped_string_literals`: the leading escaped
+/// apostrophe of a literal blanked at identical length.
+fn normalize_escaped_string_literals(source: &[u8]) -> Option<Vec<u8>> {
+    let mut out = source.to_vec();
+    let (mut i, n, mut changed) = (0, source.len(), false);
+    while i < n {
+        if let Some(next) = skip_comment(source, i) {
+            i = next;
+            continue;
+        }
+        if source[i] == b'{' {
+            i = source[i..]
+                .iter()
+                .position(|&b| b == b'}')
+                .map_or(n, |p| i + p + 1);
+            continue;
+        }
+        if source[i] == b'\'' {
+            let start = i;
+            let leading = source.get(i + 1..i + 3) == Some(&b"''"[..]);
+            i = skip_string(source, i);
+            if leading && i - start >= 4 {
+                out[start + 1..start + 3].copy_from_slice(b"xx");
+                changed = true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    changed.then_some(out)
+}
+/// `_normalize_pascal_compiler_directives`: `{$...}` disguised as an
+/// ordinary `{...}` comment at identical length.
+fn normalize_compiler_directives(source: &[u8]) -> Option<Vec<u8>> {
+    let mut out = source.to_vec();
+    let (mut i, n, mut changed) = (0, source.len(), false);
+    while i < n {
+        if let Some(next) = skip_comment(source, i) {
+            i = next;
+            continue;
+        }
+        if source[i] == b'\'' {
+            i = skip_string(source, i);
+            continue;
+        }
+        if source[i] == b'{' {
+            if source.get(i + 1) == Some(&b'$') {
+                out[i + 1] = b' ';
+                changed = true;
+            }
+            i = source[i..]
+                .iter()
+                .position(|&b| b == b'}')
+                .map_or(n, |p| i + p + 1);
+            continue;
+        }
+        i += 1;
+    }
+    changed.then_some(out)
 }
 pub fn extract(path: &Path) -> Result<Value> {
     let source = match super::base::read_source_bytes(path, true) {
@@ -655,14 +916,32 @@ pub fn extract(path: &Path) -> Result<Value> {
     parser
         .set_language(&graphicle_tree_sitter_pascal::LANGUAGE.into())
         .map_err(crate::Error::from)?;
-    let Some(tree) = parser.parse(&source, None) else {
+    let Some(mut tree) = parser.parse(&source, None) else {
         return Ok(extract_regex(path));
     };
+    // A leading escaped apostrophe in a string, or a compiler directive
+    // between a routine header and its `begin`, makes the grammar drop the
+    // rest of the unit: those bytes are masked at identical length and the
+    // reparse kept only when it parses better. Node text is still read from
+    // the original source (Graphify 0.9.112, #5264).
+    if tree.root_node().has_error() {
+        let masked = normalize_escaped_string_literals(&source);
+        let masked = normalize_compiler_directives(masked.as_deref().unwrap_or(&source)).or(masked);
+        if let Some(masked) = masked
+            && let Some(retry) = parser.parse(&masked, None)
+            && parse_health(retry.root_node()) < parse_health(tree.root_node())
+        {
+            tree = retry;
+        }
+    }
     let mut e = Extractor {
         source: &source,
         out: Output::new(path),
         bodies: vec![],
+        fields_of: HashMap::new(),
+        shadow: HashMap::new(),
     };
+    e.out.globals = Some(serde_json::Map::new());
     e.walk(tree.root_node(), &e.out.file.clone());
     let records = e
         .bodies

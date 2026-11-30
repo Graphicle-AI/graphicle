@@ -666,6 +666,12 @@ pub fn java_receiver_chain(node: Option<Node<'_>>, source: &[u8], depth: usize) 
                     "name",
                     format!("this.{}", read_text(field, source))
                 ])),
+                // `Service.INSTANCE` (0.9.108, #5149): typed later, and only
+                // when the object is a class name.
+                (Some(owner), Some(field)) => {
+                    let inner = java_receiver_chain(Some(owner), source, depth + 1)?;
+                    Some(json!(["field", read_text(field, source), inner]))
+                }
                 _ => None,
             }
         }
@@ -675,7 +681,14 @@ pub fn java_receiver_chain(node: Option<Node<'_>>, source: &[u8], depth: usize) 
                 Some(receiver) => java_receiver_chain(Some(receiver), source, depth + 1)?,
                 None => Value::Null,
             };
-            Some(json!(["call", read_text(name, source), inner]))
+            // The argument count tells overloads apart when the resolver types
+            // the next step from this call's return type (0.9.112, #5251).
+            Some(json!([
+                "call",
+                read_text(name, source),
+                inner,
+                java_argc(node)
+            ]))
         }
         _ => None,
     }
@@ -693,7 +706,26 @@ pub fn java_type_chain_leaf(
                 return Some(chain.clone());
             }
             let inner = java_type_chain_leaf(&chain[2], receiver_types)?;
-            Some(json!(["call", chain[1], inner]))
+            let mut out = vec![json!("call"), chain[1].clone(), inner];
+            out.extend(chain.as_array().into_iter().flatten().skip(3).cloned());
+            Some(Value::Array(out))
+        }
+        // `["field", f, owner]` is kept only when the owner is a class name
+        // nothing in scope shadows (`AuditLog Service; Service.INSTANCE` is
+        // not the class, 0.9.108, #5149).
+        Some("field") => {
+            let owner = &chain[2];
+            if owner[0] != "name" {
+                return None;
+            }
+            let name = owner[1].as_str().unwrap_or("");
+            if name.is_empty()
+                || receiver_types.contains_key(name)
+                || !name.chars().next().is_some_and(char::is_uppercase)
+            {
+                return None;
+            }
+            Some(json!(["field", chain[1], ["type", name]]))
         }
         Some("name") => {
             let name = chain[1].as_str().unwrap_or("");
@@ -883,6 +915,102 @@ pub fn java_method_receiver_types(
             .map(|(name, t)| (format!("this.{name}"), t.clone())),
     );
     out
+}
+/// `_java_lombok_getter_annotation`: the `@Getter` annotation on a
+/// declaration when it is Lombok's (`@lombok.Getter`, or a bare `@Getter`
+/// in a file importing `lombok.Getter` or `lombok.*`); `None` for
+/// `@Getter(AccessLevel.NONE)`.
+fn java_lombok_getter_annotation<'t>(declaration: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
+    static IMPORT: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        regex::bytes::Regex::new(r"(?m)^\s*import\s+lombok\s*\.\s*(?:Getter|\*)\s*;").unwrap()
+    });
+    static NONE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\bNONE\b").unwrap());
+    for anno in java_annotation_nodes(declaration) {
+        let raw = anno
+            .child_by_field_name("name")
+            .map(|n| read_text(n, source))
+            .unwrap_or_default();
+        if raw == "Getter" && !IMPORT.is_match(source) {
+            continue;
+        }
+        if raw != "Getter" && raw != "lombok.Getter" {
+            continue;
+        }
+        if anno
+            .child_by_field_name("arguments")
+            .is_some_and(|a| NONE.is_match(&read_text(a, source)))
+        {
+            return None;
+        }
+        return Some(anno);
+    }
+    None
+}
+/// `_java_lombok_getters` (Graphify 0.9.114, #5148): the getters Lombok
+/// `@Getter` writes for a field: `get` + the capitalised name, or `is` for
+/// a primitive `boolean` (`boolean isX` keeps its name). A field annotation
+/// covers static and instance fields, a class annotation instance fields
+/// only; a declared zero-argument method of that name (any case) wins.
+pub fn java_lombok_getters(field: Node<'_>, source: &[u8]) -> Vec<String> {
+    let Some(body) = field.parent() else {
+        return vec![];
+    };
+    let Some(owner) = body.parent() else {
+        return vec![];
+    };
+    if java_lombok_getter_annotation(field, source).is_none() {
+        let named_getter = java_annotation_nodes(field).into_iter().any(|a| {
+            a.child_by_field_name("name").is_some_and(|n| {
+                matches!(read_text(n, source).as_str(), "Getter" | "lombok.Getter")
+            })
+        });
+        let is_static = children(field).into_iter().any(|c| {
+            c.kind_name() == "modifiers" && children(c).iter().any(|m| m.kind_name() == "static")
+        });
+        if named_getter || is_static || java_lombok_getter_annotation(owner, source).is_none() {
+            return vec![];
+        }
+    }
+    let is_boolean = field
+        .child_by_field_name("type")
+        .is_some_and(|t| read_text(t, source) == "boolean");
+    let declared = children(body)
+        .into_iter()
+        .filter(|c| c.kind_name() == "method_declaration")
+        .filter(|c| {
+            c.child_by_field_name("parameters").is_some_and(|p| {
+                !children(p)
+                    .iter()
+                    .any(|x| matches!(x.kind_name(), "formal_parameter" | "spread_parameter"))
+            })
+        })
+        .filter_map(|c| c.child_by_field_name("name"))
+        .map(|n| read_text(n, source).to_lowercase())
+        .collect::<BTreeSet<_>>();
+    let mut names = vec![];
+    for name in java_declarator_names(field, source) {
+        let getter = if is_boolean
+            && name.starts_with("is")
+            && name[2..].chars().next().is_some_and(char::is_uppercase)
+        {
+            name
+        } else {
+            let mut chars = name.chars();
+            let first = chars
+                .next()
+                .map(|c| c.to_uppercase().collect::<String>())
+                .unwrap_or_default();
+            format!(
+                "{}{first}{}",
+                if is_boolean { "is" } else { "get" },
+                chars.as_str()
+            )
+        };
+        if !declared.contains(&getter.to_lowercase()) {
+            names.push(getter);
+        }
+    }
+    names
 }
 pub fn java_annotation_nodes(node: Node<'_>) -> Vec<Node<'_>> {
     first_child(node, &["modifiers"])
@@ -1601,16 +1729,72 @@ pub fn underscore_salted_nid(
     groups: &BTreeMap<String, BTreeSet<String>>,
     private: &[char],
 ) -> String {
+    underscore_salted_nid_with(plain, name, groups, private, &[], None)
+}
+/// [`underscore_salted_nid`] with private name suffixes (`_=` in Scala,
+/// `!`/`?` in Elixir) and a `leaf` that picks the part of a name whose
+/// spelling decides it (Lua judges `M._load` by `_load`), Graphify 0.9.113.
+pub fn underscore_salted_nid_with(
+    plain: &str,
+    name: &str,
+    groups: &BTreeMap<String, BTreeSet<String>>,
+    private: &[char],
+    private_suffixes: &[&str],
+    leaf: Option<fn(&str) -> &str>,
+) -> String {
     use sha1::Digest;
     let Some(names) = groups.get(plain).filter(|names| names.len() >= 2) else {
         return plain.into();
     };
-    let public: Vec<_> = names.iter().filter(|n| !n.starts_with(private)).collect();
+    let public: Vec<_> = names
+        .iter()
+        .filter(|n| {
+            let part = leaf.map_or(n.as_str(), |f| f(n));
+            !part.starts_with(private) && !private_suffixes.iter().any(|s| part.ends_with(s))
+        })
+        .collect();
     if public.len() == 1 && name == public[0] {
         return plain.into();
     }
     let hash = format!("{:x}", sha1::Sha1::digest(name.as_bytes()));
     make_id([plain, &hash[..6]])
+}
+/// `_lua_field_leaf`: the field part of `M.load`.
+pub fn lua_field_leaf(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+/// `_lua_pre_scan_field_collisions` (Graphify 0.9.113): a Lua file's
+/// table-field functions (`function M._load()` / `M.load()`, `Runner:_start`
+/// / `Runner:start`) grouped by the id they would get. A bare `_x` / `x` pair
+/// is the module-level rule's (#2810).
+pub fn lua_pre_scan_field_collisions(
+    root: Node<'_>,
+    source: &[u8],
+    stem: &str,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.kind_name() == "function_declaration"
+            && let Some(name) = n.child_by_field_name("name").filter(|x| {
+                matches!(
+                    x.kind_name(),
+                    "dot_index_expression" | "method_index_expression"
+                )
+            })
+        {
+            let text = read_text(name, source).replace(':', ".");
+            if !crate::ids::normalize_id(lua_field_leaf(&text)).is_empty() {
+                names
+                    .entry(make_id([stem, text.as_str()]))
+                    .or_default()
+                    .insert(text);
+            }
+        }
+        stack.extend(children(n));
+    }
+    names.retain(|_, ns| ns.len() >= 2);
+    names
 }
 /// `_csharp_method_signature` (Graphify 0.9.95, #4584): a C# method's
 /// parameter signature (`` `1:this Foo,ref int,params int[] ``), which tells
@@ -1690,6 +1874,189 @@ pub fn csharp_signature_of(
         meta["variadic"] = json!(true);
     }
     (signature, meta)
+}
+/// `_java_erase_type` (Graphify 0.9.112, #5251): a Java type as written,
+/// minus generic arguments and whitespace (`List<String>` and
+/// `List<Integer>` are one signature, as in Java itself).
+pub fn java_erase_type(text: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for ch in text.chars() {
+        if ch == '<' {
+            depth += 1;
+        } else if ch == '>' {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && !ch.is_whitespace() {
+            out.push(ch);
+        }
+    }
+    out
+}
+/// `_java_type_var_bounds` (Graphify 0.9.112, #5251): each type variable in
+/// scope at a Java method -> its erased first bound (`Object` without one).
+/// The method's own variables and every enclosing type's count; an inner
+/// declaration shadows an outer one, and each scope's bounds resolve before
+/// an inner scope can shadow a name they use.
+pub fn java_type_var_bounds(node: Node<'_>, source: &[u8]) -> BTreeMap<String, String> {
+    let mut scopes = vec![];
+    let mut cur = Some(node);
+    while let Some(c) = cur {
+        if matches!(
+            c.kind_name(),
+            "class_declaration"
+                | "interface_declaration"
+                | "record_declaration"
+                | "enum_declaration"
+                | "method_declaration"
+                | "constructor_declaration"
+        ) {
+            scopes.push(c);
+        }
+        cur = c.parent();
+    }
+    let mut bounds: BTreeMap<String, String> = BTreeMap::new();
+    for owner in scopes.into_iter().rev() {
+        let Some(tparams) = children(owner)
+            .into_iter()
+            .find(|c| c.kind_name() == "type_parameters")
+        else {
+            continue;
+        };
+        let mut local: Vec<(String, String)> = vec![];
+        for tp in children(tparams) {
+            if tp.kind_name() != "type_parameter" {
+                continue;
+            }
+            let Some(name) = children(tp)
+                .into_iter()
+                .find(|c| c.kind_name() == "type_identifier")
+            else {
+                continue;
+            };
+            let first = children(tp)
+                .into_iter()
+                .find(|c| c.kind_name() == "type_bound")
+                .and_then(|b| named(b).into_iter().next());
+            let erased = first.map_or_else(
+                || "Object".to_string(),
+                |f| java_erase_type(&read_text(f, source)),
+            );
+            let erased = if erased.is_empty() {
+                "Object".to_string()
+            } else {
+                erased
+            };
+            let name = read_text(name, source);
+            match local.iter_mut().find(|(n, _)| *n == name) {
+                Some(entry) => entry.1 = erased,
+                None => local.push((name, erased)),
+            }
+        }
+        let lookup = |name: &str, bounds: &BTreeMap<String, String>| {
+            local
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, b)| b.clone())
+                .or_else(|| bounds.get(name).cloned())
+        };
+        let mut resolved = vec![];
+        for (name, bound) in &local {
+            let mut erased = bound.clone();
+            let mut seen = BTreeSet::from([name.clone()]);
+            while !seen.contains(&erased) {
+                let Some(next) = lookup(&erased, &bounds) else {
+                    break;
+                };
+                seen.insert(erased.clone());
+                erased = next;
+            }
+            resolved.push((name.clone(), erased));
+        }
+        bounds.extend(resolved);
+    }
+    bounds
+}
+/// `_java_erase_type_var`: `text` with a type variable (or an array of one)
+/// replaced by its bound.
+fn java_erase_type_var(text: &str, bounds: &BTreeMap<String, String>) -> String {
+    let base = text.trim_end_matches(['[', ']', '.']);
+    let suffix = &text[base.len()..];
+    format!(
+        "{}{suffix}",
+        bounds.get(base).map(String::as_str).unwrap_or(base)
+    )
+}
+/// `_java_method_signature` (Graphify 0.9.112, #5251): a Java method's erased
+/// parameter signature (`"String,int[]"`, type variables replaced by their
+/// bounds) and the argument counts it accepts (`arity`, plus `min_arity` and
+/// `variadic` for a `T...` parameter).
+pub fn java_method_signature(node: Node<'_>, source: &[u8]) -> (String, Value) {
+    let bounds = java_type_var_bounds(node, source);
+    let mut parts = vec![];
+    let mut arity = 0i64;
+    let mut variadic = false;
+    for c in node
+        .child_by_field_name("parameters")
+        .map(children)
+        .unwrap_or_default()
+    {
+        if c.kind_name() == "formal_parameter" {
+            let mut text = c
+                .child_by_field_name("type")
+                .map(|t| java_erase_type(&read_text(t, source)))
+                .unwrap_or_default();
+            if let Some(dims) = c.child_by_field_name("dimensions") {
+                text.extend(read_text(dims, source).split_whitespace());
+            }
+            parts.push(java_erase_type_var(&text, &bounds));
+            arity += 1;
+        } else if c.kind_name() == "spread_parameter" {
+            let text = named(c)
+                .into_iter()
+                .find(|x| !matches!(x.kind_name(), "modifiers" | "variable_declarator"))
+                .map(|t| java_erase_type(&read_text(t, source)))
+                .unwrap_or_default();
+            parts.push(format!("{}...", java_erase_type_var(&text, &bounds)));
+            arity += 1;
+            variadic = true;
+        }
+    }
+    let mut meta = json!({"arity": arity});
+    if variadic {
+        meta["variadic"] = json!(true);
+        meta["min_arity"] = json!(arity - 1);
+    }
+    (parts.join(","), meta)
+}
+/// `_java_argc`: the argument count of a Java `method_invocation`, `None`
+/// for anything else.
+pub fn java_argc(call: Node<'_>) -> Option<i64> {
+    if call.kind_name() != "method_invocation" {
+        return None;
+    }
+    Some(call.child_by_field_name("arguments").map_or(0, |args| {
+        named(args)
+            .into_iter()
+            .filter(|c| !matches!(c.kind_name(), "line_comment" | "block_comment"))
+            .count() as i64
+    }))
+}
+/// `_csharp_explicit_interface_name` (Graphify 0.9.109, #5193): the
+/// interface's simple name in an explicit-implementation specifier
+/// (`Ns.IStore<int>.` -> `IStore`).
+pub fn csharp_explicit_interface_name(specifier: &str) -> String {
+    let text = specifier.trim().trim_end_matches('.');
+    let mut depth = 0i32;
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.rsplit('.').next().unwrap_or("").trim().to_string()
 }
 /// `_csharp_argc`: the argument count of a C# invocation, `None` for anything
 /// else (an object creation).

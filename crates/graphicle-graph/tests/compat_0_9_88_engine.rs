@@ -229,7 +229,8 @@ fn python_opaque_bases_and_super_arguments() {
     let result = run("python", "a.py", source);
     assert!(node(&result, "A").get("metadata").is_none());
     assert_eq!(node(&result, "B")["metadata"]["python_opaque_bases"], true);
-    assert_eq!(node(&result, "C")["metadata"]["python_opaque_bases"], true);
+    // A parameterized base is a plain base since Graphify 0.9.113.
+    assert!(node(&result, "C")["metadata"]["python_opaque_bases"].is_null());
     let supers = raw_calls(&result, "m");
     let args: Vec<bool> = supers
         .iter()
@@ -552,13 +553,19 @@ fn java_receiver_chains_unbound_fields_and_return_types() {
     };
     assert_eq!(
         chain("commit"),
-        Some(serde_json::json!(["call", "open", null]))
+        // The argument count picks an overload (Graphify 0.9.112, #5251).
+        Some(serde_json::json!(["call", "open", null, 0]))
     );
     assert_eq!(chain("flush"), Some(serde_json::json!(["type", "Store"])));
     assert_eq!(chain("close"), Some(serde_json::json!(["type", "Store"])));
     assert_eq!(
         chain("start"),
-        Some(serde_json::json!(["call", "create", ["type", "Factory"]]))
+        Some(serde_json::json!([
+            "call",
+            "create",
+            ["type", "Factory"],
+            0
+        ]))
     );
     let unbound = |callee: &str| raw_call(&result, callee).get("receiver_unbound").is_some();
     assert!(unbound("touch"));
@@ -586,5 +593,9 @@ fn unresolved_quoted_includes_keep_their_spelling() {
         imports[0]["metadata"],
         serde_json::json!({"raw_include": "lib/util.h", "include_kind": "quoted"})
     );
-    assert!(imports[1].get("metadata").is_none());
+    // Angle includes keep their spelling too (Graphify 0.9.112, #5218).
+    assert_eq!(
+        imports[1]["metadata"],
+        serde_json::json!({"raw_include": "stdio.h", "include_kind": "angle"})
+    );
 }

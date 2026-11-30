@@ -774,8 +774,23 @@ pub fn cohesion_score(graph: &Graph, nodes: &[Value]) -> f64 {
     let mut members: Vec<_> = nodes.iter().filter_map(|id| graph.node_index(id)).collect();
     members.sort_unstable();
     members.dedup();
-    let actual = graph.edges_within(&members, |v| members.binary_search(&v).is_ok());
-    actual as f64 / (nodes.len() as f64 * (nodes.len() - 1) as f64 / 2.0)
+    // On a multigraph (parallel edges) or a directed graph (reciprocal
+    // edges) a pair counts once, so the score stays in [0, 1] (Graphify
+    // 0.9.120).
+    let actual = if graph.multigraph || graph.directed {
+        let mut pairs = std::collections::BTreeSet::new();
+        for &u in &members {
+            for (_, v, _) in graph.out_edges(u) {
+                if v != u && members.binary_search(&v).is_ok() {
+                    pairs.insert((u.min(v), u.max(v)));
+                }
+            }
+        }
+        pairs.len()
+    } else {
+        graph.edges_within(&members, |v| members.binary_search(&v).is_ok())
+    };
+    (actual as f64 / (nodes.len() as f64 * (nodes.len() - 1) as f64 / 2.0)).min(1.0)
 }
 /// The weight multiplier `cluster` applies to `AMBIGUOUS` edges (0.9.81, #4199).
 pub const DEFAULT_AMBIGUOUS_SCALE: f64 = 0.5;

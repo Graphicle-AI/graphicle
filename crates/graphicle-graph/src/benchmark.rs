@@ -62,6 +62,7 @@ pub fn query_subgraph_tokens(
             path: None,
             seeds: None,
             seed_root: None,
+            demote_docs: true,
         },
     )?;
     // The answer the MCP tool returns when no node matches the question.

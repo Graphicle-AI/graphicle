@@ -2,7 +2,7 @@
 // Upstream: graphify/extractors/engine.py
 //! Call traversal, scoped receivers, indirect dispatch and final graph assembly.
 use super::{
-    base::{file_stem, is_language_builtin, make_id},
+    base::{file_stem, is_language_builtin, make_id, read_text},
     engine::{Engine, Table},
     engine_ruby,
     engine_scope::*,
@@ -37,6 +37,11 @@ struct Call {
     this_field: bool,
     qualified: Option<String>,
     kotlin_object: Option<String>,
+    /// Kotlin `x.m()` / `this.x.m()`: the receiver variable, and its
+    /// declared type (`Some("")` when a binding hides it untyped), Graphify
+    /// 0.9.114.
+    kotlin_receiver: Option<String>,
+    kotlin_receiver_type: Option<String>,
     /// `self`/`this`/`super` receiver of a self-call (0.9.75).
     self_receiver: Option<&'static str>,
     /// PHP `Helper::format()`: a member call on the scope, always deferred
@@ -183,6 +188,76 @@ impl<'a, 't> Engine<'a, 't> {
     /// `_LEXICAL_CALL_LANGUAGES` (0.9.83, #4252) with the relations that
     /// bring a supertype's methods into a class: a Java interface's and a
     /// Scala trait's are inherited, a C# interface's are not.
+    /// The in-file target of a Kotlin member call (Graphify 0.9.114): through
+    /// the receiver's declared type when this file declares exactly one type
+    /// of that name, else by the bare name only when one declaration here
+    /// carries it.
+    fn kotlin_member_target(&mut self, receiver_type: &str, callee: &str) -> Option<String> {
+        if self.kotlin_tables.is_none() {
+            let labels = self
+                .nodes
+                .iter()
+                .map(|n| {
+                    (
+                        n["id"].as_str().unwrap_or(""),
+                        n["label"].as_str().unwrap_or(""),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            let bare = |label: &str| {
+                label
+                    .trim_matches(['(', ')'])
+                    .trim_start_matches('.')
+                    .to_string()
+            };
+            let mut methods: BTreeMap<(String, String), String> = BTreeMap::new();
+            for e in &self.edges {
+                if e["relation"] == "method" {
+                    let source = e["source"].as_str().unwrap_or("");
+                    let target = e["target"].as_str().unwrap_or("");
+                    let name = bare(labels.get(target).copied().unwrap_or(""));
+                    methods
+                        .entry((source.to_string(), name))
+                        .or_insert_with(|| target.to_string());
+                }
+            }
+            let mut types: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for owner in methods.keys().map(|(o, _)| o).collect::<BTreeSet<_>>() {
+                types
+                    .entry(
+                        labels
+                            .get(owner.as_str())
+                            .copied()
+                            .unwrap_or("")
+                            .to_string(),
+                    )
+                    .or_default()
+                    .push(owner.clone());
+            }
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for n in &self.nodes {
+                let label = n["label"].as_str().unwrap_or("");
+                if label.ends_with("()") {
+                    *counts.entry(bare(label)).or_default() += 1;
+                }
+            }
+            self.kotlin_tables = Some((types, methods, counts));
+        }
+        let (types, methods, counts) = self.kotlin_tables.as_ref().unwrap();
+        if !receiver_type.is_empty() {
+            let owners = types.get(receiver_type)?;
+            if owners.len() != 1 {
+                return None;
+            }
+            return methods
+                .get(&(owners[0].clone(), callee.to_string()))
+                .cloned();
+        }
+        if counts.get(callee) == Some(&1) {
+            return self.labels.get(callee).cloned();
+        }
+        None
+    }
     pub(crate) fn lexical_relations(&self) -> Option<&'static [&'static str]> {
         match self.config.ts_module.as_str() {
             "tree_sitter_java" | "tree_sitter_c_sharp" => Some(&["inherits", "implements"]),
@@ -513,7 +588,20 @@ impl<'a, 't> Engine<'a, 't> {
             return c;
         }
         if self.is("swift") || self.is("kotlin") || self.is("scala") {
-            if let Some(first) = n.child(0) {
+            let mut first = n.child(0);
+            // Kotlin parses `!isEmpty()` / `-bonus()` as `(!isEmpty)()`: the
+            // call belongs to the operand (Graphify 0.9.113).
+            while self.is("kotlin")
+                && let Some(f) = first.filter(|f| f.kind_name() == "unary_expression")
+            {
+                first = f.child_by_field_name("argument");
+            }
+            // Swift parses `a + f()` as `(a + f)()` and `!f()` as `(!f)()`
+            // (Graphify 0.9.113).
+            if self.is("swift") {
+                first = swift_operand_tail(first);
+            }
+            if let Some(first) = first {
                 if ["identifier", "simple_identifier"].contains(&first.kind_name()) {
                     c.name = Some(text(first));
                     if self.is("swift") && first.kind_name() == "simple_identifier" {
@@ -537,8 +625,9 @@ impl<'a, 't> Engine<'a, 't> {
                         })
                     });
                     if self.is("swift") {
-                        c.receiver = swift_receiver_name(first.child(0), self.source);
-                        c.self_receiver = match first.child(0).map(|r| r.kind_name()) {
+                        let recv = swift_operand_tail(first.child(0));
+                        c.receiver = swift_receiver_name(recv, self.source);
+                        c.self_receiver = match recv.map(|r| r.kind_name()) {
                             Some("self_expression") => Some("self"),
                             Some("super_expression") => Some("super"),
                             _ => None,
@@ -554,6 +643,30 @@ impl<'a, 't> Engine<'a, 't> {
                             } else if seg.len() == 2 && upper(seg[0]) {
                                 c.kotlin_object = Some(seg[0].into());
                             }
+                        }
+                        // `x.m()` / `this.x.m()` names a method of x's
+                        // declared type (Graphify 0.9.114).
+                        let segments_ok = seg.iter().all(|s| {
+                            !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+                        });
+                        let mut this_field = false;
+                        if segments_ok && seg.len() == 2 {
+                            c.kotlin_receiver = (!upper(seg[0])).then(|| seg[0].to_string());
+                        } else if let Some(head) = named(first).into_iter().next() {
+                            let parts = named(head);
+                            if head.kind_name() == "navigation_expression"
+                                && parts.len() == 2
+                                && parts[0].kind_name() == "this_expression"
+                                && KOTLIN_IDENTIFIERS.contains(&parts[1].kind_name())
+                            {
+                                c.kotlin_receiver = Some(text(parts[1]));
+                                this_field = true;
+                            }
+                        }
+                        if let Some(receiver) = c.kotlin_receiver.clone().filter(|r| !r.is_empty())
+                        {
+                            c.kotlin_receiver_type =
+                                kotlin_receiver_type(n, &receiver, self.source, this_field);
                         }
                     }
                 }
@@ -672,14 +785,29 @@ impl<'a, 't> Engine<'a, 't> {
                                     (Some(inner), Some(field))
                                         if inner.kind_name() == "identifier" =>
                                     {
-                                        if let Some(CsharpBinding::Type(root)) =
-                                            csharp_scoped_receiver_type(
-                                                receivers.csharp.as_ref(),
-                                                Some(&text(inner)),
-                                                n.start_byte() as i64,
-                                            )
-                                        {
-                                            c.csharp_chain = Some(vec![root, text(field)]);
+                                        match csharp_scoped_receiver_type(
+                                            receivers.csharp.as_ref(),
+                                            Some(&text(inner)),
+                                            n.start_byte() as i64,
+                                        ) {
+                                            Some(CsharpBinding::Type(root)) => {
+                                                c.csharp_chain = Some(vec![root, text(field)]);
+                                            }
+                                            // `T.P.M()` / `T.P?.M()` (0.9.115,
+                                            // #5376): nothing named T is in
+                                            // scope, so T is a type and P a
+                                            // static member of it.
+                                            None if receivers.csharp.is_some()
+                                                && !csharp_receiver_is_declared(
+                                                    receivers.csharp.as_ref(),
+                                                    &text(inner),
+                                                    n.start_byte() as i64,
+                                                ) =>
+                                            {
+                                                c.csharp_chain =
+                                                    Some(vec![text(inner), text(field)]);
+                                            }
+                                            _ => {}
                                         }
                                     }
                                     _ => {}
@@ -776,6 +904,10 @@ impl<'a, 't> Engine<'a, 't> {
                         {
                             c.receiver = Some(format!("this.{}", text(field)));
                             c.this_field = true;
+                        } else {
+                            // `Service.INSTANCE.get()`: typed from the static
+                            // field, not a bare `get()` (0.9.108, #5149).
+                            c.java_chain = java_receiver_chain(Some(r), self.source, 0);
                         }
                     } else {
                         // A call, `new` or cast receiver, typed by the resolver
@@ -829,6 +961,11 @@ impl<'a, 't> Engine<'a, 't> {
         if let Some(f) = f {
             if f.kind_name() == "identifier" {
                 c.name = Some(text(f));
+            } else if self.is("c") && f.kind_name() == "field_expression" {
+                // A C field callee is an indirect function-pointer call; its
+                // field name is no evidence for a free function (Graphify
+                // 0.9.118).
+                c.name = None;
             } else if self.config.call_accessor_node_types.contains(f.kind_name()) {
                 c.member = true;
                 let field = if self.is("cpp") && f.kind_name() == "qualified_identifier" {
@@ -992,9 +1129,13 @@ impl<'a, 't> Engine<'a, 't> {
             )
         }) {
             let name = self.text(n);
+            // A lambda parameter is no function reference (Graphify 0.9.119).
+            let lambda_param =
+                self.is("python") && self.python_lambda_shadow.shadows(n, &name, self.source);
             if !locals.contains(&name)
                 && !["self", "cls"].contains(&name.as_str())
                 && !self.external.contains(&name)
+                && !lambda_param
             {
                 self.indirect_name(&name, n, caller, context);
             }
@@ -1169,7 +1310,15 @@ impl<'a, 't> Engine<'a, 't> {
             if let Some(name) = call.name.as_deref().filter(|s| !s.is_empty()) {
                 let builtin = is_language_builtin(name);
                 let php_builtin_self_call = self.is("php") && call.self_receiver == Some("this");
-                if !builtin || call.member {
+                // A bare Python call through a parameter of an enclosing
+                // function or lambda has an unknown target: neither the
+                // same-file nor the cross-file lookup may name one (Graphify
+                // 0.9.119, #5418).
+                let python_param_call = self.is("python")
+                    && !call.member
+                    && (self.python_param_shadow.is_shadowed(n, name, self.source)
+                        || self.python_lambda_shadow.shadows(n, name, self.source));
+                if (!builtin || call.member) && !python_param_call {
                     // Upstream keeps a Swift call's receiver apart
                     // (`swift_receiver`): the raw call records it, but only
                     // the other languages' receivers defer a member call.
@@ -1229,9 +1378,28 @@ impl<'a, 't> Engine<'a, 't> {
                             && call.member
                             && call.self_receiver.is_none()
                             && !js_factory_sibling);
+                    // Kotlin `x.m()` names a method of x's type, not whichever
+                    // `m` this file declares last (Graphify 0.9.114).
+                    let kotlin_member_defer =
+                        self.is("kotlin") && call.member && call.kotlin_receiver.is_some();
+                    let defer = defer || kotlin_member_defer;
                     let mut target = None;
+                    if kotlin_member_defer && !builtin {
+                        target = self.kotlin_member_target(
+                            call.kotlin_receiver_type.as_deref().unwrap_or(""),
+                            name,
+                        );
+                    }
+                    // A function-local import shadows a same-named module
+                    // definition in its own body: neither the lexical walk
+                    // nor the file-wide fallback may name a target (Graphify
+                    // 0.9.120, #5421).
+                    let local_import_shadow = self.is("python")
+                        && !call.member
+                        && python_call_shadowed_by_local_import(n, name, self.source);
                     if !defer {
-                        if (self.is("python") || self.js()) && !call.member {
+                        if (self.is("python") || self.js()) && !call.member && !local_import_shadow
+                        {
                             let mut scope = Some(caller.to_string());
                             let mut seen = BTreeSet::new();
                             while let Some(s) = scope {
@@ -1258,7 +1426,7 @@ impl<'a, 't> Engine<'a, 't> {
                             }
                         });
                         if (self.is("python") || self.js()) && !call.member {
-                            if target.is_none() {
+                            if target.is_none() && !local_import_shadow {
                                 target = self.labels.get(name).cloned();
                             }
                             // A class-body call may name the class's own
@@ -1332,15 +1500,28 @@ impl<'a, 't> Engine<'a, 't> {
                     // C#: the name found one overload; the argument count picks
                     // the one this call means, else the first declared
                     // (0.9.95, #4584).
-                    if self.is("c_sharp")
+                    // Java overloads pick theirs the same way (0.9.112, #5251).
+                    if (self.is("c_sharp") || self.is("java"))
                         && let Some(found) = target.clone()
                         && let Some(peers) = self.csharp_overloads.values().find(|group| {
                             group.len() > 1 && group.iter().any(|(_, id, _)| *id == found)
                         })
+                        && let peers = peers
+                            .iter()
+                            .filter(|(_, _, meta)| {
+                                !crate::build::truthy(&meta["explicit_interface"])
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>()
+                        && peers.len() > 1
                     {
                         let picked = csharp_pick_overload(
                             peers.iter().map(|(_, id, meta)| (id.as_str(), meta)),
-                            csharp_argc(n),
+                            if self.is("java") {
+                                java_argc(n)
+                            } else {
+                                csharp_argc(n)
+                            },
                         );
                         target = Some(picked.unwrap_or(peers[0].1.as_str()).to_string());
                     }
@@ -1366,7 +1547,11 @@ impl<'a, 't> Engine<'a, 't> {
                         })
                     });
                     if let Some(target) = target.as_ref().filter(|_| !external) {
-                        if self.seen_calls.insert((caller.into(), target.clone())) {
+                        // PHP keeps every call site, not one per pair: the
+                        // build folds repeats into `also_seen` (Graphify
+                        // 0.9.115, #5362).
+                        let new_pair = self.seen_calls.insert((caller.into(), target.clone()));
+                        if new_pair || self.is("php") {
                             self.edge(
                                 caller,
                                 target,
@@ -1378,6 +1563,10 @@ impl<'a, 't> Engine<'a, 't> {
                         }
                     } else if (target.is_none() || external)
                         && !(self.is("python") && !call.member && locals.contains(name))
+                        // Shadowed by a local import with a same-named
+                        // definition here: dropped rather than left for the
+                        // cross-file pass to bind the twin (#5421).
+                        && !(local_import_shadow && self.labels.contains_key(name))
                     {
                         let mut raw = json!({"caller_nid":caller,"callee":name,"is_member_call":call.member,"source_file":self.path,"source_location":format!("L{}",n.start_position().row+1),"receiver":call.receiver});
                         if call.member
@@ -1468,7 +1657,9 @@ impl<'a, 't> Engine<'a, 't> {
                                         ) {
                                             Some(CsharpBinding::Type(t)) => Some(t),
                                             // An untyped local: no guess.
-                                            Some(CsharpBinding::Call(..)) => None,
+                                            Some(
+                                                CsharpBinding::Call(..) | CsharpBinding::Member(..),
+                                            ) => None,
                                             None if !upper(&recv) => None,
                                             None => Some(recv),
                                         }
@@ -1480,11 +1671,38 @@ impl<'a, 't> Engine<'a, 't> {
                                 Some(CsharpBinding::Type(ty)) if !ty.is_empty() => {
                                     raw["receiver_type"] = json!(ty);
                                 }
+                                // `var a = T.P; a.M()` (0.9.115, #5376): `a` has
+                                // P's declared type. T is a typed value here,
+                                // else a type when nothing named T is in scope.
+                                Some(CsharpBinding::Member(recv, member)) => {
+                                    match csharp_scoped_receiver_type(
+                                        receivers.csharp.as_ref(),
+                                        Some(&recv),
+                                        at,
+                                    ) {
+                                        Some(CsharpBinding::Type(t)) => {
+                                            raw["receiver_var_chain"] = json!([t, member]);
+                                        }
+                                        None if receivers.csharp.is_some()
+                                            && !csharp_receiver_is_declared(
+                                                receivers.csharp.as_ref(),
+                                                &recv,
+                                                at,
+                                            ) =>
+                                        {
+                                            raw["receiver_var_chain"] = json!([recv, member]);
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 _ => {}
                             }
                         }
                         if self.is("java") {
                             raw["lang"] = json!("java");
+                            if let Some(argc) = java_argc(n) {
+                                raw["arity"] = json!(argc);
+                            }
                             let receiver = call.receiver.as_deref().unwrap_or("");
                             if let Some(ty) = receivers.java.get(receiver).filter(|t| !t.is_empty())
                             {
@@ -1518,6 +1736,12 @@ impl<'a, 't> Engine<'a, 't> {
                             if let Some(o) = &call.kotlin_object {
                                 raw["lang"] = json!("kotlin");
                                 raw["kotlin_object_receiver"] = json!(o);
+                            }
+                            if let Some(t) =
+                                call.kotlin_receiver_type.as_ref().filter(|t| !t.is_empty())
+                            {
+                                raw["lang"] = json!("kotlin");
+                                raw["kotlin_receiver_type"] = json!(t);
                             }
                         }
                         self.raw.push(raw);
@@ -1774,6 +1998,11 @@ impl<'a, 't> Engine<'a, 't> {
             if self.is("c_sharp") && n["metadata"]["kind"] == "constructor" {
                 continue;
             }
+            // An explicit interface implementation (`int IA.Get()`) is
+            // called only through the interface (Graphify 0.9.109, #5193).
+            if self.is("c_sharp") && crate::build::truthy(&n["metadata"]["explicit_interface"]) {
+                continue;
+            }
             let label = n["label"]
                 .as_str()
                 .unwrap_or("")
@@ -1825,6 +2054,14 @@ impl<'a, 't> Engine<'a, 't> {
                 .iter()
                 .filter_map(|n| Some((n["id"].as_str()?, n["label"].as_str().unwrap_or(""))))
                 .collect();
+            // An explicit interface implementation (`int IA.Get()`) is no
+            // unqualified call's target (Graphify 0.9.109, #5193).
+            let explicit: BTreeSet<&str> = self
+                .nodes
+                .iter()
+                .filter(|n| crate::build::truthy(&n["metadata"]["explicit_interface"]))
+                .filter_map(|n| n["id"].as_str())
+                .collect();
             for e in &self.edges {
                 let (Some(src), Some(tgt)) = (e["source"].as_str(), e["target"].as_str()) else {
                     continue;
@@ -1861,6 +2098,9 @@ impl<'a, 't> Engine<'a, 't> {
                     continue;
                 }
                 self.method_owner.insert(tgt.to_string(), src.to_string());
+                if explicit.contains(tgt) {
+                    continue;
+                }
                 let name = label_by_id
                     .get(tgt)
                     .copied()
@@ -2141,6 +2381,11 @@ impl<'a, 't> Engine<'a, 't> {
             .iter()
             .filter_map(|class| Some((lang, class.as_str(), json!(self.fields.get(class)?))))
             .chain(
+                self.java_static_fields
+                    .iter()
+                    .map(|(class, table)| ("java_static", class.as_str(), json!(table))),
+            )
+            .chain(
                 self.csharp_returns
                     .iter()
                     .map(|(class, methods)| ("csharp_returns", class.as_str(), methods.clone())),
@@ -2283,6 +2528,297 @@ impl<'a, 't> Engine<'a, 't> {
 /// `_csharp_member_call_parts` (0.9.74 #3797): the name and receiver nodes
 /// of `recv.M()` and of the null-conditional `recv?.M()`, whose receiver is
 /// the `condition` and whose name sits in a `member_binding_expression`.
+const KOTLIN_IDENTIFIERS: [&str; 3] = ["identifier", "simple_identifier", "type_identifier"];
+/// `_kotlin_type_name`: `Greeter`, `a.b.Greeter`, `Greeter?` and `Box<T>`
+/// name `Greeter`/`Box`; other types name nothing.
+fn kotlin_type_name(node: Option<Node<'_>>, source: &[u8]) -> Option<String> {
+    let mut node = node?;
+    if node.kind_name() == "nullable_type" {
+        node = children(node)
+            .into_iter()
+            .find(|c| c.kind_name() == "user_type")?;
+    }
+    if node.kind_name() != "user_type" {
+        return None;
+    }
+    // Older grammars nest each dotted segment in a simple_user_type.
+    let simple = children(node)
+        .into_iter()
+        .filter(|c| c.kind_name() == "simple_user_type")
+        .collect::<Vec<_>>();
+    let single = simple.len() <= 1;
+    let last = simple.last().copied().unwrap_or(node);
+    let names = children(last)
+        .into_iter()
+        .filter(|c| KOTLIN_IDENTIFIERS.contains(&c.kind_name()))
+        .collect::<Vec<_>>();
+    let pick = if single { names.last() } else { names.first() };
+    pick.map(|n| read_text(*n, source))
+}
+/// `_kotlin_declared_type`: the type a binding declares, or `Name` for
+/// `= Name(...)`; empty when neither says.
+fn kotlin_declared_type(decl: Node<'_>, initializer: Option<Node<'_>>, source: &[u8]) -> String {
+    for c in children(decl) {
+        if let Some(name) = kotlin_type_name(Some(c), source).filter(|n| !n.is_empty()) {
+            return name;
+        }
+    }
+    if let Some(init) = initializer.filter(|i| i.kind_name() == "call_expression")
+        && let Some(callee) = init.child(0)
+        && KOTLIN_IDENTIFIERS.contains(&callee.kind_name())
+    {
+        let text = read_text(callee, source);
+        if upper(&text) {
+            return text;
+        }
+    }
+    String::new()
+}
+fn kotlin_binding_name(decl: Node<'_>, source: &[u8]) -> Option<String> {
+    children(decl)
+        .into_iter()
+        .find(|c| KOTLIN_IDENTIFIERS.contains(&c.kind_name()))
+        .map(|c| read_text(c, source))
+}
+/// `_kotlin_variable_binding`: the type of `name` when this (multi-)variable
+/// declaration binds it (empty when untyped), else `None`.
+fn kotlin_variable_binding(
+    decl: Node<'_>,
+    name: &str,
+    initializer: Option<Node<'_>>,
+    source: &[u8],
+) -> Option<String> {
+    if decl.kind_name() == "variable_declaration"
+        && kotlin_binding_name(decl, source).as_deref() == Some(name)
+    {
+        return Some(kotlin_declared_type(decl, initializer, source));
+    }
+    if decl.kind_name() == "multi_variable_declaration"
+        && children(decl).into_iter().any(|v| {
+            v.kind_name() == "variable_declaration"
+                && kotlin_binding_name(v, source).as_deref() == Some(name)
+        })
+    {
+        return Some(String::new());
+    }
+    None
+}
+fn kotlin_property_binding(prop: Node<'_>, name: &str, source: &[u8]) -> Option<String> {
+    let named = named(prop);
+    for (i, child) in named.iter().enumerate() {
+        if let Some(bound) =
+            kotlin_variable_binding(*child, name, named.get(i + 1).copied(), source)
+        {
+            return Some(bound);
+        }
+    }
+    None
+}
+/// `_kotlin_receiver_type` (Graphify 0.9.114): the declared type of
+/// receiver `name` at `call`, by Kotlin's lexical scoping. `Some("")`: a
+/// binding in scope hides the name but gives no type; `None`: nothing in this
+/// file binds it.
+fn kotlin_receiver_type(
+    call: Node<'_>,
+    name: &str,
+    source: &[u8],
+    this_field: bool,
+) -> Option<String> {
+    let mut node = call.parent();
+    while let Some(n) = node {
+        let t = n.kind_name();
+        if !this_field {
+            let mut bound: Option<String> = None;
+            match t {
+                "function_declaration" | "anonymous_function" | "secondary_constructor" => {
+                    for params in children(n) {
+                        if params.kind_name() != "function_value_parameters" {
+                            continue;
+                        }
+                        for param in children(params) {
+                            if param.kind_name() == "parameter"
+                                && kotlin_binding_name(param, source).as_deref() == Some(name)
+                            {
+                                bound = Some(kotlin_declared_type(param, None, source));
+                            }
+                        }
+                    }
+                }
+                "lambda_literal" => {
+                    match children(n)
+                        .into_iter()
+                        .find(|c| c.kind_name() == "lambda_parameters")
+                    {
+                        None => {
+                            if name == "it" {
+                                bound = Some(String::new());
+                            }
+                        }
+                        Some(params) => {
+                            for decl in children(params) {
+                                if bound.is_none() {
+                                    bound = kotlin_variable_binding(decl, name, None, source);
+                                }
+                            }
+                        }
+                    }
+                }
+                "for_statement" => {
+                    if let Some(decl) = named(n).into_iter().next() {
+                        bound = kotlin_variable_binding(decl, name, None, source);
+                    }
+                }
+                "catch_block" if kotlin_binding_name(n, source).as_deref() == Some(name) => {
+                    bound = Some(String::new());
+                }
+                _ => {}
+            }
+            if bound.is_some() {
+                return bound;
+            }
+            if matches!(t, "block" | "statements" | "source_file" | "lambda_literal") {
+                // The nearest earlier declaration in this block wins.
+                for stmt in children(n) {
+                    if stmt.start_byte() >= call.start_byte() {
+                        break;
+                    }
+                    if stmt.kind_name() == "property_declaration"
+                        && let Some(found) = kotlin_property_binding(stmt, name, source)
+                    {
+                        bound = Some(found);
+                    }
+                }
+                if bound.is_some() {
+                    return bound;
+                }
+            }
+        }
+        if t == "class_body" {
+            // Members are visible from every method, whatever their order.
+            for stmt in children(n) {
+                if stmt.kind_name() == "property_declaration"
+                    && let Some(bound) = kotlin_property_binding(stmt, name, source)
+                {
+                    return Some(bound);
+                }
+            }
+        } else if t == "class_declaration" {
+            for ctor in children(n) {
+                if ctor.kind_name() != "primary_constructor" {
+                    continue;
+                }
+                for params in children(ctor) {
+                    if params.kind_name() != "class_parameters" {
+                        continue;
+                    }
+                    for param in children(params) {
+                        // Only a `val`/`var` parameter is a property.
+                        if param.kind_name() == "class_parameter"
+                            && children(param)
+                                .iter()
+                                .any(|c| matches!(c.kind_name(), "val" | "var"))
+                            && kotlin_binding_name(param, source).as_deref() == Some(name)
+                        {
+                            return Some(kotlin_declared_type(param, None, source));
+                        }
+                    }
+                }
+            }
+            if this_field {
+                return None;
+            }
+        }
+        node = n.parent();
+    }
+    None
+}
+/// `_python_import_bound_names`: the local names an import statement binds
+/// (`import x` -> `x`, `import x.y` -> `x`, an alias its alias; a wildcard
+/// none).
+fn python_import_bound_names(node: Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut names = vec![];
+    let mut past_import = false;
+    for item in children(node) {
+        if item.kind_name() == "import" {
+            past_import = true;
+            continue;
+        }
+        if !past_import {
+            continue;
+        }
+        if item.kind_name() == "aliased_import" {
+            if let Some(alias) = item.child_by_field_name("alias") {
+                names.push(read_text(alias, source));
+            }
+        } else if item.kind_name() == "dotted_name" {
+            names.push(
+                read_text(item, source)
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_string(),
+            );
+        }
+    }
+    names
+}
+/// `_python_call_shadowed_by_local_import` (Graphify 0.9.120, #5421):
+/// whether the nearest enclosing function or class body imports `name`
+/// itself (not in a nested def, class or lambda). Reached through anything
+/// but that body (a default, a decorator), the call is left unshadowed.
+fn python_call_shadowed_by_local_import(node: Node<'_>, name: &str, source: &[u8]) -> bool {
+    let mut n = node;
+    while let Some(parent) = n.parent() {
+        if matches!(
+            parent.kind_name(),
+            "function_definition" | "class_definition"
+        ) {
+            let Some(body) = parent.child_by_field_name("body").filter(|b| *b == n) else {
+                return false;
+            };
+            let mut stack = children(body);
+            while let Some(child) = stack.pop() {
+                match child.kind_name() {
+                    "function_definition" | "class_definition" | "lambda" => {}
+                    "import_statement" | "import_from_statement" => {
+                        if python_import_bound_names(child, source)
+                            .iter()
+                            .any(|b| b == name)
+                        {
+                            return true;
+                        }
+                        stack.extend(children(child));
+                    }
+                    _ => stack.extend(children(child)),
+                }
+            }
+            return false;
+        }
+        n = parent;
+    }
+    false
+}
+/// `_swift_operand_tail` (Graphify 0.9.113): the operand a misplaced Swift
+/// call suffix applies to, through additive and multiplicative right-hand
+/// sides and prefix operators. An implicit member `.make()` is a prefix
+/// expression too and names no receiver, so it is left as is.
+fn swift_operand_tail(mut node: Option<Node<'_>>) -> Option<Node<'_>> {
+    while let Some(n) = node {
+        if matches!(
+            n.kind_name(),
+            "additive_expression" | "multiplicative_expression"
+        ) {
+            node = n.child_by_field_name("rhs");
+        } else if n.kind_name() == "prefix_expression"
+            && n.child(0).is_some_and(|c| c.kind_name() != ".")
+        {
+            node = n.child_by_field_name("target");
+        } else {
+            break;
+        }
+    }
+    node
+}
 fn csharp_member_call_parts(f: Node<'_>) -> Option<(Option<Node<'_>>, Option<Node<'_>>)> {
     match f.kind_name() {
         "member_access_expression" => Some((

@@ -294,6 +294,42 @@ impl Runtime {
                     .or_default() += 1;
             }
         }
+        // Precomputed slices that do not cover their whole file must never be
+        // saved or cached as a complete extraction of it (Graphify 0.9.106,
+        // #5106).
+        let incomplete_parents: BTreeSet<PathBuf> = {
+            let mut by_parent: BTreeMap<PathBuf, Vec<&crate::file_slice::FileSlice>> =
+                BTreeMap::new();
+            let mut whole: BTreeSet<PathBuf> = BTreeSet::new();
+            for unit in chunks.iter().flatten() {
+                match unit {
+                    Unit::Slice(s) => by_parent
+                        .entry(unit_path(unit).to_path_buf())
+                        .or_default()
+                        .push(s),
+                    Unit::Path(p) => {
+                        whole.insert(p.clone());
+                    }
+                }
+            }
+            let mut source = self
+                .source
+                .lock()
+                .map_err(|_| Error::runtime("source cache lock poisoned"))?;
+            by_parent
+                .into_iter()
+                .filter(|(p, _)| !whole.contains(p))
+                .filter(|(p, slices)| {
+                    let total = source
+                        .source
+                        .unit_source_text(p)
+                        .map(|t| t.chars().count() as i64)
+                        .ok();
+                    !crate::file_slice::is_complete_slice_coverage(slices, total)
+                })
+                .map(|(p, _)| p)
+                .collect()
+        };
         let mut held: BTreeMap<PathBuf, Vec<(usize, Value)>> = BTreeMap::new();
         let run = |index: usize| {
             let mut d = Diagnostics::default();
@@ -340,6 +376,10 @@ impl Runtime {
                                 .push((index, result.clone()));
                             if slices_left.get(&parent) == Some(&0) {
                                 let mut parts = held.remove(&parent).unwrap_or_default();
+                                // Incomplete coverage stays unsaved (#5106).
+                                if incomplete_parents.contains(&parent) {
+                                    continue;
+                                }
                                 parts.sort_by_key(|(i, _)| *i);
                                 let mut combined = json!({});
                                 for bucket in ["nodes", "edges", "hyperedges"] {
@@ -405,7 +445,15 @@ impl Runtime {
                 }
                 drop(sender);
                 for result in receiver {
-                    accept(result)
+                    // A failing progress callback stops the chunks not yet
+                    // started; those in flight finish and the failure goes
+                    // on unchanged (Graphify 0.9.109, #5184).
+                    if let Err(panic) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| accept(result)))
+                    {
+                        next.store(total, Ordering::Relaxed);
+                        std::panic::resume_unwind(panic);
+                    }
                 }
             });
         }
@@ -418,13 +466,19 @@ impl Runtime {
         // A failed slice leaves its parent with nodes from the other slices,
         // so the parent looks covered: it is named partial so the final save
         // stamps it and the next run retries it (#4943).
-        let failed_parents: BTreeSet<String> = failed
+        let mut failed_parents: BTreeSet<String> = failed
             .iter()
             .filter_map(|&i| chunks.get(i))
             .flatten()
             .filter(|u| matches!(u, Unit::Slice(_)))
             .map(|u| unit_path(u).to_string_lossy().into_owned())
             .collect();
+        // Incomplete precomputed coverage is partial too (#5106).
+        failed_parents.extend(
+            incomplete_parents
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned()),
+        );
         if !failed_parents.is_empty() {
             let mut partial: BTreeSet<String> = merged["_partial_files"]
                 .as_array()

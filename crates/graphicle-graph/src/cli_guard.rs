@@ -1115,6 +1115,11 @@ pub fn run(kind: &str, data: &Value, strict_flag: bool) -> String {
         if !(is_grep_tool || is_bash_search) || !graph.is_file() {
             return String::new();
         }
+        // The search nudge softens like Read's when the graph may be stale:
+        // the corpus-wide marker always, and a single-file Grep target newer
+        // than the graph whose content no longer matches the manifest
+        // (Graphify 0.9.120, #5132).
+        let mut search_stale = out().join("needs_update").exists();
         if is_grep_tool {
             let path = match t.get("path") {
                 None => ".".to_string(),
@@ -1153,15 +1158,23 @@ pub fn run(kind: &str, data: &Value, strict_flag: bool) -> String {
             {
                 return with_hint(emit("_SEARCH_DENY"), &search_hint_terms(t), None);
             }
+            if !search_stale && target.is_file() {
+                let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified());
+                if let (Ok(target_time), Ok(graph_time)) = (mtime(&target), mtime(&graph)) {
+                    search_stale = target_time > graph_time
+                        && !target_matches_manifest(&target.to_string_lossy(), &root);
+                }
+            }
         }
         // A search whose every literal target is outside the project gets
         // no project hint (Graphify 0.9.102, #4961).
         if !search_is_outside_project(t) && nudge_allowed(d) {
-            return with_hint(
-                nudge_for_out(emit("_SEARCH_NUDGE")),
-                &search_hint_terms(t),
-                None,
-            );
+            let nudge = if search_stale {
+                "_SEARCH_NUDGE_STALE"
+            } else {
+                "_SEARCH_NUDGE"
+            };
+            return with_hint(nudge_for_out(emit(nudge)), &search_hint_terms(t), None);
         }
         return String::new();
     }
@@ -1352,7 +1365,12 @@ mod tests {
                     .split(|c: char| !c.is_alphanumeric())
                     .any(|w| w.eq_ignore_ascii_case("must"))
         };
-        for name in ["_SEARCH_NUDGE", "_READ_NUDGE", "_READ_NUDGE_STALE"] {
+        for name in [
+            "_SEARCH_NUDGE",
+            "_SEARCH_NUDGE_STALE",
+            "_READ_NUDGE",
+            "_READ_NUDGE_STALE",
+        ] {
             let d: serde_json::Value =
                 serde_json::from_str(super::DATA[name].as_str().unwrap()).unwrap();
             let text = d["hookSpecificOutput"]["additionalContext"]

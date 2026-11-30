@@ -533,10 +533,34 @@ pub fn register_resolvers() {
         member_pass!("elixir_qualified_calls", [".ex", ".exs"], |p, n, e| {
             members::elixir_qualified_calls(p, n, e)
         });
+        // Pascal base classes retargeted to their declaration before the
+        // inherited-call pass walks the chain (Graphify 0.9.112).
+        add(
+            "pascal_base_classes",
+            crate::pascal_resolution::PASCAL_SUFFIXES,
+            Arc::new(|p, n, e| {
+                crate::pascal_class_resolution::resolve_pascal_base_classes(p, n, e)
+            }),
+        );
         add(
             "pascal_inherited_calls",
             &[".pas", ".pp", ".dpr", ".dpk", ".inc"],
             Arc::new(|p, n, e| crate::pascal_resolution::resolve_pascal_inherited_calls(p, n, e)),
+        );
+        // Pascal calls through a global object (Graphify 0.9.112, #3101).
+        add(
+            "pascal_singleton_calls",
+            crate::pascal_resolution::PASCAL_SUFFIXES,
+            Arc::new(|p, n, e| {
+                crate::pascal_singleton_resolution::resolve_pascal_singleton_calls(p, n, e)
+            }),
+        );
+        // A Delphi or Lazarus form linked to the unit that implements it
+        // (Graphify 0.9.112).
+        add(
+            "dfm_form_handlers",
+            &[".dfm", ".lfm"],
+            Arc::new(|p, n, e| crate::dfm_resolution::resolve_dfm_handlers(p, n, e)),
         );
         member_pass!("kotlin_qualified_calls", [".kt", ".kts"], |p, n, e| {
             members::qualified_calls("kotlin", p, n, e)
@@ -575,6 +599,13 @@ pub fn register_resolvers() {
             "go_interface_dispatch",
             &[".go"],
             Arc::new(|p, n, e| crate::go_dispatch::resolve_go_interface_dispatch(p, n, e)),
+        );
+        // Kotlin interfaces dispatch to their implementers as C# and Swift
+        // ones do (Graphify 0.9.114).
+        add(
+            "kotlin_interface_dispatch",
+            &[".kt", ".kts"],
+            Arc::new(|p, n, e| crate::kotlin_dispatch::resolve_kotlin_interface_dispatch(p, n, e)),
         );
         add(
             "markdown_mentions",
@@ -637,9 +668,27 @@ pub fn register_resolvers() {
                 }),
             ),
             (
+                "pascal_base_classes",
+                resolver_registry::any_form!(|p, n, e| {
+                    crate::pascal_class_resolution::resolve_pascal_base_classes_any(p, n, e)
+                }),
+            ),
+            (
                 "pascal_inherited_calls",
                 resolver_registry::any_form!(|p, n, e| {
                     crate::pascal_resolution::resolve_pascal_inherited_calls_any(p, n, e)
+                }),
+            ),
+            (
+                "pascal_singleton_calls",
+                resolver_registry::any_form!(|p, n, e| {
+                    crate::pascal_singleton_resolution::resolve_pascal_singleton_calls_any(p, n, e)
+                }),
+            ),
+            (
+                "dfm_form_handlers",
+                resolver_registry::any_form!(|p, n, e| {
+                    crate::dfm_resolution::resolve_dfm_handlers_any(p, n, e)
                 }),
             ),
             (
@@ -658,6 +707,12 @@ pub fn register_resolvers() {
                 "go_interface_dispatch",
                 resolver_registry::any_form!(|p, n, e| {
                     crate::go_dispatch::resolve_go_interface_dispatch_any(p, n, e)
+                }),
+            ),
+            (
+                "kotlin_interface_dispatch",
+                resolver_registry::any_form!(|p, n, e| {
+                    crate::kotlin_dispatch::resolve_kotlin_interface_dispatch_any(p, n, e)
                 }),
             ),
             (
@@ -1550,14 +1605,30 @@ fn language_passes<P: PerFile>(
         // imported name that has none. Neither is kept, so an unresolved
         // import dangles as before.
         let fresh = nodes.iter().map(|n| s(n, "id")).collect::<FxHashSet<_>>();
+        // One stub per importing file, not per name (Graphify 0.9.112,
+        // #5240): another file's stub resolves within that file's crate, so
+        // it cannot answer for this one.
+        let real = nodes
+            .iter()
+            .filter(|n| !s(n, "source_file").is_empty())
+            .map(|n| s(n, "id"))
+            .collect::<FxHashSet<_>>();
+        let stubbed = nodes
+            .iter()
+            .filter(|n| s(n, "source_file").is_empty())
+            .map(|n| (s(n, "id"), s(n, "origin_file")))
+            .collect::<FxHashSet<_>>();
         let mut use_stubs: Vec<Value> = vec![];
-        let mut use_stub_index: FxHashMap<String, usize> = FxHashMap::default();
+        let mut use_stub_index: FxHashMap<(String, String), usize> = FxHashMap::default();
         for e in edges.iter() {
             let Some(name) = e.get("_rust_use_name").and_then(Value::as_str) else {
                 continue;
             };
             let target = s(e, "target");
-            if !extract_python::is_identifier(name) || fresh.contains(target) {
+            if !extract_python::is_identifier(name)
+                || real.contains(target)
+                || stubbed.contains(&(target, s(e, "source_file")))
+            {
                 continue;
             }
             // `crate`: the `use` names this crate (Graphify 0.9.96, #4699).
@@ -1569,14 +1640,17 @@ fn language_passes<P: PerFile>(
                 "origin_file": e.get("source_file").cloned().unwrap_or(Value::Null),
                 "_rust_use_roots": ["crate"],
             });
-            match use_stub_index.get(target) {
+            let key = (target.to_string(), s(e, "source_file").to_string());
+            match use_stub_index.get(&key) {
                 Some(&i) => use_stubs[i] = stub,
                 None => {
-                    use_stub_index.insert(target.to_string(), use_stubs.len());
+                    use_stub_index.insert(key, use_stubs.len());
                     use_stubs.push(stub);
                 }
             }
         }
+        drop(real);
+        drop(stubbed);
         let context = options
             .resolution_context_nodes
             .iter()
@@ -1819,6 +1893,23 @@ fn assemble_records(
     let _corpus = extractors::resolution_js::enter_source_corpus(corpus);
     let (failed, skipped) = per_dispatch!(&per, p => failed_sources(&p[..], paths));
     per_dispatch!(&per, p => warn_symbolless_files(&p[..], paths, root));
+    // A failed producer's partial payload must not overwrite the saved
+    // definitions when the successful files are merged (Graphify 0.9.109,
+    // #5189): only its error is kept.
+    let failed_set = failed.all.iter().cloned().collect::<BTreeSet<_>>();
+    for (i, p) in paths.iter().enumerate() {
+        if failed_set.contains(p.to_string_lossy().as_ref()) {
+            per.edit_json(i, |r| {
+                if crate::build::truthy(&r["error"]) {
+                    let mut kept = json!({"nodes": [], "edges": [], "error": r["error"].clone()});
+                    if !r[CONTENT_FAILURE].is_null() {
+                        kept[CONTENT_FAILURE] = r[CONTENT_FAILURE].clone();
+                    }
+                    *r = kept;
+                }
+            });
+        }
+    }
     for (i, p) in paths.iter().enumerate() {
         if [".tf", ".tfvars", ".hcl"].contains(&languages::suffix(p).as_str()) {
             per.edit_json(i, |r| extractors::terraform::prepare_terraform(r, p, root))?;
@@ -1885,7 +1976,7 @@ fn assemble_records(
     types::merge_decl_def_classes(&mut nodes, &mut edges);
     // The same fold for a Go package's type, which every file declaring a
     // method on it mints again under one id (#3399).
-    types::merge_go_package_types(&mut nodes, &edges);
+    types::merge_go_package_types(&mut nodes, &mut edges);
     drop(profiled);
     let profiled = crate::profile::span("assemble.normalize_ids");
     // The Markdown sidecars of Office documents sit in the output folder:
@@ -1900,6 +1991,7 @@ fn assemble_records(
     drop(profiled);
     let profiled = crate::profile::span("assemble.repoint_python_imports");
     merge::repoint_python_imports(paths, &nodes, &mut edges, root);
+    per_dispatch!(&mut per, p => merge::repoint_python_sys_path_imports(&p[..], &nodes, &mut edges, root));
     drop(profiled);
     let profiled = crate::profile::span("assemble.swift_csharp_merge");
     per_dispatch!(&mut per, p => merge::merge_swift_extensions(&p[..], &mut nodes, &mut edges));
@@ -2107,7 +2199,13 @@ fn assemble_records(
     result.insert("failed_sources".into(), json!(failed.all));
     result.insert("content_failed_sources".into(), json!(failed.content));
     result.insert("skipped_sources".into(), json!(skipped));
-    result.insert("extracted_sources".into(), json!(paths));
+    // Only a successful extraction (a deliberate decline included) may
+    // replace a source's saved records (Graphify 0.9.109, #5189).
+    let extracted = paths
+        .iter()
+        .filter(|p| !failed_set.contains(p.to_string_lossy().as_ref()))
+        .collect::<Vec<_>>();
+    result.insert("extracted_sources".into(), json!(extracted));
     let mut result = Value::Object(result);
     if let Some(mut unresolved) = unresolved_calls {
         for u in &mut unresolved {
@@ -2301,6 +2399,7 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         if s(n, "file_type") != "rationale"
             && s(n, "type") != "namespace"
             && !crate::extract_members::is_csharp_constructor_node(n)
+            && !crate::extract_members::is_csharp_explicit_interface_node(n)
         {
             let name = s(n, "label")
                 .trim_matches(['(', ')'])
@@ -2494,7 +2593,13 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         // An enum member or a field/property is never a C# call target, nor
         // what `new X()` constructs (#3815, #3888, #4245).
         let csharp_new = rc.rec_get("csharp_new").is_some_and(crate::build::truthy);
-        if rs(rc, "lang") == "csharp" && !csharp_new && cs.len() > 1 {
+        // Java overloads too (Graphify 0.9.112, #5251); a bare Kotlin call
+        // has no `lang` and no argument count but can reach a Java class's
+        // overloads, so the whole JVM family collapses them.
+        if (matches!(rs(rc, "lang"), "csharp" | "java") || merge::family(sf) == Some("jvm"))
+            && !csharp_new
+            && cs.len() > 1
+        {
             let (node_by_id, owner) = overload_index.get_or_insert_with(|| {
                 let node_by_id = nodes
                     .iter()
@@ -2505,6 +2610,7 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
                     node_by_id.get(id).is_some_and(|n| {
                         n["metadata"].get("arity").is_some()
                             && !crate::extract_members::is_csharp_constructor_node(n)
+                            && !crate::extract_members::is_csharp_explicit_interface_node(n)
                     })
                 };
                 for e in edges.iter() {
@@ -3285,9 +3391,9 @@ mod tests {
         assert_eq!(near, far);
     }
 
-    /// The failed sources whose failure their content decides: a JSON file
-    /// over the 1 MiB limit, a YAML file the parser refuses, a pyproject.toml
-    /// without a package name. A file that cannot be read (here it is gone
+    /// The failed sources whose failure their content decides: a YAML file
+    /// the parser refuses, a pyproject.toml without a package name. A JSON
+    /// file over the 1 MiB limit is skipped, not failed (Graphify 0.9.115). A file that cannot be read (here it is gone
     /// when it is extracted) fails in a way a retry may pass, and a file that
     /// extracts is in neither list.
     #[test]
@@ -3341,11 +3447,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             sorted(&out["failed_sources"]),
-            spelled(&[&big, &tabbed, &nameless, &gone])
+            spelled(&[&tabbed, &nameless, &gone])
         );
         assert_eq!(
             sorted(&out["content_failed_sources"]),
-            spelled(&[&big, &tabbed, &nameless])
+            spelled(&[&tabbed, &nameless])
         );
     }
 }

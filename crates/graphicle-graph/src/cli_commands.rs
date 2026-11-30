@@ -18,8 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 /// `query` usage, printed for a lone `--help` (Graphify 0.9.97, #4830).
-pub const QUERY_USAGE: &str =
-    "query \"<question>\" [--dfs] [--context C] [--seed X] [--budget N] [--depth N] [--graph PATH]";
+pub const QUERY_USAGE: &str = "query \"<question>\" [--dfs] [--no-doc-demotion] [--context C] [--seed X] [--budget N] [--depth N] [--graph PATH]";
 /// `explain` usage, printed for a lone `--help` (Graphify 0.9.97).
 pub const EXPLAIN_USAGE: &str = "explain \"<node>\" [--all] [--graph PATH]";
 /// `retrieve <question> [--graph PATH] [--budget N] [--root DIR] [--include-tests] [--json [--explain]]`.
@@ -122,6 +121,19 @@ fn query_loaded(
             let budget = budget.or(settings.query_budget).unwrap_or(2000);
             let depth = depth.or(settings.query_depth).unwrap_or(2);
             let seeds = a.all("seed");
+            // `--no-doc-demotion` for a docs-first corpus, else the project's
+            // `demote_docs` / `query_demote_docs` (Graphify 0.9.106, #5084;
+            // 0.9.118).
+            let demote_docs = if a.flag("no-doc-demotion") || a.flag("no-demote-docs") {
+                false
+            } else if a.flag("demote-docs") || a.flag("doc-demotion") {
+                true
+            } else {
+                settings
+                    .demote_docs
+                    .or(settings.query_demote_docs)
+                    .unwrap_or(true)
+            };
             let start = Instant::now();
             let result = crate::serve_text::query_text(
                 &g,
@@ -136,6 +148,7 @@ fn query_loaded(
                     seeds: Some(&seeds),
                     // The root `affected` derives (#2706): <root>/.graphicle/graph.json.
                     seed_root: Some(&graph_root),
+                    demote_docs,
                 },
             )?;
             crate::querylog::log_query(
@@ -398,7 +411,7 @@ fn query_loaded(
 /// beside it that names a folder wins (shared output); otherwise an exact,
 /// relative output-folder suffix without `..` is stripped
 /// (`<root>/.graphicle/graph.json`), else the file's own folder.
-fn graph_root_for(gp: &Path) -> std::path::PathBuf {
+pub(crate) fn graph_root_for(gp: &Path) -> std::path::PathBuf {
     let parent = gp.parent().unwrap_or(Path::new(""));
     if let Ok(bytes) = std::fs::read(parent.join(".graphicle_root"))
         && let Ok(text) = std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
@@ -737,9 +750,15 @@ pub fn serve(a: &Args, _out: &mut Output) -> Result<()> {
         .map_err(crate::Error::from)?;
     let mut options = options;
     options.port = listener.local_addr().map_err(crate::Error::from)?.port();
+    // An IPv6 bind host is bracketed in the printed URL (Graphify 0.9.120).
+    let display_host = if options.host.contains(':') {
+        format!("[{}]", options.host.trim_matches(['[', ']']))
+    } else {
+        options.host.clone()
+    };
     eprintln!(
         "Graphicle MCP listening on http://{}:{}{}",
-        options.host, options.port, options.path
+        display_host, options.port, options.path
     );
     let server = Arc::new(crate::serve_http::HttpServer::new(
         Arc::new(server(&p)),

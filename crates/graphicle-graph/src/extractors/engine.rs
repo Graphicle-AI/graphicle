@@ -87,6 +87,10 @@ pub(crate) struct Engine<'a, 't> {
     pub local_bases: BTreeMap<String, Vec<String>>,
     /// Receiver-shadow guard for plain external module calls (Python only).
     pub python_shadow: Option<super::engine_scope::PythonReceiverShadow>,
+    /// Python parameter and lambda-parameter shadowing of bare names
+    /// (Graphify 0.9.119, #5418).
+    pub python_param_shadow: super::engine_scope::PythonParamShadow,
+    pub python_lambda_shadow: super::engine_scope::PythonLambdaShadow,
     /// Python: module-level `name = Ctor(...)` instances and their checkers
     /// (Graphify 0.9.102).
     pub python_module_instances:
@@ -100,6 +104,21 @@ pub(crate) struct Engine<'a, 't> {
     /// Classes in the order their member field table was first opened, the
     /// order `member_field_tables` lists them (upstream dict order).
     pub field_order: Vec<String>,
+    /// Java static field types per class, in first-opened order
+    /// (`java_static_field_types`, Graphify 0.9.108, #5149).
+    pub java_static_fields: Vec<(String, Table)>,
+    /// Swift: method names under each type name in the file (Graphify
+    /// 0.9.109).
+    pub swift_methods_by_owner: Option<BTreeMap<String, BTreeSet<String>>>,
+    /// Kotlin: this file's types by label, `(owner, method name)` -> method
+    /// and how many callables share each name, built at the first member
+    /// call (Graphify 0.9.114).
+    #[allow(clippy::type_complexity)]
+    pub kotlin_tables: Option<(
+        BTreeMap<String, Vec<String>>,
+        BTreeMap<(String, String), String>,
+        BTreeMap<String, usize>,
+    )>,
     /// #4334: the id of the file's bare stem (`widget` for `pkg/widget.py`)
     /// and the stub a forward reference minted with it -> the same-named
     /// class's local id, settled after the walk.
@@ -677,6 +696,30 @@ impl<'a, 't> Engine<'a, 't> {
             }
             return;
         }
+        // Ruby `private def x` / `private_class_method def self.x` pass the
+        // definition as a call argument: still a member of the class body it
+        // sits in (Graphify 0.9.113).
+        if self.is("ruby")
+            && t == "call"
+            && parent.is_some()
+            && n.child_by_field_name("receiver").is_none()
+            && let Some(args) = n.child_by_field_name("arguments")
+            && children(args)
+                .iter()
+                .any(|c| self.config.function_types.contains(c.kind_name()))
+        {
+            for c in children(n) {
+                if c == args {
+                    for arg in children(args) {
+                        let keep = self.config.function_types.contains(arg.kind_name());
+                        self.walk(arg, if keep { parent } else { None });
+                    }
+                } else {
+                    self.walk(c, None);
+                }
+            }
+            return;
+        }
         for c in children(n) {
             self.walk(c, None);
         }
@@ -723,8 +766,20 @@ impl<'a, 't> Engine<'a, 't> {
         let mut id = make_id([parent.unwrap_or(&self.stem), &sanitized]);
         // C# overloads (0.9.95, #4584): `(plain id, signature, metadata)`.
         let mut overload = None;
+        // A C# explicit interface implementation's metadata (#5193).
+        let mut explicit_meta: Option<Value> = None;
         if self.is("python") {
             id = python_underscore_salted_nid(&id, &sanitized, &self.underscore);
+        } else if self.is("lua") && self.underscore.contains_key(&id) {
+            // `M._load` / `M.load`: the one public field keeps the plain id.
+            id = underscore_salted_nid_with(
+                &id,
+                &sanitized.replace(':', "."),
+                &self.underscore,
+                &['_'],
+                &[],
+                Some(lua_field_leaf),
+            );
         } else if self.is("c_sharp") && parent.is_some() {
             // `Put()` / `_Put()` are two C# methods (#4415).
             id = python_underscore_salted_nid(&id, &sanitized, &self.csharp_member_groups);
@@ -733,15 +788,34 @@ impl<'a, 't> Engine<'a, 't> {
                 // the first: the first declaration keeps the plain id, each
                 // other signature is salted like #3302/#4415.
                 let (signature, mut meta) = csharp_method_signature(n, self.source);
+                // `int IA.Get()` is reachable only through IA: never the same
+                // member as a public `Get()`, so it always takes a salted id
+                // keyed by its specifier, and is no one's overload peer
+                // (Graphify 0.9.109, #5193).
+                let explicit = children(n)
+                    .into_iter()
+                    .find(|c| c.kind_name() == "explicit_interface_specifier")
+                    .map(|c| self.text(c).split_whitespace().collect::<String>());
+                let key = format!("{}{signature}", explicit.as_deref().unwrap_or(""));
+                if let Some(spec) = &explicit {
+                    meta["explicit_interface"] = json!(csharp_explicit_interface_name(spec));
+                }
                 let group = self.csharp_overloads.entry(id.clone()).or_default();
                 let plain = id.clone();
-                if !group.is_empty() && !group.iter().any(|(sig, _, _)| *sig == signature) {
+                if explicit.is_some()
+                    || (!group.is_empty() && !group.iter().any(|(sig, _, _)| *sig == key))
+                {
                     use sha1::Digest;
-                    let salt = format!("{:x}", sha1::Sha1::digest(signature.as_bytes()));
+                    let salt = format!("{:x}", sha1::Sha1::digest(key.as_bytes()));
                     id = make_id([id.as_str(), &salt[..6]]);
                 }
                 meta["signature"] = json!(signature);
-                overload = Some((plain, signature, meta));
+                // An explicit implementation stays out of the group, so it
+                // cannot push a later ordinary method onto a salted id.
+                overload = (explicit.is_none()).then_some((plain, key, meta.clone()));
+                if explicit.is_some() {
+                    explicit_meta = Some(meta);
+                }
             }
         } else if self.js()
             && let Some(class) = parent
@@ -764,11 +838,48 @@ impl<'a, 't> Engine<'a, 't> {
             )
         {
             id = self.java_member_nid(class, n, &sanitized);
+            if n.kind_name() == "method_declaration" {
+                // Overloads shared one id and every later one vanished into
+                // the first (Graphify 0.9.112, #5251): as for C#, the first
+                // declaration keeps the plain id and each other signature is
+                // salted.
+                let (signature, mut meta) = java_method_signature(n, self.source);
+                let group = self.csharp_overloads.entry(id.clone()).or_default();
+                let plain = id.clone();
+                if !group.is_empty() && !group.iter().any(|(sig, _, _)| *sig == signature) {
+                    use sha1::Digest;
+                    let salt = format!("{:x}", sha1::Sha1::digest(signature.as_bytes()));
+                    id = make_id([id.as_str(), &salt[..6]]);
+                }
+                meta["signature"] = json!(signature);
+                overload = Some((plain, signature, meta));
+            }
         } else if self.is("kotlin")
             && let Some(class) = parent
             && n.kind_name() == "function_declaration"
         {
             id = self.kotlin_member_nid(class, n, &sanitized);
+        } else if self.is("ruby")
+            && let Some(class) = parent
+            && matches!(n.kind_name(), "method" | "singleton_method")
+        {
+            id = self.ruby_member_nid(class, n, &sanitized);
+        } else if self.is("swift")
+            && let Some(class) = parent
+            && matches!(
+                n.kind_name(),
+                "function_declaration" | "protocol_function_declaration"
+            )
+        {
+            id = self.swift_member_nid(class, n, &sanitized);
+        } else if self.is("scala")
+            && let Some(class) = parent
+            && matches!(
+                n.kind_name(),
+                "function_definition" | "function_declaration"
+            )
+        {
+            id = self.scala_member_nid(class, n, &sanitized);
         }
         if parent.is_none() {
             // A top-level function whose id is the file's (Graphify 0.9.98,
@@ -782,6 +893,9 @@ impl<'a, 't> Engine<'a, 't> {
         let mut meta = Value::Null;
         if let Some((_, _, overload_meta)) = &overload {
             meta = overload_meta.clone();
+        }
+        if let Some(explicit) = explicit_meta.take() {
+            meta = explicit;
         }
         if self.is("ruby") && parent.is_some() {
             let kind = if n.kind_name() == "singleton_method" {
@@ -1072,6 +1186,226 @@ impl<'a, 't> Engine<'a, 't> {
             &['_'],
         )
     }
+    /// `_ruby_member_nid` (Graphify 0.9.113): a Ruby method's id, salted
+    /// when a sibling collides. The methods of a class or module body (its
+    /// own `def`s and those of a `class << self` in it) are grouped by the
+    /// id their sanitized name gets; a unique public name keeps the plain
+    /// id, every other colliding name is salted. An instance and a singleton
+    /// method of one name are one name, not a collision.
+    pub fn ruby_member_nid(&mut self, class: &str, member: Node<'t>, name: &str) -> String {
+        let plain = make_id([class, name]);
+        let mut body = member.parent();
+        if let Some(b) = body
+            && let Some(sc) = b.parent().filter(|p| p.kind_name() == "singleton_class")
+        {
+            body = sc.parent();
+        }
+        let Some(body) = body else {
+            return plain;
+        };
+        let key = (class.to_string(), body.start_byte(), body.end_byte());
+        if !self.js_member_groups.contains_key(&key) {
+            let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut stack = children(body);
+            while let Some(c) = stack.pop() {
+                if c.kind_name() == "singleton_class" {
+                    if let Some(inner) = c.child_by_field_name("body") {
+                        stack.extend(children(inner));
+                    }
+                    continue;
+                }
+                if !matches!(c.kind_name(), "method" | "singleton_method") {
+                    continue;
+                }
+                let raw = c
+                    .child_by_field_name("name")
+                    .map(|n| self.text(n))
+                    .unwrap_or_default();
+                let text = self
+                    .config
+                    .sanitize_symbol_name_fn
+                    .as_ref()
+                    .map(|f| f(&raw))
+                    .unwrap_or(raw);
+                if !text.is_empty() && !crate::ids::normalize_id(&text).is_empty() {
+                    names
+                        .entry(make_id([class, text.as_str()]))
+                        .or_default()
+                        .insert(text);
+                }
+            }
+            names.retain(|_, names| names.len() >= 2);
+            self.js_member_groups.insert(key.clone(), names);
+        }
+        underscore_salted_nid(&plain, name, &self.js_member_groups[&key], &['_'])
+    }
+    /// `_scala_member_nid` (Graphify 0.9.113): a Scala method's id, salted
+    /// when a sibling collides (`_enter`/`enter`, getter `size` / setter
+    /// `size_=`, `forEach`/`foreach`). A class and its companion object share
+    /// an id, so the methods of the type's body and of its same-named
+    /// companions in one scope are grouped; the setter is the private one.
+    pub fn scala_member_nid(&mut self, class: &str, member: Node<'t>, name: &str) -> String {
+        const OWNERS: [&str; 5] = [
+            "class_definition",
+            "object_definition",
+            "trait_definition",
+            "enum_definition",
+            "given_definition",
+        ];
+        let plain = make_id([class, name]);
+        let owner = member.parent().and_then(|b| b.parent());
+        let Some(owner) = owner.filter(|o| OWNERS.contains(&o.kind_name())) else {
+            return plain;
+        };
+        let Some(scope) = owner.parent() else {
+            return plain;
+        };
+        let owner_name = owner
+            .child_by_field_name("name")
+            .map(|n| self.text(n))
+            .unwrap_or_default();
+        // The owner's name is part of the key: two types of one scope.
+        let key = (
+            format!("{class}\u{0}{owner_name}"),
+            scope.start_byte(),
+            scope.end_byte(),
+        );
+        if !self.js_member_groups.contains_key(&key) {
+            let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for decl in children(scope) {
+                if !OWNERS.contains(&decl.kind_name()) {
+                    continue;
+                }
+                if decl != owner
+                    && decl
+                        .child_by_field_name("name")
+                        .is_none_or(|n| self.text(n) != owner_name)
+                {
+                    continue;
+                }
+                for b in children(decl).into_iter().filter(|b| {
+                    matches!(
+                        b.kind_name(),
+                        "template_body" | "enum_body" | "with_template_body"
+                    )
+                }) {
+                    for c in children(b) {
+                        if !matches!(
+                            c.kind_name(),
+                            "function_definition" | "function_declaration"
+                        ) {
+                            continue;
+                        }
+                        let text = c
+                            .child_by_field_name("name")
+                            .map(|n| self.text(n))
+                            .unwrap_or_default();
+                        if !text.is_empty() && !crate::ids::normalize_id(&text).is_empty() {
+                            names
+                                .entry(make_id([class, text.as_str()]))
+                                .or_default()
+                                .insert(text);
+                        }
+                    }
+                }
+            }
+            names.retain(|_, names| names.len() >= 2);
+            self.js_member_groups.insert(key.clone(), names);
+        }
+        underscore_salted_nid_with(
+            &plain,
+            name,
+            &self.js_member_groups[&key],
+            &['_'],
+            &["_="],
+            None,
+        )
+    }
+    /// `_swift_member_nid` (Graphify 0.9.109): a Swift method's id, salted
+    /// when a sibling collides (`_flatMap`/`flatMap`, `run`/`Run`). A type
+    /// and its same-file extensions share an id, so the methods of all of
+    /// them are grouped by the id their names get.
+    pub fn swift_member_nid(&mut self, class: &str, member: Node<'t>, name: &str) -> String {
+        const DECLS: [&str; 2] = ["class_declaration", "protocol_declaration"];
+        let plain = make_id([class, name]);
+        let decl_name = |decl: Node<'_>, source: &[u8]| {
+            decl.child_by_field_name("name")
+                .or_else(|| {
+                    children(decl).into_iter().find(|c| {
+                        matches!(
+                            c.kind_name(),
+                            "simple_identifier" | "type_identifier" | "user_type"
+                        )
+                    })
+                })
+                .map(|n| read_text(n, source))
+                .unwrap_or_default()
+        };
+        let mut owner = member.parent();
+        while let Some(o) = owner.filter(|o| !DECLS.contains(&o.kind_name())) {
+            owner = o.parent();
+        }
+        let Some(owner) = owner else {
+            return plain;
+        };
+        let owner_name = decl_name(owner, self.source);
+        if self.swift_methods_by_owner.is_none() {
+            let mut root = owner;
+            while let Some(p) = root.parent() {
+                root = p;
+            }
+            let mut by_owner: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut stack = vec![(root, None::<Node<'_>>)];
+            while let Some((n, decl)) = stack.pop() {
+                if matches!(
+                    n.kind_name(),
+                    "function_declaration" | "protocol_function_declaration"
+                ) {
+                    let text = n
+                        .child_by_field_name("name")
+                        .or_else(|| first_child(n, &["simple_identifier"]))
+                        .map(|x| read_text(x, self.source))
+                        .unwrap_or_default();
+                    if let Some(decl) = decl
+                        && !text.is_empty()
+                        && !crate::ids::normalize_id(&text).is_empty()
+                    {
+                        by_owner
+                            .entry(decl_name(decl, self.source))
+                            .or_default()
+                            .insert(text);
+                    }
+                    continue;
+                }
+                let decl = if DECLS.contains(&n.kind_name()) {
+                    Some(n)
+                } else {
+                    decl
+                };
+                stack.extend(children(n).into_iter().map(|c| (c, decl)));
+            }
+            self.swift_methods_by_owner = Some(by_owner);
+        }
+        let key = (format!("{class}\u{0}swift\u{0}{owner_name}"), 0, 0);
+        if !self.js_member_groups.contains_key(&key) {
+            let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for text in self
+                .swift_methods_by_owner
+                .as_ref()
+                .and_then(|m| m.get(&owner_name))
+                .into_iter()
+                .flatten()
+            {
+                names
+                    .entry(make_id([class, text.as_str()]))
+                    .or_default()
+                    .insert(text.clone());
+            }
+            names.retain(|_, names| names.len() >= 2);
+            self.js_member_groups.insert(key.clone(), names);
+        }
+        underscore_salted_nid(&plain, name, &self.js_member_groups[&key], &['_'])
+    }
     pub fn nested(&mut self, n: Node<'t>, parent: &str) {
         for c in children(n) {
             let target = if self.is("python") && c.kind_name() == "decorated_definition" {
@@ -1281,10 +1615,15 @@ pub fn extract_generic(path: &Path, config: &LanguageConfig, source: Option<&[u8
         methods_by_owner: BTreeMap::new(),
         local_bases: BTreeMap::new(),
         python_shadow: None,
+        python_param_shadow: Default::default(),
+        python_lambda_shadow: Default::default(),
         python_module_instances: BTreeMap::new(),
         js_exported: None,
         js_receiver_bindings: Default::default(),
         field_order: vec![],
+        java_static_fields: vec![],
+        kotlin_tables: None,
+        swift_methods_by_owner: None,
         stem_id,
         stem_forward_refs: Table::new(),
         java_field_names: BTreeMap::new(),
@@ -1319,6 +1658,10 @@ pub fn extract_generic(path: &Path, config: &LanguageConfig, source: Option<&[u8
     }
     if e.is("python") {
         e.underscore = python_pre_scan_underscore_collisions(root, source, &stem);
+    }
+    // Lua table-field twins (Graphify 0.9.113) use the same map.
+    if e.is("lua") {
+        e.underscore = lua_pre_scan_field_collisions(root, source, &stem);
     }
     if e.js() {
         e.scan_external(root);

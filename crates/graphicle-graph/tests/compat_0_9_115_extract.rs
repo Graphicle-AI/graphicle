@@ -159,3 +159,183 @@ fn a_solution_project_on_another_machine_is_not_followed() {
         "{result}"
     );
 }
+
+/// Graphify 0.9.115: members of one impl type whose names fold to one id
+/// (`foo` / `_foo`, `e` / `E`) each get their own node, and each keeps its
+/// own calls.
+#[test]
+fn rust_colliding_impl_members_get_their_own_nodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("lib.rs");
+    std::fs::write(
+        &path,
+        "pub struct S;\nfn a() {}\nfn b() {}\nimpl S {\n    pub fn foo(&self) { a(); }\n    fn _foo(&self) { b(); }\n    const E: u8 = 1;\n    const e: u8 = 2;\n}\n",
+    )
+    .unwrap();
+    let r = graphicle::extractors::rust::extract_rust(&path);
+    let nodes = r["nodes"].as_array().unwrap();
+    let id = |label: &str| {
+        let found = nodes
+            .iter()
+            .filter(|n| n["label"] == label)
+            .map(|n| n["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(found.len(), 1, "{label}: {nodes:?}");
+        found[0].clone()
+    };
+    assert_ne!(id(".foo()"), id("._foo()"));
+    assert_ne!(id(".E"), id(".e"));
+    let calls = r["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["relation"] == "calls")
+        .map(|e| {
+            (
+                e["source"].as_str().unwrap().to_string(),
+                e["target"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(calls.contains(&(id(".foo()"), id("a()"))), "{calls:?}");
+    assert!(calls.contains(&(id("._foo()"), id("b()"))), "{calls:?}");
+}
+
+// --- C# `Audio.Instance.Click()` (Graphify 0.9.115, #5376) ----------------
+
+fn csharp(files: &[(&str, &str)]) -> serde_json::Value {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let paths = files
+        .iter()
+        .map(|(name, body)| {
+            let p = root.join(name);
+            std::fs::write(&p, body).unwrap();
+            p
+        })
+        .collect::<Vec<_>>();
+    graphicle::api::extract(
+        &paths,
+        &graphicle::api::ExtractOptions {
+            root: Some(root.clone()),
+            cache_root: Some(root.join("cache")),
+            parallel: false,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn find_id(r: &serde_json::Value, label: &str, id_contains: &str) -> String {
+    r["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["label"] == label && n["id"].as_str().unwrap().contains(id_contains))
+        .unwrap_or_else(|| panic!("{label} {id_contains}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn has_call(r: &serde_json::Value, a: &str, b: &str) -> bool {
+    r["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["relation"] == "calls" && e["source"] == a && e["target"] == b)
+}
+
+const AUDIO: &str = "public class Audio\n{\n    public static Audio Instance { get; private set; }\n    public void Click() { }\n}\n";
+const DECOY: &str = "public class Decoy\n{\n    public static Decoy Instance { get; private set; }\n    public void Click() { }\n}\n";
+
+#[test]
+fn csharp_static_property_receiver_resolves_in_every_form() {
+    for body in [
+        "Audio.Instance.Click();",
+        "Audio.Instance?.Click();",
+        "var a = Audio.Instance; a.Click();",
+    ] {
+        let menu = format!("public class Menu\n{{\n    \n    public void Run() {{ {body} }}\n}}\n");
+        let r = csharp(&[("Audio.cs", AUDIO), ("Decoy.cs", DECOY), ("Menu.cs", &menu)]);
+        let run = find_id(&r, ".Run()", "menu");
+        assert!(
+            has_call(&r, &run, &find_id(&r, ".Click()", "audio")),
+            "{body}"
+        );
+        assert!(
+            !has_call(&r, &run, &find_id(&r, ".Click()", "decoy")),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn csharp_static_property_receiver_uses_the_declared_property_type() {
+    let r = csharp(&[
+        (
+            "Audio.cs",
+            "public class Audio\n{\n    public static Other Instance { get; private set; }\n    public void Click() { }\n}\n",
+        ),
+        (
+            "Other.cs",
+            "public class Other\n{\n    public void Click() { }\n}\n",
+        ),
+        (
+            "Menu.cs",
+            "public class Menu\n{\n    \n    public void Run() { Audio.Instance.Click(); }\n}\n",
+        ),
+    ]);
+    let run = find_id(&r, ".Run()", "menu");
+    assert!(has_call(&r, &run, &find_id(&r, ".Click()", "other")));
+    assert!(!has_call(&r, &run, &find_id(&r, ".Click()", "audio")));
+}
+
+// --- PHP member calls through inherited and trait methods (#5362) ---------
+
+#[test]
+fn php_member_calls_reach_inherited_and_trait_methods() {
+    let r = csharp(&[
+        (
+            "Base.php",
+            "<?php\nclass Base {\n    public function save() {}\n    public function log() {}\n}\n",
+        ),
+        (
+            "Loud.php",
+            "<?php\ntrait Loud {\n    public function log() {}\n}\n",
+        ),
+        (
+            "Child.php",
+            "<?php\nclass Child extends Base {\n    use Loud;\n    public function run() {\n        $this->save();\n        self::log();\n    }\n}\n",
+        ),
+    ]);
+    let run = find_id(&r, ".run()", "child");
+    let base_save = find_id(&r, ".save()", "base");
+    assert!(has_call(&r, &run, &base_save), "inherited method");
+    // The used trait's `log` outranks the inherited one.
+    assert!(
+        has_call(&r, &run, &find_id(&r, ".log()", "loud")),
+        "trait method"
+    );
+    assert!(!has_call(&r, &run, &find_id(&r, ".log()", "base")));
+}
+
+#[test]
+fn php_repeat_call_sites_each_keep_an_edge() {
+    let r = csharp(&[(
+        "Svc.php",
+        "<?php\nclass Svc {\n    public function a() {}\n    public function b() {\n        $this->a();\n        $this->a();\n    }\n}\n",
+    )]);
+    let (b, a) = (find_id(&r, ".b()", "svc"), find_id(&r, ".a()", "svc"));
+    let lines = r["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e["relation"] == "calls" && e["source"] == b.as_str() && e["target"] == a.as_str()
+        })
+        .map(|e| e["source_location"].as_str().unwrap_or("").to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+}

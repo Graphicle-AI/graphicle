@@ -44,6 +44,15 @@ pub const EXTERNAL_STUB_RELATIONS: &[&str] = &["imports", "imports_from", "re_ex
 /// collapse, so the member stays reachable from its type. Directed graphs
 /// keep both, and same-direction `contains`/`method` vs `calls` is not ranked.
 pub const STRUCTURAL_MEMBER_RELATIONS: &[&str] = &["method", "contains"];
+/// `_MEMBER_USAGE_RELATIONS` (Graphify 0.9.114, #2391): what a member records
+/// back to its owner that loses to the membership edge.
+pub const MEMBER_USAGE_RELATIONS: &[&str] = &[
+    "calls",
+    "indirect_call",
+    "instantiates",
+    "uses_static_prop",
+    "references_constant",
+];
 #[derive(Default, Debug, Serialize)]
 pub struct Diagnostics {
     pub stdout: Vec<String>,
@@ -211,6 +220,15 @@ pub fn finalize_raw_graph_endpoints(data: &mut Value) -> usize {
     // Kept apart from norm_to_id and gated on language family, as the
     // clustered build does (Graphify 0.9.101, #4941).
     let alias_to_id: FxHashMap<String, String> = index;
+    // File nodes (labelled with their source file's name), which a call
+    // never reaches through the alias index (Graphify 0.9.114, #5253).
+    let node_is_file: std::collections::HashSet<String> = data["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| is_file_node(n.get("label"), n.get("source_file")))
+        .filter_map(|n| n.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
     let node_files: FxHashMap<String, Value> = data["nodes"]
         .as_array()
         .into_iter()
@@ -246,12 +264,21 @@ pub fn finalize_raw_graph_endpoints(data: &mut Value) -> usize {
                 continue;
             }
             let norm = ids::normalize_id(endpoint);
+            let std_include = primary == "target" && is_std_angle_include(object.get("metadata"));
+            let call = matches!(
+                object.get("relation").and_then(Value::as_str),
+                Some("calls" | "indirect_call")
+            );
             let canonical = norm_to_id.get(&norm).cloned().or_else(|| {
                 alias_to_id
                     .get(&norm)
+                    .filter(|_| !std_include)
                     .filter(|target| {
                         alias_lang_compatible(object.get("source_file"), node_files.get(*target))
                     })
+                    // A call never lands on a file node through the alias
+                    // index (Graphify 0.9.114, #5253).
+                    .filter(|target| !(call && node_is_file.contains(target.as_str())))
                     .cloned()
             });
             if let Some(canonical) = canonical {
@@ -343,6 +370,187 @@ pub fn finalize_raw_graph_endpoints(data: &mut Value) -> usize {
 /// file are both in a known, different language family. The alias index
 /// only guards two same-stem files of one language; a Dart `PunchType`
 /// reference must not bind to an unrelated `PunchType.java`.
+/// Whether a node is a file node: labelled with its source file's name.
+fn is_file_node(label: Option<&Value>, source_file: Option<&Value>) -> bool {
+    let Some(sf) = source_file
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    Path::new(sf)
+        .file_name()
+        .is_some_and(|name| label.and_then(Value::as_str) == Some(&*name.to_string_lossy()))
+}
+/// `_is_std_angle_include` (Graphify 0.9.112, #5218): an include edge
+/// written as `<name>` where `name` is a C/C++ standard header. Its bare-stem
+/// target stays an external stub instead of binding through the alias index
+/// to a same-named project header, as the Python stdlib guard does (#4261).
+pub fn is_std_angle_include(metadata: Option<&Value>) -> bool {
+    let Some(md) = metadata.and_then(Value::as_object) else {
+        return false;
+    };
+    if md.get("include_kind").and_then(Value::as_str) != Some("angle") {
+        return false;
+    }
+    md.get("raw_include")
+        .and_then(Value::as_str)
+        .is_some_and(|raw| C_STANDARD_INCLUDE_NAMES.contains(&raw.trim()))
+}
+/// C and C++ standard library header names as written in an angle include
+/// (`C_STANDARD_INCLUDE_NAMES`, Graphify 0.9.112).
+const C_STANDARD_INCLUDE_NAMES: &[&str] = &[
+    "assert.h",
+    "complex.h",
+    "ctype.h",
+    "errno.h",
+    "fenv.h",
+    "float.h",
+    "inttypes.h",
+    "iso646.h",
+    "limits.h",
+    "locale.h",
+    "math.h",
+    "setjmp.h",
+    "signal.h",
+    "stdalign.h",
+    "stdarg.h",
+    "stdatomic.h",
+    "stdbit.h",
+    "stdbool.h",
+    "stdckdint.h",
+    "stddef.h",
+    "stdint.h",
+    "stdio.h",
+    "stdlib.h",
+    "stdnoreturn.h",
+    "string.h",
+    "tgmath.h",
+    "threads.h",
+    "time.h",
+    "uchar.h",
+    "wchar.h",
+    "wctype.h",
+    "algorithm",
+    "any",
+    "array",
+    "atomic",
+    "barrier",
+    "bit",
+    "bitset",
+    "charconv",
+    "chrono",
+    "codecvt",
+    "compare",
+    "complex",
+    "concepts",
+    "condition_variable",
+    "coroutine",
+    "debugging",
+    "deque",
+    "exception",
+    "execution",
+    "expected",
+    "filesystem",
+    "flat_map",
+    "flat_set",
+    "format",
+    "forward_list",
+    "fstream",
+    "functional",
+    "future",
+    "generator",
+    "hazard_pointer",
+    "initializer_list",
+    "inplace_vector",
+    "iomanip",
+    "ios",
+    "iosfwd",
+    "iostream",
+    "istream",
+    "iterator",
+    "latch",
+    "limits",
+    "linalg",
+    "list",
+    "locale",
+    "map",
+    "mdspan",
+    "memory",
+    "memory_resource",
+    "mutex",
+    "new",
+    "numbers",
+    "numeric",
+    "optional",
+    "ostream",
+    "print",
+    "queue",
+    "random",
+    "ranges",
+    "ratio",
+    "rcu",
+    "regex",
+    "scoped_allocator",
+    "semaphore",
+    "set",
+    "shared_mutex",
+    "simd",
+    "source_location",
+    "span",
+    "spanstream",
+    "sstream",
+    "stack",
+    "stacktrace",
+    "stdexcept",
+    "stdfloat",
+    "stop_token",
+    "streambuf",
+    "string",
+    "string_view",
+    "strstream",
+    "syncstream",
+    "system_error",
+    "text_encoding",
+    "thread",
+    "tuple",
+    "type_traits",
+    "typeindex",
+    "typeinfo",
+    "unordered_map",
+    "unordered_set",
+    "utility",
+    "valarray",
+    "variant",
+    "vector",
+    "version",
+    "cassert",
+    "ccomplex",
+    "cctype",
+    "cerrno",
+    "cfenv",
+    "cfloat",
+    "cinttypes",
+    "ciso646",
+    "climits",
+    "clocale",
+    "cmath",
+    "csetjmp",
+    "csignal",
+    "cstdalign",
+    "cstdarg",
+    "cstdbool",
+    "cstddef",
+    "cstdint",
+    "cstdio",
+    "cstdlib",
+    "cstring",
+    "ctgmath",
+    "ctime",
+    "cuchar",
+    "cwchar",
+    "cwctype",
+];
 pub fn alias_lang_compatible(
     edge_source_file: Option<&Value>,
     alias_source_file: Option<&Value>,
@@ -594,6 +802,24 @@ fn family(extension: &str) -> Option<&'static str> {
         ".cs" => "cs",
         ".swift" => "swift",
         ".lua" => "lua",
+        // Every other extension extraction knows (Graphify 0.9.112,
+        // #5247): without a family the cross-language guard never fires.
+        ".vue" | ".svelte" | ".astro" | ".ejs" => "js",
+        ".kts" | ".gradle" => "jvm",
+        ".vb" | ".razor" | ".cshtml" | ".xaml" => "cs",
+        ".phtml" | ".php3" | ".php4" | ".php5" | ".php7" | ".phps" => "php",
+        ".luau" => "lua",
+        ".cbl" | ".cob" | ".cobol" | ".cpy" => "cobol",
+        ".r" => "r",
+        ".sol" => "solidity",
+        ".erl" | ".hrl" | ".escript" => "erlang",
+        ".zig" => "zig",
+        ".ex" | ".exs" => "elixir",
+        ".jl" => "julia",
+        ".dart" => "dart",
+        ".sql" => "sql",
+        ".sh" | ".bash" => "shell",
+        ".ps1" | ".psm1" | ".psd1" => "powershell",
         _ => return None,
     })
 }
@@ -843,15 +1069,26 @@ fn same_relation_is_weaker(
     };
     let old_rank = rank(old);
     let new_rank = rank(new);
-    old_rank > new_rank
-        || (old_rank == new_rank
-            && (old.get("source_location").is_some_and(truthy)
-                && !new.get("source_location").is_some_and(truthy)
-                || old
-                    .get("confidence_score")
-                    .and_then(Value::as_f64)
-                    .zip(new.get("confidence_score").and_then(Value::as_f64))
-                    .is_some_and(|(old, new)| old > new)))
+    if old_rank != new_rank {
+        return old_rank > new_rank;
+    }
+    // An AST edge keeps its pair against a semantic copy of the same
+    // relation (Graphify 0.9.114, #5334): otherwise a copy with a line won
+    // by arrival order and the next update of that document deleted the
+    // code fact.
+    let ast = |attributes: &dyn crate::record::Properties| {
+        attributes.get("_origin").and_then(Value::as_str) == Some("ast")
+    };
+    if ast(old) != ast(new) {
+        return ast(old);
+    }
+    old.get("source_location").is_some_and(truthy)
+        && !new.get("source_location").is_some_and(truthy)
+        || old
+            .get("confidence_score")
+            .and_then(Value::as_f64)
+            .zip(new.get("confidence_score").and_then(Value::as_f64))
+            .is_some_and(|(old, new)| old > new)
 }
 pub fn build_from_json(
     extraction: &mut Value,
@@ -1077,6 +1314,35 @@ fn build_core<R: Record, E: EdgeItem<Record = R>>(
             .map(Vec::as_slice)
             .unwrap_or(&[]),
     );
+    // The semantic twin keeps the structural metadata of the record it
+    // replaces, but its own id, label, location and tier (Graphify 0.9.112).
+    if !twins.is_empty()
+        && let Some(nodes) = extraction["nodes"].as_array_mut()
+    {
+        let bare = nodes
+            .iter()
+            .filter(|n| twins.contains_key(&python_compat::string(&n["id"])))
+            .map(|n| (python_compat::string(&n["id"]), n.clone()))
+            .collect::<BTreeMap<_, _>>();
+        for node in nodes.iter_mut() {
+            let id = python_compat::string(&node["id"]);
+            let Some(source) = twins
+                .iter()
+                .find(|(_, doc)| **doc == id)
+                .and_then(|(bare_id, _)| bare.get(bare_id))
+            else {
+                continue;
+            };
+            let (Some(target), Some(source)) = (node.as_object_mut(), source.as_object()) else {
+                continue;
+            };
+            for (key, value) in source {
+                if !["id", "label", "source_location", "_origin"].contains(&key.as_str()) {
+                    target.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+        }
+    }
     remap_extraction(extraction, edges, &twins, true);
     drop(profiled);
     let profiled = crate::profile::span("build.core.add_nodes");
@@ -1472,13 +1738,27 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
         }
         let mut u = graph.node_index(&src);
         let mut v = graph.node_index(&tgt);
-        for (endpoint, index) in [(&mut src, &mut u), (&mut tgt, &mut v)] {
+        let std_include = is_std_angle_include(attrs.get("metadata"));
+        let relation_text = attrs
+            .get("relation")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        for (endpoint, index, is_target) in [(&mut src, &mut u, false), (&mut tgt, &mut v, true)] {
             if index.is_none() {
                 let id = endpoint.as_str().ok_or("Expected string edge endpoint")?;
                 let norm = ids::normalize_id(id);
+                let call = matches!(relation_text.as_deref(), Some("calls" | "indirect_call"));
                 let new = norm_to_id.get(&norm).cloned().or_else(|| {
                     alias_to_id
                         .get(&norm)
+                        .filter(|_| !(is_target && std_include))
+                        .filter(|target| {
+                            !(call
+                                && graph.node_index(&json!(target)).is_some_and(|i| {
+                                    let a = &graph.nodes[i].attributes;
+                                    is_file_node(a.get("label"), a.get("source_file"))
+                                }))
+                        })
                         .filter(|target| {
                             alias_lang_compatible(
                                 attrs.get("source_file"),
@@ -1678,15 +1958,17 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
             let reverse = old.get("_src") == Some(&tgt) && old.get("_tgt") == Some(&src);
             // Different relations in opposite directions only share a pair
             // because the graph is undirected: a type's `method`/`contains`
-            // edge beats its member's `calls` edge back (0.9.83, #4256). If
-            // the call is stored first, the membership edge replaces it below.
+            // edge beats its member's usage edge back, a call or a static
+            // property or constant read (0.9.83, #4256; Graphify 0.9.114,
+            // #2391). Any other relation keeps last-write. If the usage edge
+            // is stored first, the membership edge replaces it below.
             if !directed
                 && reverse
                 && old
                     .get("relation")
                     .and_then(Value::as_str)
                     .is_some_and(|r| STRUCTURAL_MEMBER_RELATIONS.contains(&r))
-                && relation == "calls"
+                && MEMBER_USAGE_RELATIONS.contains(&relation)
             {
                 continue;
             }
@@ -2212,5 +2494,21 @@ mod tests {
                 &root,
             );
         }
+    }
+}
+#[cfg(test)]
+mod edge_family_tests {
+    /// Graphify 0.9.112 (#5247): every extension extraction gives a family
+    /// has one in the cross-language edge guard.
+    #[test]
+    fn edge_guard_covers_the_extract_languages() {
+        for ext in [
+            ".dart", ".vue", ".svelte", ".kts", ".vb", ".sql", ".sh", ".ps1", ".zig", ".ex", ".jl",
+            ".phtml", ".cbl", ".erl", ".sol", ".r",
+        ] {
+            assert!(super::family(ext).is_some(), "{ext}");
+        }
+        assert_eq!(super::family(".vue"), super::family(".ts"));
+        assert_eq!(super::family(".vb"), super::family(".cs"));
     }
 }

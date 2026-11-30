@@ -4,11 +4,11 @@
 use crate::{Result, graph::Graph, paths, security, serve_find, serve_search::*, serve_text::*};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{BufRead, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::Instant,
 };
 pub fn load_graph(path: &Path) -> Result<Graph> {
@@ -198,20 +198,38 @@ struct Entry {
 struct CacheState {
     entries: VecDeque<Entry>,
     pinned: BTreeMap<PathBuf, Entry>,
+    /// Paths (and whether pinned) whose context is being rebuilt outside
+    /// the lock: one build per path at a time (Graphify 0.9.120, #5177).
+    loading: BTreeSet<(PathBuf, bool)>,
+}
+/// Ends a build in [`CacheState::loading`] and wakes its waiters, also
+/// when the build panics.
+struct Landing<'a> {
+    cache: &'a GraphContextCache,
+    flight: &'a (PathBuf, bool),
+}
+impl Drop for Landing<'_> {
+    fn drop(&mut self) {
+        let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.loading.remove(self.flight);
+        self.cache.built.notify_all();
+    }
 }
 pub struct GraphContextCache {
     max: usize,
     state: Mutex<CacheState>,
+    /// Signalled whenever a build in `loading` ends.
+    built: Condvar,
 }
 impl GraphContextCache {
     pub fn new(max: usize) -> Self {
         Self {
             max: max.max(1),
             state: Mutex::new(CacheState::default()),
+            built: Condvar::new(),
         }
     }
-    pub fn load(&self, path: &Path, pinned: bool) -> Result<Arc<GraphContext>> {
-        let path = crate::extractors::resolution::resolved(path);
+    fn stamp(path: &Path) -> Result<ContextStamp> {
         let meta = path
             .metadata()
             .map_err(|e| format!("graph.json not found: {}: {e}", path.display()))?;
@@ -221,38 +239,84 @@ impl GraphContextCache {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        let key = ContextStamp {
+        Ok(ContextStamp {
             graph: meta.into(),
             learning,
-        };
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if pinned {
-            if let Some(e) = state.pinned.get(&path).filter(|e| e.key == key) {
-                return Ok(e.context.clone());
+        })
+    }
+    /// The context of `path`, rebuilt when graph.json or its learning
+    /// sidecar changed. The rebuild runs outside the lock, so it never
+    /// stalls a request for another graph; while one is in flight for this
+    /// path, a caller holding an older context gets that one back at once,
+    /// and a caller with none waits for the build instead of starting a
+    /// second one (Graphify 0.9.120, #5177).
+    pub fn load(&self, path: &Path, pinned: bool) -> Result<Arc<GraphContext>> {
+        let path = crate::extractors::resolution::resolved(path);
+        let flight = (path.clone(), pinned);
+        loop {
+            let key = Self::stamp(&path)?;
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let current = if pinned {
+                state
+                    .pinned
+                    .get(&path)
+                    .map(|e| (e.key == key, e.context.clone()))
+            } else if let Some(i) = state.entries.iter().position(|e| e.path == path)
+                && let Some(entry) = state.entries.remove(i)
+            {
+                let found = (entry.key == key, entry.context.clone());
+                state.entries.push_back(entry);
+                Some(found)
+            } else {
+                None
+            };
+            if let Some((true, context)) = current {
+                return Ok(context);
             }
-        } else if let Some(i) = state.entries.iter().position(|e| e.path == path)
-            && let Some(entry) = state.entries.remove(i)
-            && entry.key == key
-        {
-            let context = entry.context.clone();
-            state.entries.push_back(entry);
+            if state.loading.contains(&flight) {
+                if let Some((_, stale)) = current {
+                    return Ok(stale);
+                }
+                let state = self
+                    .built
+                    .wait_while(state, |s| s.loading.contains(&flight))
+                    .unwrap_or_else(|e| e.into_inner());
+                drop(state);
+                // The build waited on may be for an older write, or may have
+                // failed: look again.
+                continue;
+            }
+            state.loading.insert(flight.clone());
+            drop(state);
+            let landing = Landing {
+                cache: self,
+                flight: &flight,
+            };
+            // A failed build ends the flight through `landing`; a good one
+            // is stored before the flight ends, so the callers it wakes find
+            // it rather than start a build of their own.
+            let context = Arc::new(load_context(&path)?);
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = Entry {
+                path: path.clone(),
+                key,
+                context: context.clone(),
+            };
+            if pinned {
+                state.pinned.insert(path, entry);
+            } else {
+                state.entries.retain(|e| e.path != path);
+                state.entries.push_back(entry);
+                while state.entries.len() > self.max {
+                    state.entries.pop_front();
+                }
+            }
+            state.loading.remove(&flight);
+            self.built.notify_all();
+            drop(state);
+            std::mem::forget(landing);
             return Ok(context);
         }
-        let context = Arc::new(load_context(&path)?);
-        let entry = Entry {
-            path: path.clone(),
-            key,
-            context: context.clone(),
-        };
-        if pinned {
-            state.pinned.insert(path, entry);
-        } else {
-            state.entries.push_back(entry);
-            while state.entries.len() > self.max {
-                state.entries.pop_front();
-            }
-        }
-        Ok(context)
     }
     pub fn cached_paths(&self) -> Vec<PathBuf> {
         self.state
@@ -401,6 +465,38 @@ pub fn call_graph_tool(
                 .flatten()
                 .map(string)
                 .collect::<Vec<_>>();
+            // Explicit start nodes, as `query --seed` (Graphify 0.9.120, #5254).
+            let seeds = match &args["seeds"] {
+                Value::Null => None,
+                Value::String(s) => Some(vec![s.clone()]),
+                Value::Array(items) => Some(
+                    items
+                        .iter()
+                        .map(|s| s.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                        .unwrap_or_default(),
+                ),
+                _ => Some(vec![]),
+            };
+            if seeds
+                .as_ref()
+                .is_some_and(|s| s.is_empty() || s.iter().any(|x| x.trim().is_empty()))
+                && !matches!(&args["seeds"], Value::Array(a) if a.is_empty())
+            {
+                return Ok(
+                    "error: seeds must be a list of non-empty strings (node id, label or file path)"
+                        .into(),
+                );
+            }
+            let seeds = seeds.filter(|s| !s.is_empty());
+            // `demote_docs` false for a docs-first corpus (Graphify 0.9.106,
+            // #5084).
+            let demote_docs = match &args["demote_docs"] {
+                Value::Bool(b) => *b,
+                Value::String(s) => !matches!(s.to_lowercase().as_str(), "false" | "0" | "no"),
+                _ => true,
+            };
+            let root = path.map(crate::cli_commands::graph_root_for);
             let start = Instant::now();
             let output = query_text(
                 g,
@@ -412,14 +508,55 @@ pub fn call_graph_tool(
                     budget,
                     filters: &filters,
                     path: path.and_then(Path::to_str),
-                    seeds: None,
-                    seed_root: None,
+                    seeds: seeds.as_deref(),
+                    seed_root: seeds.as_ref().and(root.as_deref()),
+                    demote_docs,
                 },
             )?;
             crate::querylog::log_query(
                 &json!({"kind":"mcp_query","question":q,"corpus":path,"result":output,"duration_ms":start.elapsed().as_secs_f64()*1000.0,"extra":{"mode":mode,"depth":depth,"token_budget":budget}}),
             );
             Ok(output)
+        }
+        // Reverse traversal over MCP, as `affected` (Graphify 0.9.120, #5254).
+        "affected" => {
+            let Some(target) = args["target"].as_str().filter(|t| !t.trim().is_empty()) else {
+                return Ok("Provide a target (node id, label or file path).".into());
+            };
+            let depth = match &args["depth"] {
+                Value::Null => 2,
+                Value::Number(n) => match n.as_i64() {
+                    Some(d) => d,
+                    None => return Ok("error: depth must be an integer".into()),
+                },
+                Value::String(s) => match s.trim().parse::<i64>() {
+                    Ok(d) => d,
+                    Err(_) => return Ok("error: depth must be an integer".into()),
+                },
+                _ => return Ok("error: depth must be an integer".into()),
+            }
+            .clamp(1, 6);
+            let relations = match &args["relations"] {
+                Value::Null => None,
+                Value::String(s) => Some(vec![s.clone()]),
+                Value::Array(items) => match items
+                    .iter()
+                    .map(|r| r.as_str().map(str::to_string))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    Some(r) => Some(r),
+                    None => return Ok("error: relations must be a list of strings".into()),
+                },
+                _ => return Ok("error: relations must be a list of strings".into()),
+            };
+            let relations = relations.filter(|r| !r.is_empty()).unwrap_or_else(|| {
+                crate::affected::DEFAULT_AFFECTED_RELATIONS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            });
+            let root = path.map(crate::cli_commands::graph_root_for);
+            crate::affected::format_affected(g, target, &relations, depth, root.as_deref())
         }
         "get_node" => {
             // The query keeps its case: an exact spelling settles a tie

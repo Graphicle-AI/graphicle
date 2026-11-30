@@ -1897,10 +1897,15 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             gitignore,
         ),
     };
+    // A clustered build whose report is missing goes on past every
+    // unchanged gate to restore it (Graphify 0.9.118, #4740).
+    let report_missing = !o.no_cluster && !out.join("GRAPH_REPORT.md").exists();
+    // A tree that cannot be recorded says so first.
     let pending = match (&state, o.force) {
+        (Err(changed), _) => Err(*changed),
+        (_, _) if report_missing => Err("GRAPH_REPORT.md is missing"),
         (Ok(state), false) => crate::watch_gate::before_scan(out, &watch_root, state),
         (Ok(_), true) => Err("--force"),
-        (Err(changed), _) => Err(*changed),
     };
     // The baseline an incremental `update` checks, noted after any rebuild
     // that stamps the manifest, an incremental one included.
@@ -2194,8 +2199,18 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             .map(|p| crate::detect_ignore::absolute_lexical(p))
             .collect::<BTreeSet<_>>();
         let mut wanted = vec![];
+        // An ignore-file change can bring in sources the prior graph never
+        // had (Graphify 0.9.115, #5329).
+        let mut ignore_rules_changed = false;
         for raw in changed {
             let cs = changed_candidates(raw, &resolved(Path::new(".")), &watch_root);
+            if cs.iter().any(|p| {
+                p.starts_with(&watch_root)
+                    && p.file_name()
+                        .is_some_and(|n| n == ".graphicleignore" || n == ".gitignore")
+            }) {
+                ignore_rules_changed = true;
+            }
             if let Some(p) = cs.iter().find(|p| present(p) && code_set.contains(*p)) {
                 if !wanted.contains(p) && !semantic_docs.contains(p) {
                     wanted.push(p.clone());
@@ -2216,8 +2231,19 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                 }
             }
         }
-        let wanted = crate::extractors::terraform::refresh_terraform_paths(&wanted, &code, changed);
-        if wanted.is_empty() && deleted.is_empty() {
+        let mut wanted =
+            crate::extractors::terraform::refresh_terraform_paths(&wanted, &code, changed);
+        // Cached extraction still avoids reparsing unchanged files.
+        if ignore_rules_changed {
+            wanted = code
+                .iter()
+                .map(|p| crate::detect_ignore::absolute_lexical(p))
+                .filter(|p| !semantic_docs.contains(p))
+                .collect();
+        }
+        // With an existing graph an empty batch can still have stale sources
+        // (a rename to an unsupported suffix), so only a first build skips.
+        if wanted.is_empty() && deleted.is_empty() && !graph_path.exists() {
             result.success = true;
             result
                 .messages
@@ -2603,8 +2629,10 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
     timer.mark("build");
     // The digest is made from the graph's records one at a time, not from its
     // node-link document (`graph_topology_digest`).
-    let topology_unchanged =
-        graph_path.exists() && !legacy_layout && stored.topology == graph_topology_digest(&graph);
+    let topology_unchanged = graph_path.exists()
+        && !legacy_layout
+        && !report_missing
+        && stored.topology == graph_topology_digest(&graph);
     timer.mark("topology_compare");
     if topology_unchanged {
         stamp_manifest(out, &detected, &watch_root, &failed)?;
@@ -2736,13 +2764,24 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
     // snapshot and the HTML load the new graph.
     crate::par::trim();
     let old_report = fs::read_to_string(out.join("GRAPH_REPORT.md")).unwrap_or_default();
-    let unchanged = graph_path.exists()
-        && !legacy_layout
-        && stored.full == candidate.full_digest()
-        && report_for_compare(&old_report) == report_for_compare(&report);
+    let same_graph =
+        graph_path.exists() && !legacy_layout && stored.full == candidate.full_digest();
+    // A matching graph is kept when the report matches too, or when the
+    // report is missing and is restored beside it (Graphify 0.9.118).
+    let report_missing = !out.join("GRAPH_REPORT.md").exists();
+    let unchanged = same_graph
+        && (report_missing || report_for_compare(&old_report) == report_for_compare(&report));
     timer.mark("final_compare");
     if unchanged {
         drop(tmp);
+        if report_missing {
+            paths::write_text_atomic(&out.join("GRAPH_REPORT.md"), &report)
+                .map_err(crate::Error::from)?;
+            result
+                .messages
+                .push(format!("GRAPH_REPORT.md restored in {}", out.display()));
+            reconcile_stored_html(out, &graph_path, &mut result.messages);
+        }
     } else {
         let mut refusal = vec![];
         if !candidate.check_shrink(

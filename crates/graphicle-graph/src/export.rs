@@ -295,13 +295,8 @@ pub fn dedup_node_filenames(
     let mut used = BTreeSet::new();
     let mut out = vec![];
     for n in &graph.nodes {
-        let label = n
-            .attributes
-            .get("label")
-            .unwrap_or(&n.id)
-            .as_str()
-            .ok_or("Node label must be a string")?;
-        let base = safe(label);
+        let label = crate::python_compat::string(label_or_id(n.attributes.get("label"), &n.id));
+        let base = safe(&label);
         let mut candidate = base.clone();
         let mut i = 1;
         while used.contains(&candidate.to_lowercase()) {
@@ -1164,12 +1159,7 @@ pub fn to_cypher(graph: &Graph, output: &Path) -> Result<()> {
     ];
     for n in &graph.nodes {
         let id = n.id.as_str().ok_or("Cypher node ID must be a string")?;
-        let label = n
-            .attributes
-            .get("label")
-            .unwrap_or(&n.id)
-            .as_str()
-            .ok_or("Cypher label must be a string")?;
+        let label = &crate::python_compat::string(label_or_id(n.attributes.get("label"), &n.id));
         let ftype = n
             .attributes
             .get("file_type")
@@ -1214,7 +1204,9 @@ pub fn to_cypher(graph: &Graph, output: &Path) -> Result<()> {
             .ok_or("Cypher node ID must be a string")?;
         lines.push(format!("MATCH (a {{id: '{}'}}), (b {{id: '{}'}}) MERGE (a)-[:{rel} {{confidence: '{}'}}]->(b);",cypher_escape(u),cypher_escape(v),cypher_escape(conf)));
     }
-    fs::write(output, lines.join("\n")).map_err(crate::Error::from)
+    // Written atomically, folders made first and ending in a newline
+    // (Graphify 0.9.120).
+    paths::write_text_atomic(output, &(lines.join("\n") + "\n")).map_err(crate::Error::from)
 }
 
 #[cfg(all(test, unix))]
@@ -1587,4 +1579,10 @@ mod document_tests {
             }
         }
     }
+}
+
+/// `data.get("label") or node_id` (Graphify 0.9.120): a null, empty or
+/// non-truthy label falls back to the node id in every exporter.
+pub fn label_or_id<'a>(label: Option<&'a Value>, id: &'a Value) -> &'a Value {
+    label.filter(|l| crate::build::truthy(l)).unwrap_or(id)
 }

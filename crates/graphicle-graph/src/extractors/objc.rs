@@ -371,6 +371,66 @@ struct Extractor<'source, 'tree> {
     all_methods: BTreeSet<String>,
     siblings: HashMap<String, HashSet<String>>,
     calls: HashSet<(String, String)>,
+    /// Each container's method names by the id they fold to (Graphify
+    /// 0.9.118).
+    method_groups: std::collections::BTreeMap<String, BTreeSet<String>>,
+}
+/// `_scan_method_groups` (Graphify 0.9.118): every `@interface`,
+/// `@implementation` and `@protocol`'s method names grouped by the id each
+/// folds to within its container, so `-setup` / `-_setup` of one class
+/// collide and those of two classes do not.
+fn scan_method_groups(
+    node: Node<'_>,
+    source: &[u8],
+    stem: &str,
+    container: Option<&str>,
+    out: &mut std::collections::BTreeMap<String, BTreeSet<String>>,
+) {
+    let first_name = || {
+        children(node)
+            .find(|c| c.kind() == "identifier")
+            .map(|c| read(c, source))
+            .filter(|s| !s.is_empty())
+    };
+    let own;
+    let mut container = container;
+    match node.kind() {
+        "class_interface" | "class_implementation" => {
+            if let Some(name) = first_name() {
+                let base = if is_category(node) {
+                    category_base_stem(stem)
+                } else {
+                    stem.to_string()
+                };
+                own = make_id([base.as_str(), name.as_str()]);
+                container = Some(&own);
+            }
+        }
+        "protocol_declaration" => {
+            if let Some(name) = first_name() {
+                own = make_id([stem, name.as_str()]);
+                container = Some(&own);
+            }
+        }
+        "method_declaration" | "method_definition" => {
+            if let Some(container) = container {
+                let name = children(node)
+                    .filter(|c| c.kind() == "identifier")
+                    .map(|c| read(c, source))
+                    .collect::<String>();
+                if !name.is_empty() {
+                    out.entry(make_id([container, name.as_str()]))
+                        .or_default()
+                        .insert(name);
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+    for child in children(node) {
+        scan_method_groups(child, source, stem, container, out);
+    }
 }
 impl<'tree> Extractor<'_, 'tree> {
     fn node(&mut self, id: &str, label: &str, line: usize) {
@@ -675,7 +735,14 @@ impl<'tree> Extractor<'_, 'tree> {
                     .map(|n| read(n, self.source))
                     .collect::<String>();
                 if !name.is_empty() {
-                    let id = make_id([container.as_str(), name.as_str()]);
+                    // `-setup` / `-_setup` of one container are two methods
+                    // (Graphify 0.9.118).
+                    let id = super::engine_types::underscore_salted_nid(
+                        &make_id([container.as_str(), name.as_str()]),
+                        &name,
+                        &self.method_groups,
+                        &['_'],
+                    );
                     self.marked(&id, &format!("{prefix}{name}"), line, CALLABLE);
                     self.edge(&container, &id, "method", line, None);
                     if node.kind() == "method_definition" {
@@ -929,7 +996,16 @@ pub fn extract_objc(path: &Path) -> Result<Value> {
         all_methods: BTreeSet::new(),
         siblings: HashMap::new(),
         calls: HashSet::new(),
+        method_groups: Default::default(),
     };
+    scan_method_groups(
+        tree.root_node(),
+        &source,
+        &ex.stem.clone(),
+        None,
+        &mut ex.method_groups,
+    );
+    ex.method_groups.retain(|_, names| names.len() >= 2);
     ex.node(&file, &name, 1);
     let macro_enums = macro_enum_members(tree.root_node(), &source, &mut parser);
     ex.walk(tree.root_node(), None)?;

@@ -102,7 +102,7 @@ struct PruneState {
     set: BTreeMap<String, String>,
     absolute: BTreeMap<String, String>,
     matched: BTreeSet<String>,
-    /// `abs_identity` of each source string under `root`: resolving it walks
+    /// `prune_identity` of each source string under `root`: resolving it walks
     /// the filesystem, and every node and edge of a merge is looked up.
     identities: std::cell::RefCell<HashMap<String, Option<String>>>,
 }
@@ -132,10 +132,6 @@ impl PruneState {
         if let Some(hit) = self.set.get(sf) {
             return Ok(Some(hit.clone()));
         }
-        let norm = norm_path(sf, self.root.as_deref());
-        if let Some(hit) = self.set.get(&norm) {
-            return Ok(Some(hit.clone()));
-        }
         if self.absolute.is_empty() {
             return Ok(None);
         }
@@ -143,7 +139,7 @@ impl PruneState {
         let identity = match known {
             Some(identity) => identity,
             None => {
-                let identity = abs_identity(&json!(sf), self.root.as_deref())?;
+                let identity = prune_identity(&json!(sf), self.root.as_deref())?;
                 self.identities
                     .borrow_mut()
                     .insert(sf.to_owned(), identity.clone());

@@ -58,7 +58,17 @@ use std::{
 /// resolved to; 7 invalidated records whose source paths leaked a walked
 /// directory alias when the extraction root was canonicalized (6 added
 /// receiver shadows).
-pub const AST_CACHE_SCHEMA: i64 = 12;
+///
+/// 13 carries the extraction changes ported from Graphify 0.9.106 to
+/// 0.9.120 in Graphicle 0.1.21: JS namespace-import facts, Java static
+/// fields, overload ids and arity metadata, Lombok getters, C angle-include
+/// spellings, Rust impl-member and Ruby/Lua/Scala/Elixir/Objective-C twin
+/// ids, PL/SQL package members and T-SQL writes, Kotlin receiver types,
+/// Python sys.path entries and parameter and local-import shadowing, C#
+/// static-member chains and contextual names, VB.NET multi-line strings,
+/// COBOL `GO TO`, Go receiver and package-type fixes, and the Python
+/// syntax facts the import-guided pass keeps.
+pub const AST_CACHE_SCHEMA: i64 = 13;
 /// Where an AST entry lists the `target_file` stamps that named an existing
 /// file when it was written; a hit whose target is gone is a miss (#4185).
 pub const CACHED_TARGETS_KEY: &str = "_cached_target_files";

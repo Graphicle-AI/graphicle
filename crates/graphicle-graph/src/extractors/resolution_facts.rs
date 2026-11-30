@@ -96,7 +96,7 @@ fn parse(
 /// own bytes (`None` for Vue, whose non-script parts are masked first).
 pub fn js_parse_tag(path: &Path) -> Option<&'static str> {
     Some(match effective_suffix(path).as_str() {
-        ".vue" => return None,
+        ".vue" | ".svelte" => return None,
         ".tsx" => "tsx",
         ".ts" | ".mts" | ".cts" => "typescript",
         _ => "javascript",
@@ -176,17 +176,25 @@ pub fn parse_js_tree(path: &Path) -> Option<parse_cache::Tree> {
     let suffix = effective_suffix(path);
     let ext = suffix.strip_prefix('.').unwrap_or("");
     let (mut source, mut vue_lang) = (None, None);
-    if ext == "vue" {
+    if ext == "vue" || ext == "svelte" {
         // `_read_source_text(path, warn=False)` (0.9.78); the other grammars
-        // parse through the run cache, which decodes the same way.
-        let (s, l) = js::vue_mask_non_script(&super::base::read_source_text(path, false).ok()?);
+        // parse through the run cache, which decodes the same way. A Svelte
+        // component's markup is blanked too, so its imports reach their
+        // declarations (Graphify 0.9.118, #5399).
+        let text = super::base::read_source_text(path, false).ok()?;
+        let (s, l) = if ext == "vue" {
+            js::vue_mask_non_script(&text)
+        } else {
+            crate::extract_languages::svelte_mask_non_script(&text)
+        };
         source = Some(s.into_bytes());
         vue_lang = l;
     }
+    let component = ext == "vue" || ext == "svelte";
     let (tag, lang) = if ext == "tsx" {
         ("tsx", tree_sitter_typescript::LANGUAGE_TSX.into())
     } else if ["ts", "mts", "cts"].contains(&ext)
-        || (ext == "vue" && !matches!(vue_lang.as_deref(), Some("js" | "jsx")))
+        || (component && !matches!(vue_lang.as_deref(), Some("js" | "jsx")))
     {
         (
             "typescript",
@@ -207,10 +215,19 @@ pub fn module_specifier(n: Node<'_>, s: &[u8]) -> Option<String> {
     n.child_by_field_name("source")
         .or_else(|| {
             if n.kind_name() == "export_statement" {
-                None
-            } else {
-                first_child(n, &["string"])
+                return None;
             }
+            // TS `import x = require("./m")`: the string sits inside
+            // import_require_clause, the first of the two a child is.
+            for c in children(n) {
+                if c.kind_name() == "string" {
+                    return Some(c);
+                }
+                if c.kind_name() == "import_require_clause" {
+                    return first_child(c, &["string"]);
+                }
+            }
+            None
         })
         .map(|n| {
             read_text(n, s)
@@ -782,12 +799,15 @@ fn js_declarations_imports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: 
                     continue;
                 };
                 let target = f.target(target);
-                f.imports.push(JsImport {
-                    local_name: local.into(),
-                    imported_name: "default".into(),
-                    target,
-                    line,
-                });
+                // Also a namespace import, for member calls (0.9.106, #5114).
+                for imported in ["*", "default"] {
+                    f.imports.push(JsImport {
+                        local_name: local.as_str().into(),
+                        imported_name: imported.into(),
+                        target,
+                        line,
+                    });
+                }
             }
             continue;
         }
@@ -807,7 +827,12 @@ fn js_declarations_imports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: 
                 .map(|name| read_text(name, s))
                 .filter(|name| !name.is_empty())
                 .collect::<Vec<_>>();
-            if specifiers.is_empty() && default.is_none() && required.is_empty() {
+            let namespace = namespace_import_name(n, s);
+            if specifiers.is_empty()
+                && default.is_none()
+                && required.is_empty()
+                && namespace.is_none()
+            {
                 continue;
             }
             let target = f.target(target);
@@ -827,13 +852,23 @@ fn js_declarations_imports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: 
                     line,
                 });
             }
-            for name in required {
+            if let Some(name) = namespace {
                 f.imports.push(JsImport {
                     local_name: name.into(),
-                    imported_name: "default".into(),
+                    imported_name: "*".into(),
                     target,
                     line,
                 });
+            }
+            for name in required {
+                for imported in ["*", "default"] {
+                    f.imports.push(JsImport {
+                        local_name: name.as_str().into(),
+                        imported_name: imported.into(),
+                        target,
+                        line,
+                    });
+                }
             }
         }
     }
@@ -871,6 +906,27 @@ fn require_call_and_specifier<'t>(value: Option<Node<'t>>, s: &[u8]) -> Option<(
                 .to_string()
         })?;
     (!raw.is_empty()).then_some((node, raw))
+}
+/// `_js_namespace_import_name` (Graphify 0.9.106, #5114): the local
+/// binding `Foo` of `import * as Foo from './x'`.
+fn namespace_import_name(n: Node<'_>, s: &[u8]) -> Option<String> {
+    for child in children(n) {
+        let namespace = match child.kind_name() {
+            "import_clause" => children(child)
+                .into_iter()
+                .find(|c| c.kind_name() == "namespace_import"),
+            "namespace_import" => Some(child),
+            _ => None,
+        };
+        if let Some(namespace) = namespace
+            && let Some(name) = children(namespace)
+                .into_iter()
+                .find(|c| c.kind_name() == "identifier")
+        {
+            return Some(read_text(name, s)).filter(|n| !n.is_empty());
+        }
+    }
+    None
 }
 /// `_js_cjs_require_bindings`: the local name of a whole-module
 /// `const X = require('./m')` declarator (not `require('./m').y` or a
@@ -943,6 +999,15 @@ fn cjs_export_facts(n: Node<'_>, s: &[u8], line: i64, f: &mut JsFileFacts) {
             for prop in children(right) {
                 if prop.kind_name() == "shorthand_property_identifier" {
                     let name = read_text(prop, s);
+                    if !name.is_empty() {
+                        export(name.clone(), name);
+                    }
+                } else if prop.kind_name() == "method_definition" {
+                    // `module.exports = { f() {} }` (0.9.106, #5114).
+                    let name = prop
+                        .child_by_field_name("name")
+                        .map(|n| read_text(n, s))
+                        .unwrap_or_default();
                     if !name.is_empty() {
                         export(name.clone(), name);
                     }
@@ -1283,6 +1348,7 @@ fn append_js_facts(files: Vec<JsFileFacts>, f: &mut SymbolResolutionFacts) {
             i.imported_name.into(),
             i.line,
         )
+        .scoped(i.scope_id.map(str::to_string))
     }));
     f.aliases.extend(facts.aliases().map(|a| {
         SymbolAliasFact::new(
@@ -1342,6 +1408,8 @@ pub(crate) struct ImportRef<'a> {
     pub(crate) target_path: &'a Path,
     pub(crate) imported_name: &'a str,
     pub(crate) line: i64,
+    /// The function a Python import is local to; `None` at module level.
+    pub(crate) scope_id: Option<&'a str>,
 }
 /// A lexical alias as a resolution pass reads it.
 pub(crate) struct AliasRef<'a> {
@@ -1442,6 +1510,7 @@ impl PassFacts {
                 target_path: &f.targets[i.target as usize],
                 imported_name: &i.imported_name,
                 line: i.line,
+                scope_id: None,
             })
         });
         js.chain(self.rest.imports.iter().map(|i| ImportRef {
@@ -1450,6 +1519,7 @@ impl PassFacts {
             target_path: &i.target_path,
             imported_name: &i.imported_name,
             line: i.line,
+            scope_id: i.scope_id.as_deref(),
         }))
     }
     pub(crate) fn aliases(&self) -> impl Iterator<Item = AliasRef<'_>> {
@@ -1830,7 +1900,7 @@ struct StoredPythonSyntax {
     calls: Vec<(String, String, i64)>,
     visit: super::resolution_types::PythonVisitFacts,
 }
-const STORED_PYTHON_SYNTAX_FORMAT: u32 = 1;
+const STORED_PYTHON_SYNTAX_FORMAT: u32 = 2;
 impl PythonSyntax {
     /// The bytes the AST cache keeps for these facts, recorded for `path`.
     pub fn encode(&self, path: &Path) -> Option<Vec<u8>> {
@@ -1944,7 +2014,7 @@ pub fn collect_python(
             path,
             Box::new(visit),
         );
-        for (level, module, line, names) in imports {
+        for (level, module, line, names, scope) in imports {
             if level == 0 && ambiguous.contains(&make_id([module.as_str()])) {
                 continue;
             }
@@ -1985,13 +2055,16 @@ pub fn collect_python(
                     }
                 }
                 if let Some(t) = &target {
-                    part.imports.push(SymbolImportFact::new(
-                        path.clone(),
-                        local.clone(),
-                        t.clone(),
-                        imported.clone(),
-                        line,
-                    ));
+                    part.imports.push(
+                        SymbolImportFact::new(
+                            path.clone(),
+                            local.clone(),
+                            t.clone(),
+                            imported.clone(),
+                            line,
+                        )
+                        .scoped(scope.clone()),
+                    );
                     if path.file_stem().is_some_and(|n| n == "__init__") {
                         part.exports.push(SymbolExportFact::reexport(
                             path.clone(),

@@ -392,6 +392,11 @@ fn rewire_unique_stub_edges_with(
     }
     let empty = vec![];
     let mut map = FxHashMap::default();
+    // Every crate's `use crate::x::X` names the same bare stub id, but each
+    // stub resolves within its own file's crate: a Rust edge takes its own
+    // file's answer, `None` when that file's stub found no unique match or
+    // two of its stubs disagree (Graphify 0.9.112, #5240).
+    let mut file_map: FxHashMap<(String, String), Option<String>> = FxHashMap::default();
     for n in stubs {
         let id = s(n, "id");
         if id.is_empty() {
@@ -447,11 +452,24 @@ fn rewire_unique_stub_edges_with(
                 }
             }
         }
+        let mut resolved = None;
         if candidates.len() == 1 {
             let target = s(candidates[0], "id");
             if !target.is_empty() && target != id {
-                map.insert(id.to_string(), target.to_string());
+                resolved = Some(target.to_string());
             }
+        }
+        let origin = s(n, "origin_file");
+        if origin.ends_with(".rs") {
+            let key = (id.to_string(), origin.to_string());
+            let kept = match file_map.get(&key) {
+                Some(old) if *old != resolved => None,
+                _ => resolved.clone(),
+            };
+            file_map.insert(key, kept);
+        }
+        if let Some(target) = resolved {
+            map.insert(id.to_string(), target);
         }
     }
     // SQL (Graphify 0.9.94, #4653): a table no file defines is one table however
@@ -534,7 +552,17 @@ fn rewire_unique_stub_edges_with(
             && ["inherits", "implements", "references", "imports"].contains(&s(e, "relation"));
         for endpoint in ["source", "target"] {
             let old = s(e, endpoint);
-            let Some(new) = map.get(old) else { continue };
+            let own = if endpoint == "target" && !file_map.is_empty() {
+                file_map.get(&(old.to_string(), sf.clone()))
+            } else {
+                None
+            };
+            let Some(new) = (match own {
+                Some(answer) => answer.as_ref(),
+                None => map.get(old),
+            }) else {
+                continue;
+            };
             let target = by_id.get(new.as_str());
             if scoped && target.is_some_and(|n| is_cs_file(&n["source_file"])) {
                 continue;
@@ -935,7 +963,8 @@ pub fn resolve_c_include_edges(edges: &mut [Value], nodes: &[&Value], root: Opti
             continue;
         }
         let md = &e["metadata"];
-        if !md.is_object() || md["include_kind"] != "quoted" {
+        let angle = md["include_kind"] == "angle";
+        if !md.is_object() || (md["include_kind"] != "quoted" && !angle) {
             continue;
         }
         let Some(raw) = md["raw_include"].as_str().filter(|r| !r.is_empty()) else {
@@ -943,6 +972,11 @@ pub fn resolve_c_include_edges(edges: &mut [Value], nodes: &[&Value], root: Opti
         };
         let wanted = raw.replace('\\', "/");
         let wanted = wanted.trim_matches(crate::dedup_strings::whitespace);
+        // An angle include without a directory (`<functional>`,
+        // `<config.h>`) names no path to match (Graphify 0.9.112, #5218).
+        if angle && !wanted.contains('/') {
+            continue;
+        }
         if wanted.is_empty()
             || wanted.starts_with("./")
             || wanted.starts_with("../")
@@ -1009,6 +1043,117 @@ pub fn resolve_c_include_edges(edges: &mut [Value], nodes: &[&Value], root: Opti
             e["target"] = winner["id"].clone();
             if let Some(m) = e.as_object_mut() {
                 m.shift_remove("target_file");
+            }
+        }
+    }
+}
+/// `_repoint_python_sys_path_imports` (Graphify 0.9.114, #5253): a plain
+/// import in a file that adds a directory to `sys.path` (`sys.path.insert(0,
+/// '../../bin')`) reaches the module file in that directory, so a member
+/// call through it (`b.f()`) binds to the function, not to the file node.
+/// Each entry is tried from the file's directory up to the root, then from
+/// the root; only a unique hit repoints.
+pub fn repoint_python_sys_path_imports<P: crate::extract::per_file::PerFile>(
+    per: &[P],
+    nodes: &[Value],
+    edges: &mut [Value],
+    root: &Path,
+) {
+    if !per
+        .iter()
+        .any(|r| crate::build::truthy(r.at("_python_sys_path_entries")))
+    {
+        return;
+    }
+    let ids = nodes.iter().map(|n| s(n, "id")).collect::<FxHashSet<_>>();
+    let root_path = resolved(root);
+    let absolute = |sf: &str| {
+        let p = Path::new(sf);
+        resolved(&if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root_path.join(p)
+        })
+    };
+    let mut file_nodes: FxHashMap<PathBuf, &str> = FxHashMap::default();
+    for n in nodes {
+        let sf = s(n, "source_file");
+        if sf.is_empty()
+            || ![".py", ".pyi"].contains(&effective_suffix(Path::new(sf)).to_lowercase().as_str())
+            || Path::new(sf)
+                .file_name()
+                .is_none_or(|f| s(n, "label") != f.to_string_lossy())
+        {
+            continue;
+        }
+        file_nodes.insert(absolute(sf), s(n, "id"));
+    }
+    for r in per {
+        let Some(entries) = r.at("_python_sys_path_entries").as_array() else {
+            continue;
+        };
+        let Some(sf) = r
+            .nodes()
+            .into_iter()
+            .flatten()
+            .map(|n| crate::resolver_registry::rs(n, "source_file"))
+            .find(|f| !f.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let file_dir = absolute(&sf)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let mut dirs: Vec<PathBuf> = vec![];
+        for entry in entries.iter().filter_map(Value::as_str) {
+            let mut current = file_dir.clone();
+            loop {
+                let candidate = resolved(&current.join(entry));
+                if crate::inputs::is_dir(&candidate) && !dirs.contains(&candidate) {
+                    dirs.push(candidate);
+                }
+                if current == root_path {
+                    break;
+                }
+                match current.parent() {
+                    Some(parent) if parent != current => current = parent.to_path_buf(),
+                    _ => break,
+                }
+            }
+            let candidate = resolved(&root_path.join(entry));
+            if crate::inputs::is_dir(&candidate) && !dirs.contains(&candidate) {
+                dirs.push(candidate);
+            }
+        }
+        if dirs.is_empty() {
+            continue;
+        }
+        for e in edges.iter_mut() {
+            if !matches!(s(e, "relation"), "imports" | "imports_from") || s(e, "source_file") != sf
+            {
+                continue;
+            }
+            let target = s(e, "target");
+            if ids.contains(target) || is_python_stdlib_module(target) {
+                continue;
+            }
+            let mut hits = BTreeSet::new();
+            for dir in &dirs {
+                let hit = [
+                    dir.join(format!("{target}.py")),
+                    dir.join(format!("{target}.pyi")),
+                    dir.join(target).join("__init__.py"),
+                ]
+                .iter()
+                .find_map(|c| file_nodes.get(c).copied());
+                if let Some(hit) = hit.filter(|h| *h != s(e, "source")) {
+                    hits.insert(hit.to_string());
+                }
+            }
+            if hits.len() == 1 {
+                e["target"] = json!(hits.into_iter().next().unwrap());
             }
         }
     }

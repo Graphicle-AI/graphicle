@@ -553,6 +553,38 @@ pub fn abs_identity(value: &Value, root: Option<&Path>) -> Result<Option<String>
         &fsutil::resolve_missing(&path).unwrap_or(path),
     )))
 }
+/// `_prune_identity`: a prune entry's path with only the scan root
+/// resolved. A symlinked root is another spelling of the same corpus, but a
+/// symlink inside it is its own corpus entry, so excluding it must not prune
+/// its target (Graphify 0.9.120, #5273). Ancestors are resolved through the
+/// guarded resolver, never the entry itself.
+pub fn prune_identity(value: &Value, root: Option<&Path>) -> Result<Option<String>> {
+    if !truthy(value) {
+        return Ok(None);
+    }
+    let q = value
+        .as_str()
+        .ok_or("Expected source_file string")?
+        .replace('\\', "/");
+    let mut path = PathBuf::from(&q);
+    if let Some(root) = root {
+        let base = fsutil::resolve_missing(root).unwrap_or_else(|_| root.to_path_buf());
+        if !paths::is_absolute_any_platform(Some(&q)) {
+            path = base.join(&path);
+        } else if let Ok(suffix) = path.strip_prefix(&base) {
+            path = base.join(suffix);
+        } else {
+            let found = path.ancestors().skip(1).find_map(|parent| {
+                let resolved = fsutil::resolve_missing(parent).ok()?;
+                (resolved == base).then(|| path.strip_prefix(parent).ok().map(|s| base.join(s)))?
+            });
+            if let Some(found) = found {
+                path = found;
+            }
+        }
+    }
+    Ok(Some(paths::normpath(&fsutil::path_string(&path))))
+}
 pub fn shortest_unique_suffix(source: &str, sources: &BTreeSet<String>) -> String {
     let normalized = source.replace('\\', "/");
     let parts: Vec<_> = normalized.split('/').filter(|s| !s.is_empty()).collect();
@@ -718,17 +750,13 @@ pub fn build_prune_sets(
             continue;
         }
         set.entry(p.clone()).or_insert_with(|| p.clone());
-        let norm = norm_path(p, root);
-        if !norm.is_empty() {
-            set.entry(norm).or_insert_with(|| p.clone());
-        }
-        if let Some(a) = abs_identity(&json!(p), root)? {
+        if let Some(a) = prune_identity(&json!(p), root)? {
             abs.entry(a).or_insert_with(|| p.clone());
         }
     }
     for s in new_sources {
         set.remove(s);
-        if let Some(a) = abs_identity(&json!(s), root)? {
+        if let Some(a) = prune_identity(&json!(s), root)? {
             abs.remove(&a);
         }
     }
@@ -971,10 +999,18 @@ pub fn doc_twin_remap(nodes: &[Value]) -> BTreeMap<String, String> {
         let Some(bare) = by_id.get(bare_id) else {
             continue;
         };
+        // The bare record must be a page or file node; an AST record or a
+        // heading at the `_doc` id is never a semantic twin (Graphify
+        // 0.9.112, 66a6e8df).
         if truthy(&node["source_file"])
             && bare["source_file"] == node["source_file"]
             && node["file_type"] == "document"
             && bare["file_type"] == "document"
+            && node["node_kind"] != "heading"
+            && node["_origin"] != "ast"
+            && bare["node_kind"] != "heading"
+            && (bare["node_kind"] == "page"
+                || crate::build_labels::is_file_node_label(&bare["label"], &node["source_file"]))
         {
             remap.insert(bare_id.into(), nid.clone());
         }
@@ -1092,6 +1128,18 @@ pub fn tier_replacement_sources(
             set.insert(norm);
         }
     };
+    // A failed source keeps its last good records: failure metadata
+    // overrides dispatch provenance (Graphify 0.9.109, #5189).
+    let failed = chunks
+        .iter()
+        .flat_map(|c| c["failed_sources"].as_array().into_iter().flatten())
+        .filter(|v| truthy(v))
+        .flat_map(|v| {
+            let s = python_compat::string(v);
+            [norm_path(&s, root), s]
+        })
+        .filter(|s| !s.is_empty())
+        .collect::<BTreeSet<_>>();
     for sf in explicit {
         add(&mut ast, sf);
     }
@@ -1108,6 +1156,9 @@ pub fn tier_replacement_sources(
                 add(&mut semantic, python_compat::string(&n["source_file"]));
             }
         }
+    }
+    if !failed.is_empty() {
+        ast.retain(|s| !failed.contains(s) && !failed.contains(&norm_path(s, root)));
     }
     (ast, semantic)
 }

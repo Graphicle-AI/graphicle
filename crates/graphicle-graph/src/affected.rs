@@ -295,18 +295,108 @@ fn overridden_members(
     let mut found = vec![];
     for owner in owners {
         for base in supertypes(graph, &owner, cache) {
+            let mut same_name = vec![];
             for (_, member, edge) in out_edges_of(graph, &base) {
                 let id = string(&graph.nodes[member].id);
                 if text(&edge.attributes, "relation") == "method"
                     && id != node
                     && same_label(graph.nodes[member].attributes.get("label"), label)
                 {
-                    found.push(id);
+                    same_name.push((member, id));
                 }
             }
+            found.extend(overload_compatible(graph, index, same_name));
         }
     }
     found
+}
+const JAVA_PRIMITIVES: [&str; 8] = [
+    "boolean", "byte", "char", "short", "int", "long", "float", "double",
+];
+/// `_java_params`: a recorded erased signature as its parameter list, `T...`
+/// as `T[]` (a variadic parameter is an array one).
+fn java_params(signature: Option<&Value>) -> Option<Vec<String>> {
+    let signature = signature?.as_str()?;
+    Some(if signature.is_empty() {
+        vec![]
+    } else {
+        signature
+            .split(',')
+            .map(|p| p.replace("...", "[]"))
+            .collect()
+    })
+}
+/// `_may_be_same_param`: false only when two erased parameter types can
+/// never be one type (a primitive against anything else, or arrays of two
+/// different primitives); two reference types may still match (`save(T)`
+/// overridden by `save(String)`).
+fn may_be_same_param(mine: &str, theirs: &str) -> bool {
+    if mine == theirs {
+        return true;
+    }
+    if JAVA_PRIMITIVES.contains(&mine) || JAVA_PRIMITIVES.contains(&theirs) {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (mine.strip_suffix("[]"), theirs.strip_suffix("[]"))
+        && (JAVA_PRIMITIVES.contains(&a) || JAVA_PRIMITIVES.contains(&b))
+    {
+        return a == b;
+    }
+    true
+}
+/// `_overload_compatible` (Graphify 0.9.112, #5251): the same-named members
+/// of one supertype that `node` can override. An override has the same
+/// declared parameter count and, in Java, parameter types that can be the
+/// same; a node without a recorded arity keeps the label-only match.
+fn overload_compatible(graph: &Graph, node: usize, members: Vec<(usize, String)>) -> Vec<String> {
+    let attrs = &graph.nodes[node].attributes;
+    let null = Value::Null;
+    let meta = attrs.get("metadata").unwrap_or(&null);
+    let Some(arity) = meta.get("arity").and_then(Value::as_i64) else {
+        return members.into_iter().map(|(_, id)| id).collect();
+    };
+    // C# generics take primitive type arguments, so there the count alone
+    // decides.
+    let is_java = attrs
+        .get("source_file")
+        .and_then(Value::as_str)
+        .is_some_and(|f| f.ends_with(".java"));
+    let mine = if is_java {
+        java_params(meta.get("signature"))
+    } else {
+        None
+    };
+    let mut compatible = vec![];
+    for (member, id) in members {
+        let other = graph.nodes[member]
+            .attributes
+            .get("metadata")
+            .unwrap_or(&null);
+        let other_arity = other.get("arity").filter(|a| !a.is_null());
+        let Some(other_arity) = other_arity else {
+            compatible.push(id);
+            continue;
+        };
+        if other_arity.as_i64() != Some(arity) {
+            continue;
+        }
+        let theirs = if is_java {
+            java_params(other.get("signature"))
+        } else {
+            None
+        };
+        if let (Some(mine), Some(theirs)) = (&mine, &theirs)
+            && mine.len() == theirs.len()
+            && !mine
+                .iter()
+                .zip(theirs)
+                .all(|(a, b)| may_be_same_param(a, b))
+        {
+            continue;
+        }
+        compatible.push(id);
+    }
+    compatible
 }
 pub fn affected_nodes(
     graph: &Graph,

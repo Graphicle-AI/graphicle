@@ -815,6 +815,16 @@ pub fn js_direct_lexical_names(n: Node<'_>, source: &[u8]) -> BTreeSet<String> {
             .into_iter()
             .filter(|c| c.kind_name() == "variable_declarator")
         {
+            // A whole-module `const m = require('./m')` is the import itself,
+            // not a rebinding of it (Graphify 0.9.106, #5114).
+            if declarator
+                .child_by_field_name("value")
+                .filter(|v| v.kind_name() == "call_expression")
+                .and_then(|v| v.child_by_field_name("function"))
+                .is_some_and(|f| f.kind_name() == "identifier" && read_text(f, source) == "require")
+            {
+                continue;
+            }
             if let Some(name) = declarator.child_by_field_name("name") {
                 js_collect_pattern_idents(name, source, &mut out)
             }
@@ -1429,6 +1439,40 @@ pub enum CsharpBinding {
     /// empty for an unqualified call), method and type arguments; the
     /// variable is typed cross-file from M's declared return type.
     Call(String, String, Vec<Option<String>>),
+    /// `var a = T.P` (Graphify 0.9.115, #5376): receiver and member; the
+    /// variable is typed cross-file from P's declared type.
+    Member(String, String),
+}
+/// `_csharp_deferred_member` (Graphify 0.9.115, #5376): the deferred binding
+/// of `var x = T.P`, for a plain `identifier.identifier` access only.
+pub fn csharp_deferred_member(access: Node<'_>, source: &[u8]) -> Option<CsharpBinding> {
+    let inner = access
+        .child_by_field_name("expression")
+        .filter(|i| i.kind_name() == "identifier")?;
+    let name = access
+        .child_by_field_name("name")
+        .filter(|n| n.kind_name() == "identifier")?;
+    Some(CsharpBinding::Member(
+        read_text(inner, source),
+        read_text(name, source),
+    ))
+}
+/// `_csharp_receiver_is_declared` (Graphify 0.9.115): whether `name` is a
+/// local, parameter, field or property at `call_byte`, typed or not.
+pub fn csharp_receiver_is_declared(
+    table: Option<&CsharpReceiverTable>,
+    name: &str,
+    call_byte: i64,
+) -> bool {
+    let Some((bindings, base)) = table else {
+        return false;
+    };
+    base.contains_key(name)
+        || bindings
+            .get(name)
+            .into_iter()
+            .flatten()
+            .any(|(start, end, _)| *start as i64 <= call_byte && call_byte < *end as i64)
 }
 /// `_csharp_deferred_call` (0.9.87, #4266): the deferred binding of
 /// `var x = R.M<A>(...)`, or None for any other call shape.
@@ -1610,6 +1654,11 @@ pub fn csharp_method_receiver_types(
                                     ),
                                     "invocation_expression" => {
                                         Some(csharp_deferred_call(g, source))
+                                    }
+                                    // `var a = T.P`, typed cross-file from P's
+                                    // declared type (0.9.115, #5376).
+                                    "member_access_expression" => {
+                                        Some(csharp_deferred_member(g, source))
                                     }
                                     _ => None,
                                 })
@@ -2892,4 +2941,148 @@ fn python_import_names(node: Node<'_>, source: &[u8]) -> Option<Vec<String>> {
         }
     }
     Some(names)
+}
+
+/// `_python_param_shadow_checker` (Graphify 0.9.119, #5418): whether a name
+/// at a call reads a parameter of an enclosing function, own or captured.
+/// A function's parameters are visible only from its body; a nested
+/// `def`/`class`, an import or `global` in a nearer scope rebinds the name
+/// and stops the walk; a class body is visible only to code directly in it.
+#[derive(Default)]
+pub struct PythonParamShadow {
+    scopes: BTreeMap<usize, (BTreeSet<String>, BTreeSet<String>)>,
+}
+impl PythonParamShadow {
+    fn rebound_names(body: Node<'_>, source: &[u8]) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        let mut pending = named(body);
+        while let Some(node) = pending.pop() {
+            match node.kind_name() {
+                "function_definition" | "class_definition" => {
+                    if let Some(name) = node.child_by_field_name("name") {
+                        names.insert(read_text(name, source));
+                    }
+                }
+                "global_statement" => {
+                    names.extend(named(node).into_iter().map(|c| read_text(c, source)));
+                }
+                kind @ ("import_statement" | "import_from_statement") => {
+                    let mut cursor = node.walk();
+                    for item in node.children_by_field_name("name", &mut cursor) {
+                        let alias = item.child_by_field_name("alias");
+                        let text = read_text(alias.unwrap_or(item), source);
+                        names.insert(if kind == "import_statement" {
+                            text.split('.').next().unwrap_or("").to_string()
+                        } else {
+                            text
+                        });
+                    }
+                }
+                "lambda" => {}
+                _ => pending.extend(named(node)),
+            }
+        }
+        names
+    }
+    pub fn is_shadowed(&mut self, call: Node<'_>, name: &str, source: &[u8]) -> bool {
+        let mut node = call;
+        let mut nearest = true;
+        while let Some(parent) = node.parent() {
+            if matches!(
+                parent.kind_name(),
+                "function_definition" | "class_definition"
+            ) && parent.child_by_field_name("body") == Some(node)
+            {
+                let is_function = parent.kind_name() == "function_definition";
+                if is_function || nearest {
+                    let (params, rebound) = self.scopes.entry(parent.id()).or_insert_with(|| {
+                        (
+                            super::engine_types::python_param_names(
+                                parent.child_by_field_name("parameters"),
+                                source,
+                            ),
+                            Self::rebound_names(node, source),
+                        )
+                    });
+                    if rebound.contains(name) {
+                        return false;
+                    }
+                    if is_function && params.contains(name) {
+                        return true;
+                    }
+                }
+                nearest = false;
+            }
+            node = parent;
+        }
+        false
+    }
+}
+/// `_python_lambda_param_shadows` (Graphify 0.9.119): whether `name` at
+/// `node` reads a parameter of an enclosing lambda (its body only: defaults
+/// cannot see the lambda's own parameters), compared by NFKC with private
+/// name mangling.
+#[derive(Default)]
+pub struct PythonLambdaShadow {
+    bindings: BTreeMap<usize, (String, BTreeSet<String>)>,
+}
+impl PythonLambdaShadow {
+    fn private_prefix(mut node: Node<'_>, source: &[u8]) -> String {
+        use unicode_normalization::UnicodeNormalization;
+        while let Some(parent) = node.parent() {
+            if parent.kind_name() == "class_definition"
+                && parent.child_by_field_name("body") == Some(node)
+            {
+                let Some(class_name) = parent.child_by_field_name("name") else {
+                    return String::new();
+                };
+                let name = read_text(class_name, source).nfkc().collect::<String>();
+                let name = name.trim_start_matches('_');
+                return if name.is_empty() {
+                    String::new()
+                } else {
+                    format!("_{name}")
+                };
+            }
+            node = parent;
+        }
+        String::new()
+    }
+    fn binding_name(name: &str, prefix: &str) -> String {
+        use unicode_normalization::UnicodeNormalization;
+        let name = name.nfkc().collect::<String>();
+        if name.starts_with("__") && !name.ends_with("__") {
+            format!("{prefix}{name}")
+        } else {
+            name
+        }
+    }
+    pub fn shadows(&mut self, mut node: Node<'_>, name: &str, source: &[u8]) -> bool {
+        while let Some(parent) = node.parent() {
+            if matches!(
+                parent.kind_name(),
+                "function_definition" | "class_definition" | "module"
+            ) {
+                break;
+            }
+            if parent.kind_name() == "lambda" && parent.child_by_field_name("body") == Some(node) {
+                let (prefix, params) = self.bindings.entry(parent.id()).or_insert_with(|| {
+                    let prefix = Self::private_prefix(parent, source);
+                    let params = super::engine_types::python_param_names(
+                        parent.child_by_field_name("parameters"),
+                        source,
+                    )
+                    .iter()
+                    .map(|p| Self::binding_name(p, &prefix))
+                    .collect();
+                    (prefix, params)
+                });
+                if params.contains(&Self::binding_name(name, prefix)) {
+                    return true;
+                }
+            }
+            node = parent;
+        }
+        false
+    }
 }

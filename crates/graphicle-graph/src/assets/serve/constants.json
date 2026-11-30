@@ -181,10 +181,54 @@
           "project_path": {
             "type": "string",
             "description": "Absolute path to a project directory containing .graphicle/graph.json. Optional — defaults to the graph this server was started with."
+          },
+          "demote_docs": {
+            "type": "boolean",
+            "default": true,
+            "description": "Rank source code above docs/config (default). Set false for a docs-first corpus so documents are not soft-demoted."
+          },
+          "seeds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional explicit start nodes (node id, unique label, or file path), like `graphicle query --seed`. Skips keyword matching; a value that does not resolve to exactly one node is reported, never guessed."
           }
         },
         "required": [
           "question"
+        ]
+      }
+    },
+    {
+      "name": "affected",
+      "description": "Reverse traversal: list the nodes that would be impacted by changing a node (callers, importers, referencing files). Like `graphicle affected`.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "description": "Node id, unique label, or file path"
+          },
+          "depth": {
+            "type": "integer",
+            "default": 2,
+            "description": "Reverse traversal depth"
+          },
+          "relations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional relation filter; defaults to the same set as the CLI"
+          },
+          "project_path": {
+            "type": "string",
+            "description": "Absolute path to a project directory containing .graphicle/graph.json. Optional — defaults to the graph this server was started with."
+          }
+        },
+        "required": [
+          "target"
         ]
       }
     },
