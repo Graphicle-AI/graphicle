@@ -1913,7 +1913,10 @@ mod tests {
             !stored.contains("acquisition") && !stored.contains("confidential"),
             "{stored}"
         );
-        assert_eq!(patched[0]["metadata"]["files_touched"], json!(["src/lib.rs"]));
+        assert_eq!(
+            patched[0]["metadata"]["files_touched"],
+            json!(["src/lib.rs"])
+        );
         let claude = [
             json!({"type":"user","sessionId":"s-1","message":{"role":"user","content":"Read it"}}),
             json!({"type":"assistant","sessionId":"s-1","message":{"role":"assistant",
