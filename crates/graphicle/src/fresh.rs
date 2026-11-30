@@ -2382,11 +2382,7 @@ mod tests {
         let dot_git = wt.join(".git");
         let gitdir = main.join(".git/worktrees/wt");
         assert!(gitdir.is_dir());
-        std::fs::write(
-            &dot_git,
-            format!("gitdir: {}\n", share(&gitdir).display()),
-        )
-        .unwrap();
+        std::fs::write(&dot_git, format!("gitdir: {}\n", share(&gitdir).display())).unwrap();
         // Looked at as a scan of that share looks, whatever other tests
         // scan meanwhile.
         let _scan = graphicle::extractors::markdown::enter_scan_root(Some(&share(&tmp)));

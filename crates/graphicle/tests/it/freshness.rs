@@ -1077,7 +1077,11 @@ fn a_project_folder_now_leading_to_another_machine_is_refused() {
     )
     .unwrap();
     let error = fresh::check(&store, &session, &project).unwrap_err();
-    assert!(error.message.contains("another machine"), "{}", error.message);
+    assert!(
+        error.message.contains("another machine"),
+        "{}",
+        error.message
+    );
     let outcome = fresh::ensure(
         &store,
         &session,
@@ -1091,7 +1095,11 @@ fn a_project_folder_now_leading_to_another_machine_is_refused() {
     assert_eq!(report["status"], "stale", "{report:#}");
     assert_eq!(report["reason"], "error", "{report:#}");
     let quiet = fresh::sync_quiet(&store, &session, &root, None, true, false).unwrap_err();
-    assert!(quiet.message.contains("another machine"), "{}", quiet.message);
+    assert!(
+        quiet.message.contains("another machine"),
+        "{}",
+        quiet.message
+    );
 }
 
 /// Windows: wait until `folder` can be renamed, which it cannot while it is

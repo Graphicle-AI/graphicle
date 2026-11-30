@@ -38,7 +38,7 @@ impl EncodingWarnings {
         }
         if raw.starts_with(b"\xff\xfe") || raw.starts_with(b"\xfe\xff") {
             let le = raw.starts_with(b"\xff\xfe");
-            if raw.len() % 2 == 0 {
+            if raw.len().is_multiple_of(2) {
                 let units = raw[2..]
                     .chunks_exact(2)
                     .map(|b| {
@@ -743,9 +743,7 @@ fn config_paths_are_local(
         bases.iter().all(|base| {
             both_forms(&base.join(&path))
                 .iter()
-                .all(|form| {
-                    !fsutil::leaves_share(home, form) && !fsutil::link_points_remote(form)
-                })
+                .all(|form| !fsutil::leaves_share(home, form) && !fsutil::link_points_remote(form))
         })
     })
 }
@@ -1166,10 +1164,7 @@ fn load_ignore_file_for(
     let mut patterns = vec![];
     // git's user-wide excludes rank below info/exclude: first of all,
     // anchored at the VCS root like info/exclude (0.9.86, #4335).
-    if let Some(global) = gitignore
-        .then(|| global_excludes(&ceiling, user))
-        .flatten()
-    {
+    if let Some(global) = gitignore.then(|| global_excludes(&ceiling, user)).flatten() {
         let text = if global.users {
             warnings.read_chosen(&global.path)?
         } else {
@@ -2530,7 +2525,10 @@ mod tests {
         // A config value naming a place on the share.
         let plain = tmp.join("plain");
         bare_git_folder(&plain.join(".git"));
-        let on_share = format!("[core]\n\texcludesFile = {}\n", share(&tmp.join("x")).display());
+        let on_share = format!(
+            "[core]\n\texcludesFile = {}\n",
+            share(&tmp.join("x")).display()
+        );
         fs::write(plain.join(".git/config"), &on_share).unwrap();
         assert!(git_dir_is_local(&share(&plain)));
         assert!(!git_dir_is_local(&plain));
@@ -2628,7 +2626,11 @@ mod tests {
         configure(&excludes.display().to_string());
         let found = global_excludes(&chosen, &user).unwrap();
         assert!(found.users);
-        assert!(git(&["config", "core.excludesFile", &excludes.display().to_string()]));
+        assert!(git(&[
+            "config",
+            "core.excludesFile",
+            &excludes.display().to_string()
+        ]));
         assert!(git_dir_is_local(&chosen));
         assert!(global_excludes(&chosen, &user).is_none());
     }
