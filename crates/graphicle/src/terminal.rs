@@ -2469,7 +2469,12 @@ pub fn detect_models_with(
     let on_path = var("PATH").is_some_and(|path| {
         std::env::split_paths(&path)
             .filter(|folder| folder.is_absolute())
-            .any(|folder| runnable(&folder.join("ollama")))
+            // With each `PATHEXT` extension on Windows (`ollama.exe`).
+            .any(|folder| {
+                crate::platform::program_names("ollama")
+                    .iter()
+                    .any(|name| runnable(&folder.join(name)))
+            })
     });
     let reason = if set("OLLAMA_HOST") {
         Some("OLLAMA_HOST is set".to_string())
@@ -6054,6 +6059,28 @@ args = ["-y", "thing"]
                     .unwrap();
             config.validate().unwrap();
         }
+    }
+
+    /// 0.1.21 review (r2): `ollama` on `PATH` is found by the program's own
+    /// name there (`ollama.exe` on Windows).
+    #[test]
+    fn ollama_on_path_is_found_by_its_program_name() {
+        let bin = tempfile::tempdir().unwrap();
+        let names = crate::platform::program_names("ollama");
+        let program = bin.path().join(names[0].as_str());
+        std::fs::write(&program, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = bin.path().as_os_str().to_os_string();
+        let on_path = detect_models_with(
+            &|name: &str| (name == "PATH").then(|| path.clone()),
+            Some(Path::new("/nonexistent")),
+        );
+        assert_eq!(on_path.len(), 1, "{on_path:?}");
+        assert_eq!(on_path[0].provider, "ollama");
     }
 
     #[test]
