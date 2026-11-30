@@ -1403,7 +1403,13 @@ impl ExtractionCache {
         let is_file = |p: &Path| local_file(p, &home);
         let recover = |f: &str| -> Result<(PathBuf, PathBuf)> {
             let mut path = matcher.identity(f)?;
-            let mut resolved = resolve(&path).or_else(|_| absolute(&path))?;
+            // Not resolved either when it is off the project's share:
+            // resolving looks at each part.
+            let mut resolved = if crate::fsutil::leaves_share(home.as_deref(), &path) {
+                path.clone()
+            } else {
+                resolve(&path).or_else(|_| absolute(&path))?
+            };
             if !is_file(&resolved)
                 && let Some(allowed) = &allowed
             {
