@@ -165,7 +165,8 @@ sessions are captured ([agents](agents.md#session-capture)):
   under `subagent/`, which are not captured.
 - **What becomes a source:** each finished turn: the person's prompt, the
   answer, the tool calls and their outputs. `<private>` spans and injected
-  `<system-reminder>` blocks are dropped, credentials redacted, and tool text
+  `<system-reminder>` blocks are dropped, credentials that match known shapes
+  masked (best effort, not a guarantee), and tool text
   over 16 KiB replaced by its size and digest. Reasoning is never stored.
 - **Import by hand:** `graphicle sessions import --client muse` reads every
   log under the session root; `--path` names one log or a folder of them.

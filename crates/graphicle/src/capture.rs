@@ -6,8 +6,12 @@
 //! The capture policy is explicit and recorded on every document:
 //! * `<private>…</private>` spans (and client-injected `<system-reminder>`
 //!   blocks) are dropped before anything else sees the text;
-//! * credentials are redacted ([`crate::operations::redact`] plus common token
-//!   formats);
+//! * credentials are masked where they match known shapes (keyed values, URL
+//!   userinfo, presigned-URL parameters, token formats, long base64 runs and
+//!   the code graph's shape rule; [`redaction`]): risk reduction, not a
+//!   guarantee. The metadata fields (`cwd`, `git_branch`, `files_touched`) go
+//!   through the same cleaning, and turns stored by an earlier build are
+//!   cleaned again when the store is opened ([`redact_stored`]);
 //! * tool inputs and outputs over [`TOOL_TEXT_CAP`] bytes become
 //!   `[tool output: N bytes, sha256 …]`;
 //! * everything else is stored verbatim.
@@ -34,6 +38,9 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod redaction;
+pub use redaction::{CREDENTIALS_POLICY, REDACTION_RULES, redact_stored, redaction_pending};
 
 /// Name of the per-project connector captured sessions live in.
 pub const CONNECTOR_NAME: &str = "agent sessions";
@@ -151,37 +158,9 @@ fn strip_private(text: &str, applied: &mut Applied) -> String {
     }
 }
 
-/// Redact credentials: the service's key=value rule plus common token formats.
+/// Mask credential-shaped text ([`redaction`]) and count what was masked.
 fn redact(text: &str, applied: &mut Applied) -> String {
-    use std::sync::OnceLock;
-    static TOKENS: OnceLock<regex::Regex> = OnceLock::new();
-    let tokens = TOKENS.get_or_init(|| {
-        regex::Regex::new(concat!(
-            r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
-            r"|\bAKIA[0-9A-Z]{16}\b",
-            r"|\bgh[opsu]_[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{60,}\b",
-            r"|\bsk-ant-[A-Za-z0-9_-]{20,}|\bsk-[A-Za-z0-9_-]{20,}",
-            r"|\bxox[abprs]-[A-Za-z0-9-]{10,}",
-            r"|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
-            r"|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}",
-            r"|\bAIza[0-9A-Za-z_-]{35}\b",
-            r"|\bglpat-[A-Za-z0-9_-]{20,}",
-        ))
-        .unwrap()
-    });
-    const REDACTED: &str = "[credential redacted]";
-    // Keyed values first, so `api_key=<token>` is replaced whole.
-    let keyed = crate::operations::redact(text);
-    let mut count = keyed
-        .matches(REDACTED)
-        .count()
-        .saturating_sub(text.matches(REDACTED).count());
-    let out = tokens
-        .replace_all(&keyed, |_: &regex::Captures| {
-            count += 1;
-            REDACTED
-        })
-        .into_owned();
+    let (out, count) = redaction::redact(text);
     applied.credentials += count;
     out
 }
@@ -877,7 +856,8 @@ pub fn parse(client: Client, text: &str) -> Result<Session> {
 pub fn capture_policy(applied: &Applied) -> Value {
     json!({
         "private_spans": "dropped",
-        "credentials": "redacted",
+        "credentials": CREDENTIALS_POLICY,
+        "redaction_rules": REDACTION_RULES,
         "tool_text_cap_bytes": TOOL_TEXT_CAP,
         "otherwise": "verbatim",
         "private_spans_dropped": applied.private_spans,
@@ -891,12 +871,27 @@ pub fn turn_id(client: Client, session: &str, turn: usize) -> String {
     format!("{}:{session}:{turn:04}", client.as_str())
 }
 
-/// JSONL-import documents for every completed turn.
+/// JSONL-import documents for every completed turn. The working folder,
+/// branch, touched paths and tool names go through [`clean`] like the turn's text, and
+/// count in its policy.
 pub fn documents(client: Client, session: &Session) -> Vec<Value> {
     session
         .turns
         .iter()
         .map(|turn| {
+            let mut applied = turn.applied.clone();
+            let cwd = session.cwd.as_deref().map(|c| clean(c, &mut applied));
+            let branch = session.branch.as_deref().map(|b| clean(b, &mut applied));
+            let files: BTreeSet<String> = turn
+                .files
+                .iter()
+                .map(|f| clean(f, &mut applied))
+                .collect();
+            let tools: Vec<String> = turn
+                .tools
+                .iter()
+                .map(|t| clean(t, &mut applied))
+                .collect();
             let short: String = session.session_id.chars().take(8).collect();
             let mut prompt: String = turn.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
             if prompt.chars().count() > 80 {
@@ -915,12 +910,12 @@ pub fn documents(client: Client, session: &Session) -> Vec<Value> {
                     "client": client.as_str(),
                     "session_id": session.session_id,
                     "turn": turn.index,
-                    "cwd": session.cwd,
-                    "git_branch": session.branch,
-                    "files_touched": turn.files,
-                    "tools": turn.tools,
+                    "cwd": cwd,
+                    "git_branch": branch,
+                    "files_touched": files,
+                    "tools": tools,
                     "exit_codes": turn.exit_codes,
-                    "capture_policy": capture_policy(&turn.applied),
+                    "capture_policy": capture_policy(&applied),
                 },
             })
         })
@@ -1035,6 +1030,14 @@ impl Store {
         })?;
         let documents = documents(client, session);
         let total = documents.len();
+        let applied = documents.iter().fold(Applied::default(), |mut all, d| {
+            let policy = &d["metadata"]["capture_policy"];
+            let n = |key: &str| policy[key].as_u64().unwrap_or(0) as usize;
+            all.private_spans += n("private_spans_dropped");
+            all.credentials += n("credentials_redacted");
+            all.elided += n("tool_texts_elided");
+            all
+        });
         let fresh: Vec<Value> = documents
             .into_iter()
             .filter(|d| {
@@ -1042,16 +1045,10 @@ impl Store {
                     != Some(graphicle_memory::text::sha256(s(d, "content").as_bytes()).as_str())
             })
             .collect();
-        let applied = session.turns.iter().fold(Applied::default(), |mut all, t| {
-            all.private_spans += t.applied.private_spans;
-            all.credentials += t.applied.credentials;
-            all.elided += t.applied.elided;
-            all
-        });
         let mut out = json!({
             "client": client.as_str(),
             "session_id": session.session_id,
-            "cwd": session.cwd,
+            "cwd": session.cwd.as_deref().map(|c| clean(c, &mut Applied::default())),
             "connector_id": connector,
             "turns_seen": session.seen,
             "turns_completed": total,
@@ -1447,6 +1444,59 @@ mod tests {
             "{elided}"
         );
         assert_eq!(applied.elided, 1);
+    }
+
+    /// The working folder, branch and touched paths are cleaned like the
+    /// turn's text and count in its policy; the parsed session keeps the real
+    /// folder, which finds the project.
+    #[test]
+    fn working_folder_branch_and_paths_are_cleaned() {
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let key = format!("sk-proj-{}", "Zx9".repeat(8));
+        let cwd = format!("/home/dev/{token}/app");
+        let record = |kind: &str, message: Value| {
+            json!({"type":kind,"sessionId":"s-1","cwd":cwd,"gitBranch":format!("fix/{token}"),
+                "timestamp":"2026-11-30T10:00:00Z","message":message})
+        };
+        let transcript = [
+            record("user", json!({"role":"user","content":"Read the file"})),
+            record(
+                "assistant",
+                json!({"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read",
+                    "input":{"file_path":format!("deploy/{key}.env")}}]}),
+            ),
+            record(
+                "user",
+                json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}),
+            ),
+            record(
+                "assistant",
+                json!({"role":"assistant","content":[{"type":"text","text":"Done."}]}),
+            ),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let session = parse_claude_code(&transcript).unwrap();
+        assert_eq!(session.cwd.as_deref(), Some(cwd.as_str()));
+        let documents = documents(Client::ClaudeCode, &session);
+        assert_eq!(documents.len(), 1);
+        let text = documents[0].to_string();
+        assert!(!text.contains(&token) && !text.contains(&key), "{text}");
+        let metadata = &documents[0]["metadata"];
+        assert_eq!(metadata["cwd"], "/home/dev/[credential redacted]/app");
+        assert_eq!(metadata["git_branch"], "fix/[credential redacted]");
+        assert_eq!(
+            metadata["files_touched"],
+            json!(["deploy/[credential redacted].env"])
+        );
+        // The key in the tool input and in the path, the token in the folder
+        // and in the branch.
+        let policy = &metadata["capture_policy"];
+        assert_eq!(policy["credentials_redacted"], 4, "{policy}");
+        assert_eq!(policy["credentials"], CREDENTIALS_POLICY);
+        assert_eq!(policy["redaction_rules"], REDACTION_RULES);
     }
 
     /// A Muse Code session log as its own session-evidence projection
