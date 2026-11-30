@@ -260,6 +260,22 @@ pub fn sidecar_path(path: &Path, out_dir: &Path, root: Option<&Path>) -> Result<
         &digest[..8]
     )))
 }
+/// Why a converted copy of `path` is not written in `out_dir`, if it is
+/// not: the converted folder (which can come with the repository, in its
+/// output folder) or the copy's own name there is a symbolic link. A copy
+/// is never written through one: a link to `.git/config` would otherwise be
+/// overwritten with the converted text.
+pub fn sidecar_link_refusal(path: &Path, out_dir: &Path, root: Option<&Path>) -> Option<&'static str> {
+    if fsutil::is_link(out_dir) {
+        return Some("the converted folder is a symbolic link");
+    }
+    match sidecar_path(path, out_dir, root) {
+        Ok(sidecar) if fsutil::is_link(&sidecar) => {
+            Some("its name in the converted folder is a symbolic link")
+        }
+        _ => None,
+    }
+}
 pub fn with_frontmatter(path: &Path, shortcut: &Shortcut, body: &str, mime_type: &str) -> String {
     let account_line = shortcut
         .account
@@ -307,6 +323,9 @@ pub fn convert_with(
         _ => return Ok(None),
     };
     let shortcut = read_google_shortcut(path)?;
+    if let Some(reason) = sidecar_link_refusal(path, out_dir, root) {
+        return Err(format!("converted copy not written: {reason}").into());
+    }
     std::fs::create_dir_all(out_dir).map_err(crate::Error::from)?;
     let output = sidecar_path(path, out_dir, root)?;
     if ext == "gsheet" && xlsx.is_none() {
@@ -331,8 +350,11 @@ pub fn convert_with(
     if body.trim_matches(py_space).is_empty() {
         return Ok(None);
     }
-    std::fs::write(&output, with_frontmatter(path, &shortcut, &body, mime))
-        .map_err(crate::Error::from)?;
+    fsutil::write_no_follow(
+        &output,
+        with_frontmatter(path, &shortcut, &body, mime).as_bytes(),
+    )
+    .map_err(crate::Error::from)?;
     Ok(Some(output))
 }
 pub fn convert_google_workspace_file(
@@ -409,5 +431,45 @@ mod tests {
         let failure = |_: &str, _: &str, _: &Path, _: Option<&str>| Err("provider failure".into());
         assert!(convert_with(&input, &out, Some(&converter), None, &failure).is_err());
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+    }
+
+    /// 0.1.21 review (r4): a converted folder, or a copy's name in it, that
+    /// a repository shipped as a local link (to a folder elsewhere, to
+    /// `.git/config`) is not written through.
+    #[cfg(unix)]
+    #[test]
+    fn a_converted_folder_or_copy_linked_elsewhere_is_not_written_through() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("notes.gdoc");
+        std::fs::write(&input, r#"{"doc_id":"doc-123"}"#).unwrap();
+        let exporter = |_: &str, _: &str, path: &Path, _: Option<&str>| {
+            std::fs::write(path, b"exported text").map_err(crate::Error::from)
+        };
+        let victim = temp.path().join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        let out = temp.path().join("converted");
+        std::os::unix::fs::symlink(&victim, &out).unwrap();
+        let error = convert_with(&input, &out, None, None, &exporter)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("the converted folder is a symbolic link"), "{error}");
+        assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0);
+        std::fs::remove_file(&out).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let config = temp.path().join("config");
+        std::fs::write(&config, "[core]\n").unwrap();
+        std::os::unix::fs::symlink(&config, sidecar_path(&input, &out, None).unwrap()).unwrap();
+        let error = convert_with(&input, &out, None, None, &exporter)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("name in the converted folder is a symbolic link"), "{error}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "[core]\n");
+        // The write itself refuses a link at the name, should one appear
+        // after the check.
+        let error = crate::fsutil::write_no_follow(&sidecar_path(&input, &out, None).unwrap(), b"x")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nothing is written through it"), "{error}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "[core]\n");
     }
 }

@@ -7,13 +7,48 @@ use crate::{
     cluster, export, paths,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+/// The folder `cluster-only` and `label` write to: the `--graph` file's own
+/// output folder, else the project's.
+fn output_folder(a: &Args, root: &Path, graph: &Path) -> PathBuf {
+    if a.get("graph").is_some()
+        && graph.parent().is_some_and(|p| {
+            p.file_name()
+                .is_some_and(|n| n == paths::OUT_DIR_NAME.as_str())
+        })
+    {
+        graph.parent().unwrap().into()
+    } else {
+        root.join(paths::OUT_DIR.as_str())
+    }
+}
 pub fn run(command: &str, a: &Args, out: &mut Output) -> Result<()> {
     let root = expand(a.positional(0).unwrap_or("."));
     let graph = a.path(
         "graph",
         root.join(paths::OUT_DIR.as_str()).join("graph.json"),
     );
+    let dir = output_folder(a, &root, &graph);
+    // The output folder can come with the repository: one that is, holds or
+    // lies below a link to another machine is not used, before anything is
+    // read, made or written there (GHSA-g6c9-j4vm-mwq4). A graph named
+    // elsewhere is not read through such a link either.
+    if crate::fsutil::output_leads_away(&dir)
+        || graph
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .is_some_and(crate::fsutil::chosen_folder_leads_away)
+    {
+        return Err(format!(
+            "{} leads to another machine; nothing is read or written there",
+            dir.display()
+        )
+        .into());
+    }
     let mut raw = read_graph(&graph)?;
     let directed = raw["directed"].as_bool().unwrap_or(false);
     let mut d = build::Diagnostics::default();
@@ -66,15 +101,6 @@ pub fn run(command: &str, a: &Args, out: &mut Output) -> Result<()> {
     )?;
     let surprises =
         crate::analyze::surprising_connections(&g, &comm, crate::analyze::SURPRISES_TOP_N)?;
-    let dir = if a.get("graph").is_some()
-        && graph.parent().is_some_and(|p| {
-            p.file_name()
-                .is_some_and(|n| n == paths::OUT_DIR_NAME.as_str())
-        }) {
-        graph.parent().unwrap().into()
-    } else {
-        root.join(paths::OUT_DIR.as_str())
-    };
     fs::create_dir_all(&dir).map_err(crate::Error::from)?;
     let lp = dir.join(".graphicle_labels.json");
     let sigp = dir.join(".graphicle_labels.json.sig");
@@ -244,4 +270,36 @@ pub fn run(command: &str, a: &Args, out: &mut Output) -> Result<()> {
         comm.len()
     ));
     Ok(())
+}
+#[cfg(all(test, unix))]
+mod tests {
+    use crate::cli::{Args, Output};
+
+    /// 0.1.21 review (r4): `cluster-only` refuses an output folder holding a
+    /// link to another machine (one a repository shipped) before it reads
+    /// graph.json there or writes anything, as `extract` does.
+    #[test]
+    fn an_output_folder_leading_to_another_machine_is_not_clustered() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        let out = root.join(crate::paths::OUT_DIR.as_str());
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(
+            out.join("graph.json"),
+            r#"{"directed":false,"nodes":[{"id":"a"},{"id":"b"}],"links":[{"source":"a","target":"b"}]}"#,
+        )
+        .unwrap();
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(format!("/{}", elsewhere.display()), out.join("cache")).unwrap();
+        let args = Args::parse(&[crate::fsutil::path_string(&root)], 0).unwrap();
+        let error = super::run("cluster-only", &args, &mut Output::default())
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(error.contains("another machine"), "{error}");
+        assert!(!out.join("GRAPH_REPORT.md").exists());
+        assert!(!out.join(".graphicle_labels.json").exists());
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
 }

@@ -30,6 +30,18 @@ use std::{
 const DEBOUNCE: Duration = Duration::from_millis(10);
 /// Quiet time before the background incremental rebuild of `.graphicle/`.
 const SETTLE: Duration = Duration::from_millis(1200);
+/// The longest wait before a failed background rebuild is tried again.
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// The wait before the background rebuild runs again after `failures`
+/// failures in a row: `SETTLE`, doubled for each further failure, at most
+/// `RETRY_MAX`. Without it a rebuild that keeps failing would be retried
+/// every 100 ms poll.
+fn retry_delay(failures: u32) -> Duration {
+    SETTLE
+        .saturating_mul(1 << failures.saturating_sub(1).min(6))
+        .min(RETRY_MAX)
+}
 
 #[derive(Default, Debug, Clone)]
 pub struct LiveStats {
@@ -46,6 +58,9 @@ struct Pending {
     since_start: BTreeSet<PathBuf>,
     running: bool,
     last_change: Option<Instant>,
+    /// Background rebuilds failed in a row, and when the next may run.
+    failures: u32,
+    retry_at: Option<Instant>,
 }
 
 pub struct LiveGraph {
@@ -678,6 +693,7 @@ impl LiveGraph {
         if pending.running
             || pending.exact.is_empty()
             || due && pending.last_change.is_none_or(|t| t.elapsed() < SETTLE)
+            || due && pending.retry_at.is_some_and(|t| Instant::now() < t)
         {
             return None;
         }
@@ -718,6 +734,11 @@ impl LiveGraph {
         pending.running = false;
         if result.is_err() {
             pending.exact.extend(batch);
+            pending.failures = pending.failures.saturating_add(1);
+            pending.retry_at = Some(Instant::now() + retry_delay(pending.failures));
+        } else {
+            pending.failures = 0;
+            pending.retry_at = None;
         }
         drop(pending);
         self.stats
@@ -804,6 +825,16 @@ mod tests {
     /// so a check that looked would find it.
     fn remote(path: &Path) -> PathBuf {
         PathBuf::from(format!("/{}", path.display()))
+    }
+
+    /// 0.1.21 review (r4): a background rebuild that keeps failing is
+    /// retried after a growing wait, not at every 100 ms poll.
+    #[test]
+    fn a_failing_rebuild_is_retried_with_a_growing_wait() {
+        assert_eq!(retry_delay(1), SETTLE);
+        assert_eq!(retry_delay(2), SETTLE * 2);
+        assert!((1..20).all(|n| retry_delay(n) <= retry_delay(n + 1)));
+        assert_eq!(retry_delay(u32::MAX), RETRY_MAX);
     }
 
     fn graph_json(dir: &Path) -> PathBuf {

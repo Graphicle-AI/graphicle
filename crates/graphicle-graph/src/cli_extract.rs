@@ -1200,7 +1200,12 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
     if !code_only && !semantic.is_empty() && !dry_run_only {
         crate::watch::set_flag_config(&dir, "code_only", false);
     }
-    crate::install_fs::write(&dir.join(".graphicle_root"), &target.to_string_lossy())?;
+    // Not through a symbolic link the repository shipped at this name.
+    crate::fsutil::write_no_follow(
+        &dir.join(".graphicle_root"),
+        target.to_string_lossy().as_bytes(),
+    )
+    .map_err(crate::Error::from)?;
     if has_path {
         let stamped = manifest
             .as_object()
