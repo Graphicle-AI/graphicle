@@ -589,7 +589,9 @@ mod tests {
             "https://h/k?X-Amz-Credential=[credential redacted]&X-Amz-Signature=[credential redacted]&a=b"
         );
         assert_eq!(
-            masked("https://h/r?next=https%3A%2F%2Fb%2Fk%3FX-Amz-Credential%3DASIA0FAKE%252F1%26X-Amz-Signature%3Dabc123def%26a%3Db"),
+            masked(
+                "https://h/r?next=https%3A%2F%2Fb%2Fk%3FX-Amz-Credential%3DASIA0FAKE%252F1%26X-Amz-Signature%3Dabc123def%26a%3Db"
+            ),
             "https://h/r?next=https%3A%2F%2Fb%2Fk%3FX-Amz-Credential%3D[credential redacted]%26X-Amz-Signature%3D[credential redacted]%26a%3Db"
         );
         assert_eq!(count, 2);
