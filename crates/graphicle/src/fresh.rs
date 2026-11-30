@@ -828,15 +828,16 @@ fn ignored_among(folder: &Path, relative: &[PathBuf]) -> Option<HashSet<PathBuf>
         } else {
             text.into_owned()
         };
-        if text.contains('\0') {
+        // A name with a NUL byte cannot be passed, and one starting with
+        // `:` would be read as pathspec magic (which `check-ignore` does not
+        // let `GIT_LITERAL_PATHSPECS` turn off): the check scans instead.
+        if text.contains('\0') || text.starts_with(':') {
             return None;
         }
         input.extend_from_slice(text.as_bytes());
         input.push(0);
     }
     let mut command = git_command(folder, &["check-ignore", "-z", "--stdin"])?;
-    // Names are taken as written, never as pathspec magic.
-    command.env("GIT_LITERAL_PATHSPECS", "1");
     let (status, output) = run_bounded(&mut command, Some(input), GIT_TIMEOUT)?;
     // 0: some are ignored; 1: none is.
     match status.code() {
