@@ -50,6 +50,30 @@ cache schema 13).
   command against it, for example `graphicle status`. Copies made before
   the upgrade (backups, archives, exports) still hold the old text.
 
+- Session capture: tool names are now masked in the stored turn text
+  too, not only in its metadata.
+- Session capture: a path named inside a `<private>` span is no longer
+  recorded in `files_touched`; a `<private>` span now ends only at its
+  own closing tag (nested spans included), and text such as
+  `Result<PrivateKey>` or `<PrivateRoute>` is no longer taken for an
+  unclosed private tag and cut off.
+- Session capture (Muse Code): a run whose prompt is entirely private is
+  skipped whole instead of being added to the turn before it. Claude
+  Code: a system reminder next to a tool result no longer starts an
+  empty turn.
+- Credential redaction now also masks tokens that follow a JSON-escaped
+  line break, keyed values with escaped quotes or JSON escaped twice,
+  camelCase and kebab-case key names (`secretAccessKey`,
+  `--secret-access-key`), `Bearer` and `Basic` credentials given as a
+  keyed value or `Authorization: Basic`, and presigned-URL parameters
+  after a JSON-escaped `&` (`&`).
+- Credential redaction damages less ordinary text: a private-key header
+  without key lines (code that names it) no longer hides the rest of the
+  turn, a wrapped base64 block no longer takes the first word of the
+  next line, and AWS key ids and Google API keys must end at a boundary.
+- Turns stored by earlier builds whose metadata could not be read are
+  now cleaned once instead of being retried on every store open.
+
 ### Security: network paths (GHSA-g6c9-j4vm-mwq4)
 
 - The check that decides whether git may run in a folder now walks the
@@ -126,6 +150,98 @@ cache schema 13).
   hooks) refuses the folder. A folder on a network share the user chose
   stays allowed.
 
+- The agent files a repository can ship in the project folder
+  (`.mcp.json`, `.vscode/mcp.json`, `.claude/settings.local.json`,
+  `AGENTS.md`, `CLAUDE.md`) are no longer read through a link to another
+  machine, and the program and `--data-dir` their entries and hooks name
+  are compared as text, never looked at, when they are on another
+  machine than the folder's own share (`graphicle status`, `doctor`,
+  `doctor --fix`). The same applies to the Git hooks `status` and
+  `doctor` list (a hook on another share, and the folder a hook block
+  names) and to a `.git` link at a repository's top.
+- git tests each folder it climbs through as a bare repository before
+  refusing one, reading its `HEAD` and `commondir` and looking at
+  `objects/` and `refs/`; a folder of a checkout (a plain clone
+  included) whose `commondir` names another machine, or whose parts link
+  there, now turns git off for a project synced from below it.
+- `core.worktree` is checked as git reads it (no `~` or `%(prefix)/`
+  expansion), and config path values with their quoted spaces;
+  `gitdir:`, `commondir` and alternates that are not valid UTF-8 are
+  refused; an alternates line ending in a carriage return is read as git
+  reads it; a folder inside an LFS object store that a link elsewhere in
+  the git folder leads to is walked in full.
+- The `info/exclude` lookup checks both readings (links first, and `..`
+  applied to the text as Windows does) of an absolute `gitdir:` or
+  `commondir` with `..` before looking at the file.
+- Freshness checks: an index whose entries are out of git's sorted order
+  is refused (git would take a tracked folder for an untracked one); an
+  ignore, attributes or `.gitmodules` file that links to another
+  machine, at the top, above a synced subfolder or in a folder git
+  lists, makes the check scan before git runs. On Windows, an index name
+  with a part ending in a dot or a space, or a gitlink path that is a
+  junction, makes the check scan, and index names are matched to folders
+  without regard to ASCII case as Git for Windows matches them.
+- `graphicle setup`: a hooks folder named through a link that leads
+  nowhere is refused also when it is written with a trailing `/` or
+  `/.`.
+- A link whose target names the same share only before its `..` parts
+  are applied (`\\.\UNC\host\share\..\..\other\x`) is refused; `..` is
+  accepted only where the host and share are part of the path's prefix
+  (`\\host\share\...`, `\\?\UNC\host\share\...`).
+- Windows verbatim paths spelled with `/` right after the drive
+  (`\\?\C:/repo/link\f`) are resolved part by part, so a link on the way
+  is checked.
+- `graphicle extract` refuses an output folder that is, holds or lies
+  below a link to another machine before creating or reading anything
+  there; an existing `graph.json` shipped as such a link is no longer
+  read to guard the overwrite (the write itself was already refused).
+- `watch` checks the output folder at start and at each poll (and the
+  watched folder as named as well as resolved); the build config and the
+  previous manifest are read without following a link to another
+  machine; the update flag is neither written nor checked through such a
+  link; a rebuild re-checks both folders before each late pass.
+- The cache does not list, clear or clean through a cache folder shipped
+  as a link (clearing could remove `.json` files wherever the link
+  pointed), does not look at cached target files or model-written source
+  paths on another machine, and does not flush its index into a cache
+  folder that has since become such a link.
+- Detection does not walk a `memory` folder that leads outside the
+  project (its files were all refused, after a walk of whatever the link
+  named), and a link inside `memory` leading outside the project is not
+  followed.
+- Backups are not written through a backup folder or file shipped as a
+  link (a link to `.git/config` could be overwritten).
+- Reads that refuse links no longer wait on a named pipe placed where a
+  file is expected (`.graphiclerc`, cache files) and no longer abort on
+  a file whose size cannot be allocated.
+- Extraction: the symbol-less file check reads through the shared
+  checks, a linked `converted` folder is not followed, stub
+  `origin_file` paths on another machine are blanked, and the
+  single-file and listing API actions run as a scan of the folder they
+  are given.
+- Converted copies of Office documents and Google Workspace shortcuts
+  are not written when the `converted` folder, or the copy's own name in
+  it, is a symbolic link (a repository could ship one pointing at
+  `.git/config` or a folder outside the project). Detection skips such a
+  file and lists it with the reason (`converted copy not written: ...`);
+  the conversion API actions return an error instead.
+- `watch` and `update` write their marker files in the output folder
+  (the `needs_update` flag, `.pending_changes`, `.pending_full`,
+  `.pending_incremental`, `.pending.lock`, `.graphicle_root`, the
+  stale-page marker) without following a symbolic link at their names:
+  such a link is refused with an error, never written through, and a
+  named pipe there is not waited on. `.graphicle_build.json` is not
+  saved over a link at its name.
+- `graphicle extract` writes `.graphicle_root` without following a
+  symbolic link at its name.
+- On Windows the rebuild lock (`.rebuild.lock`) is opened without
+  following a link, and a junction at its name is removed like a file
+  link.
+- `cluster-only` and `label` refuse an output folder that is, holds or
+  lies below a link to another machine before reading `graph.json` there
+  or writing anything, as `extract` does; a `--graph` file is not read
+  through such a link either.
+
 ### Changed
 
 - `watch` now exits with an error when the watched folder starts to lead
@@ -169,6 +285,30 @@ cache schema 13).
 - An existing vault key is read without writing to the data folder, so a
   store on read-only media opens (#54).
 - MCP: callers racing on the first load of a graph share one build.
+- `graphicle hook install`, `uninstall` and `status` keep working for a
+  repository on a network share the user chose: its hooks folder and
+  hook files on that share are used, while a hooks folder or hook file
+  on another host or share, or behind a link that leads there, is
+  refused.
+- Windows: an Ollama installed on `PATH` (`ollama.exe`) is detected
+  again by `setup`, `config show`, `doctor` and `ask`.
+- A folder the user chose on a network share (output folder, watched
+  folder) keeps working when it holds links to other places on the same
+  share while another folder is being scanned in the same process.
+- Cargo workspaces on a network share (or a mapped drive) keep their `{
+  workspace = true }` dependency edges.
+- Watching a subfolder of a repository on a share reads the project's
+  recorded root and stored files again.
+- `--cargo`: a workspace member pattern made of many `*` parts beside
+  links to `.` stops at the folder limit instead of listing 2^parts
+  folders; with `**`, a real folder's own path is kept even when a link
+  to it sorts first.
+- Live serving: a background rebuild that keeps failing is retried after
+  a growing wait (1.2 s doubling up to 60 s) instead of at every 100 ms
+  poll.
+- A credential created with an expiry that is not a timestamp string is
+  refused; before, such an expiry was dropped and the credential never
+  expired.
 
 ### Extraction
 
