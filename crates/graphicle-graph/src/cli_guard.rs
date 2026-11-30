@@ -213,10 +213,15 @@ fn or_default<'a>(node: &'a Map<String, Value>, key: &str, default: &'a Value) -
 /// unreadable graph, or no match.
 fn graph_hint(terms: &[String], rel_file: Option<&str>) -> Option<(String, Vec<String>)> {
     let path = out().join("graph.json");
-    if fs::metadata(&path).ok()?.len() > HINT_GRAPH_MAX_BYTES {
+    // Not looked at through a link to another machine that a repository
+    // shipped in its output folder (GHSA-g6c9-j4vm-mwq4).
+    let mut file = crate::fsutil::open_local(&path).ok()?;
+    if file.metadata().ok()?.len() > HINT_GRAPH_MAX_BYTES {
         return Some((String::new(), vec![]));
     }
-    let graph: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
+    let graph: Value = serde_json::from_slice(&bytes).ok()?;
     let nodes: Vec<&Map<String, Value>> = match graph.as_object()?.get("nodes") {
         Some(Value::Array(items)) => items.iter().filter_map(Value::as_object).collect(),
         _ => vec![],
