@@ -102,9 +102,8 @@ static PRESIGNED: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Userinfo up to the last `@` before the host (a password may hold `@`).
-static USERINFO: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://(?P<v>[^\s/?#'"<>\\]+)@"#).unwrap()
-});
+static USERINFO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://(?P<v>[^\s/?#'"<>\\]+)@"#).unwrap());
 
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -523,16 +522,22 @@ mod tests {
     #[test]
     fn rules_applied_to_their_own_output_change_nothing() {
         let token = format!("ghs_{}_{}", "1a2B".repeat(5), jwt());
-        let base64 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3ODk".repeat(2);
+        let base64 =
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3ODk"
+                .repeat(2);
         for text in [
             format!("remote https://oauth2:{token}@github.com/o/r.git"),
             "DB_PASSWD=Fake9Pass and DB_PASSWORD: \"Fake9Pass\" and \"token\":\"Fake9Tok\"".into(),
             "{\"content\":\"APP_PASSWORD: \\\"Fake9Pass\\\"\\nAPP_DSN=pg://Fake9\"}".into(),
             format!(
-                "https://b.s3.amazonaws.com/k?AWSAccessKeyId={}&Signature=Zm9v%2Bbar&Expires=1",
-                format!("AS{}{}1234", "IA", "FAKE".repeat(3))
+                "https://b.s3.amazonaws.com/k?AWSAccessKeyId=AS{}{}1234&Signature=Zm9v%2Bbar&Expires=1",
+                "IA",
+                "FAKE".repeat(3)
             ),
-            format!("SENTRY_DSN=https://{}@o1.ingest.example.com/2", "ab12".repeat(8)),
+            format!(
+                "SENTRY_DSN=https://{}@o1.ingest.example.com/2",
+                "ab12".repeat(8)
+            ),
             format!("blob {base64} end"),
             "password=hunter2 Bearer abcdefghijklmnopqrstuvwxyz0123".into(),
         ] {
@@ -545,9 +550,7 @@ mod tests {
     fn jwt() -> String {
         format!(
             "eyJ{}.{}.{}",
-            "hbGciOiJSUzI1NiJ9",
-            "eyJpc3MiOiIxMjMifQ",
-            "c2lnbmF0dXJlLXZhbHVlLTEyMzQ"
+            "hbGciOiJSUzI1NiJ9", "eyJpc3MiOiIxMjMifQ", "c2lnbmF0dXJlLXZhbHVlLTEyMzQ"
         )
     }
 
@@ -573,8 +576,9 @@ mod tests {
             masked("https://svc:p@ss@host/x"),
             "https://[credential redacted]@host/x"
         );
-        let (out, count) =
-            redact("https://h/k?X-Amz-Credential=ASIA0FAKE%2F20261130&X-Amz-Signature=abc123def&a=b");
+        let (out, count) = redact(
+            "https://h/k?X-Amz-Credential=ASIA0FAKE%2F20261130&X-Amz-Signature=abc123def&a=b",
+        );
         assert_eq!(
             out,
             "https://h/k?X-Amz-Credential=[credential redacted]&X-Amz-Signature=[credential redacted]&a=b"

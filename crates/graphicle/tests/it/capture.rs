@@ -1975,7 +1975,10 @@ fn fake_credentials() -> Vec<(String, Vec<String>)> {
     ]);
     let wrapped_last = j(&["Nzg4OTlhYmNk", "ZWZnaA=="]);
     let suffixed = [
-        ("AWS_SECRET_ACCESS_KEY", j(&["wJalrX", "Utn9FEMI7K", "Md3ENG5bPx"])),
+        (
+            "AWS_SECRET_ACCESS_KEY",
+            j(&["wJalrX", "Utn9FEMI7K", "Md3ENG5bPx"]),
+        ),
         ("MINIO_ACCESS_KEY", j(&["Mi9Ni4", "Oa7Cc2Ee"])),
         ("SUPABASE_SERVICE_KEY", j(&["Sv3Kx8", "Rq5Lw1Zt"])),
         (
@@ -2041,10 +2044,7 @@ fn fake_credentials() -> Vec<(String, Vec<String>)> {
             format!("https://b.s3.amazonaws.com/k?X-Amz-Security-Token={session_token}&x=1"),
             vec![session_token],
         ),
-        (
-            format!("echo {base64} | base64 -d > .env"),
-            vec![base64],
-        ),
+        (format!("echo {base64} | base64 -d > .env"), vec![base64]),
         (
             format!("{wrapped_first}\n{wrapped_last}"),
             vec![wrapped_first, wrapped_last],
@@ -2082,17 +2082,34 @@ fn fake_credentials() -> Vec<(String, Vec<String>)> {
 }
 
 /// Every text and blob value of every table of the store, with where it is.
+/// The columns are those declared as text, JSON or binary (or untyped, as
+/// SQLite's full-text tables are); numbers and timestamps hold no text.
 fn every_stored_value(store: &Store) -> Vec<(String, String)> {
     use graphicle_runtime::db::types::ValueRef;
     let db = store.connect().unwrap();
     let mut out = Vec::new();
     for table in graphicle_runtime::store::tables(&db).unwrap() {
-        let mut statement = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
-        let columns: Vec<String> = statement
-            .column_names()
+        let columns: Vec<String> = graphicle_runtime::store::table_info(&db, &table)
+            .unwrap()
             .iter()
-            .map(|c| c.to_string())
+            .filter(|column| {
+                let kind = s(column, "type").to_ascii_uppercase();
+                kind.is_empty()
+                    || ["TEXT", "CHAR", "CLOB", "JSON", "BLOB", "BYTEA"]
+                        .iter()
+                        .any(|k| kind.contains(k))
+            })
+            .map(|column| s(column, "name").to_string())
             .collect();
+        if columns.is_empty() {
+            continue;
+        }
+        let list = columns
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut statement = db.prepare(&format!("SELECT {list} FROM \"{table}\"")).unwrap();
         let found = statement
             .query_map([], |row| {
                 let mut values = Vec::new();
@@ -2168,7 +2185,10 @@ fn sessions_import_stores_no_credential_of_any_known_shape() {
     secrets.push(branch_token);
     secrets.push(path_key);
     for secret in &secrets {
-        assert!(transcript.contains(secret.as_str()), "{secret} not in the transcript");
+        assert!(
+            transcript.contains(secret.as_str()),
+            "{secret} not in the transcript"
+        );
     }
     let file = f.dir.path().join("transcripts/secrets.jsonl");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -2217,7 +2237,11 @@ fn sessions_import_stores_no_credential_of_any_known_shape() {
         .unwrap();
     let metadata: Value = serde_json::from_str(&metadata).unwrap();
     let policy = &metadata["provider_metadata"]["capture_policy"];
-    assert_eq!(policy["credentials"], capture::CREDENTIALS_POLICY, "{policy}");
+    assert_eq!(
+        policy["credentials"],
+        capture::CREDENTIALS_POLICY,
+        "{policy}"
+    );
     assert_eq!(policy["redaction_rules"], capture::REDACTION_RULES);
     assert!(
         policy["credentials_redacted"].as_u64().unwrap() >= 3 * 33,
@@ -2232,7 +2256,11 @@ fn sessions_import_stores_no_credential_of_any_known_shape() {
 
 /// Rows of a connector table for one connector: `(id, sha256, content,
 /// metadata)`.
-fn connector_rows(f: &Fixture, table: &str, connector: &str) -> Vec<(String, String, String, String)> {
+fn connector_rows(
+    f: &Fixture,
+    table: &str,
+    connector: &str,
+) -> Vec<(String, String, String, String)> {
     let db = f.store.connect().unwrap();
     let mut statement = db
         .prepare(&format!(
@@ -2240,7 +2268,9 @@ fn connector_rows(f: &Fixture, table: &str, connector: &str) -> Vec<(String, Str
         ))
         .unwrap();
     statement
-        .query_map([connector], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_map([connector], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
         .unwrap()
         .map(Result::unwrap)
         .collect()
@@ -2285,7 +2315,9 @@ fn turns_stored_by_earlier_builds_are_redacted_once_on_open() {
     // Two versions of the turn, as an earlier build stored them.
     import(
         &connector,
-        old(format!("user: export DB_PASSWD={password}\nassistant: done")),
+        old(format!(
+            "user: export DB_PASSWD={password}\nassistant: done"
+        )),
     );
     import(
         &connector,
@@ -2309,9 +2341,9 @@ fn turns_stored_by_earlier_builds_are_redacted_once_on_open() {
     let leaks = |rows: &[(String, String, String, String)]| {
         rows.iter()
             .filter(|(_, _, content, metadata)| {
-                [&password, &token, &key]
-                    .iter()
-                    .any(|secret| content.contains(secret.as_str()) || metadata.contains(secret.as_str()))
+                [&password, &token, &key].iter().any(|secret| {
+                    content.contains(secret.as_str()) || metadata.contains(secret.as_str())
+                })
             })
             .count()
     };
@@ -2327,7 +2359,11 @@ fn turns_stored_by_earlier_builds_are_redacted_once_on_open() {
     let docs = connector_rows(&f, "am_connector_docs", &connector);
     let versions = connector_rows(&f, "am_connector_versions", &connector);
     assert_eq!((docs.len(), versions.len()), (1, 2));
-    assert_eq!(leaks(&docs) + leaks(&versions), 0, "{docs:#?}\n{versions:#?}");
+    assert_eq!(
+        leaks(&docs) + leaks(&versions),
+        0,
+        "{docs:#?}\n{versions:#?}"
+    );
     let (_, sha, content, metadata) = &docs[0];
     assert_eq!(
         content,
@@ -2341,7 +2377,10 @@ fn turns_stored_by_earlier_builds_are_redacted_once_on_open() {
     );
     let provider = &metadata["provider_metadata"];
     assert_eq!(provider["git_branch"], "fix/[credential redacted]");
-    assert_eq!(provider["files_touched"], json!(["deploy/[credential redacted].env"]));
+    assert_eq!(
+        provider["files_touched"],
+        json!(["deploy/[credential redacted].env"])
+    );
     assert_eq!(provider["cwd"], json!(root));
     let policy = &provider["capture_policy"];
     assert_eq!(policy["credentials"], capture::CREDENTIALS_POLICY);
