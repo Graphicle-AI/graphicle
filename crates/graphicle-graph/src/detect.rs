@@ -400,6 +400,15 @@ impl Detector {
                 ));
                 continue;
             }
+            // Nor through a local link there (the converted folder, or the
+            // copy's own name, linked to `.git/config` or a folder outside).
+            if (is_office || (is_google && enabled))
+                && let Some(reason) = gw::sidecar_link_refusal(&p, &converted, Some(&root))
+            {
+                walk.sensitive
+                    .push(format!("{path} [converted copy not written: {reason}]"));
+                continue;
+            }
             let admitted = if is_google {
                 if !enabled {
                     walk.sensitive.push(format!("{path} [Google Workspace shortcut skipped - pass --google-workspace or set GRAPHICLE_GOOGLE_WORKSPACE=1]"));
@@ -841,6 +850,58 @@ mod tests {
         assert!(!text.contains("note.md"), "{text}");
         assert!(text.contains("converted copy not written"), "{text}");
         assert_eq!(fs::read_dir(&sidecars).unwrap().count(), 0);
+    }
+
+    /// 0.1.21 review (r4): a `converted` folder, or a converted copy's name
+    /// in it, that the repository ships as a local link (to `.git`, to
+    /// `.git/config`) is not written through; the file is skipped with the
+    /// reason.
+    #[cfg(unix)]
+    #[test]
+    fn converted_copies_are_not_written_through_local_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = fsutil::resolve_missing(temp.path()).unwrap();
+        let root = base.join("repo");
+        let out = root.join(paths::OUT_DIR.as_str());
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(root.join(".git"), out.join("converted")).unwrap();
+        fs::write(root.join("report.docx"), "not really a document").unwrap();
+        fs::write(root.join("kept.md"), "one two three").unwrap();
+        let options = DetectOptions {
+            gitignore: false,
+            ..Default::default()
+        };
+        let text = Detector::default()
+            .detect(&root, &options)
+            .unwrap()
+            .to_string();
+        assert!(
+            text.contains("converted copy not written: the converted folder is a symbolic link"),
+            "{text}"
+        );
+        assert!(text.contains("kept.md"), "{text}");
+        assert_eq!(fs::read_dir(root.join(".git")).unwrap().count(), 1);
+        fs::remove_file(out.join("converted")).unwrap();
+        let converted = out.join("converted");
+        fs::create_dir_all(&converted).unwrap();
+        let sidecar = gw::sidecar_path(&root.join("report.docx"), &converted, Some(&root)).unwrap();
+        std::os::unix::fs::symlink(root.join(".git/config"), &sidecar).unwrap();
+        let text = Detector::default()
+            .detect(&root, &options)
+            .unwrap()
+            .to_string();
+        assert!(
+            text.contains(
+                "converted copy not written: its name in the converted folder is a symbolic link"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".git/config")).unwrap(),
+            "[core]\n"
+        );
     }
 
     /// 0.1.21 review (r3): a `memory` folder that is a link outside the

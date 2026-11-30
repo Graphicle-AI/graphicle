@@ -96,13 +96,20 @@ pub fn root_marker_value_for(path: &Path, out_dir: &str) -> Result<String> {
 }
 
 /// `.pending.lock`, opened to append. Windows also needs read access:
-/// `LockFileEx` refuses a handle that may only append.
+/// `LockFileEx` refuses a handle that may only append. The output folder
+/// can come with the repository: a symbolic link at this name (or at the
+/// other marker names below) is refused, never written through.
 fn open_pending_lock(out: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .read(cfg!(windows))
-        .open(out.join(".pending.lock"))
+    let mut options = OpenOptions::new();
+    options.create(true).append(true).read(cfg!(windows));
+    crate::fsutil::open_write_no_follow(&out.join(".pending.lock"), &options)
+}
+/// A marker file in the output folder, opened to append without following
+/// a symbolic link at its name.
+fn open_marker_to_append(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    crate::fsutil::open_write_no_follow(path, &options)
 }
 pub fn queue_pending(out: &Path, changed: &[PathBuf]) -> Result<()> {
     if changed.is_empty() {
@@ -111,11 +118,7 @@ pub fn queue_pending(out: &Path, changed: &[PathBuf]) -> Result<()> {
     fs::create_dir_all(out).map_err(crate::Error::from)?;
     let lock = open_pending_lock(out).map_err(crate::Error::from)?;
     lock.lock().map_err(crate::Error::from)?;
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(out.join(".pending_changes"))
-        .map_err(crate::Error::from)?;
+    let mut f = open_marker_to_append(&out.join(".pending_changes")).map_err(crate::Error::from)?;
     f.write_all(
         changed
             .iter()
@@ -136,7 +139,7 @@ pub fn drain_pending(out: &Path) -> Vec<PathBuf> {
         return vec![];
     }
     let path = out.join(".pending_changes");
-    let Ok(s) = fs::read_to_string(&path) else {
+    let Ok(s) = crate::fsutil::read_text_no_follow(&path) else {
         return vec![];
     };
     let _ = fs::remove_file(path);
@@ -154,10 +157,7 @@ const PENDING_FULL_FILENAME: &str = ".pending_full";
 /// `.pending_changes`, so they leave a marker the lock holder consumes.
 pub fn queue_pending_full(out: &Path) -> Result<()> {
     fs::create_dir_all(out).map_err(crate::Error::from)?;
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(out.join(PENDING_FULL_FILENAME))
+    open_marker_to_append(&out.join(PENDING_FULL_FILENAME))
         .map(drop)
         .map_err(crate::Error::from)
 }
@@ -174,10 +174,7 @@ const PENDING_INCREMENTAL_FILENAME: &str = ".pending_incremental";
 /// full rebuild; this marker asks for an incremental pass.
 pub fn queue_pending_incremental(out: &Path) -> Result<()> {
     fs::create_dir_all(out).map_err(crate::Error::from)?;
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(out.join(PENDING_INCREMENTAL_FILENAME))
+    open_marker_to_append(&out.join(PENDING_INCREMENTAL_FILENAME))
         .map(drop)
         .map_err(crate::Error::from)
 }
@@ -216,8 +213,16 @@ pub fn write_config(out: &Path, excludes: &[String], gitignore: Option<bool>) {
     if let Some(b) = gitignore {
         config["gitignore"] = json!(b);
     }
+    write_build_config(out, &config);
+}
+/// Save `.graphicle_build.json`, unless a symbolic link is at its name (one
+/// the repository shipped): the atomic write would replace what it names.
+fn write_build_config(out: &Path, config: &Value) {
     let _ = fs::create_dir_all(out);
-    let _ = paths::write_json_atomic(&out.join(".graphicle_build.json"), &config, None, false);
+    let path = out.join(".graphicle_build.json");
+    if !crate::fsutil::is_link(&path) {
+        let _ = paths::write_json_atomic(&path, config, None, false);
+    }
 }
 pub fn build_excludes(out: &Path) -> Vec<String> {
     items(&read_config(out), "excludes")
@@ -245,8 +250,7 @@ pub fn write_flag_config(out: &Path, key: &str) {
 pub fn set_flag_config(out: &Path, key: &str, value: bool) {
     let mut config = read_config(out);
     config[key] = json!(value);
-    let _ = fs::create_dir_all(out);
-    let _ = paths::write_json_atomic(&out.join(".graphicle_build.json"), &config, None, false);
+    write_build_config(out, &config);
 }
 pub struct RebuildLock {
     file: Option<File>,
@@ -266,18 +270,24 @@ impl RebuildLock {
         // follows a link (O_NOFOLLOW) should one appear meanwhile, so the PID
         // write below never truncates the file a link names. A deliberate
         // difference: upstream opens the name with "a+" and truncates it.
+        // On Windows a junction there is removed as the folder link it is,
+        // and the open does not follow a link either (it opens the link
+        // itself and refuses it).
         let open = || {
-            if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-                fs::remove_file(&path).map_err(crate::Error::from)?;
+            if crate::fsutil::is_link(&path) {
+                fs::remove_file(&path)
+                    .or_else(|error| {
+                        if cfg!(windows) {
+                            fs::remove_dir(&path)
+                        } else {
+                            Err(error)
+                        }
+                    })
+                    .map_err(crate::Error::from)?;
             }
             let mut options = OpenOptions::new();
             options.create(true).read(true).write(true).truncate(false);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(nix::libc::O_NOFOLLOW);
-            }
-            options.open(&path).map_err(crate::Error::from)
+            crate::fsutil::open_write_no_follow(&path, &options).map_err(crate::Error::from)
         };
         #[cfg_attr(windows, allow(unused_mut))]
         let mut f = open()?;
@@ -2591,8 +2601,11 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             .map_err(crate::Error::from)?;
             result.changed = true;
         }
-        fs::write(out.join(".graphicle_root"), root_marker_value(path)?)
-            .map_err(crate::Error::from)?;
+        crate::fsutil::write_no_follow(
+            &out.join(".graphicle_root"),
+            root_marker_value(path)?.as_bytes(),
+        )
+        .map_err(crate::Error::from)?;
         stamp_manifest(out, &detected, &watch_root, &failed)?;
         crate::watch_gate::note_base(out, base_state.as_ref(), &failed_now);
         let manifest_seen = crate::watch_gate::FileStat::of(&out.join("manifest.json"));
@@ -2797,7 +2810,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             drop(tmp);
             return Err(refused(&refusal));
         }
-        fs::write(out.join(crate::exporters::html::HTML_STALE_MARKER), b"")
+        crate::fsutil::write_no_follow(&out.join(crate::exporters::html::HTML_STALE_MARKER), b"")
             .map_err(crate::Error::from)?;
         export::backup_if_protected(out, &mut build::Diagnostics::default());
         paths::os_replace_with_fallback(&tmp, &graph_path).map_err(crate::Error::from)?;
@@ -2838,8 +2851,11 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
     let mut manifest_seen = None;
     std::thread::scope(|scope| -> Result<()> {
         let warm = prewarm.then(|| scope.spawn(|| crate::cli::prewarm_query_snapshot(&graph_path)));
-        fs::write(out.join(".graphicle_root"), root_marker_value(path)?)
-            .map_err(crate::Error::from)?;
+        crate::fsutil::write_no_follow(
+            &out.join(".graphicle_root"),
+            root_marker_value(path)?.as_bytes(),
+        )
+        .map_err(crate::Error::from)?;
         stamp_manifest(out, &detected, &watch_root, &failed)?;
         crate::watch_gate::note_base(out, base_state.as_ref(), &failed_now);
         manifest_seen = crate::watch_gate::FileStat::of(&out.join("manifest.json"));
@@ -2961,7 +2977,7 @@ pub fn notify_only(path: &Path) -> Result<PathBuf> {
     refuse_output_leading_away(&path.join(paths::OUT_DIR.as_str()))?;
     let flag = path.join(paths::OUT_DIR.as_str()).join("needs_update");
     fs::create_dir_all(flag.parent().unwrap()).map_err(crate::Error::from)?;
-    fs::write(&flag, "1").map_err(crate::Error::from)?;
+    crate::fsutil::write_no_follow(&flag, b"1").map_err(crate::Error::from)?;
     Ok(flag)
 }
 /// The suffix a changed path is judged by: the project's declared language
@@ -3840,7 +3856,11 @@ pub fn is_resolution_input(path: &Path) -> bool {
 
 #[cfg(all(test, unix))]
 mod remote_folder_tests {
-    use super::{RebuildOptions, check_update, notify_only, read_config, rebuild, watch};
+    use super::{
+        RebuildOptions, check_update, drain_pending, notify_only, queue_pending,
+        queue_pending_full, queue_pending_incremental, read_config, rebuild, watch,
+        write_flag_config,
+    };
     use std::{
         path::{Path, PathBuf},
         sync::atomic::{AtomicBool, Ordering},
@@ -3935,5 +3955,59 @@ mod remote_folder_tests {
         check_update(&root, &mut messages);
         assert!(messages.is_empty(), "{messages:?}");
         assert!(notify_only(&root).is_err());
+    }
+
+    /// 0.1.21 review (r4): the marker files `watch` writes in the output
+    /// folder (the update flag, the queued-change files and lock, the root
+    /// marker) are not written through a local link the repository shipped
+    /// at their names, to `.git/config` or to a file that does not exist yet.
+    #[test]
+    fn markers_are_not_written_through_local_links_in_the_output_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        std::fs::write(root.join("a.py"), "x = 1\n").unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let config = root.join(".git/config");
+        std::fs::write(&config, "[core]\n").unwrap();
+        let out = root.join(crate::paths::OUT_DIR.as_str());
+        std::fs::create_dir_all(&out).unwrap();
+        let link = |name: &str, target: &Path| {
+            let _ = std::fs::remove_file(out.join(name));
+            std::os::unix::fs::symlink(target, out.join(name)).unwrap();
+        };
+        let missing = root.join("not-yet");
+        link("needs_update", &config);
+        assert!(notify_only(&root).is_err());
+        link(".pending_changes", &config);
+        assert!(queue_pending(&out, &[root.join("a.py")]).is_err());
+        assert!(drain_pending(&out).is_empty());
+        link(".pending_full", &missing);
+        assert!(queue_pending_full(&out).is_err());
+        link(".pending_incremental", &missing);
+        assert!(queue_pending_incremental(&out).is_err());
+        assert!(!missing.exists());
+        std::fs::remove_file(out.join(".pending_changes")).unwrap();
+        link(".pending.lock", &missing);
+        assert!(queue_pending(&out, &[root.join("a.py")]).is_err());
+        assert!(!missing.exists());
+        link(".graphicle_build.json", &config);
+        write_flag_config(&out, "docs");
+        assert!(crate::fsutil::is_link(&out.join(".graphicle_build.json")));
+        link(".graphicle_root", &config);
+        let outcome = rebuild(
+            &root,
+            &RebuildOptions {
+                acquire_lock: false,
+                no_cluster: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !outcome.as_ref().is_ok_and(|result| result.success),
+            "{:?}",
+            outcome.map(|result| result.messages)
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "[core]\n");
+        assert!(!missing.exists());
     }
 }

@@ -709,6 +709,11 @@ pub fn convert_office_file(
     if trim(&text).is_empty() {
         return Ok(None);
     }
+    // The converted folder can come with the repository: neither it nor the
+    // copy's name there is written through as a symbolic link.
+    if let Some(reason) = google_workspace::sidecar_link_refusal(path, out, root) {
+        return Err(format!("converted copy not written: {reason}").into());
+    }
     fs::create_dir_all(out).map_err(crate::Error::from)?;
     let output = google_workspace::sidecar_path(path, out, root)?;
     if output.exists() {
@@ -721,12 +726,13 @@ pub fn convert_office_file(
             _ => (),
         }
     }
-    fs::write(
+    fsutil::write_no_follow(
         &output,
         format!(
             "<!-- converted from {} -->\n\n{text}",
             path.file_name().unwrap_or_default().to_string_lossy()
-        ),
+        )
+        .as_bytes(),
     )
     .map_err(crate::Error::from)?;
     Ok(Some(output))

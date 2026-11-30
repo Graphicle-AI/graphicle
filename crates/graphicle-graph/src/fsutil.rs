@@ -349,6 +349,92 @@ fn open_no_follow_unchecked(real: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// The error [`open_write_no_follow`] returns for a symbolic link at the
+/// name it was to write.
+fn link_not_written(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{} is a symbolic link; nothing is written through it",
+            path.display()
+        ),
+    )
+}
+
+/// Whether `path` itself (not what it names) is a symbolic link, a Windows
+/// junction included.
+pub fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Open `path` for writing as `requested` says (create, truncate, append),
+/// without following a symbolic link at its last part: a link there (a
+/// junction too) is refused, never written through, so a name in an output
+/// folder that a repository shipped as a link to `.git/config` changes
+/// nothing there. A named pipe there is not waited on. The folders above
+/// the name are the caller's to have checked.
+pub fn open_write_no_follow(
+    path: &Path,
+    requested: &std::fs::OpenOptions,
+) -> io::Result<std::fs::File> {
+    if is_link(path) {
+        return Err(link_not_written(path));
+    }
+    let mut options = requested.clone();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => {
+            return Err(link_not_written(path));
+        }
+        Err(error) => return Err(error),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink() {
+            return Err(link_not_written(path));
+        }
+        // Another kind of reparse point (a cloud placeholder) is no link:
+        // it is opened as usual.
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            drop(file);
+            return requested.open(path);
+        }
+    }
+    Ok(file)
+}
+
+/// Write `bytes` to `path` as a regular file (created or truncated), never
+/// through a symbolic link at its last part ([`open_write_no_follow`]).
+pub fn write_no_follow(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    open_write_no_follow(path, &options)?.write_all(bytes)
+}
+
+/// Read `path` as text without following a symbolic link at its last part
+/// (refused, [`is_refusal`]). The folders above it are the caller's to
+/// have checked.
+pub fn read_text_no_follow(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    open_no_follow_unchecked(path)?.read_to_string(&mut text)?;
+    Ok(text)
+}
+
 /// The metadata of `path` without following a link to another machine:
 /// resolved first ([`resolve_missing`]), then the resolved path's own
 /// metadata, refused should its last part have become a link meanwhile.
