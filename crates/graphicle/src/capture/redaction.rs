@@ -110,7 +110,7 @@ static BASIC: LazyLock<Regex> = LazyLock::new(|| {
 /// Padded base64 with a digit, padding or mixed case (so `Basic configuration`
 /// stays).
 fn basic_credentials(value: &str) -> bool {
-    value.len() % 4 == 0
+    value.len().is_multiple_of(4)
         && (has_digit(value) || value.ends_with('=') || (has_upper(value) && has_lower(value)))
 }
 

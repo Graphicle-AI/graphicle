@@ -1902,16 +1902,13 @@ mod tests {
             json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":"Done."}}),
         ];
         let session = parse_codex(&transcript(&codex)).unwrap();
-        let documents = documents(Client::Codex, &session);
-        let stored = documents[0].to_string();
+        let patched = documents(Client::Codex, &session);
+        let stored = patched[0].to_string();
         assert!(
             !stored.contains("acquisition") && !stored.contains("confidential"),
             "{stored}"
         );
-        assert_eq!(
-            documents[0]["metadata"]["files_touched"],
-            json!(["src/lib.rs"])
-        );
+        assert_eq!(patched[0]["metadata"]["files_touched"], json!(["src/lib.rs"]));
         let claude = [
             json!({"type":"user","sessionId":"s-1","message":{"role":"user","content":"Read it"}}),
             json!({"type":"assistant","sessionId":"s-1","message":{"role":"assistant",
@@ -1923,9 +1920,9 @@ mod tests {
                 "content":[{"type":"text","text":"Done."}]}}),
         ];
         let session = parse_claude_code(&transcript(&claude)).unwrap();
-        let documents = documents(Client::ClaudeCode, &session);
-        assert!(!documents[0].to_string().contains("salary"));
-        assert_eq!(documents[0]["metadata"]["files_touched"], json!([]));
+        let read = documents(Client::ClaudeCode, &session);
+        assert!(!read[0].to_string().contains("salary"));
+        assert_eq!(read[0]["metadata"]["files_touched"], json!([]));
     }
 
     /// A Muse Code run whose prompt is private only starts no turn, and what
