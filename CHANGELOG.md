@@ -3,12 +3,151 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
-## Unreleased
+## 0.1.21 - 2026-12-01
 
-The engine takes in more of Graphify 0.9.104 to 0.9.120 (0.1.20 followed
-0.9.103, with part of 0.9.104 to 0.9.113). The port is not complete yet,
-so the engine still reports Graphify 0.9.103. Each file is extracted
-again once: the extraction output changed (AST cache schema 13).
+Every crate is at 0.1.21, and `graphicle --version` prints
+`graphicle 0.1.21 (core)`. The Python and TypeScript SDKs are at 0.1.21 too.
+This release fixes session capture storing some credential shapes as
+written (GHSA-m4pq-gpjq-wh9c), closes the remaining routes of the
+network-path advisory (GHSA-g6c9-j4vm-mwq4), and takes in more of
+Graphify 0.9.104 to 0.9.120. The first time 0.1.21 opens a data folder,
+it cleans the session turns stored by earlier builds (see Security).
+The engine still reports Graphify 0.9.103, as the port is not complete.
+Each file is extracted again once: the extraction output changed (AST
+cache schema 13).
+
+### Security: session capture (GHSA-m4pq-gpjq-wh9c)
+
+- Session capture (`graphicle sessions import`, which the Claude Code,
+  Codex and Muse Code hooks run) now masks many more credential shapes
+  before a turn is stored: URL userinfo with or without a password
+  (`https://user:pass@host`, `https://TOKEN@host`,
+  `postgresql://user:pass@host`); presigned-URL parameters
+  (`AWSAccessKeyId`, `Signature`, `X-Amz-Credential`, `X-Amz-Signature`,
+  `X-Amz-Security-Token`, and Google's and Azure's equivalents, also
+  inside a percent-encoded URL); base64
+  runs of 80 or more characters, also wrapped over lines; values of keys
+  ending in `_SECRET_ACCESS_KEY`, `_ACCESS_KEY`, `_SERVICE_KEY`,
+  `_ANON_KEY`, `_PRIVATE_KEY`, `_PASSWD`, `_CREDENTIAL` or `_DSN` (as
+  well as `token`, `password`, `secret` and `api_key`) in `KEY=value`,
+  `key: value`, quoted and JSON-escaped forms; GitHub installation
+  tokens followed by a JWT (`ghs_<id>_<jwt>`) and `ghr_` refresh tokens;
+  JWTs with a tiny payload; and Voyage (`pa-`), Resend (`re_`) and
+  Supabase (`sb_secret_`) keys. The code graph's credential rule now
+  also runs on captured text. Earlier builds stored these shapes
+  verbatim. (GHSA-m4pq-gpjq-wh9c)
+- The `cwd`, `git_branch`, `files_touched` and `tools` metadata of a
+  captured turn go through the same cleaning as its text.
+- A captured turn's `capture_policy` no longer says `"credentials":
+  "redacted"`; it says the masking is shape-based and best effort, not a
+  guarantee, and records the version of the rules (`redaction_rules`).
+- Turns captured by an earlier build are cleaned automatically: the
+  first time 0.1.21 opens a data folder (any command, the server, or the
+  next hook run), it re-applies the new rules to every stored session
+  turn, its earlier versions and its metadata, and drops caches and
+  notes derived from turns that changed. Other connectors' documents are
+  not touched. To clean a store right away after upgrading, run any
+  command against it, for example `graphicle status`. Copies made before
+  the upgrade (backups, archives, exports) still hold the old text.
+
+### Security: network paths (GHSA-g6c9-j4vm-mwq4)
+
+- The check that decides whether git may run in a folder now walks the
+  whole git directory and common directory (refs, packs and loose
+  objects, `info/*`, `shallow`, `sharedindex.*`, logs, hooks, rebase and
+  merge state), and every alternate object folder, and refuses any entry
+  that is a link to another machine. The walk lists names only, follows
+  local links to folders, skips submodule and linked-worktree git
+  folders (checked when git uses them) and Git LFS object files, and is
+  bounded (200,000 entries, 32 folders deep); a git folder past those
+  bounds is treated as not local.
+- The `info/alternates` file of the last alternate git reads (five
+  levels down) is checked too.
+- `core.worktree`, `core.excludesFile`, `core.attributesFile` and
+  `core.hooksPath` values that reach another machine through a link in
+  the repository are refused.
+- A `gitdir:`, `commondir` or alternates value with `..` is checked both
+  with links followed first and with `..` applied to the text (as
+  Windows and git's alternates reading do).
+- Freshness checks (`sync`, `status`, `ask`): before `git status` runs,
+  every index entry name must be a plain relative name (no root, drive,
+  `..`, and on Windows no `\` or `:`), and the untracked folders git
+  looks into are checked for a nested `.git` that leads to another
+  machine (ignored folders are checked themselves but not entered, as
+  git does). The same applies inside checked-out submodules. Every
+  gitlink now counts toward a bound (1,024) before it is checked.
+- `.gitignore` and `.graphicleignore` files that are links to another
+  machine are not read; the encoding-aware ignore reader refuses such
+  links.
+- Hook commands: a hook file, or a hooks folder, that leads to another
+  machine through a link is left alone; a hooks folder that git names
+  with `..` or through a link that leads nowhere is not used by
+  `graphicle setup` or `wiki hook`. The hooks list that `status` reports
+  no longer runs git in a repository whose git files point elsewhere.
+- Linked-worktree detection and the `info/exclude` lookup read `gitdir:`
+  and `commondir` exactly as git does (no trimming).
+- Windows verbatim paths (`\\?\C:\...`) are resolved as their plain
+  spelling names them: a `/` inside a part separates and `..` climbs, so
+  a link reached that way is checked. A resolved verbatim path that
+  would name another file without its prefix (a part ending in a dot or
+  a space) keeps the prefix.
+- Files read on a repository's behalf (`read_local`: Cargo manifests,
+  git pointer files, SCIP documents) and `.graphiclerc` are opened
+  without following a link at their name (`O_NOFOLLOW` on Unix,
+  `FILE_FLAG_OPEN_REPARSE_POINT` on Windows) and read from that handle,
+  so a link swapped in after the check is refused rather than followed.
+- `serve --watch`: the in-memory patch runs as a scan of the served
+  folder; a recorded `.graphicle_root` or stored source path on another
+  machine is not probed; a changed path below a link to another machine
+  counts as removed without the ignore rules reading its folders.
+- `watch` and rebuilds: a watched folder that a pull turned into (or put
+  below) a link to another machine stops the watch at the next poll and
+  is not rebuilt. A share-hosted watch keeps its own files during a scan
+  of another folder in the same process instead of treating them as
+  deleted.
+- An output folder shipped with a repository (`.graphicle/` as a link,
+  or links inside it) is not used: rebuilds and `serve --watch` refuse
+  it, the cache refuses linked cache folders and treats linked entries
+  as misses, cached paths on another machine are blanked on a hit,
+  stat-index keys on another machine are dropped, detection does not
+  walk a linked `memory/` folder or write converted copies through a
+  link, and backups, note adoption and the existing-graph check do not
+  read through such links.
+- `--cargo`: `**` in workspace members follows local links once per real
+  folder with a cap on folders listed; member patterns with a root or
+  drive (`/x`, and on Windows `\x` or `C:x`) are refused as
+  non-relative, as pathlib's glob refuses them; a dangling `Cargo.toml`
+  link is no longer taken as the discovered root manifest.
+
+### Changed
+
+- `watch` now exits with an error when the watched folder starts to lead
+  to another machine through a symbolic link; a rebuild or `serve
+  --watch` start fails with an error naming the output folder when it
+  leads to another machine.
+- A workspace member pattern such as `\crates\*` on Windows is now an
+  error ("Non-relative patterns are unsupported") instead of matching
+  below the workspace.
+- A git folder with more than 200,000 entries, or nested more than 32
+  folders deep, is treated as not local: git is not run there, and
+  freshness checks scan the folder instead.
+- On Windows, an index entry name holding `:` or `\` makes freshness
+  checks scan instead of using git.
+
+### Fixed
+
+- A git run that passes its time limit during a freshness check is now
+  killed on Windows as well, and on every platform it is waited for only
+  after the kill.
+- `git config` checks no longer depend on `GIT_CEILING_DIRECTORIES` when
+  the temporary folder's path contains `:` (Unix) or `;` (Windows).
+- An empty environment variable now counts as unset where Graphicle
+  reads a credential or a helper: a provider key in the model status
+  (#51), the worker queue password and model key of `redis-worker` (#52)
+  and `GRAPHICLE_DOCUMENT_HELPER` (#53).
+- An existing vault key is read without writing to the data folder, so a
+  store on read-only media opens (#54).
+- MCP: callers racing on the first load of a graph share one build.
 
 ### Extraction
 

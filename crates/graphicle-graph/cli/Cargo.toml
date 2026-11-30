@@ -1,6 +1,6 @@
 [package]
 name = "graphicle-graph"
-version = "0.1.20"
+version = "0.1.21"
 edition = "2024"
 rust-version = "1.94.1"
 publish = false
