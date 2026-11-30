@@ -286,6 +286,10 @@ pub fn patch_with(
     changed: &BTreeSet<PathBuf>,
     cache: Option<&ContextCache>,
 ) -> Result<Option<(Patched, BTreeSet<String>)>> {
+    // The whole patch runs as a scan of the watched folder: a path on
+    // another machine outside it, named by a changed file or the cache, is
+    // not looked at by extraction or the passes after it (GHSA-g6c9-j4vm-mwq4).
+    let _scan = crate::fsutil::begin_scan(watch_root);
     let mut touched = BTreeSet::new();
     let mut targets = vec![];
     for path in changed {
@@ -447,11 +451,23 @@ impl LiveGraph {
             .parent()
             .ok_or("graph.json has no parent directory")?
             .to_path_buf();
+        // The paths the output folder records (`.graphicle_root`, the stored
+        // source paths), which a repository can ship, are checked as a scan
+        // of `root` checks them (GHSA-g6c9-j4vm-mwq4).
+        if crate::fsutil::output_leads_away(&out) {
+            return Err(format!(
+                "{} leads to another machine; it is not served",
+                out.display()
+            )
+            .into());
+        }
+        let _scan = crate::fsutil::begin_scan(&root);
         // Stored source paths are relative to the directory the graph was built
         // from. `.graphicle_root` records the path it was given: absolute, or
         // relative to that directory. Confirm against the stored paths.
-        let marker = std::fs::read_to_string(out.join(".graphicle_root"))
+        let marker = crate::fsutil::read_local(&out.join(".graphicle_root"))
             .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
             .map(|s| PathBuf::from(s.trim_start_matches('\u{feff}').trim()));
         let graph = load_graph(&graph_path)?;
         let mut bases = vec![];
@@ -479,7 +495,15 @@ impl LiveGraph {
             .iter()
             .find(|base| {
                 !sample.is_empty()
-                    && sample.iter().filter(|s| base.join(s).exists()).count() * 2 > sample.len()
+                    && sample
+                        .iter()
+                        .filter(|s| {
+                            let path = base.join(s);
+                            crate::fsutil::may_follow(&path) && path.exists()
+                        })
+                        .count()
+                        * 2
+                        > sample.len()
             })
             .cloned()
             .unwrap_or_else(|| root.clone());
@@ -531,6 +555,10 @@ impl LiveGraph {
         let mut warnings = EncodingWarnings::default();
         // Link checks are remembered within this batch only ([`watch::present`]).
         crate::fsutil::forget_link_checks();
+        // The batch is looked at as a scan of the served folder: on a share
+        // the user chose, its own files are checked even while a scan of
+        // another folder runs in this process.
+        let _scan = crate::fsutil::begin_scan(&self.root);
         paths
             .into_iter()
             .map(|p| crate::detect_ignore::absolute_lexical(&p))
@@ -538,12 +566,22 @@ impl LiveGraph {
                 let Ok(rel) = p.strip_prefix(&self.root) else {
                     return false;
                 };
-                !p.starts_with(&self.out)
-                    && !rel.components().any(|c| {
+                if p.starts_with(&self.out)
+                    || rel.components().any(|c| {
                         let name = c.as_os_str().to_string_lossy();
                         name.starts_with('.') || name == crate::paths::OUT_DIR_NAME.as_str()
                     })
-                    && !ignore.predicate(p, &mut warnings).unwrap_or(false)
+                {
+                    return false;
+                }
+                // A path that is, or lies below, a link to another machine
+                // counts as removed; the ignore rules, which read the ignore
+                // files of its folders and test whether it is a folder, are
+                // not asked about it (GHSA-g6c9-j4vm-mwq4).
+                if !crate::fsutil::may_follow(p) {
+                    return true;
+                }
+                !ignore.predicate(p, &mut warnings).unwrap_or(false)
                     && (!watch::present(p) || watch::is_code(p))
             })
             .collect()
@@ -755,5 +793,92 @@ impl LiveGraph {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// On Unix `//x` is the local path `/x`: a file reached that way exists,
+    /// so a check that looked would find it.
+    fn remote(path: &Path) -> PathBuf {
+        PathBuf::from(format!("/{}", path.display()))
+    }
+
+    fn graph_json(dir: &Path) -> PathBuf {
+        let out = dir.join(".graphicle");
+        std::fs::create_dir_all(&out).unwrap();
+        let path = out.join("graph.json");
+        std::fs::write(
+            &path,
+            r#"{"directed":false,"multigraph":false,"graph":{},"nodes":[{"id":"a","label":"a","source_file":"pkg/a.py"},{"id":"b","label":"b","source_file":"pkg/b.py"}],"links":[]}"#,
+        )
+        .unwrap();
+        path
+    }
+
+    /// 0.1.21 (O11): the folder `.graphicle_root` names and the stored
+    /// source paths are not looked at on another machine, and an output
+    /// folder holding a link to another machine is not served.
+    #[test]
+    fn a_shipped_root_marker_on_another_machine_is_not_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        let (root, elsewhere) = (base.join("repo"), base.join("elsewhere"));
+        for rel in ["pkg/a.py", "pkg/b.py"] {
+            let file = elsewhere.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        let graph_path = graph_json(&root);
+        std::fs::write(
+            root.join(".graphicle/.graphicle_root"),
+            remote(&elsewhere).to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        let live = LiveGraph::new(&graph_path, &root).unwrap();
+        assert_eq!(live.project_root, live.root);
+
+        std::os::unix::fs::symlink(
+            remote(&elsewhere.join("pkg")),
+            root.join(".graphicle/cache"),
+        )
+        .unwrap();
+        assert!(LiveGraph::new(&graph_path, &root).is_err());
+    }
+
+    /// 0.1.21 (O11): a patch runs as a scan of the watched folder, so a
+    /// changed path spelled on another machine is not extracted.
+    #[test]
+    fn a_patch_does_not_look_at_paths_on_another_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        let file = root.join("a.py");
+        std::fs::write(&file, "def f():\n    return 1\n").unwrap();
+        let g = Graph::new(false, false);
+        let changed = BTreeSet::from([remote(&file)]);
+        assert!(patch(&g, &root, &root, &changed).unwrap().is_none());
+    }
+
+    /// 0.1.21 (O9): a changed path below a link to another machine counts
+    /// as removed without the ignore rules reading that folder's ignore file.
+    #[test]
+    fn a_path_below_a_link_to_another_machine_is_not_tested_by_ignore_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        let root = base.join("repo");
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("x.py"), "").unwrap();
+        std::fs::write(real.join(".gitignore"), "x.py\n").unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(remote(&real), root.join("sub")).unwrap();
+        let graph_path = graph_json(&root);
+        let live = LiveGraph::new(&graph_path, &root).unwrap();
+        let path = root.join("sub/x.py");
+        let relevant = live.relevant(BTreeSet::from([path.clone()]));
+        assert!(relevant.contains(&path), "{relevant:?}");
     }
 }

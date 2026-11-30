@@ -1258,6 +1258,18 @@ fn rebuild_unwarmed(path: &Path, options: &RebuildOptions) -> Result<RebuildResu
         .out
         .clone()
         .unwrap_or_else(|| path.join(paths::OUT_DIR.as_str()));
+    // A watched folder that has become a link to another machine (a pull
+    // replaced a folder above it), or an output folder that is or holds
+    // one, is not rebuilt, before anything is queued or locked there
+    // (GHSA-g6c9-j4vm-mwq4).
+    refuse_folder_leading_away(path)?;
+    if crate::fsutil::output_leads_away(&out) {
+        return Err(format!(
+            "{} leads to another machine; nothing is read or written there",
+            out.display()
+        )
+        .into());
+    }
     let mut opts = options.clone();
     if options.acquire_lock {
         // #1059: a request must not be dropped when another rebuild is
@@ -3020,6 +3032,18 @@ fn watch_snapshot(root: &Path, ignore: &mut detect::IgnoreState, ignores: &mut S
     }
     out
 }
+/// An error when the folder `path` leads to another machine through a link
+/// on the way ([`crate::fsutil::chosen_folder_leads_away`]).
+fn refuse_folder_leading_away(path: &Path) -> Result<()> {
+    if crate::fsutil::chosen_folder_leads_away(path) {
+        return Err(format!(
+            "{} leads to another machine through a symbolic link; it is not watched or rebuilt",
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
+}
 pub fn watch(
     path: &Path,
     debounce: f64,
@@ -3029,7 +3053,9 @@ pub fn watch(
     if !debounce.is_finite() || debounce < 0.0 {
         return Err("debounce must be a finite nonnegative number".into());
     }
+    refuse_folder_leading_away(path)?;
     let root = resolved(path);
+    refuse_folder_leading_away(&root)?;
     // Building the rules checks tracked paths for links ([`present`]).
     crate::fsutil::forget_link_checks();
     let mut ignore = detect::IgnoreState::new(
@@ -3042,11 +3068,9 @@ pub fn watch(
     // changes; a change rebuilds and flags semantic re-extraction (0.9.87).
     let rc_path = root.join(crate::rcfile::RC_FILENAME);
     let rc_state = |path: &Path| {
-        // A link to another machine is not followed (GHSA-g6c9-j4vm-mwq4).
-        if crate::fsutil::link_points_remote(path) {
-            return None;
-        }
-        fs::metadata(path).ok().map(|m| {
+        // A link to another machine is not followed (GHSA-g6c9-j4vm-mwq4):
+        // the metadata is the resolved file's own.
+        crate::fsutil::local_metadata(path).ok().map(|m| {
             let ns = m
                 .modified()
                 .ok()
@@ -3079,6 +3103,12 @@ pub fn watch(
     ));
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(500));
+        // Checked at each poll: a pull can replace a folder above the
+        // watched one with a link to another machine.
+        if let Err(error) = refuse_folder_leading_away(&root) {
+            announce(&error.to_string());
+            return Err(error);
+        }
         let rc_next = rc_state(&rc_path);
         if rc_next != rc_prior {
             rc_prior = rc_next;
@@ -3737,4 +3767,66 @@ pub fn is_resolution_input(path: &Path) -> bool {
             mid.is_empty()
                 || (mid.len() > 1 && mid.starts_with('.') && !mid[1..].contains(['/', '\\']))
         })
+}
+
+#[cfg(all(test, unix))]
+mod remote_folder_tests {
+    use super::{RebuildOptions, rebuild, watch};
+    use std::{
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicBool, Ordering},
+        time::{Duration, Instant},
+    };
+
+    /// On Unix `//x` is the local path `/x`, spelled as a share.
+    fn remote(path: &Path) -> PathBuf {
+        PathBuf::from(format!("/{}", path.display()))
+    }
+
+    /// 0.1.21 (P7): a watched folder whose parent a pull replaced with a
+    /// link to another machine stops the watch at the next poll.
+    #[test]
+    fn a_watched_folder_that_becomes_a_link_to_another_machine_stops_the_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        let app = base.join("pkg/app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("a.py"), "x = 1\n").unwrap();
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        let result = std::thread::scope(|scope| {
+            let watching = scope.spawn(|| watch(&app, 0.0, &stop, |_| {}));
+            std::thread::sleep(Duration::from_millis(700));
+            std::fs::rename(base.join("pkg"), base.join("real")).unwrap();
+            std::os::unix::fs::symlink(remote(&base.join("real")), base.join("pkg")).unwrap();
+            // A watch that never notices is stopped, and fails the test.
+            while !watching.is_finished() && started.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            stop.store(true, Ordering::Relaxed);
+            watching.join().unwrap()
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("another machine"), "{error}");
+    }
+
+    /// 0.1.21: an output folder holding a link to another machine (one a
+    /// repository shipped) is neither locked, queued nor rebuilt.
+    #[test]
+    fn an_output_folder_holding_a_link_to_another_machine_is_not_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        std::fs::write(root.join("a.py"), "x = 1\n").unwrap();
+        let out = root.join(crate::paths::OUT_DIR.as_str());
+        std::fs::create_dir_all(&out).unwrap();
+        let elsewhere = root.join("elsewhere");
+        std::os::unix::fs::symlink(remote(&elsewhere), out.join("cache")).unwrap();
+        let error = rebuild(&root, &RebuildOptions::default())
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(error.contains("another machine"), "{error}");
+        assert!(!elsewhere.exists());
+        assert!(!out.join(".pending_full").exists());
+    }
 }

@@ -236,7 +236,7 @@ fn redact_rationale_labels(mut result: Value) -> Value {
 /// reference resolved to `\\host\share\x.csproj`: the reference stays in the
 /// graph as text, but no later pass, cache check or reader opens the path
 /// (GHSA-g6c9-j4vm-mwq4).
-fn strip_remote_paths(mut value: Value) -> Value {
+pub(crate) fn strip_remote_paths(mut value: Value) -> Value {
     const KEYS: [&str; 3] = ["source_file", "target_file", "target_path"];
     let refused = |text: &str| {
         let path = Path::new(text);
@@ -1233,9 +1233,14 @@ fn keep_cached_syntax(dir: &Path, path: &Path, entry: &Path) {
     };
     let mut stored = dir.join(hash);
     stored.set_extension("json");
-    let Ok(bytes) = std::fs::read(&stored) else {
+    // Not through a link at the entry's name (a shipped output folder can
+    // hold one; GHSA-g6c9-j4vm-mwq4).
+    let mut bytes = Vec::new();
+    let read = crate::fsutil::open_no_follow(&stored)
+        .and_then(|mut file| std::io::Read::read_to_end(&mut file, &mut bytes));
+    if read.is_err() {
         return;
-    };
+    }
     let _ = match kind {
         StoredSyntax::Python => facts::PythonSyntax::decode(path, &bytes).map(|s| {
             parse_cache::keep_facts(facts::PYTHON_SYNTAX, path, Box::new(s));

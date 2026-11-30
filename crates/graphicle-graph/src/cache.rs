@@ -431,11 +431,19 @@ impl ExtractionCache {
     }
     pub fn base(&self, root: &Path) -> Result<PathBuf> {
         let out = Path::new(&self.output);
-        Ok(if out.is_absolute() {
+        let base = if out.is_absolute() {
             out.into()
         } else {
             resolve(root)?.join(out)
-        })
+        };
+        // The output folder can come with the repository: a cache there that
+        // is, or lies below, a link to another machine is not used
+        // (GHSA-g6c9-j4vm-mwq4). A folder the user configured on a share
+        // stays usable; the check is remembered per thread.
+        if !crate::fsutil::may_use_output(&base.join("cache")) {
+            return Err(refused_cache(&base));
+        }
+        Ok(base)
     }
     pub fn stat_file(&self, root: &Path) -> Result<PathBuf> {
         Ok(self.base(root)?.join("cache/stat-index.json"))
@@ -466,9 +474,15 @@ impl ExtractionCache {
         if kind == "ast" {
             let base = d;
             d = base.join(self.ast_version());
+            if !crate::fsutil::may_use_output(&d) {
+                return Err(refused_cache(&d));
+            }
             self.cleanup_stale(&base, &d);
         } else if let Some(fp) = fp.filter(|s| !s.is_empty()) {
             d = d.join(format!("p{fp}"));
+        }
+        if !crate::fsutil::may_use_output(&d) {
+            return Err(refused_cache(&d));
         }
         fs::create_dir_all(&d).map_err(crate::Error::from)?;
         Ok(d)
@@ -485,6 +499,10 @@ impl ExtractionCache {
         let location = options.cache_root.as_deref().unwrap_or(&options.root);
         let base = self.base(location).ok()?.join("cache").join("syntax");
         let d = base.join(self.ast_version());
+        // Not a folder through a link to another machine (see `base`).
+        if !crate::fsutil::may_use_output(&d) {
+            return None;
+        }
         self.cleanup_stale(&base, &d);
         Some(d)
     }
@@ -552,10 +570,15 @@ impl ExtractionCache {
         self.stat_index_anchor = Some(anchor.clone());
         self.stat_index_path = Some(p.clone());
         self.stat_index.clear();
-        if let Ok(s) = fs::read_to_string(&p)
+        if let Ok(s) = read_entry(&p)
             && let Ok(Value::Object(raw)) = serde_json::from_str(&s)
         {
             for (k, v) in raw {
+                // A shipped index may name a file on another machine, which
+                // a later flush would look at: such a key is dropped.
+                if crate::fsutil::is_unc_like(Path::new(&k)) {
+                    continue;
+                }
                 if Path::new(&k).is_absolute() {
                     self.stat_index.entry(k).or_insert(v);
                 } else {
@@ -587,7 +610,7 @@ impl ExtractionCache {
         };
         let mut on_disk = Map::new();
         for (k, v) in &self.stat_index {
-            if Path::new(k).exists() {
+            if crate::fsutil::may_follow(Path::new(k)) && Path::new(k).exists() {
                 let key = self
                     .stat_index_anchor
                     .as_ref()
@@ -877,16 +900,16 @@ impl ExtractionCache {
             .cache_dir(location, &options.kind, fp.as_deref())?
             .join(format!("{hash}.json"));
         let mut legacy = false;
-        if fp.is_some() && !entry.exists() && options.allow_legacy {
+        if fp.is_some() && !regular_entry(&entry) && options.allow_legacy {
             let p = self
                 .cache_dir(location, &options.kind, None)?
                 .join(format!("{hash}.json"));
-            if p.exists() {
+            if regular_entry(&p) {
                 entry = p;
                 legacy = true;
             }
         }
-        if !entry.exists() {
+        if !regular_entry(&entry) {
             return Ok(None);
         }
         Ok(Some(CacheEntryLocation { entry, legacy }))
@@ -897,7 +920,7 @@ impl ExtractionCache {
         path: &Path,
         options: &CacheOptions,
     ) -> Result<LocatedEntry> {
-        let data = match fs::read_to_string(&location.entry) {
+        let data = match read_entry(&location.entry) {
             Ok(d) => d,
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err(e.into()),
             Err(_) => return Ok(LocatedEntry::Miss),
@@ -928,6 +951,10 @@ impl ExtractionCache {
             // A source under a walked directory alias can carry ROOT_MARKER
             // too. Restore it before treating ordinary relative paths as such.
             restore_entry_paths(&mut result, path, &options.root);
+            // An entry can come with the repository (a shipped output
+            // folder): a path in it on another machine is blanked as a fresh
+            // extraction's is (GHSA-g6c9-j4vm-mwq4).
+            result = crate::extract::strip_remote_paths(result);
             // A recorded target file that is gone makes the replayed edges
             // name a path the run cannot remap: re-extract instead (#4185).
             let targets = result
@@ -1200,7 +1227,7 @@ impl ExtractionCache {
             &entries.iter().zip(paths).collect::<Vec<_>>(),
             workers,
             |(entry, path)| match entry {
-                Ok(Some(entry)) if entry.exists() => {
+                Ok(Some(entry)) if regular_entry(entry) => {
                     let location = CacheEntryLocation {
                         entry: entry.clone(),
                         legacy: false,
@@ -1582,6 +1609,29 @@ fn write_syntax(dir: &Path, hash: &str, bytes: &[u8]) {
             )
         });
 }
+/// Whether a cache entry is a regular file. Graphicle writes its entries as
+/// regular files, so a symbolic link in their place (one a repository
+/// shipped) is no entry and is not followed (GHSA-g6c9-j4vm-mwq4).
+fn regular_entry(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+/// A cache file's text, read without following a link at its name
+/// ([`crate::fsutil::open_no_follow`]).
+fn read_entry(path: &Path) -> std::io::Result<String> {
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut crate::fsutil::open_no_follow(path)?, &mut text)?;
+    Ok(text)
+}
+/// The error for a cache folder that leads to another machine.
+fn refused_cache(path: &Path) -> crate::Error {
+    crate::Error::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!(
+            "{} leads to another machine; the cache there is not used",
+            ps(path)
+        ),
+    ))
+}
 fn atomic_write(path: &Path, bytes: &[u8], prefix: &str) -> Result<()> {
     let parent = path.parent().ok_or("cache entry has no parent")?;
     let mut f = tempfile::Builder::new()
@@ -1615,6 +1665,83 @@ fn json_files(dir: &Path, recursive: bool, files: &mut Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0.1.21: a cache shipped with the repository does not make Graphicle
+    /// look at another machine: a cache folder linked away is refused, an
+    /// entry linked away is a miss, a stored path on another machine is
+    /// blanked on a hit, and an index key on another machine is dropped
+    /// (on Unix `//x` is the local `/x`: a look through it would succeed).
+    #[cfg(unix)]
+    #[test]
+    fn a_shipped_cache_does_not_reach_another_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let entry_text = r#"{"nodes":[{"id":"a","label":"a","source_file":"//host/share/a.py"}],"edges":[{"source":"a","target":"a","relation":"calls","target_file":"//host/share/b.py"}]}"#;
+        fs::write(elsewhere.join("x.json"), entry_text).unwrap();
+        let options = CacheOptions {
+            root: root.clone(),
+            ..Default::default()
+        };
+        let source = root.join("a.py");
+        fs::write(&source, "x = 1\n").unwrap();
+        let _scan = crate::fsutil::begin_scan(&root);
+
+        let plain = root.join("plain.json");
+        fs::write(&plain, entry_text).unwrap();
+        let location = CacheEntryLocation {
+            entry: plain,
+            legacy: false,
+        };
+        match ExtractionCache::parse_located(&location, &source, &options).unwrap() {
+            LocatedEntry::Hit(value) => {
+                assert!(!value.to_string().contains("//host"), "{value}");
+            }
+            _ => panic!("expected a hit"),
+        }
+        let linked = root.join("linked.json");
+        std::os::unix::fs::symlink(format!("/{}", elsewhere.join("x.json").display()), &linked)
+            .unwrap();
+        assert!(!regular_entry(&linked));
+        let location = CacheEntryLocation {
+            entry: linked,
+            legacy: false,
+        };
+        assert!(matches!(
+            ExtractionCache::parse_located(&location, &source, &options).unwrap(),
+            LocatedEntry::Miss
+        ));
+
+        let out = root.join("out");
+        fs::create_dir_all(out.join("cache")).unwrap();
+        fs::write(
+            out.join("cache/stat-index.json"),
+            r#"{"//host/share/x.py": {"hash": "0"}, "a.py": {"hash": "1"}}"#,
+        )
+        .unwrap();
+        let mut cache = ExtractionCache {
+            output: "out".into(),
+            ..Default::default()
+        };
+        cache.ensure_index(&root, None).unwrap();
+        assert!(cache.stat_index.keys().all(|k| !k.contains("//host")));
+        assert_eq!(cache.stat_index.len(), 1);
+
+        let linked_out = root.join("linked-out");
+        fs::create_dir_all(&linked_out).unwrap();
+        std::os::unix::fs::symlink(
+            format!("/{}", elsewhere.display()),
+            linked_out.join("cache"),
+        )
+        .unwrap();
+        let linked_cache = ExtractionCache {
+            output: "linked-out".into(),
+            ..Default::default()
+        };
+        assert!(linked_cache.base(&root).is_err());
+    }
+
     #[test]
     fn embedded_session_flushes_when_its_owner_leaves_scope() {
         let root = tempfile::tempdir().unwrap();

@@ -229,7 +229,9 @@ pub fn obsidian_safe_stem(label: &str, limit: i64) -> String {
     }
 }
 pub fn is_generated_note(path: &Path) -> bool {
-    let Ok(file) = fs::File::open(path) else {
+    // An output folder can come with the repository: a note there is not
+    // read through a link to another machine (GHSA-g6c9-j4vm-mwq4).
+    let Ok(file) = fsutil::open_local(path) else {
         return false;
     };
     let mut bytes = Vec::new();
@@ -281,6 +283,7 @@ pub fn adopt_pre_manifest_notes(out: &Path) -> BTreeSet<String> {
         .into_iter()
         .flatten()
         .filter_map(|p| p.ok())
+        .filter(|p| !fsutil::entry_points_remote(p))
         .filter(|p| p.path().extension().is_some_and(|e| e == "md") && is_generated_note(&p.path()))
         .map(|p| p.file_name().to_string_lossy().into_owned())
         .collect()
@@ -362,10 +365,17 @@ pub enum ExistingGraph {
     Malformed,
 }
 pub fn existing_graph_node_count(path: &Path) -> ExistingGraph {
-    if !path.exists() || security::check_graph_file_size_cap(path).is_err() {
+    // The graph may sit in an output folder shipped with the repository:
+    // not looked at through a link to another machine (GHSA-g6c9-j4vm-mwq4).
+    if !fsutil::may_follow(path)
+        || !path.exists()
+        || security::check_graph_file_size_cap(path).is_err()
+    {
         return ExistingGraph::Nothing;
     }
-    let raw = match fs::read_to_string(path) {
+    let raw = match fsutil::read_local(path)
+        .and_then(|bytes| String::from_utf8(bytes).map_err(std::io::Error::other))
+    {
         Ok(s) => s,
         Err(_) => {
             return if fs::metadata(path).is_ok_and(|m| m.len() > 0) {
@@ -391,9 +401,20 @@ pub fn backup_if_protected(out: &Path, d: &mut Diagnostics) -> Option<PathBuf> {
     backup_if_protected_at(out, &chrono::Local::now().format("%Y-%m-%d").to_string(), d)
 }
 pub fn backup_if_protected_at(out: &Path, today: &str, d: &mut Diagnostics) -> Option<PathBuf> {
-    if std::env::var_os("GRAPHICLE_NO_BACKUP").is_some_and(|s| !s.is_empty())
-        || !out.join("graph.json").exists()
-    {
+    if std::env::var_os("GRAPHICLE_NO_BACKUP").is_some_and(|s| !s.is_empty()) {
+        return None;
+    }
+    // The output folder can come with the repository: nothing is read or
+    // copied there through a link to another machine (GHSA-g6c9-j4vm-mwq4).
+    let backup = out.join(today);
+    if fsutil::output_leads_away(out) || fsutil::output_leads_away(&backup) {
+        d.stderr.push(format!(
+            "[graphicle] warning: backup skipped ({} leads to another machine) - continuing with overwrite",
+            out.display()
+        ));
+        return None;
+    }
+    if !out.join("graph.json").exists() {
         return None;
     }
     let semantic = out.join(".graphicle_semantic_marker").exists();
@@ -408,7 +429,6 @@ pub fn backup_if_protected_at(out: &Path, today: &str, d: &mut Diagnostics) -> O
     if !semantic && !curated {
         return None;
     }
-    let backup = out.join(today);
     // Today's backup is reused only when it holds every artifact present
     // beside an identical graph.json: a snapshot an earlier copy left
     // incomplete is copied again (Graphify 0.9.100, #3769).
@@ -1195,6 +1215,56 @@ pub fn to_cypher(graph: &Graph, output: &Path) -> Result<()> {
         lines.push(format!("MATCH (a {{id: '{}'}}), (b {{id: '{}'}}) MERGE (a)-[:{rel} {{confidence: '{}'}}]->(b);",cypher_escape(u),cypher_escape(v),cypher_escape(conf)));
     }
     fs::write(output, lines.join("\n")).map_err(crate::Error::from)
+}
+
+#[cfg(all(test, unix))]
+mod output_link_tests {
+    use super::*;
+
+    /// 0.1.21: the out-folder helpers do not read, copy or adopt through a
+    /// link to another machine that a repository shipped in its output
+    /// folder (on Unix `//x` is the local `/x`: a look through it would
+    /// succeed).
+    #[test]
+    fn out_folder_helpers_do_not_follow_links_to_another_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fsutil::resolve_missing(dir.path()).unwrap();
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("graph.json"), r#"{"nodes":[{"id":"a"}]}"#).unwrap();
+        fs::write(elsewhere.join("labels.json"), r#"{"0":"Curated"}"#).unwrap();
+        fs::write(
+            elsewhere.join("note.md"),
+            "---\ntags:\n  - graphicle/code\n---\n",
+        )
+        .unwrap();
+        let remote = |name: &str| PathBuf::from(format!("/{}", elsewhere.join(name).display()));
+
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(remote("graph.json"), out.join("linked.json")).unwrap();
+        assert!(matches!(
+            existing_graph_node_count(&out.join("linked.json")),
+            ExistingGraph::Nothing
+        ));
+        assert!(is_generated_note(&elsewhere.join("note.md")));
+        std::os::unix::fs::symlink(remote("note.md"), out.join("note.md")).unwrap();
+        assert!(adopt_pre_manifest_notes(&out).is_empty());
+
+        fs::write(out.join("graph.json"), r#"{"nodes":[]}"#).unwrap();
+        std::os::unix::fs::symlink(remote("labels.json"), out.join(".graphicle_labels.json"))
+            .unwrap();
+        let mut d = Diagnostics::default();
+        assert!(backup_if_protected_at(&out, "2026-12-01", &mut d).is_none());
+        assert!(!out.join("2026-12-01").exists());
+        if std::env::var_os("GRAPHICLE_NO_BACKUP").is_none() {
+            assert!(
+                d.stderr.iter().any(|m| m.contains("another machine")),
+                "{:?}",
+                d.stderr
+            );
+        }
+    }
 }
 
 #[cfg(test)]

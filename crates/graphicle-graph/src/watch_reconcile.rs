@@ -450,6 +450,11 @@ pub fn plan(
     // Links made since the last plan are seen; within it, folders already
     // checked are remembered.
     crate::fsutil::forget_link_checks();
+    // The stored files are looked at as a scan of the watched folder looks
+    // at them: on a share the user chose, its own files are there to be
+    // checked even while a scan of another folder runs in this process; a
+    // path on another machine outside it is not looked at.
+    let _scan = crate::fsutil::begin_scan(o.watch_root);
     let sp = StoredSourcePaths::new(existing, o.out, o.project_root, o.watch_root)
         .with_scan(o.code_files);
     let current = o
@@ -1189,6 +1194,39 @@ mod tests {
         )
         .unwrap();
         (result, messages)
+    }
+
+    /// 0.1.21 (P2): a stored file of a watched folder on a share stays alive
+    /// while a scan of another folder runs in the process (on Unix `//x` is
+    /// the local `/x`, spelled as a share).
+    #[cfg(unix)]
+    #[test]
+    fn a_share_hosted_file_stays_alive_while_another_scan_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        fs::write(root.join("keep.bin"), "x").unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let _other_scan = crate::fsutil::begin_scan(other.path());
+        let share = PathBuf::from(format!("/{}", root.display()));
+        let existing = json!({
+            "nodes": [{"id": "keep", "label": "keep", "source_file": "keep.bin", "_origin": "semantic"}],
+            "links": [],
+            "hyperedges": [],
+        });
+        let (result, _) = reconcile_plain(
+            &share,
+            existing,
+            json!({"nodes": [], "edges": [], "hyperedges": []}),
+            &[],
+            true,
+        );
+        let ids = result["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["keep"]);
     }
 
     // Graphify 0.9.101, #4896: test_sourceless_ast_collision_keeps_semantic_tier.

@@ -145,9 +145,22 @@ impl StoredSourcePaths {
             normalize_cache: RefCell::new(HashMap::new()),
         };
         let mut prefix = None;
-        if let Ok(s) = std::fs::read_to_string(out.join(".graphicle_root")) {
+        // `.graphicle_root` and the stored paths come from the output folder,
+        // which a repository can ship: they are looked at as a scan of the
+        // watched folder looks (a path on another machine outside it is not;
+        // GHSA-g6c9-j4vm-mwq4).
+        let _scan = crate::fsutil::begin_scan(watch_root);
+        let marker = crate::fsutil::read_local(&out.join(".graphicle_root"))
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        if let Some(s) = marker {
             let path = PathBuf::from(s.trim_start_matches('\u{feff}').trim());
             if path.is_absolute() {
+                // A recorded root on another machine that the scan may not
+                // look at is not taken.
+                if !crate::fsutil::may_look_at(&path) {
+                    return result;
+                }
                 let p = resolved(&path);
                 result.existing_source_root = if anchors(existing, &p, 25) {
                     p
@@ -247,8 +260,10 @@ impl StoredSourcePaths {
         // the scan no longer lists the sidecar (its document is gone).
         if !n.is_empty() && !n.contains('/') && !Path::new(&n).is_absolute() {
             let sidecar = self.converted.join(&n);
-            if sidecar.is_file()
-                && !root.join(&n).exists()
+            let here = root.join(&n);
+            if crate::fsutil::may_follow(&sidecar)
+                && sidecar.is_file()
+                && !(crate::fsutil::may_follow(&here) && here.exists())
                 && self
                     .scanned_sidecars
                     .as_ref()
@@ -291,7 +306,8 @@ fn anchors(existing: &Value, root: &Path, sample: usize) -> bool {
                 continue;
             }
             checked += 1;
-            if root.join(crate::paths::normpath(&n)).exists() {
+            let path = root.join(crate::paths::normpath(&n));
+            if crate::fsutil::may_follow(&path) && path.exists() {
                 return true;
             }
             if checked >= sample {
@@ -306,6 +322,33 @@ fn anchors(existing: &Value, root: &Path, sample: usize) -> bool {
 mod tests {
     use super::StoredSourcePaths;
     use serde_json::json;
+
+    /// 0.1.21 (O11): a shipped `.graphicle_root` naming another machine is
+    /// not looked at (on Unix `//x` is the local `/x`, so a look would find
+    /// the stored files there and take it as the source root).
+    #[cfg(unix)]
+    #[test]
+    fn a_root_marker_on_another_machine_is_not_looked_at() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = crate::fsutil::resolve_missing(temp.path()).unwrap();
+        let (root, elsewhere) = (base.join("repo"), base.join("elsewhere"));
+        std::fs::create_dir_all(elsewhere.join("pkg")).unwrap();
+        std::fs::write(elsewhere.join("pkg/a.py"), "").unwrap();
+        let out = root.join(".graphicle");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(
+            out.join(".graphicle_root"),
+            format!("/{}", elsewhere.display()),
+        )
+        .unwrap();
+        let existing = json!({"nodes": [{"id": "a", "source_file": "pkg/a.py"}]});
+        let paths = StoredSourcePaths::new(&existing, &out, &root, &root);
+        assert!(
+            !paths.existing_source_root.starts_with(&elsewhere),
+            "{}",
+            paths.existing_source_root.display()
+        );
+    }
 
     /// A watch of a subfolder rebases its extraction to the project: a
     /// sidecar's file name stays as it is (it is no path under the

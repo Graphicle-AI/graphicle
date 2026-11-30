@@ -41,7 +41,15 @@ pub fn member_manifest_paths(root: &Path, data: &toml::Value) -> Result<Vec<Path
         return Ok(paths);
     };
     for pattern in members.iter().filter_map(toml::Value::as_str) {
-        if Path::new(pattern).is_absolute() {
+        // A pattern with a root or a drive (`/x`, and on Windows `\x` or
+        // `C:x`) is not relative, as pathlib's glob says: on Windows `\x`
+        // names the drive's root, not a folder below the workspace.
+        let anchored = Path::new(pattern).has_root()
+            || matches!(
+                Path::new(pattern).components().next(),
+                Some(Component::Prefix(_))
+            );
+        if Path::new(pattern).is_absolute() || anchored {
             return Err("NotImplementedError: Non-relative patterns are unsupported".into());
         }
         if pattern.is_empty() {
@@ -106,18 +114,45 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
             let mut candidates = Vec::new();
             if *part == "**" {
                 candidates.push(base.clone());
+                // Local links are followed, as glob follows them, but each
+                // real folder is entered once and the walk is bounded in
+                // depth and in folders listed: `a -> .` beside `b -> .`
+                // would otherwise list 2^depth folders.
+                let mut entered = std::collections::HashSet::new();
+                if let Ok(real) = crate::fsutil::resolve_missing(base) {
+                    entered.insert(real);
+                }
+                let mut listed = 0usize;
                 let mut stack = vec![(base.clone(), 0usize)];
                 while let Some((folder, depth)) = stack.pop() {
+                    listed += 1;
+                    if listed > MAX_FOLDERS_LISTED {
+                        return Err(format!(
+                            "ValueError: workspace member pattern {pattern:?} lists more than {MAX_FOLDERS_LISTED} folders"
+                        )
+                        .into());
+                    }
                     let Ok(entries) = std::fs::read_dir(&folder) else {
                         continue;
                     };
                     for entry in entries.flatten() {
-                        if crate::fsutil::entry_points_remote(&entry) || depth >= 32 {
+                        if depth >= 32 || crate::fsutil::entry_points_remote(&entry) {
                             continue;
                         }
-                        if entry.path().is_dir() {
-                            candidates.push(entry.path());
-                            stack.push((entry.path(), depth + 1));
+                        let path = entry.path();
+                        let is_dir = match entry.file_type() {
+                            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+                            _ => path.is_dir(),
+                        };
+                        if !is_dir {
+                            continue;
+                        }
+                        candidates.push(path.clone());
+                        let Ok(real) = crate::fsutil::resolve_missing(&path) else {
+                            continue;
+                        };
+                        if entered.insert(real) {
+                            stack.push((path, depth + 1));
                         }
                     }
                 }
@@ -154,10 +189,14 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     Ok(current)
 }
 
+/// The most folders one `**` part of a workspace member pattern lists.
+const MAX_FOLDERS_LISTED: usize = 100_000;
+
 /// Whether `path` is a file reached without a symbolic link to another
-/// machine (GHSA-g6c9-j4vm-mwq4).
+/// machine (GHSA-g6c9-j4vm-mwq4), judged from the resolved file's own
+/// metadata rather than by following the path again.
 pub fn local_file(path: &Path) -> bool {
-    !crate::fsutil::link_points_remote(path) && path.is_file()
+    crate::fsutil::local_metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 /// Bounded-depth search for a `Cargo.toml` below *root* (0.9.66, #3678),
@@ -180,7 +219,12 @@ pub fn discover_root_manifest(root: &Path) -> Option<PathBuf> {
             }
             if path.is_dir() {
                 dirs.push(path);
-            } else if depth > 0 && path.file_name().is_some_and(|n| n == "Cargo.toml") {
+            } else if depth > 0
+                && path.file_name().is_some_and(|n| n == "Cargo.toml")
+                && local_file(&path)
+            {
+                // Only a file: a dangling link or another kind of entry
+                // named `Cargo.toml` would sort first and then fail to load.
                 found.push(path);
             }
         }
@@ -322,4 +366,86 @@ pub fn introspect_cargo(root: &Path) -> Result<Value> {
         }
     }
     Ok(json!({"nodes":nodes,"edges":edges}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn members(patterns: &[&str]) -> toml::Value {
+        toml::Value::Table(toml::map::Map::from_iter([(
+            "workspace".to_string(),
+            toml::Value::Table(toml::map::Map::from_iter([(
+                "members".to_string(),
+                toml::Value::Array(
+                    patterns
+                        .iter()
+                        .map(|p| toml::Value::String((*p).into()))
+                        .collect(),
+                ),
+            )])),
+        )]))
+    }
+
+    fn manifest(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "[package]\nname = \"x\"\n").unwrap();
+    }
+
+    /// 0.1.21 (O14): a member pattern with a root or a drive is not
+    /// relative (pathlib's glob refuses it), on every host.
+    #[test]
+    fn anchored_member_patterns_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(member_manifest_paths(dir.path(), &members(&["/crates/*"])).is_err());
+        #[cfg(windows)]
+        for pattern in [r"\crates\*", "C:crates", r"\\host\share\x"] {
+            assert!(
+                member_manifest_paths(dir.path(), &members(&[pattern])).is_err(),
+                "{pattern}"
+            );
+        }
+    }
+
+    /// 0.1.21 (O4, out5 C6): `**` follows local links once per real
+    /// folder, so two links to `.` do not multiply the walk, and repeated
+    /// `**` parts match what one does.
+    #[test]
+    fn double_star_walks_each_real_folder_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        manifest(&root.join("crates/x/Cargo.toml"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(".", root.join("a")).unwrap();
+            std::os::unix::fs::symlink(".", root.join("b")).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let found = member_manifest_paths(&root, &members(&["**"])).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert!(
+            found.contains(&root.join("crates/x/Cargo.toml")),
+            "{found:?}"
+        );
+        let once = member_manifest_paths(&root, &members(&["**/x"])).unwrap();
+        let twice = member_manifest_paths(&root, &members(&["**/**/x"])).unwrap();
+        assert_eq!(once, twice);
+        assert!(once.contains(&root.join("crates/x/Cargo.toml")), "{once:?}");
+    }
+
+    /// 0.1.21 (O5): a dangling link named `Cargo.toml` is not taken for
+    /// the discovered root manifest.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_manifest_link_is_not_discovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::os::unix::fs::symlink(root.join("missing.toml"), root.join("a/Cargo.toml")).unwrap();
+        manifest(&root.join("b/Cargo.toml"));
+        assert_eq!(
+            discover_root_manifest(&root),
+            Some(root.join("b/Cargo.toml"))
+        );
+    }
 }
