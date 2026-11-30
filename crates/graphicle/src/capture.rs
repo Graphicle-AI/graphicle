@@ -161,9 +161,11 @@ fn hidden_tag(lower: &str, at: usize) -> Option<(bool, usize, usize)> {
         let from = lower.len() - after.len();
         if closing {
             let trimmed = after.trim_start_matches(|c: char| c.is_ascii_whitespace());
-            return trimmed
-                .starts_with('>')
-                .then_some((true, kind, lower.len() - trimmed.len() + 1));
+            return trimmed.starts_with('>').then_some((
+                true,
+                kind,
+                lower.len() - trimmed.len() + 1,
+            ));
         }
         let end = after.find('>').map_or(lower.len(), |end| from + end + 1);
         return Some((false, kind, end));
@@ -1849,7 +1851,10 @@ mod tests {
                 "{content}"
             );
             let metadata = &documents[0]["metadata"];
-            assert_eq!(metadata["tools"], json!(["mcp:[credential redacted]:query"]));
+            assert_eq!(
+                metadata["tools"],
+                json!(["mcp:[credential redacted]:query"])
+            );
             assert_eq!(
                 metadata["capture_policy"]["credentials_redacted"], 1,
                 "{client:?}"

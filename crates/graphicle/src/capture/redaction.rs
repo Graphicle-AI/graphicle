@@ -94,8 +94,7 @@ static KEYED: LazyLock<Regex> = LazyLock::new(|| {
 /// A `Bearer` token: eight or more token characters with a digit, or 24 or
 /// more (so `bearer of bad news` and `Bearer realm` stay).
 static BEARER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|\\[nrt]|[^A-Za-z0-9_])bearer[ \t]+(?P<v>[A-Za-z0-9._~+/=-]{8,})")
-        .unwrap()
+    Regex::new(r"(?i)(?:^|\\[nrt]|[^A-Za-z0-9_])bearer[ \t]+(?P<v>[A-Za-z0-9._~+/=-]{8,})").unwrap()
 });
 
 fn bearer_token(token: &str) -> bool {
@@ -832,7 +831,11 @@ mod tests {
         let base64 =
             "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3ODk=";
         assert_eq!(
-            check(&format!(r#"{{"stdout":"cert:\n{base64}"}}"#), &[base64], &[]),
+            check(
+                &format!(r#"{{"stdout":"cert:\n{base64}"}}"#),
+                &[base64],
+                &[]
+            ),
             r#"{"stdout":"cert:\n[credential redacted]"}"#
         );
     }
@@ -910,7 +913,9 @@ mod tests {
         let tail = "MZYbRa0Pk7Iq8lHw2XaQ1Y5";
         for (text, rest) in [
             (
-                format!("-----BEGIN RSA PRIVATE KEY-----\n{line}\n{line}\n{tail}\n\nThe output was cut off."),
+                format!(
+                    "-----BEGIN RSA PRIVATE KEY-----\n{line}\n{line}\n{tail}\n\nThe output was cut off."
+                ),
                 "\n\nThe output was cut off.",
             ),
             (
@@ -928,9 +933,13 @@ mod tests {
         let credential = format!("AS{}", "IAQ7X2M9K4V8R3T6P1%2F20261130");
         let signature = "9f8e7d6c5b4a39281706f5e4d3c2b1a0";
         let text = format!(
-            r#"{{"url":"https://b.s3.amazonaws.com/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={credential}&X-Amz-Signature={signature}&sig={signature}"}}"#
+            r#"{{"url":"https://b.s3.amazonaws.com/k?X-Amz-Algorithm=AWS4-HMAC-SHA256\u0026X-Amz-Credential={credential}\u0026X-Amz-Signature={signature}\u0026sig={signature}"}}"#
         );
-        check(&text, &[credential.as_str(), signature], &[r"&X-Amz-Signature="]);
+        check(
+            &text,
+            &[credential.as_str(), signature],
+            &[r"\u0026X-Amz-Signature="],
+        );
     }
 
     #[test]
@@ -944,18 +953,33 @@ mod tests {
         let line = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0";
         let next = "NTY3ODlBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWmFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6";
         assert_eq!(
-            check(&format!("{line}\n{next}\nDone deploying service."), &[line, next], &[]),
+            check(
+                &format!("{line}\n{next}\nDone deploying service."),
+                &[line, next],
+                &[]
+            ),
             "[credential redacted]\nDone deploying service."
         );
         let single = format!("{line}{next}");
         assert_eq!(
-            check(&format!(r#"{{"stdout":"{single}\nok"}}"#), &[single.as_str()], &[]),
+            check(
+                &format!(r#"{{"stdout":"{single}\nok"}}"#),
+                &[single.as_str()],
+                &[]
+            ),
             r#"{"stdout":"[credential redacted]\nok"}"#
         );
         // Lines of different lengths are not one run; each long one is.
         let other = format!("{next}Zm9vYmFy");
-        let out = check(&format!("{single}\n{other}\n{line}"), &[single.as_str(), other.as_str()], &[line]);
-        assert_eq!(out, format!("[credential redacted]\n[credential redacted]\n{line}"));
+        let out = check(
+            &format!("{single}\n{other}\n{line}"),
+            &[single.as_str(), other.as_str()],
+            &[line],
+        );
+        assert_eq!(
+            out,
+            format!("[credential redacted]\n[credential redacted]\n{line}")
+        );
     }
 
     #[test]
@@ -976,6 +1000,9 @@ mod tests {
         let (_, metadata, changed) = rework("plain text", &stored.to_string()).unwrap();
         assert!(changed && !metadata.contains(&token), "{metadata}");
         let (_, again, changed) = rework("plain text", &metadata).unwrap();
-        assert!(!changed && again.contains("\"credentials_redacted\":1"), "{again}");
+        assert!(
+            !changed && again.contains("\"credentials_redacted\":1"),
+            "{again}"
+        );
     }
 }
