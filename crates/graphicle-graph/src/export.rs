@@ -1405,7 +1405,11 @@ mod output_link_tests {
             backup_if_protected_at(&out, "2026-12-01", &mut d),
             Some(backup.clone())
         );
-        assert!(fs::symlink_metadata(backup.join("graph.json")).unwrap().is_file());
+        assert!(
+            fs::symlink_metadata(backup.join("graph.json"))
+                .unwrap()
+                .is_file()
+        );
         let mut d = Diagnostics::default();
         assert_eq!(
             backup_if_protected_at(&out, "2026-12-01", &mut d),
