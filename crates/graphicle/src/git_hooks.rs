@@ -571,7 +571,10 @@ mod tests {
         ] {
             assert_eq!(top_level(&local, away), None, "{away}");
         }
-        assert_eq!(top_level(&local, &local.to_string_lossy()), Some(local.clone()));
+        assert_eq!(
+            top_level(&local, &local.to_string_lossy()),
+            Some(local.clone())
+        );
         // A link in the folder to another machine.
         std::os::unix::fs::symlink(format!("/{}", base.display()), local.join("wt")).unwrap();
         assert_eq!(top_level(&local, "wt"), None);

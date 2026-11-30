@@ -4759,8 +4759,7 @@ fn connected_without_store(directory: &Path, folders: &[PathBuf], home: &Path) -
         }
         for hook in capture_hooks(folder, home) {
             let what = format!("{} capture hooks in {}", hook.client, tilde(&hook.file));
-            if hook.imports_into(directory, normalized) && !found.contains(&what)
-            {
+            if hook.imports_into(directory, normalized) && !found.contains(&what) {
                 found.push(what);
             }
         }

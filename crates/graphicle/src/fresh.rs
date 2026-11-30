@@ -2575,7 +2575,10 @@ mod tests {
             &[("sub", true), ("sub/a.txt", false)][..],
             &[("sub", false), ("sub", true)][..],
         ] {
-            assert!(!untracked_repos_are_local(&tmp, &staged(names)), "{names:?}");
+            assert!(
+                !untracked_repos_are_local(&tmp, &staged(names)),
+                "{names:?}"
+            );
         }
 
         let store = tempfile::tempdir().unwrap();
