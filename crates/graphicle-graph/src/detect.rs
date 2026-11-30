@@ -811,13 +811,14 @@ mod tests {
     #[test]
     fn output_folders_linked_to_another_machine_are_not_used() {
         let temp = tempfile::tempdir().unwrap();
-        let root = fsutil::resolve_missing(temp.path()).unwrap();
+        let base = fsutil::resolve_missing(temp.path()).unwrap();
+        let root = base.join("repo");
         let out = root.join(paths::OUT_DIR.as_str());
         fs::create_dir_all(&out).unwrap();
-        let notes = root.join("notes-elsewhere");
+        let notes = base.join("notes-elsewhere");
         fs::create_dir_all(&notes).unwrap();
         fs::write(notes.join("note.md"), "a remembered note").unwrap();
-        let sidecars = root.join("sidecars-elsewhere");
+        let sidecars = base.join("sidecars-elsewhere");
         fs::create_dir_all(&sidecars).unwrap();
         std::os::unix::fs::symlink(format!("/{}", notes.display()), out.join("memory")).unwrap();
         std::os::unix::fs::symlink(format!("/{}", sidecars.display()), out.join("converted"))
