@@ -237,7 +237,7 @@ fn redact_rationale_labels(mut result: Value) -> Value {
 /// graph as text, but no later pass, cache check or reader opens the path
 /// (GHSA-g6c9-j4vm-mwq4).
 pub(crate) fn strip_remote_paths(mut value: Value) -> Value {
-    const KEYS: [&str; 3] = ["source_file", "target_file", "target_path"];
+    const KEYS: [&str; 4] = ["source_file", "target_file", "target_path", "origin_file"];
     let refused = |text: &str| {
         let path = Path::new(text);
         crate::fsutil::is_unc_like(path) && !crate::fsutil::may_look_at(path)
@@ -1325,7 +1325,9 @@ fn warn_symbolless_files<P: PerFile>(per: &[P], paths: &[PathBuf], root: &Path) 
         if get_extractor(p).is_none() || r.node_count().is_none_or(|n| n != 1) {
             continue;
         }
-        let size = match std::fs::read(p) {
+        // Through the shared reader: not a path on another machine, nor a
+        // link to one swapped in since the scan (GHSA-g6c9-j4vm-mwq4).
+        let size = match crate::fsutil::read_local(p) {
             Ok(bytes) => {
                 let blank = bytes
                     .utf8_chunks()
@@ -1985,7 +1987,9 @@ fn assemble_records(
         root,
         options.cache_root.as_deref(),
     )))
-    .filter(|dir| dir.is_dir());
+    // Not a folder through a link to another machine (a shipped output
+    // folder), which `resolved` leaves as it is spelled.
+    .filter(|dir| crate::fsutil::may_follow(dir) && dir.is_dir());
     let converted = converted.as_deref();
     per_dispatch!(&mut per, p => norm::normalize_ids(paths, &mut nodes, &mut edges, &mut p[..], root, converted));
     drop(profiled);
@@ -2978,6 +2982,17 @@ pub fn dispatch(r: &Value) -> Result<Value> {
         serde_json::from_value::<Vec<PathBuf>>(r.get("paths").cloned().unwrap_or(json!([])))
             .map_err(crate::Error::from)?;
     let options: ExtractOptions = serde_json::from_value(r.clone()).map_err(crate::Error::from)?;
+    // The single-file and listing actions run as a scan of the folder they
+    // are given (the whole-corpus ones begin their own): a path on another
+    // machine that a file names is not looked at (GHSA-g6c9-j4vm-mwq4).
+    let _scan = matches!(action, "extractor" | "header_kind" | "file" | "collect").then(|| {
+        let folder = match (options.root.as_deref(), action) {
+            (Some(root), _) => root,
+            (None, "collect") => path,
+            (None, _) => path.parent().unwrap_or(Path::new(".")),
+        };
+        crate::fsutil::begin_scan(folder)
+    });
     Ok(match action {
         "extractor" => json!(get_extractor(path)),
         "header_kind" => json!(header_kind(path, r["objc"] == true)),
@@ -3452,6 +3467,28 @@ mod tests {
         assert_eq!(
             sorted(&out["content_failed_sources"]),
             spelled(&[&tabbed, &nameless])
+        );
+    }
+
+    /// 0.1.21 review (r3): a stub's `origin_file` on another machine is
+    /// blanked with the other paths during a scan, and the single-file
+    /// action runs as a scan of the file's folder.
+    #[test]
+    fn origin_files_on_another_machine_are_blanked() {
+        let dir = tempfile::tempdir().unwrap();
+        let _scan = crate::fsutil::begin_scan(dir.path());
+        let value = strip_remote_paths(json!({"nodes":[
+            {"id":"a","origin_file":"//host/share/lib.rs"},
+            {"id":"b","origin_file":"src/lib.rs"}
+        ]}));
+        assert_eq!(value["nodes"][0]["origin_file"], "");
+        assert_eq!(value["nodes"][1]["origin_file"], "src/lib.rs");
+        let file = dir.path().join("a.py");
+        std::fs::write(&file, "def f():\n    return 1\n").unwrap();
+        let out = dispatch(&json!({"action":"file","path": file.to_string_lossy()})).unwrap();
+        assert!(
+            out["nodes"].as_array().is_some_and(|n| !n.is_empty()),
+            "{out}"
         );
     }
 }

@@ -196,7 +196,10 @@ pub fn merge_changed(groups: &[Vec<PathBuf>]) -> Vec<PathBuf> {
         .collect()
 }
 pub fn read_config(out: &Path) -> Value {
-    fs::read(out.join(".graphicle_build.json"))
+    // The output folder can come with the repository: its config is not
+    // read through a link to another machine (GHSA-g6c9-j4vm-mwq4); a
+    // folder the user chose on a share is read there.
+    crate::fsutil::read_chosen(&out.join(".graphicle_build.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .filter(Value::is_object)
@@ -1263,13 +1266,7 @@ fn rebuild_unwarmed(path: &Path, options: &RebuildOptions) -> Result<RebuildResu
     // one, is not rebuilt, before anything is queued or locked there
     // (GHSA-g6c9-j4vm-mwq4).
     refuse_folder_leading_away(path)?;
-    if crate::fsutil::output_leads_away(&out) {
-        return Err(format!(
-            "{} leads to another machine; nothing is read or written there",
-            out.display()
-        )
-        .into());
-    }
+    refuse_output_leading_away(&out)?;
     let mut opts = options.clone();
     if options.acquire_lock {
         // #1059: a request must not be dropped when another rebuild is
@@ -1341,6 +1338,10 @@ fn rebuild_unwarmed(path: &Path, options: &RebuildOptions) -> Result<RebuildResu
         // Late arrivals: even a full rebuild only saw files as they were when
         // it walked the corpus. Bounded so a storm of commits quiesces.
         for _ in 0..20 {
+            // A pull during the rebuild may have turned the folder or the
+            // output folder into a link to another machine.
+            refuse_folder_leading_away(path)?;
+            refuse_output_leading_away(&out)?;
             let late_full = drain_pending_full(&out);
             let late_incremental = drain_pending_incremental(&out);
             let late = drain_pending(&out);
@@ -2940,11 +2941,9 @@ fn stop_early(
     Ok(result)
 }
 pub fn check_update(path: &Path, messages: &mut Vec<String>) -> bool {
-    if path
-        .join(paths::OUT_DIR.as_str())
-        .join("needs_update")
-        .exists()
-    {
+    let flag = path.join(paths::OUT_DIR.as_str()).join("needs_update");
+    // Not looked at through a link to another machine (GHSA-g6c9-j4vm-mwq4).
+    if crate::fsutil::may_follow(&flag) && flag.exists() {
         messages.push(format!(
             "[graphicle check-update] Pending non-code changes in {}.",
             path.display()
@@ -2957,6 +2956,9 @@ pub fn check_update(path: &Path, messages: &mut Vec<String>) -> bool {
     true
 }
 pub fn notify_only(path: &Path) -> Result<PathBuf> {
+    // Nothing is written in an output folder that leads to another machine
+    // (GHSA-g6c9-j4vm-mwq4).
+    refuse_output_leading_away(&path.join(paths::OUT_DIR.as_str()))?;
     let flag = path.join(paths::OUT_DIR.as_str()).join("needs_update");
     fs::create_dir_all(flag.parent().unwrap()).map_err(crate::Error::from)?;
     fs::write(&flag, "1").map_err(crate::Error::from)?;
@@ -3071,6 +3073,18 @@ fn watch_snapshot(root: &Path, ignore: &mut detect::IgnoreState, ignores: &mut S
     }
     out
 }
+/// An error when the output folder `out` is, holds, or lies below a link to
+/// another machine ([`crate::fsutil::output_leads_away`]).
+fn refuse_output_leading_away(out: &Path) -> Result<()> {
+    if crate::fsutil::output_leads_away(out) {
+        return Err(format!(
+            "{} leads to another machine; nothing is read or written there",
+            out.display()
+        )
+        .into());
+    }
+    Ok(())
+}
 /// An error when the folder `path` leads to another machine through a link
 /// on the way ([`crate::fsutil::chosen_folder_leads_away`]).
 fn refuse_folder_leading_away(path: &Path) -> Result<()> {
@@ -3095,6 +3109,15 @@ pub fn watch(
     refuse_folder_leading_away(path)?;
     let root = resolved(path);
     refuse_folder_leading_away(&root)?;
+    // The output folders the watch reads (its config) and a rebuild or the
+    // flag writes: not one that leads to another machine.
+    let outs = [
+        root.join(paths::OUT_DIR.as_str()),
+        path.join(paths::OUT_DIR.as_str()),
+    ];
+    for out in &outs {
+        refuse_output_leading_away(out)?;
+    }
     // Building the rules checks tracked paths for links ([`present`]).
     crate::fsutil::forget_link_checks();
     let mut ignore = detect::IgnoreState::new(
@@ -3143,8 +3166,15 @@ pub fn watch(
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(500));
         // Checked at each poll: a pull can replace a folder above the
-        // watched one with a link to another machine.
-        if let Err(error) = refuse_folder_leading_away(&root) {
+        // watched one (as named or as resolved), or the output folder, with
+        // a link to another machine.
+        let checked = refuse_folder_leading_away(path)
+            .and_then(|()| refuse_folder_leading_away(&root))
+            .and_then(|()| {
+                outs.iter()
+                    .try_for_each(|out| refuse_output_leading_away(out))
+            });
+        if let Err(error) = checked {
             announce(&error.to_string());
             return Err(error);
         }
@@ -3810,7 +3840,7 @@ pub fn is_resolution_input(path: &Path) -> bool {
 
 #[cfg(all(test, unix))]
 mod remote_folder_tests {
-    use super::{RebuildOptions, rebuild, watch};
+    use super::{RebuildOptions, check_update, notify_only, read_config, rebuild, watch};
     use std::{
         path::{Path, PathBuf},
         sync::atomic::{AtomicBool, Ordering},
@@ -3867,5 +3897,43 @@ mod remote_folder_tests {
         assert!(error.contains("another machine"), "{error}");
         assert!(!elsewhere.exists());
         assert!(!out.join(".pending_full").exists());
+    }
+
+    /// 0.1.21 review (r3): `watch` refuses an output folder holding a link
+    /// to another machine before it reads the folder's config, and the
+    /// update flag is neither written nor looked at through such a link.
+    #[test]
+    fn a_watch_or_flag_does_not_use_an_output_folder_leading_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        std::fs::write(root.join("a.py"), "x = 1\n").unwrap();
+        let out = root.join(crate::paths::OUT_DIR.as_str());
+        std::fs::create_dir_all(&out).unwrap();
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(
+            elsewhere.join("build.json"),
+            r#"{"excludes": ["from-elsewhere"]}"#,
+        )
+        .unwrap();
+        std::fs::write(elsewhere.join("needs_update"), "1").unwrap();
+        std::os::unix::fs::symlink(
+            remote(&elsewhere.join("build.json")),
+            out.join(".graphicle_build.json"),
+        )
+        .unwrap();
+        assert_eq!(read_config(&out), serde_json::json!({}));
+        let stop = AtomicBool::new(true);
+        let error = watch(&root, 0.0, &stop, |_| {}).unwrap_err().to_string();
+        assert!(error.contains("another machine"), "{error}");
+        std::os::unix::fs::symlink(
+            remote(&elsewhere.join("needs_update")),
+            out.join("needs_update"),
+        )
+        .unwrap();
+        let mut messages = vec![];
+        check_update(&root, &mut messages);
+        assert!(messages.is_empty(), "{messages:?}");
+        assert!(notify_only(&root).is_err());
     }
 }

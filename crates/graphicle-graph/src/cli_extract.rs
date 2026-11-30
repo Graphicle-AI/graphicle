@@ -355,6 +355,16 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
     let allow_dedup_shrink = a.flag("allow-dedup-shrink");
     let out_root = state::resolve(&a.path("out", a.path("output", &target)));
     let dir = out_root.join(paths::OUT_DIR.as_str());
+    // The output folder can come with the repository: one that is, holds or
+    // lies below a link to another machine is not used, before anything is
+    // made, read or written there (GHSA-g6c9-j4vm-mwq4).
+    if crate::fsutil::output_leads_away(&dir) {
+        return Err(format!(
+            "{} leads to another machine; nothing is read or written there",
+            dir.display()
+        )
+        .into());
+    }
     fs::create_dir_all(&dir).map_err(crate::Error::from)?;
     let effective_excludes = if a.all("exclude").is_empty() {
         crate::watch::build_excludes(&dir)

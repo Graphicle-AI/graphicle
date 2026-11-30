@@ -183,13 +183,15 @@ impl Detector {
                     ));
                     continue;
                 }
-                if follow && child.is_symlink() && !ig::resolves_under_root(&child, &rules.root) {
-                    state.sensitive.push(format!(
-                        "{} [symlink target outside scan root]",
-                        fsutil::path_string(&child)
-                    ));
-                    continue;
-                }
+            }
+            // In the memory folder too: a link there leading outside the
+            // scan root is not walked (its files would all be refused).
+            if follow && child.is_symlink() && !ig::resolves_under_root(&child, &rules.root) {
+                state.sensitive.push(format!(
+                    "{} [symlink target outside scan root]",
+                    fsutil::path_string(&child)
+                ));
+                continue;
             }
             if follow || !child.is_symlink() {
                 self.walk(&child, in_memory, follow, rules, state, active)?;
@@ -253,7 +255,12 @@ impl Detector {
         // The output folder can come with the repository: its `memory`
         // folder is not looked at through a link to another machine
         // (GHSA-g6c9-j4vm-mwq4).
-        let memory_exists = fsutil::may_follow(&memory) && memory.exists();
+        // Nor through a link outside the project: every file there would be
+        // refused as outside the scan root anyway, after a walk of whatever
+        // the link names (`/`, a mounted share).
+        let memory_exists = fsutil::may_follow(&memory)
+            && memory.exists()
+            && ig::resolves_under_root(&memory, &root);
         let mut scan_roots = vec![root.clone()];
         if memory_exists {
             scan_roots.push(memory.clone());
@@ -834,5 +841,31 @@ mod tests {
         assert!(!text.contains("note.md"), "{text}");
         assert!(text.contains("converted copy not written"), "{text}");
         assert_eq!(fs::read_dir(&sidecars).unwrap().count(), 0);
+    }
+
+    /// 0.1.21 review (r3): a `memory` folder that is a link outside the
+    /// project (to `/`, a mounted share) is not walked: its files would all
+    /// be refused, after a walk of whatever the link names.
+    #[cfg(unix)]
+    #[test]
+    fn a_memory_folder_linked_outside_the_project_is_not_walked() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = fsutil::resolve_missing(temp.path()).unwrap();
+        let root = base.join("repo");
+        let out = root.join(paths::OUT_DIR.as_str());
+        fs::create_dir_all(&out).unwrap();
+        let outside = base.join("outside");
+        fs::create_dir_all(outside.join("deep")).unwrap();
+        fs::write(outside.join("deep/outside-note.md"), "not the project's").unwrap();
+        std::os::unix::fs::symlink(&outside, out.join("memory")).unwrap();
+        fs::write(root.join("kept.md"), "one two three").unwrap();
+        let options = DetectOptions {
+            gitignore: false,
+            ..Default::default()
+        };
+        let result = Detector::default().detect(&root, &options).unwrap();
+        let text = result.to_string();
+        assert!(!text.contains("outside-note.md"), "{text}");
+        assert!(text.contains("kept.md"), "{text}");
     }
 }

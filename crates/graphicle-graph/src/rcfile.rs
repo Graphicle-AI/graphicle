@@ -625,6 +625,44 @@ mod tests {
         assert!(load_rc_file(&folder).unwrap().languages.is_empty());
     }
 
+    /// 0.1.21 review (r3): a link reaching another machine on its second hop
+    /// is refused as the first hop is, and a named pipe in the rc file's
+    /// place is no config and is not waited on.
+    #[cfg(unix)]
+    #[test]
+    fn a_two_hop_link_or_a_pipe_is_no_rc_file() {
+        let _state = exclusive();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fsutil::resolve_missing(dir.path()).unwrap();
+        let real = root.join("real.rc");
+        fs::write(&real, "language.inc=php\n").unwrap();
+        let (hops, piped) = (root.join("hops"), root.join("piped"));
+        for repo in [&hops, &piped] {
+            fs::create_dir_all(repo).unwrap();
+        }
+        std::os::unix::fs::symlink(format!("/{}", real.display()), hops.join("hop")).unwrap();
+        std::os::unix::fs::symlink("hop", hops.join(RC_FILENAME)).unwrap();
+        assert!(load_rc_file(&hops).unwrap().languages.is_empty());
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(piped.join(RC_FILENAME))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(load_rc_file(&piped).map(|c| c.languages.is_empty()).ok());
+        });
+        assert_eq!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .ok()
+                .flatten(),
+            Some(true)
+        );
+    }
+
     #[test]
     fn a_language_line_maps_an_extension_to_a_canonical_suffix() {
         let _state = exclusive();

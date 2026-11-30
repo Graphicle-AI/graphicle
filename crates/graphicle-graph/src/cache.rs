@@ -459,7 +459,9 @@ impl ExtractionCache {
         Ok(self.base(root)?.join("cache/stat-index.json"))
     }
     pub fn cleanup_stale(&mut self, base: &Path, current: &Path) {
-        if !self.cleaned_ast_dirs.insert(ps(current)) || !base.is_dir() {
+        // Not through a link (one a repository shipped as the versions'
+        // folder): its entries are no stale versions of this cache.
+        if !self.cleaned_ast_dirs.insert(ps(current)) || !real_folder(base) {
             return;
         }
         let Ok(children) = fs::read_dir(base) else {
@@ -470,11 +472,14 @@ impl ExtractionCache {
             if p == current {
                 continue;
             }
-            if p.is_dir() && child.file_name().to_string_lossy().starts_with('v') {
-                if !fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
-                    let _ = fs::remove_dir_all(p);
-                }
-            } else if p.extension().is_some_and(|s| s == "json") {
+            // The entry's own type: a link (to another machine, say) is
+            // neither followed nor removed as a folder (GHSA-g6c9-j4vm-mwq4).
+            let Ok(kind) = child.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && child.file_name().to_string_lossy().starts_with('v') {
+                let _ = fs::remove_dir_all(p);
+            } else if !kind.is_dir() && p.extension().is_some_and(|s| s == "json") {
                 let _ = fs::remove_file(p);
             }
         }
@@ -618,6 +623,12 @@ impl ExtractionCache {
             self.stat_index_dirty = false;
             return;
         };
+        // The cache folder may have become a link to another machine since
+        // the index was bound (a pull during `watch` or `serve`).
+        if !path.parent().is_some_and(crate::fsutil::may_use_output) {
+            self.stat_index_dirty = false;
+            return;
+        }
         let mut on_disk = Map::new();
         for (k, v) in &self.stat_index {
             if crate::fsutil::may_follow(Path::new(k)) && Path::new(k).exists() {
@@ -659,7 +670,7 @@ impl ExtractionCache {
     ) -> Result<String> {
         let p = normalize(path);
         let root = normalize(root);
-        if !p.is_file() {
+        if !local_file(&p, &crate::fsutil::share_home(&root)) {
             return Err(format!("file_hash requires a file, got: {}", ps(&p)).into());
         }
         self.ensure_index(&root, cache_root)?;
@@ -686,11 +697,12 @@ impl ExtractionCache {
             next += 1;
         }
         let root = normalize(root);
+        let home = crate::fsutil::share_home(&root);
         let memo = HashMemo::shared(self.granularity());
         let this = &*self;
         let probes = crate::par::map(&paths[next..], workers, |path| {
             let p = normalize(path);
-            if !p.is_file() {
+            if !local_file(&p, &home) {
                 return HashProbe::failed(
                     format!("file_hash requires a file, got: {}", ps(&p)).into(),
                 );
@@ -970,11 +982,15 @@ impl ExtractionCache {
             let targets = result
                 .as_object_mut()
                 .and_then(|m| m.shift_remove(CACHED_TARGETS_KEY));
+            let home = crate::fsutil::share_home(&options.root);
             if let Some(Value::Array(targets)) = targets
-                && !targets
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .all(|t| crate::inputs::is_file(&target_file_path(t, &options.root)))
+                && !targets.iter().filter_map(Value::as_str).all(|t| {
+                    // A stored target on another machine counts as gone, in
+                    // a scan or not (a shipped entry; GHSA-g6c9-j4vm-mwq4).
+                    let path = target_file_path(t, &options.root);
+                    !crate::fsutil::leaves_share(home.as_deref(), &path)
+                        && crate::inputs::is_file(&path)
+                })
             {
                 return Ok(LocatedEntry::Miss);
             }
@@ -1381,10 +1397,20 @@ impl ExtractionCache {
                     .collect::<Result<BTreeSet<_>>>()
             })
             .transpose()?;
+        // A `source_file` a model wrote can name a path on another machine
+        // or one through a link to it: not looked at (GHSA-g6c9-j4vm-mwq4).
+        let home = crate::fsutil::share_home(&options.root);
+        let is_file = |p: &Path| local_file(p, &home);
         let recover = |f: &str| -> Result<(PathBuf, PathBuf)> {
             let mut path = matcher.identity(f)?;
-            let mut resolved = resolve(&path).or_else(|_| absolute(&path))?;
-            if !resolved.is_file()
+            // Not resolved either when it is off the project's share:
+            // resolving looks at each part.
+            let mut resolved = if crate::fsutil::leaves_share(home.as_deref(), &path) {
+                path.clone()
+            } else {
+                resolve(&path).or_else(|_| absolute(&path))?
+            };
+            if !is_file(&resolved)
                 && let Some(allowed) = &allowed
             {
                 let matches = allowed
@@ -1412,7 +1438,7 @@ impl ExtractionCache {
         }
         let skipped = |f: &str| -> Result<bool> {
             let (path, resolved) = recover(f)?;
-            Ok(!resolved.is_file()
+            Ok(!is_file(&resolved)
                 || allowed
                     .as_ref()
                     .is_some_and(|allowed| !allowed.contains(&path)))
@@ -1448,7 +1474,7 @@ impl ExtractionCache {
         let group_count = groups.len();
         for (f, mut result) in groups {
             let (path, p) = recover(&f)?;
-            if !p.is_file() {
+            if !is_file(&p) {
                 not_file += 1;
                 continue;
             }
@@ -1619,6 +1645,12 @@ fn write_syntax(dir: &Path, hash: &str, bytes: &[u8]) {
             )
         });
 }
+/// Whether `p` is a file to hash or to cache for: not a path on another
+/// machine than the share `home` the project is on (none for a local one),
+/// nor one through a link to another machine (GHSA-g6c9-j4vm-mwq4).
+fn local_file(p: &Path, home: &Option<String>) -> bool {
+    !crate::fsutil::leaves_share(home.as_deref(), p) && crate::fsutil::may_follow(p) && p.is_file()
+}
 /// Whether a cache entry is a regular file. Graphicle writes its entries as
 /// regular files, so a symbolic link in their place (one a repository
 /// shipped) is no entry and is not followed (GHSA-g6c9-j4vm-mwq4).
@@ -1655,6 +1687,12 @@ fn atomic_write(path: &Path, bytes: &[u8], prefix: &str) -> Result<()> {
     Ok(())
 }
 fn json_files(dir: &Path, recursive: bool, files: &mut Vec<PathBuf>) {
+    // A cache folder that is a link (one a repository shipped) is not
+    // listed: its files are no entries of this cache, and clearing the cache
+    // would remove them (GHSA-g6c9-j4vm-mwq4).
+    if !real_folder(dir) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -1663,13 +1701,15 @@ fn json_files(dir: &Path, recursive: bool, files: &mut Vec<PathBuf>) {
         if p.extension().is_some_and(|s| s == "json") {
             files.push(p.clone())
         }
-        if recursive
-            && p.is_dir()
-            && !fs::symlink_metadata(&p).is_ok_and(|s| s.file_type().is_symlink())
-        {
+        // The entry's own type: a link is not followed.
+        if recursive && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             json_files(&p, true, files)
         }
     }
+}
+/// Whether `dir` is a folder itself, not a link to one.
+fn real_folder(dir: &Path) -> bool {
+    fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
 }
 
 #[cfg(test)]
@@ -1750,6 +1790,72 @@ mod tests {
             ..Default::default()
         };
         assert!(linked_cache.base(&root).is_err());
+    }
+
+    /// 0.1.21 review (r3): a cache folder a repository shipped as a link is
+    /// neither listed, cleared nor cleaned through; a stored target file or
+    /// a model's `source_file` on another machine is not looked at, in a
+    /// scan or not (on Unix `//x` is the local `/x`: a look would find it).
+    #[cfg(unix)]
+    #[test]
+    fn linked_cache_folders_and_remote_names_are_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        let root = base.join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let elsewhere = base.join("elsewhere");
+        fs::create_dir_all(elsewhere.join("vold")).unwrap();
+        fs::write(elsewhere.join("keep.json"), "{}").unwrap();
+        fs::write(elsewhere.join("vold/x.json"), "{}").unwrap();
+        let cache_dir = root.join("out/cache");
+        fs::create_dir_all(cache_dir.join("ast")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, cache_dir.join("semantic")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, cache_dir.join("syntax")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, cache_dir.join("ast/vstale")).unwrap();
+        fs::write(cache_dir.join("ast/old.json"), "{}").unwrap();
+        let mut cache = ExtractionCache {
+            output: "out".into(),
+            ..Default::default()
+        };
+        cache.clear(&root).unwrap();
+        assert!(!cache_dir.join("ast/old.json").exists());
+        assert!(elsewhere.join("keep.json").exists());
+        assert!(elsewhere.join("vold/x.json").exists());
+        cache.cleanup_stale(&cache_dir.join("syntax"), &cache_dir.join("syntax/vnow"));
+        cache.cleanup_stale(&cache_dir.join("ast"), &cache_dir.join("ast/vnow"));
+        assert!(elsewhere.join("vold/x.json").exists());
+        assert!(elsewhere.join("keep.json").exists());
+        assert!(fs::symlink_metadata(cache_dir.join("ast/vstale")).is_ok());
+
+        let source = root.join("a.py");
+        fs::write(&source, "x = 1\n").unwrap();
+        fs::write(elsewhere.join("b.py"), "y = 1\n").unwrap();
+        let entry = root.join("entry.json");
+        let mut stored = json!({"nodes":[{"id":"a","source_file":"a.py"}],"edges":[]});
+        stored[CACHED_TARGETS_KEY] = json!([format!("/{}", elsewhere.join("b.py").display())]);
+        fs::write(&entry, stored.to_string()).unwrap();
+        let options = CacheOptions {
+            root: root.clone(),
+            ..Default::default()
+        };
+        let location = CacheEntryLocation {
+            entry,
+            legacy: false,
+        };
+        assert!(matches!(
+            ExtractionCache::parse_located(&location, &source, &options).unwrap(),
+            LocatedEntry::Miss
+        ));
+
+        let doc = elsewhere.join("doc.md");
+        fs::write(&doc, "a note\n").unwrap();
+        let node = json!({"id":"doc","label":"doc","file_type":"document",
+            "source_file": format!("/{}", doc.display())});
+        let options = SemanticOptions {
+            root: root.clone(),
+            ..Default::default()
+        };
+        assert_eq!(cache.save_semantic(&[node], &[], &[], &options).unwrap(), 0);
     }
 
     #[test]
