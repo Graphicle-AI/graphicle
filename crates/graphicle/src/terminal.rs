@@ -2102,8 +2102,14 @@ fn graphicle_hooks(folder: Option<&Path>, home: Option<&Path>, guard: bool) -> V
 /// ([`crate::git_hooks`]) or a line of their own running `graphicle ...
 /// sync`. `None` outside a Git repository.
 pub fn git_hooks(folder: &Path) -> Option<Vec<String>> {
+    // Not in a checkout whose git files lead git to another machine
+    // (GHSA-g6c9-j4vm-mwq4).
+    if !graphicle::path_guard::git_dir_is_local(folder) {
+        return None;
+    }
     // Git refuses Windows' verbatim `\\?\` paths.
     let output = crate::platform::program("git")
+        .args(graphicle::path_guard::GIT_SAFE_ARGS)
         .arg("-C")
         .arg(crate::platform::simplified(folder.to_path_buf()))
         .args(["rev-parse", "--git-path", "hooks"])
@@ -2125,8 +2131,13 @@ pub fn git_hooks(folder: &Path) -> Option<Vec<String>> {
         crate::git_hooks::HOOKS
             .into_iter()
             .filter(|name| {
-                std::fs::read_to_string(hooks.join(name))
-                    .is_ok_and(|text| hook_syncs(&text, &folder))
+                // A hook that is, or lies behind, a link to another machine
+                // is not read (one on the share the folder itself is on is).
+                let hook = hooks.join(name);
+                (!graphicle::path_guard::is_unc_like(&hook)
+                    || graphicle::path_guard::is_unc_like(&folder))
+                    && !graphicle::path_guard::link_points_remote(&hook)
+                    && std::fs::read_to_string(&hook).is_ok_and(|text| hook_syncs(&text, &folder))
             })
             .map(str::to_string)
             .collect(),

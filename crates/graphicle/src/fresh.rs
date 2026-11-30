@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::Metadata,
     path::{Path, PathBuf},
     sync::{
@@ -556,7 +556,11 @@ fn scan(
         let relative = relative.to_string_lossy().replace('\\', "/");
         let name = entry.file_name().to_str().unwrap_or("");
         let read = !kind.is_symlink() && !local::sensitive(name) && !binaries.contains(&relative);
-        if read || heads.contains_key(&relative) {
+        // A synced file the sync no longer reads counts as changed as it
+        // is: its content is never read here (a link is not followed).
+        if !read && heads.contains_key(&relative) {
+            changed.insert(relative.clone());
+        } else if read {
             let newer = match std::fs::symlink_metadata(entry.path()) {
                 Ok(meta) => {
                     let at = changed_ns(&meta);
@@ -566,7 +570,7 @@ fn scan(
                 }
                 Err(_) => true,
             };
-            if newer || !read {
+            if newer {
                 changed.insert(relative.clone());
             }
         }
@@ -597,30 +601,29 @@ fn same_content(folder: &Path, relative: &str, name: &str, head: Option<&String>
     }
 }
 
-/// Whether every submodule recorded under `folder` keeps git local:
-/// `git status` reads each one's own `.git` (GHSA-g6c9-j4vm-mwq4), so a
-/// submodule whose `.git` file or folder leads to another machine stops the
-/// check, which then scans instead. `git status` goes on into the
-/// submodules of a checked-out submodule, so those are checked too, to a
-/// depth of 8.
-fn submodules_are_local(folder: &Path) -> bool {
-    submodules_are_local_at(folder, 0, &mut 0)
+/// One entry of `git ls-files --stage -z` in a folder: whether it is a
+/// gitlink (a submodule), and its name relative to the folder.
+struct Staged {
+    gitlink: bool,
+    name: PathBuf,
 }
-/// `visits`: submodules checked so far in this check, at most 256.
-fn submodules_are_local_at(folder: &Path, depth: usize, visits: &mut usize) -> bool {
-    if depth > 8 {
-        return false;
-    }
-    let Some(staged) = git(folder, &["ls-files", "--stage", "-z", "--", "."]) else {
-        return false;
-    };
-    staged
+
+/// The index entries under `folder`, or `None` when git cannot list them or
+/// any name is not plain ([`plain_name`]): `git status` lstats every entry
+/// it lists, and on Windows an entry named `\\host\share\x` (a crafted
+/// `.git/index`) would reach that host (GHSA-g6c9-j4vm-mwq4). The same
+/// listing names the submodules.
+fn staged_entries(folder: &Path) -> Option<Vec<Staged>> {
+    parse_staged(&git(folder, &["ls-files", "--stage", "-z", "--", "."])?)
+}
+
+/// [`staged_entries`]' reading of git's output.
+fn parse_staged(output: &[u8]) -> Option<Vec<Staged>> {
+    output
         .split(|b| *b == 0)
-        .filter(|entry| entry.starts_with(b"160000 "))
-        .all(|entry| {
-            let Some(at) = entry.iter().position(|b| *b == b'\t') else {
-                return false;
-            };
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let at = entry.iter().position(|b| *b == b'\t')?;
             let name = &entry[at + 1..];
             #[cfg(unix)]
             let name = {
@@ -628,39 +631,233 @@ fn submodules_are_local_at(folder: &Path, depth: usize, visits: &mut usize) -> b
                 std::ffi::OsStr::from_bytes(name).to_os_string()
             };
             #[cfg(not(unix))]
-            let name = match std::str::from_utf8(name) {
-                Ok(name) => std::ffi::OsString::from(name),
-                Err(_) => return false,
-            };
-            // Only a plain relative name is joined: on Windows a listed name
-            // such as `\\host\share\x` would replace the folder.
-            let plain = (!cfg!(windows) || !name.to_string_lossy().contains(['\\', ':']))
-                && Path::new(&name)
-                    .components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_)));
-            if !plain {
-                return false;
+            let name = std::ffi::OsString::from(std::str::from_utf8(name).ok()?);
+            plain_name(&name).then(|| Staged {
+                gitlink: entry.starts_with(b"160000 "),
+                name: PathBuf::from(name),
+            })
+        })
+        .collect()
+}
+
+/// Whether `name` is a plain relative name: one or more ordinary parts, no
+/// root, prefix, `.` or `..`, and on Windows no `\` or `:`. Only such a name
+/// is joined to a folder: on Windows `\\host\share\x` or `C:x` would replace
+/// it.
+fn plain_name(name: &std::ffi::OsStr) -> bool {
+    !name.is_empty()
+        && (!cfg!(windows) || !name.to_string_lossy().contains(['\\', ':']))
+        && Path::new(name)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+/// `folder` with the plain relative name `relative` added part by part, so
+/// a `/` in it never stays in a Windows verbatim (`\\?\`) path as a literal
+/// character.
+fn join_parts(folder: &Path, relative: &Path) -> PathBuf {
+    let mut path = folder.to_path_buf();
+    for part in relative.components() {
+        path.push(part.as_os_str());
+    }
+    path
+}
+
+/// Whether every submodule recorded under `folder` (its index entries
+/// `staged`) keeps git local: `git status` reads each one's own `.git`
+/// (GHSA-g6c9-j4vm-mwq4), so a submodule whose `.git` file or folder leads
+/// to another machine stops the check, which then scans instead. `git
+/// status` goes on into a checked-out submodule (its index, its untracked
+/// folders and its own submodules), so those are checked too, to a depth
+/// of 8.
+fn submodules_are_local(folder: &Path, staged: &[Staged]) -> bool {
+    submodules_are_local_at(folder, staged, 0, &mut Visits::default())
+}
+
+/// Submodules counted in one check: every gitlink (at most 1024, counted
+/// before it is checked, so a crafted index cannot make the work grow), and
+/// the checked-out ones looked into (at most 256).
+#[derive(Default)]
+struct Visits {
+    gitlinks: usize,
+    checked_out: usize,
+}
+
+fn submodules_are_local_at(
+    folder: &Path,
+    staged: &[Staged],
+    depth: usize,
+    visits: &mut Visits,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    staged.iter().filter(|entry| entry.gitlink).all(|entry| {
+        visits.gitlinks += 1;
+        if visits.gitlinks > 1024 {
+            return false;
+        }
+        let submodule = join_parts(folder, &entry.name);
+        // `git_dir_is_local` climbs from where a link at the submodule path
+        // leads as well as from the path as spelled.
+        if graphicle::path_guard::link_points_remote(&submodule)
+            || !graphicle::path_guard::git_dir_is_local(&submodule)
+        {
+            return false;
+        }
+        // Checked out (a real folder, as git requires, holding `.git`):
+        // git looks into it.
+        let checked_out = submodule.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+            && submodule.join(".git").symlink_metadata().is_ok();
+        if !checked_out {
+            return true;
+        }
+        visits.checked_out += 1;
+        if visits.checked_out > 256 || !work_tree_is(&submodule, &submodule) {
+            return false;
+        }
+        let Some(inner) = staged_entries(&submodule) else {
+            return false;
+        };
+        untracked_repos_are_local(&submodule, &inner)
+            && submodules_are_local_at(&submodule, &inner, depth + 1, visits)
+    })
+}
+
+/// Rounds of `git check-ignore`, at most, in one [`untracked_repos_are_local`].
+const UNTRACKED_ROUNDS: usize = 16;
+
+/// Whether no folder that `git status` looks into for untracked files under
+/// `folder` (index entries `staged`) holds a `.git` that leads to another
+/// machine. git checks each untracked folder for a nested repository (it
+/// reads the folder's `.git` file and looks at the git folder it names)
+/// before it decides to list or enter it, and goes on into untracked folders
+/// that are not ignored. The same folders are visited here: the folders of
+/// tracked files are listed, each other folder found has its `.git` checked
+/// ([`graphicle::path_guard::git_dir_is_local`]), and those that `git
+/// check-ignore` does not ignore are entered in turn. Links are not entered
+/// (git does not follow them). Past [`MAX_SCAN`] entries or
+/// [`UNTRACKED_ROUNDS`] rounds the answer is false and the check scans.
+fn untracked_repos_are_local(folder: &Path, staged: &[Staged]) -> bool {
+    let mut tracked = HashSet::new();
+    let mut gitlinks = HashSet::new();
+    for entry in staged {
+        if entry.gitlink {
+            gitlinks.insert(entry.name.as_path());
+        }
+        tracked.extend(entry.name.ancestors().skip(1));
+    }
+    let mut listed = 0usize;
+    // The folders below `relative` (none for a folder that cannot be read,
+    // as git passes over it), `None` past the entry limit.
+    let mut folders_in = |relative: &Path| -> Option<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        let Ok(entries) = std::fs::read_dir(join_parts(folder, relative)) else {
+            return Some(found);
+        };
+        for entry in entries.flatten() {
+            listed += 1;
+            if listed > MAX_SCAN {
+                return None;
             }
-            let submodule = folder.join(name);
-            if graphicle::path_guard::link_points_remote(&submodule)
-                || !graphicle::path_guard::git_dir_is_local(&submodule)
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) && entry.file_name() != ".git" {
+                found.push(relative.join(entry.file_name()));
+            }
+        }
+        Some(found)
+    };
+    // Tracked folders, entered without a nested-repository check.
+    let mut queue = vec![PathBuf::new()];
+    let mut untracked = Vec::new();
+    while let Some(relative) = queue.pop() {
+        let Some(children) = folders_in(&relative) else {
+            return false;
+        };
+        for child in children {
+            if gitlinks.contains(&child.as_path()) {
+                continue;
+            }
+            if tracked.contains(&child.as_path()) {
+                queue.push(child);
+            } else {
+                untracked.push(child);
+            }
+        }
+    }
+    let mut rounds = 0;
+    while !untracked.is_empty() {
+        rounds += 1;
+        if rounds > UNTRACKED_ROUNDS {
+            return false;
+        }
+        for relative in &untracked {
+            let path = join_parts(folder, relative);
+            if path.join(".git").symlink_metadata().is_ok()
+                && !graphicle::path_guard::git_dir_is_local(&path)
             {
                 return false;
             }
-            // Checked out (a real folder, as git requires, holding `.git`):
-            // its own submodules are read by `git status` too.
-            let checked_out = submodule.symlink_metadata().is_ok_and(|meta| meta.is_dir())
-                && submodule.join(".git").symlink_metadata().is_ok();
-            if !checked_out {
-                return true;
-            }
-            *visits += 1;
-            if *visits > 256 {
+        }
+        let Some(ignored) = ignored_among(folder, &untracked) else {
+            return false;
+        };
+        let mut next = Vec::new();
+        for relative in untracked
+            .iter()
+            .filter(|relative| !ignored.contains(*relative))
+        {
+            let Some(children) = folders_in(relative) else {
                 return false;
-            }
-            work_tree_is(&submodule, &submodule)
-                && submodules_are_local_at(&submodule, depth + 1, visits)
-        })
+            };
+            next.extend(children);
+        }
+        untracked = next;
+    }
+    true
+}
+
+/// The folders among `relative` (under `folder`) that git ignores, as `git
+/// check-ignore` reports them; `None` when git fails.
+fn ignored_among(folder: &Path, relative: &[PathBuf]) -> Option<HashSet<PathBuf>> {
+    let mut input = Vec::new();
+    for path in relative {
+        // git's own names use `/` on every platform.
+        let text = path.to_string_lossy();
+        let text = if cfg!(windows) {
+            text.replace('\\', "/")
+        } else {
+            text.into_owned()
+        };
+        // A name with a NUL byte cannot be passed, and one starting with
+        // `:` would be read as pathspec magic (which `check-ignore` does not
+        // let `GIT_LITERAL_PATHSPECS` turn off): the check scans instead.
+        if text.contains('\0') || text.starts_with(':') {
+            return None;
+        }
+        input.extend_from_slice(text.as_bytes());
+        input.push(0);
+    }
+    let mut command = git_command(folder, &["check-ignore", "-z", "--stdin"])?;
+    let (status, output) = run_bounded(&mut command, Some(input), GIT_TIMEOUT)?;
+    // 0: some are ignored; 1: none is.
+    match status.code() {
+        Some(0) => Some(
+            output
+                .split(|b| *b == 0)
+                .filter(|name| !name.is_empty())
+                .map(|name| {
+                    let name = String::from_utf8_lossy(name);
+                    PathBuf::from(if cfg!(windows) {
+                        name.replace('/', "\\")
+                    } else {
+                        name.into_owned()
+                    })
+                })
+                .collect(),
+        ),
+        Some(1) => Some(HashSet::new()),
+        _ => None,
+    }
 }
 
 /// Whether git, run in `folder`, takes `root` for the top of its work tree.
@@ -725,7 +922,13 @@ fn git_state(folder: &Path, store: &Path) -> Option<GitState> {
         .replace('\\', "/");
     // Paths are checked under `root`, so git must work in that same tree
     // before it lists submodules or reads status there.
-    if !work_tree_is(folder, root) || !submodules_are_local(folder) {
+    if !work_tree_is(folder, root) {
+        return None;
+    }
+    // Every name in the index is plain, every submodule keeps git local,
+    // and no untracked folder git looks into leads it elsewhere.
+    let staged = staged_entries(folder)?;
+    if !submodules_are_local(folder, &staged) || !untracked_repos_are_local(folder, &staged) {
         return None;
     }
     let output = git(
@@ -768,14 +971,10 @@ fn git_state(folder: &Path, store: &Path) -> Option<GitState> {
         // Only plain relative names are joined: on Windows a listed name such
         // as `\\host\share\x` or `C:x` would replace the folder
         // (GHSA-g6c9-j4vm-mwq4). Such a listing makes the check scan.
-        let plain = (!cfg!(windows) || !relative.contains(['\\', ':']))
-            && Path::new(relative)
-                .components()
-                .all(|part| matches!(part, std::path::Component::Normal(_)));
-        if !plain {
+        if !plain_name(std::ffi::OsStr::new(relative)) {
             return None;
         }
-        let path = folder.join(relative);
+        let path = join_parts(folder, Path::new(relative));
         // `symlink_metadata` follows links on the way to the last part.
         if !graphicle::path_guard::may_follow(&path) {
             return None;
@@ -883,8 +1082,14 @@ fn porcelain(output: &[u8], prefix: &str) -> (String, Vec<(String, Vec<u8>)>, bo
 /// repository, and optional locks are off, so the check never writes the
 /// index another git process may be using.
 pub(crate) fn git(folder: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    // Not in a checkout whose git files lead git to another machine
-    // (GHSA-g6c9-j4vm-mwq4).
+    let mut command = git_command(folder, args)?;
+    let (status, output) = run_bounded(&mut command, None, GIT_TIMEOUT)?;
+    status.success().then_some(output)
+}
+
+/// The git command [`git`] runs, or `None` in a checkout whose git files
+/// lead git to another machine (GHSA-g6c9-j4vm-mwq4).
+fn git_command(folder: &Path, args: &[&str]) -> Option<std::process::Command> {
     if !graphicle::path_guard::git_dir_is_local(folder) {
         return None;
     }
@@ -914,27 +1119,61 @@ pub(crate) fn git(folder: &Path, args: &[&str]) -> Option<Vec<u8>> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    let child = command.spawn().ok()?;
-    let pid = child.id();
-    let (send, receive) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = send.send(child.wait_with_output());
+    Some(command)
+}
+
+/// Start `command`, give it `input` on its standard input (else none), and
+/// return its exit status and standard output; `None` when it cannot start
+/// or runs past `timeout`. A command that runs past it is killed, on every
+/// platform, and then waited for. The child is waited for on this thread
+/// only, after any kill, so its process id stays its own until then.
+fn run_bounded(
+    command: &mut std::process::Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let deadline = Instant::now() + timeout;
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped());
+    let mut child = command.spawn().ok()?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
+    let output = child.stdout.take().and_then(|mut stdout| {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let _ = send.send(stdout.read_to_end(&mut output).map(|_| output));
+        });
+        receive.recv_timeout(timeout).ok()?.ok()
     });
-    match receive.recv_timeout(GIT_TIMEOUT) {
-        Ok(Ok(output)) if output.status.success() => Some(output.stdout),
-        Ok(_) => None,
-        Err(_) => {
-            #[cfg(unix)]
-            // SAFETY: a plain signal to the child this function started; it
-            // has not been waited for yet, so the pid is still its own.
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    // Its output has ended: the child is about to exit, or has.
+    let status = output.as_ref().and_then(|_| {
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                _ => break None,
             }
-            #[cfg(not(unix))]
-            let _ = pid;
+        }
+    });
+    match (status, output) {
+        (Some(status), Some(output)) => Some((status, output)),
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
             None
         }
     }
@@ -1880,6 +2119,215 @@ mod tests {
         std::fs::create_dir_all(inner.join(".git")).unwrap();
         std::fs::write(inner.join("a.rs"), "fn a() {}\n").unwrap();
         assert!(git_state(&inner, store.path()).is_none());
+    }
+
+    /// git in `dir`, with the user's and the system's config left out.
+    fn test_git(dir: &Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    /// Index entry names that are not plain (a root, `..`, and on Windows a
+    /// UNC or drive spelling) stop the check before `git status` runs.
+    #[test]
+    fn index_names_that_are_not_plain_stop_the_check() {
+        let entry = |name: &str| format!("100644 {} 0\t{name}\0", "0".repeat(40));
+        let ok = format!("{}{}", entry("a/b.rs"), entry("c.rs"));
+        let staged = parse_staged(ok.as_bytes()).unwrap();
+        assert_eq!(staged.len(), 2);
+        assert!(!staged[0].gitlink);
+        let link = format!("160000 {} 0\tsub\0", "0".repeat(40));
+        assert!(parse_staged(link.as_bytes()).unwrap()[0].gitlink);
+        let mut bad = vec!["../x", "/abs", "a/../b", "./a"];
+        if cfg!(windows) {
+            bad.extend([r"\\graphicle-test.invalid\share\x", "C:x", r"a\b"]);
+        }
+        for name in bad {
+            let text = format!("{}{}", entry("fine.rs"), entry(name));
+            assert!(parse_staged(text.as_bytes()).is_none(), "{name}");
+        }
+        assert_eq!(
+            join_parts(Path::new("base"), Path::new("a/b")),
+            Path::new("base").join("a").join("b")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            join_parts(Path::new(r"\\?\C:\x"), Path::new("a/b")),
+            Path::new(r"\\?\C:\x\a\b")
+        );
+    }
+
+    /// An untracked folder whose `.git` leads to another machine stops the
+    /// check (git reads it while it lists untracked files), in an ignored
+    /// folder as well; git does not enter an ignored folder, so a `.git`
+    /// deeper in one does not. A submodule path that is a link is checked
+    /// where the link leads.
+    #[cfg(unix)]
+    #[test]
+    fn untracked_and_linked_repositories_that_lead_away_stop_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = graphicle::path_guard::resolve_missing(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let repo = tmp.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        if !test_git(&repo, &["init", "-q"]) {
+            return;
+        }
+        std::fs::write(repo.join("lib.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), "ignored/\n").unwrap();
+        assert!(test_git(&repo, &["add", "lib.rs", ".gitignore"]));
+        assert!(test_git(&repo, &["commit", "-qm", "x"]));
+        assert!(git_state(&repo, store.path()).is_some());
+        let away = "gitdir: \\\\graphicle-test.invalid\\share\\g\n";
+        for place in ["untracked", "untracked/deeper", "ignored"] {
+            let folder = repo.join(place);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(".git"), away).unwrap();
+            assert!(git_state(&repo, store.path()).is_none(), "{place}");
+            std::fs::remove_file(folder.join(".git")).unwrap();
+        }
+        assert!(git_state(&repo, store.path()).is_some());
+        std::fs::create_dir_all(repo.join("ignored/deeper")).unwrap();
+        std::fs::write(repo.join("ignored/deeper/.git"), away).unwrap();
+        assert!(git_state(&repo, store.path()).is_some());
+
+        // A gitlink whose path is a link to a folder under a `.git` that
+        // leads away.
+        let elsewhere = tmp.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("leaf")).unwrap();
+        std::fs::write(elsewhere.join(".git"), away).unwrap();
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        assert!(test_git(
+            &repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{oid},sub")
+            ]
+        ));
+        std::os::unix::fs::symlink(elsewhere.join("leaf"), repo.join("sub")).unwrap();
+        let staged = staged_entries(&repo).unwrap();
+        assert!(!submodules_are_local(&repo, &staged));
+        assert!(git_state(&repo, store.path()).is_none());
+    }
+
+    /// The submodule-link check with a Windows junction: a gitlink path
+    /// that is a junction to a folder under a `.git` that leads away stops
+    /// the check.
+    #[cfg(windows)]
+    #[test]
+    fn a_submodule_junction_is_checked_where_it_leads() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = graphicle::path_guard::resolve_missing(dir.path()).unwrap();
+        let repo = tmp.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        if !test_git(&repo, &["init", "-q"]) {
+            return;
+        }
+        let elsewhere = tmp.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("leaf")).unwrap();
+        std::fs::write(
+            elsewhere.join(".git"),
+            "gitdir: \\\\graphicle-test.invalid\\share\\g\n",
+        )
+        .unwrap();
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        assert!(test_git(
+            &repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{oid},sub")
+            ]
+        ));
+        let made = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(repo.join("sub"))
+            .arg(elsewhere.join("leaf"))
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !made {
+            return;
+        }
+        let staged = staged_entries(&repo).unwrap();
+        assert!(!submodules_are_local(&repo, &staged));
+    }
+
+    /// A command that runs past its time is killed and waited for, on every
+    /// platform, and the call returns soon after.
+    #[test]
+    fn a_command_past_its_time_is_killed() {
+        #[cfg(unix)]
+        let mut command = {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("30");
+            command
+        };
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = std::process::Command::new("ping");
+            command.args(["-n", "30", "127.0.0.1"]);
+            command
+        };
+        let started = Instant::now();
+        assert!(run_bounded(&mut command, None, Duration::from_millis(300)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // A command that ends in time gives its status and output.
+        #[cfg(unix)]
+        let mut quick = {
+            let mut command = std::process::Command::new("cat");
+            command.arg("-");
+            command
+        };
+        #[cfg(windows)]
+        let mut quick = {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/C", "more"]);
+            command
+        };
+        let (status, output) =
+            run_bounded(&mut quick, Some(b"hello".to_vec()), Duration::from_secs(10)).unwrap();
+        assert!(status.success());
+        assert!(String::from_utf8_lossy(&output).contains("hello"));
+    }
+
+    /// A synced file the sync no longer reads (here a link) counts as
+    /// changed without its content being read.
+    #[cfg(unix)]
+    #[test]
+    fn a_synced_file_now_a_link_counts_as_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = graphicle::path_guard::resolve_missing(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let folder = tmp.join("f");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(tmp.join("target.rs"), "x").unwrap();
+        std::os::unix::fs::symlink(
+            format!("/{}", tmp.join("target.rs").display()),
+            folder.join("a.rs"),
+        )
+        .unwrap();
+        let heads = BTreeMap::from([("a.rs".to_string(), "0".repeat(64))]);
+        let changed = scan(&folder, store.path(), i64::MAX, &heads, &BTreeSet::new()).unwrap();
+        assert!(changed.contains("a.rs"));
     }
 
     #[test]
