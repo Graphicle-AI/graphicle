@@ -552,6 +552,11 @@ fn scan(
     let threshold = since_ns.saturating_sub(MARGIN_NS);
     let mut seen = BTreeSet::new();
     let mut changed = BTreeSet::new();
+    // A walk that cannot start ([`local::folder_walk`]) tells nothing: the
+    // check cannot say, and a sync reports why.
+    if local::folder_walk(folder).is_err() {
+        return None;
+    }
     for (count, entry) in local::folder_entries(folder).enumerate() {
         if count > MAX_SCAN || started.elapsed() > SCAN_TIME {
             return None;
@@ -1125,7 +1130,10 @@ fn git_state(folder: &Path, store: &Path) -> Option<GitState> {
             Ok(meta) if meta.is_dir() => {
                 // A nested repository or a submodule: git lists the folder,
                 // the sync reads its files.
-                for entry in local::folder_walk(&path).build().flatten() {
+                // A walk that cannot start ([`local::folder_walk`]) makes
+                // the check scan.
+                let walk = local::folder_walk(&path).ok()?;
+                for entry in walk.build().flatten() {
                     listed += 1;
                     if listed > MAX_SCAN {
                         return None;

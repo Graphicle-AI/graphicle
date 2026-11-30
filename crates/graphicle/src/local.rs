@@ -188,7 +188,27 @@ pub(crate) fn skipped_file(relative: &str) -> bool {
 /// the global and the repository's excludes, hidden files, no symlinks
 /// followed, and [`SKIPPED_NAMES`] and [`skipped_file`]'s files left out.
 /// The freshness scan ([`crate::fresh`]) walks a folder the same way.
-pub(crate) fn folder_walk(root: &Path) -> ignore::WalkBuilder {
+///
+/// The walk opens the ignore files of each folder it enters, and of the
+/// folder's parents, following links ([`IGNORE_FILES`]). One that is a
+/// symbolic link to another machine would make Windows connect there and
+/// offer the user's credentials (GHSA-g6c9-j4vm-mwq4), so a folder below
+/// `root` that holds such a link is left out with everything under it, and
+/// such a link in `root` or a folder above it is an error: the walk does not
+/// start.
+pub(crate) fn folder_walk(root: &Path) -> std::io::Result<ignore::WalkBuilder> {
+    // The walk reads the parents' files from the real path of `root`.
+    let real = root.canonical().unwrap_or_else(|_| root.to_path_buf());
+    if let Some(file) = [root, real.as_path()]
+        .into_iter()
+        .flat_map(|path| path.ancestors())
+        .find_map(ignore_file_leading_away)
+    {
+        return Err(std::io::Error::other(format!(
+            "{} is a symbolic link to another machine; Graphicle does not follow it",
+            file.display()
+        )));
+    }
     let mut walk = ignore::WalkBuilder::new(root);
     walk.hidden(false)
         .follow_links(false)
@@ -205,12 +225,47 @@ pub(crate) fn folder_walk(root: &Path) -> ignore::WalkBuilder {
         if SKIPPED_NAMES.contains(&name.as_ref()) {
             return false;
         }
-        !entry
+        if entry
             .path()
             .strip_prefix(&top)
             .is_ok_and(|relative| skipped_file(&relative.to_string_lossy().replace('\\', "/")))
+        {
+            return false;
+        }
+        // Decided before the walk enters the folder and reads its ignore
+        // files; a folder left out has none of them read.
+        !(entry.file_type().is_some_and(|kind| kind.is_dir())
+            && ignore_file_leading_away(entry.path()).is_some())
     });
-    walk
+    Ok(walk)
+}
+
+/// The ignore files [`folder_walk`] opens in each folder, by their path in
+/// the folder: `.gitignore`, `.ignore` and Git's `.git/info/exclude`.
+const IGNORE_FILES: [&[&str]; 3] = [&[".gitignore"], &[".ignore"], &[".git", "info", "exclude"]];
+
+/// The first of `folder`'s [`IGNORE_FILES`] that leads to another machine
+/// through a symbolic link at it or on the way to it inside `folder`. Only
+/// links are resolved ([`graphicle::path_guard::link_points_remote`]); a
+/// folder without links costs a look at each name.
+fn ignore_file_leading_away(folder: &Path) -> Option<PathBuf> {
+    IGNORE_FILES.iter().find_map(|parts| {
+        let mut path = folder.to_path_buf();
+        for (index, part) in parts.iter().enumerate() {
+            path.push(part);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let file = parts[index + 1..]
+                        .iter()
+                        .fold(path.clone(), |file, rest| file.join(rest));
+                    return graphicle::path_guard::link_points_remote(&file).then_some(file);
+                }
+                Ok(meta) if meta.is_dir() && index + 1 < parts.len() => {}
+                _ => return None,
+            }
+        }
+        None
+    })
 }
 
 /// The environment variable that turns reading the tracked files an
@@ -288,7 +343,12 @@ pub(crate) fn tracked_ignored(root: &Path) -> Vec<PathBuf> {
         })
         .filter(|relative| !dot_ignore.ignores(relative))
         .map(|relative| root.join(relative))
-        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()))
+        // No link on the way leads to another machine (GHSA-g6c9-j4vm-mwq4):
+        // `symlink_metadata` follows the folders above the file.
+        .filter(|path| {
+            graphicle::path_guard::may_follow(path)
+                && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+        })
         .collect()
 }
 
@@ -297,6 +357,8 @@ pub(crate) fn tracked_ignored(root: &Path) -> Vec<PathBuf> {
 struct DotIgnore {
     root: PathBuf,
     folders: std::collections::HashMap<PathBuf, Option<ignore::gitignore::Gitignore>>,
+    /// Whether each folder's ignore files lead to another machine.
+    away: std::collections::HashMap<PathBuf, bool>,
 }
 
 impl DotIgnore {
@@ -304,19 +366,33 @@ impl DotIgnore {
         Self {
             root: root.to_path_buf(),
             folders: std::collections::HashMap::new(),
+            away: std::collections::HashMap::new(),
         }
     }
 
     /// Whether the `.ignore` files from `relative`'s folder up to the root
     /// leave it out: the deepest one that matches decides (`!pattern`
-    /// takes it back in).
+    /// takes it back in). A file in a folder that the walk leaves out for
+    /// an ignore file leading to another machine ([`folder_walk`]) is left
+    /// out too, and no `.ignore` file is read for it.
     fn ignores(&mut self, relative: &str) -> bool {
         let path = self.root.join(relative);
-        let mut folder = path.parent().map(Path::to_path_buf);
-        while let Some(current) = folder {
-            if !current.starts_with(&self.root) {
-                break;
+        let folders: Vec<PathBuf> = path
+            .ancestors()
+            .skip(1)
+            .take_while(|folder| folder.starts_with(&self.root))
+            .map(Path::to_path_buf)
+            .collect();
+        for folder in &folders {
+            let away = *self
+                .away
+                .entry(folder.clone())
+                .or_insert_with(|| ignore_file_leading_away(folder).is_some());
+            if away {
+                return true;
             }
+        }
+        for current in folders {
             let matcher = self.folders.entry(current.clone()).or_insert_with(|| {
                 let file = current.join(".ignore");
                 file.is_file().then(|| {
@@ -334,7 +410,6 @@ impl DotIgnore {
                     return false;
                 }
             }
-            folder = current.parent().map(Path::to_path_buf);
         }
         false
     }
@@ -369,15 +444,32 @@ pub(crate) fn file_key(path: &Path, _meta: &std::fs::Metadata) -> FileKey {
 /// ignores case (macOS, Windows), Git matches ignore patterns without case
 /// while the walk matches them with case, so a tracked file a pattern
 /// matches only in another case is in both lists; it is read once
-/// ([`file_key`]).
+/// ([`file_key`]). When the walk cannot start ([`folder_walk`]), the only
+/// entry is that error.
 pub(crate) fn folder_entries(
     root: &Path,
 ) -> impl Iterator<Item = std::result::Result<ignore::DirEntry, ignore::Error>> {
-    let tracked = tracked_ignored(root);
+    let (walk, refused) = match folder_walk(root) {
+        Ok(walk) => (Some(walk.build()), None),
+        Err(error) => (
+            None,
+            Some(ignore::Error::WithPath {
+                path: root.to_path_buf(),
+                err: Box::new(ignore::Error::Io(error)),
+            }),
+        ),
+    };
+    let tracked = if walk.is_some() {
+        tracked_ignored(root)
+    } else {
+        Vec::new()
+    };
     let walked = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashSet::new()));
     let seen = walked.clone();
-    folder_walk(root)
-        .build()
+    refused
+        .into_iter()
+        .map(Err)
+        .chain(walk.into_iter().flatten())
         .inspect(move |entry| {
             if let Ok(entry) = entry
                 && entry.file_type().is_some_and(|t| t.is_file())
@@ -690,7 +782,8 @@ fn sync_folder_with(
     // file an ignore pattern matches in another case in both the walk and the
     // tracked list (`folder_entries`).
     let mut read_files: std::collections::HashSet<FileKey> = std::collections::HashSet::new();
-    for entry in folder_walk(&root).build().chain(tracked_entries) {
+    let walk = folder_walk(&root).map_err(|error| Error::bad(error.to_string()))?;
+    for entry in walk.build().chain(tracked_entries) {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
@@ -1569,6 +1662,91 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "git {args:?}");
+    }
+
+    /// An ignore file that is a symbolic link to another machine is never
+    /// opened by the sync's walk (GHSA-g6c9-j4vm-mwq4): a folder below the
+    /// synced one that holds one (`.gitignore`, `.ignore`, or Git's
+    /// `.git/info/exclude` through a linked `.git` or `info`) is left out,
+    /// with the tracked files in it; one in the synced folder stops the walk
+    /// with an error. A link to a local file is followed as before. `//`
+    /// names another machine on Windows and the local root here, so the
+    /// linked rules exist: a walk that opened them would read `away/b.rs`.
+    #[cfg(unix)]
+    #[test]
+    fn ignore_files_linked_to_another_machine_are_not_opened() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::TempDir::new().unwrap();
+        let tmp = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(tmp.join("rules"), "nothing.txt\n").unwrap();
+        std::fs::create_dir_all(tmp.join("info")).unwrap();
+        std::fs::write(tmp.join("info/exclude"), "nothing.txt\n").unwrap();
+        let remote = |path: &str| format!("/{}", tmp.join(path).display());
+        let root = tmp.join("root");
+        std::fs::create_dir_all(root.join("near")).unwrap();
+        std::fs::write(root.join("a.rs"), "a\n").unwrap();
+        std::fs::write(root.join("near/c.rs"), "c\n").unwrap();
+        std::fs::write(root.join("near/skip.rs"), "s\n").unwrap();
+        std::fs::write(tmp.join("near-rules"), "skip.rs\n").unwrap();
+        symlink(tmp.join("near-rules"), root.join("near/.gitignore")).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join(".gitignore"), "b.rs\n").unwrap();
+        let walked = |root: &Path| -> Vec<String> {
+            let mut read: Vec<String> = folder_entries(root)
+                .flatten()
+                .filter(|entry| entry.file_type().is_some_and(|t| t.is_file()))
+                .map(|entry| {
+                    let path = entry.path().strip_prefix(root).unwrap();
+                    path.to_string_lossy().replace('\\', "/")
+                })
+                .filter(|path| path.ends_with(".rs"))
+                .collect();
+            read.sort();
+            read.dedup();
+            read
+        };
+        assert_eq!(walked(&root), ["a.rs", "near/c.rs"]);
+        let places: [(&str, &str, &str); 4] = [
+            ("away/.gitignore", "rules", ""),
+            ("away/.ignore", "rules", ""),
+            ("away/.git", "", "info"),
+            ("away/.git/info", "info", ""),
+        ];
+        for (link, target, inside) in places {
+            std::fs::create_dir_all(root.join("away")).unwrap();
+            std::fs::write(root.join("away/b.rs"), "b\n").unwrap();
+            if let Some(parent) = root.join(link).parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            // `away/.git` itself leads to a folder holding `info/exclude`.
+            let target = if inside.is_empty() {
+                remote(target)
+            } else {
+                format!("/{}", tmp.display())
+            };
+            symlink(&target, root.join(link)).unwrap();
+            // Tracked although `.gitignore` matches it: the tracked list
+            // leaves it out with its folder.
+            git(&root, &["add", "-f", "away/b.rs"]);
+            assert!(
+                graphicle::path_guard::link_points_remote(&root.join(link)),
+                "{link}"
+            );
+            assert_eq!(walked(&root), ["a.rs", "near/c.rs"], "{link}");
+            assert!(folder_walk(&root.join("away")).is_err(), "{link}");
+            git(&root, &["rm", "-q", "--cached", "away/b.rs"]);
+            std::fs::remove_dir_all(root.join("away")).unwrap();
+        }
+        // In the synced folder itself: the walk does not start.
+        symlink(remote("rules"), root.join(".ignore")).unwrap();
+        assert!(folder_walk(&root).is_err());
+        let entries: Vec<_> = folder_entries(&root).collect();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].is_err());
+        // Below a folder the user chose, from a folder inside it as well.
+        assert!(folder_walk(&root.join("near")).is_err());
+        std::fs::remove_file(root.join(".ignore")).unwrap();
+        assert_eq!(walked(&root), ["a.rs", "near/c.rs"]);
     }
 
     /// On a file system that ignores case, Git matches ignore patterns
