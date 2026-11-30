@@ -483,6 +483,15 @@ impl Store {
                 "Read-only mode (--read-only, GRAPHICLE_READ_ONLY=1) opens SQLite data folders only",
             ));
         }
+        // A folder with no store is named as such before its version is
+        // read: it has none, and opening it without --read-only would create
+        // an empty store there.
+        if !crate::db::Database::exists(directory) {
+            return Err(Error::bad(format!(
+                "There is no Graphicle data folder at {}",
+                directory.display()
+            )));
+        }
         let ours = env!("CARGO_PKG_VERSION");
         match crate::terminal::data_version(directory) {
             Some(recorded) if recorded == ours => {}
@@ -1844,6 +1853,28 @@ mod client_path_tests {
 #[cfg(test)]
 mod reader_format_tests {
     use super::{READER_FORMAT, Store, require_reader};
+
+    /// Read-only mode names a folder with no store as missing, not as one
+    /// last used by an unknown version, and creates nothing there.
+    #[test]
+    fn read_only_mode_names_a_missing_data_folder() {
+        if crate::db::postgres_configured() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("typo");
+        let Some(error) = Store::open_read_only(&missing).err() else {
+            panic!("a missing folder opened read-only");
+        };
+        assert!(
+            error
+                .message
+                .starts_with("There is no Graphicle data folder at "),
+            "{}",
+            error.message
+        );
+        assert!(!missing.exists());
+    }
 
     /// A store that requires a newer store format is refused at open,
     /// before anything in it changes; one this program reads opens.

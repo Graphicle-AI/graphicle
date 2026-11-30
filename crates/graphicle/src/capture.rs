@@ -138,9 +138,13 @@ const HIDDEN_TAGS: [&str; 2] = ["private", "system-reminder"];
 
 /// The hidden tag at byte `at` of `lower` (ASCII-lowercased text), if any:
 /// whether it closes, which tag ([`HIDDEN_TAGS`]) and where it ends. The
-/// name must end there (`<private>`, `<private class="x">`, not
-/// `<PrivateKey>` or `<private-key>`); a closing tag is `</name>` with
-/// optional space, and an opening tag with no `>` runs to the end.
+/// name must end there, at `>`, `/`, whitespace or the end of the text
+/// (`<private>`, `<private class="x">`, not `<PrivateKey>`, `<private-key>`
+/// or the string `"<private"` in code); a closing tag is `</name>` with
+/// optional space. An opening tag never runs past the next `<`: a
+/// `<private` whose `>` is missing there still opens a span (it ends at
+/// that `<`, or the end of the text), a `<system-reminder` without one is
+/// no tag.
 fn hidden_tag(lower: &str, at: usize) -> Option<(bool, usize, usize)> {
     let rest = &lower[at..];
     let (closing, rest) = match rest.strip_prefix("</") {
@@ -151,13 +155,6 @@ fn hidden_tag(lower: &str, at: usize) -> Option<(bool, usize, usize)> {
         let Some(after) = rest.strip_prefix(name) else {
             continue;
         };
-        if after
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
-        {
-            continue;
-        }
         let from = lower.len() - after.len();
         if closing {
             let trimmed = after.trim_start_matches(|c: char| c.is_ascii_whitespace());
@@ -167,77 +164,96 @@ fn hidden_tag(lower: &str, at: usize) -> Option<(bool, usize, usize)> {
                 lower.len() - trimmed.len() + 1,
             ));
         }
-        let end = after.find('>').map_or(lower.len(), |end| from + end + 1);
-        return Some((false, kind, end));
+        if !after
+            .bytes()
+            .next()
+            .is_none_or(|b| b == b'>' || b == b'/' || b.is_ascii_whitespace())
+        {
+            continue;
+        }
+        let limit = after.find('<').unwrap_or(after.len());
+        return match after[..limit].find('>') {
+            Some(end) => Some((false, kind, from + end + 1)),
+            None if kind == 0 => Some((false, kind, from + limit)),
+            None => None,
+        };
     }
     None
 }
 
-/// End of the span of hidden tag `kind` whose opening tag ends at `from`:
-/// the end of its closing tag. `<private>` spans nest (an inner
-/// `</private>` or `</system-reminder>` does not end the outer one); a
-/// `<system-reminder>` ends at the first `</system-reminder>`.
-fn hidden_end(lower: &str, from: usize, kind: usize) -> Option<usize> {
-    let mut depth = 1;
-    let mut at = from;
+/// The hidden tags of `lower`, in order: (start, closing, kind, end).
+fn hidden_tags(lower: &str) -> Vec<(usize, bool, usize, usize)> {
+    let mut tags = Vec::new();
+    let mut at = 0;
     while let Some(found) = lower[at..].find('<') {
         let start = at + found;
         match hidden_tag(lower, start) {
-            Some((closing, tag, end)) if tag == kind => {
-                if closing {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(end);
-                    }
-                } else if kind == 0 {
-                    depth += 1;
-                }
-                at = end;
+            Some((closing, kind, end)) => {
+                tags.push((start, closing, kind, end));
+                at = end.max(start + 1);
             }
-            _ => at = start + 1,
+            None => at = start + 1,
         }
     }
-    None
+    tags
 }
 
 /// Remove hidden spans: `<private>` spans (unless `reminders_only`) and
-/// client-injected `<system-reminder>` blocks. An unclosed `<private>` hides
-/// everything after it; an unclosed `<system-reminder>` is left as it is.
+/// client-injected `<system-reminder>` blocks. Spans of each tag nest, and
+/// each opening tag is paired with its own closing tag as brackets are; an
+/// unclosed `<private>` hides everything after it, an unclosed
+/// `<system-reminder>` is left as it is. A `<system-reminder>` block that
+/// holds the opening of a `<private>` span hides through the end of that
+/// span. One pass over the tags: linear in the text.
 fn strip_hidden(text: &str, applied: &mut Applied, reminders_only: bool) -> String {
     // ASCII lowercasing keeps every byte offset, and every offset used is
     // at an ASCII `<` or `>` or the end.
     let lower = text.to_ascii_lowercase();
+    let tags = hidden_tags(&lower);
+    // The end of the closing tag paired with each opening tag, if any.
+    let mut pair: Vec<Option<usize>> = vec![None; tags.len()];
+    let mut open: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    for (index, &(_, closing, kind, end)) in tags.iter().enumerate() {
+        if !closing {
+            open[kind].push(index);
+        } else if let Some(opened) = open[kind].pop() {
+            pair[opened] = Some(end);
+        }
+    }
+    // Where each `<private>` span ends (the end of the text when unclosed),
+    // in order of its opening tag.
+    let private: Vec<(usize, usize)> = tags
+        .iter()
+        .zip(&pair)
+        .filter(|((_, closing, kind, _), _)| !closing && *kind == 0)
+        .map(|((start, ..), end)| (*start, end.unwrap_or(text.len())))
+        .collect();
+    let mut next_private = 0;
     let mut out = String::with_capacity(text.len());
-    let (mut last, mut at) = (0, 0);
-    // No `</system-reminder>` follows: later openings need no search.
-    let mut reminders_closed = true;
-    while let Some(found) = lower[at..].find('<') {
-        let start = at + found;
-        let Some((false, kind, end)) = hidden_tag(&lower, start) else {
-            at = start + 1;
+    let mut last = 0;
+    for (index, &(start, closing, kind, _)) in tags.iter().enumerate() {
+        if closing || start < last || (kind == 0 && reminders_only) {
             continue;
+        }
+        let mut end = match (kind, pair[index]) {
+            (_, Some(end)) => end,
+            (0, None) => text.len(),
+            _ => continue,
         };
-        if (kind == 0 && reminders_only) || (kind == 1 && !reminders_closed) {
-            at = end;
-            continue;
-        }
-        match hidden_end(&lower, end, kind) {
-            Some(close) => {
-                out.push_str(&text[last..start]);
-                applied.private_spans += 1;
-                last = close;
-                at = close;
-            }
-            None if kind == 0 => {
-                out.push_str(&text[last..start]);
-                applied.private_spans += 1;
-                return out;
-            }
-            None => {
-                reminders_closed = false;
-                at = end;
+        if kind == 1 {
+            // A `<private>` span opened inside the block ends it no sooner.
+            while let Some(&(at, until)) = private.get(next_private)
+                && at < end
+            {
+                if at >= start {
+                    end = end.max(until);
+                }
+                next_private += 1;
             }
         }
+        out.push_str(&text[last..start]);
+        applied.private_spans += 1;
+        last = end;
     }
     out.push_str(&text[last..]);
     out
@@ -624,6 +640,10 @@ pub fn parse_codex(text: &str) -> Result<Session> {
                     let text = block_text(&payload["content"]);
                     let trimmed = text.trim_start();
                     if role == "user" {
+                        // Decided on the message without client-injected
+                        // `<system-reminder>` blocks, as Claude Code's.
+                        let shown = without_reminders(&text);
+                        let trimmed = shown.trim_start();
                         if trimmed.is_empty()
                             || [
                                 "<environment_context",
@@ -635,7 +655,7 @@ pub fn parse_codex(text: &str) -> Result<Session> {
                             ]
                             .iter()
                             .any(|p| trimmed.starts_with(p))
-                            || protocol_payload(&text)
+                            || protocol_payload(&shown)
                         {
                             continue;
                         }
@@ -733,7 +753,7 @@ pub fn parse_codex(text: &str) -> Result<Session> {
     if messages == 0 {
         for (kind, message, stamp) in fallback {
             if kind == "user_message" {
-                if protocol_payload(&message) {
+                if protocol_payload(&without_reminders(&message)) {
                     continue;
                 }
                 helper = codex_helper_prompt(&message);
@@ -850,7 +870,7 @@ pub fn parse_muse(text: &str) -> Result<Session> {
                 let Some(prompt) = event["prompt"].as_str().filter(|_| run) else {
                     continue;
                 };
-                if prompt.trim().is_empty() || protocol_payload(prompt) {
+                if prompt.trim().is_empty() || protocol_payload(&without_reminders(prompt)) {
                     continue;
                 }
                 let mut draft = Draft {
@@ -1986,5 +2006,128 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("changed on disk"), "{text}");
+    }
+
+    /// An opening tag never runs past the next `<`, a tag name must end at
+    /// `>`, `/`, whitespace or the end, and spans pair like brackets: a
+    /// `<system-reminder` named in prose or code neither hides nor exposes
+    /// a `<private>` span after it, and `"<private"` in code is no tag.
+    #[test]
+    fn hidden_tags_never_run_past_the_next_tag() {
+        for (text, kept, spans) in [
+            (
+                "Check <system-reminder handling. <private>secret</private> done",
+                "Check <system-reminder handling.  done",
+                1,
+            ),
+            (
+                "const TAG: &str = \"<system-reminder\";\n<private>my diagnosis</private>",
+                "const TAG: &str = \"<system-reminder\";\n",
+                1,
+            ),
+            (
+                "<system-reminder a> <system-reminder <private>secret</private>",
+                "<system-reminder a> <system-reminder ",
+                1,
+            ),
+            (
+                "<system-reminder>a <system-reminder b </system-reminder> c",
+                " c",
+                1,
+            ),
+            (
+                "<private>check s.find(\"<private\")</private> keep the rest of this turn",
+                " keep the rest of this turn",
+                1,
+            ),
+            (
+                "<system-reminder>capture.rs changed:\n+ \"a <system-reminder>x</system-reminder> b\"\nDo not revert.</system-reminder> after",
+                " after",
+                1,
+            ),
+            (
+                "Verify that an unclosed <system-reminder> stays.\nAlso check batching.\n<system-reminder>Hook context</system-reminder>",
+                "Verify that an unclosed <system-reminder> stays.\nAlso check batching.\n",
+                1,
+            ),
+            (
+                "a <system-reminder>x <private>y</system-reminder> secret</private> b",
+                "a  b",
+                1,
+            ),
+            (
+                "match out.to_ascii_lowercase().find(\"<private\") {\n    Some(at) => out[..at].to_string(),\n    None => out.into_owned(),\n}",
+                "match out.to_ascii_lowercase().find(\"<private\") {\n    Some(at) => out[..at].to_string(),\n    None => out.into_owned(),\n}",
+                0,
+            ),
+        ] {
+            let mut applied = Applied::default();
+            assert_eq!(strip_private(text, &mut applied), kept, "{text}");
+            assert_eq!(applied.private_spans, spans, "{text}");
+            let mut again = Applied::default();
+            assert_eq!(strip_private(kept, &mut again), kept, "{text}");
+        }
+        assert!(
+            !clean(
+                "Note: <system-reminder blocks are dropped. <private>my diagnosis</private>",
+                &mut Applied::default()
+            )
+            .contains("diagnosis")
+        );
+        assert_eq!(
+            without_reminders("x <private y <system-reminder>hook</system-reminder>"),
+            "x <private y "
+        );
+        assert_eq!(
+            without_reminders("a <system-reminder <private>s</private>"),
+            "a <system-reminder <private>s</private>"
+        );
+        let mut files = BTreeSet::new();
+        paths_of(
+            &json!({"input": "\"<system-reminder\"\n<private>\n*** Add File: deals/acquisition.md\n</private>\n"}),
+            &mut files,
+        );
+        assert!(files.is_empty(), "{files:?}");
+    }
+
+    /// Codex and Muse Code judge a message without its `<system-reminder>`
+    /// blocks, as Claude Code does: a reminder alone starts no turn, and a
+    /// preamble or protocol notice with a reminder before it is still one.
+    #[test]
+    fn messages_are_judged_without_their_reminders() {
+        let codex = [
+            json!({"type":"session_meta","payload":{"id":"s-1"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+                {"type":"input_text","text":"<system-reminder>Active hook</system-reminder>"},
+                {"type":"input_text","text":"<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>"}]}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":"Fix it"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user",
+                "content":"<system-reminder>The file changed on disk.</system-reminder>"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user",
+                "content":"<task-notification><status>completed</status></task-notification>\n<system-reminder>hook</system-reminder>"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":"Done."}}),
+        ];
+        let session = parse_codex(&transcript(&codex)).unwrap();
+        assert_eq!((session.seen, session.turns.len()), (1, 1));
+        assert_eq!(session.turns[0].text, "user: Fix it\nassistant: Done.");
+        let muse = [
+            muse_event(json!({"kind":"started","prompt":"First question"})),
+            muse_event(json!({"kind":"assistant_message_committed","text":"First answer."})),
+            muse_event(json!({"kind":"terminal","terminal":"completed"})),
+            muse_event(json!({"kind":"started",
+                "prompt":"<task-notification><status>completed</status></task-notification>\n<system-reminder>hook</system-reminder>"})),
+            muse_event(json!({"kind":"assistant_message_committed","text":"Noted."})),
+            muse_event(json!({"kind":"terminal","terminal":"completed"})),
+        ];
+        let session = parse_muse(&transcript(&muse)).unwrap();
+        assert_eq!(session.seen, 1);
+        assert!(
+            session
+                .turns
+                .iter()
+                .all(|turn| !turn.text.contains("task-notification")),
+            "{:?}",
+            session.turns
+        );
     }
 }
