@@ -74,6 +74,25 @@ cache schema 13).
 - Turns stored by earlier builds whose metadata could not be read are
   now cleaned once instead of being retried on every store open.
 
+- Session capture: text that names `<system-reminder` without closing it
+  (in prose or code) no longer hides or exposes a `<private>` span after
+  it; `"<private"` in code no longer hides the rest of a turn; hidden
+  tags pair with their own closing tags, nested ones included.
+- Session capture: Codex and Muse Code decide whether a message is a
+  prompt without client-injected `<system-reminder>` blocks, as Claude
+  Code already did.
+- Session capture redaction: a quoted credential value keeps an escaped
+  quote inside at any level of JSON escaping; a cut-off OpenPGP or
+  indented private-key block hides its key lines; wrapped base64 is
+  masked when its lines are grouped by width, without taking the first
+  word of the next line; AWS and Google key formats followed by `_` or
+  `-` are masked.
+- Session capture redaction masks less ordinary text: `Basic` followed
+  by a word (`## Basic Settings`), `Bearer $TOKEN` templates, and code
+  that names both PEM header and footer lines.
+- Read-only mode reports a missing data folder as missing instead of as
+  one last used by an unknown version.
+
 ### Security: network paths (GHSA-g6c9-j4vm-mwq4)
 
 - The check that decides whether git may run in a folder now walks the
@@ -242,6 +261,82 @@ cache schema 13).
   or writing anything, as `extract` does; a `--graph` file is not read
   through such a link either.
 
+- `hook install` / `uninstall` (and the library's `install_hook` /
+  `uninstall_hook`) take only a plain hook file name, so a hook file is
+  always inside the hooks folder and on its share; a path that a link on
+  the way leads to another machine from has no repository for `hook
+  install`, `uninstall` and `status`. The `.gitattributes` merge line is
+  read and written without following a link at its last part on Windows
+  too.
+- `graphicle setup`: a work-tree top that git prints on another machine
+  than the folder's own share is not taken; git is not run there.
+- The `info/exclude` lookup also checks both readings of an absolute
+  `gitdir:` before reading its `commondir`. A repository's own `~/...`
+  path setting (`core.excludesFile`, `core.attributesFile`,
+  `core.hooksPath`) that leads to another machine through a `..` or a
+  link below the home turns git off for that repository; one that stays
+  under the home keeps git.
+- Freshness checks: index names with an empty, `.` or `..` part are
+  refused; a synced subfolder's index entries are read from the whole
+  index and its order checked; a gitlink that is also a tracked file or
+  folder makes the check scan; an ignore, attributes or `.gitmodules`
+  file is recognised in any ASCII case; on Windows and macOS a folder
+  whose case differs from the index makes the check scan; the work-tree
+  top git prints and a folder about to be synced are not made canonical
+  through a link to another machine.
+- `status` / `doctor` / `doctor --fix`: a recorded project folder (from
+  the store or the agent-files record) that a link now leads to another
+  machine is neither made canonical nor looked into; a program or
+  `--data-dir` an agent file names with a `..` after a local link is
+  checked as Windows reads it too.
+- Files Graphicle writes in its output folder and its cache are no
+  longer written through a symbolic link (or Windows junction) at their
+  names. A repository that ships, for example,
+  `.graphicle/GRAPH_REPORT.md -> ../.git/config` no longer gets
+  `.git/config` overwritten by `extract`, `cluster-only`, `label`,
+  `watch`, `update` or the exports. The new file is renamed over the
+  name, so the link is replaced by a regular file and the file it
+  pointed to is left unchanged. This covers `GRAPH_REPORT.md`,
+  `manifest.json`, `.graphicle_labels.json` and its `.sig` and
+  pending-labels files, `.graphicle_analysis.json`,
+  `.graphicle_semantic_marker`, `cost.json`, `graph.html`, the
+  `cluster-only` stale-page marker, the watch state files,
+  `.graphicle_cached.json` and `.graphicle_uncached.txt`,
+  `merged-graph.json`, `merge-chunks` output, the wiki and Obsidian
+  notes (and the Obsidian manifest and canvas), the SVG and Cypher
+  exports, the tree and call-flow pages, the lessons file and its
+  learning sidecar, audio transcripts, and the hook guard's query stamp
+  and nudge counters.
+- The output folder itself may still be a link (for example to another
+  disk), and files are written inside it as before.
+- The installers are unchanged: agent settings files, hooks and
+  instruction files kept as links (for example in a dotfiles folder) are
+  still written through the link.
+- `graph.json` written by `extract` and `cluster-only` is unchanged in
+  this round: those commands still replace the file a local link at
+  `graph.json` points to (rebuilds by `watch` and `update` already
+  replace the link itself).
+- The manifest, the hook guard's markers and graph hint, and serve's
+  report and suggested-questions resources are read without following a
+  link to another machine.
+- `graphicle sync` and the freshness check no longer open a
+  `.gitignore`, `.ignore` or `.git/info/exclude` that is a symbolic link
+  to another machine (on Windows, opening one makes Windows connect to
+  that host and offer the user's credentials). A folder inside the
+  synced folder that holds such a link is left out of the sync, with
+  everything under it. Such a link in the synced folder itself, or in a
+  folder above it, stops the sync with an error that names the file.
+  Ignore files that are links to local files are read as before, and a
+  folder the user chose on a network share keeps working.
+- `graphicle extract <path>` refuses a path that reaches another machine
+  through a symbolic link on the way, before looking at it. A folder
+  named directly on a network share is still extracted.
+- `extract` no longer looks at the source paths stored in an existing
+  `graph.json` when they name another machine (it compares them as
+  written when deciding whether a failed source had saved records).
+- A cached target file on another machine is no longer checked outside a
+  scan.
+
 ### Changed
 
 - `watch` now exits with an error when the watched folder starts to lead
@@ -309,6 +404,20 @@ cache schema 13).
 - A credential created with an expiry that is not a timestamp string is
   refused; before, such an expiry was dropped and the credential never
   expired.
+- `doctor --fix` repairs capture and guard hooks that name no
+  `--data-dir` (they belong to the default data folder) when `doctor`
+  reports them, and leaves them alone for any other data folder;
+  `doctor` lists them only for the default data folder.
+- The daily backup of a protected graph is no longer skipped when the
+  repository ships the backup folder as a link back to the output folder
+  (or a backup file as a link to the live graph). Such a backup is not
+  reused, a warning is printed, and the write goes ahead as before.
+- Clearing the extraction cache no longer removes files where a cache
+  folder that is a symbolic link points.
+- Expanding a Cargo workspace `members` pattern with many wildcards next
+  to links is much faster. Each real folder is read once per pattern,
+  and a pattern that would exceed the folder limit fails before listing.
+  The limit and its error message are unchanged.
 
 ### Extraction
 
