@@ -1095,6 +1095,18 @@
             },
             "description": "Optional explicit edge-context filter, e.g. ['call', 'field']"
           },
+          "demote_docs": {
+            "type": "boolean",
+            "default": true,
+            "description": "Rank source code above docs/config (default). Set false for a docs-first corpus so documents are not soft-demoted."
+          },
+          "seeds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional explicit start nodes (node id, unique label, or file path), like `graphicle query --seed`. Skips keyword matching; a value that does not resolve to exactly one node is reported, never guessed."
+          },
           "repo": {
             "type": "string",
             "description": "The project to read: its id or key, or with graphicle mcp a synced folder. Defaults to this connection's project."
