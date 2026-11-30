@@ -408,6 +408,12 @@ fn check_at(
     let Some(baseline) = baseline else {
         return Ok(Check::without(project, State::NotFolder, None));
     };
+    // The folder is the user's choice, but what lies on the way to it is
+    // not: a pull can turn it, or a folder above it, into a link to another
+    // machine, which `is_dir`, the scan and git would follow
+    // (GHSA-g6c9-j4vm-mwq4). Checked at each check, before anything follows
+    // it; a folder on a share the user chose stays allowed.
+    refuse_folder_leading_away(&baseline.folder)?;
     let mut check = Check::without(project, State::Changed, Some(baseline.folder.clone()));
     check.last_sync = Some(baseline.synced_at.clone());
     check.scan_ms = baseline.record.as_ref().and_then(|record| record.scan_ms);
@@ -484,6 +490,19 @@ fn check_at(
     }
     check.elapsed = started.elapsed();
     Ok(check)
+}
+
+/// An error when the project folder `folder` now leads to another machine
+/// through a symbolic link on the way
+/// ([`graphicle::path_guard::chosen_folder_leads_away`]).
+fn refuse_folder_leading_away(folder: &Path) -> Result<()> {
+    if graphicle::path_guard::chosen_folder_leads_away(folder) {
+        return Err(Error::bad(format!(
+            "{} leads to another machine through a symbolic link; it is not checked or synced",
+            folder.display()
+        )));
+    }
+    Ok(())
 }
 
 /// The project's `.html` and `.htm` heads that hold converted text (an
@@ -878,9 +897,10 @@ fn work_tree_is(folder: &Path, root: &Path) -> bool {
     #[cfg(windows)]
     let top = top.strip_suffix('\r').unwrap_or(top);
     let top = Path::new(top);
-    // A top on another machine is not looked at, unless the folder itself
-    // is on one (GHSA-g6c9-j4vm-mwq4).
-    if graphicle::path_guard::is_unc_like(top) && !graphicle::path_guard::is_unc_like(root) {
+    // A top on another machine is not looked at, unless it is on the share
+    // the folder itself is on (GHSA-g6c9-j4vm-mwq4).
+    let home = graphicle::path_guard::share_home(root);
+    if graphicle::path_guard::leaves_share(home.as_deref(), top) {
         return false;
     }
     // git prints the real path (on Windows with long names and the case on
@@ -1640,6 +1660,9 @@ pub fn sync_quiet(
     no_graph: bool,
     background: bool,
 ) -> Result<()> {
+    // The Git hooks name the project folder: one that a pull turned into a
+    // link to another machine is not followed to make it canonical.
+    refuse_folder_leading_away(path)?;
     let folder = path.canonical()?;
     if !folder.is_dir() {
         return Err(Error::bad("Choose a project folder"));
@@ -2328,6 +2351,46 @@ mod tests {
         let heads = BTreeMap::from([("a.rs".to_string(), "0".repeat(64))]);
         let changed = scan(&folder, store.path(), i64::MAX, &heads, &BTreeSet::new()).unwrap();
         assert!(changed.contains("a.rs"));
+    }
+
+    /// 0.1.21 (C9): a linked worktree on a network share, whose `.git`
+    /// names its git folder by the share's path (as git writes it there),
+    /// keeps the git check when the user chose the folder on that share; a
+    /// git folder on another share, or the same worktree chosen as a local
+    /// folder, makes the check scan instead. On Unix `//x` is the local
+    /// `/x`, which stands in for a share.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_worktree_on_the_users_share_keeps_the_git_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = graphicle::path_guard::resolve_missing(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let share = |path: &Path| PathBuf::from(format!("/{}", path.display()));
+        let main = tmp.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        if !test_git(&main, &["init", "-q"]) {
+            return;
+        }
+        std::fs::write(main.join("lib.rs"), "fn main() {}\n").unwrap();
+        assert!(test_git(&main, &["add", "lib.rs"]));
+        assert!(test_git(&main, &["commit", "-qm", "x"]));
+        assert!(test_git(
+            &main,
+            &["worktree", "add", "-q", "--detach", "../wt"]
+        ));
+        let wt = tmp.join("wt");
+        let dot_git = wt.join(".git");
+        let gitdir = main.join(".git/worktrees/wt");
+        assert!(gitdir.is_dir());
+        std::fs::write(&dot_git, format!("gitdir: {}\n", share(&gitdir).display())).unwrap();
+        // Looked at as a scan of that share looks, whatever other tests
+        // scan meanwhile.
+        let _scan = graphicle::extractors::markdown::enter_scan_root(Some(&share(&tmp)));
+        let chosen = share(&wt);
+        assert!(git_state(&chosen, store.path()).is_some());
+        assert!(git_state(&wt, store.path()).is_none());
+        std::fs::write(&dot_git, "gitdir: //graphicle-test.invalid/share/g\n").unwrap();
+        assert!(git_state(&chosen, store.path()).is_none());
     }
 
     #[test]

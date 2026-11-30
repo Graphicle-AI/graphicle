@@ -49,8 +49,8 @@ mod detect_ignore;
 pub mod path_guard {
     pub use crate::detect_ignore::git_dir_is_local;
     pub use crate::fsutil::{
-        GIT_SAFE_ARGS, forget_link_checks, is_unc_like, link_points_remote, may_follow,
-        may_look_at, read_local, resolve_missing,
+        GIT_SAFE_ARGS, chosen_folder_leads_away, forget_link_checks, is_unc_like, leaves_share,
+        link_points_remote, may_follow, may_look_at, read_local, resolve_missing, share_home,
     };
 }
 mod detect_manifest;

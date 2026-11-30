@@ -1044,6 +1044,64 @@ fn a_folder_the_repository_ignores_is_scanned() {
     assert_eq!(h.state(&project).2, ["plan.md", "risks.md"]);
 }
 
+/// 0.1.21 (C5): a project folder that a pull turned into a link to another
+/// machine (here a folder above it) is refused at each check, before
+/// anything follows it: the check fails with an error, the answer gets a
+/// stale note instead of a refresh, and `graphicle sync --quiet` (the Git
+/// hooks) refuses it too. On Unix `//x` is the local `/x`, which stands in
+/// for another machine.
+#[cfg(unix)]
+#[test]
+fn a_project_folder_now_leading_to_another_machine_is_refused() {
+    use graphicle_runtime::fresh::{self, GraphPolicy, Mode, Options, State};
+    let dir = TempDir::new().unwrap();
+    let base = dir.path().canonical().unwrap();
+    let root = base.join("repo/packages/app");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.py"), A_V1).unwrap();
+    let store = Store::open(base.join("data")).unwrap();
+    let mut session = graphicle_runtime::local::session(&store, true).unwrap();
+    let synced = graphicle_runtime::local::sync(&store, &mut session, &root, None).unwrap();
+    let project = s(&synced, "repository_id").to_string();
+    assert_eq!(
+        fresh::check(&store, &session, &project).unwrap().state,
+        State::Fresh
+    );
+    // A pull makes `packages` a link to another machine.
+    let elsewhere = base.join("elsewhere");
+    std::fs::rename(base.join("repo/packages"), &elsewhere).unwrap();
+    std::fs::write(elsewhere.join("app/b.py"), B).unwrap();
+    std::os::unix::fs::symlink(
+        format!("/{}", elsewhere.display()),
+        base.join("repo/packages"),
+    )
+    .unwrap();
+    let error = fresh::check(&store, &session, &project).unwrap_err();
+    assert!(
+        error.message.contains("another machine"),
+        "{}",
+        error.message
+    );
+    let outcome = fresh::ensure(
+        &store,
+        &session,
+        &project,
+        Options {
+            mode: Mode::Auto,
+            graph: GraphPolicy::Skip,
+        },
+    );
+    let report = outcome.report().cloned().unwrap_or_default();
+    assert_eq!(report["status"], "stale", "{report:#}");
+    assert_eq!(report["reason"], "error", "{report:#}");
+    let quiet = fresh::sync_quiet(&store, &session, &root, None, true, false).unwrap_err();
+    assert!(
+        quiet.message.contains("another machine"),
+        "{}",
+        quiet.message
+    );
+}
+
 /// Windows: wait until `folder` can be renamed, which it cannot while it is
 /// a running process's current folder (a detached build a refresh started).
 #[cfg(windows)]
