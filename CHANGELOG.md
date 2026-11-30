@@ -119,6 +119,13 @@ cache schema 13).
   non-relative, as pathlib's glob refuses them; a dangling `Cargo.toml`
   link is no longer taken as the discovered root manifest.
 
+- A project folder that a pull turned into (or put below) a link to
+  another machine is refused at each freshness check, before anything
+  follows it: the check reports an error, answers get a stale note
+  instead of a refresh, and `graphicle sync --quiet` (run by the Git
+  hooks) refuses the folder. A folder on a network share the user chose
+  stays allowed.
+
 ### Changed
 
 - `watch` now exits with an error when the watched folder starts to lead
@@ -136,6 +143,20 @@ cache schema 13).
 
 ### Fixed
 
+- Repositories on a network share: git pointers and config values that
+  stay on the same share as the chosen folder (for example the network
+  path a linked worktree on a share uses for its git folder) no longer
+  turn git off. The freshness check keeps its git fast path, `graphicle
+  setup` finds the hooks folder, and the repository's `info/exclude` is
+  read. A pointer to any other host or share is still refused.
+- git's user-wide excludes file (`core.excludesFile` in the user's own
+  git config, or the default `$XDG_CONFIG_HOME/git/ignore` /
+  `~/.config/git/ignore`) is read again when it lies on a network share,
+  such as a home folder on a share, during a scan of another folder. It
+  was skipped, so files the user excluded were indexed. A value set in a
+  repository's own config is still never looked at on another machine,
+  and a link on the way from the user's file to another machine or share
+  is refused.
 - A git run that passes its time limit during a freshness check is now
   killed on Windows as well, and on every platform it is waited for only
   after the kill.
