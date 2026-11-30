@@ -3,19 +3,22 @@
 //!
 //! The rules are shape-based: they mask text that looks like a credential,
 //! which reduces risk but guarantees nothing. In order:
-//! 1. PEM private-key blocks;
+//! 1. PEM private-key blocks (a cut-off block over its key lines only);
 //! 2. values of keys whose names end in a credential word (`token`,
 //!    `password`, `secret`, `api_key`, as [`crate::operations::redact`] has
 //!    them, and `_ACCESS_KEY`, `_SECRET_ACCESS_KEY`, `_SERVICE_KEY`,
-//!    `_ANON_KEY`, `_PRIVATE_KEY`, `_PASSWD`, `_CREDENTIAL`, `_DSN` …) in
-//!    `KEY=value`, `key: value` and quoted forms, JSON-escaped ones too. The
-//!    key stays and the value is masked; unlike that rule, a bare value ends
-//!    at `&` or an escaped line break and never starts with what begins code
-//!    (`$VAR`, `::`, `==`, `=>`, `&`, brackets);
-//! 3. `Bearer` tokens;
+//!    `_ANON_KEY`, `_PRIVATE_KEY`, `_PASSWD`, `_CREDENTIAL`, `_DSN` …, also
+//!    as `secretAccessKey` or `--secret-access-key`) in `KEY=value`,
+//!    `key: value` and quoted forms, JSON-escaped ones too (once or more,
+//!    with escaped quotes inside). The key stays and the value is masked;
+//!    unlike that rule, a bare value ends at `&` or an escaped line break,
+//!    keeps a `Bearer`/`Basic` scheme with its token, and never starts with
+//!    what begins code (`$VAR`, `::`, `==`, `=>`, `&`, brackets);
+//! 3. `Bearer` tokens and `Basic` credentials;
 //! 4. presigned-URL parameters (`AWSAccessKeyId`, `Signature`,
 //!    `X-Amz-Credential`, `X-Amz-Signature`, `X-Amz-Security-Token`, their
-//!    Google equivalents and Azure's `sig`);
+//!    Google equivalents and Azure's `sig`), also after a JSON-escaped `&`
+//!    (`\u0026`);
 //! 5. URL userinfo (`scheme://user:password@host`, and `scheme://TOKEN@host`
 //!    unless the name is a short plain user name such as `git`);
 //! 6. token formats: AWS key ids, GitHub tokens (also the installation token
@@ -27,8 +30,9 @@
 //! 8. the code graph's shape rule ([`graphicle::security::redact_secrets`]) as
 //!    a final net, whose marker is `[redacted]`, on lines up to 32 KiB.
 //!
-//! A boundary is any character that is not a letter or digit, so a token glued
-//! to an identifier by `_` still matches. Prefixes that also start ordinary
+//! A boundary is any character that is not a letter or digit, or a
+//! JSON-escaped line break or tab (`\n`), so a token glued to an identifier
+//! by `_` or serialized on a new line still matches. Prefixes that also start ordinary
 //! identifiers (`gh?_`, `pa-`, `re_`) need the mix of letters and digits that
 //! generated keys have. Applying the rules to their own output changes
 //! nothing, so stored turns can be cleaned again safely.
@@ -54,15 +58,12 @@ pub const REDACTION_RULES: &str = "2026-12-01";
 pub const CREDENTIALS_POLICY: &str =
     "masked where they match known credential shapes (best effort, not a guarantee)";
 
-/// A PEM private-key block through its END line, or to the end of the text
-/// when the block is cut off.
-static PEM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?P<v>-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?",
-        r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[\s\S]*))"
-    ))
-    .unwrap()
-});
+/// A PEM private-key header; the block runs through its END line
+/// ([`PEM_END`]) or, cut off, over the key lines that follow ([`pem_body`]).
+static PEM_BEGIN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----").unwrap());
+static PEM_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----").unwrap());
 
 /// A credential key name and its value: quoted (`"…"`, `'…'`, or `\"…\"`
 /// inside JSON-escaped text) or bare. A bare value never starts with a
@@ -72,12 +73,20 @@ static PEM: LazyLock<Regex> = LazyLock::new(|| {
 static KEYED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(?:^|[^A-Za-z0-9_])[A-Za-z0-9_.-]*?",
-        r"(?:secret_access_key|access_key|secret_key|service_key|anon_key|private_key|api[_-]?key",
+        r"(?:secret[_-]?access[_-]?key|access[_-]?key|secret[_-]?key|service[_-]?key",
+        r"|anon[_-]?key|private[_-]?key|api[_-]?key",
         r"|passwd|password|credentials?|dsn|secret|token)",
-        r#"(?:\\?["'])?[ \t]*[:=][ \t]*"#,
-        r#"(?:\\?"(?P<q>(?:[^"\\\r\n]|\\[^"\r\n])+)\\?""#,
-        r#"|\\?'(?P<s>(?:[^'\\\r\n]|\\[^'\r\n])+)\\?'"#,
-        r#"|(?P<v>[^\s'"\\:=>,;{}()\[\]<&$*|](?:[^\s'"\\&]|\\[^nrt"'\\u])*))"#,
+        r#"(?:\\*["'])?[ \t]*[:=][ \t]*"#,
+        // Escaped twice or more (`\\\"…\\\"`, JSON inside a JSON string).
+        r#"(?:\\{2,}"(?P<d>(?:[^"\\\r\n]|\\+[^"\\\r\n])+)\\+""#,
+        // JSON-escaped (`\"…\"`): an escaped quote inside is `\\\"`.
+        r#"|\\"(?P<e>(?:[^"\\\r\n]|\\[^"\\\r\n]|\\\\(?:[^"\\\r\n]|\\[^\r\n]))+)\\""#,
+        // Quoted: `\"` inside does not end the value.
+        r#"|"(?P<q>(?:[^"\\\r\n]|\\[^\r\n])+)""#,
+        r#"|\\'(?P<t>(?:[^'\\\r\n]|\\[^'\r\n])+)\\'"#,
+        r#"|'(?P<s>(?:[^'\\\r\n]|\\[^\r\n])+)'"#,
+        // Bare, with the scheme of an `Authorization` value.
+        r#"|(?P<v>(?:(?:bearer|basic)[ \t]+)?[^\s'"\\:=>,;{}()\[\]<&$*|](?:[^\s'"\\&]|\\[^nrt"'\\u])*))"#,
     ))
     .unwrap()
 });
@@ -85,18 +94,30 @@ static KEYED: LazyLock<Regex> = LazyLock::new(|| {
 /// A `Bearer` token: eight or more token characters with a digit, or 24 or
 /// more (so `bearer of bad news` and `Bearer realm` stay).
 static BEARER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^A-Za-z0-9_])bearer[ \t]+(?P<v>[A-Za-z0-9._~+/=-]{8,})").unwrap()
+    Regex::new(r"(?i)(?:^|\\[nrt]|[^A-Za-z0-9_])bearer[ \t]+(?P<v>[A-Za-z0-9._~+/=-]{8,})").unwrap()
 });
 
 fn bearer_token(token: &str) -> bool {
     has_digit(token) || token.len() >= 24
 }
 
+/// HTTP `Basic` credentials: base64 of `user:password`.
+static BASIC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|\\[nrt]|[^A-Za-z0-9_])basic[ \t]+(?P<v>[A-Za-z0-9+/]{8,}={0,2})").unwrap()
+});
+
+/// Padded base64 with a digit, padding or mixed case (so `Basic configuration`
+/// stays).
+fn basic_credentials(value: &str) -> bool {
+    value.len().is_multiple_of(4)
+        && (has_digit(value) || value.ends_with('=') || (has_upper(value) && has_lower(value)))
+}
+
 static PRESIGNED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r##"(?i:(?:^|[?&;\s"'])(?:AWSAccessKeyId|Signature|X-Amz-Credential|X-Amz-Signature"##,
+        r##"(?i:(?:^|[?&;\s"']|\\u0026)(?:AWSAccessKeyId|Signature|X-Amz-Credential|X-Amz-Signature"##,
         r##"|X-Amz-Security-Token|X-Goog-Credential|X-Goog-Signature)=(?P<v>[^&\s'"#<>\\]+))"##,
-        r##"|[?&;]sig=(?P<q>[^&\s'"#<>\\]+)"##,
+        r##"|(?:[?&;]|\\u0026)sig=(?P<q>[^&\s'"#<>\\]+)"##,
         // The same parameters inside a percent-encoded URL (a presigned URL
         // passed as a query value): the value runs to the next `%26` (`&`).
         r##"|(?i:%(?:26|3F)(?:AWSAccessKeyId|Signature|X-Amz-Credential|X-Amz-Signature"##,
@@ -112,13 +133,13 @@ static USERINFO: LazyLock<Regex> =
 
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?:^|[^A-Za-z0-9])(?P<v>(?:AKIA|ASIA)[0-9A-Z]{16}",
+        r"(?:^|\\[nrt]|[^A-Za-z0-9])(?P<v>(?:AKIA|ASIA)[0-9A-Z]{16}\b",
         r"|github_pat_[A-Za-z0-9_]{22,}",
         r"|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}",
         r"|xox[abeoprs]-[A-Za-z0-9-]{10,}",
         r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{8,}",
         r"|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}",
-        r"|AIza[0-9A-Za-z_-]{35}",
+        r"|AIza[0-9A-Za-z_-]{35}\b",
         r"|glpat-[A-Za-z0-9_-]{20,}",
         r"|sb_secret_[A-Za-z0-9_-]{16,})",
     ))
@@ -128,19 +149,23 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
 /// GitHub tokens: classic (`ghp_` …), refresh (`ghr_`) and the installation
 /// token followed by a JWT (`ghs_<id>_<jwt>`).
 static GITHUB: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[^A-Za-z0-9])(?P<v>gh[pousr]_[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]{2,}){0,2})")
+    Regex::new(r"(?:^|\\[nrt]|[^A-Za-z0-9])(?P<v>gh[pousr]_[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]{2,}){0,2})")
         .unwrap()
 });
 
 /// Voyage (`pa-`) and Resend (`re_`) keys.
 static VENDOR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[^A-Za-z0-9])(?P<v>pa-[A-Za-z0-9_-]{30,}|re_[A-Za-z0-9_]{20,})").unwrap()
+    Regex::new(r"(?:^|\\[nrt]|[^A-Za-z0-9])(?P<v>pa-[A-Za-z0-9_-]{30,}|re_[A-Za-z0-9_]{20,})")
+        .unwrap()
 });
 
 /// A base64 run: one line of 80 or more characters, or lines of at least 40
-/// (as `base64` wraps them, also JSON-escaped `\n`) and the last line.
+/// (as `base64` wraps them, also JSON-escaped `\n`) and the last line
+/// ([`mask_base64`] decides what of it is base64). A JSON escape before it
+/// (`\n`) is not part of it.
 static BASE64: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
+        r"(?:^|\\[nrt]|[^A-Za-z0-9+/])",
         r"(?P<v>(?:[A-Za-z0-9+/]{40,}(?:\r?\n|\\r\\n|\\n))+[A-Za-z0-9+/]+={0,2}",
         r"|[A-Za-z0-9+/]{80,}={0,2})",
     ))
@@ -157,14 +182,14 @@ fn has_lower(text: &str) -> bool {
     text.bytes().any(|b| b.is_ascii_lowercase())
 }
 
-/// Replace the value group (`v`, `q` or `s`) of every match of `rule` that
+/// Replace the value group (`v`, `q`, `s`, `d`, `e` or `t`) of every match of `rule` that
 /// `accept` takes, keeping the rest of the match; a value that is already a
 /// marker is left alone.
 fn mask(text: &str, rule: &Regex, accept: fn(&str) -> bool, count: &mut usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for found in rule.captures_iter(text) {
-        let Some(value) = ["v", "q", "s"].iter().find_map(|name| found.name(name)) else {
+        let Some(value) = VALUE_GROUPS.iter().find_map(|name| found.name(name)) else {
             continue;
         };
         let rest = &text[value.start()..];
@@ -175,6 +200,149 @@ fn mask(text: &str, rule: &Regex, accept: fn(&str) -> bool, count: &mut usize) -
         out.push_str(MARKER);
         last = value.end();
         *count += 1;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+const VALUE_GROUPS: [&str; 6] = ["v", "q", "s", "d", "e", "t"];
+
+/// Length of the line break (`\n`, `\r\n`, or JSON-escaped `\\n`, `\\r\\n`)
+/// that `text` starts with; 0 when it starts with none.
+fn line_break(text: &str) -> usize {
+    ["\r\n", "\n", "\\r\\n", "\\n"]
+        .iter()
+        .find(|b| text.starts_with(**b))
+        .map_or(0, |b| b.len())
+}
+
+/// Whether a line of key text ends at `rest`: the end of the text, a line
+/// break, or what closes a quoted or escaped value (not a space or a
+/// sentence's punctuation, so a word of prose after a cut-off key is not
+/// taken for key text).
+fn key_line_ends(rest: &str) -> bool {
+    rest.is_empty()
+        || line_break(rest) > 0
+        || rest.starts_with(['"', '\'', '`', ')', ']', '}', '<', '\\'])
+}
+
+/// End of a cut-off PEM block that starts at `from` (just after its header):
+/// the encryption headers and base64 lines that follow, blank lines between.
+fn pem_body(text: &str, from: usize) -> usize {
+    let (mut end, mut at) = (from, from);
+    loop {
+        let skip = line_break(&text[at..]);
+        if skip == 0 {
+            return end;
+        }
+        let start = at + skip;
+        let rest = &text[start..];
+        let length = if rest.starts_with("Proc-Type:") || rest.starts_with("DEK-Info:") {
+            rest.find(['\r', '\n', '\\']).unwrap_or(rest.len())
+        } else {
+            rest.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')))
+                .unwrap_or(rest.len())
+        };
+        let after = &rest[length..];
+        if length == 0 {
+            // A blank line: the block may go on after it.
+            if line_break(after) == 0 {
+                return end;
+            }
+        } else if key_line_ends(after) {
+            end = start + length;
+        } else {
+            return end;
+        }
+        at = start + length;
+    }
+}
+
+/// Mask PEM private-key blocks: through the END line, or, cut off, the key
+/// lines after the header ([`pem_body`]); a header with no key text after
+/// it (code that names it) loses the header only.
+fn mask_pem(text: &str, count: &mut usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    while let Some(begin) = PEM_BEGIN.find_at(text, last) {
+        let end = match PEM_END.find_at(text, begin.end()) {
+            Some(end) => end.end(),
+            None => pem_body(text, begin.end()),
+        };
+        out.push_str(&text[last..begin.start()]);
+        out.push_str(MARKER);
+        *count += 1;
+        last = end;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// The lines of a base64 run as byte ranges of `run`, line breaks left out.
+fn run_lines(run: &str) -> Vec<(usize, usize)> {
+    let mut lines = Vec::new();
+    let (mut start, mut at) = (0, 0);
+    while at < run.len() {
+        let skip = line_break(&run[at..]);
+        if skip > 0 {
+            lines.push((start, at));
+            at += skip;
+            start = at;
+        } else {
+            at += 1;
+        }
+    }
+    lines.push((start, run.len()));
+    lines
+}
+
+/// A word of prose (`Done`, `ok`), not the last line of wrapped base64.
+fn prose_word(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|b| b.is_ascii_alphabetic())
+        && (text.len() <= 3 || text.bytes().skip(1).all(|b| b.is_ascii_lowercase()))
+}
+
+/// Mask base64 runs ([`BASE64`], [`base64_run`]). Wrapped lines are one run
+/// when they are as long as each other and the last line is no longer; a
+/// last line that is a word of prose is not part of it. Otherwise each line
+/// of 80 or more characters is a run of its own.
+fn mask_base64(text: &str, count: &mut usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for found in BASE64.captures_iter(text) {
+        let Some(value) = found.name("v") else {
+            continue;
+        };
+        let run = value.as_str();
+        let lines = run_lines(run);
+        let mut masked: Vec<(usize, usize)> = Vec::new();
+        if lines.len() == 1 {
+            masked.push((0, run.len()));
+        } else {
+            let (body, tail) = lines.split_at(lines.len() - 1);
+            let width = body[0].1 - body[0].0;
+            let tail = tail[0];
+            if body.iter().all(|(a, b)| b - a == width) && tail.1 - tail.0 <= width {
+                let end = if prose_word(&run[tail.0..tail.1]) {
+                    body[body.len() - 1].1
+                } else {
+                    run.len()
+                };
+                masked.push((0, end));
+            } else {
+                masked.extend(lines.iter().copied());
+            }
+        }
+        for (start, end) in masked {
+            if !base64_run(&run[start..end]) {
+                continue;
+            }
+            out.push_str(&text[last..value.start() + start]);
+            out.push_str(MARKER);
+            last = value.start() + end;
+            *count += 1;
+        }
     }
     out.push_str(&text[last..]);
     out
@@ -222,16 +390,34 @@ fn base64_run(run: &str) -> bool {
 const NET_LINE_MAX: usize = 32 * 1024;
 
 /// [`graphicle::security::redact_secrets`] on each line up to
-/// [`NET_LINE_MAX`] bytes.
+/// [`NET_LINE_MAX`] bytes. A JSON-escaped line break (`\\n`) ends a line
+/// too, so a line of serialized tool input is searched line by line as its
+/// text is (and a cut-off key header there hides one line, not the rest).
 fn net(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
+    let mut push = |line: &str| {
         if line.len() <= NET_LINE_MAX {
             out.push_str(&graphicle::security::redact_secrets(line));
         } else {
             out.push_str(line);
         }
+    };
+    let bytes = text.as_bytes();
+    let (mut start, mut at) = (0, 0);
+    while at < bytes.len() {
+        let end = match bytes[at] {
+            b'\n' => at + 1,
+            b'\\' if bytes.get(at + 1) == Some(&b'n') => at + 2,
+            _ => {
+                at += 1;
+                continue;
+            }
+        };
+        push(&text[start..end]);
+        start = end;
+        at = end;
     }
+    push(&text[start..]);
     out
 }
 
@@ -239,15 +425,16 @@ fn net(text: &str) -> String {
 /// were masked.
 pub(crate) fn redact(text: &str) -> (String, usize) {
     let mut count = 0;
-    let out = mask(text, &PEM, any, &mut count);
+    let out = mask_pem(text, &mut count);
     let out = mask(&out, &KEYED, any, &mut count);
     let out = mask(&out, &BEARER, bearer_token, &mut count);
+    let out = mask(&out, &BASIC, basic_credentials, &mut count);
     let out = mask(&out, &PRESIGNED, any, &mut count);
     let out = mask(&out, &USERINFO, credential_userinfo, &mut count);
     let out = mask(&out, &GITHUB, github_token, &mut count);
     let out = mask(&out, &TOKENS, any, &mut count);
     let out = mask(&out, &VENDOR, generated_key, &mut count);
-    let out = mask(&out, &BASE64, base64_run, &mut count);
+    let out = mask_base64(&out, &mut count);
     let last = net(&out);
     count += last
         .matches(NET_MARKER)
@@ -274,9 +461,14 @@ fn redact_value(value: &mut Value) -> usize {
 /// A stored document's content and metadata under the current rules: the
 /// content, the title and the provider metadata (`cwd`, `git_branch`,
 /// `files_touched` …) redacted again, and the capture policy brought up to
-/// date. `None` when the metadata is not a JSON object.
+/// date. Metadata that is not a JSON object is replaced by one, so the turn
+/// is not taken for pending again on every open. Whether the content, the
+/// title or the provider metadata changed is returned with them.
 fn rework(content: &str, metadata: &str) -> Option<(String, String, bool)> {
-    let mut metadata: Value = serde_json::from_str(metadata).ok()?;
+    let mut metadata: Value = serde_json::from_str(metadata)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| Value::Object(Default::default()));
     let object = metadata.as_object_mut()?;
     let (content_out, mut count) = redact(content);
     let mut changed = content_out != content;
@@ -294,7 +486,9 @@ fn rework(content: &str, metadata: &str) -> Option<(String, String, bool)> {
     let provider = provider.as_object_mut()?;
     let policy = provider.remove("capture_policy");
     for value in provider.values_mut() {
+        let before = value.clone();
         count += redact_value(value);
+        changed |= *value != before;
     }
     let mut policy = match policy {
         Some(Value::Object(policy)) => policy,
@@ -595,5 +789,220 @@ mod tests {
             "https://h/r?next=https%3A%2F%2Fb%2Fk%3FX-Amz-Credential%3D[credential redacted]%26X-Amz-Signature%3D[credential redacted]%26a%3Db"
         );
         assert_eq!(count, 2);
+    }
+
+    /// Masks every value, leaves each of `kept`, and changes nothing when
+    /// applied again.
+    fn check(text: &str, secrets: &[&str], kept: &[&str]) -> String {
+        let (out, count) = redact(text);
+        for secret in secrets {
+            assert!(!out.contains(secret), "{secret} in {out}");
+        }
+        for keep in kept {
+            assert!(out.contains(keep), "{keep} lost: {out}");
+        }
+        assert!(count >= secrets.len().min(1), "{text} -> {out}");
+        assert_eq!(redact(&out), (out.clone(), 0), "{text} -> {out}");
+        out
+    }
+
+    #[test]
+    fn tokens_after_a_json_escaped_line_break_are_masked() {
+        let anthropic = format!("sk-ant-api03-{}", "Qm7Xr2Lk9Vp4".repeat(2));
+        let github = format!("ghp_{}", "a1B2".repeat(9));
+        let aws = format!("AK{}", "IAIOSFODNN7EXAMPL1");
+        let voyage = format!("pa-{}", "Xk9Lm2Qr7Vt4Wz8Np3Hs6".repeat(2));
+        let bearer = "abcdefghijklmnopqrstuvwxyz0123";
+        let text = format!(
+            r#"{{"stdout":"key:\n{anthropic}\ntoken:\t{github}\r\n{aws}\nvoyage:\n{voyage}\nHost: x\nBearer {bearer}"}}"#
+        );
+        check(
+            &text,
+            &[
+                anthropic.as_str(),
+                github.as_str(),
+                aws.as_str(),
+                voyage.as_str(),
+                bearer,
+            ],
+            &[r#"{"stdout":"key:\n"#, r"\ntoken:\t", r"\nvoyage:\n"],
+        );
+        // A base64 run after the escape keeps the escape whole.
+        let base64 =
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3ODk=";
+        assert_eq!(
+            check(
+                &format!(r#"{{"stdout":"cert:\n{base64}"}}"#),
+                &[base64],
+                &[]
+            ),
+            r#"{"stdout":"cert:\n[credential redacted]"}"#
+        );
+    }
+
+    #[test]
+    fn escaped_quotes_do_not_end_a_keyed_value() {
+        let secret = "secretPass99";
+        for text in [
+            format!(r#"{{"password": "my\"{secret}"}}"#),
+            format!(r#"{{"password": "\"{secret}\""}}"#),
+            format!(r#"password='my\'{secret}'"#),
+            // JSON-escaped once, with an escaped quote inside.
+            format!(r#"{{\"password\": \"my\\\"{secret}\"}}"#),
+            // JSON-escaped twice (JSON in a command, in a tool input).
+            format!(r#"{{"command":"curl -d '{{\\\"password\\\":\\\"{secret}\\\"}}'"}}"#),
+        ] {
+            check(&text, &[secret, "my"], &["password"]);
+        }
+        assert_eq!(
+            masked(r#"{"password": "my\"secretPass99", "n": 1}"#),
+            r#"{"password": "[credential redacted]", "n": 1}"#
+        );
+        assert_eq!(
+            masked(r#"{\"password\": \"a\\\\\", \"n\": 1}"#),
+            r#"{\"password\": \"[credential redacted]\", \"n\": 1}"#,
+            "an escaped backslash ends the value"
+        );
+    }
+
+    #[test]
+    fn camel_and_kebab_key_names_are_keyed() {
+        let value = "wJalrXUtnFEMI7K7MDENGbPxRfiCYEXAMPLEKEY";
+        for text in [
+            format!(r#"{{"secretAccessKey": "{value}"}}"#),
+            format!("aws configure set --secret-access-key={value}"),
+            format!("X-Secret-Key: {value}"),
+            format!("privateKey: '{value}'"),
+            format!("accessKey={value}"),
+        ] {
+            check(&text, &[value], &[]);
+        }
+    }
+
+    #[test]
+    fn authorization_schemes_go_with_their_credentials() {
+        let token = "abcdefghijklmnopqrstuvwxyz0123";
+        assert_eq!(
+            check(&format!("access_token: Bearer {token}"), &[token], &[]),
+            "access_token: [credential redacted]"
+        );
+        let basic = "dXNlcjpTdXBlclNlY3JldFBhc3N3b3JkOTk=";
+        assert_eq!(
+            check(&format!("> Authorization: Basic {basic}"), &[basic], &[]),
+            "> Authorization: Basic [credential redacted]"
+        );
+        for text in [
+            "Basic configuration lives in config.toml",
+            "it uses basic HTTP/1.1 framing",
+        ] {
+            assert_eq!(redact(text), (text.to_string(), 0), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_cut_off_key_block_hides_its_key_lines_only() {
+        // Code that names the header keeps everything after it.
+        let code = "if line.starts_with(\"-----BEGIN PRIVATE KEY-----\") {\n    return parse_pem(line);\n}\nThe parser is done.";
+        let out = masked(code);
+        assert!(!out.contains("BEGIN PRIVATE KEY"), "{out}");
+        assert!(
+            out.ends_with("\") {\n    return parse_pem(line);\n}\nThe parser is done."),
+            "{out}"
+        );
+        let line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj";
+        let tail = "MZYbRa0Pk7Iq8lHw2XaQ1Y5";
+        for (text, rest) in [
+            (
+                format!(
+                    "-----BEGIN RSA PRIVATE KEY-----\n{line}\n{line}\n{tail}\n\nThe output was cut off."
+                ),
+                "\n\nThe output was cut off.",
+            ),
+            (
+                format!(r#"{{"stdout":"-----BEGIN PRIVATE KEY-----\n{line}\n{tail}","exit":0}}"#),
+                r#"","exit":0}"#,
+            ),
+        ] {
+            let out = check(&text, &[line, tail], &[rest]);
+            assert!(out.ends_with(rest), "{out}");
+        }
+    }
+
+    #[test]
+    fn presigned_parameters_after_an_escaped_ampersand_are_masked() {
+        let credential = format!("AS{}", "IAQ7X2M9K4V8R3T6P1%2F20261130");
+        let signature = "9f8e7d6c5b4a39281706f5e4d3c2b1a0";
+        let text = format!(
+            r#"{{"url":"https://b.s3.amazonaws.com/k?X-Amz-Algorithm=AWS4-HMAC-SHA256\u0026X-Amz-Credential={credential}\u0026X-Amz-Signature={signature}\u0026sig={signature}"}}"#
+        );
+        check(
+            &text,
+            &[credential.as_str(), signature],
+            &[r"\u0026X-Amz-Signature="],
+        );
+    }
+
+    #[test]
+    fn fixed_length_tokens_end_at_a_boundary() {
+        let text = "const ASIAPACIFICREGIONCONFIGURATION: usize = 1;";
+        assert_eq!(redact(text), (text.to_string(), 0));
+    }
+
+    #[test]
+    fn wrapped_base64_ends_before_the_next_line_of_prose() {
+        let line = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0";
+        let next = "NTY3ODlBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWmFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6";
+        assert_eq!(
+            check(
+                &format!("{line}\n{next}\nDone deploying service."),
+                &[line, next],
+                &[]
+            ),
+            "[credential redacted]\nDone deploying service."
+        );
+        let single = format!("{line}{next}");
+        assert_eq!(
+            check(
+                &format!(r#"{{"stdout":"{single}\nok"}}"#),
+                &[single.as_str()],
+                &[]
+            ),
+            r#"{"stdout":"[credential redacted]\nok"}"#
+        );
+        // Lines of different lengths are not one run; each long one is.
+        let other = format!("{next}Zm9vYmFy");
+        let out = check(
+            &format!("{single}\n{other}\n{line}"),
+            &[single.as_str(), other.as_str()],
+            &[line],
+        );
+        assert_eq!(
+            out,
+            format!("[credential redacted]\n[credential redacted]\n{line}")
+        );
+    }
+
+    #[test]
+    fn stored_metadata_that_is_not_an_object_is_replaced() {
+        for metadata in ["", "null", "[]", "not json"] {
+            let (content, metadata, changed) =
+                rework("export DB_PASSWD=Fake9Pass", metadata).unwrap();
+            assert_eq!(content, "export DB_PASSWD=[credential redacted]");
+            assert!(changed);
+            assert!(
+                metadata.contains(&format!("\"redaction_rules\":\"{REDACTION_RULES}\"")),
+                "{metadata}"
+            );
+        }
+        // A change in the provider metadata alone is a change.
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let stored = serde_json::json!({"title":"T","provider_metadata":{"git_branch":format!("fix/{token}")}});
+        let (_, metadata, changed) = rework("plain text", &stored.to_string()).unwrap();
+        assert!(changed && !metadata.contains(&token), "{metadata}");
+        let (_, again, changed) = rework("plain text", &metadata).unwrap();
+        assert!(
+            !changed && again.contains("\"credentials_redacted\":1"),
+            "{again}"
+        );
     }
 }

@@ -2407,3 +2407,48 @@ fn turns_stored_by_earlier_builds_are_redacted_once_on_open() {
         "opening the store again changes nothing"
     );
 }
+
+/// A captured turn whose stored metadata is not a JSON object (in its row
+/// and its versions) is cleaned and marked once when the store is opened:
+/// it is not taken for pending again on every later open.
+#[test]
+fn a_turn_with_unreadable_metadata_is_redacted_once() {
+    let f = Fixture::new();
+    let (connector, _) = f.store.agent_connector(f.ws(), f.key(), &f.repo).unwrap();
+    let password = ["Wq4Er7", "Ty1Ui"].concat();
+    let turn = format!("claude-code:{CLAUDE_SESSION}:0001");
+    f.store
+        .import_documents(
+            f.ws(),
+            f.key(),
+            &f.args(json!({"connector_id":connector,"mode":"delta",
+                "documents":[{"id":turn,"title":"T","content":format!("export DB_PASSWD={password}")}]})),
+        )
+        .unwrap();
+    let db = f.store.connect().unwrap();
+    for table in ["am_connector_docs", "am_connector_versions"] {
+        db.execute(
+            &format!("UPDATE {table} SET metadata='' WHERE connector_id=?"),
+            [connector.as_str()],
+        )
+        .unwrap();
+    }
+    assert!(capture::redaction_pending(&db).unwrap());
+    drop(db);
+
+    drop(Store::open(f.store.directory.as_path()).unwrap());
+    assert!(!capture::redaction_pending(&f.store.connect().unwrap()).unwrap());
+    for table in ["am_connector_docs", "am_connector_versions"] {
+        let rows = connector_rows(&f, table, &connector);
+        assert_eq!(rows.len(), 1, "{table}");
+        let (_, sha, content, metadata) = &rows[0];
+        assert_eq!(content, "export DB_PASSWD=[credential redacted]", "{table}");
+        assert_eq!(sha, &graphicle_memory::text::sha256(content.as_bytes()));
+        let metadata: Value = serde_json::from_str(metadata).unwrap();
+        assert_eq!(
+            metadata["provider_metadata"]["capture_policy"]["redaction_rules"],
+            capture::REDACTION_RULES,
+            "{table}"
+        );
+    }
+}
