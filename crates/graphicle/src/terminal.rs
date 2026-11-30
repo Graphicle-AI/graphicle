@@ -2244,7 +2244,7 @@ pub fn model_line(model: Option<&ModelState>) -> String {
 /// does not accept.
 pub const ANTHROPIC_MODEL: &str = "claude-opus-5-5";
 /// The OpenAI model `config set model openai` chooses.
-pub const OPENAI_MODEL: &str = "gpt-5-mini";
+pub const OPENAI_MODEL: &str = "gpt-6.1-terra";
 /// The Ollama model `config set model ollama` chooses when none is pulled.
 pub const OLLAMA_MODEL: &str = "qwen3:4b";
 /// The Muse Spark model `config set model meta` chooses (Meta Model API).
@@ -5776,6 +5776,8 @@ args = ["-y", "thing"]
         assert_eq!(openai["protocol"], "responses");
         assert_eq!(openai["model"], "gpt-x");
         assert_eq!(openai["key_env"], "MY_KEY");
+        let openai_default = model_profile("openai", None, None, None).unwrap();
+        assert_eq!(openai_default["model"], "gpt-6.1-terra");
         let ollama = model_profile("ollama", Some("llama3.2:latest"), None, None).unwrap();
         assert_eq!(ollama["protocol"], "ollama");
         assert!(ollama.get("key_env").is_none());
@@ -5850,6 +5852,7 @@ args = ["-y", "thing"]
             ["anthropic", "openai"]
         );
         assert_eq!(keys[0].command(), "graphicle config set model anthropic");
+        assert_eq!(keys[1].model, "gpt-6.1-terra");
         let empty_key = detect_models_with(&env(&[("ANTHROPIC_API_KEY", "")]), None);
         assert!(empty_key.is_empty());
         let ollama = detect_models_with(&env(&[]), Some(home.path()));
