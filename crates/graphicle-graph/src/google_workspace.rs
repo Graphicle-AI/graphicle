@@ -265,7 +265,11 @@ pub fn sidecar_path(path: &Path, out_dir: &Path, root: Option<&Path>) -> Result<
 /// output folder) or the copy's own name there is a symbolic link. A copy
 /// is never written through one: a link to `.git/config` would otherwise be
 /// overwritten with the converted text.
-pub fn sidecar_link_refusal(path: &Path, out_dir: &Path, root: Option<&Path>) -> Option<&'static str> {
+pub fn sidecar_link_refusal(
+    path: &Path,
+    out_dir: &Path,
+    root: Option<&Path>,
+) -> Option<&'static str> {
     if fsutil::is_link(out_dir) {
         return Some("the converted folder is a symbolic link");
     }
@@ -452,7 +456,10 @@ mod tests {
         let error = convert_with(&input, &out, None, None, &exporter)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("the converted folder is a symbolic link"), "{error}");
+        assert!(
+            error.contains("the converted folder is a symbolic link"),
+            "{error}"
+        );
         assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0);
         std::fs::remove_file(&out).unwrap();
         std::fs::create_dir_all(&out).unwrap();
@@ -462,13 +469,17 @@ mod tests {
         let error = convert_with(&input, &out, None, None, &exporter)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("name in the converted folder is a symbolic link"), "{error}");
+        assert!(
+            error.contains("name in the converted folder is a symbolic link"),
+            "{error}"
+        );
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "[core]\n");
         // The write itself refuses a link at the name, should one appear
         // after the check.
-        let error = crate::fsutil::write_no_follow(&sidecar_path(&input, &out, None).unwrap(), b"x")
-            .unwrap_err()
-            .to_string();
+        let error =
+            crate::fsutil::write_no_follow(&sidecar_path(&input, &out, None).unwrap(), b"x")
+                .unwrap_err()
+                .to_string();
         assert!(error.contains("nothing is written through it"), "{error}");
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "[core]\n");
     }

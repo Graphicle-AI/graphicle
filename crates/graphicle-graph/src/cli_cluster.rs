@@ -294,8 +294,7 @@ mod tests {
         std::os::unix::fs::symlink(format!("/{}", elsewhere.display()), out.join("cache")).unwrap();
         let args = Args::parse(&[crate::fsutil::path_string(&root)], 0).unwrap();
         let error = super::run("cluster-only", &args, &mut Output::default())
-            .err()
-            .expect("refused")
+            .expect_err("refused")
             .to_string();
         assert!(error.contains("another machine"), "{error}");
         assert!(!out.join("GRAPH_REPORT.md").exists());

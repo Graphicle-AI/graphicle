@@ -893,10 +893,15 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(
-            text.contains("converted copy not written: its name in the converted folder is a symbolic link"),
+            text.contains(
+                "converted copy not written: its name in the converted folder is a symbolic link"
+            ),
             "{text}"
         );
-        assert_eq!(fs::read_to_string(root.join(".git/config")).unwrap(), "[core]\n");
+        assert_eq!(
+            fs::read_to_string(root.join(".git/config")).unwrap(),
+            "[core]\n"
+        );
     }
 
     /// 0.1.21 review (r3): a `memory` folder that is a link outside the
