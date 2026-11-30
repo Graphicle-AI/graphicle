@@ -408,6 +408,12 @@ fn check_at(
     let Some(baseline) = baseline else {
         return Ok(Check::without(project, State::NotFolder, None));
     };
+    // The folder is the user's choice, but what lies on the way to it is
+    // not: a pull can turn it, or a folder above it, into a link to another
+    // machine, which `is_dir`, the scan and git would follow
+    // (GHSA-g6c9-j4vm-mwq4). Checked at each check, before anything follows
+    // it; a folder on a share the user chose stays allowed.
+    refuse_folder_leading_away(&baseline.folder)?;
     let mut check = Check::without(project, State::Changed, Some(baseline.folder.clone()));
     check.last_sync = Some(baseline.synced_at.clone());
     check.scan_ms = baseline.record.as_ref().and_then(|record| record.scan_ms);
@@ -484,6 +490,19 @@ fn check_at(
     }
     check.elapsed = started.elapsed();
     Ok(check)
+}
+
+/// An error when the project folder `folder` now leads to another machine
+/// through a symbolic link on the way
+/// ([`graphicle::path_guard::chosen_folder_leads_away`]).
+fn refuse_folder_leading_away(folder: &Path) -> Result<()> {
+    if graphicle::path_guard::chosen_folder_leads_away(folder) {
+        return Err(Error::bad(format!(
+            "{} leads to another machine through a symbolic link; it is not checked or synced",
+            folder.display()
+        )));
+    }
+    Ok(())
 }
 
 /// The project's `.html` and `.htm` heads that hold converted text (an
@@ -1641,6 +1660,9 @@ pub fn sync_quiet(
     no_graph: bool,
     background: bool,
 ) -> Result<()> {
+    // The Git hooks name the project folder: one that a pull turned into a
+    // link to another machine is not followed to make it canonical.
+    refuse_folder_leading_away(path)?;
     let folder = path.canonical()?;
     if !folder.is_dir() {
         return Err(Error::bad("Choose a project folder"));
