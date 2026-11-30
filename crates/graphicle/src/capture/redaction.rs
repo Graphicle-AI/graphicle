@@ -77,8 +77,9 @@ static KEYED: LazyLock<Regex> = LazyLock::new(|| {
         r"|anon[_-]?key|private[_-]?key|api[_-]?key",
         r"|passwd|password|credentials?|dsn|secret|token)",
         r#"(?:\\*["'])?[ \t]*[:=][ \t]*"#,
-        // Escaped twice or more (`\\\"…\\\"`, JSON inside a JSON string).
-        r#"(?:\\{2,}"(?P<d>(?:[^"\\\r\n]|\\+[^"\\\r\n])+)\\+""#,
+        // Escaped twice or more (`\\\"…\\\"`, JSON inside a JSON string);
+        // where a quoted value ends is decided by [`quoted_end`].
+        r#"(?:\\{2,}"(?P<d>(?:[^"\\\r\n]|\\+[^"\\\r\n]|\\+")+?)\\+""#,
         // JSON-escaped (`\"…\"`): an escaped quote inside is `\\\"`.
         r#"|\\"(?P<e>(?:[^"\\\r\n]|\\[^"\\\r\n]|\\\\(?:[^"\\\r\n]|\\[^\r\n]))+)\\""#,
         // Quoted: `\"` inside does not end the value.
@@ -106,11 +107,15 @@ static BASIC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|\\[nrt]|[^A-Za-z0-9_])basic[ \t]+(?P<v>[A-Za-z0-9+/]{8,}={0,2})").unwrap()
 });
 
-/// Padded base64 with a digit, padding or mixed case (so `Basic configuration`
-/// stays).
+/// Base64 of `user:password` (RFC 7617): it decodes to text with a `:` and
+/// no control characters, so `Basic configuration` and `Basic Settings` stay.
 fn basic_credentials(value: &str) -> bool {
-    value.len().is_multiple_of(4)
-        && (has_digit(value) || value.ends_with('=') || (has_upper(value) && has_lower(value)))
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|pair| pair.contains(':') && !pair.chars().any(char::is_control))
 }
 
 static PRESIGNED: LazyLock<Regex> = LazyLock::new(|| {
@@ -133,18 +138,25 @@ static USERINFO: LazyLock<Regex> =
 
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?:^|\\[nrt]|[^A-Za-z0-9])(?P<v>(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+        r"(?:^|\\[nrt]|[^A-Za-z0-9])(?P<v>(?:AKIA|ASIA)[0-9A-Z]{16,}",
         r"|github_pat_[A-Za-z0-9_]{22,}",
         r"|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}",
         r"|xox[abeoprs]-[A-Za-z0-9-]{10,}",
         r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{8,}",
         r"|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}",
-        r"|AIza[0-9A-Za-z_-]{35}\b",
+        r"|AIza[0-9A-Za-z_-]{35,}",
         r"|glpat-[A-Za-z0-9_-]{20,}",
         r"|sb_secret_[A-Za-z0-9_-]{16,})",
     ))
     .unwrap()
 });
+
+/// An AWS key id is exactly 20 characters: a longer run of capitals and
+/// digits (`ASIAPACIFICREGIONCONFIGURATION`) is an identifier. The run ends
+/// at any other character, so a key glued to a name by `_` still matches.
+fn token_shape(token: &str) -> bool {
+    !(token.starts_with("AKIA") || token.starts_with("ASIA")) || token.len() == 20
+}
 
 /// GitHub tokens: classic (`ghp_` …), refresh (`ghr_`) and the installation
 /// token followed by a JWT (`ghs_<id>_<jwt>`).
@@ -207,6 +219,81 @@ fn mask(text: &str, rule: &Regex, accept: fn(&str) -> bool, count: &mut usize) -
 
 const VALUE_GROUPS: [&str; 6] = ["v", "q", "s", "d", "e", "t"];
 
+/// End of a quoted value that starts at `from`, just after its opening
+/// `quote`, which `escapes` backslashes escape (0, 1, 3 … for each level of
+/// JSON escaping). A quote after a run of backslashes is inside the value
+/// when, read at the value's level, it is escaped: the run is
+/// `n * (escapes + 1) + escapes` backslashes with `n` odd. The value ends
+/// at any other quote, before the backslashes that escape it, or at a line
+/// break.
+fn quoted_end(text: &str, from: usize, quote: u8, escapes: usize) -> usize {
+    let bytes = text.as_bytes();
+    let unit = escapes + 1;
+    let mut at = from;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\r' | b'\n' => return at,
+            b'\\' => {
+                let run = bytes[at..].iter().take_while(|b| **b == b'\\').count();
+                if bytes.get(at + run) != Some(&quote) {
+                    at += run;
+                    continue;
+                }
+                let (levels, rest) = (run / unit, run % unit);
+                if rest != escapes || levels.is_multiple_of(2) {
+                    return at + levels * unit;
+                }
+                at += run + 1;
+            }
+            byte if byte == quote => return at,
+            _ => at += 1,
+        }
+    }
+    at
+}
+
+/// Mask the values of [`KEYED`]: a quoted value through its own closing
+/// quote ([`quoted_end`], so an escaped quote inside, at any level of
+/// escaping, does not end it), a bare value as matched. A bare scheme word
+/// alone (`Bearer $TOKEN`, where the token is a template) stays.
+fn mask_keyed(text: &str, count: &mut usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for found in KEYED.captures_iter(text) {
+        let Some(value) = VALUE_GROUPS.iter().find_map(|name| found.name(name)) else {
+            continue;
+        };
+        let rest = &text[value.start()..];
+        if value.start() < last || rest.starts_with(MARKER) || rest.starts_with(NET_MARKER) {
+            continue;
+        }
+        let end = if found.name("v").is_some() {
+            if ["bearer", "basic"]
+                .iter()
+                .any(|scheme| value.as_str().eq_ignore_ascii_case(scheme))
+            {
+                continue;
+            }
+            value.end()
+        } else {
+            let bytes = text.as_bytes();
+            let quote = bytes[value.start() - 1];
+            let escapes = bytes[..value.start() - 1]
+                .iter()
+                .rev()
+                .take_while(|b| **b == b'\\')
+                .count();
+            quoted_end(text, value.start(), quote, escapes).max(value.end())
+        };
+        out.push_str(&text[last..value.start()]);
+        out.push_str(MARKER);
+        last = end;
+        *count += 1;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// Length of the line break (`\n`, `\r\n`, or JSON-escaped `\\n`, `\\r\\n`)
 /// that `text` starts with; 0 when it starts with none.
 fn line_break(text: &str) -> usize {
@@ -226,8 +313,21 @@ fn key_line_ends(rest: &str) -> bool {
         || rest.starts_with(['"', '\'', '`', ')', ']', '}', '<', '\\'])
 }
 
+/// Header lines a key block may hold before its key text: PEM encryption
+/// headers and OpenPGP armor headers (RFC 4880).
+const PEM_HEADERS: [&str; 7] = [
+    "Proc-Type:",
+    "DEK-Info:",
+    "Version:",
+    "Comment:",
+    "Hash:",
+    "Charset:",
+    "MessageID:",
+];
+
 /// End of a cut-off PEM block that starts at `from` (just after its header):
-/// the encryption headers and base64 lines that follow, blank lines between.
+/// the encryption or armor headers and base64 lines that follow, indented
+/// or not, blank lines between.
 fn pem_body(text: &str, from: usize) -> usize {
     let (mut end, mut at) = (from, from);
     loop {
@@ -235,9 +335,13 @@ fn pem_body(text: &str, from: usize) -> usize {
         if skip == 0 {
             return end;
         }
-        let start = at + skip;
+        let indent = text[at + skip..]
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        let start = at + skip + indent;
         let rest = &text[start..];
-        let length = if rest.starts_with("Proc-Type:") || rest.starts_with("DEK-Info:") {
+        let length = if PEM_HEADERS.iter().any(|header| rest.starts_with(header)) {
             rest.find(['\r', '\n', '\\']).unwrap_or(rest.len())
         } else {
             rest.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')))
@@ -260,14 +364,18 @@ fn pem_body(text: &str, from: usize) -> usize {
 
 /// Mask PEM private-key blocks: through the END line, or, cut off, the key
 /// lines after the header ([`pem_body`]); a header with no key text after
-/// it (code that names it) loses the header only.
+/// it (code that names it) loses the header only. Text between a header
+/// and an END line that holds code (`{ } ( ) ;`) is not a key block: code
+/// that names both lines keeps what lies between them.
 fn mask_pem(text: &str, count: &mut usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     while let Some(begin) = PEM_BEGIN.find_at(text, last) {
         let end = match PEM_END.find_at(text, begin.end()) {
-            Some(end) => end.end(),
-            None => pem_body(text, begin.end()),
+            Some(end) if !text[begin.end()..end.start()].contains(['{', '}', '(', ')', ';']) => {
+                end.end()
+            }
+            _ => pem_body(text, begin.end()),
         };
         out.push_str(&text[last..begin.start()]);
         out.push_str(MARKER);
@@ -303,10 +411,13 @@ fn prose_word(text: &str) -> bool {
         && (text.len() <= 3 || text.bytes().skip(1).all(|b| b.is_ascii_lowercase()))
 }
 
-/// Mask base64 runs ([`BASE64`], [`base64_run`]). Wrapped lines are one run
-/// when they are as long as each other and the last line is no longer; a
-/// last line that is a word of prose is not part of it. Otherwise each line
-/// of 80 or more characters is a run of its own.
+/// Mask base64 runs ([`BASE64`], [`base64_run`]). Lines shorter than 80
+/// are joined as `base64` wraps them: lines as long as each other (40 to
+/// 79), then a last line no longer than they are. A line counts only when
+/// it is whole (it ends at a line break, the end of the text or what closes
+/// a value), so the first word of a following line (`INFO:`, `2026-…`) is
+/// never taken, and a last line that is a word of prose (`Done`, `ok`) is
+/// not part of the run. A line of 80 or more is a run of its own.
 fn mask_base64(text: &str, count: &mut usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
@@ -316,28 +427,39 @@ fn mask_base64(text: &str, count: &mut usize) -> String {
         };
         let run = value.as_str();
         let lines = run_lines(run);
+        let width = |k: usize| lines[k].1 - lines[k].0;
+        let whole = |k: usize| k + 1 < lines.len() || key_line_ends(&text[value.end()..]);
         let mut masked: Vec<(usize, usize)> = Vec::new();
-        if lines.len() == 1 {
-            masked.push((0, run.len()));
-        } else {
-            let (body, tail) = lines.split_at(lines.len() - 1);
-            let width = body[0].1 - body[0].0;
-            let tail = tail[0];
-            if body.iter().all(|(a, b)| b - a == width) && tail.1 - tail.0 <= width {
-                let end = if prose_word(&run[tail.0..tail.1]) {
-                    body[body.len() - 1].1
-                } else {
-                    run.len()
-                };
-                masked.push((0, end));
+        let mut first = 0;
+        while first < lines.len() {
+            let wrap = width(first);
+            let mut next = first + 1;
+            let mut tail = false;
+            if (40..80).contains(&wrap) {
+                while next < lines.len() && width(next) == wrap && whole(next) {
+                    next += 1;
+                }
+                if next < lines.len()
+                    && (1..=wrap).contains(&width(next))
+                    && whole(next)
+                    && !prose_word(&run[lines[next].0..lines[next].1])
+                {
+                    next += 1;
+                    tail = true;
+                }
+            }
+            let (start, end) = (lines[first].0, lines[next - 1].1);
+            if base64_run(&run[start..end]) {
+                masked.push((start, end));
+                first = next;
+            } else if tail {
+                // The last line may begin a run of its own.
+                first = next - 1;
             } else {
-                masked.extend(lines.iter().copied());
+                first = next;
             }
         }
         for (start, end) in masked {
-            if !base64_run(&run[start..end]) {
-                continue;
-            }
             out.push_str(&text[last..value.start() + start]);
             out.push_str(MARKER);
             last = value.start() + end;
@@ -426,13 +548,13 @@ fn net(text: &str) -> String {
 pub(crate) fn redact(text: &str) -> (String, usize) {
     let mut count = 0;
     let out = mask_pem(text, &mut count);
-    let out = mask(&out, &KEYED, any, &mut count);
+    let out = mask_keyed(&out, &mut count);
     let out = mask(&out, &BEARER, bearer_token, &mut count);
     let out = mask(&out, &BASIC, basic_credentials, &mut count);
     let out = mask(&out, &PRESIGNED, any, &mut count);
     let out = mask(&out, &USERINFO, credential_userinfo, &mut count);
     let out = mask(&out, &GITHUB, github_token, &mut count);
-    let out = mask(&out, &TOKENS, any, &mut count);
+    let out = mask(&out, &TOKENS, token_shape, &mut count);
     let out = mask(&out, &VENDOR, generated_key, &mut count);
     let out = mask_base64(&out, &mut count);
     let last = net(&out);
@@ -1003,6 +1125,165 @@ mod tests {
         assert!(
             !changed && again.contains("\"credentials_redacted\":1"),
             "{again}"
+        );
+    }
+
+    #[test]
+    fn escaped_quotes_inside_values_escaped_twice_or_single_quoted() {
+        let secret = "secretPass99";
+        for text in [
+            // `{"password":"my\"secretPass99"}` escaped twice.
+            format!(r#"{{"command":"curl -d '{{\\\"password\\\":\\\"my\\\\\\\"{secret}\\\"}}'"}}"#),
+            format!(r#"{{"command":"curl -d '{{\\\"password\\\":\\\"\\\\\\\"{secret}\\\"}}'"}}"#),
+            format!(r#"password=\'my\\\'{secret}\'"#),
+        ] {
+            check(&text, &[secret], &["password"]);
+        }
+        // The value ends at its own closing quote: the next key stays.
+        assert_eq!(
+            masked(r#"\\\"password\\\":\\\"a\\\\\\\"b\\\",\\\"user\\\":\\\"me\\\""#),
+            r#"\\\"password\\\":\\\"[credential redacted]\\\",\\\"user\\\":\\\"me\\\""#
+        );
+        // A scheme word before a template is no credential.
+        for text in [
+            "access_token: Bearer $ACCESS_TOKEN",
+            "api_token: Bearer ${SECRET_TOKEN}",
+        ] {
+            assert_eq!(redact(text), (text.to_string(), 0), "{text}");
+        }
+    }
+
+    #[test]
+    fn basic_credentials_decode_to_a_user_and_password() {
+        for text in [
+            "## Basic Settings",
+            "## Basic Examples",
+            "## Basic Overview",
+            "Basic Installation steps",
+            "Basic Requirements",
+        ] {
+            assert_eq!(redact(text), (text.to_string(), 0), "{text}");
+        }
+        let basic = "dXNlcjpTdXBlclNlY3JldFBhc3N3b3JkOTk=";
+        assert_eq!(
+            check(&format!("Authorization: Basic {basic}"), &[basic], &[]),
+            "Authorization: Basic [credential redacted]"
+        );
+    }
+
+    #[test]
+    fn token_formats_end_at_any_character_but_a_letter_or_digit() {
+        let google = format!("AI{}", "zaSy0aGmWKa4JsXZ-HjV7n9Pq2Lm8Kr4Tv6X-");
+        assert_eq!(google.len(), 39);
+        let aws = format!("AK{}", "IAIOSFODNN7EXAMPL1");
+        for (text, secret, kept) in [
+            (
+                format!("curl \"https://maps.example.com/api?address=NYC&key={google}\""),
+                google.as_str(),
+                "\"",
+            ),
+            (format!("id={aws}_backup"), aws.as_str(), "_backup"),
+        ] {
+            let out = check(&text, &[secret], &[kept]);
+            assert!(out.contains(MARKER), "{out}");
+        }
+    }
+
+    #[test]
+    fn wrapped_base64_is_grouped_by_line_width() {
+        let line = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0";
+        let next = "NTY3ODlBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWmFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6";
+        // A shorter, unpadded last line followed by prose.
+        let short = &next[..52];
+        assert_eq!(
+            check(
+                &format!("{line}\n{short}\nDone deploying service."),
+                &[line, short],
+                &[]
+            ),
+            "[credential redacted]\nDone deploying service."
+        );
+        // A line of another width before the run (a path) stays alone.
+        let path = "/Users/alice/projects/backend/config/production";
+        let end = "MTIzNDU2Nzg5MGFiY2RlZmdo==";
+        assert_eq!(
+            check(
+                &format!("{path}\n{line}\n{next}\n{end}"),
+                &[line, next, end],
+                &[path]
+            ),
+            format!("{path}\n[credential redacted]")
+        );
+        // A longer line after the run is not its last line.
+        let whole = format!("{line}{next}");
+        let (first, second) = (&whole[..64], &whole[64..128]);
+        let longer = &whole[76..144];
+        assert_eq!(
+            check(
+                &format!("{first}\n{second}\n{longer}"),
+                &[first, second],
+                &[longer]
+            ),
+            format!("[credential redacted]\n{longer}")
+        );
+        // The first word of the next line is not taken.
+        for after in [
+            "INFO: service deployed.",
+            "2026-11-30 12:00:00 deployed",
+            "HTTP/1.1 200 OK",
+        ] {
+            assert_eq!(
+                check(&format!("{line}\n{next}\n{after}"), &[line, next], &[after]),
+                format!("[credential redacted]\n{after}")
+            );
+        }
+    }
+
+    #[test]
+    fn key_blocks_with_armor_headers_indentation_or_code_around_them() {
+        let line = "lQdGBGZ1k2sBEAC7VJTUt9Us8cKjMZYbRa0Pk7Iq8lHw2XaQ1Y5a1B2c3D4e5F6g";
+        let tail = "MZYbRa0Pk7Iq8lHw2XaQ1Y5";
+        // A cut-off OpenPGP block with armor headers.
+        assert_eq!(
+            check(
+                &format!(
+                    "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\nComment: work\n\n{line}"
+                ),
+                &[line],
+                &[]
+            ),
+            MARKER
+        );
+        // An indented block (YAML) that is cut off.
+        assert_eq!(
+            check(
+                &format!(
+                    "private_key: |\n  -----BEGIN PRIVATE KEY-----\n  {line}\n  {tail}\nnext: value"
+                ),
+                &[line, tail],
+                &["next: value"]
+            ),
+            "private_key: |\n  [credential redacted]\nnext: value"
+        );
+        // Code that names both lines keeps what lies between them.
+        let code = "if line.starts_with(\"-----BEGIN PRIVATE KEY-----\") {\n    return parse_pem_body(lines);\n} else if line.starts_with(\"-----END PRIVATE KEY-----\") {\n    return finish_pem();\n}";
+        let out = masked(code);
+        assert!(!out.contains("BEGIN PRIVATE KEY"), "{out}");
+        assert!(
+            out.contains("return parse_pem_body(lines);") && out.contains("finish_pem"),
+            "{out}"
+        );
+        assert_eq!(redact(&out), (out.clone(), 0));
+        // A key written as joined string literals is still one block.
+        assert_eq!(
+            check(
+                &format!(
+                    "const KEY = \"-----BEGIN PRIVATE KEY-----\\n\" +\n  \"{line}\\n\" +\n  \"{tail}\\n\" +\n  \"-----END PRIVATE KEY-----\";"
+                ),
+                &[line, tail],
+                &[]
+            ),
+            "const KEY = \"[credential redacted]\";"
         );
     }
 }
