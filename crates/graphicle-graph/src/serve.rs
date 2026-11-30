@@ -292,10 +292,11 @@ impl GraphContextCache {
                 cache: self,
                 flight: &flight,
             };
-            let loaded = load_context(&path);
-            drop(landing);
+            // A failed build ends the flight through `landing`; a good one
+            // is stored before the flight ends, so the callers it wakes find
+            // it rather than start a build of their own.
+            let context = Arc::new(load_context(&path)?);
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let context = Arc::new(loaded?);
             let entry = Entry {
                 path: path.clone(),
                 key,
@@ -310,6 +311,10 @@ impl GraphContextCache {
                     state.entries.pop_front();
                 }
             }
+            state.loading.remove(&flight);
+            self.built.notify_all();
+            drop(state);
+            std::mem::forget(landing);
             return Ok(context);
         }
     }
