@@ -2769,11 +2769,19 @@ mod tests {
         fs::write(sub.join("commondir"), "common\n").unwrap();
         fs::create_dir_all(sub.join("common")).unwrap();
         assert!(git_dir_is_local(&sub));
-        symlink(format!("/{}", away.join("refs").display()), sub.join("common/refs")).unwrap();
+        symlink(
+            format!("/{}", away.join("refs").display()),
+            sub.join("common/refs"),
+        )
+        .unwrap();
         assert!(!git_dir_is_local(&sub));
         fs::remove_file(sub.join("commondir")).unwrap();
         assert!(git_dir_is_local(&sub));
-        symlink(format!("/{}", away.join("objects").display()), sub.join("objects")).unwrap();
+        symlink(
+            format!("/{}", away.join("objects").display()),
+            sub.join("objects"),
+        )
+        .unwrap();
         assert!(!git_dir_is_local(&sub));
         // The checkout's top itself is not tested that way: its `.git` stops git.
         assert!(git_dir_is_local(&repo));

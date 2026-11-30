@@ -832,7 +832,9 @@ mod tests {
         assert!(hooks_folder_on(home, &share.join("repo/.git/hooks")).is_ok());
         assert!(hooks_folder_on(home, Path::new("//graphicle-test.invalid/t/hooks")).is_err());
         assert!(hooks_folder_on(None, &share.join("repo/.git/hooks")).is_err());
-        assert!(!hook_points_remote(&share.join("repo/.git/hooks/post-commit")));
+        assert!(!hook_points_remote(
+            &share.join("repo/.git/hooks/post-commit")
+        ));
     }
 
     /// Hook blocks name the executable that installed them. A block another

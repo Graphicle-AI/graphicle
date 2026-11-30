@@ -4651,13 +4651,12 @@ fn apply_fixes(options: &Doctor<'_>) -> Vec<Value> {
     // Capture hooks whose program moved (an upgrade), or that lack an
     // event's hook: rewritten with this program, other hooks kept.
     let other_store = |hook: &CaptureHook| {
-        hook.data_dir.as_deref().is_none_or(|dir| {
-            !names_store(hook.project_folder(), dir, &store.directory, canonical)
-        })
+        hook.data_dir
+            .as_deref()
+            .is_none_or(|dir| !names_store(hook.project_folder(), dir, &store.directory, canonical))
     };
     for hook in capture_hooks(folder.as_deref(), &home) {
-        if other_store(&hook) || (hook.runs && hook.missing().is_empty())
-        {
+        if other_store(&hook) || (hook.runs && hook.missing().is_empty()) {
             continue;
         }
         let cwd = match hook.client {
@@ -4727,9 +4726,11 @@ fn connected_without_store(directory: &Path, folders: &[PathBuf], home: &Path) -
         }
         for hook in capture_hooks(folder, home) {
             let what = format!("{} capture hooks in {}", hook.client, tilde(&hook.file));
-            if hook.data_dir.as_deref().is_some_and(|dir| {
-                names_store(hook.project_folder(), dir, directory, normalized)
-            }) && !found.contains(&what)
+            if hook
+                .data_dir
+                .as_deref()
+                .is_some_and(|dir| names_store(hook.project_folder(), dir, directory, normalized))
+                && !found.contains(&what)
             {
                 found.push(what);
             }
@@ -5619,7 +5620,12 @@ mod tests {
         assert!(named_away(Some(&folder), &remote(&data)));
         assert!(!named_away(Some(&folder), &data));
         assert!(!named_away(None, &remote(&data)));
-        assert!(!names_store(Some(&folder), &remote(&data_link), &data, canonical));
+        assert!(!names_store(
+            Some(&folder),
+            &remote(&data_link),
+            &data,
+            canonical
+        ));
         assert!(names_store(Some(&folder), &data_link, &data, canonical));
         assert!(names_store(None, &remote(&data_link), &data, canonical));
 
@@ -5631,11 +5637,7 @@ mod tests {
                 data.display()
             );
             let text = json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":command}]}]}});
-            std::fs::write(
-                folder.join(".claude/settings.local.json"),
-                text.to_string(),
-            )
-            .unwrap();
+            std::fs::write(folder.join(".claude/settings.local.json"), text.to_string()).unwrap();
         };
         settings(&program, &data);
         let hooks = capture_hooks(Some(&folder), &home);
@@ -5678,7 +5680,11 @@ mod tests {
         let block = |named: &Path| crate::git_hooks::block(named, named, &program, None).unwrap();
         assert!(hook_syncs(&block(&repo), &repo, &canonical(&repo)));
         assert!(hook_syncs(&block(&repo_link), &repo, &canonical(&repo)));
-        assert!(!hook_syncs(&block(&remote(&repo_link)), &repo, &canonical(&repo)));
+        assert!(!hook_syncs(
+            &block(&remote(&repo_link)),
+            &repo,
+            &canonical(&repo)
+        ));
 
         // A `.git` that links to another machine is not a repository top.
         let linked = tmp.join("linked");

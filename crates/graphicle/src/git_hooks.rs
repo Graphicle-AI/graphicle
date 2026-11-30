@@ -488,7 +488,10 @@ mod tests {
             let path = PathBuf::from(format!("{}/{spelled}", base.display()));
             assert!(!plain_canonical(&path), "{spelled}");
         }
-        assert!(plain_canonical(&PathBuf::from(format!("{}/git/", base.display()))));
+        assert!(plain_canonical(&PathBuf::from(format!(
+            "{}/git/",
+            base.display()
+        ))));
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| {

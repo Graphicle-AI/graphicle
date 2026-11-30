@@ -676,14 +676,13 @@ fn parse_staged(output: &[u8]) -> Option<Vec<Staged>> {
 fn plain_name(name: &std::ffi::OsStr) -> bool {
     // On Windows a part ending in a dot or a space names another file
     // without the verbatim prefix (`sub.` is `sub`) than with it.
-    let windows_trimmed = |part: &std::ffi::OsStr| {
-        cfg!(windows) && part.to_string_lossy().ends_with(['.', ' '])
-    };
+    let windows_trimmed =
+        |part: &std::ffi::OsStr| cfg!(windows) && part.to_string_lossy().ends_with(['.', ' ']);
     !name.is_empty()
         && (!cfg!(windows) || !name.to_string_lossy().contains(['\\', ':']))
-        && Path::new(name).components().all(|part| {
-            matches!(part, std::path::Component::Normal(part) if !windows_trimmed(part))
-        })
+        && Path::new(name).components().all(
+            |part| matches!(part, std::path::Component::Normal(part) if !windows_trimmed(part)),
+        )
 }
 
 /// `folder` with the plain relative name `relative` added part by part, so
@@ -2493,10 +2492,7 @@ mod tests {
         std::os::unix::fs::symlink(tmp.join("target.rs"), folder.join("a.rs")).unwrap();
         let at = changed_ns(&std::fs::symlink_metadata(folder.join("a.rs")).unwrap());
         let since = at + MARGIN_NS / 2;
-        let heads = BTreeMap::from([(
-            "a.rs".to_string(),
-            graphicle_memory::text::sha256(b"x"),
-        )]);
+        let heads = BTreeMap::from([("a.rs".to_string(), graphicle_memory::text::sha256(b"x"))]);
         let changed = scan(&folder, store.path(), since, &heads, &BTreeSet::new()).unwrap();
         assert!(changed.contains("a.rs"));
     }
