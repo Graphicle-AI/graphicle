@@ -269,6 +269,62 @@ fn canonical(path: &Path) -> PathBuf {
     path.canonical().unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Whether a client file lies in the project folder (Claude Code's
+/// `.mcp.json` and `.claude/settings.local.json`, VS Code's
+/// `.vscode/mcp.json`): a repository can ship it, unlike the files under
+/// the user's home.
+fn in_project(client: &str) -> bool {
+    matches!(client, "claude-code" | "vscode")
+}
+
+/// Whether `path`, which a file in the project folder `folder` names (an
+/// agent entry's program or `--data-dir`, the folder of a Git hook's
+/// block), must not be looked at: on another machine than the share
+/// `folder` itself is on, or behind a link that leads there
+/// (GHSA-g6c9-j4vm-mwq4). A repository can ship those files, so such a path
+/// is compared as text only. `None`: a file under the user's home.
+fn named_away(folder: Option<&Path>, path: &Path) -> bool {
+    let Some(folder) = folder else {
+        return false;
+    };
+    let home = graphicle::path_guard::share_home(folder);
+    graphicle::path_guard::leaves_share(home.as_deref(), path)
+        || graphicle::path_guard::link_points_remote(path)
+}
+
+/// `path` made absolute as text, no file looked at.
+fn as_text(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether the data folder `dir`, which a client file names (in the
+/// project folder `folder`, or under the home for `None`), is `directory`,
+/// with both in the form `form` gives ([`canonical`] or [`normalized`]); as
+/// text when `dir` may not be looked at ([`named_away`]).
+fn names_store(
+    folder: Option<&Path>,
+    dir: &Path,
+    directory: &Path,
+    form: fn(&Path) -> PathBuf,
+) -> bool {
+    if named_away(folder, dir) {
+        as_text(dir) == as_text(directory)
+    } else {
+        form(dir) == form(directory)
+    }
+}
+
+/// Read a client file: one in the project folder ([`in_project`]) only when
+/// no link on the way leads to another machine, opened without following a
+/// link at its last part.
+fn read_client(file: &Path, project: bool) -> Option<Vec<u8>> {
+    if project {
+        graphicle::path_guard::read_local(file).ok()
+    } else {
+        std::fs::read(file).ok()
+    }
+}
+
 // ------------------------------------------------------------------ help
 
 /// The short help's command groups, in order. A name the program does not
@@ -1245,6 +1301,13 @@ impl ClientEntry {
         let at = self.args.iter().position(|arg| arg == flag)?;
         self.args.get(at + 1).map(String::as_str)
     }
+    /// The project folder whose file names this entry's `--data-dir`, when
+    /// one does (a repository can ship that file); `None` for the default
+    /// data folder or a file under the home.
+    fn data_dir_named_in(&self) -> Option<PathBuf> {
+        self.after("--data-dir")?;
+        self.folder().filter(|_| in_project(self.client))
+    }
     /// The store the entry's `graphicle mcp` opens.
     pub fn data_dir(&self) -> PathBuf {
         self.after("--data-dir")
@@ -1333,9 +1396,10 @@ fn is_graphicle(command: &str, args: &[String]) -> bool {
 }
 
 /// A JSON configuration file (comments and trailing commas allowed), when
-/// it exists and is a JSON object of at most 1 MiB.
-fn read_json(path: &Path) -> Option<Value> {
-    let bytes = std::fs::read(path).ok()?;
+/// it exists and is a JSON object of at most 1 MiB; one in the project
+/// folder is read as [`read_client`] reads it.
+fn read_json(path: &Path, project: bool) -> Option<Value> {
+    let bytes = read_client(path, project)?;
     if bytes.len() > 1024 * 1024 {
         return None;
     }
@@ -1418,7 +1482,7 @@ pub fn client_entries(
         };
     let mut seen: Vec<(PathBuf, String)> = Vec::new();
     for (client, file, group) in client_files(folder, home) {
-        let Some(document) = read_json(&file) else {
+        let Some(document) = read_json(&file, in_project(client)) else {
             continue;
         };
         let servers = crate::json_edit::group(&document, group).and_then(Value::as_object);
@@ -1448,7 +1512,14 @@ pub fn client_entries(
     files.dedup_by(|a, b| a.1 == b.1);
     files.push(("codex", codex.clone()));
     for (client, file) in files {
-        let readable = !file.exists() || read_json(&file).is_some() || file == codex;
+        // A file in the project folder behind a link to another machine is
+        // not looked at, and counts as unreadable.
+        let project = in_project(client);
+        let readable = if project && graphicle::path_guard::link_points_remote(&file) {
+            false
+        } else {
+            !file.exists() || read_json(&file, project).is_some() || file == codex
+        };
         for change in recorded
             .iter()
             .filter(|change| change.path == file && matches!(change.kind.as_str(), "mcp" | "codex"))
@@ -1490,7 +1561,9 @@ pub fn unreadable_client_files(
         if found.iter().any(|(_, known, _)| *known == file) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&file) else {
+        let Some(text) =
+            read_client(&file, in_project(client)).and_then(|bytes| String::from_utf8(bytes).ok())
+        else {
             continue;
         };
         if crate::json_edit::parse(&text).is_some_and(|value| value.is_object()) {
@@ -1725,7 +1798,6 @@ pub fn check_entries(
     entries: Vec<ClientEntry>,
     exe: &Path,
 ) -> Vec<EntryCheck> {
-    let ours = canonical(&store.directory);
     let exe = canonical(exe);
     entries
         .into_iter()
@@ -1753,8 +1825,20 @@ pub fn check_entries(
                 }
                 Presence::Runs => {}
             }
-            let data = canonical(&entry.data_dir());
-            if data != ours {
+            // A data folder or program that a file in the project folder
+            // names on another machine is compared as text, not looked at.
+            let project_folder = entry.folder().filter(|_| in_project(entry.client));
+            let project_folder = project_folder.as_deref();
+            // The default data folder is the user's own.
+            let named = entry.data_dir_named_in();
+            let named = named.as_deref();
+            let data = entry.data_dir();
+            if !names_store(named, &data, &store.directory, canonical) {
+                let data = if named_away(named, &data) {
+                    as_text(&data)
+                } else {
+                    canonical(&data)
+                };
                 return EntryCheck {
                     state: EntryState::OtherStore(data),
                     entry,
@@ -1782,10 +1866,18 @@ pub fn check_entries(
                     .map(|resolved| resolved.id),
                 None => session.project.clone(),
             };
-            let state = match resolve_program(&entry.command) {
+            let away = named_away(project_folder, Path::new(&entry.command));
+            let program = if away {
+                Some(PathBuf::from(&entry.command))
+            } else {
+                resolve_program(&entry.command)
+            };
+            let state = match program {
                 None => EntryState::MissingProgram,
                 Some(_) if serves.is_none() => EntryState::MissingProject,
-                Some(program) if canonical(&program) != exe => EntryState::OtherProgram(program),
+                Some(program) if away || canonical(&program) != exe => {
+                    EntryState::OtherProgram(program)
+                }
                 Some(_) => EntryState::Ok,
             };
             EntryCheck {
@@ -1930,6 +2022,23 @@ pub struct CaptureHook {
 }
 
 impl CaptureHook {
+    /// The project folder whose file holds these hooks (Claude Code's);
+    /// `None` for Codex's, under the home.
+    fn project_folder(&self) -> Option<&Path> {
+        if self.client == "claude-code" {
+            self.file.parent().and_then(Path::parent)
+        } else {
+            None
+        }
+    }
+    /// Whether they import into the data folder `directory` (none named:
+    /// the default one), compared in the form `form` gives
+    /// ([`names_store`]).
+    fn imports_into(&self, directory: &Path, form: fn(&Path) -> PathBuf) -> bool {
+        self.data_dir
+            .as_deref()
+            .is_none_or(|dir| names_store(self.project_folder(), dir, directory, form))
+    }
     /// The events setup sets hooks for that these lack: those sessions, or
     /// those moments of them, are not captured.
     pub fn missing(&self) -> Vec<&'static str> {
@@ -2038,7 +2147,9 @@ fn graphicle_hooks(folder: Option<&Path>, home: Option<&Path>, guard: bool) -> V
     }
     let mut found: Vec<CaptureHook> = Vec::new();
     for (client, file) in files {
-        let Some(document) = read_json(&file) else {
+        // Claude Code's file is in the project folder.
+        let project = (client == "claude-code").then_some(folder).flatten();
+        let Some(document) = read_json(&file, project.is_some()) else {
             continue;
         };
         let ours = format!(" hook {client} ");
@@ -2071,7 +2182,11 @@ fn graphicle_hooks(folder: Option<&Path>, home: Option<&Path>, guard: bool) -> V
                     .position(|w| w == "--data-dir")
                     .and_then(|at| words.get(at + 1))
                     .map(PathBuf::from);
-                let runs = resolve_program(&first_word(command)).is_some();
+                // A program a file in the project folder names on another
+                // machine is not looked at, and counts as not running.
+                let program = first_word(command);
+                let runs = !named_away(project, Path::new(&program))
+                    && resolve_program(&program).is_some();
                 // One record per file and data folder.
                 match found
                     .iter_mut()
@@ -2126,32 +2241,41 @@ pub fn git_hooks(folder: &Path) -> Option<Vec<String>> {
     } else {
         folder.join(hooks)
     };
+    let spelled = folder;
     let folder = canonical(folder);
     Some(
         crate::git_hooks::HOOKS
             .into_iter()
             .filter(|name| {
-                // A hook that is, or lies behind, a link to another machine
-                // is not read (one on the share the folder itself is on is).
+                // A hook on another machine than the share the folder
+                // itself is on, or behind a link that leads there, is not
+                // read; [`graphicle::path_guard::read_local`] refuses such a
+                // link and does not follow one at the hook itself.
                 let hook = hooks.join(name);
-                (!graphicle::path_guard::is_unc_like(&hook)
-                    || graphicle::path_guard::is_unc_like(&folder))
-                    && !graphicle::path_guard::link_points_remote(&hook)
-                    && std::fs::read_to_string(&hook).is_ok_and(|text| hook_syncs(&text, &folder))
+                !named_away(Some(spelled), &hook)
+                    && graphicle::path_guard::read_local(&hook)
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                        .is_some_and(|text| hook_syncs(&text, spelled, &folder))
             })
             .map(str::to_string)
             .collect(),
     )
 }
 
-/// Whether a hook's `text` keeps `folder` fresh: setup's block for that
-/// folder, or, outside setup's blocks (which name their own folders), a
-/// line of its own that runs `graphicle ... sync`.
-fn hook_syncs(text: &str, folder: &Path) -> bool {
-    if crate::git_hooks::folders(text)
-        .iter()
-        .any(|block| canonical(block) == folder)
-    {
+/// Whether a hook's `text` keeps `folder` (`spelled` as the user gave it)
+/// fresh: setup's block for that folder, or, outside setup's blocks (which
+/// name their own folders), a line of its own that runs `graphicle ...
+/// sync`. A block's folder is the hook file's text: one on another machine
+/// is compared as text, not looked at ([`named_away`]).
+fn hook_syncs(text: &str, spelled: &Path, folder: &Path) -> bool {
+    if crate::git_hooks::folders(text).iter().any(|block| {
+        if named_away(Some(spelled), block) {
+            as_text(block) == folder
+        } else {
+            canonical(block) == folder
+        }
+    }) {
         return true;
     }
     let own = crate::git_hooks::remove(text, None).unwrap_or_else(|| text.to_string());
@@ -2162,10 +2286,21 @@ fn hook_syncs(text: &str, folder: &Path) -> bool {
 }
 
 /// The top folder of the Git repository holding `folder`, by its `.git`.
+/// A `.git` link is followed only when it does not lead to another machine
+/// (GHSA-g6c9-j4vm-mwq4); one that does is passed over.
 pub fn git_root(folder: &Path) -> Option<PathBuf> {
     folder
         .ancestors()
-        .find(|dir| dir.join(".git").exists())
+        .find(|dir| {
+            let dot_git = dir.join(".git");
+            match dot_git.symlink_metadata() {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    !graphicle::path_guard::link_points_remote(&dot_git) && dot_git.exists()
+                }
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        })
         .map(Path::to_path_buf)
 }
 
@@ -3895,22 +4030,13 @@ pub fn overview(
     .filter(|check| check.serves.as_deref() == Some(resolved.id.as_str()))
     .collect();
     let unreadable = unreadable_client_files(folder.as_deref(), &home, &recorded);
-    let ours = canonical(&store.directory);
     let capture = capture_hooks(folder.as_deref(), &home)
         .into_iter()
-        .filter(|hook| {
-            hook.data_dir
-                .as_deref()
-                .is_none_or(|dir| canonical(dir) == ours)
-        })
+        .filter(|hook| hook.imports_into(&store.directory, canonical))
         .collect();
     let guard = guard_hooks(folder.as_deref())
         .into_iter()
-        .filter(|hook| {
-            hook.data_dir
-                .as_deref()
-                .is_none_or(|dir| canonical(dir) == ours)
-        })
+        .filter(|hook| hook.imports_into(&store.directory, canonical))
         .collect();
     let git_hooks = folder.as_deref().and_then(git_hooks);
     let git_missing = match (folder.as_deref(), &git_hooks) {
@@ -4519,13 +4645,13 @@ fn apply_fixes(options: &Doctor<'_>) -> Vec<Value> {
     }
     // Capture hooks whose program moved (an upgrade), or that lack an
     // event's hook: rewritten with this program, other hooks kept.
-    let ours = canonical(&store.directory);
+    let other_store = |hook: &CaptureHook| {
+        hook.data_dir.as_deref().is_none_or(|dir| {
+            !names_store(hook.project_folder(), dir, &store.directory, canonical)
+        })
+    };
     for hook in capture_hooks(folder.as_deref(), &home) {
-        if hook
-            .data_dir
-            .as_deref()
-            .is_none_or(|dir| canonical(dir) != ours)
-            || (hook.runs && hook.missing().is_empty())
+        if other_store(&hook) || (hook.runs && hook.missing().is_empty())
         {
             continue;
         }
@@ -4552,10 +4678,7 @@ fn apply_fixes(options: &Doctor<'_>) -> Vec<Value> {
     // the same file, rewritten above, bring them along).
     for hook in guard_hooks(folder.as_deref()) {
         if hook.runs
-            || hook
-                .data_dir
-                .as_deref()
-                .is_none_or(|dir| canonical(dir) != ours)
+            || other_store(&hook)
             || fixed
                 .iter()
                 .any(|fix| fix["fix"] == "hooks" && fix["file"] == json!(hook.file))
@@ -4580,7 +4703,6 @@ fn apply_fixes(options: &Doctor<'_>) -> Vec<Value> {
 /// the data folder `directory`, which has no store or no workspace: each
 /// fails to start (agents) or imports nothing (hooks).
 fn connected_without_store(directory: &Path, folders: &[PathBuf], home: &Path) -> Vec<String> {
-    let wanted = normalized(directory);
     let mut found: Vec<String> = Vec::new();
     for folder in folders.iter().map(Some).chain([None]) {
         let folder = folder.map(PathBuf::as_path);
@@ -4591,17 +4713,18 @@ fn connected_without_store(directory: &Path, folders: &[PathBuf], home: &Path) -
                 entry.name,
                 tilde(&entry.file)
             );
-            if normalized(&entry.data_dir()) == wanted && !found.contains(&what) {
+            let named = entry.data_dir_named_in();
+            if names_store(named.as_deref(), &entry.data_dir(), directory, normalized)
+                && !found.contains(&what)
+            {
                 found.push(what);
             }
         }
         for hook in capture_hooks(folder, home) {
             let what = format!("{} capture hooks in {}", hook.client, tilde(&hook.file));
-            if hook
-                .data_dir
-                .as_deref()
-                .is_some_and(|dir| normalized(dir) == wanted)
-                && !found.contains(&what)
+            if hook.data_dir.as_deref().is_some_and(|dir| {
+                names_store(hook.project_folder(), dir, directory, normalized)
+            }) && !found.contains(&what)
             {
                 found.push(what);
             }
@@ -4987,7 +5110,9 @@ fn checks(options: &Doctor<'_>) -> Vec<Check> {
                             tilde(file)
                         ),
                     )
-                    .with_fix(if backup.is_file() {
+                    .with_fix(if !graphicle::path_guard::link_points_remote(&backup)
+                        && backup.is_file()
+                    {
                         format!(
                             "fix the JSON by hand (your copy from before Graphicle: {}), then graphicle doctor --fix",
                             tilde(&backup)
@@ -5102,14 +5227,9 @@ fn checks(options: &Doctor<'_>) -> Vec<Check> {
         }
     }
     // This data folder's capture hooks (another data folder's are its own).
-    let ours = normalized(directory);
     let hooks: Vec<CaptureHook> = capture_hooks(project_folder.as_deref(), &home)
         .into_iter()
-        .filter(|hook| {
-            hook.data_dir
-                .as_deref()
-                .is_none_or(|dir| normalized(dir) == ours)
-        })
+        .filter(|hook| hook.imports_into(directory, normalized))
         .collect();
     if hooks.is_empty() {
         checks.push(
@@ -5165,11 +5285,7 @@ fn checks(options: &Doctor<'_>) -> Vec<Check> {
     // must run.
     for hook in guard_hooks(project_folder.as_deref())
         .into_iter()
-        .filter(|hook| {
-            hook.data_dir
-                .as_deref()
-                .is_none_or(|dir| normalized(dir) == ours)
-        })
+        .filter(|hook| hook.imports_into(directory, normalized))
     {
         let file = place(&hook.file, project_folder.as_deref());
         checks.push(if hook.runs {
@@ -5200,8 +5316,12 @@ fn checks(options: &Doctor<'_>) -> Vec<Check> {
         let marked: Vec<&str> = ["AGENTS.md", "CLAUDE.md"]
             .into_iter()
             .filter(|name| {
-                std::fs::read_to_string(folder.join(name))
-                    .is_ok_and(|text| crate::agent_instructions::present(&text))
+                // A repository can ship these files as links: one that leads
+                // to another machine is not read.
+                graphicle::path_guard::read_local(&folder.join(name))
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .is_some_and(|text| crate::agent_instructions::present(&text))
             })
             .collect();
         checks.push(if marked.is_empty() {
@@ -5461,6 +5581,110 @@ pub fn doctor_text(report: &Value, style: Style) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0.1.21 review (r2): the agent files a repository can ship in the
+    /// project folder (`.mcp.json`, `.vscode/mcp.json`,
+    /// `.claude/settings.local.json`, AGENTS.md and CLAUDE.md, the Git
+    /// hooks' blocks) are not read through a link to another machine, and
+    /// the programs, data folders and folders they name there are compared
+    /// as text, not looked at; the same files under the user's home, and
+    /// local paths, are looked at as before. On Unix `//x` is the local
+    /// path `/x` (and the same path as text), so the targets exist, and a
+    /// local link shows whether a path was resolved or kept as text.
+    #[cfg(unix)]
+    #[test]
+    fn a_projects_own_agent_files_never_lead_to_another_machine() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().canonical().unwrap();
+        let remote = |path: &Path| PathBuf::from(format!("/{}", path.display()));
+        let folder = tmp.join("project");
+        let home = tmp.join("home");
+        std::fs::create_dir_all(folder.join(".claude")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let program = tmp.join("bin/graphicle");
+        std::fs::create_dir_all(tmp.join("bin")).unwrap();
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let data_link = tmp.join("data-link");
+        std::os::unix::fs::symlink(&data, &data_link).unwrap();
+
+        assert!(named_away(Some(&folder), &remote(&data)));
+        assert!(!named_away(Some(&folder), &data));
+        assert!(!named_away(None, &remote(&data)));
+        assert!(!names_store(Some(&folder), &remote(&data_link), &data, canonical));
+        assert!(names_store(Some(&folder), &data_link, &data, canonical));
+        assert!(names_store(None, &remote(&data_link), &data, canonical));
+
+        // Capture hooks whose program is on another machine do not run.
+        let settings = |program: &Path, data: &Path| {
+            let command = format!(
+                "{} hook claude-code Stop --data-dir {}",
+                program.display(),
+                data.display()
+            );
+            let text = json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":command}]}]}});
+            std::fs::write(
+                folder.join(".claude/settings.local.json"),
+                text.to_string(),
+            )
+            .unwrap();
+        };
+        settings(&program, &data);
+        let hooks = capture_hooks(Some(&folder), &home);
+        assert_eq!(hooks.len(), 1);
+        assert!(hooks[0].runs);
+        assert!(hooks[0].imports_into(&data, canonical));
+        settings(&remote(&program), &remote(&data_link));
+        let hooks = capture_hooks(Some(&folder), &home);
+        assert_eq!(hooks.len(), 1);
+        assert!(!hooks[0].runs);
+        assert!(!hooks[0].imports_into(&data, canonical));
+        assert!(!hooks[0].imports_into(&data, normalized));
+
+        // A client file that is a link to another machine is not read.
+        let entry = json!({"mcpServers":{"graphicle":{"command":program,"args":["mcp"]}}});
+        let real = tmp.join("real.json");
+        std::fs::write(&real, entry.to_string()).unwrap();
+        let ours = |entries: Vec<ClientEntry>| {
+            entries
+                .into_iter()
+                .filter(|entry| entry.file.starts_with(&folder))
+                .count()
+        };
+        std::os::unix::fs::symlink(&real, folder.join(".mcp.json")).unwrap();
+        assert_eq!(ours(client_entries(Some(&folder), &home, &[])), 1);
+        std::fs::remove_file(folder.join(".mcp.json")).unwrap();
+        std::os::unix::fs::symlink(remote(&real), folder.join(".mcp.json")).unwrap();
+        assert_eq!(ours(client_entries(Some(&folder), &home, &[])), 0);
+        assert!(
+            unreadable_client_files(Some(&folder), &home, &[])
+                .iter()
+                .all(|(_, file, _)| !file.starts_with(&folder))
+        );
+
+        // A hook block naming a folder on another machine is not looked at.
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_link = tmp.join("repo-link");
+        std::os::unix::fs::symlink(&repo, &repo_link).unwrap();
+        let block = |named: &Path| crate::git_hooks::block(named, named, &program, None).unwrap();
+        assert!(hook_syncs(&block(&repo), &repo, &canonical(&repo)));
+        assert!(hook_syncs(&block(&repo_link), &repo, &canonical(&repo)));
+        assert!(!hook_syncs(&block(&remote(&repo_link)), &repo, &canonical(&repo)));
+
+        // A `.git` that links to another machine is not a repository top.
+        let linked = tmp.join("linked");
+        std::fs::create_dir_all(linked.join("sub")).unwrap();
+        std::fs::create_dir_all(tmp.join("real-git")).unwrap();
+        std::os::unix::fs::symlink(remote(&tmp.join("real-git")), linked.join(".git")).unwrap();
+        assert_ne!(git_root(&linked.join("sub")), Some(linked.clone()));
+        std::fs::remove_file(linked.join(".git")).unwrap();
+        std::os::unix::fs::symlink(tmp.join("real-git"), linked.join(".git")).unwrap();
+        assert_eq!(git_root(&linked.join("sub")), Some(linked.clone()));
+    }
 
     #[test]
     fn output_is_json_unless_a_terminal_or_text_is_asked_for() {
