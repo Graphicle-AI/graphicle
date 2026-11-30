@@ -783,17 +783,18 @@ impl Server {
                 Ok(lines.join("\n"))
             }
             "graphicle-graph://questions" => {
-                let labels =
-                    crate::fsutil::read_local(&path.parent().unwrap().join(".graphicle_labels.json"))
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .and_then(|v| v.as_object().cloned())
-                    .unwrap_or_else(|| {
-                        ctx.communities
-                            .iter()
-                            .map(|(cid, _)| (cid.to_string(), json!(format!("Community {cid}"))))
-                            .collect()
-                    });
+                let labels = crate::fsutil::read_local(
+                    &path.parent().unwrap().join(".graphicle_labels.json"),
+                )
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_else(|| {
+                    ctx.communities
+                        .iter()
+                        .map(|(cid, _)| (cid.to_string(), json!(format!("Community {cid}"))))
+                        .collect()
+                });
                 let qs = crate::analyze::suggest_questions(g, &comms, &labels, 10)?;
                 if qs.is_empty() {
                     return Ok("No suggested questions available.".into());
