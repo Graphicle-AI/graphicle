@@ -254,12 +254,135 @@ fn scan_root_of(path: &Path) -> Option<PathBuf> {
 /// may have chosen: resolved first ([`resolve_missing`] refuses a link to
 /// another machine), then read only when [`may_look_at`] allows the result.
 pub fn read_local(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = open_local(path)?;
+    let mut bytes = Vec::with_capacity(
+        file.metadata()
+            .map_or(0, |m| usize::try_from(m.len()).unwrap_or(0)),
+    );
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// `FILE_FLAG_OPEN_REPARSE_POINT`: open a symbolic link or junction itself
+/// rather than what it names.
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// `FILE_ATTRIBUTE_REPARSE_POINT`.
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Open a file for reading as [`read_local`] reads it: resolved first
+/// ([`resolve_missing`] refuses a link to another machine), then the
+/// resolved path is opened without following a link at its last part
+/// (`O_NOFOLLOW` on Unix, `FILE_FLAG_OPEN_REPARSE_POINT` on Windows, with
+/// the handle's own metadata checked). A link that appeared there after
+/// the resolution is refused ([`is_refusal`]) instead of being followed.
+/// A folder above the last part replaced by a link between the two steps
+/// is still followed (the open goes by path).
+pub fn open_local(path: &Path) -> io::Result<std::fs::File> {
     let real = resolve_missing(path)?;
     if !may_look_at(&real) {
         return Err(refused());
     }
-    std::fs::read(real)
+    open_no_follow(&real)
 }
+
+/// Open `real` for reading without following a symbolic link at its last
+/// part: such a link is refused ([`is_refusal`]). The folders above it are
+/// the caller's to have checked (for example with [`may_follow`]).
+pub fn open_no_follow(real: &Path) -> io::Result<std::fs::File> {
+    if !may_look_at(real) {
+        return Err(refused());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(real) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => return Err(refused()),
+        Err(error) => return Err(error),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink() {
+            return Err(refused());
+        }
+        // Another kind of reparse point (a cloud placeholder, a
+        // deduplicated file) is not a link: it is opened as usual so that
+        // its content is read.
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            drop(file);
+            return std::fs::File::open(real);
+        }
+    }
+    Ok(file)
+}
+
+/// The metadata of `path` without following a link to another machine:
+/// resolved first ([`resolve_missing`]), then the resolved path's own
+/// metadata, refused should its last part have become a link meanwhile.
+pub fn local_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
+    let real = resolve_missing(path)?;
+    if !may_look_at(&real) {
+        return Err(refused());
+    }
+    let meta = std::fs::symlink_metadata(&real)?;
+    if meta.file_type().is_symlink() {
+        return Err(refused());
+    }
+    Ok(meta)
+}
+
+/// Whether an output folder (`.graphicle/` or the one configured), which a
+/// repository can ship, leads to another machine: the folder itself, through
+/// a link on the way, or one of its entries is a link to another machine.
+/// Graphicle then neither reads nor writes there (GHSA-g6c9-j4vm-mwq4). Only
+/// the folder's own entries are listed; a folder with more than
+/// [`OUTPUT_ENTRIES_CHECKED`] entries counts as leading away.
+pub fn output_leads_away(out: &Path) -> bool {
+    if chosen_folder_leads_away(out) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(out) else {
+        return false;
+    };
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        count += 1;
+        if count > OUTPUT_ENTRIES_CHECKED || entry_points_remote(&entry) {
+            return true;
+        }
+    }
+    false
+}
+/// Whether a folder the user named (a watched, served or output folder)
+/// leads to another machine through a symbolic link on the way: a link from
+/// a local folder to another machine, or from a folder on a share to another
+/// share. Unlike [`link_points_remote`], a folder on a share is not refused
+/// for its own spelling while a scan of another folder runs: the user chose
+/// it. Only the links on the way are read.
+pub fn chosen_folder_leads_away(folder: &Path) -> bool {
+    let absolute = crate::detect_ignore::absolute_lexical(folder);
+    let share = share_of(&absolute);
+    EXPANSIONS.with(|count| count.set(0));
+    resolve_inner(&absolute, &mut HashSet::new(), share.as_deref())
+        .is_err_and(|error| is_refusal(&error))
+}
+/// The most entries [`output_leads_away`] lists in an output folder.
+pub const OUTPUT_ENTRIES_CHECKED: usize = 1_000_000;
 
 /// `//server/share` (lower case) of a path on another machine
 /// ([`is_unc_like`]), in any of its spellings; `None` for a local path.
@@ -404,11 +527,15 @@ pub fn resolve_missing_from(base: &Path, tail: &Path) -> io::Result<PathBuf> {
     .map(unverbatim)
 }
 
-/// [`plain`] on Windows; elsewhere the path itself, moved.
+/// [`plain`] on Windows; elsewhere the path itself, moved. A verbatim path
+/// that names another file once its prefix is dropped (a part ending in a
+/// dot or a space, which Win32 trims) keeps its prefix, so the result names
+/// the file that was resolved ([`verbatim_renames`]).
 fn unverbatim(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
-        plain(&path)
+        let renames = path.to_str().is_none_or(verbatim_renames);
+        if renames { path } else { plain(&path) }
     }
     #[cfg(not(windows))]
     {
@@ -454,39 +581,91 @@ fn resolve_components(
             Component::ParentDir => {
                 result.pop();
             }
-            Component::Normal(name) => {
-                result.push(name);
-                if std::fs::symlink_metadata(&result).is_ok_and(|m| m.file_type().is_symlink()) {
-                    let link = result.clone();
-                    let expansions = EXPANSIONS.with(|count| {
-                        count.set(count.get() + 1);
-                        count.get()
-                    });
-                    if expansions > MAX_EXPANSIONS
-                        || active.len() >= 64
-                        || !active.insert(link.clone())
-                    {
-                        return Err(io::Error::other("Symlink loop"));
-                    }
-                    let target = std::fs::read_link(&result)?;
-                    let target = if target.is_absolute() {
-                        target
-                    } else {
-                        result.parent().unwrap_or(Path::new(".")).join(target)
-                    };
-                    if is_unc_like(&target) {
-                        let same_share = share.is_some() && share_of(&target).as_deref() == share;
-                        if !same_share || !may_look_at(&target) {
-                            return Err(refused());
+            Component::Normal(name) => match verbatim_slashed(name)? {
+                // Under a verbatim prefix `/` is no separator to std, but
+                // the path without the prefix ([`unverbatim`]) splits there
+                // and `..` climbs: walk the parts that path names.
+                Some(parts) => {
+                    for part in parts {
+                        match part {
+                            "" | "." => (),
+                            ".." => {
+                                result.pop();
+                            }
+                            part => {
+                                result = follow_part(result, std::ffi::OsStr::new(part), active, share)?;
+                            }
                         }
                     }
-                    result = resolve_inner(&target, active, share)?;
-                    active.remove(&link);
                 }
-            }
+                None => result = follow_part(result, name, active, share)?,
+            },
         }
     }
     Ok(result)
+}
+
+/// The `/`-separated parts of a path part that holds a `/` (only a verbatim
+/// path can: elsewhere `/` separates). A part that is not Unicode as well is
+/// refused rather than guessed at.
+fn verbatim_slashed(name: &std::ffi::OsStr) -> io::Result<Option<std::str::Split<'_, char>>> {
+    if !name.as_encoded_bytes().contains(&b'/') {
+        return Ok(None);
+    }
+    match name.to_str() {
+        Some(text) => Ok(Some(text.split('/'))),
+        None => Err(refused()),
+    }
+}
+
+/// Push `name` onto `result`, following it when it is a symbolic link
+/// ([`resolve_components`]).
+fn follow_part(
+    mut result: PathBuf,
+    name: &std::ffi::OsStr,
+    active: &mut HashSet<PathBuf>,
+    share: Option<&str>,
+) -> io::Result<PathBuf> {
+    result.push(name);
+    if std::fs::symlink_metadata(&result).is_ok_and(|m| m.file_type().is_symlink()) {
+        let link = result.clone();
+        let expansions = EXPANSIONS.with(|count| {
+            count.set(count.get() + 1);
+            count.get()
+        });
+        if expansions > MAX_EXPANSIONS || active.len() >= 64 || !active.insert(link.clone()) {
+            return Err(io::Error::other("Symlink loop"));
+        }
+        let target = std::fs::read_link(&result)?;
+        let target = if target.is_absolute() {
+            target
+        } else {
+            result.parent().unwrap_or(Path::new(".")).join(target)
+        };
+        if is_unc_like(&target) {
+            let same_share = share.is_some() && share_of(&target).as_deref() == share;
+            if !same_share || !may_look_at(&target) {
+                return Err(refused());
+            }
+        }
+        result = resolve_inner(&target, active, share)?;
+        active.remove(&link);
+    }
+    Ok(result)
+}
+
+/// Whether dropping the verbatim prefix of `text` (`\\?\`) would make it
+/// name another file: Win32 trims a trailing dot or space from each part,
+/// which a verbatim path keeps (`\\?\C:\repo\link.` is not
+/// `C:\repo\link`). False for a path without the prefix.
+#[cfg(any(windows, test))]
+fn verbatim_renames(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix(r"\\?\") else {
+        return false;
+    };
+    rest.split(['\\', '/'])
+        .skip(1)
+        .any(|part| part != "." && part != ".." && (part.ends_with('.') || part.ends_with(' ')))
 }
 
 pub fn split_lines(text: &str) -> impl Iterator<Item = &str> {
@@ -754,6 +933,81 @@ mod resolve_tests {
             path_key(Path::new("C:/Repo/A.py")),
             PathBuf::from(r"c:\repo\a.py")
         );
+    }
+
+    /// 0.1.21 (O8): a verbatim path walks the parts its plain spelling
+    /// names (`/` separates, `..` climbs), and keeps its prefix when the
+    /// plain spelling would name another file (a trailing dot or space).
+    #[test]
+    fn verbatim_paths_walk_what_their_plain_spelling_names() {
+        assert!(verbatim_renames(r"\\?\C:\repo\link.\f"));
+        assert!(verbatim_renames(r"\\?\C:\repo\link \f"));
+        assert!(!verbatim_renames(r"\\?\C:\repo\.\a\..\b.rs"));
+        assert!(!verbatim_renames(r"C:\repo\link.\f"));
+        assert!(!verbatim_renames(r"\\?\C:\repo\src\a.rs"));
+        let parts = verbatim_slashed(std::ffi::OsStr::new("x/../link"))
+            .unwrap()
+            .unwrap()
+            .collect::<Vec<_>>();
+        assert_eq!(parts, ["x", "..", "link"]);
+        assert!(
+            verbatim_slashed(std::ffi::OsStr::new("plain"))
+                .unwrap()
+                .is_none()
+        );
+        #[cfg(windows)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = resolve_missing(dir.path()).unwrap();
+            std::fs::create_dir(root.join("x")).unwrap();
+            let link = root.join("link");
+            // Creating a link needs Developer Mode or the privilege.
+            if std::os::windows::fs::symlink_dir(r"\\graphicle-test.invalid\share", &link).is_ok()
+            {
+                let verbatim = format!(r"\\?\{}\x/..\link\f", root.display());
+                let error = resolve_missing(Path::new(&verbatim)).unwrap_err();
+                assert!(is_refusal(&error), "{error}");
+                let dotted = format!(r"\\?\{}\link.\f", root.display());
+                let kept = resolve_missing(Path::new(&dotted)).unwrap();
+                assert!(kept.to_string_lossy().starts_with(r"\\?\"), "{}", kept.display());
+            }
+        }
+    }
+
+    /// 0.1.21 (TOCTOU class): reads open the resolved path without following
+    /// a link at its last part, metadata is read from the resolved path, and
+    /// an output folder that is, or holds, a link to another machine is
+    /// reported.
+    #[test]
+    fn handle_reads_and_output_folders_refuse_links_to_another_machine() {
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = resolve_missing(dir.path()).unwrap();
+            let file = root.join("a.toml");
+            std::fs::write(&file, "x = 1").unwrap();
+            std::os::unix::fs::symlink(&file, root.join("local")).unwrap();
+            assert_eq!(read_local(&root.join("local")).unwrap(), b"x = 1");
+            assert!(local_metadata(&root.join("local")).unwrap().is_file());
+            let remote = root.join("remote");
+            std::os::unix::fs::symlink(format!("/{}", file.display()), &remote).unwrap();
+            assert!(is_refusal(&read_local(&remote).unwrap_err()));
+            assert!(is_refusal(&open_local(&remote).unwrap_err()));
+            assert!(is_refusal(&local_metadata(&remote).unwrap_err()));
+            assert!(local_metadata(&root.join("missing")).is_err());
+
+            let out = root.join("out");
+            std::fs::create_dir(&out).unwrap();
+            std::fs::write(out.join("graph.json"), "{}").unwrap();
+            assert!(!output_leads_away(&out));
+            assert!(!output_leads_away(&root.join("not-made-yet")));
+            std::os::unix::fs::symlink(format!("/{}", file.display()), out.join("cache")).unwrap();
+            assert!(output_leads_away(&out));
+            let linked_out = root.join("linked-out");
+            std::os::unix::fs::symlink(format!("/{}", root.join("x").display()), &linked_out)
+                .unwrap();
+            assert!(output_leads_away(&linked_out));
+        }
     }
 
     #[test]
