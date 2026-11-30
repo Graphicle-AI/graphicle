@@ -66,6 +66,12 @@ pub fn load_rc(root: &Path) -> Result<Value> {
     crate::rcfile::load_rc_file(root).map(|config| config.to_json())
 }
 pub fn git_root(path: &Path) -> Option<PathBuf> {
+    // A path a link on the way leads to another machine from is not
+    // resolved, and the `.git` of each folder above it would be looked up
+    // through that link: no repository is found there (GHSA-g6c9-j4vm-mwq4).
+    if crate::fsutil::link_points_remote(path) {
+        return None;
+    }
     // `symlink_metadata`, not `exists`: a `.git` link is not followed before
     // `git` checks where it leads (GHSA-g6c9-j4vm-mwq4).
     crate::extractors::resolution::resolved(path)
@@ -242,11 +248,27 @@ fn hooks_folder_on(home: Option<&str>, path: &Path) -> Result<PathBuf> {
     })
 }
 /// Whether the hook file `path` is a link (or lies behind one) to another
-/// machine, or is spelled on another share than its hooks folder (which
-/// [`hooks_dir`] chose): it is then neither probed, read nor written.
+/// machine, or is spelled on another share than its folder: it is then
+/// neither probed, read nor written. Only a plain file name is joined to a
+/// hooks folder ([`hook_file`]), so the folder's share is the one
+/// [`hooks_dir`] chose.
 fn hook_points_remote(path: &Path) -> bool {
     let home = path.parent().and_then(crate::fsutil::share_home);
     crate::fsutil::leaves_share(home.as_deref(), path) || crate::fsutil::link_points_remote(path)
+}
+/// The hook file `name` in the hooks folder `dir`, or an error when `name`
+/// is not one plain file name: an absolute name (`\\host\share\x`, `/x`),
+/// a drive or `..` would replace or leave the folder, so the file could be
+/// on another machine than the folder (GHSA-g6c9-j4vm-mwq4).
+fn hook_file(dir: &Path, name: &str) -> Result<PathBuf> {
+    let mut parts = Path::new(name).components();
+    let plain = matches!(parts.next(), Some(std::path::Component::Normal(_)))
+        && parts.next().is_none()
+        && !name.contains(['/', '\\']);
+    if !plain {
+        return Err(format!("{name:?} is not a hook file name").into());
+    }
+    Ok(dir.join(name))
 }
 pub fn user_hooks_dir(path: &Path) -> PathBuf {
     if path.file_name().and_then(|s| s.to_str()) == Some("_") {
@@ -263,19 +285,18 @@ fn read_hook(path: &Path) -> Result<String> {
 fn write(path: &Path, s: &str) -> Result<()> {
     fs::write(path, s).map_err(crate::Error::from)
 }
-/// Write `s` to `path` as a regular file only: a symbolic link there is
-/// refused (O_NOFOLLOW on Unix), never followed.
+/// Write `s` to `path` as a regular file only: a symbolic link there (a
+/// junction too) is refused, never followed (`O_NOFOLLOW` on Unix,
+/// `FILE_FLAG_OPEN_REPARSE_POINT` on Windows).
 fn write_regular(path: &Path, s: &str) -> Result<()> {
-    use std::io::Write;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(path).map_err(crate::Error::from)?;
-    file.write_all(s.as_bytes()).map_err(crate::Error::from)
+    crate::fsutil::write_no_follow(path, s.as_bytes()).map_err(crate::Error::from)
+}
+/// [`read_hook`] without following a symbolic link at the last part of
+/// `path`: a link there (one made after the caller's check) is refused.
+fn read_regular(path: &Path) -> Result<String> {
+    crate::fsutil::read_text_no_follow(path)
+        .map(|s| s.replace("\r\n", "\n").replace('\r', "\n"))
+        .map_err(crate::Error::from)
 }
 pub fn install_hook(
     dir: &Path,
@@ -284,7 +305,7 @@ pub fn install_hook(
     marker: &str,
     end: &str,
 ) -> Result<String> {
-    let path = dir.join(name);
+    let path = hook_file(dir, name)?;
     if hook_points_remote(&path) {
         return Ok(format!(
             "left alone: {} leads to another machine",
@@ -331,7 +352,7 @@ pub fn install_hook(
     Ok(format!("installed at {}", path.display()))
 }
 pub fn uninstall_hook(dir: &Path, name: &str, marker: &str, end: &str) -> Result<String> {
-    let path = dir.join(name);
+    let path = hook_file(dir, name)?;
     if hook_points_remote(&path) {
         return Ok(format!(
             "left alone: {} leads to another machine",
@@ -436,7 +457,7 @@ pub fn register_merge_driver(root: &Path, executable: Option<&str>) -> Result<St
         ));
     }
     let mut content = if path.exists() {
-        read_hook(&path)?
+        read_regular(&path)?
     } else {
         String::new()
     };
@@ -463,7 +484,7 @@ pub fn unregister_merge_driver(root: &Path) -> Result<String> {
     if !path.exists() {
         return Ok("not registered - nothing to remove.".into());
     }
-    let s = read_hook(&path)?;
+    let s = read_regular(&path)?;
     let kept = s
         .lines()
         .filter(|line| !has_merge_attr(line))
@@ -484,7 +505,8 @@ pub fn merge_driver_status(root: &Path) -> String {
         .is_ok_and(|r| r.code == 0 && !r.stdout.trim().is_empty());
     // A linked .gitattributes is not read: git ignores it.
     let attributes = root.join(".gitattributes");
-    let attr = !attributes.is_symlink() && read_hook(&attributes).is_ok_and(|s| has_merge_attr(&s));
+    let attr =
+        !attributes.is_symlink() && read_regular(&attributes).is_ok_and(|s| has_merge_attr(&s));
     match (config, attr) {
         (true, true) => "registered",
         (true, false) => "partially registered (git config set, .gitattributes line missing)",
@@ -835,6 +857,58 @@ mod tests {
         assert!(!hook_points_remote(
             &share.join("repo/.git/hooks/post-commit")
         ));
+    }
+
+    /// 0.1.21 review (s2): a hook name that is not one plain file name
+    /// (absolute, on another share, or with `..`) is refused before anything
+    /// is looked at, so a hook file is always in the hooks folder and on its
+    /// share; and a path a link on the way leads to another machine from has
+    /// no repository. On Unix `//x` is the local path `/x`.
+    #[cfg(unix)]
+    #[test]
+    fn hook_files_stay_in_their_folder_and_links_away_have_no_repository() {
+        use super::{git_root, hook_file, install_hook, uninstall_hook};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = crate::fsutil::resolve_missing(tmp.path()).unwrap();
+        let dir = base.join("hooks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let away = base.join("away");
+        std::fs::create_dir_all(&away).unwrap();
+        let (start, end) = ("# graphicle-hook-start", "# graphicle-hook-end");
+        let script = format!("{start}\nx\n{end}\n");
+        let remote = format!("/{}/post-commit", away.display());
+        for name in [
+            remote.as_str(),
+            "//graphicle-test.invalid/t/post-commit",
+            "../away/post-commit",
+            "sub/post-commit",
+            ".",
+            "",
+        ] {
+            assert!(hook_file(&dir, name).is_err(), "{name}");
+            assert!(
+                install_hook(&dir, name, &script, start, end).is_err(),
+                "{name}"
+            );
+            assert!(uninstall_hook(&dir, name, start, end).is_err(), "{name}");
+        }
+        assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
+        assert_eq!(
+            hook_file(&dir, "post-commit").unwrap(),
+            dir.join("post-commit")
+        );
+        let message = install_hook(&dir, "post-commit", &script, start, end).unwrap();
+        assert!(message.starts_with("installed"), "{message}");
+        // A repository whose subfolder is a link to another machine: no
+        // `.git` is looked up through that link, and none is found.
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_repo(&repo);
+        std::os::unix::fs::symlink(format!("/{}", away.display()), repo.join("sub")).unwrap();
+        assert_eq!(git_root(&repo.join("sub/file.rs")), None);
+        assert_eq!(git_root(&repo.join("sub")), None);
+        std::fs::create_dir_all(repo.join("plain")).unwrap();
+        assert_eq!(git_root(&repo.join("plain/file.rs")), Some(repo.clone()));
     }
 
     /// Hook blocks name the executable that installed them. A block another

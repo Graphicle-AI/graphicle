@@ -636,6 +636,30 @@ fn staged_entries(folder: &Path) -> Option<Vec<Staged>> {
     parse_staged(&git(folder, &["ls-files", "--stage", "-z", "--", "."])?)
 }
 
+/// [`staged_entries`] of `folder`, a folder in the work tree whose top is
+/// `root`. git looks a folder up in the whole index when it lists a
+/// subfolder's untracked files, so for a subfolder the whole index is read
+/// and its order checked ([`parse_staged`]); the entries under `folder`
+/// are kept, named relative to it.
+fn staged_entries_in(folder: &Path, root: &Path) -> Option<Vec<Staged>> {
+    let prefix = folder.strip_prefix(root).ok()?;
+    if prefix.as_os_str().is_empty() {
+        return staged_entries(folder);
+    }
+    let all = parse_staged(&git(root, &["ls-files", "--stage", "-z"])?)?;
+    Some(
+        all.into_iter()
+            .filter_map(|entry| {
+                let name = entry.name.strip_prefix(prefix).ok()?;
+                (!name.as_os_str().is_empty()).then(|| Staged {
+                    gitlink: entry.gitlink,
+                    name: name.to_path_buf(),
+                })
+            })
+            .collect(),
+    )
+}
+
 /// [`staged_entries`]' reading of git's output. git keeps the index sorted
 /// by name, byte by byte, and looks a folder up in it by binary search when
 /// it lists untracked files: in a crafted index out of that order git would
@@ -650,7 +674,14 @@ fn parse_staged(output: &[u8]) -> Option<Vec<Staged>> {
         .map(|entry| {
             let at = entry.iter().position(|b| *b == b'\t')?;
             let name = &entry[at + 1..];
-            if name < previous {
+            // git compares index names byte by byte, `/` included, so an
+            // empty, `.` or `..` part (which `Path` drops or keeps apart)
+            // would make a folder here that git does not see.
+            if name < previous
+                || name
+                    .split(|b| *b == b'/')
+                    .any(|part| part.is_empty() || part == b"." || part == b"..")
+            {
                 return None;
             }
             previous = name;
@@ -782,23 +813,43 @@ const UNTRACKED_ROUNDS: usize = 16;
 /// (git does not follow them). Past [`MAX_SCAN`] entries or
 /// [`UNTRACKED_ROUNDS`] rounds the answer is false and the check scans.
 fn untracked_repos_are_local(folder: &Path, staged: &[Staged]) -> bool {
-    // Git for Windows matches index names to folders without regard to
-    // ASCII case (`core.ignorecase`): `sub` on disk is the tracked `Sub`.
-    fn key(path: &Path) -> std::borrow::Cow<'_, Path> {
-        if cfg!(windows) {
-            std::borrow::Cow::Owned(PathBuf::from(path.to_string_lossy().to_ascii_lowercase()))
-        } else {
-            std::borrow::Cow::Borrowed(path)
-        }
+    // On Windows and macOS git matches index names to folders without
+    // regard to ASCII case when `core.ignorecase` is set (its default
+    // there), with case when it is not: `sub` on disk is the tracked `Sub`
+    // in one reading only. A folder whose case differs from the index
+    // makes the check scan.
+    fn key(path: &Path) -> PathBuf {
+        PathBuf::from(path.to_string_lossy().to_ascii_lowercase())
     }
+    let folds = cfg!(any(windows, target_os = "macos"));
     let mut tracked = HashSet::new();
     let mut gitlinks = HashSet::new();
+    let mut files = HashSet::new();
     for entry in staged {
         if entry.gitlink {
-            gitlinks.insert(key(&entry.name));
+            gitlinks.insert(entry.name.clone());
+        } else {
+            files.insert(entry.name.clone());
         }
-        tracked.extend(entry.name.ancestors().skip(1).map(key));
+        tracked.extend(entry.name.ancestors().skip(1).map(Path::to_path_buf));
     }
+    // A gitlink that is also a file or a folder of tracked files (an
+    // unmerged index, or a crafted one): git may take the folder for
+    // either, so the check scans.
+    if gitlinks
+        .iter()
+        .any(|link| tracked.contains(link) || files.contains(link))
+    {
+        return false;
+    }
+    let (folded_tracked, folded_gitlinks): (HashSet<PathBuf>, HashSet<PathBuf>) = if folds {
+        (
+            tracked.iter().map(|path| key(path)).collect(),
+            gitlinks.iter().map(|path| key(path)).collect(),
+        )
+    } else {
+        Default::default()
+    };
     let mut listed = 0usize;
     // The folders below `relative` (none for a folder that cannot be read,
     // as git passes over it), `None` past the entry limit.
@@ -815,10 +866,14 @@ fn untracked_repos_are_local(folder: &Path, staged: &[Staged]) -> bool {
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
-            // git reads these files in every folder it lists; one that is a
-            // link to another machine makes the check scan.
+            // git reads these files in every folder it lists (by name, so
+            // on a file system that ignores case `.GITIGNORE` is read for
+            // `.gitignore`); one that is a link to another machine makes the
+            // check scan.
             if kind.is_symlink()
-                && IN_TREE_GIT_FILES.contains(&entry.file_name().to_string_lossy().as_ref())
+                && IN_TREE_GIT_FILES
+                    .iter()
+                    .any(|name| entry.file_name().eq_ignore_ascii_case(name))
                 && graphicle::path_guard::link_points_remote(&entry.path())
             {
                 return None;
@@ -837,14 +892,20 @@ fn untracked_repos_are_local(folder: &Path, staged: &[Staged]) -> bool {
             return false;
         };
         for child in children {
-            if gitlinks.contains(key(&child).as_ref()) {
+            if gitlinks.contains(&child) {
                 continue;
             }
-            if tracked.contains(key(&child).as_ref()) {
+            if tracked.contains(&child) {
                 queue.push(child);
-            } else {
-                untracked.push(child);
+                continue;
             }
+            let folded = folds.then(|| key(&child));
+            if folded.is_some_and(|folded| {
+                folded_gitlinks.contains(&folded) || folded_tracked.contains(&folded)
+            }) {
+                return false;
+            }
+            untracked.push(child);
         }
     }
     let mut rounds = 0;
@@ -944,7 +1005,9 @@ fn work_tree_is(folder: &Path, root: &Path) -> bool {
     // A top on another machine is not looked at, unless it is on the share
     // the folder itself is on (GHSA-g6c9-j4vm-mwq4).
     let home = graphicle::path_guard::share_home(root);
-    if graphicle::path_guard::leaves_share(home.as_deref(), top) {
+    if graphicle::path_guard::leaves_share(home.as_deref(), top)
+        || graphicle::path_guard::chosen_folder_leads_away(top)
+    {
         return false;
     }
     // git prints the real path (on Windows with long names and the case on
@@ -1006,7 +1069,7 @@ fn git_state(folder: &Path, store: &Path) -> Option<GitState> {
     }
     // Every name in the index is plain, every submodule keeps git local,
     // and no untracked folder git looks into leads it elsewhere.
-    let staged = staged_entries(folder)?;
+    let staged = staged_entries_in(folder, root)?;
     if !submodules_are_local(folder, &staged) || !untracked_repos_are_local(folder, &staged) {
         return None;
     }
@@ -1762,6 +1825,8 @@ pub fn sync_quiet(
 /// process left nothing to do. A sync that still finds a newer one finished
 /// first (a sync of the same project from another path) runs once more.
 pub fn locked<T>(store: &Store, folder: &Path, mut sync: impl FnMut() -> Result<T>) -> Result<T> {
+    // Not made canonical through a link to another machine.
+    refuse_folder_leading_away(folder)?;
     let folder = folder.canonical()?;
     let mut held = lock(&store.directory, &folder, Duration::ZERO)
         .ok()
@@ -2473,6 +2538,84 @@ mod tests {
             }
             std::fs::remove_file(&path).unwrap();
         }
+        assert!(git_state(&repo, store.path()).is_some());
+    }
+
+    /// 0.1.21 review (s2): index names git compares byte by byte (`a//b`,
+    /// `a/./b`, a trailing `/`) are refused; a gitlink that is also a file
+    /// or a folder of tracked files makes the check scan; an ignore file
+    /// spelled in another case that is a link to another machine does too;
+    /// and a subfolder's entries come from the whole index, named relative
+    /// to it. On Unix `//x` is the local path `/x`.
+    #[cfg(unix)]
+    #[test]
+    fn index_names_gitlinks_and_cased_git_files_are_read_as_git_reads_them() {
+        let entry = |name: &str| format!("100644 {} 0\t{name}\0", "0".repeat(40));
+        for name in ["a//b", "a/./b", "a/", "a/b/.", "a/b/.."] {
+            let text = format!("{}{}", entry("0.rs"), entry(name));
+            assert!(parse_staged(text.as_bytes()).is_none(), "{name}");
+        }
+        let fine = format!("{}{}", entry("a/.b"), entry("a/b..c"));
+        assert_eq!(parse_staged(fine.as_bytes()).unwrap().len(), 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = graphicle::path_guard::resolve_missing(dir.path()).unwrap();
+        std::fs::create_dir_all(tmp.join("sub")).unwrap();
+        let staged = |names: &[(&str, bool)]| {
+            names
+                .iter()
+                .map(|(name, gitlink)| Staged {
+                    gitlink: *gitlink,
+                    name: PathBuf::from(name),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(untracked_repos_are_local(&tmp, &staged(&[("sub", true)])));
+        for names in [
+            &[("sub", true), ("sub/a.txt", false)][..],
+            &[("sub", false), ("sub", true)][..],
+        ] {
+            assert!(
+                !untracked_repos_are_local(&tmp, &staged(names)),
+                "{names:?}"
+            );
+        }
+
+        let store = tempfile::tempdir().unwrap();
+        let repo = tmp.join("app");
+        std::fs::create_dir_all(repo.join("pkg/inner")).unwrap();
+        if !test_git(&repo, &["init", "-q"]) {
+            return;
+        }
+        std::fs::write(repo.join("pkg/inner/lib.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(repo.join("top.rs"), "fn main() {}\n").unwrap();
+        assert!(test_git(&repo, &["add", "pkg/inner/lib.rs", "top.rs"]));
+        assert!(test_git(&repo, &["commit", "-qm", "x"]));
+        let pkg = repo.join("pkg");
+        let names = |entries: Vec<Staged>| {
+            entries
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(staged_entries_in(&pkg, &repo).unwrap()),
+            [PathBuf::from("inner/lib.rs")]
+        );
+        assert_eq!(
+            names(staged_entries_in(&pkg, &repo).unwrap()),
+            names(staged_entries(&pkg).unwrap())
+        );
+        assert_eq!(names(staged_entries_in(&repo, &repo).unwrap()).len(), 2);
+        std::fs::write(tmp.join("rules"), "*.tmp\n").unwrap();
+        let away = format!("/{}", tmp.join("rules").display());
+        assert!(git_state(&repo, store.path()).is_some());
+        assert!(git_state(&pkg, store.path()).is_some());
+        let cased = repo.join("untracked/.GitIgnore");
+        std::fs::create_dir_all(cased.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&away, &cased).unwrap();
+        assert!(git_state(&repo, store.path()).is_none());
+        std::fs::remove_file(&cased).unwrap();
         assert!(git_state(&repo, store.path()).is_some());
     }
 
