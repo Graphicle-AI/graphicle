@@ -431,6 +431,20 @@ pub fn backup_if_protected_at(out: &Path, today: &str, d: &mut Diagnostics) -> O
     if !semantic && !curated {
         return None;
     }
+    // A backup folder, or a file in it, that a repository shipped as a link
+    // is not written through: the copy would overwrite what it names. Nor is
+    // it taken for today's backup (checked before the reuse below): a
+    // `<today> -> .` link, or `<today>/graph.json -> ../graph.json`, would
+    // read as an identical snapshot and the graph would be overwritten
+    // without one.
+    let linked = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    if linked(&backup) {
+        d.stderr.push(format!(
+            "[graphicle] warning: backup skipped ({} is a symbolic link) - continuing with overwrite",
+            backup.display()
+        ));
+        return None;
+    }
     // Today's backup is reused only when it holds every artifact present
     // beside an identical graph.json: a snapshot an earlier copy left
     // incomplete is copied again (Graphify 0.9.100, #3769).
@@ -441,18 +455,11 @@ pub fn backup_if_protected_at(out: &Path, today: &str, d: &mut Diagnostics) -> O
         && BACKUP_ARTIFACTS
             .iter()
             .all(|name| !out.join(name).exists() || backup.join(name).exists())
+        && !BACKUP_ARTIFACTS
+            .iter()
+            .any(|name| linked(&backup.join(name)))
     {
         return Some(backup);
-    }
-    // A backup folder, or a file in it, that a repository shipped as a link
-    // is not written through: the copy would overwrite what it names.
-    let linked = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
-    if linked(&backup) {
-        d.stderr.push(format!(
-            "[graphicle] warning: backup skipped ({} is a symbolic link) - continuing with overwrite",
-            backup.display()
-        ));
-        return None;
     }
     if let Err(e) = fs::create_dir_all(&backup) {
         d.stderr.push(format!(
@@ -1345,6 +1352,65 @@ mod output_link_tests {
         let mut d = Diagnostics::default();
         assert!(backup_if_protected_at(&out, "2026-12-01", &mut d).is_none());
         assert!(!victim.join("graph.json").exists());
+    }
+
+    /// 0.1.21 review (r6): a backup folder a repository shipped as a link
+    /// back to the output folder, or a backup whose graph file is a link to
+    /// the live one, reads as an identical snapshot; it is not taken for
+    /// today's backup (the graph would then be overwritten without one).
+    #[test]
+    fn a_linked_backup_is_not_taken_for_todays_backup() {
+        if std::env::var_os("GRAPHICLE_NO_BACKUP").is_some_and(|s| !s.is_empty()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = fsutil::resolve_missing(dir.path()).unwrap();
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("graph.json"), r#"{"nodes":[{"id":"a"}]}"#).unwrap();
+        fs::write(out.join(".graphicle_semantic_marker"), "").unwrap();
+        std::os::unix::fs::symlink(".", out.join("2026-12-01")).unwrap();
+        let mut d = Diagnostics::default();
+        assert!(backup_if_protected_at(&out, "2026-12-01", &mut d).is_none());
+        assert!(
+            d.stderr.iter().any(|m| m.contains("is a symbolic link")),
+            "{:?}",
+            d.stderr
+        );
+
+        fs::remove_file(out.join("2026-12-01")).unwrap();
+        let backup = out.join("2026-12-01");
+        fs::create_dir_all(&backup).unwrap();
+        std::os::unix::fs::symlink("../graph.json", backup.join("graph.json")).unwrap();
+        fs::write(backup.join(".graphicle_semantic_marker"), "").unwrap();
+        let mut d = Diagnostics::default();
+        assert!(backup_if_protected_at(&out, "2026-12-01", &mut d).is_none());
+        assert!(
+            d.stderr.iter().any(|m| m.contains("backup incomplete")),
+            "{:?}",
+            d.stderr
+        );
+        // The link was neither followed nor replaced.
+        assert!(
+            fs::symlink_metadata(backup.join("graph.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // A plain backup folder is still made, then reused.
+        fs::remove_dir_all(&backup).unwrap();
+        let mut d = Diagnostics::default();
+        assert_eq!(
+            backup_if_protected_at(&out, "2026-12-01", &mut d),
+            Some(backup.clone())
+        );
+        assert!(fs::symlink_metadata(backup.join("graph.json")).unwrap().is_file());
+        let mut d = Diagnostics::default();
+        assert_eq!(
+            backup_if_protected_at(&out, "2026-12-01", &mut d),
+            Some(backup)
+        );
     }
 }
 
