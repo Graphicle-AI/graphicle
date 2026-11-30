@@ -803,7 +803,9 @@ impl Store {
                 extensions.grant_role(db,workspace,role)?;
             }
             let label=string(args,"label",100)?; let token=format!("{}{}",id(),id()); let identifier=id();
-            let expiry=args.get("expires_at").and_then(Value::as_str);
+            // A value that is not a timestamp string is refused, not taken as
+            // "never expires".
+            let expiry=match args.get("expires_at") {None|Some(Value::Null)=>None,Some(Value::String(value))=>Some(value.as_str()),Some(_)=>return Err(Error::bad("expires_at must be a timestamp string"))};
             if let Some(value)=expiry && graphicle_memory::temporal::instant(value).map_err(Error::bad)?<=chrono::Utc::now().fixed_offset() {return Err(Error::bad("Expiry must be in the future"));}
             db.execute("INSERT INTO credentials VALUES (?,?,?,?,?,?,?,NULL)",params![identifier,workspace,graphicle_memory::text::sha256(token.as_bytes()),role,label,now(),expiry])?;
             Ok(json!({"id":identifier,"capability":token,"role":role,"label":label,"expires_at":expiry}))

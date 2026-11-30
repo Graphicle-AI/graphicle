@@ -293,6 +293,26 @@ fn linking_persists_edges_with_both_episodes_and_relinks_after_a_new_episode() {
     assert!(s(&unresolved[0], "candidates").contains(&f.a));
 }
 
+/// A credential's expiry that is not a timestamp string is refused rather
+/// than stored as no expiry.
+#[test]
+fn a_credential_expiry_that_is_not_a_timestamp_is_refused() {
+    let f = Fixture::new();
+    for bad in [json!(4102444800_i64), json!(true), json!({"at": "x"})] {
+        let args = json!({"role": "reader", "label": "bad", "expires_at": bad});
+        assert!(f.store.grant(&f.workspace, &f.key, &args).is_err(), "{args}");
+    }
+    let open = f
+        .store
+        .grant(
+            &f.workspace,
+            &f.key,
+            &json!({"role": "reader", "label": "open", "expires_at": null}),
+        )
+        .unwrap();
+    assert!(open["expires_at"].is_null());
+}
+
 #[test]
 fn repository_revocation_blocks_direct_reads_and_outgoing_links() {
     let f = Fixture::new();
