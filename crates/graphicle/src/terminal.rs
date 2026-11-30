@@ -282,14 +282,47 @@ fn in_project(client: &str) -> bool {
 /// block), must not be looked at: on another machine than the share
 /// `folder` itself is on, or behind a link that leads there
 /// (GHSA-g6c9-j4vm-mwq4). A repository can ship those files, so such a path
-/// is compared as text only. `None`: a file under the user's home.
+/// is compared as text only. `None`: a file under the user's home. Both
+/// readings of a `..` in it are checked: where the links on the way lead,
+/// and on the absolute text, where Windows applies `..` before it follows
+/// any link (`local_link\..\away`).
 fn named_away(folder: Option<&Path>, path: &Path) -> bool {
     let Some(folder) = folder else {
         return false;
     };
     let home = graphicle::path_guard::share_home(folder);
-    graphicle::path_guard::leaves_share(home.as_deref(), path)
-        || graphicle::path_guard::link_points_remote(path)
+    let leads_away = |form: &Path| {
+        graphicle::path_guard::leaves_share(home.as_deref(), form)
+            || graphicle::path_guard::link_points_remote(form)
+    };
+    if leads_away(path) {
+        return true;
+    }
+    // JSON text is Unicode, so every named path is.
+    let Some(text) = as_text(path).to_str().map(graphicle::paths::normpath) else {
+        return true;
+    };
+    let lexical = PathBuf::from(text);
+    lexical != path && leads_away(&lexical)
+}
+
+/// A project folder Graphicle recorded (in its store or its record of
+/// agent files), in [`canonical`] form; as text ([`as_text`]) when a link
+/// on the way now leads to another machine: a pull can turn a synced
+/// subfolder into such a link, and making it canonical would connect there
+/// (GHSA-g6c9-j4vm-mwq4).
+fn recorded_form(folder: &Path) -> PathBuf {
+    if graphicle::path_guard::chosen_folder_leads_away(folder) {
+        as_text(folder)
+    } else {
+        canonical(folder)
+    }
+}
+
+/// Whether a recorded project folder ([`recorded_form`]) is a folder here,
+/// asked without following a link on the way to another machine.
+fn recorded_is_dir(folder: &Path) -> bool {
+    !graphicle::path_guard::chosen_folder_leads_away(folder) && folder.is_dir()
 }
 
 /// `path` made absolute as text, no file looked at.
@@ -1915,7 +1948,7 @@ pub fn repair_entry(store: &Store, check: &EntryCheck) -> Result<Value> {
             ));
         }
         let cwd = match &change.folder {
-            Some(folder) if folder.is_dir() => folder.clone(),
+            Some(folder) if recorded_is_dir(folder) => folder.clone(),
             _ => std::env::current_dir()?,
         };
         let project_scope = matches!(entry.client, "claude-code" | "vscode");
@@ -2032,12 +2065,13 @@ impl CaptureHook {
         }
     }
     /// Whether they import into the data folder `directory` (none named:
-    /// the default one), compared in the form `form` gives
-    /// ([`names_store`]).
+    /// the default one, [`local::default_data_dir`], as for an agent entry),
+    /// compared in the form `form` gives ([`names_store`]).
     fn imports_into(&self, directory: &Path, form: fn(&Path) -> PathBuf) -> bool {
-        self.data_dir
-            .as_deref()
-            .is_none_or(|dir| names_store(self.project_folder(), dir, directory, form))
+        match self.data_dir.as_deref() {
+            Some(dir) => names_store(self.project_folder(), dir, directory, form),
+            None => names_store(None, &local::default_data_dir(), directory, form),
+        }
     }
     /// The events setup sets hooks for that these lack: those sessions, or
     /// those moments of them, are not captured.
@@ -3984,12 +4018,12 @@ pub fn missing_git_hooks(
     present: &[String],
     recorded: &[crate::agent_files::Change],
 ) -> Vec<String> {
-    let folder = canonical(folder);
+    let folder = recorded_form(folder);
     let mut expected: Vec<String> = recorded
         .iter()
         .filter(|change| {
             change.kind == "git-hook"
-                && change.folder.as_deref().map(canonical) == Some(folder.clone())
+                && change.folder.as_deref().map(recorded_form) == Some(folder.clone())
         })
         .filter_map(|change| change.path.file_name())
         .map(|name| name.to_string_lossy().into_owned())
@@ -4595,7 +4629,7 @@ fn apply_fixes(options: &Doctor<'_>) -> Vec<Value> {
                 .ok()
                 .flatten()
         });
-        let outcome = match folder.filter(|f| f.is_dir()) {
+        let outcome = match folder.filter(|f| recorded_is_dir(f)) {
             Some(folder) => crate::fresh::locked(&store, &folder, || {
                 local::sync(&store, &mut session, &folder, Some(&resolved.id))
             })
@@ -4650,11 +4684,10 @@ fn apply_fixes(options: &Doctor<'_>) -> Vec<Value> {
     }
     // Capture hooks whose program moved (an upgrade), or that lack an
     // event's hook: rewritten with this program, other hooks kept.
-    let other_store = |hook: &CaptureHook| {
-        hook.data_dir
-            .as_deref()
-            .is_none_or(|dir| !names_store(hook.project_folder(), dir, &store.directory, canonical))
-    };
+    // Those of another data folder are left to it; hooks that name none
+    // are the default data folder's ([`CaptureHook::imports_into`]), as
+    // `doctor` reports them.
+    let other_store = |hook: &CaptureHook| !hook.imports_into(&store.directory, canonical);
     for hook in capture_hooks(folder.as_deref(), &home) {
         if other_store(&hook) || (hook.runs && hook.missing().is_empty()) {
             continue;
@@ -4726,11 +4759,7 @@ fn connected_without_store(directory: &Path, folders: &[PathBuf], home: &Path) -
         }
         for hook in capture_hooks(folder, home) {
             let what = format!("{} capture hooks in {}", hook.client, tilde(&hook.file));
-            if hook
-                .data_dir
-                .as_deref()
-                .is_some_and(|dir| names_store(hook.project_folder(), dir, directory, normalized))
-                && !found.contains(&what)
+            if hook.imports_into(directory, normalized) && !found.contains(&what)
             {
                 found.push(what);
             }
@@ -5046,7 +5075,7 @@ fn checks(options: &Doctor<'_>) -> Vec<Check> {
                     if let Ok(fresh) = crate::fresh::check(&store, &session, &resolved.id) {
                         let sync = match fresh.folder.as_deref() {
                             Some(folder)
-                                if cwd.as_deref().map(canonical) != Some(canonical(folder)) =>
+                                if cwd.as_deref().map(canonical) != Some(recorded_form(folder)) =>
                             {
                                 format!("graphicle sync {}", shell_quote(&folder.to_string_lossy()))
                             }
@@ -5587,6 +5616,59 @@ pub fn doctor_text(report: &Value, style: Style) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0.1.21 review (s2): capture hooks that name no data folder import
+    /// into the default one, so `doctor --fix` repairs them for that store
+    /// as `doctor` reports them, and leaves them to it for any other; a
+    /// recorded project folder that a link now leads to another machine is
+    /// neither made canonical nor looked into; and a `..` after a local
+    /// link is checked as Windows reads it too. On Unix `//x` is the local
+    /// path `/x`.
+    #[cfg(unix)]
+    #[test]
+    fn default_hooks_recorded_folders_and_dot_dot_are_judged_as_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().canonical().unwrap();
+        let remote = |path: &Path| PathBuf::from(format!("/{}", path.display()));
+        let hook = CaptureHook {
+            client: "codex",
+            file: tmp.join("hooks.json"),
+            runs: true,
+            data_dir: None,
+            events: Vec::new(),
+        };
+        assert!(hook.imports_into(&local::default_data_dir(), canonical));
+        assert!(hook.imports_into(&local::default_data_dir(), normalized));
+        assert!(!hook.imports_into(&tmp.join("other-store"), canonical));
+        assert!(!hook.imports_into(&tmp.join("other-store"), normalized));
+
+        let target = tmp.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let project = tmp.join("project");
+        std::fs::create_dir_all(project.join("plain")).unwrap();
+        std::os::unix::fs::symlink(remote(&target), project.join("pkg")).unwrap();
+        let pkg = project.join("pkg");
+        assert!(pkg.is_dir());
+        assert!(!recorded_is_dir(&pkg));
+        assert_eq!(recorded_form(&pkg), as_text(&pkg));
+        assert_ne!(recorded_form(&pkg), canonical(&pkg));
+        assert!(recorded_is_dir(&project.join("plain")));
+        assert_eq!(
+            recorded_form(&project.join("plain")),
+            canonical(&project.join("plain"))
+        );
+
+        // `local/../away/store`: through the links it names nothing; as
+        // text it is `away/store`, behind a link to another machine.
+        std::fs::create_dir_all(project.join("sub1/sub2")).unwrap();
+        std::os::unix::fs::symlink(project.join("sub1/sub2"), project.join("local")).unwrap();
+        std::os::unix::fs::symlink(remote(&target), project.join("away")).unwrap();
+        let named = project.join("local/../away/store");
+        assert!(!graphicle::path_guard::link_points_remote(&named));
+        assert!(named_away(Some(&project), &named));
+        assert!(!named_away(Some(&project), &project.join("local/../sub2")));
+        assert!(!named_away(None, &named));
+    }
 
     /// 0.1.21 review (r2): the agent files a repository can ship in the
     /// project folder (`.mcp.json`, `.vscode/mcp.json`,
