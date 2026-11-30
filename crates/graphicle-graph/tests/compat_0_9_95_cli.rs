@@ -1086,6 +1086,9 @@ fn output_files_shipped_as_links_are_replaced_not_written_through() {
             .is_empty()
     );
     relink();
+    // A rebuild refuses a link at the stale-page marker (r4: an error, never
+    // written through); this step checks the files it replaces.
+    fs::remove_file(out.join(".graph.html.stale")).unwrap();
     fs::write(
         root.join("app.py"),
         "def alpha():\n    return 1\n\ndef beta():\n    return 2\n",
