@@ -1237,7 +1237,7 @@ pub fn to_cypher(graph: &Graph, output: &Path) -> Result<()> {
     }
     // Written atomically, folders made first and ending in a newline
     // (Graphify 0.9.120).
-    paths::write_text_atomic(output, &(lines.join("\n") + "\n")).map_err(crate::Error::from)
+    paths::write_output_text(output, &(lines.join("\n") + "\n")).map_err(crate::Error::from)
 }
 
 #[cfg(all(test, unix))]

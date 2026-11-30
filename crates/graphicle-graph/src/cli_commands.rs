@@ -1132,7 +1132,7 @@ pub fn misc(command: &str, a: &Args, out: &mut Output) -> Result<()> {
             let dir = root.join(paths::OUT_DIR.as_str());
             fs::create_dir_all(&dir).map_err(crate::Error::from)?;
             if (0..3).any(|i| !ar(&result[i]).is_empty()) {
-                paths::write_json_atomic(
+                paths::write_output_json(
                     &dir.join(".graphicle_cached.json"),
                     &json!({"nodes":result[0],"edges":result[1],"hyperedges":result[2]}),
                     None,
@@ -1140,10 +1140,11 @@ pub fn misc(command: &str, a: &Args, out: &mut Output) -> Result<()> {
                 )
                 .map_err(crate::Error::from)?;
             }
-            crate::install_fs::write(
+            paths::write_output_text(
                 &dir.join(".graphicle_uncached.txt"),
                 &strings(&result[3]).join("\n"),
-            )?;
+            )
+            .map_err(crate::Error::from)?;
             out.line(format!(
                 "Cache: {} hit, {} miss",
                 files.len() - ar(&result[3]).len(),

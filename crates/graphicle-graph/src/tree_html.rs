@@ -456,7 +456,7 @@ pub fn write_tree_html(
     if let Some(p) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(p).map_err(crate::Error::from)?;
     }
-    std::fs::write(output, html).map_err(crate::Error::from)?;
+    crate::paths::write_output_text(output, &html).map_err(crate::Error::from)?;
     Ok(fsutil::path_string(output))
 }
 pub fn dispatch(r: &Value) -> Result<Value> {

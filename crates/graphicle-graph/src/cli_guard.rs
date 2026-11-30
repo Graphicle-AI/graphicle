@@ -213,10 +213,15 @@ fn or_default<'a>(node: &'a Map<String, Value>, key: &str, default: &'a Value) -
 /// unreadable graph, or no match.
 fn graph_hint(terms: &[String], rel_file: Option<&str>) -> Option<(String, Vec<String>)> {
     let path = out().join("graph.json");
-    if fs::metadata(&path).ok()?.len() > HINT_GRAPH_MAX_BYTES {
+    // Not looked at through a link to another machine that a repository
+    // shipped in its output folder (GHSA-g6c9-j4vm-mwq4).
+    let mut file = crate::fsutil::open_local(&path).ok()?;
+    if file.metadata().ok()?.len() > HINT_GRAPH_MAX_BYTES {
         return Some((String::new(), vec![]));
     }
-    let graph: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
+    let graph: Value = serde_json::from_slice(&bytes).ok()?;
     let nodes: Vec<&Map<String, Value>> = match graph.as_object()?.get("nodes") {
         Some(Value::Array(items)) => items.iter().filter_map(Value::as_object).collect(),
         _ => vec![],
@@ -369,7 +374,7 @@ pub fn strict(flag: bool) -> bool {
     }
 }
 pub fn touch_query(graph: &Path) {
-    let _ = crate::install_fs::write(
+    let _ = crate::paths::write_output_text(
         &graph
             .parent()
             .unwrap_or(Path::new("."))
@@ -386,9 +391,7 @@ pub fn query_fresh() -> bool {
         .unwrap_or("1800".into())
         .parse::<f64>()
         .unwrap_or(0.0);
-    out()
-        .join("cache/last_query_stamp")
-        .metadata()
+    crate::fsutil::local_metadata(&out().join("cache/last_query_stamp"))
         .and_then(|m| m.modified())
         .is_ok_and(|t| {
             SystemTime::now()
@@ -517,8 +520,9 @@ pub fn nudge_allowed(payload: &Map<String, Value>) -> bool {
         return !stamp;
     }
     let marker = dir.join(format!("{key}.nudges"));
-    let count = fs::read_to_string(&marker)
+    let count = crate::fsutil::read_local(&marker)
         .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .map(|s| {
             let s = s.trim_matches(crate::dedup_strings::whitespace);
             if s.is_empty() {
@@ -535,7 +539,7 @@ pub fn nudge_allowed(payload: &Map<String, Value>) -> bool {
     if 0 < cap && cap <= count {
         return false;
     }
-    if crate::paths::write_text_atomic(&marker, &(count.saturating_add(1)).to_string()).is_err() {
+    if crate::paths::write_output_text(&marker, &(count.saturating_add(1)).to_string()).is_err() {
         return !stamp;
     }
     if count == 0 {

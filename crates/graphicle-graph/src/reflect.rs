@@ -935,7 +935,12 @@ pub fn write_learning_sidecar(aggregate: &Value, graph: &Path, now: &DateTime) -
     python_json::write(&mut bytes, &sorted_json(&overlay), Some(2), false)
         .map_err(crate::Error::from)?;
     bytes.push(b'\n');
-    fs::write(&sidecar, bytes).map_err(crate::Error::from)?;
+    crate::paths::atomic_replace_output_with(
+        &sidecar,
+        |file| std::io::Write::write_all(file, &bytes),
+        &crate::paths::SystemReplace,
+    )
+    .map_err(crate::Error::from)?;
     Ok(sidecar)
 }
 pub fn is_stale(entry: &Map<String, Value>, graph: &Path) -> Result<bool> {
@@ -1019,7 +1024,8 @@ pub fn reflect(
         known.as_ref(),
     )?;
     fs::create_dir_all(parent(output)).map_err(crate::Error::from)?;
-    fs::write(output, render_lessons_md(&aggregate)?).map_err(crate::Error::from)?;
+    crate::paths::write_output_text(output, &render_lessons_md(&aggregate)?)
+        .map_err(crate::Error::from)?;
     if let Some(graph) = graph {
         let _ = write_learning_sidecar(&aggregate, graph, now);
     }

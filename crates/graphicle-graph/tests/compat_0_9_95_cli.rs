@@ -1012,3 +1012,100 @@ fn links_at_the_lock_the_graph_temp_and_gitattributes_are_not_followed() {
         "precious\n"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn output_files_shipped_as_links_are_replaced_not_written_through() {
+    // 0.1.21 (r5): a repository can ship names in its output folder as links
+    // to files outside it (`GRAPH_REPORT.md -> ../.git/config`). extract,
+    // cluster-only and a rebuild replace each link with the new file and
+    // leave the file it names unchanged.
+    use graphicle::watch::{self, RebuildOptions};
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let out = root.join(".graphicle");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(root.join("app.py"), "def alpha():\n    return 1\n").unwrap();
+    git(&root, &["init", "-q"]);
+    let config = root.join(".git/config");
+    let config_text = fs::read_to_string(&config).unwrap();
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let names = [
+        "GRAPH_REPORT.md",
+        "manifest.json",
+        ".graphicle_analysis.json",
+        ".graph.html.stale",
+    ];
+    let victims = names
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let path = outside.join(format!("victim-{i}"));
+            fs::write(&path, "precious\n").unwrap();
+            path
+        })
+        .collect::<Vec<_>>();
+    let relink = || {
+        let _ = fs::remove_file(out.join("GRAPH_REPORT.md"));
+        symlink("../.git/config", out.join("GRAPH_REPORT.md")).unwrap();
+        for (name, victim) in names.iter().zip(&victims).skip(1) {
+            let _ = fs::remove_file(out.join(name));
+            symlink(victim, out.join(name)).unwrap();
+        }
+    };
+    let untouched = |step: &str| {
+        assert_eq!(fs::read_to_string(&config).unwrap(), config_text, "{step}");
+        for victim in &victims[1..] {
+            assert_eq!(fs::read_to_string(victim).unwrap(), "precious\n", "{step}");
+        }
+    };
+    relink();
+    let r = run(&["extract", root.to_str().unwrap(), "--code-only"]);
+    assert_eq!(r.exit_code, 0, "{}", r.stderr);
+    untouched("extract");
+    for name in ["manifest.json", ".graphicle_analysis.json"] {
+        assert!(!out.join(name).is_symlink(), "extract: {name}");
+    }
+    relink();
+    let r = run(&[
+        "cluster-only",
+        root.to_str().unwrap(),
+        "--no-viz",
+        "--no-label",
+    ]);
+    assert_eq!(r.exit_code, 0, "{}", r.stderr);
+    untouched("cluster-only");
+    for name in ["GRAPH_REPORT.md", ".graphicle_analysis.json"] {
+        assert!(!out.join(name).is_symlink(), "cluster-only: {name}");
+    }
+    assert!(
+        !fs::read_to_string(out.join("GRAPH_REPORT.md"))
+            .unwrap()
+            .is_empty()
+    );
+    relink();
+    // A rebuild refuses a link at the stale-page marker (r4: an error, never
+    // written through); this step checks the files it replaces.
+    fs::remove_file(out.join(".graph.html.stale")).unwrap();
+    fs::write(
+        root.join("app.py"),
+        "def alpha():\n    return 1\n\ndef beta():\n    return 2\n",
+    )
+    .unwrap();
+    let result = watch::rebuild(
+        &root,
+        &RebuildOptions {
+            acquire_lock: false,
+            force: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(result.success, "{:?}", result.messages);
+    untouched("rebuild");
+    for name in ["GRAPH_REPORT.md", "manifest.json"] {
+        assert!(!out.join(name).is_symlink(), "rebuild: {name}");
+    }
+}

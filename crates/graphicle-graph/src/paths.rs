@@ -406,7 +406,12 @@ fn replace_or_copy(src: &Path, dst: &Path, ops: &impl ReplaceOps) -> io::Result<
         return Err(error);
     }
     if let Some(backup) = backup {
-        let _ = fs::remove_file(backup);
+        // A Windows junction or folder link moved aside here (an output
+        // name replaced by [`atomic_replace_output_with`]) is removed as a
+        // folder entry; what it names is left alone.
+        if fs::remove_file(&backup).is_err() {
+            let _ = fs::remove_dir(&backup);
+        }
     }
     fs::remove_file(src)
 }
@@ -431,7 +436,10 @@ pub enum NewMode {
 /// write: the installed SKILL.md and version stamp (`_copy_skill_file`,
 /// `_write_version_stamp`, #3286), graph.json in a rebuild and the GraphML
 /// export. The generic writers below write through a link, as upstream's
-/// `_atomic_replace` does. A failed rename leaves `path` as it was and
+/// `_atomic_replace` does (the installers use them); files in Graphicle's
+/// output and cache folders go through [`atomic_replace_output_with`] and
+/// the `write_output_*` writers, which replace a link at the name as this
+/// does. A failed rename leaves `path` as it was and
 /// removes the temporary file.
 pub fn replace_file(path: &Path, prefix: &str, bytes: &[u8], mode: NewMode) -> io::Result<()> {
     replace_file_with(path, prefix, bytes, mode, &SystemReplace)
@@ -489,6 +497,52 @@ pub fn atomic_replace_with(
     ops: &impl ReplaceOps,
 ) -> io::Result<()> {
     let real = fsutil::resolve_missing(path)?;
+    commit_atomic(&real, false, write, ops)
+}
+/// [`atomic_replace_with`] for a file Graphicle writes in its output or
+/// cache folder (GRAPH_REPORT.md, manifest.json, labels, analysis, pages,
+/// markers): a symbolic link at the final name (a Windows junction too) is
+/// not followed. Only the folder is resolved ([`fsutil::resolve_missing`]
+/// refuses one that leads to another machine); the temporary file is
+/// renamed over the name itself, as [`replace_file`] and the rebuild's
+/// graph.json do, so a link a repository shipped there is replaced by the
+/// new file and what it named is left alone. The installers keep
+/// [`atomic_replace_with`], which writes through a link at the name (a
+/// settings file kept in a dotfiles folder).
+pub fn atomic_replace_output_with(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    ops: &impl ReplaceOps,
+) -> io::Result<()> {
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} names no file", path.display()),
+        )
+    })?;
+    let folder = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let real = fsutil::resolve_missing(folder)?.join(name);
+    commit_atomic(&real, true, write, ops)
+}
+/// Write a temporary file beside `real` and rename it over `real`. With
+/// `over_link`, `real`'s own metadata is used (a link there is replaced, so
+/// its target's mode is not copied); otherwise what it names.
+fn commit_atomic(
+    real: &Path,
+    over_link: bool,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    ops: &impl ReplaceOps,
+) -> io::Result<()> {
+    let existing = |p: &Path| {
+        if over_link {
+            fs::symlink_metadata(p).ok().filter(|m| m.is_file())
+        } else {
+            fs::metadata(p).ok()
+        }
+    };
     let dir = real.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let mut builder = tempfile::Builder::new();
@@ -510,7 +564,7 @@ pub fn atomic_replace_with(
     }
     write(temp.as_file_mut())?;
     temp.as_file_mut().flush()?;
-    if let Ok(metadata) = fs::metadata(&real) {
+    if let Some(metadata) = existing(real) {
         let _ = fs::set_permissions(temp.path(), metadata.permissions());
     } else {
         let _ = fs::set_permissions(temp.path(), created_permissions);
@@ -521,16 +575,16 @@ pub fn atomic_replace_with(
     // write path only (0.9.83). Install and cache callers of the fallback
     // still replace their own, possibly read-only, copies.
     #[cfg(windows)]
-    if fs::metadata(&real).is_ok_and(|m| m.is_file() && m.permissions().readonly()) {
+    if existing(real).is_some_and(|m| m.is_file() && m.permissions().readonly()) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
                 "[Errno 13] destination is read-only: {}",
-                crate::python_compat::repr_string(&fsutil::path_string(&real))
+                crate::python_compat::repr_string(&fsutil::path_string(real))
             ),
         ));
     }
-    let result = os_replace_with_fallback_with(&temp, &real, ops);
+    let result = os_replace_with_fallback_with(&temp, real, ops);
     if result.is_err() {
         #[cfg(windows)]
         if let Ok(metadata) = fs::metadata(&temp) {
@@ -625,6 +679,59 @@ pub fn write_serialize_atomic<T: serde::Serialize>(
             // graph.json costs tens of thousands of write(2) calls.
             let mut buffered = io::BufWriter::with_capacity(1 << 16, f);
             python_json::write(&mut buffered, value, indent, ensure_ascii)?;
+            buffered.flush()
+        },
+        &SystemReplace,
+    )
+}
+/// [`write_text_atomic`] for a file in Graphicle's output or cache folder:
+/// a link at the name is replaced, never written through
+/// ([`atomic_replace_output_with`]).
+pub fn write_output_text(path: &Path, text: &str) -> io::Result<()> {
+    atomic_replace_output_with(path, |f| f.write_all(text.as_bytes()), &SystemReplace)
+}
+/// [`write_text_atomic_if_changed`] for a file in Graphicle's output or
+/// cache folder. The existing file is compared only when it is a regular
+/// file read without following a link ([`fsutil::read_local`] also refuses
+/// a folder on the way that leads to another machine); a link at the name
+/// counts as changed and is replaced.
+pub fn write_output_text_if_changed(path: &Path, text: &str) -> io::Result<bool> {
+    if !fsutil::is_link(path) {
+        match fsutil::read_local(path) {
+            Ok(existing) if existing == text.as_bytes() => return Ok(false),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if fsutil::is_refusal(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    write_output_text(path, text)?;
+    Ok(true)
+}
+/// [`write_json_atomic`] for a file in Graphicle's output or cache folder
+/// ([`atomic_replace_output_with`]).
+pub fn write_output_json(
+    path: &Path,
+    value: &Value,
+    indent: Option<usize>,
+    ensure_ascii: bool,
+) -> io::Result<()> {
+    write_output_json_with(path, value, indent, ensure_ascii, false)
+}
+/// [`write_json_atomic_with`] for a file in Graphicle's output or cache
+/// folder ([`atomic_replace_output_with`]).
+pub fn write_output_json_with<T: serde::Serialize>(
+    path: &Path,
+    value: &T,
+    indent: Option<usize>,
+    ensure_ascii: bool,
+    compact: bool,
+) -> io::Result<()> {
+    atomic_replace_output_with(
+        path,
+        |f| {
+            let mut buffered = io::BufWriter::with_capacity(1 << 16, f);
+            python_json::write_with(&mut buffered, value, indent, ensure_ascii, compact)?;
             buffered.flush()
         },
         &SystemReplace,
@@ -840,6 +947,93 @@ mod tests {
         assert!(!link.is_symlink());
         assert_eq!(fs::read_to_string(&link).unwrap(), "replace link");
         assert_eq!(fs::read_to_string(&target).unwrap(), "through link");
+    }
+    /// 0.1.21 (r5): the output-folder writers replace a link at the name
+    /// (a repository can ship `GRAPH_REPORT.md -> ../.git/config`) and leave
+    /// what it names alone; a dangling link creates nothing at its target;
+    /// a folder link above the name is still followed (an output folder
+    /// kept on another disk). The installers' writer keeps following.
+    #[test]
+    #[cfg(unix)]
+    fn output_writers_replace_a_link_at_the_name_and_leave_its_target_alone() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let out = dir.path().join("graphicle-out");
+        fs::create_dir_all(&out).unwrap();
+        let victim = |name: &str| {
+            let path = outside.path().join(name);
+            fs::write(&path, "[core]\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            path
+        };
+        let link = |name: &str, target: &Path| {
+            let path = out.join(name);
+            symlink(target, &path).unwrap();
+            path
+        };
+        let report = link("GRAPH_REPORT.md", &victim("report"));
+        write_output_text(&report, "# Report\n").unwrap();
+        let manifest = link("manifest.json", &victim("manifest"));
+        write_output_json(&manifest, &serde_json::json!({"a": 1}), Some(2), true).unwrap();
+        let sig = link(".graphicle_labels.json.sig", &victim("sig"));
+        write_output_json_with(&sig, &serde_json::json!({"b": 2}), None, true, true).unwrap();
+        let page = link("graph.html", &victim("page"));
+        atomic_replace_output_with(&page, |f| f.write_all(b"<html>"), &SystemReplace).unwrap();
+        // Same text as the target: still a link, so still replaced.
+        let note = link("note.md", &victim("note"));
+        assert!(write_output_text_if_changed(&note, "[core]\n").unwrap());
+        assert!(!write_output_text_if_changed(&note, "[core]\n").unwrap());
+        for (path, text) in [
+            (&report, "# Report\n"),
+            (&page, "<html>"),
+            (&note, "[core]\n"),
+        ] {
+            assert!(!path.is_symlink(), "{}", path.display());
+            assert_eq!(fs::read_to_string(path).unwrap(), text);
+        }
+        for (path, value) in [
+            (&manifest, serde_json::json!({"a": 1})),
+            (&sig, serde_json::json!({"b": 2})),
+        ] {
+            assert!(!path.is_symlink(), "{}", path.display());
+            let text = fs::read_to_string(path).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
+        }
+        for name in ["report", "manifest", "sig", "page", "note"] {
+            assert_eq!(
+                fs::read_to_string(outside.path().join(name)).unwrap(),
+                "[core]\n"
+            );
+        }
+        let missing = outside.path().join("created");
+        let dangling = link("cost.json", &missing);
+        write_output_json(&dangling, &serde_json::json!({}), None, false).unwrap();
+        assert!(!dangling.is_symlink() && !missing.exists());
+        // The output folder itself may be a link: written inside it.
+        let elsewhere = outside.path().join("disk");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let linked_out = dir.path().join("linked-out");
+        symlink(&elsewhere, &linked_out).unwrap();
+        write_output_text(&linked_out.join("GRAPH_REPORT.md"), "kept\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(elsewhere.join("GRAPH_REPORT.md")).unwrap(),
+            "kept\n"
+        );
+        // No temporary file is left beside the outputs.
+        let leftovers = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect::<Vec<_>>();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        // The installers' writer is unchanged: it writes through the link.
+        let settings = victim("settings");
+        let kept = dir.path().join("settings.json");
+        symlink(&settings, &kept).unwrap();
+        crate::install_fs::write(&kept, "{}\n").unwrap();
+        assert!(kept.is_symlink());
+        assert_eq!(fs::read_to_string(&settings).unwrap(), "{}\n");
     }
     /// `replace_file` writes over the name itself, as `os.replace` does: a
     /// symlink is replaced and the file it names left alone, a dangling one

@@ -748,10 +748,14 @@ impl Server {
             .map(|(cid, ns)| (*cid, ns.iter().map(|i| g.nodes[*i].id.clone()).collect()))
             .collect::<Vec<_>>();
         match uri {
-            "graphicle-graph://report" => Ok(fs::read_to_string(
-                path.parent().unwrap().join("GRAPH_REPORT.md"),
+            // Not read through a link to another machine that a repository
+            // shipped in its output folder (GHSA-g6c9-j4vm-mwq4).
+            "graphicle-graph://report" => Ok(crate::fsutil::read_local(
+                &path.parent().unwrap().join("GRAPH_REPORT.md"),
             )
-            .unwrap_or_else(|_| {
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_else(|| {
                 format!(
                     "GRAPH_REPORT.md not found. Run {} extract first.",
                     crate::cli::program()
@@ -779,16 +783,18 @@ impl Server {
                 Ok(lines.join("\n"))
             }
             "graphicle-graph://questions" => {
-                let labels = fs::read(path.parent().unwrap().join(".graphicle_labels.json"))
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .and_then(|v| v.as_object().cloned())
-                    .unwrap_or_else(|| {
-                        ctx.communities
-                            .iter()
-                            .map(|(cid, _)| (cid.to_string(), json!(format!("Community {cid}"))))
-                            .collect()
-                    });
+                let labels = crate::fsutil::read_local(
+                    &path.parent().unwrap().join(".graphicle_labels.json"),
+                )
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_else(|| {
+                    ctx.communities
+                        .iter()
+                        .map(|(cid, _)| (cid.to_string(), json!(format!("Community {cid}"))))
+                        .collect()
+                });
                 let qs = crate::analyze::suggest_questions(g, &comms, &labels, 10)?;
                 if qs.is_empty() {
                     return Ok("No suggested questions available.".into());

@@ -82,7 +82,7 @@ impl crate::transcribe::Downloader for RecordedAudio {
         }
         let path = out.join(filename);
         std::fs::create_dir_all(out).map_err(crate::Error::from)?;
-        std::fs::write(&path, self.response["body"].as_str().unwrap_or(""))
+        crate::paths::write_output_text(&path, self.response["body"].as_str().unwrap_or(""))
             .map_err(crate::Error::from)?;
         d.stdout.push(format!(
             "  downloading audio: {} ...",

@@ -170,7 +170,7 @@ pub(crate) fn record_extract_cost(
     ] {
         cost[k] = json!(cost[k].as_i64().unwrap_or(0) + n);
     }
-    if let Err(e) = crate::paths::write_json_atomic(&cost_path, &cost, Some(2), false) {
+    if let Err(e) = crate::paths::write_output_json(&cost_path, &cost, Some(2), false) {
         stderr.push(format!(
             "[graphicle extract] warning: could not write {}: {e}",
             cost_path.display()
@@ -1169,7 +1169,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
             (join(cohesion), gods, surprises)
         });
         let analysis = json!({"communities":crate::cluster::communities_to_json(&comm),"cohesion":cohesion,"gods":gods.unwrap_or_default(),"surprises":surprises.unwrap_or_default(),"tokens":{"input":merged["input_tokens"],"output":merged["output_tokens"]}});
-        paths::write_json_atomic(
+        paths::write_output_json(
             &dir.join(".graphicle_analysis.json"),
             &analysis,
             Some(2),
@@ -1178,7 +1178,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
         .map_err(crate::Error::from)?;
         drop(profiled);
         if tokens(&merged, "output_tokens") > 0 {
-            paths::write_json_atomic(
+            paths::write_output_json(
                 &dir.join(".graphicle_semantic_marker"),
                 &json!({"output_tokens":merged["output_tokens"]}),
                 None,

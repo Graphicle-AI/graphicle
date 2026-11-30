@@ -119,7 +119,8 @@ impl Runtime {
             .map(|s| s.trim_matches(whitespace))
             .filter(|s| !s.is_empty())
             .collect();
-        std::fs::write(&transcript, lines.join("\n")).map_err(|e| format!("OSError: {e}"))?;
+        paths::write_output_text(&transcript, &lines.join("\n"))
+            .map_err(|e| format!("OSError: {e}"))?;
         d.stdout.push(format!(
             "  transcript saved -> {} (lang={}, {} segments)",
             transcript.display(),

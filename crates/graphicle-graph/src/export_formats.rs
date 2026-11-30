@@ -510,5 +510,5 @@ pub fn to_svg(
         svg.push_str("</g>\n")
     }
     svg.push_str("</svg>\n");
-    paths::write_text_atomic(output, &svg).map_err(crate::Error::from)
+    paths::write_output_text(output, &svg).map_err(crate::Error::from)
 }

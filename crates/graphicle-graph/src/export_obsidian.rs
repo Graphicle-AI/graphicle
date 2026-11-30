@@ -41,7 +41,7 @@ impl<'a> OwnedFiles<'a> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(crate::Error::from)?
         }
-        paths::write_text_atomic_if_changed(&target, content)?;
+        paths::write_output_text_if_changed(&target, content)?;
         self.written.push(name.into());
         Ok(true)
     }
@@ -386,9 +386,9 @@ pub fn to_obsidian(
             "[graphicle] pruned {pruned} note(s) for nodes no longer in the graph"
         ))
     }
-    let _ = fs::write(
+    let _ = paths::write_output_text(
         &manifest,
-        json_text(&json!({"files":written}), Some(2), true)?,
+        &json_text(&json!({"files":written}), Some(2), true)?,
     );
     if !files.skipped.is_empty() {
         let mut shown = files
@@ -544,6 +544,6 @@ pub fn to_canvas(
         let v = string(&graph.nodes[v].id);
         edges.push(json!({"id":format!("e_{u}_{v}"),"fromNode":format!("n_{u}"),"toNode":format!("n_{v}"),"label":label}));
     }
-    paths::write_json_atomic(output, &json!({"nodes":nodes,"edges":edges}), Some(2), true)
+    paths::write_output_json(output, &json!({"nodes":nodes,"edges":edges}), Some(2), true)
         .map_err(crate::Error::from)
 }

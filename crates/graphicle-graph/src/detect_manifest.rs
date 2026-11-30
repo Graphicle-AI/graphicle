@@ -244,7 +244,7 @@ pub fn manifest_storage_anchor(path: &Path, root: &Path) -> PathBuf {
     root.to_path_buf()
 }
 pub fn load_manifest(path: &Path, root: Option<&Path>) -> Value {
-    let Some(raw) = fs::read(path)
+    let Some(raw) = crate::fsutil::read_local(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
     else {
@@ -535,15 +535,16 @@ pub fn save_manifest(
             None => k.to_owned(),
         }))
     }));
-    if path.is_file()
-        && fs::read(path)
+    if !crate::fsutil::is_link(path)
+        && path.is_file()
+        && crate::fsutil::read_local(path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .is_some_and(|v| v.is_object() && equivalent(&v, &manifest))
     {
         return Ok(());
     }
-    paths::write_json_atomic(path, &manifest, Some(2), true).map_err(crate::Error::from)
+    paths::write_output_json(path, &manifest, Some(2), true).map_err(crate::Error::from)
 }
 pub fn mtime_may_hide_a_rewrite(current: f64, stored: &Value) -> bool {
     let Some(seen) = numeric(&stored["seen"]) else {
