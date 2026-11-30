@@ -45,7 +45,10 @@ pub fn member_manifest_paths(root: &Path, data: &toml::Value) -> Result<Vec<Path
         // `C:x`) is not relative, as pathlib's glob says: on Windows `\x`
         // names the drive's root, not a folder below the workspace.
         let anchored = Path::new(pattern).has_root()
-            || matches!(Path::new(pattern).components().next(), Some(Component::Prefix(_)));
+            || matches!(
+                Path::new(pattern).components().next(),
+                Some(Component::Prefix(_))
+            );
         if Path::new(pattern).is_absolute() || anchored {
             return Err("NotImplementedError: Non-relative patterns are unsupported".into());
         }
@@ -420,7 +423,10 @@ mod tests {
         let started = std::time::Instant::now();
         let found = member_manifest_paths(&root, &members(&["**"])).unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(20));
-        assert!(found.contains(&root.join("crates/x/Cargo.toml")), "{found:?}");
+        assert!(
+            found.contains(&root.join("crates/x/Cargo.toml")),
+            "{found:?}"
+        );
         let once = member_manifest_paths(&root, &members(&["**/x"])).unwrap();
         let twice = member_manifest_paths(&root, &members(&["**/**/x"])).unwrap();
         assert_eq!(once, twice);

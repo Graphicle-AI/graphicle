@@ -582,7 +582,8 @@ mod tests {
         let root = fsutil::resolve_missing(dir.path()).unwrap();
         let real = root.join("real.rc");
         fs::write(&real, "language.inc=php\n").unwrap();
-        let (local, remote, folder) = (root.join("local"), root.join("remote"), root.join("folder"));
+        let (local, remote, folder) =
+            (root.join("local"), root.join("remote"), root.join("folder"));
         for repo in [&local, &remote, &folder] {
             fs::create_dir_all(repo).unwrap();
         }

@@ -1233,7 +1233,11 @@ mod output_link_tests {
         fs::create_dir_all(&elsewhere).unwrap();
         fs::write(elsewhere.join("graph.json"), r#"{"nodes":[{"id":"a"}]}"#).unwrap();
         fs::write(elsewhere.join("labels.json"), r#"{"0":"Curated"}"#).unwrap();
-        fs::write(elsewhere.join("note.md"), "---\ntags:\n  - graphicle/code\n---\n").unwrap();
+        fs::write(
+            elsewhere.join("note.md"),
+            "---\ntags:\n  - graphicle/code\n---\n",
+        )
+        .unwrap();
         let remote = |name: &str| PathBuf::from(format!("/{}", elsewhere.join(name).display()));
 
         let out = root.join("out");

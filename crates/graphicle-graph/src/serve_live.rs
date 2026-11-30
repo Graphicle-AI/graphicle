@@ -555,6 +555,10 @@ impl LiveGraph {
         let mut warnings = EncodingWarnings::default();
         // Link checks are remembered within this batch only ([`watch::present`]).
         crate::fsutil::forget_link_checks();
+        // The batch is looked at as a scan of the served folder: on a share
+        // the user chose, its own files are checked even while a scan of
+        // another folder runs in this process.
+        let _scan = crate::fsutil::begin_scan(&self.root);
         paths
             .into_iter()
             .map(|p| crate::detect_ignore::absolute_lexical(&p))

@@ -438,8 +438,9 @@ impl ExtractionCache {
         };
         // The output folder can come with the repository: a cache there that
         // is, or lies below, a link to another machine is not used
-        // (GHSA-g6c9-j4vm-mwq4). The check is remembered per thread.
-        if !crate::fsutil::may_follow(&base.join("cache")) {
+        // (GHSA-g6c9-j4vm-mwq4). A folder the user configured on a share
+        // stays usable; the check is remembered per thread.
+        if !crate::fsutil::may_use_output(&base.join("cache")) {
             return Err(refused_cache(&base));
         }
         Ok(base)
@@ -473,14 +474,14 @@ impl ExtractionCache {
         if kind == "ast" {
             let base = d;
             d = base.join(self.ast_version());
-            if !crate::fsutil::may_follow(&d) {
+            if !crate::fsutil::may_use_output(&d) {
                 return Err(refused_cache(&d));
             }
             self.cleanup_stale(&base, &d);
         } else if let Some(fp) = fp.filter(|s| !s.is_empty()) {
             d = d.join(format!("p{fp}"));
         }
-        if !crate::fsutil::may_follow(&d) {
+        if !crate::fsutil::may_use_output(&d) {
             return Err(refused_cache(&d));
         }
         fs::create_dir_all(&d).map_err(crate::Error::from)?;
@@ -499,7 +500,7 @@ impl ExtractionCache {
         let base = self.base(location).ok()?.join("cache").join("syntax");
         let d = base.join(self.ast_version());
         // Not a folder through a link to another machine (see `base`).
-        if !crate::fsutil::may_follow(&d) {
+        if !crate::fsutil::may_use_output(&d) {
             return None;
         }
         self.cleanup_stale(&base, &d);
@@ -1729,8 +1730,11 @@ mod tests {
 
         let linked_out = root.join("linked-out");
         fs::create_dir_all(&linked_out).unwrap();
-        std::os::unix::fs::symlink(format!("/{}", elsewhere.display()), linked_out.join("cache"))
-            .unwrap();
+        std::os::unix::fs::symlink(
+            format!("/{}", elsewhere.display()),
+            linked_out.join("cache"),
+        )
+        .unwrap();
         let linked_cache = ExtractionCache {
             output: "linked-out".into(),
             ..Default::default()

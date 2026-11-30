@@ -381,6 +381,40 @@ pub fn chosen_folder_leads_away(folder: &Path) -> bool {
     resolve_inner(&absolute, &mut HashSet::new(), share.as_deref())
         .is_err_and(|error| is_refusal(&error))
 }
+thread_local! {
+    static OUTPUT_FOLDERS: RefCell<(u64, std::collections::HashMap<PathBuf, bool>)> =
+        RefCell::new((0, std::collections::HashMap::new()));
+}
+/// Whether an output or cache folder may be used: it does not lead to
+/// another machine through a link on the way
+/// ([`chosen_folder_leads_away`]), so a folder the user configured on a
+/// share stays usable during a scan while one a repository shipped as a
+/// link elsewhere does not. Remembered per thread until a scan begins or
+/// ends or [`forget_link_checks`] runs.
+pub fn may_use_output(folder: &Path) -> bool {
+    let folder = crate::detect_ignore::absolute_lexical(folder);
+    let generation = SCAN_GENERATION.load(Ordering::Relaxed);
+    let cached = OUTPUT_FOLDERS.with(|known| {
+        let known = known.borrow();
+        if known.0 == generation {
+            known.1.get(&folder).copied()
+        } else {
+            None
+        }
+    });
+    if let Some(usable) = cached {
+        return usable;
+    }
+    let usable = !chosen_folder_leads_away(&folder);
+    OUTPUT_FOLDERS.with(|known| {
+        let mut known = known.borrow_mut();
+        if known.0 != generation || known.1.len() > 10_000 {
+            *known = (generation, std::collections::HashMap::new());
+        }
+        known.1.insert(folder, usable);
+    });
+    usable
+}
 /// The most entries [`output_leads_away`] lists in an output folder.
 pub const OUTPUT_ENTRIES_CHECKED: usize = 1_000_000;
 
@@ -593,7 +627,8 @@ fn resolve_components(
                                 result.pop();
                             }
                             part => {
-                                result = follow_part(result, std::ffi::OsStr::new(part), active, share)?;
+                                result =
+                                    follow_part(result, std::ffi::OsStr::new(part), active, share)?;
                             }
                         }
                     }
@@ -962,14 +997,17 @@ mod resolve_tests {
             std::fs::create_dir(root.join("x")).unwrap();
             let link = root.join("link");
             // Creating a link needs Developer Mode or the privilege.
-            if std::os::windows::fs::symlink_dir(r"\\graphicle-test.invalid\share", &link).is_ok()
-            {
+            if std::os::windows::fs::symlink_dir(r"\\graphicle-test.invalid\share", &link).is_ok() {
                 let verbatim = format!(r"\\?\{}\x/..\link\f", root.display());
                 let error = resolve_missing(Path::new(&verbatim)).unwrap_err();
                 assert!(is_refusal(&error), "{error}");
                 let dotted = format!(r"\\?\{}\link.\f", root.display());
                 let kept = resolve_missing(Path::new(&dotted)).unwrap();
-                assert!(kept.to_string_lossy().starts_with(r"\\?\"), "{}", kept.display());
+                assert!(
+                    kept.to_string_lossy().starts_with(r"\\?\"),
+                    "{}",
+                    kept.display()
+                );
             }
         }
     }
@@ -1007,6 +1045,15 @@ mod resolve_tests {
             std::os::unix::fs::symlink(format!("/{}", root.join("x").display()), &linked_out)
                 .unwrap();
             assert!(output_leads_away(&linked_out));
+            assert!(!may_use_output(&linked_out));
+            assert!(!may_use_output(&out.join("cache")));
+            assert!(may_use_output(&out));
+            // A folder the user configured on a share stays usable during a
+            // scan of a local folder; a reader's check would refuse it.
+            let _scan = begin_scan(&root.join("repo"));
+            let share_spelled = PathBuf::from(format!("/{}", out.display()));
+            assert!(may_use_output(&share_spelled));
+            assert!(!may_follow(&share_spelled));
         }
     }
 
