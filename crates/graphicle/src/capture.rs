@@ -872,7 +872,7 @@ pub fn turn_id(client: Client, session: &str, turn: usize) -> String {
 }
 
 /// JSONL-import documents for every completed turn. The working folder,
-/// branch and touched paths go through [`clean`] like the turn's text, and
+/// branch, touched paths and tool names go through [`clean`] like the turn's text, and
 /// count in its policy.
 pub fn documents(client: Client, session: &Session) -> Vec<Value> {
     session
@@ -886,6 +886,11 @@ pub fn documents(client: Client, session: &Session) -> Vec<Value> {
                 .files
                 .iter()
                 .map(|f| clean(f, &mut applied))
+                .collect();
+            let tools: Vec<String> = turn
+                .tools
+                .iter()
+                .map(|t| clean(t, &mut applied))
                 .collect();
             let short: String = session.session_id.chars().take(8).collect();
             let mut prompt: String = turn.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -908,7 +913,7 @@ pub fn documents(client: Client, session: &Session) -> Vec<Value> {
                     "cwd": cwd,
                     "git_branch": branch,
                     "files_touched": files,
-                    "tools": turn.tools,
+                    "tools": tools,
                     "exit_codes": turn.exit_codes,
                     "capture_policy": capture_policy(&applied),
                 },

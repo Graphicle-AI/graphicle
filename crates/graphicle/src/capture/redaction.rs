@@ -97,6 +97,11 @@ static PRESIGNED: LazyLock<Regex> = LazyLock::new(|| {
         r##"(?i:(?:^|[?&;\s"'])(?:AWSAccessKeyId|Signature|X-Amz-Credential|X-Amz-Signature"##,
         r##"|X-Amz-Security-Token|X-Goog-Credential|X-Goog-Signature)=(?P<v>[^&\s'"#<>\\]+))"##,
         r##"|[?&;]sig=(?P<q>[^&\s'"#<>\\]+)"##,
+        // The same parameters inside a percent-encoded URL (a presigned URL
+        // passed as a query value): the value runs to the next `%26` (`&`).
+        r##"|(?i:%(?:26|3F)(?:AWSAccessKeyId|Signature|X-Amz-Credential|X-Amz-Signature"##,
+        r##"|X-Amz-Security-Token|X-Goog-Credential|X-Goog-Signature|sig)%3D"##,
+        r##"(?P<s>(?:[A-Za-z0-9._~+-]|%(?:[013-9A-F][0-9A-F]|2[0-57-9A-F]))+))"##,
     ))
     .unwrap()
 });
@@ -582,6 +587,10 @@ mod tests {
         assert_eq!(
             out,
             "https://h/k?X-Amz-Credential=[credential redacted]&X-Amz-Signature=[credential redacted]&a=b"
+        );
+        assert_eq!(
+            masked("https://h/r?next=https%3A%2F%2Fb%2Fk%3FX-Amz-Credential%3DASIA0FAKE%252F1%26X-Amz-Signature%3Dabc123def%26a%3Db"),
+            "https://h/r?next=https%3A%2F%2Fb%2Fk%3FX-Amz-Credential%3D[credential redacted]%26X-Amz-Signature%3D[credential redacted]%26a%3Db"
         );
         assert_eq!(count, 2);
     }

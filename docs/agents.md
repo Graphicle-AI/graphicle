@@ -397,8 +397,11 @@ connect muse --hooks` ([Muse Code](muse-code.md#session-memory)).
 - At the start of a session, the agent receives the titles of your reviewed
   memories and the latest turns, at most 8,000 characters. Reviewed memories
   are decisions, procedures and notes that a person approved in the app.
-- Text inside `<private>…</private>` is dropped, and credentials are
-  redacted, before anything is stored. No model is called.
+- Text inside `<private>…</private>` is dropped, and credentials that match
+  known shapes (keys, tokens, URL credentials, presigned-URL signatures,
+  long base64 runs) are masked, before anything is stored. This is best
+  effort, not a guarantee: keep secrets inside `<private>` when it matters.
+  No model is called.
 - `graphicle sessions forget --client claude-code --session-id ID` forgets one
   session and returns a receipt.
 
