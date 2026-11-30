@@ -321,6 +321,16 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
         return Err("must specify a path to scan or a --postgres DSN".into());
     }
     let target = state::resolve(&expand(a.positional(0).unwrap_or(".")));
+    // Resolving keeps a link to another machine as spelled; looking at the
+    // folder through it would connect there (GHSA-g6c9-j4vm-mwq4). A folder
+    // the user chose on a share is still used.
+    if crate::fsutil::chosen_folder_leads_away(&target) {
+        return Err(format!(
+            "{} leads to another machine through a symbolic link; it is not scanned",
+            target.display()
+        )
+        .into());
+    }
     if !target.exists() {
         return Err(format!("path not found: {}", target.display()).into());
     }
@@ -705,6 +715,11 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
         } else {
             match state::read_graph(&graph_path) {
                 Ok(stored) => {
+                    // The saved graph can come with the repository: its
+                    // paths are resolved as a scan of the folder resolves
+                    // them, so one on another machine is compared as
+                    // spelled, never looked at (GHSA-g6c9-j4vm-mwq4).
+                    let _scan = crate::fsutil::begin_scan(&target);
                     let saved = stored["nodes"]
                         .as_array()
                         .into_iter()

@@ -134,8 +134,12 @@ pub fn grammar_fingerprint() -> &'static str {
 pub fn target_file_present(target: &str, root: &Path) -> bool {
     // A stamp naming another machine, or a link to one, is never checked
     // (GHSA-g6c9-j4vm-mwq4).
+    // Off the project's own share, too, outside a scan (as
+    // [`ExtractionCache::parse_located`] checks the stamps it reads).
     let path = root.join(target);
-    crate::fsutil::may_follow(&path) && path.is_file()
+    !crate::fsutil::leaves_share(crate::fsutil::share_home(root).as_deref(), &path)
+        && crate::fsutil::may_follow(&path)
+        && path.is_file()
 }
 /// The path a `target_file` stamp names (relative ones under `root`).
 pub fn target_file_path(target: &str, root: &Path) -> std::path::PathBuf {
@@ -1286,6 +1290,11 @@ impl ExtractionCache {
     fn cache_entries(&self, root: &Path, kinds: &[&str], flat: bool) -> Result<Vec<PathBuf>> {
         let base = self.base(root)?.join("cache");
         let mut entries = vec![];
+        // A cache folder a repository shipped as a link: the folders below
+        // it would be listed (and cleared) where the link leads.
+        if !real_folder(&base) {
+            return Ok(entries);
+        }
         if flat {
             json_files(&base, false, &mut entries)
         }
@@ -2085,5 +2094,34 @@ mod tests {
         let warned = cache.warnings.len();
         cache.ensure_index(b.path(), None).unwrap();
         assert_eq!(cache.warnings.len(), warned);
+    }
+
+    /// 0.1.21 review (r6): when the cache folder itself is a link a
+    /// repository shipped, clearing the cache lists nothing below it (the
+    /// folders under the link would otherwise be cleared where it leads).
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_cache_folder_is_not_cleared_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        let root = base.join("repo");
+        fs::create_dir_all(root.join("out")).unwrap();
+        let elsewhere = base.join("elsewhere");
+        for kind in ["ast", "semantic", "semantic-deep"] {
+            fs::create_dir_all(elsewhere.join(kind)).unwrap();
+            fs::write(elsewhere.join(kind).join("keep.json"), "{}").unwrap();
+        }
+        fs::write(elsewhere.join("keep.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("out/cache")).unwrap();
+        let cache = ExtractionCache {
+            output: "out".into(),
+            ..Default::default()
+        };
+        assert!(cache.cached_files(&root).unwrap().is_empty());
+        cache.clear(&root).unwrap();
+        for kind in ["ast", "semantic", "semantic-deep"] {
+            assert!(elsewhere.join(kind).join("keep.json").exists(), "{kind}");
+        }
+        assert!(elsewhere.join("keep.json").exists());
     }
 }
