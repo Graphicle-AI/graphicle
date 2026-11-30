@@ -40,6 +40,10 @@ pub fn member_manifest_paths(root: &Path, data: &toml::Value) -> Result<Vec<Path
     else {
         return Ok(paths);
     };
+    let mut seen = paths
+        .iter()
+        .cloned()
+        .collect::<std::collections::HashSet<_>>();
     for pattern in members.iter().filter_map(toml::Value::as_str) {
         // A pattern with a root or a drive (`/x`, and on Windows `\x` or
         // `C:x`) is not relative, as pathlib's glob says: on Windows `\x`
@@ -61,7 +65,8 @@ pub fn member_manifest_paths(root: &Path, data: &toml::Value) -> Result<Vec<Path
         matches.sort();
         for member in matches {
             let manifest = member.join("Cargo.toml");
-            if local_file(&manifest) && !paths.contains(&manifest) {
+            if !seen.contains(&manifest) && local_file(&manifest) {
+                seen.insert(manifest.clone());
                 paths.push(manifest);
             }
         }
@@ -98,54 +103,74 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     }) {
         return Ok(Vec::new());
     }
-    let mut current = vec![root.to_path_buf()];
+    let too_many = || -> crate::Error {
+        format!(
+            "ValueError: workspace member pattern {pattern:?} lists more than {MAX_FOLDERS_LISTED} folders"
+        )
+        .into()
+    };
+    // Each path is carried with the real folder it names (`None` when it
+    // could not be resolved), so an entry below it is resolved from there
+    // rather than from the workspace root again, and a real folder's
+    // entries are read once for the whole pattern however many paths name
+    // it (`*/*/*` beside `a -> .` names the root 2^parts times).
+    let start = crate::fsutil::resolve_missing(root).ok();
+    let mut current: Vec<(PathBuf, Option<PathBuf>)> = vec![(root.to_path_buf(), start)];
     // Folders listed for the whole pattern, by `*` parts as well as `**`:
     // `*/*/*/...` beside `a -> .` and `b -> .` would otherwise list 2^parts.
-    let mut listed = 0usize;
-    let mut list = |folder: &Path| -> Result<Option<std::fs::ReadDir>> {
-        listed += 1;
-        if listed > MAX_FOLDERS_LISTED {
-            return Err(format!(
-                "ValueError: workspace member pattern {pattern:?} lists more than {MAX_FOLDERS_LISTED} folders"
-            )
-            .into());
+    // Every listing counts, read from the folder or remembered.
+    let listed = std::cell::Cell::new(0usize);
+    let mut listings: std::collections::HashMap<PathBuf, Option<Listing>> =
+        std::collections::HashMap::new();
+    let mut list = |folder: &Path, real: Option<&Path>| -> Result<Option<Listing>> {
+        listed.set(listed.get() + 1);
+        if listed.get() > MAX_FOLDERS_LISTED {
+            return Err(too_many());
         }
-        Ok(std::fs::read_dir(folder).ok())
+        let Some(real) = real else {
+            return Ok(read_listing(folder, None));
+        };
+        Ok(listings
+            .entry(real.to_path_buf())
+            .or_insert_with(|| read_listing(folder, Some(real)))
+            .clone())
     };
     for (index, part) in parts.iter().enumerate() {
         let last = index + 1 == parts.len();
-        current.sort();
-        current.dedup();
+        current.sort_by(|a, b| a.0.cmp(&b.0));
+        current.dedup_by(|a, b| a.0 == b.0);
         if current.len() > MAX_FOLDERS_LISTED {
-            return Err(format!(
-                "ValueError: workspace member pattern {pattern:?} lists more than {MAX_FOLDERS_LISTED} folders"
-            )
-            .into());
+            return Err(too_many());
+        }
+        let wildcard = part.contains(['*', '?', '[']);
+        // A wildcard part other than `**` lists each folder once: a part
+        // that cannot stay within the bound fails before listing any.
+        if wildcard && *part != "**" && listed.get() + current.len() > MAX_FOLDERS_LISTED {
+            return Err(too_many());
         }
         let mut next = Vec::new();
-        let wildcard = part.contains(['*', '?', '[']);
         let matcher = if wildcard {
             Some(glob::Pattern::new(part).map_err(|error| format!("ValueError: {error}"))?)
         } else {
             None
         };
-        for base in &current {
-            let mut candidates = Vec::new();
+        for (base, base_real) in &current {
+            let mut candidates: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
             if *part == "**" {
-                candidates.push(base.clone());
+                candidates.push((base.clone(), base_real.clone()));
                 // Local links are followed, as glob follows them, but each
                 // real folder is entered once and the walk is bounded in
                 // depth and in folders listed: `a -> .` beside `b -> .`
                 // would otherwise list 2^depth folders.
                 let mut entered = std::collections::HashSet::new();
-                if let Ok(real) = crate::fsutil::resolve_missing(base) {
-                    entered.insert(real);
+                if let Some(real) = base_real {
+                    entered.insert(real.clone());
                 }
                 // The real folders are walked before any link is entered,
                 // so a link to a folder (an alias beside it, or one deep in
                 // the tree) never takes the folder's own path from it; each
                 // link's folders are walked before the next link's.
-                let mut folders = vec![(base.clone(), 0usize)];
+                let mut folders = vec![(base.clone(), base_real.clone(), 0usize)];
                 let mut links = std::collections::VecDeque::new();
                 loop {
                     let popped = folders.pop().or_else(|| {
@@ -153,75 +178,158 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
                         // to a folder not walked yet is entered.
                         std::iter::from_fn(|| links.pop_front()).find_map(
                             |(path, real, depth): (PathBuf, PathBuf, usize)| {
-                                entered.insert(real).then_some((path, depth))
+                                entered
+                                    .insert(real.clone())
+                                    .then_some((path, Some(real), depth))
                             },
                         )
                     });
-                    let Some((folder, depth)) = popped else {
+                    let Some((folder, real, depth)) = popped else {
                         break;
                     };
-                    let Some(entries) = list(&folder)? else {
-                        continue;
-                    };
+                    // Nothing below this depth is matched: not listed.
                     if depth >= 32 {
                         continue;
                     }
-                    let mut entries = entries.flatten().collect::<Vec<_>>();
-                    entries.sort_by_key(std::fs::DirEntry::file_name);
-                    for entry in entries {
-                        if crate::fsutil::entry_points_remote(&entry) {
+                    let Some(entries) = list(&folder, real.as_deref())? else {
+                        continue;
+                    };
+                    for entry in entries.iter() {
+                        let path = folder.join(&entry.name);
+                        let (real, link) = match &entry.child {
+                            Child::Remote => continue,
+                            Child::Real { real, link } => (real.clone(), *link),
+                            // Not resolved: a match when it is a folder, not
+                            // walked.
+                            Child::Unresolved => {
+                                if path.is_dir() {
+                                    candidates.push((path, None));
+                                }
+                                continue;
+                            }
+                        };
+                        if !entry.is_dir {
                             continue;
                         }
-                        let path = entry.path();
-                        let (is_dir, is_link) = match entry.file_type() {
-                            Ok(kind) if !kind.is_symlink() => (kind.is_dir(), false),
-                            _ => (path.is_dir(), true),
-                        };
-                        if !is_dir {
-                            continue;
-                        }
-                        candidates.push(path.clone());
-                        let Ok(real) = crate::fsutil::resolve_missing(&path) else {
-                            continue;
-                        };
-                        if is_link {
+                        candidates.push((path.clone(), Some(real.clone())));
+                        if link {
                             links.push_back((path, real, depth + 1));
-                        } else if entered.insert(real) {
-                            folders.push((path, depth + 1));
+                        } else if entered.insert(real.clone()) {
+                            folders.push((path, Some(real), depth + 1));
                         }
                     }
                 }
             } else if let Some(matcher) = &matcher {
-                let Some(entries) = list(base)? else {
+                let Some(entries) = list(base, base_real.as_deref())? else {
                     continue;
                 };
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    if crate::fsutil::entry_points_remote(&entry)
-                        || !matcher.matches_with(&name.to_string_lossy(), options)
-                    {
+                for entry in entries.iter() {
+                    if !matcher.matches_with(&entry.name.to_string_lossy(), options) {
                         continue;
                     }
-                    candidates.push(entry.path());
+                    let real = match &entry.child {
+                        Child::Remote => continue,
+                        Child::Real { real, .. } => Some(real.clone()),
+                        Child::Unresolved => None,
+                    };
+                    candidates.push((base.join(&entry.name), real));
                 }
             } else {
                 let path = base.join(part);
-                if !crate::fsutil::link_points_remote(&path) {
-                    candidates.push(path);
+                let resolved = match base_real {
+                    Some(real) => crate::fsutil::resolve_missing_from(real, Path::new(part)),
+                    None => crate::fsutil::resolve_missing(&path),
+                };
+                match resolved {
+                    Err(error) if crate::fsutil::is_refusal(&error) => {}
+                    resolved => candidates.push((path, resolved.ok())),
                 }
             }
-            for path in candidates {
-                if last || path.is_dir() {
-                    if last && !path.exists() {
+            for (path, real) in candidates {
+                let target = real.as_deref().unwrap_or(&path);
+                if last || target.is_dir() {
+                    if last && !target.exists() {
                         continue;
                     }
-                    next.push(path);
+                    next.push((path, real));
+                    if next.len() > MAX_FOLDERS_LISTED {
+                        return Err(too_many());
+                    }
                 }
             }
         }
         current = next;
     }
-    Ok(current)
+    Ok(current.into_iter().map(|(path, _)| path).collect())
+}
+
+/// A folder's entries as [`read_listing`] judged them.
+type Listing = std::rc::Rc<[Listed]>;
+
+/// One entry of a folder [`expand_member_pattern`] lists.
+struct Listed {
+    name: std::ffi::OsString,
+    /// Whether it is a folder (through a link, the folder the link names).
+    is_dir: bool,
+    child: Child,
+}
+
+/// Where a listed entry leads.
+enum Child {
+    /// Through a link to another machine (GHSA-g6c9-j4vm-mwq4): skipped.
+    Remote,
+    /// The real path it names, and whether the entry itself is a link.
+    Real { real: PathBuf, link: bool },
+    /// A link that could not be resolved (a loop, say).
+    Unresolved,
+}
+
+/// The entries of `folder`, sorted by name, each judged once: a link is
+/// resolved from `real`, the real folder `folder` names (or, without one,
+/// from `folder` itself), and one to another machine is marked, never
+/// followed. `None` when the folder cannot be read.
+fn read_listing(folder: &Path, real: Option<&Path>) -> Option<Listing> {
+    let entries = std::fs::read_dir(real.unwrap_or(folder)).ok()?;
+    let mut entries = entries.flatten().collect::<Vec<_>>();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    Some(
+        entries
+            .into_iter()
+            .map(|entry| {
+                let name = entry.file_name();
+                let plain = entry.file_type().ok().filter(|kind| !kind.is_symlink());
+                if let Some(kind) = plain {
+                    let real = real.map_or_else(|| entry.path(), |real| real.join(&name));
+                    return Listed {
+                        name,
+                        is_dir: kind.is_dir(),
+                        child: Child::Real { real, link: false },
+                    };
+                }
+                let resolved = match real {
+                    Some(real) => crate::fsutil::resolve_missing_from(real, Path::new(&name)),
+                    None => crate::fsutil::resolve_missing(&folder.join(&name)),
+                };
+                match resolved {
+                    Err(error) if crate::fsutil::is_refusal(&error) => Listed {
+                        name,
+                        is_dir: false,
+                        child: Child::Remote,
+                    },
+                    Err(_) => Listed {
+                        name,
+                        is_dir: false,
+                        child: Child::Unresolved,
+                    },
+                    Ok(real) => Listed {
+                        name,
+                        is_dir: real.is_dir(),
+                        child: Child::Real { real, link: true },
+                    },
+                }
+            })
+            .collect(),
+    )
 }
 
 /// The most folders one workspace member pattern lists (and the most paths
