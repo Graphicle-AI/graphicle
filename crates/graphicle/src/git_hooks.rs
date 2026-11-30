@@ -104,12 +104,22 @@ fn plain_canonical(path: &Path) -> bool {
                 .is_some_and(|parent| parent.canonical().is_ok_and(|real| real == parent)))
 }
 
+/// The top of the work tree that git printed (`printed`) for `folder`,
+/// resolved; `None` when it leads to another machine than the share
+/// `folder` is on ([`leads_away`]): git is then not run there, and the
+/// paths git prints for it are not judged against that other share
+/// (GHSA-g6c9-j4vm-mwq4).
+fn top_level(folder: &Path, printed: &str) -> Option<PathBuf> {
+    let root = resolved(folder, printed);
+    (!leads_away(folder, &root)).then_some(root)
+}
+
 /// The repository containing `folder` (`None` outside one, or without
 /// `git`), and the hooks folder setup may write: the one Git runs
 /// (`git rev-parse --git-path hooks`, which follows `core.hooksPath`) when
 /// it lies in the repository's Git folder.
 pub fn repository(folder: &Path) -> Option<Repository> {
-    let root = resolved(folder, &git(folder, &["rev-parse", "--show-toplevel"])?);
+    let root = top_level(folder, &git(folder, &["rev-parse", "--show-toplevel"])?)?;
     let common = git(&root, &["rev-parse", "--git-common-dir"]).map(|dir| resolved(&root, &dir));
     let hooks = match git(&root, &["rev-parse", "--git-path", "hooks"]) {
         None => Err("git did not report the hooks folder".to_string()),
@@ -542,6 +552,41 @@ mod tests {
         let local = Path::new("/graphicle-test-local/repo");
         assert!(leads_away(local, &repo.join(".git/hooks")));
         assert!(!leads_away(local, &local.join(".git/hooks")));
+    }
+
+    /// 0.1.21 review (s2): a work-tree top that git prints on another
+    /// machine than the folder's share (or, for a local folder, on any) is
+    /// not taken: `repository` neither runs git there nor judges the hooks
+    /// folder against that other share. On Unix `//x` is the local `/x`.
+    #[cfg(unix)]
+    #[test]
+    fn a_top_level_on_another_machine_is_not_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonical().unwrap();
+        let local = base.join("repo");
+        std::fs::create_dir_all(&local).unwrap();
+        for away in [
+            "//elsewhere.invalid/share/wt",
+            "//graphicle-test.invalid/other/wt",
+        ] {
+            assert_eq!(top_level(&local, away), None, "{away}");
+        }
+        assert_eq!(top_level(&local, &local.to_string_lossy()), Some(local.clone()));
+        // A link in the folder to another machine.
+        std::os::unix::fs::symlink(format!("/{}", base.display()), local.join("wt")).unwrap();
+        assert_eq!(top_level(&local, "wt"), None);
+        // From a repository on a share: the same share is kept, another is not.
+        let share = Path::new("//graphicle-test.invalid/share");
+        let _scan = graphicle::extractors::markdown::enter_scan_root(Some(share));
+        let repo = share.join("repo");
+        assert!(top_level(&repo, "//graphicle-test.invalid/share/repo").is_some());
+        for away in [
+            "//graphicle-test.invalid/other/repo",
+            "//elsewhere.invalid/share/repo",
+            "//graphicle-test.invalid/share/../other/repo",
+        ] {
+            assert_eq!(top_level(&repo, away), None, "{away}");
+        }
     }
 
     fn sample() -> String {
