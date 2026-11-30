@@ -802,7 +802,10 @@ fn untracked_repos_are_local(folder: &Path, staged: &[Staged]) -> bool {
             return false;
         };
         let mut next = Vec::new();
-        for relative in untracked.iter().filter(|relative| !ignored.contains(*relative)) {
+        for relative in untracked
+            .iter()
+            .filter(|relative| !ignored.contains(*relative))
+        {
             let Some(children) = folders_in(relative) else {
                 return false;
             };
@@ -1154,13 +1157,15 @@ fn run_bounded(
         receive.recv_timeout(timeout).ok()?.ok()
     });
     // Its output has ended: the child is about to exit, or has.
-    let status = output.as_ref().and_then(|_| loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(2));
+    let status = output.as_ref().and_then(|_| {
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                _ => break None,
             }
-            _ => break None,
         }
     });
     match (status, output) {
@@ -2122,7 +2127,10 @@ mod tests {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
             .arg("-C")
             .arg(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
@@ -2215,6 +2223,51 @@ mod tests {
         let staged = staged_entries(&repo).unwrap();
         assert!(!submodules_are_local(&repo, &staged));
         assert!(git_state(&repo, store.path()).is_none());
+    }
+
+    /// The submodule-link check with a Windows junction: a gitlink path
+    /// that is a junction to a folder under a `.git` that leads away stops
+    /// the check.
+    #[cfg(windows)]
+    #[test]
+    fn a_submodule_junction_is_checked_where_it_leads() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = graphicle::path_guard::resolve_missing(dir.path()).unwrap();
+        let repo = tmp.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        if !test_git(&repo, &["init", "-q"]) {
+            return;
+        }
+        let elsewhere = tmp.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("leaf")).unwrap();
+        std::fs::write(
+            elsewhere.join(".git"),
+            "gitdir: \\\\graphicle-test.invalid\\share\\g\n",
+        )
+        .unwrap();
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        assert!(test_git(
+            &repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{oid},sub")
+            ]
+        ));
+        let made = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(repo.join("sub"))
+            .arg(elsewhere.join("leaf"))
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !made {
+            return;
+        }
+        let staged = staged_entries(&repo).unwrap();
+        assert!(!submodules_are_local(&repo, &staged));
     }
 
     /// A command that runs past its time is killed and waited for, on every

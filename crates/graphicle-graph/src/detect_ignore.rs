@@ -407,12 +407,13 @@ impl GitPlace {
             // A submodule's or a linked worktree's own git folder is read
             // through that checkout's `.git`, and checked there.
             (GitPlace::Top, Some("modules" | "worktrees")) => GitPlace::Unlisted,
-            (GitPlace::Top, Some("lfs")) => GitPlace::Lfs,
+            (GitPlace::Top, Some("lfs" | "annex")) => GitPlace::Lfs,
             (GitPlace::Lfs, Some("objects")) => GitPlace::LfsObjects,
             (GitPlace::LfsObjects, _) => GitPlace::LfsFanOut,
-            // Git LFS's object files (`lfs/objects/ab/cd/<hash>`) are not
-            // listed: git never opens them, and a large store would cost
-            // more than the rest of the walk.
+            // Git LFS's and git-annex's object stores
+            // (`lfs/objects/ab/cd/<hash>`, `annex/objects/xx/yy/...`) are
+            // listed two levels down only: git never opens them, and a large
+            // store would cost more than the rest of the walk.
             (GitPlace::LfsFanOut | GitPlace::Unlisted, _) => GitPlace::Unlisted,
             _ => GitPlace::Other,
         }
@@ -2268,7 +2269,9 @@ mod tests {
         fs::remove_file(root.join(".gitignore")).unwrap();
         symlink(tmp.join("rules"), root.join(".gitignore")).unwrap();
         assert_eq!(
-            load_dir_own_ignore(&root, true, &mut warnings).unwrap().len(),
+            load_dir_own_ignore(&root, true, &mut warnings)
+                .unwrap()
+                .len(),
             1
         );
     }

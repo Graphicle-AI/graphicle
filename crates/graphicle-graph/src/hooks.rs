@@ -742,14 +742,17 @@ mod tests {
         std::fs::write(&target, mine).unwrap();
         let dir = base.join("hooks");
         std::fs::create_dir_all(&dir).unwrap();
-        std::os::unix::fs::symlink(
-            format!("/{}", target.display()),
-            dir.join("post-commit"),
+        std::os::unix::fs::symlink(format!("/{}", target.display()), dir.join("post-commit"))
+            .unwrap();
+        let (start, end) = ("# graphicle-hook-start", "# graphicle-hook-end");
+        let message = install_hook(
+            &dir,
+            "post-commit",
+            &format!("{start}\nx\n{end}\n"),
+            start,
+            end,
         )
         .unwrap();
-        let (start, end) = ("# graphicle-hook-start", "# graphicle-hook-end");
-        let message =
-            install_hook(&dir, "post-commit", &format!("{start}\nx\n{end}\n"), start, end).unwrap();
         assert!(message.starts_with("left alone"), "{message}");
         let message = uninstall_hook(&dir, "post-commit", start, end).unwrap();
         assert!(message.starts_with("left alone"), "{message}");
