@@ -598,6 +598,9 @@ fn run_migrations(db: &Connection) -> Result<()> {
     // keep every table, so an edition without an extension ignores its
     // tables.
     crate::extension::installed().migrate(db)?;
+    // Captured session turns stored by an earlier build get the current
+    // credential redaction, once.
+    crate::capture::redact_stored(db)?;
     Ok(())
 }
 
@@ -1484,7 +1487,8 @@ fn schema_digest() -> String {
 /// Whether opening the store has nothing to migrate: it records this
 /// program's schema digest, still has the tables it had then, and no data
 /// migration has work to do (documents' links to relink after a rules
-/// change, projects of earlier `graphicle pr` runs to mark). Otherwise
+/// change, projects of earlier `graphicle pr` runs to mark, captured turns
+/// to redact again). Otherwise
 /// [`migrate_pool`] runs every migration, as each open did with SQLite.
 fn schema_current(db: &Connection, digest: &str) -> Result<bool> {
     if !table_exists(db, "store_schema")? {
@@ -1504,7 +1508,8 @@ fn schema_current(db: &Connection, digest: &str) -> Result<bool> {
         return Ok(false);
     }
     Ok(!crate::doc_links::relink_pending(db)?
-        && !crate::graph_projection::legacy_pr_projects_pending(db)?)
+        && !crate::graph_projection::legacy_pr_projects_pending(db)?
+        && !crate::capture::redaction_pending(db)?)
 }
 
 /// The principal `hash` authenticates in `workspace`, whatever its role

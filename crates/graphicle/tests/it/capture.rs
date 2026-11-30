@@ -1929,3 +1929,440 @@ fn hooks_exit_zero_promptly_while_another_process_locks_the_store() {
     }
     lock.execute_batch("ROLLBACK").unwrap();
 }
+
+/// A fake JWT: a header, a payload and a signature, assembled at run time.
+fn fake_jwt(payload: &str, signature: &str) -> String {
+    ["eyJ", "hbGciOiJSUzI1NiJ9", ".", payload, ".", signature].concat()
+}
+
+/// Fake credentials in every shape the session-capture redaction must cover,
+/// with a few more (a token alone as URL userinfo, `ghr_`, a wrapped base64
+/// block, a JWT with an empty payload): `(line placed in the transcript,
+/// values that must never be stored)`. Every value is assembled at run time
+/// from parts, so no complete credential-shaped string is in the source.
+fn fake_credentials() -> Vec<(String, Vec<String>)> {
+    let j = |parts: &[&str]| parts.concat();
+    let jwt = fake_jwt("eyJpc3MiOiI5ODc2NSJ9", "Zm9vYmFyYmF6cXV4LXNpZ25hdHVyZQ");
+    let installation = j(&["ghs_", "4417229", "_", &jwt]);
+    let jwt2 = fake_jwt("eyJpc3MiOiI1NTMyMSJ9", "cXV1eGJhemJhcmZvby1zaWduZWQ");
+    let installation2 = j(&["ghs_", "9921334", "_", &jwt2]);
+    let pass_url = j(&["Kq7Zr2", "Wm9Lp4"]);
+    let pass_pg = j(&["Pg5Xc8", "Vb1Nm6"]);
+    let bare_token = j(&["Tq8Vw3", "Mz6Rk1Np5Hx2"]);
+    let key_v2 = j(&["AS", "IA", "Q7X2M9K4V8R3T6P1"]);
+    let signature_v2 = j(&["vJ3kQ9", "%2BzLm4Wp7%3D"]);
+    let key_v4 = j(&["AS", "IA", "R5T8Y1U4I7O0P3A6"]);
+    let signature_v4 = j(&[
+        "9f8e7d6c5b4a3928",
+        "1706f5e4d3c2b1a0",
+        "aa11bb22cc33dd44",
+        "ee55ff6607718829",
+    ]);
+    let session_token = j(&["IQoJb3JpZ2lu", "X2VjEPT%2F%2FwEaCXVz", "LWVhc3QtMSJHMEUCIQ"]);
+    let base64 = j(&[
+        "QVBQX0tFWT1",
+        "ZmFrZS1rZXktOTg3",
+        "NjU0MzIxCkRCX1BBU1M9",
+        "ZmFrZS1wYXNzLTEyMzQ1",
+        "Njc4OQpTRVNTSU9OPWZha2U",
+        "tc2Vzc2lvbi1hYmNkZWY=",
+    ]);
+    let wrapped_first = j(&[
+        "U0VDUkVUX1ZBTFVFPWZh",
+        "a2UtdmFsdWUtNzc4ODk5",
+        "MDAxMTIyMzM0NDU1NjY3",
+        "ODg5OTAwMTEy",
+    ]);
+    let wrapped_last = j(&["Nzg4OTlhYmNk", "ZWZnaA=="]);
+    let suffixed = [
+        ("AWS_SECRET_ACCESS_KEY", j(&["wJalrX", "Utn9FEMI7K", "Md3ENG5bPx"])),
+        ("MINIO_ACCESS_KEY", j(&["Mi9Ni4", "Oa7Cc2Ee"])),
+        ("SUPABASE_SERVICE_KEY", j(&["Sv3Kx8", "Rq5Lw1Zt"])),
+        (
+            "SUPABASE_ANON_KEY",
+            fake_jwt("eyJyb2xlIjoiYW5vbjEifQ", "YW5vbmtleXNpZ25hdHVyZTk"),
+        ),
+        ("APP_PRIVATE_KEY", j(&["5f4e3d2c1b0a", "99887766554433"])),
+        ("DB_PASSWD", j(&["Pw7Dq2", "Xs9Lk4"])),
+        ("GCP_CREDENTIAL", j(&["Cr3Ed6", "Nt9Ia1L"])),
+    ];
+    let dsn_key = j(&["8a7b6c5d4e3f", "2a1b0c9d8e7f6a5b"]);
+    let yaml_password = j(&["Ym4L#q8", "!Zx2Vb6"]);
+    let voyage = j(&["pa-", "Xk9Lm2Qr7Vt4Wz8", "Np3Hs6Jd1Fb5Gc0Ty"]);
+    let resend = j(&["re_", "Ab3De6Gh_", "Jk9Mn2Pq5St8Vw1Yz4Bc7Ef0"]);
+    let supabase = j(&["sb_secret_", "Qw8Er5Ty2Ui9", "Op6As3Df0Gh"]);
+    let refresh = j(&["ghr_", "1B2c3D4e5F6g7H8i9J0k", "LmNoPqRsTuVwXyZ"]);
+    let tiny = fake_jwt("e30", "c2lnbmF0dXJlMTIzNDU2");
+    let keyed = [
+        ("OPENAI_API_KEY", j(&["Kz8Pq3", "Wm6Rt1Vn4Xb7"])),
+        ("DB_PASSWORD", j(&["Hd5Fg8", "Jk2Lq9"])),
+        ("JWT_SECRET", j(&["Js7Ec4", "Rt1Ky8"])),
+        ("SLACK_TOKEN", j(&["Tk6Sl3", "Ac9Kz2"])),
+    ];
+    let anthropic = j(&["sk-", "ant-", "api03-", "Qm7Xr2Lk9Vp4Ws8Tn3Hd6Jf1Bz5"]);
+    let project = j(&["sk-", "proj-", "Zt5Yu8Ii1Oo4Pp7Aa0Ss3Dd6Ff9Gg2"]);
+    let openai = j(&["sk-", "Hh5Jj8Kk1Ll4Zz7Xx0Cc3Vv6Bb9Nn2"]);
+    let classic = j(&["ghp_", &"Qr7S".repeat(9)]);
+    let classic_server = j(&["ghs_", &"Tu8V".repeat(9)]);
+    let access_key = j(&["AK", "IA", "Z3Y6X9W2V5U8T1S4"]);
+    let bearer = fake_jwt("eyJzdWIiOiJ1c2VyNDIifQ", "YmVhcmVyc2lnbmF0dXJlMDA");
+    let google = j(&["AI", "za", &"Sy7_".repeat(8), "Abc"]);
+
+    let mut shapes: Vec<(String, Vec<String>)> = vec![
+        (
+            format!("origin\thttps://oauth2:{installation}@github.com/acme/app.git (fetch)"),
+            vec![installation.clone(), jwt.clone()],
+        ),
+        (
+            format!("curl -O https://deploy:{pass_url}@files.example.com/a.tar"),
+            vec![pass_url],
+        ),
+        (
+            format!("psql postgresql://app:{pass_pg}@db.internal:5432/app"),
+            vec![pass_pg],
+        ),
+        (
+            format!("git clone https://{bare_token}@git.example.com/r.git"),
+            vec![bare_token],
+        ),
+        (
+            format!(
+                "https://b.s3.amazonaws.com/k?AWSAccessKeyId={key_v2}&Expires=1893456000&Signature={signature_v2}"
+            ),
+            vec![key_v2, signature_v2],
+        ),
+        (
+            format!(
+                "https://b.s3.amazonaws.com/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={key_v4}%2F20261130%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261130T000000Z&X-Amz-Expires=900&X-Amz-Signature={signature_v4}&X-Amz-SignedHeaders=host"
+            ),
+            vec![key_v4, signature_v4],
+        ),
+        (
+            format!("https://b.s3.amazonaws.com/k?X-Amz-Security-Token={session_token}&x=1"),
+            vec![session_token],
+        ),
+        (
+            format!("echo {base64} | base64 -d > .env"),
+            vec![base64],
+        ),
+        (
+            format!("{wrapped_first}\n{wrapped_last}"),
+            vec![wrapped_first, wrapped_last],
+        ),
+        (
+            format!("SENTRY_DSN=https://{dsn_key}@o4504.ingest.example.com/4505"),
+            vec![dsn_key],
+        ),
+        (
+            format!("DB_PASSWORD: \"{yaml_password}\""),
+            vec![yaml_password],
+        ),
+        (
+            format!("installation {installation2} expires soon"),
+            vec![installation2, jwt2],
+        ),
+        (format!("voyage {voyage}"), vec![voyage]),
+        (format!("resend {resend}"), vec![resend]),
+        (format!("supabase {supabase}"), vec![supabase]),
+        (format!("refresh {refresh}"), vec![refresh]),
+        (format!("id {tiny}"), vec![tiny]),
+        (format!("anthropic {anthropic}"), vec![anthropic]),
+        (format!("project {project}"), vec![project]),
+        (format!("openai {openai}"), vec![openai]),
+        (format!("pat {classic}"), vec![classic]),
+        (format!("server {classic_server}"), vec![classic_server]),
+        (format!("aws {access_key}"), vec![access_key]),
+        (format!("Authorization: Bearer {bearer}"), vec![bearer]),
+        (format!("maps {google}"), vec![google]),
+    ];
+    for (name, value) in suffixed.into_iter().chain(keyed) {
+        shapes.push((format!("export {name}={value}"), vec![value]));
+    }
+    shapes
+}
+
+/// Every text and blob value of every table of the store, with where it is.
+fn every_stored_value(store: &Store) -> Vec<(String, String)> {
+    use graphicle_runtime::db::types::ValueRef;
+    let db = store.connect().unwrap();
+    let mut out = Vec::new();
+    for table in graphicle_runtime::store::tables(&db).unwrap() {
+        let mut statement = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let columns: Vec<String> = statement
+            .column_names()
+            .iter()
+            .map(|c| c.to_string())
+            .collect();
+        let found = statement
+            .query_map([], |row| {
+                let mut values = Vec::new();
+                for (i, column) in columns.iter().enumerate() {
+                    // Text as it is, blobs as lossy text. The store writes
+                    // no compressed values, so nothing needs inflating.
+                    let bytes = match row.get_ref(i)? {
+                        ValueRef::Text(b) | ValueRef::Blob(b) => b.to_vec(),
+                        _ => continue,
+                    };
+                    values.push((
+                        format!("{table}.{column}"),
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                    ));
+                }
+                Ok(values)
+            })
+            .unwrap();
+        for values in found {
+            out.extend(values.unwrap());
+        }
+    }
+    out
+}
+
+/// The 33 credential shapes of the session-capture redaction report (and the
+/// few added here), in a user prompt, a tool input and a tool result, go
+/// through `sessions import` as the hooks run it; no column of any table of
+/// the store holds any of them afterwards, nor does the working folder,
+/// branch or touched-path metadata.
+#[test]
+fn sessions_import_stores_no_credential_of_any_known_shape() {
+    let f = Fixture::new();
+    let shapes = fake_credentials();
+    assert!(shapes.len() >= 33, "{}", shapes.len());
+    let block = shapes
+        .iter()
+        .map(|(line, _)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let branch_token = format!("ghp_{}", "Br4N".repeat(9));
+    let path_key = ["sk-", "proj-", "Pa7Th1Ke4Yz8Xw2Vu5Ts9Rq3"].concat();
+    let session = "c0ffee00-2222-4333-8444-955556666777";
+    let cwd = f.root.to_string_lossy().into_owned();
+    let record = |kind: &str, at: &str, message: Value| json!({"type":kind,"sessionId":session,"cwd":cwd,"gitBranch":format!("fix/{branch_token}"),"timestamp":at,"message":message});
+    let transcript = lines(&[
+        record(
+            "user",
+            "2026-11-30T10:00:00Z",
+            json!({"role":"user","content":format!("Why do these fail?\n{block}")}),
+        ),
+        record(
+            "assistant",
+            "2026-11-30T10:00:05Z",
+            json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":block}},
+                {"type":"tool_use","id":"toolu_2","name":"Read","input":{"file_path":format!("deploy/{path_key}.env")}}]}),
+        ),
+        record(
+            "user",
+            "2026-11-30T10:00:09Z",
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"toolu_1","content":block},
+                {"type":"tool_result","tool_use_id":"toolu_2","content":"(empty)"}]}),
+        ),
+        record(
+            "assistant",
+            "2026-11-30T10:00:12Z",
+            json!({"role":"assistant","content":[{"type":"text","text":"They all need fresh credentials."}]}),
+        ),
+    ]);
+    let mut secrets: Vec<String> = shapes.into_iter().flat_map(|(_, values)| values).collect();
+    secrets.push(branch_token);
+    secrets.push(path_key);
+    for secret in &secrets {
+        assert!(transcript.contains(secret.as_str()), "{secret} not in the transcript");
+    }
+    let file = f.dir.path().join("transcripts/secrets.jsonl");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, &transcript).unwrap();
+    let mut command = binary(&f);
+    command
+        .args(["sessions", "import", "--client", "claude-code", "--path"])
+        .arg(&file);
+    let output = run_without_input(&mut command);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["turns_imported"], 1, "{report:#}");
+
+    let stored = every_stored_value(&f.store);
+    for table in ["am_connector_docs.content", "am_connector_versions.content"] {
+        assert!(
+            stored
+                .iter()
+                .any(|(at, text)| at == table && text.contains("They all need fresh credentials.")),
+            "the turn is not in {table}"
+        );
+    }
+    let mut leaks = Vec::new();
+    for secret in &secrets {
+        // A cut-off value leaks its end too.
+        let tail = &secret[secret.len().saturating_sub(12)..];
+        for (at, text) in &stored {
+            if text.contains(secret.as_str()) || (secret.len() >= 24 && text.contains(tail)) {
+                leaks.push(format!("{secret} in {at}"));
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "stored verbatim: {leaks:#?}");
+
+    let db = f.store.connect().unwrap();
+    let metadata: String = db
+        .query_row(
+            "SELECT metadata FROM am_connector_docs WHERE id=?",
+            [format!("claude-code:{session}:0001")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let metadata: Value = serde_json::from_str(&metadata).unwrap();
+    let policy = &metadata["provider_metadata"]["capture_policy"];
+    assert_eq!(policy["credentials"], capture::CREDENTIALS_POLICY, "{policy}");
+    assert_eq!(policy["redaction_rules"], capture::REDACTION_RULES);
+    assert!(
+        policy["credentials_redacted"].as_u64().unwrap() >= 3 * 33,
+        "{policy}"
+    );
+    assert_eq!(
+        metadata["provider_metadata"]["cwd"],
+        json!(cwd),
+        "a working folder without credentials stays as it is"
+    );
+}
+
+/// Rows of a connector table for one connector: `(id, sha256, content,
+/// metadata)`.
+fn connector_rows(f: &Fixture, table: &str, connector: &str) -> Vec<(String, String, String, String)> {
+    let db = f.store.connect().unwrap();
+    let mut statement = db
+        .prepare(&format!(
+            "SELECT id,sha256,content,metadata FROM {table} WHERE connector_id=? ORDER BY id,sha256"
+        ))
+        .unwrap();
+    statement
+        .query_map([connector], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Turns an earlier build stored with the old rules are cleaned once when
+/// the store is opened: their text, every version, the title and the
+/// metadata, with the policy brought up to date. Another connector's
+/// documents keep their text, and opening the store again changes nothing.
+#[test]
+fn turns_stored_by_earlier_builds_are_redacted_once_on_open() {
+    let f = Fixture::new();
+    let (connector, _) = f.store.agent_connector(f.ws(), f.key(), &f.repo).unwrap();
+    let password = ["Wq4Er7", "Ty1Ui"].concat();
+    let token = format!("ghp_{}", "Mn5B".repeat(9));
+    let key = ["sb_secret_", "Lk3Jh6Gf9Ds2Ap5Zq"].concat();
+    let turn = format!("claude-code:{CLAUDE_SESSION}:0001");
+    let root = f.root.to_string_lossy().into_owned();
+    let old = |content: String| {
+        json!({
+            "id": turn,
+            "title": format!("Claude Code session 5c0ffee0 · turn 1 · DB_PASSWD={password}"),
+            "content": content,
+            "metadata": {
+                "client": "claude-code", "session_id": CLAUDE_SESSION, "turn": 1, "cwd": root,
+                "git_branch": format!("fix/{token}"), "files_touched": [format!("deploy/{key}.env")],
+                "tools": ["Bash"], "exit_codes": [],
+                "capture_policy": {"private_spans":"dropped","credentials":"redacted","tool_text_cap_bytes":16384,
+                    "otherwise":"verbatim","private_spans_dropped":0,"credentials_redacted":0,"tool_texts_elided":0},
+            },
+        })
+    };
+    let import = |connector: &str, document: Value| {
+        f.store
+            .import_documents(
+                f.ws(),
+                f.key(),
+                &f.args(json!({"connector_id":connector,"documents":[document],"mode":"delta"})),
+            )
+            .unwrap();
+    };
+    // Two versions of the turn, as an earlier build stored them.
+    import(
+        &connector,
+        old(format!("user: export DB_PASSWD={password}\nassistant: done")),
+    );
+    import(
+        &connector,
+        old(format!(
+            "user: export DB_PASSWD={password}\nassistant: done with {key}"
+        )),
+    );
+    let other = f
+        .store
+        .connector_add(
+            f.ws(),
+            f.key(),
+            &f.args(json!({"kind":"jsonl","name":"Tickets","config":{"acl":{"workspace_readers":true,"credentials":[]}}})),
+        )
+        .unwrap();
+    let other = s(&other, "id").to_string();
+    import(
+        &other,
+        json!({"id": turn, "title": "T-1", "content": format!("DB_PASSWD={password}")}),
+    );
+    let leaks = |rows: &[(String, String, String, String)]| {
+        rows.iter()
+            .filter(|(_, _, content, metadata)| {
+                [&password, &token, &key]
+                    .iter()
+                    .any(|secret| content.contains(secret.as_str()) || metadata.contains(secret.as_str()))
+            })
+            .count()
+    };
+    assert_eq!(
+        leaks(&connector_rows(&f, "am_connector_docs", &connector)),
+        1,
+        "stored as an earlier build stored it"
+    );
+    assert!(capture::redaction_pending(&f.store.connect().unwrap()).unwrap());
+
+    let reopened = Store::open(f.store.directory.as_path()).unwrap();
+    drop(reopened);
+    let docs = connector_rows(&f, "am_connector_docs", &connector);
+    let versions = connector_rows(&f, "am_connector_versions", &connector);
+    assert_eq!((docs.len(), versions.len()), (1, 2));
+    assert_eq!(leaks(&docs) + leaks(&versions), 0, "{docs:#?}\n{versions:#?}");
+    let (_, sha, content, metadata) = &docs[0];
+    assert_eq!(
+        content,
+        "user: export DB_PASSWD=[credential redacted]\nassistant: done with [credential redacted]"
+    );
+    assert_eq!(sha, &graphicle_memory::text::sha256(content.as_bytes()));
+    let metadata: Value = serde_json::from_str(metadata).unwrap();
+    assert_eq!(
+        metadata["title"],
+        "Claude Code session 5c0ffee0 · turn 1 · DB_PASSWD=[credential redacted]"
+    );
+    let provider = &metadata["provider_metadata"];
+    assert_eq!(provider["git_branch"], "fix/[credential redacted]");
+    assert_eq!(provider["files_touched"], json!(["deploy/[credential redacted].env"]));
+    assert_eq!(provider["cwd"], json!(root));
+    let policy = &provider["capture_policy"];
+    assert_eq!(policy["credentials"], capture::CREDENTIALS_POLICY);
+    assert_eq!(policy["redaction_rules"], capture::REDACTION_RULES);
+    assert_eq!(policy["credentials_redacted"], 5, "{policy}");
+    for (_, sha, content, _) in &versions {
+        assert_eq!(sha, &graphicle_memory::text::sha256(content.as_bytes()));
+    }
+    // Another connector's document is not a captured turn.
+    let others = connector_rows(&f, "am_connector_docs", &other);
+    assert_eq!(others[0].2, format!("DB_PASSWD={password}"));
+    assert!(!capture::redaction_pending(&f.store.connect().unwrap()).unwrap());
+
+    let before = (docs, versions);
+    drop(Store::open(f.store.directory.as_path()).unwrap());
+    assert_eq!(
+        before,
+        (
+            connector_rows(&f, "am_connector_docs", &connector),
+            connector_rows(&f, "am_connector_versions", &connector)
+        ),
+        "opening the store again changes nothing"
+    );
+}
