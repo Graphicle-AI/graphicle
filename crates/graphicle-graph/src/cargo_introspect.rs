@@ -531,8 +531,6 @@ mod tests {
         let shared = share.join("crates/core/Cargo.toml");
         assert!(shared_manifest(&home, &shared).is_some());
         assert!(shared_manifest(&None, &shared).is_none());
-        assert!(
-            shared_manifest(&home, Path::new("//another-host/share/Cargo.toml")).is_none()
-        );
+        assert!(shared_manifest(&home, Path::new("//another-host/share/Cargo.toml")).is_none());
     }
 }

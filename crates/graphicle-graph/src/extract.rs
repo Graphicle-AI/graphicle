@@ -3486,6 +3486,9 @@ mod tests {
         let file = dir.path().join("a.py");
         std::fs::write(&file, "def f():\n    return 1\n").unwrap();
         let out = dispatch(&json!({"action":"file","path": file.to_string_lossy()})).unwrap();
-        assert!(out["nodes"].as_array().is_some_and(|n| !n.is_empty()), "{out}");
+        assert!(
+            out["nodes"].as_array().is_some_and(|n| !n.is_empty()),
+            "{out}"
+        );
     }
 }

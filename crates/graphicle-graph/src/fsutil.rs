@@ -402,8 +402,12 @@ pub fn chosen_folder_leads_away(folder: &Path) -> bool {
     let absolute = crate::detect_ignore::absolute_lexical(folder);
     let share = share_of(&absolute);
     EXPANSIONS.with(|count| count.set(0));
-    resolve_inner(&absolute, &mut HashSet::new(), Home::chosen(share.as_deref()))
-        .is_err_and(|error| is_refusal(&error))
+    resolve_inner(
+        &absolute,
+        &mut HashSet::new(),
+        Home::chosen(share.as_deref()),
+    )
+    .is_err_and(|error| is_refusal(&error))
 }
 /// The share (`//server/share`, lower case) a folder the user named lies on,
 /// as spelled (made absolute, not resolved); `None` for a local folder.
@@ -449,8 +453,12 @@ pub fn read_chosen(path: &Path) -> io::Result<Vec<u8>> {
     let absolute = crate::detect_ignore::absolute_lexical(path);
     let share = share_of(&absolute);
     EXPANSIONS.with(|count| count.set(0));
-    let real = resolve_inner(&absolute, &mut HashSet::new(), Home::chosen(share.as_deref()))
-        .map(unverbatim)?;
+    let real = resolve_inner(
+        &absolute,
+        &mut HashSet::new(),
+        Home::chosen(share.as_deref()),
+    )
+    .map(unverbatim)?;
     // Resolving does not leave the share; checked again on the result.
     if is_unc_like(&real) && share_of(&real) != share {
         return Err(refused());
@@ -617,7 +625,12 @@ pub fn resolve_missing(path: &Path) -> io::Result<PathBuf> {
     }
     let share = share_of(&absolute);
     EXPANSIONS.with(|count| count.set(0));
-    resolve_inner(&absolute, &mut HashSet::new(), Home::scanned(share.as_deref())).map(unverbatim)
+    resolve_inner(
+        &absolute,
+        &mut HashSet::new(),
+        Home::scanned(share.as_deref()),
+    )
+    .map(unverbatim)
 }
 
 /// Resolve `tail` starting from an already-resolved `base`. Because path
@@ -1293,8 +1306,7 @@ mod resolve_tests {
             assert!(may_use_output(&out));
             assert!(!output_leads_away(&out));
             // A link from it to another share still leads away.
-            std::os::unix::fs::symlink("//another-host/share/x", release.join("out/away"))
-                .unwrap();
+            std::os::unix::fs::symlink("//another-host/share/x", release.join("out/away")).unwrap();
             assert!(output_leads_away(&out));
 
             let pipe = root.join("pipe");

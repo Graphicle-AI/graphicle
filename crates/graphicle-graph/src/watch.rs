@@ -3170,7 +3170,10 @@ pub fn watch(
         // a link to another machine.
         let checked = refuse_folder_leading_away(path)
             .and_then(|()| refuse_folder_leading_away(&root))
-            .and_then(|()| outs.iter().try_for_each(|out| refuse_output_leading_away(out)));
+            .and_then(|()| {
+                outs.iter()
+                    .try_for_each(|out| refuse_output_leading_away(out))
+            });
         if let Err(error) = checked {
             announce(&error.to_string());
             return Err(error);
@@ -3923,8 +3926,11 @@ mod remote_folder_tests {
         let stop = AtomicBool::new(true);
         let error = watch(&root, 0.0, &stop, |_| {}).unwrap_err().to_string();
         assert!(error.contains("another machine"), "{error}");
-        std::os::unix::fs::symlink(remote(&elsewhere.join("needs_update")), out.join("needs_update"))
-            .unwrap();
+        std::os::unix::fs::symlink(
+            remote(&elsewhere.join("needs_update")),
+            out.join("needs_update"),
+        )
+        .unwrap();
         let mut messages = vec![];
         check_update(&root, &mut messages);
         assert!(messages.is_empty(), "{messages:?}");

@@ -815,7 +815,8 @@ pub fn to_json(
     if graph.attributes.get("hyperedges").is_none()
         && readable
         && security::check_graph_file_size_cap(output).is_ok()
-        && let Some(old) = read_existing().and_then(|s| existing_hyperedges(&s))
+        && let Some(old) = read_existing()
+            .and_then(|s| existing_hyperedges(&s))
             .filter(truth)
     {
         let count = old.as_array().map(Vec::len).unwrap_or(0);
@@ -1298,7 +1299,8 @@ mod output_link_tests {
         let root = fsutil::resolve_missing(dir.path()).unwrap();
         let elsewhere = root.join("elsewhere");
         fs::create_dir_all(&elsewhere).unwrap();
-        let bigger = r#"{"nodes":[{"id":"a"},{"id":"b"},{"id":"c"}],"links":[],"hyperedges":[{"id":"h"}]}"#;
+        let bigger =
+            r#"{"nodes":[{"id":"a"},{"id":"b"},{"id":"c"}],"links":[],"hyperedges":[{"id":"h"}]}"#;
         fs::write(elsewhere.join("graph.json"), bigger).unwrap();
         let out = root.join("out");
         fs::create_dir_all(&out).unwrap();

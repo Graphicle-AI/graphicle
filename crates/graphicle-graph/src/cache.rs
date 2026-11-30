@@ -625,10 +625,7 @@ impl ExtractionCache {
         };
         // The cache folder may have become a link to another machine since
         // the index was bound (a pull during `watch` or `serve`).
-        if !path
-            .parent()
-            .is_some_and(crate::fsutil::may_use_output)
-        {
+        if !path.parent().is_some_and(crate::fsutil::may_use_output) {
             self.stat_index_dirty = false;
             return;
         }
