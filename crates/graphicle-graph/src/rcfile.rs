@@ -238,12 +238,30 @@ fn utf8_error(bytes: &[u8], error: std::str::Utf8Error) -> String {
 /// A malformed line is an error naming the line.
 pub fn load_rc_file(root: &Path) -> Result<RcConfig> {
     let rc_path = root.join(RC_FILENAME);
-    // A link to another machine is not followed (GHSA-g6c9-j4vm-mwq4).
-    if fsutil::link_points_remote(&rc_path) || !rc_path.is_file() {
+    // A link to another machine is not followed (GHSA-g6c9-j4vm-mwq4): the
+    // file is resolved, then opened without following a link at its name,
+    // and read from that handle, so the name is not followed a second time.
+    let mut file = match fsutil::open_local(&rc_path) {
+        Ok(file) => file,
+        Err(error)
+            if fsutil::is_refusal(&error)
+                || error.kind() == std::io::ErrorKind::NotFound
+                || !fsutil::local_metadata(&rc_path).is_ok_and(|m| m.is_file()) =>
+        {
+            return Ok(RcConfig::default());
+        }
+        Err(error) => {
+            return Err(crate::Error::External(io_compat::read_error(
+                &error, &rc_path,
+            )));
+        }
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Ok(RcConfig::default());
     }
     let shown_path = fsutil::path_string(&rc_path);
-    let bytes = std::fs::read(&rc_path)
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)
         .map_err(|error| crate::Error::External(io_compat::read_error(&error, &rc_path)))?;
     // utf-8-sig (Graphify 0.9.93, #4538): Windows PowerShell 5.1 and older
     // Notepad save UTF-8 with a BOM, which read as plain UTF-8 became part of
@@ -550,6 +568,34 @@ mod tests {
     fn reset() {
         set_language_overrides(None);
         clear_warned_roots();
+    }
+
+    /// 0.1.21 (out3 C3): `.graphiclerc` is read from the file a local link
+    /// names, but not through a link to another machine (on Unix `//x` is
+    /// the local `/x`, so a read through it would find the file), and a
+    /// folder of that name is no config.
+    #[cfg(unix)]
+    #[test]
+    fn an_rc_file_link_to_another_machine_is_not_read() {
+        let _state = exclusive();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fsutil::resolve_missing(dir.path()).unwrap();
+        let real = root.join("real.rc");
+        fs::write(&real, "language.inc=php\n").unwrap();
+        let (local, remote, folder) = (root.join("local"), root.join("remote"), root.join("folder"));
+        for repo in [&local, &remote, &folder] {
+            fs::create_dir_all(repo).unwrap();
+        }
+        std::os::unix::fs::symlink(&real, local.join(RC_FILENAME)).unwrap();
+        std::os::unix::fs::symlink(format!("/{}", real.display()), remote.join(RC_FILENAME))
+            .unwrap();
+        fs::create_dir(folder.join(RC_FILENAME)).unwrap();
+        assert_eq!(
+            load_rc_file(&local).unwrap().languages,
+            vec![(".inc".into(), ".php".into())]
+        );
+        assert!(load_rc_file(&remote).unwrap().languages.is_empty());
+        assert!(load_rc_file(&folder).unwrap().languages.is_empty());
     }
 
     #[test]
