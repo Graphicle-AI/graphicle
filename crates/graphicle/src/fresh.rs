@@ -636,14 +636,24 @@ fn staged_entries(folder: &Path) -> Option<Vec<Staged>> {
     parse_staged(&git(folder, &["ls-files", "--stage", "-z", "--", "."])?)
 }
 
-/// [`staged_entries`]' reading of git's output.
+/// [`staged_entries`]' reading of git's output. git keeps the index sorted
+/// by name, byte by byte, and looks a folder up in it by binary search when
+/// it lists untracked files: in a crafted index out of that order git would
+/// miss a tracked folder and look into it as an untracked one (reading a
+/// nested `.git` there) where this check takes it as tracked. Such an
+/// index is refused.
 fn parse_staged(output: &[u8]) -> Option<Vec<Staged>> {
+    let mut previous: &[u8] = &[];
     output
         .split(|b| *b == 0)
         .filter(|entry| !entry.is_empty())
         .map(|entry| {
             let at = entry.iter().position(|b| *b == b'\t')?;
             let name = &entry[at + 1..];
+            if name < previous {
+                return None;
+            }
+            previous = name;
             #[cfg(unix)]
             let name = {
                 use std::os::unix::ffi::OsStrExt;
@@ -664,11 +674,16 @@ fn parse_staged(output: &[u8]) -> Option<Vec<Staged>> {
 /// is joined to a folder: on Windows `\\host\share\x` or `C:x` would replace
 /// it.
 fn plain_name(name: &std::ffi::OsStr) -> bool {
+    // On Windows a part ending in a dot or a space names another file
+    // without the verbatim prefix (`sub.` is `sub`) than with it.
+    let windows_trimmed = |part: &std::ffi::OsStr| {
+        cfg!(windows) && part.to_string_lossy().ends_with(['.', ' '])
+    };
     !name.is_empty()
         && (!cfg!(windows) || !name.to_string_lossy().contains(['\\', ':']))
-        && Path::new(name)
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        && Path::new(name).components().all(|part| {
+            matches!(part, std::path::Component::Normal(part) if !windows_trimmed(part))
+        })
 }
 
 /// `folder` with the plain relative name `relative` added part by part, so
@@ -724,6 +739,12 @@ fn submodules_are_local_at(
         {
             return false;
         }
+        // Git for Windows takes a junction for a folder and goes on into
+        // it, which std reports as a link: a gitlink path that is a link
+        // there makes the check scan.
+        if cfg!(windows) && submodule.is_symlink() {
+            return false;
+        }
         // Checked out (a real folder, as git requires, holding `.git`):
         // git looks into it.
         let checked_out = submodule.symlink_metadata().is_ok_and(|meta| meta.is_dir())
@@ -743,6 +764,10 @@ fn submodules_are_local_at(
     })
 }
 
+/// The files git reads from the work tree's folders as it lists them:
+/// ignore rules, attributes, and the submodules' settings.
+const IN_TREE_GIT_FILES: [&str; 3] = [".gitignore", ".gitattributes", ".gitmodules"];
+
 /// Rounds of `git check-ignore`, at most, in one [`untracked_repos_are_local`].
 const UNTRACKED_ROUNDS: usize = 16;
 
@@ -758,13 +783,22 @@ const UNTRACKED_ROUNDS: usize = 16;
 /// (git does not follow them). Past [`MAX_SCAN`] entries or
 /// [`UNTRACKED_ROUNDS`] rounds the answer is false and the check scans.
 fn untracked_repos_are_local(folder: &Path, staged: &[Staged]) -> bool {
+    // Git for Windows matches index names to folders without regard to
+    // ASCII case (`core.ignorecase`): `sub` on disk is the tracked `Sub`.
+    fn key(path: &Path) -> std::borrow::Cow<'_, Path> {
+        if cfg!(windows) {
+            std::borrow::Cow::Owned(PathBuf::from(path.to_string_lossy().to_ascii_lowercase()))
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        }
+    }
     let mut tracked = HashSet::new();
     let mut gitlinks = HashSet::new();
     for entry in staged {
         if entry.gitlink {
-            gitlinks.insert(entry.name.as_path());
+            gitlinks.insert(key(&entry.name));
         }
-        tracked.extend(entry.name.ancestors().skip(1));
+        tracked.extend(entry.name.ancestors().skip(1).map(key));
     }
     let mut listed = 0usize;
     // The folders below `relative` (none for a folder that cannot be read,
@@ -779,7 +813,18 @@ fn untracked_repos_are_local(folder: &Path, staged: &[Staged]) -> bool {
             if listed > MAX_SCAN {
                 return None;
             }
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) && entry.file_name() != ".git" {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            // git reads these files in every folder it lists; one that is a
+            // link to another machine makes the check scan.
+            if kind.is_symlink()
+                && IN_TREE_GIT_FILES.contains(&entry.file_name().to_string_lossy().as_ref())
+                && graphicle::path_guard::link_points_remote(&entry.path())
+            {
+                return None;
+            }
+            if kind.is_dir() && entry.file_name() != ".git" {
                 found.push(relative.join(entry.file_name()));
             }
         }
@@ -793,10 +838,10 @@ fn untracked_repos_are_local(folder: &Path, staged: &[Staged]) -> bool {
             return false;
         };
         for child in children {
-            if gitlinks.contains(&child.as_path()) {
+            if gitlinks.contains(key(&child).as_ref()) {
                 continue;
             }
-            if tracked.contains(&child.as_path()) {
+            if tracked.contains(key(&child).as_ref()) {
                 queue.push(child);
             } else {
                 untracked.push(child);
@@ -944,6 +989,21 @@ fn git_state(folder: &Path, store: &Path) -> Option<GitState> {
     // before it lists submodules or reads status there.
     if !work_tree_is(folder, root) {
         return None;
+    }
+    // git reads the ignore rules and attributes of each folder from the top
+    // of the work tree down to `folder`, and the top's `.gitmodules`: one
+    // that is a link to another machine makes the check scan (the folders
+    // below are checked as they are listed).
+    for dir in folder.ancestors() {
+        if IN_TREE_GIT_FILES
+            .iter()
+            .any(|name| graphicle::path_guard::link_points_remote(&dir.join(name)))
+        {
+            return None;
+        }
+        if dir == root {
+            break;
+        }
     }
     // Every name in the index is plain, every submodule keeps git local,
     // and no untracked folder git looks into leads it elsewhere.
@@ -2350,6 +2410,94 @@ mod tests {
         .unwrap();
         let heads = BTreeMap::from([("a.rs".to_string(), "0".repeat(64))]);
         let changed = scan(&folder, store.path(), i64::MAX, &heads, &BTreeSet::new()).unwrap();
+        assert!(changed.contains("a.rs"));
+    }
+
+    /// 0.1.21 review (r2): an index out of git's sorted order is refused
+    /// (git looks folders up in it by binary search, so it would take a
+    /// tracked folder for an untracked one), and on Windows so is a name
+    /// with a part ending in a dot or a space.
+    #[test]
+    fn an_index_out_of_order_stops_the_check() {
+        let entry = |name: &str| format!("100644 {} 0\t{name}\0", "0".repeat(40));
+        let sorted = format!("{}{}{}", entry("a-b.rs"), entry("a/x.rs"), entry("z.txt"));
+        assert_eq!(parse_staged(sorted.as_bytes()).unwrap().len(), 3);
+        // Stages of one conflicted file share its name.
+        let stages = format!("{}{}", entry("c.rs"), entry("c.rs"));
+        assert_eq!(parse_staged(stages.as_bytes()).unwrap().len(), 2);
+        let crafted = format!("{}{}", entry("z.txt"), entry("evil/a.txt"));
+        assert!(parse_staged(crafted.as_bytes()).is_none());
+        let trimmed = entry("ign/sub.");
+        assert_eq!(parse_staged(trimmed.as_bytes()).is_none(), cfg!(windows));
+        let spaced = entry("ign /x");
+        assert_eq!(parse_staged(spaced.as_bytes()).is_none(), cfg!(windows));
+    }
+
+    /// 0.1.21 review (r2): an ignore, attributes or submodules file that is
+    /// a link to another machine, which git would read as it lists the
+    /// folder (at the top, in a folder above a synced subfolder, or in an
+    /// untracked folder it enters), makes the check scan before git runs.
+    #[cfg(unix)]
+    #[test]
+    fn git_files_in_the_tree_that_lead_away_stop_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = graphicle::path_guard::resolve_missing(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let repo = tmp.join("app");
+        std::fs::create_dir_all(repo.join("pkg")).unwrap();
+        if !test_git(&repo, &["init", "-q"]) {
+            return;
+        }
+        std::fs::write(repo.join("pkg/lib.rs"), "fn main() {}\n").unwrap();
+        assert!(test_git(&repo, &["add", "pkg/lib.rs"]));
+        assert!(test_git(&repo, &["commit", "-qm", "x"]));
+        std::fs::write(tmp.join("rules"), "*.tmp\n").unwrap();
+        let away = format!("/{}", tmp.join("rules").display());
+        assert!(git_state(&repo, store.path()).is_some());
+        assert!(git_state(&repo.join("pkg"), store.path()).is_some());
+        for place in [
+            ".gitignore",
+            ".gitattributes",
+            ".gitmodules",
+            "pkg/.gitignore",
+            "untracked/.gitattributes",
+        ] {
+            let path = repo.join(place);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&away, &path).unwrap();
+            assert!(git_state(&repo, store.path()).is_none(), "{place}");
+            if !place.starts_with("untracked") {
+                assert!(
+                    git_state(&repo.join("pkg"), store.path()).is_none(),
+                    "pkg: {place}"
+                );
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert!(git_state(&repo, store.path()).is_some());
+    }
+
+    /// 0.1.21 review (r2): a synced file that is now a link counts as
+    /// changed without its target being read, also when its time falls in
+    /// the margin where the content is compared, and the target holds the
+    /// synced content.
+    #[cfg(unix)]
+    #[test]
+    fn a_synced_file_now_a_link_is_not_read_in_the_margin() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = graphicle::path_guard::resolve_missing(dir.path()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let folder = tmp.join("f");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(tmp.join("target.rs"), "x").unwrap();
+        std::os::unix::fs::symlink(tmp.join("target.rs"), folder.join("a.rs")).unwrap();
+        let at = changed_ns(&std::fs::symlink_metadata(folder.join("a.rs")).unwrap());
+        let since = at + MARGIN_NS / 2;
+        let heads = BTreeMap::from([(
+            "a.rs".to_string(),
+            graphicle_memory::text::sha256(b"x"),
+        )]);
+        let changed = scan(&folder, store.path(), since, &heads, &BTreeSet::new()).unwrap();
         assert!(changed.contains("a.rs"));
     }
 
