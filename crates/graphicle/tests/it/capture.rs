@@ -2109,7 +2109,9 @@ fn every_stored_value(store: &Store) -> Vec<(String, String)> {
             .map(|c| format!("\"{c}\""))
             .collect::<Vec<_>>()
             .join(",");
-        let mut statement = db.prepare(&format!("SELECT {list} FROM \"{table}\"")).unwrap();
+        let mut statement = db
+            .prepare(&format!("SELECT {list} FROM \"{table}\""))
+            .unwrap();
         let found = statement
             .query_map([], |row| {
                 let mut values = Vec::new();
