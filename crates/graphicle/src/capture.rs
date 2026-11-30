@@ -132,30 +132,125 @@ struct Draft {
     open_calls: BTreeSet<String>,
 }
 
+/// The tags whose spans are dropped: `<private>` (index 0) and
+/// `<system-reminder>` (index 1).
+const HIDDEN_TAGS: [&str; 2] = ["private", "system-reminder"];
+
+/// The hidden tag at byte `at` of `lower` (ASCII-lowercased text), if any:
+/// whether it closes, which tag ([`HIDDEN_TAGS`]) and where it ends. The
+/// name must end there (`<private>`, `<private class="x">`, not
+/// `<PrivateKey>` or `<private-key>`); a closing tag is `</name>` with
+/// optional space, and an opening tag with no `>` runs to the end.
+fn hidden_tag(lower: &str, at: usize) -> Option<(bool, usize, usize)> {
+    let rest = &lower[at..];
+    let (closing, rest) = match rest.strip_prefix("</") {
+        Some(rest) => (true, rest),
+        None => (false, rest.strip_prefix('<')?),
+    };
+    for (kind, name) in HIDDEN_TAGS.iter().enumerate() {
+        let Some(after) = rest.strip_prefix(name) else {
+            continue;
+        };
+        if after
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+        {
+            continue;
+        }
+        let from = lower.len() - after.len();
+        if closing {
+            let trimmed = after.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            return trimmed
+                .starts_with('>')
+                .then_some((true, kind, lower.len() - trimmed.len() + 1));
+        }
+        let end = after.find('>').map_or(lower.len(), |end| from + end + 1);
+        return Some((false, kind, end));
+    }
+    None
+}
+
+/// End of the span of hidden tag `kind` whose opening tag ends at `from`:
+/// the end of its closing tag. `<private>` spans nest (an inner
+/// `</private>` or `</system-reminder>` does not end the outer one); a
+/// `<system-reminder>` ends at the first `</system-reminder>`.
+fn hidden_end(lower: &str, from: usize, kind: usize) -> Option<usize> {
+    let mut depth = 1;
+    let mut at = from;
+    while let Some(found) = lower[at..].find('<') {
+        let start = at + found;
+        match hidden_tag(lower, start) {
+            Some((closing, tag, end)) if tag == kind => {
+                if closing {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(end);
+                    }
+                } else if kind == 0 {
+                    depth += 1;
+                }
+                at = end;
+            }
+            _ => at = start + 1,
+        }
+    }
+    None
+}
+
+/// Remove hidden spans: `<private>` spans (unless `reminders_only`) and
+/// client-injected `<system-reminder>` blocks. An unclosed `<private>` hides
+/// everything after it; an unclosed `<system-reminder>` is left as it is.
+fn strip_hidden(text: &str, applied: &mut Applied, reminders_only: bool) -> String {
+    // ASCII lowercasing keeps every byte offset, and every offset used is
+    // at an ASCII `<` or `>` or the end.
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let (mut last, mut at) = (0, 0);
+    // No `</system-reminder>` follows: later openings need no search.
+    let mut reminders_closed = true;
+    while let Some(found) = lower[at..].find('<') {
+        let start = at + found;
+        let Some((false, kind, end)) = hidden_tag(&lower, start) else {
+            at = start + 1;
+            continue;
+        };
+        if (kind == 0 && reminders_only) || (kind == 1 && !reminders_closed) {
+            at = end;
+            continue;
+        }
+        match hidden_end(&lower, end, kind) {
+            Some(close) => {
+                out.push_str(&text[last..start]);
+                applied.private_spans += 1;
+                last = close;
+                at = close;
+            }
+            None if kind == 0 => {
+                out.push_str(&text[last..start]);
+                applied.private_spans += 1;
+                return out;
+            }
+            None => {
+                reminders_closed = false;
+                at = end;
+            }
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// Remove `<private>` spans and client-injected `<system-reminder>` blocks.
 fn strip_private(text: &str, applied: &mut Applied) -> String {
-    use std::sync::OnceLock;
-    static TAGS: OnceLock<regex::Regex> = OnceLock::new();
-    let tags = TAGS.get_or_init(|| {
-        regex::Regex::new(
-            r"(?is)<(private|system-reminder)\b[^>]*>.*?</(?:private|system-reminder)\s*>",
-        )
-        .unwrap()
-    });
-    let mut count = 0;
-    let out = tags.replace_all(text, |_: &regex::Captures| {
-        count += 1;
-        ""
-    });
-    applied.private_spans += count;
-    // An unclosed `<private>` hides everything after it.
-    match out.to_ascii_lowercase().find("<private") {
-        Some(at) => {
-            applied.private_spans += 1;
-            out[..at].to_string()
-        }
-        None => out.into_owned(),
-    }
+    strip_hidden(text, applied, false)
+}
+
+/// A prompt as a person wrote it, for deciding whether it is one: without
+/// client-injected `<system-reminder>` blocks (a message holding only those
+/// is no prompt). `<private>` spans stay: a private prompt is still a turn.
+fn without_reminders(text: &str) -> String {
+    strip_hidden(text, &mut Applied::default(), true)
 }
 
 /// Mask credential-shaped text ([`redaction`]) and count what was masked.
@@ -184,14 +279,19 @@ fn tool_text(kind: &str, text: &str, applied: &mut Applied) -> String {
     )
 }
 
-/// Paths a tool call names (`file_path`, `path`, `notebook_path`, patch headers).
+/// Paths a tool call names (`file_path`, `path`, `notebook_path`, patch
+/// headers), outside its `<private>` spans: a path inside one is not recorded.
 fn paths_of(input: &Value, files: &mut BTreeSet<String>) {
+    let mut ignored = Applied::default();
     for key in ["file_path", "path", "notebook_path"] {
         if let Some(path) = input[key]
             .as_str()
             .filter(|p| !p.is_empty() && p.len() <= 1000)
         {
-            files.insert(path.to_string());
+            let path = strip_private(path, &mut ignored);
+            if !path.trim().is_empty() {
+                files.insert(path);
+            }
         }
     }
     let text = match input {
@@ -201,6 +301,7 @@ fn paths_of(input: &Value, files: &mut BTreeSet<String>) {
             .or(input["patch"].as_str())
             .unwrap_or(""),
     };
+    let text = strip_private(text, &mut ignored);
     for line in text.lines() {
         for marker in ["*** Update File: ", "*** Add File: ", "*** Delete File: "] {
             if let Some(path) = line
@@ -351,7 +452,8 @@ pub fn parse_claude_code(text: &str) -> Result<Session> {
                     }
                 }
                 let prompt = prompt.join("\n");
-                if !prompt.trim().is_empty() && !protocol_payload(&prompt) {
+                let shown = without_reminders(&prompt);
+                if !shown.trim().is_empty() && !protocol_payload(&shown) {
                     let mut draft = Draft {
                         started_at: stamp,
                         ..Draft::default()
@@ -377,7 +479,7 @@ pub fn parse_claude_code(text: &str) -> Result<Session> {
                             }
                         }
                         Some("tool_use") => {
-                            let name = s(block, "name").to_string();
+                            let name = clean(s(block, "name"), &mut draft.applied);
                             let id = s(block, "id").to_string();
                             paths_of(&block["input"], &mut draft.files);
                             let input =
@@ -563,7 +665,10 @@ pub fn parse_codex(text: &str) -> Result<Session> {
                     let Some(draft) = drafts.last_mut().filter(|_| !helper) else {
                         continue;
                     };
-                    let name = payload["name"].as_str().unwrap_or("shell").to_string();
+                    let name = clean(
+                        payload["name"].as_str().unwrap_or("shell"),
+                        &mut draft.applied,
+                    );
                     let input = payload
                         .get("arguments")
                         .or(payload.get("input"))
@@ -692,6 +797,9 @@ pub fn parse_muse(text: &str) -> Result<Session> {
     let mut session = Session::default();
     let mut drafts: Vec<Draft> = Vec::new();
     let mut names: BTreeMap<String, String> = BTreeMap::new();
+    // Inside a run whose prompt was private only: its events are skipped,
+    // never added to the turn before it.
+    let mut private_run = false;
     for line in text.lines() {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -748,7 +856,8 @@ pub fn parse_muse(text: &str) -> Result<Session> {
                     ..Draft::default()
                 };
                 let cleaned = clean(prompt, &mut draft.applied);
-                if cleaned.trim().is_empty() {
+                private_run = cleaned.trim().is_empty();
+                if private_run {
                     continue;
                 }
                 draft.prompt = cleaned.trim().to_string();
@@ -756,7 +865,7 @@ pub fn parse_muse(text: &str) -> Result<Session> {
                 drafts.push(draft);
             }
             "assistant_message_committed" => {
-                let Some(draft) = drafts.last_mut() else {
+                let Some(draft) = drafts.last_mut().filter(|_| !private_run) else {
                     continue;
                 };
                 let text = block_text(&event["text"]);
@@ -768,11 +877,11 @@ pub fn parse_muse(text: &str) -> Result<Session> {
                 draft.answered = true;
             }
             "assistant_tool_calls_committed" => {
-                let Some(draft) = drafts.last_mut() else {
+                let Some(draft) = drafts.last_mut().filter(|_| !private_run) else {
                     continue;
                 };
                 for call in event["tool_calls"].as_array().into_iter().flatten() {
-                    let name = call["name"].as_str().unwrap_or("tool").to_string();
+                    let name = clean(call["name"].as_str().unwrap_or("tool"), &mut draft.applied);
                     let input = call
                         .get("args")
                         .or(call.get("arguments"))
@@ -797,7 +906,7 @@ pub fn parse_muse(text: &str) -> Result<Session> {
                 }
             }
             kind if MUSE_TOOL_RESULTS.contains(&kind) => {
-                let Some(draft) = drafts.last_mut() else {
+                let Some(draft) = drafts.last_mut().filter(|_| !private_run) else {
                     continue;
                 };
                 let results: Vec<&Value> = match event["results"].as_array() {
@@ -829,7 +938,7 @@ pub fn parse_muse(text: &str) -> Result<Session> {
             }
             "terminal" => {
                 // The run ended: its turn is complete, answered or not.
-                if let Some(draft) = drafts.last_mut() {
+                if let Some(draft) = drafts.last_mut().filter(|_| !private_run) {
                     draft.answered = true;
                     draft.open_calls.clear();
                 }
@@ -886,6 +995,7 @@ pub fn documents(client: Client, session: &Session) -> Vec<Value> {
                 .files
                 .iter()
                 .map(|f| clean(f, &mut applied))
+                .filter(|f| !f.trim().is_empty())
                 .collect();
             let tools: Vec<String> = turn
                 .tools
@@ -1678,5 +1788,198 @@ mod tests {
         );
         assert_eq!(edge.len(), 256 * 1024);
         assert!(protocol_payload(&edge));
+    }
+
+    fn transcript(records: &[Value]) -> String {
+        records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A Muse Code run stream's record (an export's): the payload is the event.
+    fn muse_event(payload: Value) -> Value {
+        json!({"stream":{"kind":"session","id":"s-1"},"payload_type":"agent.run","payload":payload})
+    }
+
+    /// A tool's name is cleaned where the turn's text names it, not only in
+    /// the metadata, and counts once.
+    #[test]
+    fn tool_names_are_cleaned_in_the_turn_text() {
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let name = format!("mcp:{token}:query");
+        let claude = [
+            json!({"type":"user","sessionId":"s-1","message":{"role":"user","content":"Run the query"}}),
+            json!({"type":"assistant","sessionId":"s-1","message":{"role":"assistant",
+                "content":[{"type":"tool_use","id":"t1","name":name,"input":{}}]}}),
+            json!({"type":"user","sessionId":"s-1","message":{"role":"user",
+                "content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}),
+            json!({"type":"assistant","sessionId":"s-1","message":{"role":"assistant",
+                "content":[{"type":"text","text":"Done."}]}}),
+        ];
+        let codex = [
+            json!({"type":"session_meta","payload":{"id":"s-1"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":"Run the query"}}),
+            json!({"type":"response_item","payload":{"type":"function_call","call_id":"c1","name":name,"arguments":"{}"}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":"Done."}}),
+        ];
+        let muse = [
+            muse_event(json!({"kind":"started","prompt":"Run the query"})),
+            muse_event(json!({"kind":"assistant_tool_calls_committed",
+                "tool_calls":[{"name":name,"args":"{}","call_id":"c1"}]})),
+            muse_event(json!({"kind":"tool_result","call_id":"c1","text":"ok"})),
+            muse_event(json!({"kind":"assistant_message_committed","text":"Done."})),
+            muse_event(json!({"kind":"terminal","terminal":"completed"})),
+        ];
+        for (client, records) in [
+            (Client::ClaudeCode, &claude[..]),
+            (Client::Codex, &codex[..]),
+            (Client::Muse, &muse[..]),
+        ] {
+            let session = parse(client, &transcript(records)).unwrap();
+            let documents = documents(client, &session);
+            assert_eq!(documents.len(), 1, "{client:?}");
+            let stored = documents[0].to_string();
+            assert!(!stored.contains(&token), "{stored}");
+            let content = s(&documents[0], "content");
+            assert!(
+                content.contains("tool mcp:[credential redacted]:query output: ok"),
+                "{content}"
+            );
+            let metadata = &documents[0]["metadata"];
+            assert_eq!(metadata["tools"], json!(["mcp:[credential redacted]:query"]));
+            assert_eq!(
+                metadata["capture_policy"]["credentials_redacted"], 1,
+                "{client:?}"
+            );
+        }
+    }
+
+    /// A `<private>` span ends at its own closing tag, nested ones too, and
+    /// only a tag of that name opens one: code that writes `<PrivateKey>`
+    /// keeps its text.
+    #[test]
+    fn hidden_spans_end_at_their_own_closing_tag() {
+        let mut applied = Applied::default();
+        for text in [
+            "a <private>one <system-reminder>hook</system-reminder> two</private> b",
+            "a <private>one <private>two</private> three</private> b",
+            "a <PRIVATE class=\"x\">one</Private > b",
+            "a <system-reminder>one <private>two</private></system-reminder> b",
+        ] {
+            assert_eq!(strip_private(text, &mut applied), "a  b", "{text}");
+        }
+        assert_eq!(applied.private_spans, 4);
+        for code in [
+            "fn load() -> Result<PrivateKey, Error> { Ok(key) }",
+            "Run ssh-add <private-key> first, then <PrivateRoute path=\"/\" />.",
+            "a stray </private> and </system-reminder > stay",
+            "an unclosed <system-reminder> stays",
+        ] {
+            let mut applied = Applied::default();
+            assert_eq!(strip_private(code, &mut applied), code);
+            assert_eq!(applied.private_spans, 0, "{code}");
+        }
+        let mut applied = Applied::default();
+        assert_eq!(
+            strip_private("keep <private>hide <PrivateKey> all", &mut applied),
+            "keep "
+        );
+        assert_eq!(applied.private_spans, 1);
+    }
+
+    /// A path a tool call names inside a `<private>` span is not recorded.
+    #[test]
+    fn paths_inside_private_spans_are_not_recorded() {
+        let codex = [
+            json!({"type":"session_meta","payload":{"id":"s-1"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":"Patch it"}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"c1","name":"apply_patch",
+                "input":"<private>\n*** Add File: deals/acquisition.md\n+confidential\n</private>\n*** Update File: src/lib.rs\n"}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":"ok"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":"Done."}}),
+        ];
+        let session = parse_codex(&transcript(&codex)).unwrap();
+        let documents = documents(Client::Codex, &session);
+        let stored = documents[0].to_string();
+        assert!(
+            !stored.contains("acquisition") && !stored.contains("confidential"),
+            "{stored}"
+        );
+        assert_eq!(
+            documents[0]["metadata"]["files_touched"],
+            json!(["src/lib.rs"])
+        );
+        let claude = [
+            json!({"type":"user","sessionId":"s-1","message":{"role":"user","content":"Read it"}}),
+            json!({"type":"assistant","sessionId":"s-1","message":{"role":"assistant",
+                "content":[{"type":"tool_use","id":"t1","name":"Read",
+                    "input":{"file_path":"<private>notes/salary.md</private>"}}]}}),
+            json!({"type":"user","sessionId":"s-1","message":{"role":"user",
+                "content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}),
+            json!({"type":"assistant","sessionId":"s-1","message":{"role":"assistant",
+                "content":[{"type":"text","text":"Done."}]}}),
+        ];
+        let session = parse_claude_code(&transcript(&claude)).unwrap();
+        let documents = documents(Client::ClaudeCode, &session);
+        assert!(!documents[0].to_string().contains("salary"));
+        assert_eq!(documents[0]["metadata"]["files_touched"], json!([]));
+    }
+
+    /// A Muse Code run whose prompt is private only starts no turn, and what
+    /// answers it is not added to the turn before.
+    #[test]
+    fn a_private_muse_run_is_not_added_to_the_turn_before() {
+        let log = [
+            muse_event(json!({"kind":"started","prompt":"First question"})),
+            muse_event(json!({"kind":"assistant_message_committed","text":"First answer."})),
+            muse_event(json!({"kind":"terminal","terminal":"completed"})),
+            muse_event(json!({"kind":"started","prompt":"<private>Hidden question</private>"})),
+            muse_event(json!({"kind":"assistant_tool_calls_committed",
+                "tool_calls":[{"name":"exec_command","args":{"cmd":"cat hidden.txt"},"call_id":"c9"}]})),
+            muse_event(json!({"kind":"tool_result","call_id":"c9","text":"hidden output"})),
+            muse_event(json!({"kind":"assistant_message_committed","text":"The hidden answer."})),
+            muse_event(json!({"kind":"terminal","terminal":"completed"})),
+            muse_event(json!({"kind":"started","prompt":"Third question"})),
+            muse_event(json!({"kind":"assistant_message_committed","text":"Third answer."})),
+            muse_event(json!({"kind":"terminal","terminal":"completed"})),
+        ];
+        let session = parse_muse(&transcript(&log)).unwrap();
+        assert_eq!(session.turns.len(), 2);
+        assert_eq!(
+            session.turns[0].text,
+            "user: First question\nassistant: First answer."
+        );
+        assert!(session.turns[0].files.is_empty());
+        assert_eq!(
+            session.turns[1].text,
+            "user: Third question\nassistant: Third answer."
+        );
+    }
+
+    /// A client's `<system-reminder>` beside a tool result is not a prompt:
+    /// it does not split the turn it arrives in.
+    #[test]
+    fn a_reminder_beside_a_tool_result_starts_no_turn() {
+        let claude = [
+            json!({"type":"user","sessionId":"s-1","message":{"role":"user","content":"Fix it"}}),
+            json!({"type":"assistant","sessionId":"s-1","message":{"role":"assistant",
+                "content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"src/a.rs"}}]}}),
+            json!({"type":"user","sessionId":"s-1","message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"t1","content":"ok"},
+                {"type":"text","text":"<system-reminder>The file changed on disk.</system-reminder>"}]}}),
+            json!({"type":"assistant","sessionId":"s-1","message":{"role":"assistant",
+                "content":[{"type":"text","text":"Done."}]}}),
+        ];
+        let session = parse_claude_code(&transcript(&claude)).unwrap();
+        assert_eq!((session.seen, session.turns.len()), (1, 1));
+        let text = &session.turns[0].text;
+        assert!(
+            text.contains("tool Read output: ok") && text.ends_with("assistant: Done."),
+            "{text}"
+        );
+        assert!(!text.contains("changed on disk"), "{text}");
     }
 }
