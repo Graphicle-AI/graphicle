@@ -215,7 +215,7 @@ pub fn hooks_dir(root: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 /// [`hooks_folder_on`] for a repository on a local drive.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn local_hooks_folder(path: &Path) -> Result<PathBuf> {
     hooks_folder_on(None, path)
 }
