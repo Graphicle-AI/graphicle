@@ -1109,3 +1109,34 @@ fn output_files_shipped_as_links_are_replaced_not_written_through() {
         assert!(!out.join(name).is_symlink(), "rebuild: {name}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn extract_refuses_a_folder_reached_through_a_link_to_another_machine() {
+    // 0.1.21 (r6): `extract <path>` where a link on the way leads to another
+    // machine (on Unix `//x` is the local `/x`: a look through it would
+    // succeed) is refused before the folder is looked at or anything is
+    // made there; the same folder named directly, as a share the user
+    // chose, is still extracted.
+    let dir = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let real = base.join("real");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("app.py"), "def alpha():\n    return 1\n").unwrap();
+    let project = base.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let share = format!("/{}", real.display());
+    std::os::unix::fs::symlink(&share, project.join("sub")).unwrap();
+    let linked = project.join("sub");
+    let r = run(&["extract", linked.to_str().unwrap(), "--code-only"]);
+    assert_ne!(r.exit_code, 0, "{} {}", r.stdout, r.stderr);
+    assert!(
+        r.stderr.contains("leads to another machine"),
+        "{}",
+        r.stderr
+    );
+    assert!(!real.join(".graphicle").exists());
+    assert!(!real.join("graphify-out").exists());
+    let r = run(&["extract", &share, "--code-only"]);
+    assert_eq!(r.exit_code, 0, "{} {}", r.stdout, r.stderr);
+}
