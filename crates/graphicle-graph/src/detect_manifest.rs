@@ -536,7 +536,7 @@ pub fn save_manifest(
         }))
     }));
     if !crate::fsutil::is_link(path)
-        && path.is_file()
+        && crate::fsutil::local_metadata(path).is_ok_and(|meta| meta.is_file())
         && crate::fsutil::read_local(path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())

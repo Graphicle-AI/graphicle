@@ -42,6 +42,7 @@ pub fn run(command: &str, a: &Args, out: &mut Output) -> Result<()> {
             .parent()
             .filter(|folder| !folder.as_os_str().is_empty())
             .is_some_and(crate::fsutil::chosen_folder_leads_away)
+        || crate::fsutil::link_points_remote(&graph)
     {
         return Err(format!(
             "{} leads to another machine; nothing is read or written there",
