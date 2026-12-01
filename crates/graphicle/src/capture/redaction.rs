@@ -259,7 +259,17 @@ fn quoted_end(text: &str, from: usize, quote: u8, escapes: usize) -> usize {
 fn mask_keyed(text: &str, count: &mut usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
-    for found in KEYED.captures_iter(text) {
+    let mut pos = 0;
+    while pos <= text.len() {
+        let Some(found) = KEYED.captures_at(text, pos) else {
+            break;
+        };
+        let whole = found.get(0).expect("the whole match");
+        let mut after = whole.end().max(whole.start() + 1);
+        while after < text.len() && !text.is_char_boundary(after) {
+            after += 1;
+        }
+        pos = after;
         let Some(value) = VALUE_GROUPS.iter().find_map(|name| found.name(name)) else {
             continue;
         };
@@ -283,11 +293,22 @@ fn mask_keyed(text: &str, count: &mut usize) -> String {
                 .rev()
                 .take_while(|b| **b == b'\\')
                 .count();
-            quoted_end(text, value.start(), quote, escapes).max(value.end())
+            let closing = quoted_end(text, value.start(), quote, escapes);
+            if closing == value.start() {
+                // An empty value: nothing to mask, and the match may have run
+                // into the next key, which is searched for again from here.
+                pos = value.start().max(whole.start() + 1);
+                while pos < text.len() && !text.is_char_boundary(pos) {
+                    pos += 1;
+                }
+                continue;
+            }
+            closing.max(value.end())
         };
         out.push_str(&text[last..value.start()]);
         out.push_str(MARKER);
         last = end;
+        pos = pos.max(end);
         *count += 1;
     }
     out.push_str(&text[last..]);
@@ -439,7 +460,15 @@ fn mask_base64(text: &str, count: &mut usize) -> String {
                 while next < lines.len() && width(next) == wrap && whole(next) {
                     next += 1;
                 }
+                // A shorter last line joins a group of several full lines,
+                // or a single line that is itself no path (a path before a
+                // narrower block must not take the block's first line).
+                let slashes = run[lines[first].0..lines[first].1]
+                    .bytes()
+                    .filter(|b| *b == b'/')
+                    .count();
                 if next < lines.len()
+                    && (next > first + 1 || slashes * 16 <= wrap)
                     && (1..=wrap).contains(&width(next))
                     && whole(next)
                     && !prose_word(&run[lines[next].0..lines[next].1])
@@ -548,7 +577,16 @@ fn net(text: &str) -> String {
 pub(crate) fn redact(text: &str) -> (String, usize) {
     let mut count = 0;
     let out = mask_pem(text, &mut count);
-    let out = mask_keyed(&out, &mut count);
+    // A keyed match can end where the next key begins (an empty value
+    // escaped twice): masking again until nothing changes catches that key.
+    let mut out = mask_keyed(&out, &mut count);
+    for _ in 0..4 {
+        let again = mask_keyed(&out, &mut count);
+        if again == out {
+            break;
+        }
+        out = again;
+    }
     let out = mask(&out, &BEARER, bearer_token, &mut count);
     let out = mask(&out, &BASIC, basic_credentials, &mut count);
     let out = mask(&out, &PRESIGNED, any, &mut count);
@@ -1285,5 +1323,32 @@ mod tests {
             ),
             "const KEY = \"[credential redacted]\";"
         );
+    }
+
+    /// Final review: an empty value escaped twice does not hide the key after
+    /// it, and a path line before a narrower wrapped block neither takes the
+    /// block's first line nor leaves its end unmasked.
+    #[test]
+    fn an_empty_escaped_value_and_a_path_before_a_block_leak_nothing() {
+        let secret = ["REALSECRET", "VALUE123456"].concat();
+        let text = format!(
+            r#"\\\"password\\\":\\\"\\\",\\\"api_key\\\":\\\"{secret}\\\""#
+        );
+        let out = masked(&text);
+        assert!(!out.contains(&secret), "{out}");
+        assert!(out.starts_with(r#"\\\"password\\\":\\\"\\\""#), "{out}");
+
+        let path = "/Users/alice/myprojects/backendservice/configuration/production/database/app";
+        let lines = [
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2",
+            "NTY3ODlBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWmFiY2RlZmdoaWprbG1ub3Bx",
+            "MTIzNDU2==",
+        ];
+        let text = format!("{path}\n{}", lines.join("\n"));
+        let out = masked(&text);
+        assert!(out.starts_with(path), "{out}");
+        for line in lines {
+            assert!(!out.contains(line), "{out}");
+        }
     }
 }
