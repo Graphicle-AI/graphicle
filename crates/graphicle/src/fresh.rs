@@ -659,15 +659,18 @@ fn staged_entries_in(folder: &Path, root: &Path) -> Option<Vec<Staged>> {
     let folded_prefix = fold(prefix);
     let mut inside = Vec::new();
     for entry in all {
+        // The folder is itself an index entry, or lies inside a gitlink (an
+        // unpopulated submodule): git lists nothing inside it, so the check
+        // scans.
+        if entry.gitlink && prefix.starts_with(&entry.name) {
+            return None;
+        }
         match entry.name.strip_prefix(prefix) {
-            Ok(name) => {
-                if !name.as_os_str().is_empty() {
-                    inside.push(Staged {
-                        gitlink: entry.gitlink,
-                        name: name.to_path_buf(),
-                    });
-                }
-            }
+            Ok(name) if name.as_os_str().is_empty() => return None,
+            Ok(name) => inside.push(Staged {
+                gitlink: entry.gitlink,
+                name: name.to_path_buf(),
+            }),
             Err(_) if cfg!(any(windows, target_os = "macos"))
                 && fold(&entry.name).starts_with(&folded_prefix) =>
             {
@@ -2580,6 +2583,26 @@ mod tests {
     /// and a subfolder's entries come from the whole index, named relative
     /// to it. On Unix `//x` is the local path `/x`.
     #[cfg(unix)]
+    #[test]
+    /// Final review: a synced folder that is itself a gitlink (an
+    /// unpopulated submodule), or lies inside one, has nothing listed inside
+    /// it by git, so the check scans instead of reporting it fresh.
+    fn a_folder_at_or_inside_a_gitlink_is_scanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = graphicle::path_guard::resolve_missing(dir.path()).unwrap();
+        let repo = tmp.join("app");
+        std::fs::create_dir_all(repo.join("pkg/deep")).unwrap();
+        if !test_git(&repo, &["init", "-q"]) {
+            return;
+        }
+        std::fs::write(repo.join("top.rs"), "fn main() {}\n").unwrap();
+        assert!(test_git(&repo, &["add", "top.rs"]));
+        let link = format!("160000,{},pkg", "1".repeat(40));
+        assert!(test_git(&repo, &["update-index", "--add", "--cacheinfo", &link]));
+        assert!(staged_entries_in(&repo.join("pkg"), &repo).is_none());
+        assert!(staged_entries_in(&repo.join("pkg/deep"), &repo).is_none());
+    }
+
     #[test]
     fn index_names_gitlinks_and_cased_git_files_are_read_as_git_reads_them() {
         let entry = |name: &str| format!("100644 {} 0\t{name}\0", "0".repeat(40));
