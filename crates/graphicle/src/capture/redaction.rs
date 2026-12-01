@@ -1331,9 +1331,7 @@ mod tests {
     #[test]
     fn an_empty_escaped_value_and_a_path_before_a_block_leak_nothing() {
         let secret = ["REALSECRET", "VALUE123456"].concat();
-        let text = format!(
-            r#"\\\"password\\\":\\\"\\\",\\\"api_key\\\":\\\"{secret}\\\""#
-        );
+        let text = format!(r#"\\\"password\\\":\\\"\\\",\\\"api_key\\\":\\\"{secret}\\\""#);
         let out = masked(&text);
         assert!(!out.contains(&secret), "{out}");
         assert!(out.starts_with(r#"\\\"password\\\":\\\"\\\""#), "{out}");

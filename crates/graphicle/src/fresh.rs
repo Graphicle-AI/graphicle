@@ -671,8 +671,9 @@ fn staged_entries_in(folder: &Path, root: &Path) -> Option<Vec<Staged>> {
                 gitlink: entry.gitlink,
                 name: name.to_path_buf(),
             }),
-            Err(_) if cfg!(any(windows, target_os = "macos"))
-                && fold(&entry.name).starts_with(&folded_prefix) =>
+            Err(_)
+                if cfg!(any(windows, target_os = "macos"))
+                    && fold(&entry.name).starts_with(&folded_prefix) =>
             {
                 return None;
             }
@@ -2576,17 +2577,11 @@ mod tests {
         assert!(git_state(&repo, store.path()).is_some());
     }
 
-    /// 0.1.21 review (s2): index names git compares byte by byte (`a//b`,
-    /// `a/./b`, a trailing `/`) are refused; a gitlink that is also a file
-    /// or a folder of tracked files makes the check scan; an ignore file
-    /// spelled in another case that is a link to another machine does too;
-    /// and a subfolder's entries come from the whole index, named relative
-    /// to it. On Unix `//x` is the local path `/x`.
-    #[cfg(unix)]
-    #[test]
     /// Final review: a synced folder that is itself a gitlink (an
     /// unpopulated submodule), or lies inside one, has nothing listed inside
     /// it by git, so the check scans instead of reporting it fresh.
+    #[cfg(unix)]
+    #[test]
     fn a_folder_at_or_inside_a_gitlink_is_scanned() {
         let dir = tempfile::tempdir().unwrap();
         let tmp = graphicle::path_guard::resolve_missing(dir.path()).unwrap();
@@ -2598,11 +2593,21 @@ mod tests {
         std::fs::write(repo.join("top.rs"), "fn main() {}\n").unwrap();
         assert!(test_git(&repo, &["add", "top.rs"]));
         let link = format!("160000,{},pkg", "1".repeat(40));
-        assert!(test_git(&repo, &["update-index", "--add", "--cacheinfo", &link]));
+        assert!(test_git(
+            &repo,
+            &["update-index", "--add", "--cacheinfo", &link]
+        ));
         assert!(staged_entries_in(&repo.join("pkg"), &repo).is_none());
         assert!(staged_entries_in(&repo.join("pkg/deep"), &repo).is_none());
     }
 
+    /// 0.1.21 review (s2): index names git compares byte by byte (`a//b`,
+    /// `a/./b`, a trailing `/`) are refused; a gitlink that is also a file
+    /// or a folder of tracked files makes the check scan; an ignore file
+    /// spelled in another case that is a link to another machine does too;
+    /// and a subfolder's entries come from the whole index, named relative
+    /// to it. On Unix `//x` is the local path `/x`.
+    #[cfg(unix)]
     #[test]
     fn index_names_gitlinks_and_cased_git_files_are_read_as_git_reads_them() {
         let entry = |name: &str| format!("100644 {} 0\t{name}\0", "0".repeat(40));

@@ -880,7 +880,11 @@ pub fn to_json(
     let workers = crate::par::workers(None);
     let _profiled = crate::profile::span("export.json.write");
     // A link at graph.json is replaced, never written through (a repository
-    // could ship one pointing at a file outside its output folder).
+    // could ship one pointing at a file outside its output folder); one that
+    // leads to another machine is refused outright (GHSA-g6c9-j4vm-mwq4).
+    if crate::fsutil::link_points_remote(output) {
+        return Err(crate::Error::from(crate::fsutil::refused()));
+    }
     paths::atomic_replace_output_with(
         output,
         |f| {
