@@ -37,7 +37,7 @@ order:
    excludes, and secrets such as `.env` files and keys. A folder that is not a
    Git repository works too.
 2. **Connects your coding agents.** It finds the agents installed on your
-   machine: Claude Code, Codex, Cursor, VS Code and Claude Desktop. It asks
+   machine: Claude Code, Codex, Grok Build (formerly Cursor), VS Code and Claude Desktop. It asks
    which ones to connect; the default is all of them. Each agent gets an
    entry that starts Graphicle's MCP server: the code graph's tools (with
    Graphify's names, such as `query_graph`), search over your code, documents

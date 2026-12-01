@@ -47,7 +47,7 @@ gets its own entry, named `graphicle-<project name>`, that names the project.
 | Client | Command | What it changes |
 |---|---|---|
 | Claude Code | `graphicle connect claude-code` | `.mcp.json` in the current folder |
-| Cursor | `graphicle connect cursor` | `~/.cursor/mcp.json` |
+| Grok Build (formerly Cursor) | `graphicle connect cursor` | `~/.cursor/mcp.json` |
 | VS Code | `graphicle connect vscode` | `.vscode/mcp.json` in the current folder |
 | Codex | `graphicle connect codex` | Runs `codex mcp add graphicle-<project name> …` |
 | Claude Desktop | `graphicle connect claude` | `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `~/.config/Claude/claude_desktop_config.json` on Linux |

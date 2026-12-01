@@ -87,8 +87,8 @@ each file first. It never deletes `graphify-out/` or Graphify's skill.
 Any MCP client.
 
 - `graphicle setup` connects the agents it finds, and `graphicle connect`
-  writes the settings for one: Claude Code (`claude-code`), Cursor
-  (`cursor`), VS Code (`vscode`), Codex (`codex`), Claude Desktop (`claude`),
+  writes the settings for one: Claude Code (`claude-code`), Grok Build,
+  formerly Cursor (`cursor`), VS Code (`vscode`), Codex (`codex`), Claude Desktop (`claude`),
   Muse Code (`muse`) and OpenCode (`opencode`). [agents.md](agents.md) lists what each one gets and how to undo
   it. Other clients take a short JSON entry ([mcp.md](mcp.md#other-clients)).
 - Session capture supports Claude Code and Codex. Setup turns it on.

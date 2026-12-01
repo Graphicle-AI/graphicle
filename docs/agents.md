@@ -185,7 +185,7 @@ project.
   Graphicle's markers in `config.toml`) and delete the hooks whose command
   contains `hook codex` from `hooks.json`.
 
-## Cursor
+## Grok Build (formerly Cursor)
 
 | What | Where | Written by |
 |---|---|---|

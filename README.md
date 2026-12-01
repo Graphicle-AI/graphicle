@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <sub>Works with Claude Code · Codex · Cursor · VS Code · Claude Desktop · OpenCode · any MCP client. Local: no API key, no account, no telemetry.</sub>
+  <sub>Works with Claude Code · Codex · Grok Build (formerly Cursor) · VS Code · Claude Desktop · OpenCode · any MCP client. Local: no API key, no account, no telemetry.</sub>
 </p>
 
 <p align="center">
@@ -86,7 +86,7 @@ More: [packs for long-context models](docs/pack.md) · [reviews of a branch](doc
 |---|---|---|
 | Claude Code | `.mcp.json` in the repository | hooks in `.claude/settings.local.json` |
 | Codex | `~/.codex/config.toml` | hooks in `~/.codex/hooks.json` |
-| Cursor | `~/.cursor/mcp.json` | |
+| Grok Build (formerly Cursor) | `~/.cursor/mcp.json` | |
 | VS Code | `.vscode/mcp.json` in the repository | |
 | Claude Desktop | `claude_desktop_config.json` | |
 | Muse Code | `~/.config/muse/settings.json` ([Muse Code](docs/muse-code.md)) | preview: `graphicle connect muse --hooks` |
