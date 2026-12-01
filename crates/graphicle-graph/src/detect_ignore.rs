@@ -803,7 +803,12 @@ fn config_paths_are_local(
                     }
                     continue;
                 }
-                if rest.starts_with(b"~") || (prefixed && !git_absolute) {
+                // `~user/...` (another account's home) is not checked here:
+                // it is refused rather than left to git.
+                if !prefixed && rest.starts_with(b"~") {
+                    return Err(());
+                }
+                if prefixed && !git_absolute {
                     continue;
                 }
                 rest
@@ -868,13 +873,8 @@ fn below_home(value: &[u8]) -> Option<&[u8]> {
 /// to another machine or share ([`fsutil::chosen_folder_leads_away`]). With
 /// no home known, git cannot expand the value either.
 fn home_value_stays(rest: &[u8]) -> bool {
-    let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
-    // Git for Windows takes the profile folder when `HOME` is not set.
-    #[cfg(windows)]
-    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()));
-    let Some(home) = home else {
-        return true;
-    };
+    // git appends the rest to the home as text: a rest that is itself
+    // rooted (`~//host/share`, `~/C:/x`) would not stay below it.
     #[cfg(unix)]
     let rest = {
         use std::os::unix::ffi::OsStrExt;
@@ -884,10 +884,46 @@ fn home_value_stays(rest: &[u8]) -> bool {
     let Ok(rest) = std::str::from_utf8(rest).map(Path::new) else {
         return false;
     };
-    let path = PathBuf::from(home).join(rest);
-    both_forms(&path)
-        .iter()
-        .all(|form| !fsutil::chosen_folder_leads_away(form))
+    if rest.components().any(|part| {
+        matches!(
+            part,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        )
+    }) {
+        return false;
+    }
+    // Every home git may take: `HOME` when it is set (an empty one makes
+    // the value absolute, so it is refused), and on Windows without `HOME`
+    // both `HOMEDRIVE` + `HOMEPATH` and the profile folder. No home known:
+    // refused rather than guessed.
+    let mut homes: Vec<PathBuf> = Vec::new();
+    match std::env::var_os("HOME") {
+        Some(home) if home.is_empty() => return false,
+        Some(home) => homes.push(PathBuf::from(home)),
+        None => {
+            #[cfg(windows)]
+            {
+                if let (Some(drive), Some(path)) =
+                    (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
+                {
+                    let mut joined = drive;
+                    joined.push(path);
+                    if !joined.is_empty() {
+                        homes.push(PathBuf::from(joined));
+                    }
+                }
+                if let Some(profile) = std::env::var_os("USERPROFILE").filter(|p| !p.is_empty()) {
+                    homes.push(PathBuf::from(profile));
+                }
+            }
+        }
+    }
+    !homes.is_empty()
+        && homes.iter().all(|home| {
+            both_forms(&home.join(rest))
+                .iter()
+                .all(|form| !fsutil::chosen_folder_leads_away(form))
+        })
 }
 /// Whether a config key (lowercased) names a command that the git commands
 /// Graphicle runs (`status`, `ls-files`, `rev-parse`, `config`) may start: a
@@ -3007,6 +3043,36 @@ mod tests {
         assert!(git_dir_is_local(&repo));
         config(&format!("[core]\n\texcludesFile = ~/{climb}\n"));
         assert!(!git_dir_is_local(&repo));
+    }
+
+    /// Final review: a `~` value whose rest is itself rooted, or that names
+    /// another account's home, is refused instead of checked against a path
+    /// git would not use.
+    #[cfg(unix)]
+    #[test]
+    fn home_values_that_do_not_stay_below_the_home_are_refused() {
+        assert!(!home_value_stays(b"//graphicle-test.invalid/share/x"));
+        assert!(!home_value_stays(b"/etc/x"));
+        if std::env::var_os("HOME").is_none_or(|home| home.is_empty()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let repo = tmp.join("repo");
+        let git = repo.join(".git");
+        bare_git_folder(&git);
+        let config = |text: &str| fs::write(git.join("config"), text).unwrap();
+        config("[core]\n\texcludesFile = ~/.gitignore\n");
+        assert!(git_dir_is_local(&repo));
+        for value in [
+            "~///graphicle-test.invalid/s/x",
+            "~//etc/x",
+            "~bin/../tmp/x",
+            "~nobody/x",
+        ] {
+            config(&format!("[core]\n\texcludesFile = {value}\n"));
+            assert!(!git_dir_is_local(&repo), "{value}");
+        }
     }
 }
 
