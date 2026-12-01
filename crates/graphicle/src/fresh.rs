@@ -652,17 +652,31 @@ fn staged_entries_in(folder: &Path, root: &Path) -> Option<Vec<Staged>> {
         return staged_entries(folder);
     }
     let all = parse_staged(&git(root, &["ls-files", "--stage", "-z"])?)?;
-    Some(
-        all.into_iter()
-            .filter_map(|entry| {
-                let name = entry.name.strip_prefix(prefix).ok()?;
-                (!name.as_os_str().is_empty()).then(|| Staged {
-                    gitlink: entry.gitlink,
-                    name: name.to_path_buf(),
-                })
-            })
-            .collect(),
-    )
+    // On Windows and macOS git may match the folder to index names that
+    // differ from it only in ASCII case: such names are not listed here, so
+    // the check scans instead.
+    let fold = |path: &Path| PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
+    let folded_prefix = fold(prefix);
+    let mut inside = Vec::new();
+    for entry in all {
+        match entry.name.strip_prefix(prefix) {
+            Ok(name) => {
+                if !name.as_os_str().is_empty() {
+                    inside.push(Staged {
+                        gitlink: entry.gitlink,
+                        name: name.to_path_buf(),
+                    });
+                }
+            }
+            Err(_) if cfg!(any(windows, target_os = "macos"))
+                && fold(&entry.name).starts_with(&folded_prefix) =>
+            {
+                return None;
+            }
+            Err(_) => {}
+        }
+    }
+    Some(inside)
 }
 
 /// [`staged_entries`]' reading of git's output. git keeps the index sorted
@@ -855,6 +869,16 @@ fn untracked_repos_are_local(folder: &Path, staged: &[Staged]) -> bool {
     } else {
         Default::default()
     };
+    // The same collision without regard to case, where git may fold it.
+    if folds {
+        let folded_files: HashSet<PathBuf> = files.iter().map(|path| key(path)).collect();
+        if folded_gitlinks
+            .iter()
+            .any(|link| folded_tracked.contains(link) || folded_files.contains(link))
+        {
+            return false;
+        }
+    }
     let mut listed = 0usize;
     // The folders below `relative` (none for a folder that cannot be read,
     // as git passes over it), `None` past the entry limit.
