@@ -879,7 +879,9 @@ pub fn to_json(
     };
     let workers = crate::par::workers(None);
     let _profiled = crate::profile::span("export.json.write");
-    paths::atomic_replace_with(
+    // A link at graph.json is replaced, never written through (a repository
+    // could ship one pointing at a file outside its output folder).
+    paths::atomic_replace_output_with(
         output,
         |f| {
             let mut buffered = std::io::BufWriter::with_capacity(1 << 20, f);

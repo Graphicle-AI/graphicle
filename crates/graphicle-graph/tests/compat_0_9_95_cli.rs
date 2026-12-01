@@ -854,13 +854,12 @@ fn skill_install_replaces_links_at_the_skill_files() {
 
 #[cfg(unix)]
 #[test]
-fn graph_json_links_are_replaced_by_rebuilds_and_followed_by_exports() {
+fn graph_json_links_are_replaced_by_rebuilds_and_exports() {
     // Upstream's `_rebuild_code` renames its new graph over graph.json
     // (`os_replace_with_fallback(graph_tmp, existing_graph)`), so a link
-    // there is replaced, with or without clustering; `to_json` (extract,
-    // cluster-only) writes through a link, as `write_json_atomic` does for
-    // shared output folders (test_atomic_writes.py). GraphML is renamed over
-    // its output.
+    // there is replaced, with or without clustering. Graphicle's `to_json`
+    // (extract, cluster-only) replaces a link too, unlike upstream, which
+    // writes through it. GraphML is renamed over its output.
     use graphicle::watch::{self, RebuildOptions};
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
@@ -903,13 +902,13 @@ fn graph_json_links_are_replaced_by_rebuilds_and_followed_by_exports() {
             "no_cluster={no_cluster}"
         );
     }
-    // cluster-only writes through the link (upstream `to_json`): the link
-    // stays and the file it names is replaced.
-    use std::os::unix::fs::MetadataExt;
+    // cluster-only replaces the link too (0.1.21, a deliberate difference
+    // from upstream's `to_json`, which writes through it): the file the link
+    // named is left alone.
     let target = outside.join("shared.json");
     fs::rename(&graph, &target).unwrap();
     symlink(&target, &graph).unwrap();
-    let inode = fs::metadata(&target).unwrap().ino();
+    let before = fs::read_to_string(&target).unwrap();
     let r = run(&[
         "cluster-only",
         root.to_str().unwrap(),
@@ -917,8 +916,8 @@ fn graph_json_links_are_replaced_by_rebuilds_and_followed_by_exports() {
         "--no-label",
     ]);
     assert_eq!(r.exit_code, 0, "{}", r.stderr);
-    assert!(graph.is_symlink());
-    assert_ne!(fs::metadata(&target).unwrap().ino(), inode);
+    assert!(!graph.is_symlink());
+    assert_eq!(fs::read_to_string(&target).unwrap(), before);
     // GraphML is renamed over its output: a link there is replaced.
     let g = graphicle::graph::Graph::from_node_link(
         &json!({"directed": false, "multigraph": false, "graph": {},

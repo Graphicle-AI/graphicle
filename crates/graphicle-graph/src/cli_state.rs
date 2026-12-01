@@ -14,7 +14,8 @@ use std::{
 /// `separators=(",", ":")` and ASCII escapes. The graph.json writes of the
 /// command line are compact (Graphify 0.9.86, #3413).
 pub(crate) fn write_json_compact(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
-    paths::write_json_atomic_compact(path, value, true)
+    // A link at the name is replaced, never written through.
+    paths::write_output_json_with(path, value, None, true, true)
 }
 /// A JSON object without some of its keys, serialized in place:
 /// `{k: v for k, v in data.items() if k not in keys}`.
