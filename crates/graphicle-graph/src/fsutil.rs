@@ -380,6 +380,19 @@ pub fn open_write_no_follow(
     if is_link(path) {
         return Err(link_not_written(path));
     }
+    // An existing reparse point that is no link (a cloud placeholder, a
+    // deduplicated file) cannot be overwritten through a handle that opens
+    // the reparse point itself: it is opened as usual.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && !meta.file_type().is_symlink()
+            && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return requested.open(path);
+        }
+    }
     let mut options = requested.clone();
     #[cfg(unix)]
     {
@@ -430,6 +443,9 @@ pub fn write_no_follow(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// have checked.
 pub fn read_text_no_follow(path: &Path) -> io::Result<String> {
     use std::io::Read;
+    if is_link(path) {
+        return Err(refused());
+    }
     let mut text = String::new();
     open_no_follow_unchecked(path)?.read_to_string(&mut text)?;
     Ok(text)
