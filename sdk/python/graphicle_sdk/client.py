@@ -580,9 +580,9 @@ class Project:
         ``state``. Jobs run only while a worker runs (``graphicle serve`` or ``graphicle worker``).
         Each status request uses at most the remaining wait timeout.
         """
-        if not math.isfinite(timeout) or timeout < 0:
+        if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout < 0:
             raise ValueError("timeout must be finite and non-negative")
-        if not math.isfinite(interval) or interval <= 0:
+        if isinstance(interval, bool) or not math.isfinite(interval) or interval <= 0:
             raise ValueError("interval must be finite and positive")
         deadline = time.monotonic() + timeout
         delay = min(0.05, interval)
@@ -596,11 +596,11 @@ class Project:
                 if error.status is None and time.monotonic() >= deadline:
                     raise TimeoutError(f"Job {job_id} did not finish within {timeout} s") from error
                 raise
+            if job.get("state") not in PENDING_STATES:
+                return job
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"Job {job_id} did not finish within {timeout} s")
-            if job.get("state") not in PENDING_STATES:
-                return job
             time.sleep(min(delay, remaining))
             delay = min(delay * 2, interval)
 
