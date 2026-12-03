@@ -3,6 +3,39 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
+## 0.1.22 - 2026-12-03
+
+Every crate is at 0.1.22, and `graphicle --version` prints
+`graphicle 0.1.22 (core)`. The Python and TypeScript SDKs are at 0.1.22 too.
+This release moves the default OpenAI model off `gpt-5-mini`, which OpenAI
+shuts down on 11 December 2026.
+
+### Changed
+
+- `graphicle config set model openai`, and `setup` when `OPENAI_API_KEY` is
+  set, now write `gpt-6.1-terra`, the model OpenAI names as the replacement
+  for `gpt-5-mini`. A `models.json` that already names `gpt-5-mini` keeps it
+  and will fail after 11 December: run `graphicle config set model openai`
+  again, or edit the model in the file. A model given as `openai:MODEL` is
+  unchanged. `gpt-6.1-terra` is priced higher than `gpt-5-mini` (#55, by
+  @leninworld).
+
+### Fixed
+
+- In read-only mode (`--read-only` or `GRAPHICLE_READ_ONLY=1`),
+  `graphicle backup` no longer writes into the data folder: without a PATH,
+  or with a PATH inside the data folder (also through a link), it is
+  refused before anything is written. A backup to a path outside the data
+  folder still works (#56, by @leninworld).
+- Python SDK: `Project.wait` returns a job that finished during its last
+  status check instead of raising `TimeoutError`, and refuses `True` or
+  `False` as `timeout` or `interval` (#57, by @Pybsama).
+- TypeScript SDK: an error response whose body is not JSON, such as a
+  proxy's plain-text or HTML 429 or 503, now raises `GraphicleError` with
+  its status, `retryAfterSeconds` and text instead of a non-JSON error that
+  dropped them; a `Retry-After` value that is neither whole seconds nor a
+  date is ignored (#58, by @Pybsama).
+
 ## 0.1.21 - 2026-12-01
 
 Every crate is at 0.1.21, and `graphicle --version` prints
