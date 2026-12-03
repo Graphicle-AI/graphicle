@@ -281,3 +281,108 @@ fn a_read_only_pack_writes_no_query_file() {
     );
     assert!(files(&data) == before, "the data folder changed");
 }
+
+/// A backup in the data folder is refused before it writes anything, while a
+/// backup explicitly written outside the data folder remains allowed.
+#[test]
+fn read_only_backup_writes_only_outside_the_data_folder() {
+    if graphicle_runtime::db::postgres_configured() {
+        eprintln!(
+            "skipped: read-only mode opens SQLite data folders; GRAPHICLE_DATABASE_URL is set"
+        );
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let docs = dir.path().join("docs");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("backup.md"), "# Backup\n\nKeep a safe copy.\n").unwrap();
+    let mut sync = graphicle(&home, &data, &docs);
+    sync.args(["sync", ".", "--json"]);
+    ok(sync);
+    let before = files(&data);
+
+    let mut default = graphicle(&home, &data, &docs);
+    default.args(["--read-only", "backup"]);
+    let refused = output(default);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("would be written into the data folder"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        files(&data) == before,
+        "the default backup changed the data folder"
+    );
+    assert!(!data.join("backups").exists());
+
+    let mut absolute_inside = graphicle(&home, &data, &docs);
+    absolute_inside
+        .args(["--read-only", "backup"])
+        .arg(data.join("copy.sqlite3"));
+    let refused = output(absolute_inside);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("would be written into the data folder"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        files(&data) == before,
+        "an explicit backup inside the data folder changed it"
+    );
+
+    let mut relative_inside = graphicle(&home, &data, &data);
+    relative_inside.args(["--read-only", "backup", "copy.sqlite3"]);
+    let refused = output(relative_inside);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("would be written into the data folder"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        files(&data) == before,
+        "a relative backup inside the data folder changed it"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&data, outside.join("link")).unwrap();
+        let mut through_symlink = graphicle(&home, &data, &docs);
+        through_symlink
+            .args(["--read-only", "backup"])
+            .arg(outside.join("link").join("copy.sqlite3"));
+        let refused = output(through_symlink);
+        assert!(!refused.status.success());
+        assert!(
+            String::from_utf8_lossy(&refused.stderr)
+                .contains("would be written into the data folder"),
+            "{}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(
+            files(&data) == before,
+            "a backup through a symlink changed the data folder"
+        );
+    }
+
+    let outside = dir.path().join("outside.sqlite3");
+    let mut explicit = graphicle(&home, &data, &docs);
+    explicit
+        .args(["--read-only", "backup"])
+        .arg(outside.as_os_str());
+    ok(explicit);
+    assert!(outside.is_file(), "the explicit backup was not written");
+    assert!(
+        files(&data) == before,
+        "the explicit backup changed the data folder"
+    );
+}
