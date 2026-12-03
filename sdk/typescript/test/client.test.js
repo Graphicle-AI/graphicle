@@ -49,6 +49,79 @@ test("quota errors preserve Retry-After and do not retry a write", async t => {
   assert.equal(calls, 1);
 });
 
+test("non-JSON HTTP errors preserve Retry-After and response text while 2xx non-JSON still fails", async t => {
+  const futureDate = new Date(Date.now() + 30_000).toUTCString();
+  const longText = "x".repeat(2500);
+  const url = await server(t, (req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(429, {"content-type": "text/plain", "retry-after": "60"});
+      res.end("Rate limit exceeded\n");
+    } else if (req.url === "/v1/workspaces/workspace-1/usage") {
+      res.writeHead(503, {"content-type": "text/html", "retry-after": futureDate});
+      res.end(longText);
+    } else if (req.url === "/api/workspaces/workspace-1/repositories") {
+      res.writeHead(502, {"content-type": "text/plain", "retry-after": "15"});
+      res.end("   \n");
+    } else {
+      res.writeHead(200, {"content-type": "text/html"});
+      res.end("<html>not json</html>");
+    }
+  });
+  const c = client(url);
+  await assert.rejects(c.health(), error =>
+    error instanceof GraphicleError
+    && error.status === 429
+    && error.retryAfterSeconds === 60
+    && error.body === "Rate limit exceeded"
+    && error.message === "Rate limit exceeded");
+  await assert.rejects(c.usage(), error =>
+    error instanceof GraphicleError
+    && error.status === 503
+    && error.retryAfterSeconds >= 25 && error.retryAfterSeconds <= 35
+    && error.body === longText
+    && error.message.length === 2000);
+  await assert.rejects(c.projects(), error =>
+    error instanceof GraphicleError
+    && error.status === 502
+    && error.retryAfterSeconds === 15
+    && error.body === null
+    && error.message === "Graphicle request failed");
+  await assert.rejects(c.request("GET", "/ok-html"), error =>
+    error instanceof GraphicleError
+    && error.status === 200
+    && error.message === "The service returned a non-JSON response"
+    && error.retryAfterSeconds === undefined);
+});
+
+test("Retry-After trims delay seconds and ignores non-date numeric values", async () => {
+  const cases = [
+    [" 60 ", 60],
+    ["0", 0],
+    ["", undefined],
+    ["   ", undefined],
+    ["-5", undefined],
+    ["12.5", undefined],
+    ["9".repeat(400), undefined],
+    ["Wed, 21 Oct 2015 07:28:00 GMT", 0],
+    ["not-a-date", undefined],
+  ];
+  for (const [header, expected] of cases) {
+    const c = client("https://example.com", {
+      fetch: async () => ({
+        ok: false,
+        status: 429,
+        headers: {get: name => name.toLowerCase() === "retry-after" ? header : null},
+        text: async () => "Too Many Requests"
+      })
+    });
+    await assert.rejects(c.health(), error =>
+      error instanceof GraphicleError
+      && error.status === 429
+      && error.retryAfterSeconds === expected
+      && error.body === "Too Many Requests");
+  }
+});
+
 test("timeouts are explicit about uncertain mutation completion", async t => {
   let calls = 0;
   const url = await server(t, async req => { for await (const _ of req) {} calls++; });

@@ -19,6 +19,18 @@ function plainObject(value) {
   return value;
 }
 
+function parseRetryAfter(header) {
+  const retry = header?.trim();
+  if (!retry) return undefined;
+  if (/^\d+$/.test(retry)) {
+    const seconds = Number(retry);
+    return Number.isFinite(seconds) ? seconds : undefined;
+  }
+  if (!/[a-zA-Z]/.test(retry)) return undefined;
+  const timestamp = Date.parse(retry);
+  return Number.isFinite(timestamp) ? Math.max(0, Math.ceil((timestamp - Date.now()) / 1000)) : undefined;
+}
+
 function isLoopbackHost(hostname) {
   const host = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
   if (host.toLowerCase() === "localhost" || host === "::1") return true;
@@ -69,16 +81,21 @@ export class Graphicle {
       if (response.status === 204 || response.status === 202 && response.headers.get("content-length") === "0") return null;
       const raw = await response.text();
       let value;
+      let parsed = true;
       try { value = raw ? JSON.parse(raw) : null; }
-      catch { throw new GraphicleError("The service returned a non-JSON response", {status: response.status}); }
+      catch { parsed = false; }
       if (!response.ok) {
-        const retry = response.headers.get("retry-after");
-        const retryAfterSeconds = retry == null ? undefined : /^\d+$/.test(retry) ? Number(retry) : Math.max(0, Math.ceil((Date.parse(retry) - Date.now()) / 1000));
-        throw new GraphicleError(typeof value?.error === "string" ? value.error : "Graphicle request failed", {
-          status: response.status, body: value,
-          retryAfterSeconds: Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : undefined
+        const text = parsed ? "" : raw.trim();
+        const message = parsed
+          ? (typeof value?.error === "string" ? value.error : "Graphicle request failed")
+          : (text.slice(0, 2000) || "Graphicle request failed");
+        throw new GraphicleError(message, {
+          status: response.status,
+          body: parsed ? value : (text || null),
+          retryAfterSeconds: parseRetryAfter(response.headers.get("retry-after"))
         });
       }
+      if (!parsed) throw new GraphicleError("The service returned a non-JSON response", {status: response.status});
       return value;
     } catch (error) {
       if (error instanceof GraphicleError) throw error;
