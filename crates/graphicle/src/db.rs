@@ -1271,6 +1271,13 @@ pub fn read_only() -> bool {
     READ_ONLY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Pass this process's read-only mode to a child Graphicle process.
+pub fn pass_read_only(command: &mut std::process::Command, on: bool) {
+    if on {
+        command.env("GRAPHICLE_READ_ONLY", "1");
+    }
+}
+
 /// A SQLite `file:` URI that opens `path` read-only and immutable: SQLite
 /// then reads the file as it is, creates no `-shm` or `-wal` file and takes
 /// no locks, so nothing beside the store changes (and a store on read-only
@@ -3892,6 +3899,28 @@ pub fn store_file(directory: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pass_read_only_sets_only_when_on() {
+        let value = |command: &std::process::Command| {
+            command
+                .get_envs()
+                .find(|(name, _)| *name == "GRAPHICLE_READ_ONLY")
+                .map(|(_, value)| value.map(|value| value.to_owned()))
+        };
+        let mut on = std::process::Command::new("graphicle");
+        pass_read_only(&mut on, true);
+        assert_eq!(value(&on), Some(Some("1".into())));
+
+        let mut off = std::process::Command::new("graphicle");
+        pass_read_only(&mut off, false);
+        assert_eq!(value(&off), None);
+
+        let mut preset = std::process::Command::new("graphicle");
+        preset.env("GRAPHICLE_READ_ONLY", "0");
+        pass_read_only(&mut preset, false);
+        assert_eq!(value(&preset), Some(Some("0".into())));
+    }
 
     /// A SQLite file that is not a store (a backup, its private copy)
     /// opens through a linked folder, as every macOS temporary folder is,

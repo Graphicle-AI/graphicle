@@ -271,6 +271,7 @@ fn context_of(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
+    crate::db::pass_read_only(&mut command, crate::db::read_only());
     let Ok(mut child) = command.spawn() else {
         return Ok(None);
     };
