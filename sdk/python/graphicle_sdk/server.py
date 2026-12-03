@@ -50,11 +50,12 @@ class LocalServer:
                  *, name: str = "My workspace", port: int = 0, env: Optional[Mapping[str, str]] = None,
                  startup_timeout: float = 60.0, stop_timeout: float = 10.0, timeout: float = 60.0,
                  serve_args: Sequence[str] = ()) -> None:
-        resolved = binary or os.environ.get("GRAPHICLE_BIN") or shutil.which("graphicle")
+        search_path = env.get("PATH", os.defpath) if env is not None else None
+        env_bin = env.get("GRAPHICLE_BIN") if env is not None else os.environ.get("GRAPHICLE_BIN")
+        resolved = binary or env_bin or shutil.which("graphicle", path=search_path)
         if not resolved:
             raise FileNotFoundError("graphicle binary not found; pass binary= or set GRAPHICLE_BIN")
         executable = os.path.expanduser(os.fspath(resolved))
-        search_path = env.get("PATH", os.defpath) if env is not None else None
         self.binary = Path(shutil.which(executable, path=search_path) or executable).resolve()
         self.data_dir = Path(data_dir).expanduser()
         self.config = Path(config).expanduser() if config is not None else None
