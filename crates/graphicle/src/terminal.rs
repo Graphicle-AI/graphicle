@@ -4576,7 +4576,12 @@ pub struct Doctor<'a> {
 /// command that fixes it. With `fix`, first apply the safe fixes (re-sync the
 /// project, which rebuilds its graph; rewrite agent entries whose program is
 /// missing) and check again. A missing data folder is reported, not created.
+/// In read-only mode ([`crate::db::read_only`]) `fix` is refused: the fixes
+/// write.
 pub fn doctor(options: &Doctor<'_>) -> Result<Value> {
+    if options.fix && crate::db::read_only() {
+        return Err(Error::bad(crate::db::READ_ONLY_REFUSAL));
+    }
     let mut fixed = Vec::new();
     if options.fix {
         fixed = apply_fixes(options);
