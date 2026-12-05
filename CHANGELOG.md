@@ -3,6 +3,38 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
+## 0.1.23 - 2026-12-05
+
+Every crate is at 0.1.23, and `graphicle --version` prints
+`graphicle 0.1.23 (core)`. The Python and TypeScript SDKs are at 0.1.23 too.
+
+### Security
+
+- Spreadsheets are read with calamine 0.39.0 (RUSTSEC-2026-0628, high). In
+  calamine 0.38, a crafted `.xls`, `.xlsb` or `.ods` file in a synced folder
+  or an upload could crash the document conversion process or make it
+  allocate without bound. calamine 0.39.0 checks the lengths, offsets and
+  counts it reads, and now uses `cfb` 0.16 (MIT) for the compound file
+  format. A malformed spreadsheet that 0.1.22 read may now be refused.
+
+### Fixed
+
+- `--read-only` now reaches the processes Graphicle starts itself on the
+  same data folder: the session import a lifecycle hook starts, Muse Code's
+  session pack, the prompt hook's `context` and the background graph build.
+  Before, only `GRAPHICLE_READ_ONLY=1` reached them, so
+  `graphicle --read-only hook claude-code stop` could write the session into
+  the data folder (#59, by @leninworld).
+- In read-only mode, Muse Code's session map is no longer built: the
+  detached `hook muse pack` a session start runs created
+  `muse-code-packs/`, its lock and the pack in the data folder. A pack
+  already there is still read (#62, by @leninworld).
+- `setup`, `connect` and `disconnect` are refused in read-only mode before
+  they start, as `init` and `login` are. Before, `connect` and `disconnect`
+  edited the agent's configuration and wrote the data folder's record of
+  agent changes, and `setup` stopped part way with a storage error (#63,
+  by @leninworld).
+
 ## 0.1.22 - 2026-12-03
 
 Every crate is at 0.1.22, and `graphicle --version` prints
