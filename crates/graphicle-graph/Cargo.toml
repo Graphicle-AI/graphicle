@@ -129,7 +129,7 @@ smallvec = "=1.16.1"
 wait-timeout = "0.2"
 # zip 9.0.5 is the first release with every published zip advisory fixed.
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
-calamine = { version = "0.38", features = ["dates"] }
+calamine = { version = "0.39", features = ["dates"] }
 pdf-extract = "0.12"
 md-5 = "0.10"
 encoding_rs = "0.8"
