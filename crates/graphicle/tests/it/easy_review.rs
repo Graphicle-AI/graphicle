@@ -721,6 +721,57 @@ fn open_never_sends_the_key_to_a_server_it_cannot_trust() {
     assert!(shown.contains("Server    "), "{shown}");
 }
 
+/// In read-only mode `doctor --fix` is refused before any fix runs, by flag
+/// or variable, and leaves the agent's file and the data folder as they were;
+/// `doctor` alone still reports the broken entry.
+#[test]
+fn a_read_only_doctor_fix_is_refused_and_changes_nothing() {
+    let m = Machine::new();
+    let repo = m.repo("code/app");
+    m.json(&repo, &["sync", "."]);
+    m.json(&repo, &["connect", "claude-code"]);
+
+    let mcp = repo.join(".mcp.json");
+    let mut document = read_json(&mcp);
+    document["mcpServers"]["graphicle"]["args"] = json!(["--project", "."]);
+    std::fs::write(&mcp, serde_json::to_string_pretty(&document).unwrap()).unwrap();
+    let mcp_before = read(&mcp);
+    let data_before = tree(&m.data);
+
+    let refused = m.run(&repo, &["--read-only", "doctor", "--fix"]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(stderr(&refused).contains("read-only"), "{refused:?}");
+    assert_eq!(read(&mcp), mcp_before);
+    assert_eq!(tree(&m.data), data_before);
+
+    let refused = m.run_with(
+        &repo,
+        &m.data,
+        &["doctor", "--fix"],
+        &[("GRAPHICLE_READ_ONLY", "1")],
+    );
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(stderr(&refused).contains("read-only"), "{refused:?}");
+    assert_eq!(read(&mcp), mcp_before);
+    assert_eq!(tree(&m.data), data_before);
+
+    let doctor = m.run(&repo, &["--read-only", "doctor"]);
+    assert_eq!(doctor.status.code(), Some(1), "{doctor:?}");
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert!(
+        checks(&report, "client")
+            .iter()
+            .any(|(state, detail, _)| state == "fail"
+                && detail.contains("no longer runs graphicle mcp")),
+        "{report:#}"
+    );
+    assert_eq!(read(&mcp), mcp_before);
+    assert_eq!(tree(&m.data), data_before);
+
+    m.json(&repo, &["doctor", "--fix"]);
+    assert!(read(&mcp).contains("\"mcp\""));
+}
+
 /// Doctor and status report a Graphicle entry that no longer runs `graphicle
 /// mcp`, a client file that is no longer JSON, missing Git and capture
 /// hooks, and agents left connected to a data folder that is gone; `--fix`
