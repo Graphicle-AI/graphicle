@@ -1242,6 +1242,9 @@ where
             &command,
             Command::Login { .. }
                 | Command::Init { .. }
+                | Command::Setup { .. }
+                | Command::Connect { .. }
+                | Command::Disconnect { .. }
                 | Command::Restore { .. }
                 | Command::ImportSqlite { .. }
                 | Command::Usage {
