@@ -73,6 +73,7 @@ mod query_file;
 mod query_graph_source;
 mod query_variants;
 mod read_only;
+mod read_only_agents;
 mod receipts;
 mod redis_worker;
 mod release_0_4;
