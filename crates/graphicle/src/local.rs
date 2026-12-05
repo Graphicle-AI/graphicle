@@ -1516,6 +1516,7 @@ pub fn spawn_graph_build(directory: &Path, repository: &str) -> Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    crate::db::pass_read_only(&mut command, crate::db::read_only());
     // Windows will not rename or delete a folder a running process has as
     // its current folder, so the build does not keep the caller's (often
     // the project) for its whole run.

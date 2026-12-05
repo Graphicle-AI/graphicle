@@ -2894,6 +2894,7 @@ fn hook(
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
+            crate::db::pass_read_only(&mut command, crate::db::read_only());
             // Its own process group: a client ending the hook's group on
             // timeout does not stop the import.
             let _ = crate::platform::spawn_detached(&mut command);

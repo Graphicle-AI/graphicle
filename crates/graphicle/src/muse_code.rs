@@ -437,6 +437,7 @@ pub fn session_pack(directory: &Path, project: &str, tokens: u64) -> Option<Stri
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
+        crate::db::pass_read_only(&mut command, crate::db::read_only());
         let _ = crate::platform::spawn_detached(&mut command);
     }
     kept.and_then(|_| std::fs::read_to_string(&path).ok())

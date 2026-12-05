@@ -4,9 +4,13 @@
 //! is read.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+const CLAUDE_SESSION: &str = "5c0ffee0-1111-4222-8333-944445555666";
 
 /// Every file under `folder`, with its bytes.
 fn files(folder: &Path) -> BTreeMap<String, Vec<u8>> {
@@ -16,6 +20,8 @@ fn files(folder: &Path) -> BTreeMap<String, Vec<u8>> {
         for entry in std::fs::read_dir(&next).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
+                let name = path.strip_prefix(folder).unwrap().display().to_string();
+                out.insert(format!("{name}/"), Vec::new());
                 stack.push(path);
             } else {
                 let name = path.strip_prefix(folder).unwrap().display().to_string();
@@ -57,6 +63,175 @@ fn ok(command: Command) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn hook(mut command: Command, input: &str) -> Output {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = crate::fork_guard::spawn(&mut command).unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// A completed, uncaptured Claude Code turn in its JSONL transcript shape.
+fn claude_transcript(cwd: &Path) -> String {
+    let record = |kind: &str, at: &str, message: serde_json::Value| {
+        serde_json::json!({
+            "type": kind,
+            "sessionId": CLAUDE_SESSION,
+            "cwd": cwd,
+            "gitBranch": "main",
+            "timestamp": at,
+            "message": message,
+        })
+    };
+    [
+        record(
+            "user",
+            "2026-09-30T10:00:00Z",
+            serde_json::json!({"role":"user","content":"Where is the read-only hook marker?"}),
+        ),
+        record(
+            "assistant",
+            "2026-09-30T10:00:05Z",
+            serde_json::json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"marker.md"}}
+            ]}),
+        ),
+        record(
+            "user",
+            "2026-09-30T10:00:06Z",
+            serde_json::json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"toolu_1","content":"The marker stays unchanged."}
+            ]}),
+        ),
+        record(
+            "assistant",
+            "2026-09-30T10:00:09Z",
+            serde_json::json!({"role":"assistant","content":[
+                {"type":"text","text":"The read-only hook marker stays unchanged."}
+            ]}),
+        ),
+        record(
+            "user",
+            "2026-09-30T10:01:00Z",
+            serde_json::json!({"role":"user","content":"Confirm the marker."}),
+        ),
+        record(
+            "assistant",
+            "2026-09-30T10:01:04Z",
+            serde_json::json!({"role":"assistant","content":[
+                {"type":"text","text":"Confirmed."}
+            ]}),
+        ),
+    ]
+    .iter()
+    .map(serde_json::Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+#[test]
+fn read_only_stop_hook_leaves_the_data_folder_byte_for_byte() {
+    if graphicle_runtime::db::postgres_configured() {
+        eprintln!(
+            "skipped: read-only mode opens SQLite data folders; GRAPHICLE_DATABASE_URL is set"
+        );
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let docs = dir.path().join("docs");
+    let writable_data = dir.path().join("writable-data");
+    let read_only_data = dir.path().join("read-only-data");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("marker.md"), "The marker stays unchanged.\n").unwrap();
+    for data in [&writable_data, &read_only_data] {
+        let mut sync = graphicle(&home, data, &docs);
+        sync.args(["sync", ".", "--json"]);
+        ok(sync);
+    }
+    let transcript = dir.path().join("session.jsonl");
+    std::fs::write(&transcript, claude_transcript(&docs)).unwrap();
+    let payload = serde_json::json!({
+        "session_id": CLAUDE_SESSION,
+        "transcript_path": transcript,
+        "cwd": docs,
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+    })
+    .to_string();
+
+    // Establish that this exact hook and transcript do launch and land the
+    // detached import, and measure how long that takes on this test host.
+    let began = Instant::now();
+    let mut writable = graphicle(&home, &writable_data, &docs);
+    writable.args(["hook", "claude-code", "stop"]);
+    let result = hook(writable, &payload);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut timeline = graphicle(&home, &writable_data, &docs);
+        timeline.args(["sessions", "timeline", "--session-id", CLAUDE_SESSION]);
+        let timeline = output(timeline);
+        if String::from_utf8_lossy(&timeline.stdout).contains("Where is the read-only hook marker?")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the background import never landed"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let landing_time = began.elapsed();
+
+    // Give the detached writer a bounded opportunity to close its SQLite
+    // sidecars before the temporary directory is removed.
+    let settle_deadline = Instant::now() + Duration::from_secs(3);
+    while std::fs::read_dir(&writable_data)
+        .map(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.ends_with("-wal") || name.ends_with("-shm") || name.ends_with("-journal")
+            })
+        })
+        .unwrap_or(false)
+        && Instant::now() < settle_deadline
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let before = files(&read_only_data);
+    let mut read_only = graphicle(&home, &read_only_data, &docs);
+    read_only.args(["--read-only", "hook", "claude-code", "stop"]);
+    let result = hook(read_only, &payload);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let wait = (landing_time * 4)
+        .max(Duration::from_secs(2))
+        .min(Duration::from_secs(60));
+    std::thread::sleep(wait);
+    assert!(
+        files(&read_only_data) == before,
+        "the detached import changed the read-only data folder"
+    );
 }
 
 #[test]
