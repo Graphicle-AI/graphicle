@@ -33,7 +33,7 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
-from typing import IO, Any, Deque, Dict, Mapping, Optional, Sequence, Union
+from typing import IO, Any, Deque, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 from .client import GraphicleError, Client
 
@@ -43,6 +43,17 @@ _READY = re.compile(r"Graphicle is ready at (https?://\S+)")
 PathLike = Union[str, "os.PathLike[str]"]
 
 
+def _lookup_env(env: Mapping[str, str], name: str) -> Tuple[bool, Optional[str]]:
+    if name in env:
+        return True, env[name]
+    if os.name == "nt":
+        target = name.casefold()
+        for key, value in env.items():
+            if key.casefold() == target:
+                return True, value
+    return False, None
+
+
 class LocalServer:
     """Context manager that runs ``graphicle serve`` on a free loopback port."""
 
@@ -50,11 +61,24 @@ class LocalServer:
                  *, name: str = "My workspace", port: int = 0, env: Optional[Mapping[str, str]] = None,
                  startup_timeout: float = 60.0, stop_timeout: float = 10.0, timeout: float = 60.0,
                  serve_args: Sequence[str] = ()) -> None:
-        search_path = env.get("PATH", os.defpath) if env is not None else None
-        env_bin = env.get("GRAPHICLE_BIN") if env is not None else os.environ.get("GRAPHICLE_BIN")
+        if env is not None:
+            has_bin, custom_bin = _lookup_env(env, "GRAPHICLE_BIN")
+            has_path, custom_path = _lookup_env(env, "PATH")
+            from_env = has_bin or has_path
+        else:
+            custom_bin = None
+            custom_path = None
+            from_env = False
+        search_path = (custom_path or "") if from_env else None
+        env_bin = custom_bin if from_env else os.environ.get("GRAPHICLE_BIN")
         resolved = binary or env_bin or shutil.which("graphicle", path=search_path)
         if not resolved:
-            raise FileNotFoundError("graphicle binary not found; pass binary= or set GRAPHICLE_BIN")
+            hint = (
+                "pass binary=, set GRAPHICLE_BIN, or include GRAPHICLE_BIN or PATH in env"
+                if env is not None
+                else "pass binary= or set GRAPHICLE_BIN"
+            )
+            raise FileNotFoundError(f"graphicle binary not found; {hint}")
         executable = os.path.expanduser(os.fspath(resolved))
         self.binary = Path(shutil.which(executable, path=search_path) or executable).resolve()
         self.data_dir = Path(data_dir).expanduser()
