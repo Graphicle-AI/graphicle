@@ -450,7 +450,12 @@ pub fn session_pack(directory: &Path, project: &str, tokens: u64) -> Option<Stri
 /// laid out relevant-first, the most connected files first, the order in
 /// which a session start that has to cut it keeps them ([`session_start`]).
 /// One build at a time per pack: a second one finds the lock and leaves.
+/// In read-only mode ([`crate::db::read_only`]) nothing is built or written:
+/// the pack is refused.
 pub fn build_pack(store: &crate::store::Store, project: &str, tokens: u64) -> Result<PathBuf> {
+    if crate::db::read_only() {
+        return Err(Error::bad(crate::db::READ_ONLY_REFUSAL));
+    }
     let session = crate::local::session(store, false)?;
     let path = pack_path(&store.directory, project, tokens);
     let folder = path
