@@ -856,3 +856,53 @@ async fn a_wiki_keeps_its_settings_and_never_replaces_a_file_it_did_not_write() 
     assert_eq!(calls(), sent + 1);
     server.abort();
 }
+
+/// A key with a memory namespace writes and checks its wiki only in its
+/// namespace's folder: naming any folder with `--out`, such as the shared
+/// wiki's, is refused before anything is read or written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_namespaced_key_cannot_name_the_wiki_folder() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    models(root, "http://127.0.0.1:9/v1");
+    let project = repository(root);
+    let synced = run(root, &project, &["sync", project.to_str().unwrap()]).await;
+    assert!(
+        synced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&synced.stderr)
+    );
+    {
+        use graphicle_runtime::{local, store::Store};
+        let store = Store::open(root.join("data")).unwrap();
+        let mut session = local::session(&store, false).unwrap();
+        let granted = store
+            .grant(
+                &session.workspace,
+                &session.capability,
+                &json!({"role":"agent","label":"dev-a","memory_namespace":"dev-a","self_review":true}),
+            )
+            .unwrap();
+        session.capability = s(&granted, "capability").to_string();
+        local::save_session(&store, &session).unwrap();
+    }
+    let shared = project.join(".graphicle/wiki/written");
+    for args in [
+        &["wiki", "build", "--out", ".graphicle/wiki/written", "--json"][..],
+        &["wiki", "update", "--out", ".graphicle/wiki/written", "--json"][..],
+        &["wiki", "check", "--out", ".graphicle/wiki/written", "--json", "--no-model"][..],
+    ] {
+        let refused = run(root, &project, args).await;
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("--out is not allowed for a key with a memory namespace"),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains(".graphicle/wiki/namespaces/dev-a/written/"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!shared.exists(), "{args:?}");
+    }
+}

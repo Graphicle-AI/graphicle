@@ -335,7 +335,7 @@ fn deterministic(store: &Store, target: &Target, dir: &Path, args: &Args) -> Res
 /// `graphicle wiki check`.
 pub async fn check(store: &Store, config: &model::Config, args: Args) -> Result<()> {
     let target = project_wiki::target(store, config, args.project.clone())?;
-    let (dir, _) = project_wiki::folder_of(&target, args.out.as_deref())?;
+    let (dir, _) = project_wiki::wiki_folder(&target, args.out.as_deref())?;
     let mut report = deterministic(store, &target, &dir, &args)?;
     report["wiki_folder"] = json!(dir);
     let human = crate::terminal::human(args.json);

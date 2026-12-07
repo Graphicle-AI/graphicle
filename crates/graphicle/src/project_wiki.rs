@@ -229,7 +229,7 @@ pub struct Target {
     pub name: String,
     pub folder: Option<PathBuf>,
     /// The session key's memory namespace: its wiki is its own
-    /// ([`folder_of`], [`article_id`]).
+    /// ([`folder_of`], [`wiki_folder`], [`article_id`]).
     pub namespace: Option<String>,
 }
 
@@ -335,6 +335,25 @@ pub fn folder_of(target: &Target, out: Option<&Path>) -> Result<(PathBuf, bool)>
         ),
         None => (wiki.join(FOLDER), true),
     })
+}
+
+/// The folder a wiki command works in: [`folder_of`], after refusing
+/// `--out` for a key with a memory namespace. Such a key's wiki holds its
+/// namespace's private memory, so it may only go to the namespace's own
+/// folder: a folder of its choosing could be a shared wiki's, with the
+/// shared manifest. Every wiki command that takes `--out` (`build`,
+/// `update`, `check`) resolves its folder here.
+pub fn wiki_folder(target: &Target, out: Option<&Path>) -> Result<(PathBuf, bool)> {
+    if out.is_some()
+        && let Some(namespace) = &target.namespace
+    {
+        return Err(Error::bad(format!(
+            "--out is not allowed for a key with a memory namespace: its wiki goes to .graphicle/wiki/namespaces/{}/{}/ in the project's folder",
+            namespace_folder_name(namespace),
+            FOLDER
+        )));
+    }
+    folder_of(target, out)
 }
 
 /// One code symbol of an area.
@@ -1507,7 +1526,7 @@ struct Planned {
 /// `wiki build` and `wiki update`.
 async fn write(store: &Store, config: &model::Config, args: WriteArgs, update: bool) -> Result<()> {
     let target = target(store, config, args.project.clone())?;
-    let (dir, default_place) = folder_of(&target, args.out.as_deref())?;
+    let (dir, default_place) = wiki_folder(&target, args.out.as_deref())?;
     if update && !dir.join(MANIFEST).exists() {
         return Err(Error::bad(format!(
             "No wiki in {}: graphicle wiki build writes one",
@@ -2351,6 +2370,27 @@ mod tests {
         assert_ne!(
             article_id("p", None, "core"),
             article_id("p", Some("dev-a"), "core")
+        );
+    }
+
+    #[test]
+    fn a_namespaced_key_cannot_name_the_wiki_folder() {
+        let out = Path::new("/project/.graphicle/wiki/written");
+        let refused = wiki_folder(&target_of(Some("dev-a")), Some(out))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("--out is not allowed"), "{refused}");
+        assert!(
+            refused.contains(".graphicle/wiki/namespaces/dev-a/written/"),
+            "{refused}"
+        );
+        assert_eq!(
+            wiki_folder(&target_of(None), Some(out)).unwrap(),
+            (out.to_path_buf(), false)
+        );
+        assert_eq!(
+            wiki_folder(&target_of(Some("dev-a")), None).unwrap(),
+            folder_of(&target_of(Some("dev-a")), None).unwrap()
         );
     }
 
