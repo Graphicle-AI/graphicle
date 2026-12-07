@@ -60,7 +60,9 @@ class _Async:
         if callable(value) and not isinstance(value, type):
             @functools.wraps(value)
             async def call(*args: Any, **kwargs: Any) -> Any:
-                return _wrap(await asyncio.to_thread(value, *args, **kwargs))
+                unwrapped_args = tuple(_unwrap(arg) for arg in args)
+                unwrapped_kwargs = {key: _unwrap(item) for key, item in kwargs.items()}
+                return _wrap(await asyncio.to_thread(value, *unwrapped_args, **unwrapped_kwargs))
             return call
         return _wrap(value)
 
@@ -69,7 +71,9 @@ class _Async:
 
 
 def _unwrap(value: Any) -> Any:
-    return value._target if isinstance(value, _Async) else value
+    while isinstance(value, _Async):
+        value = value._target
+    return value
 
 
 def _wrap(value: Any) -> Any:
@@ -94,10 +98,12 @@ class AsyncClient(_Async):
         super().__init__(Client(url, workspace, capability, timeout, insecure_http=insecure_http))
 
     @classmethod
-    def wrap(cls, client: Client) -> "AsyncClient":
+    def wrap(cls, client: Union[Client, "AsyncClient"]) -> "AsyncClient":
         """Awaitable methods over an existing :class:`~graphicle_sdk.Client`."""
+        if isinstance(client, _Async) and not isinstance(client, AsyncClient):
+            raise TypeError(f"Expected a Client or AsyncClient, got {type(client).__name__}")
         wrapped = cls.__new__(cls)
-        _Async.__init__(wrapped, client)
+        _Async.__init__(wrapped, _unwrap(client))
         return wrapped
 
     @classmethod
@@ -112,27 +118,50 @@ class AsyncProject(_Async):
 
     __slots__ = ()
 
-    def __init__(self, project: Project) -> None:
-        super().__init__(project)
+    def __init__(self, project: Union[Project, "AsyncProject"]) -> None:
+        if isinstance(project, _Async) and not isinstance(project, AsyncProject):
+            raise TypeError(f"Expected a Project or AsyncProject, got {type(project).__name__}")
+        super().__init__(_unwrap(project))
 
 
 class AsyncMemory(_Async):
     """:class:`~graphicle_sdk.Memory` with awaitable methods: ``AsyncMemory(client, **options)``
-    takes a (sync or async) client and the options of ``Memory``, or wraps a ``Memory``."""
+    takes a (sync or async) client and the options of ``Memory``, or wraps a (sync or async)
+    ``Memory``."""
 
     __slots__ = ()
 
     def __init__(self, memory: Any, **options: Any) -> None:
-        target = memory if isinstance(memory, Memory) else Memory(_unwrap(memory), **options)
+        if isinstance(memory, _Async) and not isinstance(memory, (AsyncClient, AsyncMemory)):
+            raise TypeError(
+                f"Expected a Client, AsyncClient, Memory or AsyncMemory, got {type(memory).__name__}"
+            )
+        unwrapped = _unwrap(memory)
+        if isinstance(unwrapped, Memory):
+            if options:
+                raise TypeError("options cannot be passed when wrapping an existing Memory")
+            target = unwrapped
+        else:
+            target = Memory(unwrapped, **options)
         super().__init__(target)
 
 
 class AsyncTools(_Async):
     """:class:`~graphicle_sdk.Tools` with awaitable methods: ``AsyncTools(project, include_write=...,
-    cross_project=...)`` takes a (sync or async) project, or wraps a ``Tools``."""
+    cross_project=...)`` takes a (sync or async) project, or wraps a (sync or async) ``Tools``."""
 
     __slots__ = ()
 
     def __init__(self, tools: Any, **options: Any) -> None:
-        target = tools if isinstance(tools, Tools) else Tools(_unwrap(tools), **options)
+        if isinstance(tools, _Async) and not isinstance(tools, (AsyncProject, AsyncTools)):
+            raise TypeError(
+                f"Expected a Project, AsyncProject, Tools or AsyncTools, got {type(tools).__name__}"
+            )
+        unwrapped = _unwrap(tools)
+        if isinstance(unwrapped, Tools):
+            if options:
+                raise TypeError("options cannot be passed when wrapping an existing Tools")
+            target = unwrapped
+        else:
+            target = Tools(unwrapped, **options)
         super().__init__(target)
