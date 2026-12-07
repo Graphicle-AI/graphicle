@@ -529,6 +529,12 @@ impl Store {
             authorize(p, namespace)?;
             erase(db, p, namespace)
         })?;
+        // Forget the namespace's cached vectors again now that the erase is
+        // committed: an `embed` job that wrote them after the forget inside
+        // the transaction, and checked its job before the commit, found it
+        // still live. Any later write finds the job gone and forgets them
+        // itself (`jobs::forget_cached_if_erased`).
+        let _ = crate::embedding_cache::forget_namespace(workspace, namespace);
         for repository in &projects {
             graphicle_memory::cache::clear(repository).map_err(Error::bad)?;
         }
