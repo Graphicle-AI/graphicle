@@ -32,12 +32,20 @@ library (`graphicle-memory`) and the `graphicle` program.
   residue scan covers every table; `deletion.verify` checks it. Importing an
   archive checks that every row's parents (memory, claim, entity, job) are
   the namespace's own, and rebuilds the memories' dependency index and
-  symbol pins. Deleting a project deletes its namespaced memory.
+  symbol pins. Deleting a project deletes its namespaced memory. An
+  embedding job that writes a namespace's vectors to the embedding cache
+  while the namespace is deleted removes them again, so the cache does not
+  keep what the receipt says was removed. On PostgreSQL, calls and jobs of one namespace run side by side: they share
+  a lock on the namespace that only its deletion and import wait for, and
+  the times `stats` reports are recorded after each call commits (#45, by
+  @andreimerlescu).
 - `graphicle wiki build` and `wiki update` with a namespaced key write that
   key's own wiki in `.graphicle/wiki/namespaces/<namespace>/written/`, with
   its own manifest (`0700`/`0600` on Unix, and collision-free folder names
   for uppercase, trailing-dot and Windows reserved device names); the shared
-  wiki never holds a namespace's memory.
+  wiki never holds a namespace's memory. `wiki build`, `wiki update` and
+  `wiki check` refuse `--out` for a namespaced key, so its wiki cannot be
+  written into a shared folder.
 
 ### Behaviour changes
 
@@ -72,6 +80,13 @@ library (`graphicle-memory`) and the `graphicle` program.
   `--read-only`.
 - Deletion receipts list wiki files written to project folders on users'
   computers among what they do not cover.
+
+### Fixed
+
+- Python SDK: `LocalServer` finds the `graphicle` binary through the `env`
+  it is given when that `env` names `PATH` or `GRAPHICLE_BIN`, and through
+  the host's otherwise; an `env` with neither no longer falls back to the
+  default search path (#60, by @Pybsama).
 
 ### After upgrading
 
