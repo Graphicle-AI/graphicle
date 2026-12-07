@@ -10,6 +10,7 @@
 use axum::{Json, Router, extract::State, response::IntoResponse, routing::post};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{Arc, Mutex},
@@ -56,7 +57,7 @@ fn identity(command: &mut Command) -> &mut Command {
         .env("GIT_COMMITTER_EMAIL", "fixture@example.com")
 }
 
-fn graphicle(dir: &Path, cwd: &Path, args: &[String]) -> Output {
+fn graphicle_command(dir: &Path, cwd: &Path, args: &[String]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_graphicle"));
     crate::child_env::home(&mut command, dir)
         .current_dir(cwd)
@@ -69,6 +70,20 @@ fn graphicle(dir: &Path, cwd: &Path, args: &[String]) -> Output {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     identity(&mut command);
+    command
+}
+
+fn graphicle(dir: &Path, cwd: &Path, args: &[String]) -> Output {
+    let mut command = graphicle_command(dir, cwd, args);
+    crate::fork_guard::spawn(&mut command)
+        .unwrap()
+        .wait_with_output()
+        .unwrap()
+}
+
+fn graphicle_without_inherited_read_only(dir: &Path, cwd: &Path, args: &[String]) -> Output {
+    let mut command = graphicle_command(dir, cwd, args);
+    command.env_remove("GRAPHICLE_READ_ONLY");
     crate::fork_guard::spawn(&mut command)
         .unwrap()
         .wait_with_output()
@@ -79,6 +94,14 @@ async fn run(root: &Path, cwd: &Path, args: &[&str]) -> Output {
     let (root, cwd) = (root.to_path_buf(), cwd.to_path_buf());
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     tokio::task::spawn_blocking(move || graphicle(&root, &cwd, &args))
+        .await
+        .unwrap()
+}
+
+async fn run_without_inherited_read_only(root: &Path, cwd: &Path, args: &[&str]) -> Output {
+    let (root, cwd) = (root.to_path_buf(), cwd.to_path_buf());
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    tokio::task::spawn_blocking(move || graphicle_without_inherited_read_only(&root, &cwd, &args))
         .await
         .unwrap()
 }
@@ -155,14 +178,57 @@ fn repository(root: &Path, folder: &str) -> (PathBuf, String, String) {
 }
 
 fn models(root: &Path, base: &str) {
-    let spark = json!({"protocol":"responses","base_url":base,
+    models_with_day_cap(root, base, None);
+}
+
+fn models_with_day_cap(root: &Path, base: &str, max_cost_per_day: Option<f64>) {
+    let mut spark = json!({"protocol":"responses","base_url":base,
         "model":"muse-spark-1.3","input_limit":60_000,"output_limit":4_000,"prompt_cache":true,
         "price":{"input":1.25,"output":4.25,"cached_input":0.15}});
+    if let Some(cap) = max_cost_per_day {
+        spark["max_cost_per_day"] = json!(cap);
+    }
     std::fs::write(
         root.join("models.json"),
         json!({"default_model":"spark","models":{"spark":spark}}).to_string(),
     )
     .unwrap();
+}
+
+fn folder_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn visit(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(root, &path, files);
+            } else {
+                assert!(path.is_file(), "unexpected entry in {}", path.display());
+                files.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    std::fs::read(&path).unwrap(),
+                );
+            }
+        }
+    }
+
+    assert!(root.is_dir(), "{} is not a data folder", root.display());
+    let mut files = BTreeMap::new();
+    visit(root, root, &mut files);
+    files
+}
+
+fn changed(
+    before: &BTreeMap<PathBuf, Vec<u8>>,
+    after: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Vec<PathBuf> {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn reply() -> Value {
@@ -270,6 +336,129 @@ async fn a_change_is_reviewed_and_its_comments_checked() {
         .collect();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["command"], "review");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_only_review_answers_without_writing_the_spend_log() {
+    let mock = Mock::default();
+    *mock.reply.lock().unwrap() = reply();
+    let (url, server) = serve(mock.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    models(root, &url);
+    let (project, base, _) = repository(root, "");
+    let synced =
+        run_without_inherited_read_only(root, &project, &["sync", project.to_str().unwrap()]).await;
+    assert!(
+        synced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&synced.stderr)
+    );
+    let data = root.join("data");
+    assert!(data.is_dir(), "sync did not create the data folder");
+    let log = data.join("usage.jsonl");
+    let lock = data.join("usage.lock");
+    let pending = data.join("usage-pending.json");
+    let marker = "{\"status\":\"existing\"}\n";
+    std::fs::write(&log, marker).unwrap();
+    assert!(log.is_file(), "the spend log fixture does not exist");
+    assert!(!lock.exists(), "the spend lock exists before the review");
+    assert!(!pending.exists(), "a pending file exists before the review");
+    let before = folder_bytes(&data);
+
+    let reviewed = run_without_inherited_read_only(
+        root,
+        &project,
+        &["--read-only", "review", "--base", &base, "--format", "json"],
+    )
+    .await;
+
+    let report = printed(&reviewed);
+    assert!(reviewed.status.success(), "{report}");
+    assert_eq!(report["result"], "reviewed");
+    let requests = mock.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        1,
+        "unexpected provider requests: {requests:?}"
+    );
+    assert_eq!(requests[0]["model"], "muse-spark-1.3");
+    drop(requests);
+    let after = folder_bytes(&data);
+    assert!(
+        after == before,
+        "the read-only review changed the data folder: {:?}",
+        changed(&before, &after)
+    );
+    assert!(
+        !lock.exists(),
+        "the read-only review created the spend lock"
+    );
+    assert!(
+        !pending.exists(),
+        "the read-only review created a pending file"
+    );
+    assert_eq!(std::fs::read(&log).unwrap(), marker.as_bytes());
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_only_review_with_a_day_cap_is_refused_before_sending() {
+    let mock = Mock::default();
+    *mock.reply.lock().unwrap() = reply();
+    let (url, server) = serve(mock.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    models_with_day_cap(root, &url, Some(10.0));
+    let (project, base, _) = repository(root, "");
+    let synced =
+        run_without_inherited_read_only(root, &project, &["sync", project.to_str().unwrap()]).await;
+    assert!(
+        synced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&synced.stderr)
+    );
+    let data = root.join("data");
+    assert!(data.is_dir(), "sync did not create the data folder");
+    let log = data.join("usage.jsonl");
+    let lock = data.join("usage.lock");
+    let pending = data.join("usage-pending.json");
+    let marker = "{\"status\":\"existing\"}\n";
+    std::fs::write(&log, marker).unwrap();
+    assert!(log.is_file(), "the spend log fixture does not exist");
+    assert!(!lock.exists(), "the spend lock exists before the review");
+    assert!(!pending.exists(), "a pending file exists before the review");
+    let before = folder_bytes(&data);
+
+    let reviewed = run_without_inherited_read_only(
+        root,
+        &project,
+        &["--read-only", "review", "--base", &base, "--format", "json"],
+    )
+    .await;
+
+    assert!(!reviewed.status.success());
+    let stderr = String::from_utf8_lossy(&reviewed.stderr);
+    assert!(stderr.contains("Refused before sending"), "{stderr}");
+    assert!(stderr.contains("read-only mode"), "{stderr}");
+    assert!(stderr.contains("models.spark.max_cost_per_day"), "{stderr}");
+    assert!(
+        mock.requests.lock().unwrap().is_empty(),
+        "a provider request was sent for a day-capped profile"
+    );
+    let after = folder_bytes(&data);
+    assert!(
+        after == before,
+        "the refused review changed the data folder: {:?}",
+        changed(&before, &after)
+    );
+    assert!(!lock.exists(), "the refused review created the spend lock");
+    assert!(
+        !pending.exists(),
+        "the refused review created a pending file"
+    );
+    assert_eq!(std::fs::read(&log).unwrap(), marker.as_bytes());
     server.abort();
 }
 

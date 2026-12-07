@@ -38,6 +38,9 @@ query files, the count of tokens served and Muse Code's session map are not
 written; a folder's changes are not synced before an answer, which says so;
 and commands that write, such as `sync`, `login` and `config set`, are
 refused with a message.
+In read-only mode model calls are not written to the spend log or the pack
+calibration, and a profile with `max_cost_per_day` is refused because its day
+cap needs the log.
 Use it to serve a store from read-only media, or to query the only copy of
 one. A project whose saved query files were written by another version is
 read from the store instead, more slowly.
@@ -461,7 +464,8 @@ price, refuse a call before it is sent:
   counting when the call is logged, when its process is no longer running
   (where that can be told: Linux and macOS), or 40 minutes after it was
   made (the longest a model call may take, 30 minutes, and a margin);
-  `graphicle usage --clear-pending` removes them all at once.
+  `graphicle usage --clear-pending` removes them all at once. In read-only
+  mode a profile with this cap is refused, since the hold cannot be written.
 
 ```sh
 graphicle config set models.meta.max_cost_per_call 2
