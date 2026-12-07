@@ -2009,11 +2009,11 @@ fn readers(store: &Store, f: &Fixture) -> Vec<Value> {
         .unwrap()
 }
 
-/// Whether `readers` asks for store format 2, first read by 0.1.23.
+/// Whether `readers` asks for store format 2, first read by 0.1.24.
 fn needs_namespace_reader(readers: &[Value]) -> bool {
     readers
         .iter()
-        .any(|r| r["reason"] == "memory_namespaces" && r["format"] == 2 && r["version"] == "0.1.23")
+        .any(|r| r["reason"] == "memory_namespaces" && r["format"] == 2 && r["version"] == "0.1.24")
 }
 
 /// A store with a namespace needs a program that keeps namespaces apart:
@@ -2049,7 +2049,7 @@ fn a_store_with_a_namespace_refuses_programs_that_cannot_keep_it() {
 }
 
 /// Downgrading a store that never had a namespace. Opening it adds the
-/// `memory_namespace` columns, and releases before 0.1.23 insert into those
+/// `memory_namespace` columns, and releases before 0.1.24 insert into those
 /// tables without naming their columns, which SQLite refuses once a table
 /// has one more column. So the store records store format 2 as soon as it
 /// has the columns, and an earlier release (store format 1 at most) refuses

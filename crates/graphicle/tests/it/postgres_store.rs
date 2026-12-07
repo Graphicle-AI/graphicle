@@ -346,7 +346,7 @@ fn an_unfinished_store_of_unknown_origin_names_both_commands_and_is_replaced() {
     );
 }
 
-/// Importing a pre-0.1.23 SQLite store (whose `store_readers` table lacks the
+/// Importing a pre-0.1.24 SQLite store (whose `store_readers` table lacks the
 /// `memory_namespaces` format-2 record) into PostgreSQL still leaves the
 /// imported schema stamped with format 2 before `Store::open` runs again.
 #[test]
@@ -357,7 +357,7 @@ fn sqlite_import_keeps_format_2_namespace_reader_record() {
     let dir = TempDir::new().unwrap();
     let folder = dir.path().join("data");
     let source = sqlite_source(&folder);
-    // Simulate a pre-0.1.23 SQLite store whose `store_readers` table has no
+    // Simulate a pre-0.1.24 SQLite store whose `store_readers` table has no
     // `memory_namespaces` entry.
     let lite = rusqlite::Connection::open(&source).unwrap();
     lite.execute(

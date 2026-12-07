@@ -1430,16 +1430,16 @@ pub(crate) fn revoke_credential(
 /// The store format this program reads ([`require_reader`]). Format 1 is
 /// Graphicle 0.1.3's: the first program that checks the format when it opens
 /// a store, and one that honours the `credential_requirements` contract
-/// ([`required_capabilities`]). Format 2 is Graphicle 0.1.23's: memory
+/// ([`required_capabilities`]). Format 2 is Graphicle 0.1.24's: memory
 /// namespaces ([`require_namespace_reader`]).
 pub const READER_FORMAT: i64 = 2;
 
 /// The first release that reads store format 2.
-pub(crate) const NAMESPACE_READER_VERSION: &str = "0.1.23";
+pub(crate) const NAMESPACE_READER_VERSION: &str = "0.1.24";
 
 /// Recorded by every open of a store, as soon as its tables carry the
 /// `memory_namespace` column, whether or not a namespace was ever made.
-/// Releases before 0.1.23 insert into several of those tables without naming
+/// Releases before 0.1.24 insert into several of those tables without naming
 /// their columns (`INSERT INTO repo_memories VALUES(?,...)`, credentials,
 /// claims, entities, model calls and caches), which SQLite refuses once a
 /// table has one more column: they would open the store and fail at their

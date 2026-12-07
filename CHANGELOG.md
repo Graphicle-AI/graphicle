@@ -67,7 +67,7 @@ library (`graphicle-memory`) and the `graphicle` program.
   detaches `am_model_calls` before removing jobs so token-usage metering
   records survive.
 - Read-only mode refuses a data folder whose store lacks the namespace
-  columns (one last used by 0.1.22, or a migration that stopped part way),
+  columns (one last used by 0.1.23, or a migration that stopped part way),
   instead of failing at the first query: open it once without
   `--read-only`.
 - Deletion receipts list wiki files written to project folders on users'
@@ -83,8 +83,8 @@ library (`graphicle-memory`) and the `graphicle` program.
 - The upgrade is one-way, on SQLite and PostgreSQL. Earlier releases insert
   into those tables without naming their columns, which SQLite refuses once
   a table has one more column, so a store this release opens records that it
-  needs Graphicle 0.1.23 or newer (store format 2), with or without a
-  namespace: 0.1.3 to 0.1.22 refuse to open it instead of failing at their
+  needs Graphicle 0.1.24 or newer (store format 2), with or without a
+  namespace: 0.1.3 to 0.1.23 refuse to open it instead of failing at their
   first save (or, once it has a namespace, reading namespaced keys as
   ordinary keys and namespaced memory as shared). To go back, restore a
   backup taken before the upgrade.

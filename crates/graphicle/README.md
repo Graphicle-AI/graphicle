@@ -455,7 +455,7 @@ runs for the whole project, keeps a document that any namespace's reviewed
 memory cites, and its plan counts every namespace's memory.
 
 The namespace columns change the shape of the store's tables, so a store
-opened by this release (with or without a namespace) needs Graphicle 0.1.23
+opened by this release (with or without a namespace) needs Graphicle 0.1.24
 or newer (store format 2): earlier releases refuse to open it. Keep a backup
 from before the upgrade if you may need to go back.
 
