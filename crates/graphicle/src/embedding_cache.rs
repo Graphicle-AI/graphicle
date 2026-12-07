@@ -175,6 +175,24 @@ impl Cache {
         tx.commit()?;
         Ok(())
     }
+
+    /// Delete, from this cache's file, every entry of `workspace`'s
+    /// `namespace` under any model key: the memory passages it embedded.
+    /// Returns how many entries were removed.
+    pub fn forget_in(&self, workspace: &str, namespace: &str) -> Result<usize> {
+        let suffix = namespace_suffix(workspace, namespace);
+        let removed = self.db.execute(
+            "DELETE FROM am_embedding_cache WHERE substr(model_key,1,8)='passage:' AND length(model_key)>length(CAST(?1 AS TEXT)) AND substr(model_key,length(model_key)-length(CAST(?1 AS TEXT))+1)=CAST(?1 AS TEXT)",
+            params![suffix],
+        )?;
+        // Flush deleted pages' prior images out of the SQLite WAL file.
+        if removed > 0 && self.db.engine() == crate::db::Engine::Sqlite {
+            let _ = self
+                .db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        }
+        Ok(removed)
+    }
 }
 
 /// The end of every model key of a namespace's memory passages. Neither a
@@ -190,18 +208,7 @@ pub fn forget_namespace(workspace: &str, namespace: &str) -> Result<Option<usize
     let Some(cache) = Cache::from_env("")? else {
         return Ok(None);
     };
-    let suffix = namespace_suffix(workspace, namespace);
-    let removed = cache.db.execute(
-        "DELETE FROM am_embedding_cache WHERE substr(model_key,1,8)='passage:' AND length(model_key)>length(CAST(?1 AS TEXT)) AND substr(model_key,length(model_key)-length(CAST(?1 AS TEXT))+1)=CAST(?1 AS TEXT)",
-        params![suffix],
-    )?;
-    // Flush deleted pages' prior images out of the SQLite WAL file.
-    if removed > 0 && cache.db.engine() == crate::db::Engine::Sqlite {
-        let _ = cache
-            .db
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-    }
-    Ok(Some(removed))
+    cache.forget_in(workspace, namespace).map(Some)
 }
 
 /// Restricts the files before the first live connection, and holds that

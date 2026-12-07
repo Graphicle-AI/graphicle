@@ -859,6 +859,28 @@ pub fn guarded<T>(
         f(db, &p, &repository)
     })
 }
+/// The check after a namespaced job wrote memory vectors to the external
+/// embedding cache. [`namespace_job_active`] before the write cannot see a
+/// `namespace_delete` (or a `memory.delete` that removed the job) committing
+/// between that check and the write, which would leave the erased memory's
+/// vectors cached after the erase receipt said they were removed; so the job
+/// is checked again after the write, and when it is no longer active the
+/// namespace's whole key space is forgotten. The cache is only a cache:
+/// forgetting entries other jobs of the namespace wrote costs a recompute.
+pub(crate) fn forget_cached_if_erased(
+    store: &Store,
+    job: &Job,
+    scope: &crate::memory_scope::MemoryScope,
+    cache: &crate::embedding_cache::Cache,
+) -> Result<()> {
+    let Some(namespace) = scope.bind() else {
+        return Ok(());
+    };
+    if !namespace_job_active(store, job, scope)? {
+        cache.forget_in(&job.workspace, namespace)?;
+    }
+    Ok(())
+}
 /// Whether a namespaced job and its credential are still live (neither deleted
 /// by `memory.delete`/`namespace_delete` nor revoked). Checked before writing
 /// private memory vectors to the external embedding cache so an in-flight
@@ -1931,5 +1953,94 @@ mod tests {
         )
         .unwrap();
         assert!(!namespace_job_active(&store, &job, &scope).unwrap());
+    }
+
+    /// A `namespace_delete` that commits between the check before an `embed`
+    /// job's cache write and the write itself: the check after the write
+    /// finds the job gone and forgets the namespace's cached vectors, while
+    /// a live job's entries and other namespaces' entries stay.
+    #[test]
+    fn an_erase_during_a_cache_write_leaves_no_cached_vectors() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let ws = store.create_workspace("Cache").unwrap();
+        let workspace = s(&ws, "id").to_string();
+        let owner = s(&ws, "capability").to_string();
+        let repo = s(
+            &store
+                .register(&workspace, &owner, &json!({"project_key":"c","name":"c"}))
+                .unwrap(),
+            "id",
+        )
+        .to_string();
+        let key = |label: &str, namespace: &str| {
+            let granted = store
+                .grant(
+                    &workspace,
+                    &owner,
+                    &json!({"role":"agent","label":label,"memory_namespace":namespace,"self_review":true}),
+                )
+                .unwrap();
+            let token = s(&granted, "capability").to_string();
+            let scope = store
+                .authorized_read(&workspace, &token, "read", |_, p| {
+                    Ok(p.memory_scope().clone())
+                })
+                .unwrap();
+            (graphicle_memory::text::sha256(token.as_bytes()), scope)
+        };
+        let (hash, scope) = key("a", "dev-a");
+        let (_, other) = key("b", "dev-b");
+        let db = store.connect().unwrap();
+        db.execute(
+            "INSERT INTO am_jobs(id,repository_id,kind,input_hash,state,payload,principal_hash,attempt,max_attempts,not_before,created_at,updated_at,memory_namespace) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![
+                "job-embed",
+                &repo,
+                "embed",
+                "ih-embed",
+                "running",
+                "{}",
+                &hash,
+                1,
+                1,
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:00:00Z",
+                "dev-a"
+            ],
+        )
+        .unwrap();
+        let job = Job {
+            id: "job-embed".into(),
+            repository: repo,
+            workspace: workspace.clone(),
+            principal_hash: hash,
+            lease: "lease".into(),
+            kind: "embed".into(),
+            payload: json!({}),
+        };
+        let cache = crate::embedding_cache::Cache::open(&dir.path().join("cache.sqlite"), "m")
+            .unwrap()
+            .for_workspace(&workspace);
+        let vector = [0.5, -1.0];
+        cache
+            .put_in(Some(&scope), [("private\ntext", vector.as_slice())])
+            .unwrap();
+        cache
+            .put_in(Some(&other), [("other\ntext", vector.as_slice())])
+            .unwrap();
+        // A live job keeps what it wrote.
+        forget_cached_if_erased(&store, &job, &scope, &cache).unwrap();
+        assert!(cache.get_in(Some(&scope), "private\ntext").unwrap().is_some());
+        // The erase removes the job (and revokes its key) after the write.
+        db.execute(
+            "DELETE FROM am_jobs WHERE id='job-embed' AND memory_namespace='dev-a'",
+            [],
+        )
+        .unwrap();
+        forget_cached_if_erased(&store, &job, &scope, &cache).unwrap();
+        assert_eq!(cache.get_in(Some(&scope), "private\ntext").unwrap(), None);
+        assert!(cache.get_in(Some(&other), "other\ntext").unwrap().is_some());
     }
 }

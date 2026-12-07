@@ -1210,6 +1210,8 @@ pub async fn embed(worker: &Worker, job: &Job) -> Result<Value> {
                 && (!scope.is_private() || jobs::namespace_job_active(&worker.store, job, &scope)?)
             {
                 cache.put_in(Some(&scope), memory_entries)?;
+                // An erase may have committed after the check above.
+                jobs::forget_cached_if_erased(&worker.store, job, &scope, cache)?;
             }
         }
         done += batch.len();
