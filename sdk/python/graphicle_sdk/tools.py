@@ -232,7 +232,12 @@ class Tools:
                              "or an Anthropic tool_use block")
         failed = False
         try:
-            arguments = json.loads(raw) if isinstance(raw, str) and raw.strip() else (raw or {})
+            if raw is None:
+                arguments: Any = {}
+            elif isinstance(raw, str):
+                arguments = json.loads(raw) if raw.strip() else {}
+            else:
+                arguments = raw
             if not isinstance(arguments, Mapping):
                 raise ValueError("Tool arguments must be a JSON object")
             content = json.dumps(self.call(str(name), arguments), ensure_ascii=False)
