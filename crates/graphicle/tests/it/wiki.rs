@@ -888,9 +888,28 @@ async fn a_namespaced_key_cannot_name_the_wiki_folder() {
     }
     let shared = project.join(".graphicle/wiki/written");
     for args in [
-        &["wiki", "build", "--out", ".graphicle/wiki/written", "--json"][..],
-        &["wiki", "update", "--out", ".graphicle/wiki/written", "--json"][..],
-        &["wiki", "check", "--out", ".graphicle/wiki/written", "--json", "--no-model"][..],
+        &[
+            "wiki",
+            "build",
+            "--out",
+            ".graphicle/wiki/written",
+            "--json",
+        ][..],
+        &[
+            "wiki",
+            "update",
+            "--out",
+            ".graphicle/wiki/written",
+            "--json",
+        ][..],
+        &[
+            "wiki",
+            "check",
+            "--out",
+            ".graphicle/wiki/written",
+            "--json",
+            "--no-model",
+        ][..],
     ] {
         let refused = run(root, &project, args).await;
         let stderr = String::from_utf8_lossy(&refused.stderr);

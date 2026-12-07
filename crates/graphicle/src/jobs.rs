@@ -2032,7 +2032,12 @@ mod tests {
             .unwrap();
         // A live job keeps what it wrote.
         forget_cached_if_erased(&store, &job, &scope, &cache).unwrap();
-        assert!(cache.get_in(Some(&scope), "private\ntext").unwrap().is_some());
+        assert!(
+            cache
+                .get_in(Some(&scope), "private\ntext")
+                .unwrap()
+                .is_some()
+        );
         // The erase removes the job (and revokes its key) after the write.
         db.execute(
             "DELETE FROM am_jobs WHERE id='job-embed' AND memory_namespace='dev-a'",
