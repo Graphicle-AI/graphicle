@@ -87,6 +87,14 @@ library (`graphicle-memory`) and the `graphicle` program.
   it is given when that `env` names `PATH` or `GRAPHICLE_BIN`, and through
   the host's otherwise; an `env` with neither no longer falls back to the
   default search path (#60, by @Pybsama).
+- `doctor --fix` is refused in read-only mode before any fix runs; before,
+  it rewrote a broken agent entry and the data folder's record of agent
+  changes. Plain `doctor` still reports (#64, by @leninworld).
+- Python SDK: the async wrappers pass the objects they wrap to the methods
+  they call (`await memory.connector_id(async_project)` works), wrapping an
+  async wrapper again is a no-op, and `AsyncMemory` or `AsyncTools` given an
+  existing `Memory` or `Tools` together with options now raises `TypeError`
+  instead of ignoring the options (#65, by @Pybsama).
 
 ### After upgrading
 
