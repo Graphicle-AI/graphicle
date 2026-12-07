@@ -814,30 +814,44 @@ impl Store {
         if token.len() > 512 {
             return Err(Error::denied());
         }
-        self.transaction(|db| {
+        let mut namespace: Option<String> = None;
+        let result = self.transaction(|db| {
             let hash = graphicle_memory::text::sha256(token.as_bytes());
             let mut principal = authorize_hash(db, workspace, &hash, permission)?;
-            // `stats` reports when a namespace was last read and written: a
-            // call that only needs `read` (recall over the write path, which
-            // counts what it served) is a read. Updating the namespace row
-            // before `f` also acquires PostgreSQL's `FOR NO KEY UPDATE` lock
-            // on `am_memory_namespaces`, serializing this transaction with any
-            // concurrent `namespace_delete` (`FOR UPDATE`); re-authorizing on
-            // PostgreSQL immediately catches credentials that `erase` revoked
-            // while this transaction waited on the lock.
-            if let Some(namespace) = principal.memory_scope().bind() {
-                let sql = if permission == "read" {
-                    "UPDATE am_memory_namespaces SET last_read_at=? WHERE workspace_id=? AND name=?"
-                } else {
-                    "UPDATE am_memory_namespaces SET last_write_at=? WHERE workspace_id=? AND name=?"
-                };
-                db.execute(sql, params![now(), workspace, namespace])?;
+            // On PostgreSQL a namespaced call takes a `FOR KEY SHARE` lock on
+            // its namespace row before `f`: concurrent calls and jobs of the
+            // namespace share it, while `namespace_delete` and `import`
+            // (`FOR UPDATE`) wait for them and block new ones until they
+            // commit. Re-authorizing after the lock catches credentials that
+            // `erase` revoked while this transaction waited. SQLite already
+            // serializes writers through `BEGIN IMMEDIATE`.
+            if let Some(bound) = principal.memory_scope().bind() {
+                let bound = bound.to_owned();
                 if db.engine() == crate::db::Engine::Postgres {
+                    lock_namespace_for_write(db, workspace, &bound)?;
                     principal = authorize_hash(db, workspace, &hash, permission)?;
                 }
+                namespace = Some(bound);
             }
             f(db, &principal)
-        })
+        })?;
+        if let Some(namespace) = namespace {
+            // `stats` reports when a namespace was last read and written: a
+            // call that only needs `read` (recall over the write path, which
+            // counts what it served) is a read. The timestamp is written after
+            // the commit and is best-effort, so it neither holds a row lock
+            // for the whole request nor turns a successful call into an error.
+            let sql = if permission == "read" {
+                "UPDATE am_memory_namespaces SET last_read_at=? WHERE workspace_id=? AND name=?"
+            } else {
+                "UPDATE am_memory_namespaces SET last_write_at=? WHERE workspace_id=? AND name=?"
+            };
+            let _ = self.counter(|db| {
+                db.execute(sql, params![now(), workspace, namespace])?;
+                Ok(())
+            });
+        }
+        Ok(result)
     }
     /// `authorized` for operations that only read: a read-only snapshot.
     pub fn authorized_read<T>(
@@ -1981,44 +1995,59 @@ pub fn invalidate(db: &Connection, repository: &str) -> Result<()> {
     Ok(())
 }
 
-/// Acquire a non-exclusive write-side row lock on `am_memory_namespaces` on
-/// PostgreSQL so background worker writes serialize against concurrent
-/// `namespace_delete` (`FOR UPDATE`) without deadlocking against other
-/// `UPDATE am_memory_namespaces` statements (`FOR NO KEY UPDATE`). SQLite
-/// already serializes writers via `BEGIN IMMEDIATE`.
+/// The statement that locks a namespace row for a write in the namespace,
+/// or `None` where the engine needs no row lock (SQLite serializes writers
+/// through `BEGIN IMMEDIATE`). `FOR KEY SHARE` does not conflict with itself
+/// or with the `UPDATE` of a timestamp column, so calls and jobs of one
+/// namespace run side by side; it conflicts with the `FOR UPDATE` of
+/// [`lock_namespace_for_erase`].
+pub(crate) fn namespace_write_lock(engine: crate::db::Engine) -> Option<&'static str> {
+    (engine == crate::db::Engine::Postgres).then_some(
+        "SELECT 1 FROM am_memory_namespaces WHERE workspace_id=? AND name=? FOR KEY SHARE",
+    )
+}
+
+/// The statement that locks a namespace row for an erase or a restore.
+const NAMESPACE_ERASE_LOCK: &str =
+    "SELECT 1 FROM am_memory_namespaces WHERE workspace_id=? AND name=? FOR UPDATE";
+
+/// The statement that locks a namespace row for an erase or a restore, or
+/// `None` where the engine needs no row lock (SQLite).
+pub(crate) fn namespace_erase_lock(engine: crate::db::Engine) -> Option<&'static str> {
+    (engine == crate::db::Engine::Postgres).then_some(NAMESPACE_ERASE_LOCK)
+}
+
+/// Acquire a shared row lock (`FOR KEY SHARE`) on the namespace's row of
+/// `am_memory_namespaces` on PostgreSQL. Writes in one namespace share it and
+/// do not wait for each other; [`lock_namespace_for_erase`] (`FOR UPDATE`)
+/// waits for every holder to commit and blocks new holders until it commits.
+/// SQLite already serializes writers through `BEGIN IMMEDIATE`.
 pub(crate) fn lock_namespace_for_write(
     db: &Connection,
     workspace: &str,
     namespace: &str,
 ) -> Result<()> {
-    if db.engine() == crate::db::Engine::Postgres {
+    if let Some(sql) = namespace_write_lock(db.engine()) {
         let _ = db
-            .query_row(
-                "SELECT 1 FROM am_memory_namespaces WHERE workspace_id=? AND name=? FOR NO KEY UPDATE",
-                params![workspace, namespace],
-                |r| r.get::<_, i64>(0),
-            )
+            .query_row(sql, params![workspace, namespace], |r| r.get::<_, i64>(0))
             .optional()?;
     }
     Ok(())
 }
 
-/// Acquire an exclusive row lock on `am_memory_namespaces` on PostgreSQL for
-/// destructive or whole-namespace operations (`erase`, `restore`), waiting for
-/// in-flight writes in `namespace` to finish and blocking new ones until this
-/// transaction commits.
+/// Acquire an exclusive row lock (`FOR UPDATE`) on `am_memory_namespaces` on
+/// PostgreSQL for destructive or whole-namespace operations (`erase`,
+/// `restore`), waiting for in-flight writes in `namespace` (which hold
+/// `FOR KEY SHARE`) to finish and blocking new ones until this transaction
+/// commits.
 pub(crate) fn lock_namespace_for_erase(
     db: &Connection,
     workspace: &str,
     namespace: &str,
 ) -> Result<()> {
-    if db.engine() == crate::db::Engine::Postgres {
+    if let Some(sql) = namespace_erase_lock(db.engine()) {
         let _ = db
-            .query_row(
-                "SELECT 1 FROM am_memory_namespaces WHERE workspace_id=? AND name=? FOR UPDATE",
-                params![workspace, namespace],
-                |r| r.get::<_, i64>(0),
-            )
+            .query_row(sql, params![workspace, namespace], |r| r.get::<_, i64>(0))
             .optional()?;
     }
     Ok(())
@@ -2039,6 +2068,28 @@ pub(crate) fn invalidate_scope(
         params![repository, namespace],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod namespace_lock_tests {
+    use super::{namespace_erase_lock, namespace_write_lock};
+    use crate::db::Engine;
+
+    /// On PostgreSQL a namespace write takes `FOR KEY SHARE`, which does not
+    /// conflict with itself, so requests and jobs of one namespace do not
+    /// serialize; an erase takes `FOR UPDATE`, which conflicts with it.
+    /// SQLite takes no row lock.
+    #[test]
+    fn namespace_writes_share_the_row_lock_and_erase_excludes_them() {
+        let write = namespace_write_lock(Engine::Postgres).unwrap();
+        assert!(write.ends_with(" FOR KEY SHARE"), "{write}");
+        assert!(!write.contains("NO KEY UPDATE"), "{write}");
+        let erase = namespace_erase_lock(Engine::Postgres).unwrap();
+        assert!(erase.ends_with(" FOR UPDATE"), "{erase}");
+        assert!(!erase.contains("NO KEY"), "{erase}");
+        assert_eq!(namespace_write_lock(Engine::Sqlite), None);
+        assert_eq!(namespace_erase_lock(Engine::Sqlite), None);
+    }
 }
 
 #[cfg(test)]
