@@ -55,7 +55,10 @@ pub(crate) struct Engine<'a, 't> {
     pub labels_ci: Table,
     /// C++: per function, the in-scope byte ranges of its named locals and
     /// parameters (Graphify 0.9.101).
-    pub cpp_local_bindings: BTreeMap<String, BTreeMap<String, Vec<(usize, usize)>>>,
+    pub cpp_local_bindings:
+        BTreeMap<String, BTreeMap<String, Vec<super::engine_cpp::CppBinding>>>,
+    /// C++ class id -> the fields whose type is unknown (Graphify 0.9.106).
+    pub cpp_unknown_fields: BTreeMap<String, BTreeSet<String>>,
     /// C++: the literal qualified identity of each class and out-of-line
     /// definition, `""` when two disagree (Graphify 0.9.101).
     pub cpp_qualified: BTreeMap<String, String>,
@@ -1553,7 +1556,9 @@ pub fn extract_generic(path: &Path, config: &LanguageConfig, source: Option<&[u8
     };
     // The tree can serve the run's later parses of this file only when it is
     // the file's own bytes: not a rewritten source, and no newline appended.
-    let shareable = from_file && (source.is_empty() || source.ends_with(b"\n"));
+    let shareable = from_file
+        && (source.is_empty() || source.ends_with(b"\n"))
+        && !(config.ts_module == "tree_sitter_cpp" && source.windows(2).any(|w| w == b"\r\n"));
     let parsed = match engine_parser::parse(config, source) {
         Ok(p) => p,
         Err(e) => return json!({"nodes":[],"edges":[],"error":e}),
@@ -1599,6 +1604,7 @@ pub fn extract_generic(path: &Path, config: &LanguageConfig, source: Option<&[u8
         labels: Table::new(),
         labels_ci: Table::new(),
         cpp_local_bindings: BTreeMap::new(),
+        cpp_unknown_fields: BTreeMap::new(),
         cpp_qualified: BTreeMap::new(),
         python_free_labels: Table::new(),
         seen_calls: BTreeSet::new(),

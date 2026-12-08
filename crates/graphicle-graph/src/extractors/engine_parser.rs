@@ -104,6 +104,21 @@ pub fn parse(config: &LanguageConfig, source: &[u8]) -> Result<Parsed> {
         .set_language(&language(config)?)
         .map_err(crate::Error::from)?;
     let mut source = source.to_vec();
+    if config.ts_module == "tree_sitter_cpp" && source.windows(2).any(|w| w == b"\r\n") {
+        // Persisted lookup offsets and call sites share line-ending-independent
+        // bytes (Graphify 0.9.106, 0f62e663).
+        let mut out = Vec::with_capacity(source.len());
+        let mut i = 0;
+        while i < source.len() {
+            if source[i] == b'\r' && source.get(i + 1) == Some(&b'\n') {
+                i += 1;
+                continue;
+            }
+            out.push(source[i]);
+            i += 1;
+        }
+        source = out;
+    }
     if !source.is_empty() && !source.ends_with(b"\n") {
         source.push(b'\n');
     }

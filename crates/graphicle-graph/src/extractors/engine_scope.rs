@@ -1060,66 +1060,6 @@ pub fn cpp_qualified_name(node: Node<'_>, name: &str, source: &[u8]) -> String {
     parents.push(name.to_string());
     parents.join("::")
 }
-/// `_cpp_local_binding_ranges` (Graphify 0.9.101): the byte ranges in which
-/// each named local or parameter of a C++ function is in scope; a call of
-/// such a name is a local callable value, not a corpus function.
-pub fn cpp_local_binding_ranges(
-    body: Node<'_>,
-    source: &[u8],
-) -> BTreeMap<String, Vec<(usize, usize)>> {
-    const SCOPES: [&str; 8] = [
-        "compound_statement",
-        "for_statement",
-        "for_range_loop",
-        "if_statement",
-        "switch_statement",
-        "catch_clause",
-        "function_definition",
-        "lambda_expression",
-    ];
-    let mut ranges: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-    let mut stack = vec![body];
-    if let Some(declarator) = body
-        .parent()
-        .filter(|f| f.kind_name() == "function_definition")
-        .and_then(|f| f.child_by_field_name("declarator"))
-    {
-        stack.push(declarator);
-    }
-    while let Some(node) = stack.pop() {
-        if matches!(
-            node.kind_name(),
-            "class_specifier" | "struct_specifier" | "function_definition"
-        ) {
-            continue;
-        }
-        if matches!(
-            node.kind_name(),
-            "declaration" | "parameter_declaration" | "optional_parameter_declaration"
-        ) {
-            let mut scope = node.parent();
-            while let Some(s) = scope.filter(|s| !SCOPES.contains(&s.kind_name())) {
-                scope = s.parent();
-            }
-            if let Some(scope) = scope {
-                let mut cursor = node.walk();
-                for declarator in node.children_by_field_name("declarator", &mut cursor) {
-                    if let Some(name) =
-                        super::engine_declarator::cpp_declarator_name(declarator, source)
-                            .filter(|n| !n.is_empty())
-                    {
-                        ranges
-                            .entry(name)
-                            .or_default()
-                            .push((declarator.start_byte(), scope.end_byte()));
-                    }
-                }
-            }
-        }
-        stack.extend(named(node));
-    }
-    ranges
-}
 pub fn cpp_local_var_types(body: Node<'_>, source: &[u8], table: &mut BTreeMap<String, String>) {
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {

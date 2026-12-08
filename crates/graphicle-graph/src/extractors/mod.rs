@@ -14,6 +14,7 @@ pub mod dm;
 pub mod elixir;
 pub mod engine;
 mod engine_calls;
+pub mod engine_cpp;
 pub mod engine_config;
 mod engine_declarations;
 pub mod engine_declarator;

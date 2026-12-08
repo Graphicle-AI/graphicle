@@ -4,6 +4,7 @@
 use super::{
     base::{file_stem, is_language_builtin, make_id, read_text},
     engine::{Engine, Table},
+    engine_cpp::*,
     engine_ruby,
     engine_scope::*,
     engine_types::*,
@@ -55,6 +56,13 @@ struct Call {
     csharp_path: Option<Vec<String>>,
     /// Java: a receiver that is itself an expression (0.9.88, #4304).
     java_chain: Option<Value>,
+    /// C++ `a.b->m()`: the callee is a `field_expression`, with its receiver
+    /// chain and the local binding the chain's root names (Graphify 0.9.105).
+    cpp_field: bool,
+    cpp_chain: Vec<(String, String)>,
+    cpp_binding: Option<CppBinding>,
+    /// C++ `x.template m<T>()`: the member is not a plain field name.
+    cpp_templated_member: bool,
 }
 fn upper(s: &str) -> bool {
     s.chars().next().is_some_and(char::is_uppercase)
@@ -940,6 +948,44 @@ impl<'a, 't> Engine<'a, 't> {
             }
             return c;
         }
+        if self.is("cpp") {
+            // C++ (Graphify 0.9.105 to 0.9.106): a template argument list is
+            // not part of the callee's name, a member call keeps its whole
+            // receiver chain, and a scope that names a template parameter
+            // (`T::make()`) is no call evidence.
+            let Some(f) = n.child_by_field_name("function") else {
+                return c;
+            };
+            match f.kind_name() {
+                "identifier" | "template_function" => c.name = cpp_call_name(f, self.source),
+                "field_expression" => {
+                    c.member = true;
+                    c.cpp_field = true;
+                    if let Some(field) = f.child_by_field_name("field") {
+                        c.name = cpp_call_name(field, self.source);
+                        c.cpp_templated_member = field.kind_name() != "field_identifier";
+                    }
+                    c.cpp_chain = cpp_receiver_chain(f, self.source);
+                    if let Some((root, _)) = c.cpp_chain.first() {
+                        c.receiver = Some(root.clone());
+                    }
+                }
+                "qualified_identifier" => {
+                    c.member = true;
+                    if let Some(name) = f.child_by_field_name("name") {
+                        c.name = cpp_call_name(name, self.source);
+                    }
+                    if let Some(scope) = f.child_by_field_name("scope") {
+                        c.receiver = Some(text(scope));
+                        if cpp_type_is_dependent(scope, self.source) {
+                            c.name = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return c;
+        }
         let f = if matches!(
             n.kind_name(),
             "jsx_opening_element" | "jsx_self_closing_element"
@@ -1276,7 +1322,7 @@ impl<'a, 't> Engine<'a, 't> {
             // never a corpus function (Graphify 0.9.101).
             if self.is("cpp")
                 && n.child_by_field_name("function")
-                    .is_some_and(|f| f.kind_name() == "identifier")
+                    .is_some_and(|f| matches!(f.kind_name(), "identifier" | "template_function"))
                 && let Some(name) = call.name.as_deref()
                 && self
                     .cpp_local_bindings
@@ -1285,10 +1331,27 @@ impl<'a, 't> Engine<'a, 't> {
                     .is_some_and(|ranges| {
                         ranges
                             .iter()
-                            .any(|&(start, end)| start <= n.start_byte() && n.start_byte() < end)
+                            .any(|b| b.start <= n.start_byte() && n.start_byte() < b.end)
                     })
             {
                 call.name = None;
+            }
+            // C++: the innermost binding of the chain's root in scope at the
+            // call (Graphify 0.9.105).
+            if self.is("cpp")
+                && let Some((root, _)) = call.cpp_chain.first()
+            {
+                call.cpp_binding = self
+                    .cpp_local_bindings
+                    .get(caller)
+                    .and_then(|b| b.get(root))
+                    .and_then(|ranges| {
+                        ranges
+                            .iter()
+                            .filter(|b| b.start <= n.start_byte() && n.start_byte() < b.end)
+                            .max_by_key(|b| b.start)
+                            .cloned()
+                    });
             }
             // Lua: `self:other()` in a method body calls a sibling on the same
             // table; only the literal `self` receiver is rewritten (#3991).
@@ -1353,12 +1416,29 @@ impl<'a, 't> Engine<'a, 't> {
                         // C++ `x.m()` names a method of x's type: a receiver the
                         // type table types defers to the member resolver
                         // instead of the file's same-named method (0.9.101).
+                        // A chain, `this`, a typed or dependent local, a
+                        // templated member and a field of unknown type defer
+                        // too: bare-name matching is unsafe (0.9.105, 0.9.106).
                         || (self.is("cpp")
                             && call.member
                             && !call.scoped
-                            && call.receiver.as_deref().is_some_and(|r| {
-                                r != "this" && self.type_table.contains_key(r)
-                            }))
+                            && call.cpp_field
+                            && (call.cpp_chain.len() != 1
+                                || call.receiver.as_deref().is_some_and(|r| {
+                                    r == "this" || self.type_table.contains_key(r)
+                                })
+                                || call.cpp_templated_member
+                                || call
+                                    .cpp_binding
+                                    .as_ref()
+                                    .is_some_and(|b| !b.declared.is_empty() || b.dependent)
+                                || (call.cpp_binding.is_none()
+                                    && call.receiver.as_deref().is_some_and(|r| {
+                                        self.method_owner
+                                            .get(caller)
+                                            .and_then(|o| self.cpp_unknown_fields.get(o))
+                                            .is_some_and(|f| f.contains(r))
+                                    }))))
                         || (call.member
                             && receiver.is_some_and(|r| {
                                 upper(r) || call.this_field || self.is("c_sharp")
@@ -1624,6 +1704,25 @@ impl<'a, 't> Engine<'a, 't> {
                         }
                         if self.is("cpp") {
                             raw["lang"] = json!("cpp");
+                            raw["cpp_call_byte"] = json!(n.start_byte());
+                            raw["cpp_call_scope"] = json!(cpp_lookup_scope(n, self.source));
+                            raw["cpp_scoped_call"] = json!(
+                                n.child_by_field_name("function")
+                                    .is_some_and(|f| f.kind_name() == "qualified_identifier")
+                            );
+                            if call.cpp_field {
+                                raw["cpp_receiver_chain"] = json!(
+                                    call.cpp_chain
+                                        .iter()
+                                        .map(|(m, o)| json!([m, o]))
+                                        .collect::<Vec<_>>()
+                                );
+                                if let Some(b) = &call.cpp_binding {
+                                    raw["cpp_receiver_type"] = json!(b.declared);
+                                    raw["cpp_receiver_scope"] = json!(b.scope);
+                                    raw["cpp_receiver_byte"] = json!(b.start);
+                                }
+                            }
                         }
                         // PHP: a scoped class call (`Helper::m()`) apart from an
                         // instance member call (`$g->m()`), whose receiver the
@@ -1776,18 +1875,14 @@ impl<'a, 't> Engine<'a, 't> {
                                 // whose type only the resolver sees (#4307).
                                 raw["receiver_unbound"] = json!(true);
                             }
-                            if let Some(chain) = call
-                                .java_chain
-                                .as_ref()
-                                .and_then(|chain| {
-                                    java_type_chain_leaf(
-                                        chain,
-                                        &receivers.java,
-                                        self.java_bound.get(caller).unwrap_or(&BTreeSet::new()),
-                                        &field_names,
-                                    )
-                                })
-                            {
+                            if let Some(chain) = call.java_chain.as_ref().and_then(|chain| {
+                                java_type_chain_leaf(
+                                    chain,
+                                    &receivers.java,
+                                    self.java_bound.get(caller).unwrap_or(&BTreeSet::new()),
+                                    &field_names,
+                                )
+                            }) {
                                 raw["java_receiver_chain"] = chain;
                             }
                         }
@@ -2338,6 +2433,23 @@ impl<'a, 't> Engine<'a, 't> {
             // Each function's table (a local shadows a parameter there), then
             // the class fields; a name typed differently in two places is
             // ambiguous and dropped (Graphify 0.9.101, #3215).
+            // A class field of unknown type still names a class member, so a
+            // call on it defers (Graphify 0.9.106).
+            self.cpp_unknown_fields = self
+                .nodes
+                .iter()
+                .filter_map(|n| {
+                    let fields = n.get("_cpp_fields")?.as_object()?;
+                    Some((
+                        n["id"].as_str().unwrap_or("").to_string(),
+                        fields
+                            .iter()
+                            .filter(|(_, v)| v.as_str().is_none_or(str::is_empty))
+                            .map(|(k, _)| k.clone())
+                            .collect(),
+                    ))
+                })
+                .collect();
             let mut conflicting = BTreeSet::new();
             let mut fold = |table: BTreeMap<String, String>, type_table: &mut Table| {
                 for (var, ty) in table {
@@ -2359,6 +2471,14 @@ impl<'a, 't> Engine<'a, 't> {
             fold(fields, &mut self.type_table);
             for var in conflicting {
                 self.type_table.remove(&var);
+            }
+            // The file's lookup facts (Graphify 0.9.106).
+            let facts = cpp_resolution_facts(root, self.source);
+            let file = self.file.clone();
+            if let Some(node) = self.nodes.iter_mut().find(|v| v["id"] == file.as_str()) {
+                node["_cpp_type_bindings"] = json!(facts.bindings);
+                node["_cpp_include_positions"] = json!(facts.includes);
+                node["_cpp_include_paths"] = json!(facts.include_paths);
             }
         }
         for (_, body) in &self.bodies {
@@ -2566,8 +2686,7 @@ impl<'a, 't> Engine<'a, 't> {
                 if let Some(nodes) = out["nodes"].as_array_mut() {
                     for n in nodes {
                         if self.callable.contains(n["id"].as_str().unwrap_or("")) {
-                            let mut merged =
-                                n["metadata"].as_object().cloned().unwrap_or_default();
+                            let mut merged = n["metadata"].as_object().cloned().unwrap_or_default();
                             merged.insert("namespace".into(), json!(name));
                             n["metadata"] = Value::Object(crate::security::sanitize_metadata(
                                 Some(&Value::Object(merged)),

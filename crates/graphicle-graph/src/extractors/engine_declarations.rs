@@ -137,6 +137,18 @@ impl<'a, 't> Engine<'a, 't> {
         if self.is("cpp") {
             let qualified = cpp_qualified_name(n, &name, self.source);
             self.note_cpp_qualified(&id, qualified);
+            // A class body's field types and lookup facts, read back by the
+            // member resolver (Graphify 0.9.105, 0.9.106).
+            if n.child_by_field_name("body").is_some() {
+                let mut positions = std::collections::BTreeMap::new();
+                let fields = super::engine_cpp::cpp_class_fields(n, self.source, &mut positions);
+                let lookup = super::engine_cpp::cpp_class_lookup_facts(n, self.source);
+                if let Some(node) = self.nodes.iter_mut().find(|v| v["id"] == id.as_str()) {
+                    node["_cpp_field_positions"] = json!(positions);
+                    node["_cpp_fields"] = json!(fields);
+                    node["_cpp_lookup"] = lookup;
+                }
+            }
         }
         if self.is("ruby")
             && meta.as_object().is_some_and(|m| !m.is_empty())

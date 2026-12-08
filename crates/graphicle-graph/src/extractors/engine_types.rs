@@ -2613,7 +2613,7 @@ fn cpp_collect_type_refs_in(
 }
 /// `_cpp_declarator_type_name`: the name a typedef declarator introduces
 /// (`Handle`, `*HandlePtr`, `(*Fn)(int)`, `Arr[4]`).
-fn cpp_declarator_type_name(declarator: Node<'_>, source: &[u8]) -> Option<String> {
+pub fn cpp_declarator_type_name(declarator: Node<'_>, source: &[u8]) -> Option<String> {
     let mut node = Some(declarator);
     while let Some(n) = node.filter(|n| n.kind_name() != "type_identifier") {
         let mut inner = n.child_by_field_name("declarator");

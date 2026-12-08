@@ -144,11 +144,25 @@ fn context_where(g: &Graph, keep: impl Fn(&str) -> bool) -> (Vec<Value>, Vec<Val
             "_ts_static_fields",
             "_py_fixture",
             "_cpp_qualified",
+            "_cpp_class_kind",
+            "_cpp_fields",
+            "_cpp_reconcile_files",
+            "_cpp_member_records",
+            "_cpp_lookup",
+            "_cpp_field_positions",
+            "_cpp_type_bindings",
+            "_cpp_include_positions",
+            "_cpp_include_paths",
             "_py_return_type",
             "_go_fields",
             "_go_package_path",
         ] {
-            if build::truthy(attr(g, i, k)) {
+            // C++ lookup facts are kept even when empty: an empty field
+            // table still proves a class body (Graphify 0.9.105).
+            let value = attr(g, i, k);
+            if build::truthy(value)
+                || (k.starts_with("_cpp_") && (value.is_object() || value.is_array()))
+            {
                 c[k] = attr(g, i, k).clone();
             }
         }

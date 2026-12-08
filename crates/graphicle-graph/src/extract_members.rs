@@ -403,6 +403,7 @@ pub fn resolve_members<P: PerFile, E: Rec>(
         "csharp" => return csharp_members(per, nodes, edges),
         "java" => return java_members(per, nodes, edges),
         "php" => return php_members(per, nodes, edges),
+        "cpp" => return cpp_members(per, nodes, edges),
         _ => {}
     }
     let Some((added, parked)) = typed_member_edges(lang, per, nodes, edges) else {
@@ -4756,4 +4757,368 @@ pub fn csharp_constructor_calls<P: PerFile, E: Rec>(
         })));
     }
     crate::resolver_registry::append_edges(edges, added);
+}
+/// `_resolve_cpp_member_calls` (#1547; Graphify 0.9.105 to 0.9.120): a C++
+/// member call (`f.bar()`, `f->bar()`, `a.b->bar()`, `Foo::bar()`,
+/// `this->bar()`) binds to the definition of its receiver's type, only when
+/// that type resolves to exactly one definition (the god-node guard).
+///
+/// A receiver chain is typed from the lexical binding of its root, or the
+/// caller's class fields, then field by field through each class and its
+/// non-virtual bases, by literal case-sensitive identities through the
+/// persisted scope, alias and include facts ([`CppTypeLookup`]). A scoped
+/// call names its type in source. A receiver that cannot be typed is
+/// skipped (no guess); a typed one declared nowhere in the corpus is parked
+/// for a merged graph (#3152).
+///
+/// [`CppTypeLookup`]: crate::cpp_resolution::CppTypeLookup
+pub fn cpp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mut Vec<E>) {
+    use crate::cpp_resolution::{CppTypeLookup, Owner};
+    let nodes_ro: &[Value] = nodes;
+    let edges_ro: &[E] = edges;
+    let mut tables: FxHashMap<&str, &serde_json::Map<String, Value>> = FxHashMap::default();
+    for r in per {
+        let entry = r.at("cpp_type_table");
+        if let Some(table) = entry["table"].as_object()
+            && !s(entry, "path").is_empty()
+        {
+            tables.insert(s(entry, "path"), table);
+        }
+    }
+    let cpp_key = |label: &str| key(label, "cpp");
+    let contained = edges_ro
+        .iter()
+        .filter(|e| rs(*e, "relation") == "contains")
+        .map(|e| rs(e, "target"))
+        .collect::<FxHashSet<_>>();
+    let mut node_by_id: FxHashMap<&str, &Value> = FxHashMap::default();
+    let mut type_defs: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for n in nodes_ro {
+        node_by_id.insert(s(n, "id"), n);
+        if !s(n, "source_file").is_empty()
+            && contained.contains(s(n, "id"))
+            && is_type_like_definition(n)
+        {
+            type_defs.entry(cpp_key(s(n, "label"))).or_default().push(s(n, "id"));
+        }
+    }
+    // A class owns its members through `method` edges (out-of-line
+    // definitions) and `defines` edges (in-class declarations); `method`
+    // wins a key both give.
+    let mut method_index: FxHashMap<(&str, String), &str> = FxHashMap::default();
+    let mut enclosing: FxHashMap<&str, &str> = FxHashMap::default();
+    let mut exact_methods: FxHashMap<(&str, String), BTreeSet<&str>> = FxHashMap::default();
+    for rel in ["defines", "method"] {
+        let mut grouped: FxHashMap<(&str, String), BTreeSet<&str>> = FxHashMap::default();
+        for e in edges_ro.iter().filter(|e| rs(*e, "relation") == rel) {
+            let (source, target) = (rs(e, "source"), rs(e, "target"));
+            let Some(t) = node_by_id.get(target) else {
+                continue;
+            };
+            enclosing.entry(target).or_insert(source);
+            method_index.insert((source, cpp_key(s(t, "label"))), target);
+            let label = s(t, "label");
+            if let Some(bare) = label.strip_suffix("()") {
+                let bare = bare.trim_start_matches('.');
+                let name = bare.rsplit("::").next().unwrap_or(bare);
+                grouped
+                    .entry((source, name.to_string()))
+                    .or_default()
+                    .insert(target);
+            }
+        }
+        exact_methods.extend(grouped);
+    }
+    // `Class::method()` nodes no class owns (a macro-heavy class body the
+    // grammar could not read, #2348).
+    let mut qualified_methods: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+    for n in nodes_ro {
+        let label = s(n, "label");
+        if !s(n, "source_file").is_empty() && label.ends_with("()") && label.contains("::") {
+            qualified_methods.entry(label).or_default().push(s(n, "id"));
+        }
+    }
+    let lookup = CppTypeLookup::new(nodes_ro.iter(), edges_ro.iter());
+    let single = |set: Option<&BTreeSet<&str>>| -> Option<String> {
+        set.filter(|m| m.len() == 1)
+            .and_then(|m| m.iter().next())
+            .map(|m| m.to_string())
+    };
+    fn node_or<'a>(lookup: &'a CppTypeLookup, empty: &'a Value, id: &str) -> &'a Value {
+        lookup.node(id).unwrap_or(empty)
+    }
+    let empty = Value::Null;
+    let node_of = |id: &str| node_or(&lookup, &empty, id);
+    let text_of = |v: &Value| v.as_str().unwrap_or("").to_string();
+    let byte = |raw: &P::R, k: &str| raw.rec_get(k).and_then(Value::as_u64).map(|b| b as usize);
+    let chain_of = |raw: &P::R| -> Vec<(String, String)> {
+        raw.rec_get("cpp_receiver_chain")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|pair| {
+                Some((
+                    pair.get(0)?.as_str()?.to_string(),
+                    pair.get(1)?.as_str()?.to_string(),
+                ))
+            })
+            .collect()
+    };
+    let resolve_chain = |raw: &P::R, caller: &str| -> Option<String> {
+        let chain = chain_of(raw);
+        let (root, _) = chain.first()?;
+        let owner = enclosing.get(caller).copied().unwrap_or("");
+        let mut owner_node = node_of(owner);
+        let mut scope = Some(text_of(&owner_node["_cpp_qualified"]))
+            .filter(|q| !q.is_empty())
+            .unwrap_or_else(|| {
+                raw.rec_get("cpp_receiver_scope")
+                    .map(text_of)
+                    .unwrap_or_default()
+            });
+        let declared = raw.rec_get("cpp_receiver_type");
+        let mut name = if root == "this" {
+            format!("{}*", text_of(&owner_node["_cpp_qualified"]))
+        } else if let Some(declared) = declared {
+            text_of(declared)
+        } else {
+            let Owner::Found(field_owner) = (if owner.is_empty() {
+                Owner::Absent
+            } else {
+                lookup.member_owner(owner, root, "field")
+            }) else {
+                return None;
+            };
+            owner_node = node_of(&field_owner);
+            scope = text_of(&owner_node["_cpp_qualified"]);
+            text_of(&owner_node["_cpp_fields"][root.as_str()])
+        };
+        let call_file = rs(raw, "source_file").to_string();
+        let use_position = byte(raw, "cpp_call_byte").unwrap_or(0);
+        let mut position = byte(raw, "cpp_receiver_byte").unwrap_or(use_position);
+        let mut source = call_file.clone();
+        if root != "this" && declared.is_none() {
+            if let Some(file) = owner_node["source_file"].as_str() {
+                source = file.to_string();
+            }
+            if let Some(at) = owner_node["_cpp_field_positions"][root.as_str()].as_u64() {
+                position = at as usize;
+            }
+        }
+        let mut type_nid = String::new();
+        for (index, (member, operator)) in chain.iter().enumerate() {
+            if index > 0 {
+                let Owner::Found(field_owner) = lookup.member_owner(&type_nid, member, "field")
+                else {
+                    return None;
+                };
+                let owner_node = node_of(&field_owner);
+                name = text_of(&owner_node["_cpp_fields"][member.as_str()]);
+                scope = text_of(&owner_node["_cpp_qualified"]);
+                if let Some(file) = owner_node["source_file"].as_str() {
+                    source = file.to_string();
+                }
+                position = owner_node["_cpp_field_positions"][member.as_str()]
+                    .as_u64()
+                    .unwrap_or(0) as usize;
+            }
+            type_nid = lookup.resolve(
+                &name,
+                &scope,
+                &source,
+                position,
+                operator,
+                Some((&call_file, use_position)),
+            )?;
+        }
+        Some(type_nid)
+    };
+    // The bare type name of a single-element chain on a typed local, so a
+    // call onto a class declared in no local file can be parked (#3152).
+    let chain_park_name = |raw: &P::R| -> Option<String> {
+        static SMART: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"^std::(?:unique_ptr|shared_ptr)\s*<\s*((?:::)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*>$",
+            )
+            .unwrap()
+        });
+        static QUALIFIERS: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"\b(const|volatile)\b").unwrap());
+        static BARE: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"^[A-Za-z_]\w*$").unwrap());
+        let chain = chain_of(raw);
+        if chain.len() != 1 {
+            return None;
+        }
+        let declared = raw.rec_get("cpp_receiver_type")?;
+        let stripped = QUALIFIERS.replace_all(declared.as_str().unwrap_or(""), "");
+        let mut name = stripped.trim().to_string();
+        if chain[0].1 == "->" {
+            if let Some(smart) = SMART.captures(&name) {
+                name = smart[1].to_string();
+            } else if let Some(pointee) = name.strip_suffix('*') {
+                name = pointee.trim().to_string();
+            } else {
+                return None;
+            }
+        }
+        let name = name.strip_prefix("::").unwrap_or(&name).to_string();
+        BARE.is_match(&name).then_some(name)
+    };
+    let mut seen: Seen = pairs(edges_ro, false);
+    let mut parked = Vec::new();
+    let mut added = vec![];
+    for raw in raw_calls_of(per) {
+        if !raw.rec_get("is_member_call").is_some_and(truthy) {
+            continue;
+        }
+        let (receiver, callee, caller) = (
+            rs(raw, "receiver"),
+            rs(raw, "callee"),
+            rs(raw, "caller_nid"),
+        );
+        if receiver.is_empty() || callee.is_empty() || caller.is_empty() {
+            continue;
+        }
+        // A `.h` routes to the C++ or Objective-C extractor by content: the
+        // extractor's `lang` tag, not the suffix, decides.
+        if rs(raw, "lang") != "cpp" {
+            continue;
+        }
+        let file = rs(raw, "source_file");
+        let has_chain = raw.rec_get("cpp_receiver_chain").is_some();
+        let scoped = raw.rec_get("cpp_scoped_call").is_some_and(truthy);
+        let mut fallback_label: Option<String> = None;
+        let type_nid: String;
+        let exact: bool;
+        if has_chain {
+            let Some(found) = resolve_chain(raw, caller) else {
+                let park_name = chain_park_name(raw);
+                if let Some(name) = park_name {
+                    let owner = node_of(enclosing.get(caller).copied().unwrap_or(""));
+                    let scope = Some(text_of(&owner["_cpp_qualified"]))
+                        .filter(|q| !q.is_empty())
+                        .unwrap_or_else(|| {
+                            raw.rec_get("cpp_receiver_scope")
+                                .map(text_of)
+                                .unwrap_or_default()
+                        });
+                    let at = byte(raw, "cpp_receiver_byte")
+                        .or_else(|| byte(raw, "cpp_call_byte"))
+                        .unwrap_or(0);
+                    if !lookup.is_alias(&name, &scope, file, at)
+                        && type_defs.get(&cpp_key(&name)).is_none_or(Vec::is_empty)
+                    {
+                        parked.push((caller.to_string(), callee.to_string(), name, raw));
+                    }
+                }
+                continue;
+            };
+            type_nid = found;
+            exact = receiver == "this" && chain_of(raw).len() == 1;
+        } else if scoped {
+            let scope = raw.rec_get("cpp_call_scope").map(text_of).unwrap_or_default();
+            let at = byte(raw, "cpp_call_byte").unwrap_or(0);
+            let Some(found) = lookup.resolve(receiver, &scope, file, at, ".", None) else {
+                if upper(receiver)
+                    && !lookup.is_alias(receiver, &scope, file, at)
+                    && type_defs.get(&cpp_key(receiver)).is_none_or(Vec::is_empty)
+                {
+                    parked.push((caller.to_string(), callee.to_string(), receiver.to_string(), raw));
+                }
+                continue;
+            };
+            type_nid = found;
+            fallback_label = Some(format!("{receiver}::{callee}()"));
+            exact = true;
+        } else if receiver == "this" {
+            let Some(owner) = enclosing.get(caller) else {
+                continue;
+            };
+            type_nid = owner.to_string();
+            exact = true;
+        } else if upper(receiver) {
+            fallback_label = Some(format!("{receiver}::{callee}()"));
+            let found = type_defs.get(&cpp_key(receiver)).map(Vec::as_slice).unwrap_or_default();
+            if let [one] = found {
+                type_nid = one.to_string();
+                exact = true;
+            } else {
+                // A capitalized receiver is often a variable (#3215).
+                let typed = tables
+                    .get(file)
+                    .and_then(|t| t.get(receiver))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if typed.is_empty() {
+                    if found.is_empty() {
+                        parked.push((caller.to_string(), callee.to_string(), receiver.to_string(), raw));
+                    }
+                    continue;
+                }
+                let Some([one]) = type_defs.get(&cpp_key(typed)).map(Vec::as_slice) else {
+                    continue;
+                };
+                type_nid = one.to_string();
+                exact = false;
+            }
+        } else {
+            let typed = tables
+                .get(file)
+                .and_then(|t| t.get(receiver))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if typed.is_empty() {
+                continue;
+            }
+            let found = type_defs.get(&cpp_key(typed)).map(Vec::as_slice).unwrap_or_default();
+            match found {
+                [] => {
+                    parked.push((caller.to_string(), callee.to_string(), typed.to_string(), raw));
+                    continue;
+                }
+                [one] => type_nid = one.to_string(),
+                _ => continue,
+            }
+            exact = false;
+        }
+        let exact_hit = single(exact_methods.get(&(type_nid.as_str(), callee.to_string())));
+        let mut method = if has_chain || scoped {
+            exact_hit
+        } else {
+            // The folded key joins `bar` / `_bar` / `Bar`: the exact spelling
+            // wins when the type has exactly one member so named.
+            exact_hit.or_else(|| {
+                method_index
+                    .get(&(type_nid.as_str(), cpp_key(callee)))
+                    .map(|m| m.to_string())
+            })
+        };
+        if method.is_none()
+            && let Owner::Found(owner) = lookup.member_owner(&type_nid, callee, "method")
+            && owner != type_nid
+        {
+            method = single(exact_methods.get(&(owner.as_str(), callee.to_string())));
+        }
+        if method.is_none()
+            && let Some(label) = &fallback_label
+            && let Some([one]) = qualified_methods.get(label.as_str()).map(Vec::as_slice)
+        {
+            method = Some(one.to_string());
+        }
+        let relation = if method.is_some() { "calls" } else { "references" };
+        let target = method.unwrap_or(type_nid);
+        if target == caller || !seen.insert(caller, &target) {
+            continue;
+        }
+        let mut edge = json!({"source":caller,"target":target,"relation":relation,"context":"call","confidence":if exact {"EXTRACTED"} else {"INFERRED"},"confidence_score":if exact {1.0} else {0.85},"source_file":file,"source_location":raw.rec_get("source_location").cloned().unwrap_or(Value::Null),"weight":1.0});
+        if let Some(meta) = raw.rec_get("metadata").filter(|m| m.is_object()) {
+            edge["metadata"] = meta.clone();
+        }
+        added.push(edge);
+    }
+    drop(seen);
+    drop(node_by_id);
+    append(edges, added);
+    apply_parks(nodes, parked, "cpp");
 }
