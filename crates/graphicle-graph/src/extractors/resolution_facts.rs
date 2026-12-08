@@ -1158,15 +1158,105 @@ fn js_exports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: &mut JsFileFa
         }
     }
 }
-fn js_calls(path: &Path, parsed: &Parsed, f: &mut JsFileFacts) {
+/// Graphify 0.9.123 (#5593): what a TypeScript file's extraction recorded
+/// of its explicitly owned callables (`_ts_owned_callable_bodies`,
+/// `_ts_local_call_offsets`), and the unresolved plain calls those callables
+/// make, as (caller, callee, line).
+#[derive(Default, Clone, Debug)]
+pub struct TsCallableScope {
+    pub bodies: FxHashMap<String, (usize, usize)>,
+    pub local_call_offsets: std::collections::BTreeSet<usize>,
+    pub calls: Vec<(String, String, i64)>,
+}
+impl TsCallableScope {
+    /// The scope a file's result records; `None` when it owns no callable
+    /// body.
+    pub fn from_result(
+        bodies: Option<&serde_json::Value>,
+        offsets: Option<&serde_json::Value>,
+    ) -> Option<Self> {
+        let bodies = bodies?.as_object().filter(|b| !b.is_empty())?;
+        let span = |v: &serde_json::Value| -> Option<(usize, usize)> {
+            let a = v.as_array()?;
+            Some((a.first()?.as_u64()? as usize, a.get(1)?.as_u64()? as usize))
+        };
+        Some(Self {
+            bodies: bodies
+                .iter()
+                .filter_map(|(id, v)| Some((id.clone(), span(v)?)))
+                .collect(),
+            local_call_offsets: offsets
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_u64().map(|v| v as usize))
+                .collect(),
+            calls: vec![],
+        })
+    }
+}
+/// [`walk`] that neither yields nor enters a node spanning one of `skip`.
+fn walk_skipping<'t>(
+    root: Node<'t>,
+    skip: &std::collections::BTreeSet<(usize, usize)>,
+) -> Vec<Node<'t>> {
+    if skip.is_empty() {
+        return walk(root);
+    }
+    let mut out = vec![];
+    let mut cursor = root.walk();
+    loop {
+        let n = cursor.node();
+        if !skip.contains(&(n.start_byte(), n.end_byte())) {
+            out.push(n);
+            if cursor.goto_first_child() {
+                continue;
+            }
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return out;
+            }
+        }
+    }
+}
+fn js_calls(path: &Path, parsed: &Parsed, f: &mut JsFileFacts, scope: Option<&TsCallableScope>) {
     let s = &parsed.source;
+    // The structural pass walked each explicitly owned callable with its own
+    // caller: its body and the calls bound to a local binding are skipped
+    // here (Graphify 0.9.123, #5593).
+    let skip: std::collections::BTreeSet<(usize, usize)> = scope
+        .map(|sc| sc.bodies.values().copied().collect())
+        .unwrap_or_default();
+    let skip_calls = scope.map(|sc| &sc.local_call_offsets);
     for (id, body) in top_bodies(path, parsed.tree.root_node(), s, false) {
-        for n in walk(body) {
+        for n in walk_skipping(body, &skip) {
+            if skip_calls.is_some_and(|c| c.contains(&n.start_byte())) {
+                continue;
+            }
             if let Some(name) = call_identifier(n, s, false) {
                 let source = f.source(&id);
                 f.calls.push(JsUse {
                     local_name: name.into(),
                     line: (n.start_position().row + 1) as i64,
+                    source,
+                    relation: UseRelation::Calls,
+                    context: UseContext::Call,
+                });
+            }
+        }
+    }
+}
+impl JsFileFacts {
+    /// The owned callables' plain calls the extraction left unresolved,
+    /// each from its own caller (Graphify 0.9.123, #5593).
+    fn push_scope_calls(&mut self, scope: &TsCallableScope) {
+        for (caller, callee, line) in &scope.calls {
+            if scope.bodies.contains_key(caller) {
+                let source = self.source(caller);
+                self.calls.push(JsUse {
+                    local_name: callee.as_str().into(),
+                    line: *line,
                     source,
                     relation: UseRelation::Calls,
                     context: UseContext::Call,
@@ -1194,12 +1284,16 @@ fn js_members(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: &mut JsFileFa
         }
     }
 }
+#[cfg(test)]
 fn js_file_facts(path: &Path, parsed: &Parsed) -> JsFileFacts {
+    js_file_facts_with(path, parsed, None)
+}
+fn js_file_facts_with(path: &Path, parsed: &Parsed, scope: Option<&TsCallableScope>) -> JsFileFacts {
     let mut out = JsFileFacts::new(path);
     let nodes = walk(parsed.tree.root_node());
     js_declarations_imports(path, parsed, &nodes, &mut out);
     js_exports(path, parsed, &nodes, &mut out);
-    js_calls(path, parsed, &mut out);
+    js_calls(path, parsed, &mut out, scope);
     js_members(path, parsed, &nodes, &mut out);
     out.shrink();
     out
@@ -1212,6 +1306,8 @@ pub struct JsSyntax {
     digest: (usize, u64),
     corpus: Option<js::SourceCorpus>,
     facts: JsFileFacts,
+    /// Whether the facts skipped owned callables.
+    scoped: bool,
 }
 /// The kind under which [`JsSyntax`] is kept in the run cache.
 pub const JS_SYNTAX: &str = "js_syntax";
@@ -1223,11 +1319,19 @@ fn source_digest(source: &[u8]) -> (usize, u64) {
 }
 /// `parsed` is `path`'s own bytes parsed with the grammar named `tag`; when
 /// that is the parse [`collect_js`] would make, its facts are computed now.
-pub fn js_syntax(path: &Path, tag: &str, parsed: &Parsed) -> Option<JsSyntax> {
+/// `scope` is what the same extraction recorded of the file's owned
+/// callables.
+pub fn js_syntax(
+    path: &Path,
+    tag: &str,
+    parsed: &Parsed,
+    scope: Option<&TsCallableScope>,
+) -> Option<JsSyntax> {
     (js_parse_tag(path) == Some(tag)).then(|| JsSyntax {
         digest: source_digest(&parsed.source),
         corpus: js::current_source_corpus(),
-        facts: js_file_facts(path, parsed),
+        facts: js_file_facts_with(path, parsed, scope),
+        scoped: scope.is_some(),
     })
 }
 /// Whether corpora are the same set, comparing contents once per distinct
@@ -1257,15 +1361,30 @@ impl CorpusCheck {
 }
 /// The facts the file's extraction kept, when they describe the bytes the
 /// file holds now and were resolved against the current corpus.
-fn kept_js_facts(path: &Path, check: &CorpusCheck) -> Option<JsFileFacts> {
+fn kept_js_facts(
+    path: &Path,
+    check: &CorpusCheck,
+    scope: Option<&TsCallableScope>,
+) -> Option<JsFileFacts> {
     let kept = parse_cache::take_facts(JS_SYNTAX, path)?
         .downcast::<JsSyntax>()
         .ok()?;
     let source = parse_cache::read(path).ok()?;
-    (source_digest(&source) == kept.digest && check.matches(&kept.corpus)).then_some(kept.facts)
+    (source_digest(&source) == kept.digest
+        && check.matches(&kept.corpus)
+        && kept.scoped == scope.is_some())
+    .then_some(kept.facts)
 }
 /// Every JS/TS file's facts among `paths`, in path order.
 pub fn collect_js_files(paths: &[PathBuf]) -> Vec<JsFileFacts> {
+    collect_js_files_with(paths, &FxHashMap::default())
+}
+/// [`collect_js_files`] with the TypeScript owned-callable scopes of the
+/// files' results, by path (Graphify 0.9.123, #5593).
+pub fn collect_js_files_with(
+    paths: &[PathBuf],
+    scopes: &FxHashMap<PathBuf, TsCallableScope>,
+) -> Vec<JsFileFacts> {
     let paths = paths
         .iter()
         .filter(|p| JS_CACHE_BYPASS_SUFFIXES.contains(&effective_suffix(p).as_str()))
@@ -1301,15 +1420,20 @@ pub fn collect_js_files(paths: &[PathBuf]) -> Vec<JsFileFacts> {
         let _corpus = js::enter_source_corpus(corpus.clone());
         if let [i] = unit[..] {
             let path = paths[i];
-            if let Some(kept) = kept_js_facts(path, &check) {
-                return vec![kept];
+            let scope = scopes.get(path);
+            let mut facts = match kept_js_facts(path, &check, scope) {
+                Some(kept) => kept,
+                None => match parse_js_tree(path) {
+                    Some(parsed) => js_file_facts_with(path, &parsed, scope),
+                    None => return vec![JsFileFacts::default()],
+                },
+            };
+            if let Some(scope) = scope {
+                facts.push_scope_calls(scope);
             }
-            return vec![match parse_js_tree(path) {
-                Some(parsed) => js_file_facts(path, &parsed),
-                None => JsFileFacts::default(),
-            }];
+            return vec![facts];
         }
-        js_shared_file_facts(&unit.iter().map(|&i| paths[i]).collect::<Vec<_>>())
+        js_shared_file_facts(&unit.iter().map(|&i| paths[i]).collect::<Vec<_>>(), scopes)
     });
     let mut out = Vec::with_capacity(paths.len());
     out.resize_with(paths.len(), JsFileFacts::default);
@@ -1324,7 +1448,10 @@ pub fn collect_js_files(paths: &[PathBuf]) -> Vec<JsFileFacts> {
 /// first pass reads the tree parsed from that path, and every path's later
 /// passes read the tree parsed last, as sequential passes over one table of
 /// trees by file did. Only these trees are held, not every file's.
-fn js_shared_file_facts(paths: &[&PathBuf]) -> Vec<JsFileFacts> {
+fn js_shared_file_facts(
+    paths: &[&PathBuf],
+    scopes: &FxHashMap<PathBuf, TsCallableScope>,
+) -> Vec<JsFileFacts> {
     let mut out = paths
         .iter()
         .map(|p| JsFileFacts::new(p))
@@ -1344,7 +1471,11 @@ fn js_shared_file_facts(paths: &[&PathBuf]) -> Vec<JsFileFacts> {
         let nodes = walk(parsed.tree.root_node());
         for (path, facts) in paths.iter().zip(&mut out) {
             js_exports(path, parsed, &nodes, facts);
-            js_calls(path, parsed, facts);
+            let scope = scopes.get(*path);
+            js_calls(path, parsed, facts, scope);
+            if let Some(scope) = scope {
+                facts.push_scope_calls(scope);
+            }
             js_members(path, parsed, &nodes, facts);
         }
     }

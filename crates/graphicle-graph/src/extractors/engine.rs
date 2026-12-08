@@ -16,6 +16,97 @@ use std::{
 };
 use tree_sitter::Node;
 pub type Table = BTreeMap<String, String>;
+/// `_TsCallableScopes` (Graphify 0.9.123, #5593): per scope node (by id) the
+/// local callables it binds, the bodies of the explicitly owned callables,
+/// every local callable name, the byte offsets of calls bound to a local
+/// binding, and returned arrow members (which capture the factory's `this`).
+#[derive(Default)]
+pub struct TsCallableScopes<'t> {
+    pub bindings: BTreeMap<usize, BTreeMap<String, String>>,
+    pub body_owners: BTreeMap<String, Node<'t>>,
+    pub local_names: BTreeSet<String>,
+    pub local_call_offsets: BTreeSet<usize>,
+    pub returned_arrows: BTreeSet<String>,
+}
+/// `_ts_direct_callables` (Graphify 0.9.123, #5593): the function-valued
+/// `const` bindings of a block, and the inline members of the one object it
+/// returns (a concise arrow body is that object), as (name, function,
+/// relation). Accessors and members with a repeated name are left out.
+fn ts_direct_callables<'t>(body: Node<'t>, source: &[u8]) -> Vec<(Node<'t>, Node<'t>, &'static str)> {
+    let mut out = vec![];
+    let mut returned = vec![];
+    if body.kind_name() == "statement_block" {
+        for statement in named(body) {
+            if statement.kind_name() == "lexical_declaration"
+                && statement.child(0).is_some_and(|c| c.kind_name() == "const")
+            {
+                for declaration in named(statement) {
+                    if let (Some(name), Some(function)) = (
+                        declaration.child_by_field_name("name"),
+                        declaration.child_by_field_name("value"),
+                    ) && name.kind_name() == "identifier"
+                        && set("_JS_FUNCTION_VALUE_TYPES").contains(function.kind_name())
+                    {
+                        out.push((name, function, "contains"));
+                    }
+                }
+            }
+            if statement.kind_name() == "return_statement" {
+                returned.extend(named(statement).into_iter().filter(|c| !c.is_extra()));
+            }
+        }
+    } else {
+        returned.push(body);
+    }
+    if returned.len() != 1 {
+        return out;
+    }
+    let mut obj = returned[0];
+    while obj.kind_name() == "parenthesized_expression" {
+        let inner: Vec<_> = named(obj).into_iter().filter(|c| !c.is_extra()).collect();
+        if inner.len() != 1 {
+            return out;
+        }
+        obj = inner[0];
+    }
+    if obj.kind_name() != "object" {
+        return out;
+    }
+    let mut member_names: Vec<(String, Vec<(Node<'t>, Node<'t>)>)> = vec![];
+    for member in named(obj) {
+        let (name, function) = match member.kind_name() {
+            "method_definition" => {
+                if children(member)
+                    .iter()
+                    .any(|c| matches!(c.kind_name(), "get" | "set"))
+                {
+                    continue;
+                }
+                (member.child_by_field_name("name"), member)
+            }
+            "pair" => match member.child_by_field_name("value") {
+                Some(function) if set("_JS_FUNCTION_VALUE_TYPES").contains(function.kind_name()) => {
+                    (member.child_by_field_name("key"), function)
+                }
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if let Some(name) = name.filter(|n| n.kind_name() == "property_identifier") {
+            let text = read_text(name, source);
+            match member_names.iter_mut().find(|(t, _)| *t == text) {
+                Some((_, candidates)) => candidates.push((name, function)),
+                None => member_names.push((text, vec![(name, function)])),
+            }
+        }
+    }
+    for (_, candidates) in member_names {
+        if let [(name, function)] = candidates[..] {
+            out.push((name, function, "method"));
+        }
+    }
+    out
+}
 pub(crate) struct Engine<'a, 't> {
     pub config: &'a LanguageConfig,
     pub source: &'a [u8],
@@ -125,6 +216,9 @@ pub(crate) struct Engine<'a, 't> {
     /// type is imported.
     pub ts_property_receiver_bindings: super::engine_scope::JsReceiverBindings,
     pub ts_property_receiver_types: BTreeMap<(usize, String), Option<PropertyReceiverType>>,
+    /// TypeScript local callables and returned factory methods (Graphify
+    /// 0.9.123, #5593).
+    pub ts_scopes: TsCallableScopes<'t>,
     /// JS/TS: names an import binds to a module outside the corpus
     /// (`_js_external_import_names`), computed on first use.
     pub js_external_imports: Option<BTreeSet<String>>,
@@ -1783,20 +1877,21 @@ impl<'a, 't> Engine<'a, 't> {
         }
         underscore_salted_nid(&plain, name, &self.js_member_groups[&key], &['_'])
     }
+    /// `_scan_python_nested_function_declarations`, and for JS/TS
+    /// `_scan_js_nested_function_declarations` (Graphify 0.9.123, #5593).
     pub fn nested(&mut self, n: Node<'t>, parent: &str) {
+        if self.js() {
+            let mut planned = BTreeMap::new();
+            self.js_nested(n, parent, true, false, &mut planned);
+            return;
+        }
         for c in children(n) {
-            let target = if self.is("python") && c.kind_name() == "decorated_definition" {
+            let target = if c.kind_name() == "decorated_definition" {
                 c.child_by_field_name("definition").unwrap_or(c)
             } else {
                 c
             };
-            if (self.is("python") && target.kind_name() == "function_definition")
-                || (self.js()
-                    && matches!(
-                        target.kind_name(),
-                        "function_declaration" | "generator_function_declaration"
-                    ))
-            {
+            if self.is("python") && target.kind_name() == "function_definition" {
                 if let Some(name) = self
                     .name(target)
                     .filter(|s| !crate::ids::normalize_id(s).is_empty())
@@ -1806,14 +1901,10 @@ impl<'a, 't> Engine<'a, 't> {
                     self.add_node(&id, &format!("{name}()"), line, None, Value::Null);
                     self.edge(parent, &id, "contains", line, None, Value::Null);
                     self.callable.insert(id.clone());
-                    let locals = if self.is("python") {
-                        python_local_bound_names(target, self.source)
-                    } else {
-                        js_local_bound_names(target, self.source)
-                    };
-                    self.locals.insert(id.clone(), locals);
+                    self.locals
+                        .insert(id.clone(), python_local_bound_names(target, self.source));
                     // The nesting, so a call binds the nearest `inner` in
-                    // scope (#3405); JS/TS too since Graphify 0.9.97.
+                    // scope (#3405).
                     self.parents.insert(id.clone(), parent.into());
                     self.lexical
                         .entry(parent.into())
@@ -1828,12 +1919,153 @@ impl<'a, 't> Engine<'a, 't> {
                         self.nested(b, &id);
                     }
                 }
-            } else if self.js() && set("_JS_FUNCTION_VALUE_TYPES").contains(c.kind_name()) {
-                if let Some(b) = find_body(c, self.config) {
-                    self.nested(b, parent);
-                }
             } else {
                 self.nested(c, parent);
+            }
+        }
+    }
+    /// One named JS/TS callable nested under `owner`; a TypeScript local or
+    /// returned one (`scoped`) gets an id salted apart from class methods,
+    /// ordinary nested declarations and case or underscore twins.
+    fn js_nested_emit(
+        &mut self,
+        function: Node<'t>,
+        owner: &str,
+        name: &str,
+        line: usize,
+        relation: &str,
+        scoped: bool,
+    ) -> String {
+        let mut id = make_id([owner, name]);
+        if scoped {
+            let kind = if relation == "contains" {
+                "local"
+            } else {
+                "returned"
+            };
+            let salt = crate::ids::decl_salt(&format!("typescript_{kind}:{name}"));
+            id = make_id([id.as_str(), salt.as_str()]);
+            let dot = if relation == "method" { "." } else { "" };
+            self.add_node(
+                &id,
+                &format!("{dot}{name}()"),
+                line,
+                None,
+                json!({"kind": "ts_scoped_callable"}),
+            );
+        } else {
+            self.add_node(&id, &format!("{name}()"), line, None, Value::Null);
+        }
+        self.edge(owner, &id, relation, line, None, Value::Null);
+        self.callable.insert(id.clone());
+        self.locals
+            .insert(id.clone(), js_local_bound_names(function, self.source));
+        // The nesting, so a call binds the nearest `inner` in scope
+        // (Graphify 0.9.97).
+        self.parents.insert(id.clone(), owner.into());
+        id
+    }
+    /// Named nested declarations, and (TypeScript, `named` scopes) the
+    /// directly owned callables. Anonymous callbacks keep their enclosing
+    /// owner: their named declarations are visited, their local consts and
+    /// returned objects stay anonymous.
+    fn js_nested(
+        &mut self,
+        container: Node<'t>,
+        owner: &str,
+        named_scope: bool,
+        scoped: bool,
+        planned: &mut BTreeMap<usize, String>,
+    ) {
+        let ts = self.is("typescript");
+        if named_scope && ts {
+            for (name_node, function, relation) in ts_direct_callables(container, self.source) {
+                let name = read_text(name_node, self.source);
+                if crate::ids::normalize_id(&name).is_empty() {
+                    continue;
+                }
+                let line = name_node.start_position().row + 1;
+                let id = self.js_nested_emit(function, owner, &name, line, relation, true);
+                planned.insert(function.id(), id.clone());
+                if relation == "method" && function.kind_name() == "arrow_function" {
+                    self.ts_scopes.returned_arrows.insert(id.clone());
+                }
+                if relation == "contains" {
+                    self.ts_scopes
+                        .bindings
+                        .entry(container.id())
+                        .or_default()
+                        .insert(name.clone(), id.clone());
+                    self.ts_scopes.local_names.insert(name);
+                    if let Some(own) = function.child_by_field_name("name") {
+                        let own = read_text(own, self.source);
+                        if !js_local_bound_names(function, self.source).contains(&own) {
+                            self.ts_scopes
+                                .bindings
+                                .entry(function.id())
+                                .or_default()
+                                .insert(own.clone(), id.clone());
+                            self.ts_scopes.local_names.insert(own);
+                        }
+                    }
+                }
+            }
+        }
+        for child in children(container) {
+            let kind = child.kind_name();
+            if let Some(id) = planned.get(&child.id()).cloned() {
+                if let Some(body) = find_body(child, self.config) {
+                    self.bodies.push((id.clone(), body));
+                    self.ts_scopes.body_owners.insert(id.clone(), body);
+                    self.js_nested(body, &id, true, true, planned);
+                }
+            } else if matches!(
+                kind,
+                "function_declaration" | "generator_function_declaration"
+            ) {
+                let Some(name) = self
+                    .name(child)
+                    .filter(|s| !crate::ids::normalize_id(s).is_empty())
+                else {
+                    continue;
+                };
+                let line = child.start_position().row + 1;
+                let id = self.js_nested_emit(child, owner, &name, line, "contains", false);
+                self.lexical
+                    .entry(owner.into())
+                    .or_default()
+                    .insert(name.clone(), id.clone());
+                self.lexical
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(name.clone(), id.clone());
+                if ts {
+                    self.ts_scopes
+                        .bindings
+                        .entry(container.id())
+                        .or_default()
+                        .insert(name.clone(), id.clone());
+                    if !js_local_bound_names(child, self.source).contains(&name) {
+                        self.ts_scopes
+                            .bindings
+                            .entry(child.id())
+                            .or_default()
+                            .insert(name, id.clone());
+                    }
+                }
+                if let Some(body) = find_body(child, self.config) {
+                    self.bodies.push((id.clone(), body));
+                    if scoped && ts {
+                        self.ts_scopes.body_owners.insert(id.clone(), body);
+                    }
+                    self.js_nested(body, &id, true, scoped, planned);
+                }
+            } else if set("_JS_FUNCTION_VALUE_TYPES").contains(kind) {
+                if let Some(body) = find_body(child, self.config) {
+                    self.js_nested(body, owner, false, scoped, planned);
+                }
+            } else {
+                self.js_nested(child, owner, false, scoped, planned);
             }
         }
     }
@@ -2018,6 +2250,7 @@ pub fn extract_generic_with(
         ts_property_receiver_bindings: super::engine_scope::JsReceiverBindings::for_property_alias(
         ),
         ts_property_receiver_types: BTreeMap::new(),
+        ts_scopes: TsCallableScopes::default(),
         js_external_imports: None,
         field_order: vec![],
         java_static_fields: vec![],
@@ -2126,7 +2359,16 @@ pub fn extract_generic_with(
     if shareable
         && super::parse_cache::run_active()
         && let Some(tag) = engine_parser::js_tag(config)
-        && let Some(syntax) = super::resolution_facts::js_syntax(path, tag, &parsed)
+        && let Some(syntax) = super::resolution_facts::js_syntax(
+            path,
+            tag,
+            &parsed,
+            super::resolution_facts::TsCallableScope::from_result(
+                result.get("_ts_owned_callable_bodies"),
+                result.get("_ts_local_call_offsets"),
+            )
+            .as_ref(),
+        )
     {
         super::parse_cache::keep_facts(super::resolution_facts::JS_SYNTAX, path, Box::new(syntax));
     }

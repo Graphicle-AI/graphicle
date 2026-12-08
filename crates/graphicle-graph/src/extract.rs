@@ -1914,6 +1914,56 @@ fn apply_python_import_bindings<P: PerFile>(
     }
 }
 
+/// The TypeScript owned-callable scopes of the per-file results, by path,
+/// each with the plain, direct raw calls of its file (Graphify 0.9.123,
+/// #5593).
+fn ts_callable_scopes<P: PerFile>(
+    paths: &[PathBuf],
+    per: &[P],
+) -> FxHashMap<PathBuf, extractors::resolution_facts::TsCallableScope> {
+    let mut scopes = FxHashMap::default();
+    for (path, result) in paths.iter().zip(per) {
+        if let Some(scope) = extractors::resolution_facts::TsCallableScope::from_result(
+            result.key("_ts_owned_callable_bodies"),
+            result.key("_ts_local_call_offsets"),
+        ) {
+            scopes.insert(path.clone(), scope);
+        }
+    }
+    if scopes.is_empty() {
+        return scopes;
+    }
+    let by_file: FxHashMap<String, PathBuf> = scopes
+        .keys()
+        .map(|p| (p.to_string_lossy().into_owned(), p.clone()))
+        .collect();
+    let flag = |c: &P::R, key: &str| c.rec_get(key).is_some_and(crate::build::truthy);
+    let text = |c: &P::R, key: &str| -> String {
+        c.rec_get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
+    for call in raw_calls_of(per) {
+        let Some(path) = by_file.get(&text(call, "source_file")) else {
+            continue;
+        };
+        if flag(call, "is_member_call") || flag(call, "indirect") {
+            continue;
+        }
+        let location = text(call, "source_location");
+        let Ok(line) = location.strip_prefix('L').unwrap_or(&location).parse() else {
+            continue;
+        };
+        if let Some(scope) = scopes.get_mut(path) {
+            scope
+                .calls
+                .push((text(call, "caller_nid"), text(call, "callee"), line));
+        }
+    }
+    scopes
+}
+
 /// Every raw call record of the per-file results, in file order.
 fn raw_calls_of<P: PerFile>(per: &[P]) -> Vec<&P::R> {
     per.iter()
@@ -2143,6 +2193,7 @@ fn assemble_records(
     // object (Graphify 0.9.102, #4963).
     let js_member_calls =
         per_dispatch!(&per, p => resolution::JsMemberCall::collect(raw_calls_of(&p[..])));
+    let ts_scopes = per_dispatch!(&per, p => ts_callable_scopes(paths, &p[..]));
     let python_bindings = resolution::augment_symbol_resolution_edges(
         paths,
         &mut nodes,
@@ -2151,8 +2202,10 @@ fn assemble_records(
         &ambiguous,
         &options.resolution_context_nodes,
         &js_member_calls,
+        &ts_scopes,
     );
     drop(js_member_calls);
+    drop(ts_scopes);
     per_dispatch!(&mut per, p => apply_python_import_bindings(
         &mut p[..],
         paths,
@@ -2631,12 +2684,13 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         }
         // A C# constructor is named like its type but never called by name
         // (Graphify 0.9.104, #5054); a TypeScript alias signature needs a
-        // typed receiver (Graphify 0.9.121).
+        // typed receiver (Graphify 0.9.121) and a factory-local callable is
+        // reached only in its scope (Graphify 0.9.123, #5593).
         if s(n, "file_type") != "rationale"
             && s(n, "type") != "namespace"
             && !crate::extract_members::is_csharp_constructor_node(n)
             && !crate::extract_members::is_csharp_explicit_interface_node(n)
-            && n["metadata"]["kind"] != "type_alias_method"
+            && !resolution::is_member_only_kind(n)
         {
             let name = s(n, "label")
                 .trim_matches(['(', ')'])

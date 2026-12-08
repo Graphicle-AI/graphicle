@@ -1549,7 +1549,35 @@ impl<'a, 't> Engine<'a, 't> {
                     let local_import_shadow = self.is("python")
                         && !call.member
                         && python_call_shadowed_by_local_import(n, name, self.source);
-                    if !defer {
+                    // TypeScript (Graphify 0.9.123, #5593): a bare call
+                    // inside an owned callable, or naming a local callable,
+                    // binds the lexical binding when a non-module scope
+                    // holds one; nothing else may name a target for it.
+                    let mut ts_local_binding = None;
+                    if self.is("typescript")
+                        && !call.member
+                        && let Some(func) = n
+                            .child_by_field_name("function")
+                            .or_else(|| n.child_by_field_name("constructor"))
+                        && func.kind_name() == "identifier"
+                        && (self.ts_scopes.body_owners.contains_key(caller)
+                            || self.ts_scopes.local_names.contains(name))
+                        && let Some(binding) =
+                            self.ts_property_receiver_bindings
+                                .binding_scope(func, name, self.source)
+                        && binding.kind_name() != "program"
+                    {
+                        ts_local_binding = Some(binding);
+                        self.ts_scopes.local_call_offsets.insert(n.start_byte());
+                    }
+                    if let Some(binding) = ts_local_binding {
+                        target = self
+                            .ts_scopes
+                            .bindings
+                            .get(&binding.id())
+                            .and_then(|m| m.get(name))
+                            .cloned();
+                    } else if !defer {
                         if (self.is("python") || self.js()) && !call.member && !local_import_shadow
                         {
                             let mut scope = Some(caller.to_string());
@@ -1714,6 +1742,7 @@ impl<'a, 't> Engine<'a, 't> {
                             );
                         }
                     } else if (target.is_none() || external)
+                        && ts_local_binding.is_none()
                         && !(self.is("python") && !call.member && locals.contains(name))
                         // Shadowed by a local import with a same-named
                         // definition here: dropped rather than left for the
@@ -2348,7 +2377,12 @@ impl<'a, 't> Engine<'a, 't> {
                 if e["relation"] != "method" {
                     continue;
                 }
-                self.method_owner.insert(tgt.to_string(), src.to_string());
+                // Returned arrows are object members but capture the
+                // factory's `this`: the returned object is not their
+                // receiver (Graphify 0.9.123, #5593).
+                if !self.ts_scopes.returned_arrows.contains(tgt) {
+                    self.method_owner.insert(tgt.to_string(), src.to_string());
+                }
                 if explicit.contains(tgt) {
                     continue;
                 }
@@ -2591,6 +2625,15 @@ impl<'a, 't> Engine<'a, 't> {
             ));
             self.python_module_instances = python_module_instance_types(root, self.source);
         }
+        // An owned TypeScript callable's body is walked on its own: it sees
+        // the names its enclosing scopes bind (Graphify 0.9.123, #5593).
+        let owned: Vec<_> = self.ts_scopes.body_owners.values().copied().collect();
+        for body in owned {
+            if let Some(closure) = body.parent() {
+                self.closure_locals
+                    .insert(body.id(), js_enclosing_bound_names(closure, self.source));
+            }
+        }
         for (caller, body) in self.bodies.clone() {
             let mut table = receiver_tables.remove(&body.id()).unwrap_or_default();
             if self.is("ruby") {
@@ -2727,6 +2770,16 @@ impl<'a, 't> Engine<'a, 't> {
             Value::Array(std::mem::take(&mut self.raw)),
         );
         let mut out = Value::Object(out);
+        if !self.ts_scopes.body_owners.is_empty() {
+            out["_ts_owned_callable_bodies"] = Value::Object(
+                self.ts_scopes
+                    .body_owners
+                    .iter()
+                    .map(|(id, body)| (id.clone(), json!([body.start_byte(), body.end_byte()])))
+                    .collect(),
+            );
+            out["_ts_local_call_offsets"] = json!(self.ts_scopes.local_call_offsets);
+        }
         if !fields.is_empty() {
             out["member_field_tables"] = json!(fields);
         }

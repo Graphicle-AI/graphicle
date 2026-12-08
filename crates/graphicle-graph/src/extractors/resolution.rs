@@ -950,10 +950,11 @@ fn apply_pass_facts(
         for (i, n) in context_nodes.iter().enumerate() {
             let id = s(n, "id");
             // Structural alias signatures are only members, never module
-            // bindings (Graphify 0.9.121, f3382739).
+            // bindings (Graphify 0.9.121, f3382739); nor are factory-local
+            // callables (Graphify 0.9.123, #5593).
             if id.is_empty()
                 || fresh_ids.contains(id)
-                || n["metadata"]["kind"] == "type_alias_method"
+                || is_member_only_kind(n)
             {
                 continue;
             }
@@ -981,7 +982,7 @@ fn apply_pass_facts(
         }
     }
     for (i, n) in nodes.iter().enumerate() {
-        if n["metadata"]["kind"] == "type_alias_method" {
+        if is_member_only_kind(n) {
             continue;
         }
         let Some(path) = rs.source(s(n, "source_file"), root) else {
@@ -1602,6 +1603,15 @@ fn module_collision_ids(from: &Path, to: &Path, root: &Path) -> FxHashSet<String
     }
     out
 }
+/// A TypeScript alias method signature (Graphify 0.9.121, f3382739) or a
+/// local or returned callable of a factory (Graphify 0.9.123, #5593): never
+/// a module binding nor a bare cross-file call target.
+pub fn is_member_only_kind(n: &Value) -> bool {
+    matches!(
+        n["metadata"]["kind"].as_str(),
+        Some("type_alias_method" | "ts_scoped_callable")
+    )
+}
 pub fn augment_symbol_resolution_edges(
     paths: &[PathBuf],
     nodes: &mut Vec<Value>,
@@ -1610,11 +1620,12 @@ pub fn augment_symbol_resolution_edges(
     ambiguous: &super::resolution_facts::AmbiguousModules,
     context_nodes: &[Value],
     js_member_calls: &[JsMemberCall],
+    ts_callable_scopes: &rustc_hash::FxHashMap<PathBuf, super::resolution_facts::TsCallableScope>,
 ) -> Vec<super::resolution_facts::PythonImportBindings> {
     // The JS/TS facts stay in the compact per-file form the files' passes
     // derived them in; only Python's are collected whole.
     let span = crate::profile::span("assemble.symbol_resolution.collect_js");
-    let js = super::resolution_facts::collect_js_files(paths);
+    let js = super::resolution_facts::collect_js_files_with(paths, ts_callable_scopes);
     drop(span);
     let span = crate::profile::span("assemble.symbol_resolution.collect_python");
     let mut python = SymbolResolutionFacts::default();
@@ -1951,6 +1962,7 @@ pub fn dispatch(r: &Value) -> Result<Value> {
                 &ambiguous,
                 context_nodes,
                 &JsMemberCall::collect(raw_calls),
+                &Default::default(),
             );
             json!({"nodes":nodes,"edges":edges})
         }
