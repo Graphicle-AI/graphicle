@@ -339,6 +339,104 @@ fn is_js_source(source: &str) -> bool {
         .unwrap_or_default();
     crate::extractors::models::JS_CACHE_BYPASS_SUFFIXES.contains(&suffix.as_str())
 }
+/// `_js_module_keys` (Graphify 0.9.126, 340ca1c1): the import paths a JS/TS
+/// file answers to, without the extension: `lib/m.ts` answers `lib/m`,
+/// `lib/index.ts` also `lib`, `api.d.ts` answers `api`.
+fn js_module_keys(source: &str) -> BTreeSet<String> {
+    let path = Path::new(source);
+    let mut stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if stem.to_lowercase().ends_with(".d") {
+        stem.truncate(stem.len() - 2);
+    }
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let mut keys = BTreeSet::from([parent.join(&stem).to_string_lossy().replace('\\', "/")]);
+    if stem == "index" {
+        keys.insert(parent.to_string_lossy().replace('\\', "/"));
+    }
+    keys
+}
+/// `_js_shadowed_importers` (Graphify 0.9.126, 340ca1c1, #5724): unchanged
+/// JS/TS files whose import an added file now resolves instead. `./index`
+/// resolves to `index.js` until `index.ts` is added beside it, and `./lib`
+/// to `lib/index.ts` until `lib.ts` is added; the importer kept its edges to
+/// the old target, so it is re-extracted when an added JS/TS file answers to
+/// the same import path as a file it imports. Over-selecting only costs a
+/// re-extraction.
+pub fn js_shadowed_importers(
+    targets: &[PathBuf],
+    code_files: &[PathBuf],
+    stored_nodes: &[Value],
+    stored_edges: &[Value],
+    identity: &dyn Fn(&str) -> Option<String>,
+    exclude: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut corpus: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for path in code_files {
+        let absolute = crate::detect_ignore::absolute_lexical(path);
+        if exclude(&absolute) || !crate::inputs::is_file(&absolute) {
+            continue;
+        }
+        if let Some(key) = identity(&absolute.to_string_lossy()) {
+            corpus.insert(key, absolute);
+        }
+    }
+    let source_of = |v: &Value| -> Option<String> {
+        v.get("source_file")
+            .filter(|s| crate::build::truthy(s))
+            .and_then(|s| identity(&crate::python_compat::string(s)))
+    };
+    let mut node_source: BTreeMap<&str, String> = BTreeMap::new();
+    for node in stored_nodes {
+        if let (Some(id), Some(source)) = (node.get("id").and_then(Value::as_str), source_of(node))
+        {
+            node_source.insert(id, source);
+        }
+    }
+    let stored_sources = node_source.values().cloned().collect::<BTreeSet<_>>();
+    let have = targets
+        .iter()
+        .filter_map(|p| identity(&p.to_string_lossy()))
+        .collect::<BTreeSet<_>>();
+    let mut added_keys = BTreeSet::new();
+    for source in have.difference(&stored_sources) {
+        if is_js_source(source) {
+            added_keys.extend(js_module_keys(source));
+        }
+    }
+    if added_keys.is_empty() {
+        return vec![];
+    }
+    let mut partners = BTreeSet::new();
+    for edge in stored_edges {
+        let relation = edge.get("relation").and_then(Value::as_str).unwrap_or("");
+        if !["imports", "imports_from", "re_exports"].contains(&relation) {
+            continue;
+        }
+        let Some(owner) = source_of(edge) else {
+            continue;
+        };
+        if have.contains(&owner) || !corpus.contains_key(&owner) || !is_js_source(&owner) {
+            continue;
+        }
+        if let Some(target) = edge
+            .get("target")
+            .and_then(Value::as_str)
+            .and_then(|t| node_source.get(t))
+            && *target != owner
+            && is_js_source(target)
+            && !js_module_keys(target).is_disjoint(&added_keys)
+        {
+            partners.insert(owner);
+        }
+    }
+    partners
+        .iter()
+        .filter_map(|k| corpus.get(k).cloned())
+        .collect()
+}
 /// `_js_barrel_importers` (Graphify 0.9.124, 937a7cf7, #5636): unchanged
 /// JS/TS files that resolved an import through a changed or deleted barrel,
 /// and through importers that are barrels themselves. A barrel had a
@@ -2742,6 +2840,17 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             &|p: &Path| semantic_docs.contains(p),
         );
         targets.extend(added);
+        // Importers whose import an added JS/TS file now resolves instead
+        // (Graphify 0.9.126, #5724).
+        let shadowed = js_shadowed_importers(
+            &targets,
+            &code,
+            items_ref(&existing, "nodes"),
+            edges,
+            &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
+            &|p: &Path| semantic_docs.contains(p),
+        );
+        targets.extend(shadowed);
         // Importers that resolved through a changed or deleted JS/TS barrel
         // (Graphify 0.9.124, #5636).
         let barrel_importers = js_barrel_importers(

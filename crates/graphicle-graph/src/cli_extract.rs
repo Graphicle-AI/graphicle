@@ -794,6 +794,17 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 &|_| false,
             );
             code.extend(added);
+            // Importers whose import an added JS/TS file now resolves
+            // instead (Graphify 0.9.126, #5724).
+            let shadowed = crate::watch::js_shadowed_importers(
+                &code,
+                &paths_for(&files, "code"),
+                ar(&existing["nodes"]),
+                links,
+                &identity,
+                &|_| false,
+            );
+            code.extend(shadowed);
             // Importers that resolved through a changed or deleted JS/TS
             // barrel (Graphify 0.9.124, #5636).
             let barrel_importers = crate::watch::js_barrel_importers(
