@@ -762,7 +762,14 @@ pub fn call_graph_tool(
         "graph_stats" => Ok(graph_stats(ctx, false, path)),
         "shortest_path" => serve_find::shortest_path(g, &ctx.index, args),
         "list_prs" | "get_pr_impact" | "triage_prs" => {
-            crate::serve_prs::call(g, name, args, &crate::prs::NativeCommands::default())
+            // Without --repo, gh resolves the repository from its working
+            // folder: the graph's project, not this server's (Graphify
+            // 0.9.123, e453e0fa, #5535). A network path is never used.
+            let cwd = (!crate::build::truthy(&args["repo"]))
+                .then(|| path.map(crate::cli_commands::graph_root_for))
+                .flatten()
+                .filter(|root| !crate::fsutil::is_unc_like(root) && root.is_dir());
+            crate::serve_prs::call(g, name, args, &crate::prs::NativeCommands { cwd })
         }
         _ => Ok(format!("Unknown tool: {name}")),
     }
