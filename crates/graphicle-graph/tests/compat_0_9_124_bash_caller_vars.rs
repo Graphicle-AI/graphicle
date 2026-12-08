@@ -680,10 +680,7 @@ fn tracked_var_through_link_out_of_root_is_not_followed() {
         .iter()
         .map(|e| s(&e["target_file"]))
         .collect::<Vec<_>>();
-    assert!(
-        !targets.iter().any(|t| t.ends_with("x.sh")),
-        "{result}"
-    );
+    assert!(!targets.iter().any(|t| t.ends_with("x.sh")), "{result}");
     assert!(
         targets.iter().any(|t| t.ends_with("inner/y.sh")),
         "{result}"
