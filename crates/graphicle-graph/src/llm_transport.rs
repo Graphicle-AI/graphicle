@@ -277,6 +277,12 @@ pub fn plan(
                 "json".into(),
                 "--no-session-persistence".into(),
             ];
+            // Extra flags, shell-quoted, for both call paths (Graphify
+            // 0.9.123, 7fae1535, #1743).
+            request.cli_args.extend(
+                crate::detect_types::shell_split(cfg::get(env, "GRAPHICLE_CLAUDE_CLI_ARGS"))
+                    .map_err(|e| format!("Invalid GRAPHICLE_CLAUDE_CLI_ARGS: {e}"))?,
+            );
             if let Some(system) = system {
                 let mut dirs = BTreeSet::new();
                 for r in images {
