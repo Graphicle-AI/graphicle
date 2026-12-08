@@ -447,7 +447,7 @@ pub fn subgraph_text_scored(
         let edges = lines.iter().filter(|s| s.starts_with("EDGE ")).count();
         let estimate = output.chars().count() / 3;
         format!(
-            "[i] Complete answer over budget: all {total_nodes} nodes and {edges} edges shown (~{estimate} tokens vs the requested ~{budget}-token budget). Edges are never dropped once every node fits, so this is already the full answer — raising --budget further will not shrink it. Narrow with context_filter=['call'] or use get_node for a specific symbol to reduce size instead.\n\n{output}"
+            "[i] Complete answer over budget: all {total_nodes} nodes and {edges} edges shown (~{estimate} tokens vs the requested ~{budget}-token budget). Edges are never dropped once every node fits, so this is already the full answer — raising --budget further will not shrink it. Use a smaller traversal depth or get_node for a specific symbol to reduce size instead.\n\n{output}"
         )
     } else {
         // The smallest budget whose cut keeps every NODE line; past that,
@@ -459,7 +459,7 @@ pub fn subgraph_text_scored(
             .sum::<usize>();
         let full = node_chars.min(output.chars().count()).div_ceil(3);
         format!(
-            "[!] TRUNCATED: showing {shown} of {total_nodes} nodes (~{budget}-token budget). The answer may be among the {cut_count} cut nodes — raise the token budget to {full} to get all {total_nodes} (CLI: --budget {full}, MCP: token_budget={full}) or narrow the query (e.g. context_filter=['call'], or get_node for a specific symbol).\n\n{kept}\n... (truncated — {cut_count} more nodes cut by ~{budget}-token budget. Narrow with context_filter=['call'] or use get_node for a specific symbol)"
+            "[!] TRUNCATED: showing {shown} of {total_nodes} nodes (~{budget}-token budget). The answer may be among the {cut_count} cut nodes — raise the token budget to {full} to get all {total_nodes} (CLI: --budget {full}, MCP: token_budget={full}). To narrow the result, lower the traversal depth or get_node for a specific symbol.\n\n{kept}\n... (truncated — {cut_count} more nodes cut by ~{budget}-token budget)"
         )
     }
 }
