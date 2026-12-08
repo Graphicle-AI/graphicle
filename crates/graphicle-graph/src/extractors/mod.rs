@@ -58,6 +58,7 @@ pub mod receiver_resolution;
 mod registry;
 pub mod test_identities;
 pub mod typescript_tags;
+pub mod ts_indexed;
 pub use registry::{Extractor, LANGUAGE_EXTRACTORS, extract, registered_languages};
 pub mod resolution;
 pub mod resolution_facts;

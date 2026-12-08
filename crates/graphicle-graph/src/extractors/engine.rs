@@ -441,6 +441,39 @@ impl<'a, 't> Engine<'a, 't> {
             ));
         }
     }
+    /// `ts_indexed_callable_property` (Graphify 0.9.124, a15de948, #5604):
+    /// a TypeScript property typed through same-file indexed access to a
+    /// callable member, with the Readonly shadowing of
+    /// `ts_object_literal_type`.
+    pub fn ts_indexed_callable_property(&mut self, member: Node<'t>) -> bool {
+        if !self.is("typescript") || member.kind_name() != "property_signature" {
+            return false;
+        }
+        self.ts_utility_bindings(member, false);
+        let declaration_file = self.ts_declaration_file();
+        let source = self.source;
+        let readonly = self.ts_readonly_bindings.as_ref().unwrap();
+        let class_types = &self.config.class_types;
+        let object_literal_type = |value: Node<'t>| {
+            super::engine_scope::ts_object_literal_type(value, source).filter(|body| {
+                !(body.parent().is_some_and(|p| p.kind() == "type_arguments")
+                    && super::engine_scope::ts_has_readonly_binding(
+                        *body,
+                        source,
+                        declaration_file,
+                        readonly,
+                    ))
+            })
+        };
+        super::ts_indexed::ts_indexed_callable_property(
+            member,
+            &super::ts_indexed::Lookup {
+                source,
+                object_literal_type: &object_literal_type,
+                class_types: &|kind| class_types.contains(kind),
+            },
+        )
+    }
     /// `_ts_property_shape` of a declaration or annotation node, with the
     /// Readonly shadowing of `ts_object_literal_type` (Graphify 0.9.123,
     /// 809666e5).
@@ -936,6 +969,35 @@ impl<'a, 't> Engine<'a, 't> {
         if self.field(n, parent) {
             return;
         }
+        // An interface property typed through same-file indexed access to a
+        // callable member is a method (Graphify 0.9.124, a15de948, #5604).
+        if self.is("typescript")
+            && t == "property_signature"
+            && let Some(class) = parent.filter(|p| !p.is_empty())
+            && n.parent().is_some_and(|p| p.kind_name() == "interface_body")
+            && self.ts_indexed_callable_property(n)
+        {
+            let name = n
+                .child_by_field_name("name")
+                .map(|m| self.text(m))
+                .unwrap_or_default();
+            if !name.is_empty() {
+                let sanitized = self
+                    .config
+                    .sanitize_symbol_name_fn
+                    .as_ref()
+                    .map(|f| f(&name))
+                    .unwrap_or_else(|| name.clone());
+                if !crate::ids::normalize_id(&sanitized).is_empty() {
+                    let class = class.to_string();
+                    let id = self.js_member_nid_indexed(&class, n, &sanitized, false);
+                    let line = n.start_position().row + 1;
+                    self.add_node(&id, &format!(".{name}()"), line, None, Value::Null);
+                    self.edge(&class, &id, "method", line, None, Value::Null);
+                }
+            }
+            return;
+        }
         if self.config.function_types.contains(t) {
             self.function(n, parent);
             return;
@@ -1190,7 +1252,11 @@ impl<'a, 't> Engine<'a, 't> {
                 "method_definition" | "method_signature" | "abstract_method_signature"
             )
         {
-            id = self.js_member_nid(class, n, &sanitized);
+            id = if self.is("typescript") {
+                self.js_member_nid_indexed(class, n, &sanitized, false)
+            } else {
+                self.js_member_nid(class, n, &sanitized)
+            };
         } else if self.is("php")
             && let Some(class) = parent
             && n.kind_name() == "method_declaration"
@@ -1417,6 +1483,18 @@ impl<'a, 't> Engine<'a, 't> {
     pub fn js_member_nid(&mut self, class: &str, member: Node<'t>, name: &str) -> String {
         self.js_member_nid_with(class, member, name, false)
     }
+    /// `_js_member_nid(..., extra_member_predicate=ts_indexed_callable_property)`
+    /// (Graphify 0.9.124, #5604): properties typed through indexed access
+    /// to a callable member are members too.
+    pub fn js_member_nid_indexed(
+        &mut self,
+        class: &str,
+        member: Node<'t>,
+        name: &str,
+        include_function_properties: bool,
+    ) -> String {
+        self.js_member_nid_full(class, member, name, include_function_properties, true)
+    }
     /// `_js_member_nid(..., include_function_properties=...)`: object type
     /// aliases also count function-typed properties as members (Graphify
     /// 0.9.122, 859f56ea, #5525).
@@ -1426,6 +1504,16 @@ impl<'a, 't> Engine<'a, 't> {
         member: Node<'t>,
         name: &str,
         include_function_properties: bool,
+    ) -> String {
+        self.js_member_nid_full(class, member, name, include_function_properties, false)
+    }
+    fn js_member_nid_full(
+        &mut self,
+        class: &str,
+        member: Node<'t>,
+        name: &str,
+        include_function_properties: bool,
+        indexed_properties: bool,
     ) -> String {
         let plain = make_id([class, name]);
         let Some(body) = member.parent() else {
@@ -1440,6 +1528,9 @@ impl<'a, 't> Engine<'a, 't> {
                         c.child_by_field_name("name")
                     }
                     _ if include_function_properties && ts_function_property(c) => {
+                        c.child_by_field_name("name")
+                    }
+                    _ if indexed_properties && self.ts_indexed_callable_property(c) => {
                         c.child_by_field_name("name")
                     }
                     "field_definition" | "public_field_definition" => {
@@ -2460,14 +2551,10 @@ pub fn ts_function_property(member: Node<'_>) -> bool {
     if member.kind() != "property_signature" {
         return false;
     }
-    let mut annotation = member.child_by_field_name("type");
-    while let Some(a) = annotation
-        && matches!(a.kind(), "type_annotation" | "parenthesized_type")
-    {
-        let mut cursor = a.walk();
-        annotation = a.named_children(&mut cursor).find(|c| !c.is_extra());
-    }
-    annotation.is_some_and(|a| a.kind() == "function_type")
+    // Through annotations and parentheses holding one type (Graphify
+    // 0.9.124, a15de948).
+    super::ts_indexed::ts_unwrap_type(member.child_by_field_name("type"))
+        .is_some_and(|a| a.kind() == "function_type")
 }
 
 /// The alias end byte, type name and whether the type is imported.

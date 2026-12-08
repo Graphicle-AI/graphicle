@@ -729,6 +729,7 @@ impl<'a, 't> Engine<'a, 't> {
             for member in named(body) {
                 if member.kind_name() != "method_signature"
                     && !super::engine::ts_function_property(member)
+                    && !self.ts_indexed_callable_property(member)
                 {
                     continue;
                 }
@@ -739,7 +740,7 @@ impl<'a, 't> Engine<'a, 't> {
                 if crate::ids::normalize_id(&name).is_empty() {
                     continue;
                 }
-                let member_id = self.js_member_nid_with(&id, member, &name, true);
+                let member_id = self.js_member_nid_indexed(&id, member, &name, true);
                 let member_line = member.start_position().row + 1;
                 self.add_node(
                     &member_id,
