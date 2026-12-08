@@ -429,7 +429,10 @@ impl<'a, 't> Engine<'a, 't> {
     /// Append a `_cpp_member_record` to the node `id` (Graphify 0.9.106).
     pub fn push_cpp_member_record(&mut self, id: &str, record: Value) {
         if let Some(node) = self.nodes.iter_mut().find(|v| v["id"] == id) {
-            match node.get_mut("_cpp_member_records").and_then(Value::as_array_mut) {
+            match node
+                .get_mut("_cpp_member_records")
+                .and_then(Value::as_array_mut)
+            {
                 Some(records) => records.push(record),
                 None => node["_cpp_member_records"] = json!([record]),
             }

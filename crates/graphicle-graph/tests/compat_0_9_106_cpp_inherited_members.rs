@@ -62,7 +62,9 @@ fn inherited_this_and_implicit_fields() {
         let c = Corpus::new();
         let (_, result) = ex(
             &c,
-            &format!("\nstruct Actions {{ void Work(); }};\nstruct Base {{ Actions actions; void Work(); }};\nstruct Derived : Base {{ void Run() {{ {expression}; }} }};\n"),
+            &format!(
+                "\nstruct Actions {{ void Work(); }};\nstruct Base {{ Actions actions; void Work(); }};\nstruct Derived : Base {{ void Run() {{ {expression}; }} }};\n"
+            ),
             "",
             &[],
         );
@@ -82,7 +84,9 @@ fn inherited_this_and_implicit_fields() {
 #[test]
 fn nearest_member_hides_a_base_member() {
     assert_eq!(
-        one("\nstruct First { void Work(); }; struct Second { void Work(); };\nstruct Base { First actions; void Work(); };\nstruct Derived : Base { Second actions; void Work(); };\nvoid Run(Derived& x) { x.actions.Work(); x.Work(); }\n"),
+        one(
+            "\nstruct First { void Work(); }; struct Second { void Work(); };\nstruct Base { First actions; void Work(); };\nstruct Derived : Base { Second actions; void Work(); };\nvoid Run(Derived& x) { x.actions.Work(); x.Work(); }\n"
+        ),
         set(&[
             call("Second", ".Work()", "INFERRED"),
             call("Derived", ".Work()", "INFERRED")
@@ -105,7 +109,9 @@ fn a_derived_declaration_blocks_a_base_method() {
             "\nstruct Base {{ void Work(); }};\nstruct Derived : Base {{ {hidden} }};\nvoid Run(Derived& x) {{ x.Work(); }}\n"
         ));
         assert!(
-            !found.iter().any(|(owner, _, _)| owner.as_deref() == Some("Base")),
+            !found
+                .iter()
+                .any(|(owner, _, _)| owner.as_deref() == Some("Base")),
             "{hidden}"
         );
     }
@@ -126,7 +132,9 @@ fn a_hidden_this_member_is_not_rebound_to_a_base_method() {
 #[test]
 fn unknown_derived_field_hides_the_base_field() {
     assert_eq!(
-        one("\nstruct Actions { void Work(); }; struct Base { Actions actions; };\nstruct Derived : Base { Missing actions; };\nvoid Run(Derived& x) { x.actions.Work(); }\n"),
+        one(
+            "\nstruct Actions { void Work(); }; struct Base { Actions actions; };\nstruct Derived : Base { Missing actions; };\nvoid Run(Derived& x) { x.actions.Work(); }\n"
+        ),
         none()
     );
 }
@@ -135,7 +143,9 @@ fn unknown_derived_field_hides_the_base_field() {
 fn multiple_or_unknown_base_candidates_are_not_guessed() {
     for bases in ["Left, Right", "Left, Missing", "Missing, Left"] {
         assert_eq!(
-            one(&format!("\nstruct Left {{ void Work(); }}; struct Right {{ void Work(); }};\nstruct Derived : {bases} {{}};\nvoid Run(Derived& x) {{ x.Work(); }}\n")),
+            one(&format!(
+                "\nstruct Left {{ void Work(); }}; struct Right {{ void Work(); }};\nstruct Derived : {bases} {{}};\nvoid Run(Derived& x) {{ x.Work(); }}\n"
+            )),
             none(),
             "{bases}"
         );
@@ -145,7 +155,9 @@ fn multiple_or_unknown_base_candidates_are_not_guessed() {
 #[test]
 fn multiple_inheritance_with_one_member_candidate_is_supported() {
     assert_eq!(
-        one("\nstruct Left { void Work(); }; struct Right { void Other(); };\nstruct Derived : Left, Right {};\nvoid Run(Derived& x) { x.Work(); }\n"),
+        one(
+            "\nstruct Left { void Work(); }; struct Right { void Other(); };\nstruct Derived : Left, Right {};\nvoid Run(Derived& x) { x.Work(); }\n"
+        ),
         set(&[call("Left", ".Work()", "INFERRED")])
     );
 }
@@ -153,7 +165,9 @@ fn multiple_inheritance_with_one_member_candidate_is_supported() {
 #[test]
 fn nonvirtual_diamond_is_ambiguous_even_with_one_method_node() {
     assert_eq!(
-        one("\nstruct Base { void Work(); }; struct Left : Base {}; struct Right : Base {};\nstruct Derived : Left, Right {};\nvoid Run(Derived& x) { x.Work(); }\n"),
+        one(
+            "\nstruct Base { void Work(); }; struct Left : Base {}; struct Right : Base {};\nstruct Derived : Left, Right {};\nvoid Run(Derived& x) { x.Work(); }\n"
+        ),
         none()
     );
 }
@@ -162,7 +176,9 @@ fn nonvirtual_diamond_is_ambiguous_even_with_one_method_node() {
 fn unsupported_bases_are_not_guessed() {
     for base in ["Missing", "Unknown<Actions>", "virtual Actions"] {
         assert_eq!(
-            one(&format!("\nstruct Actions {{ void Work(); }}; struct Derived : {base} {{}};\nvoid Run(Derived& x) {{ x.Work(); }}\n")),
+            one(&format!(
+                "\nstruct Actions {{ void Work(); }}; struct Derived : {base} {{}};\nvoid Run(Derived& x) {{ x.Work(); }}\n"
+            )),
             none(),
             "{base}"
         );
@@ -172,7 +188,9 @@ fn unsupported_bases_are_not_guessed() {
 #[test]
 fn inheritance_cycle_stops() {
     assert_eq!(
-        one("\nstruct First; struct Second : First {}; struct First : Second {};\nvoid Run(First& x) { x.Work(); }\n"),
+        one(
+            "\nstruct First; struct Second : First {}; struct First : Second {};\nvoid Run(First& x) { x.Work(); }\n"
+        ),
         none()
     );
 }
@@ -180,7 +198,9 @@ fn inheritance_cycle_stops() {
 #[test]
 fn inherited_overload_family_is_not_a_unique_target() {
     assert_eq!(
-        one("\nstruct Base { void Work(int); void Work(double); }; struct Derived : Base {};\nvoid Run(Derived& x) { x.Work(1); }\n"),
+        one(
+            "\nstruct Base { void Work(int); void Work(double); }; struct Derived : Base {};\nvoid Run(Derived& x) { x.Work(1); }\n"
+        ),
         none()
     );
 }
@@ -188,7 +208,9 @@ fn inherited_overload_family_is_not_a_unique_target() {
 #[test]
 fn virtual_call_stays_on_its_declared_static_base() {
     assert_eq!(
-        one("\nstruct Base { virtual void Work(); }; struct Derived : Base { void Work() override; };\nvoid Run(Base& x) { x.Work(); }\n"),
+        one(
+            "\nstruct Base { virtual void Work(); }; struct Derived : Base { void Work() override; };\nvoid Run(Base& x) { x.Work(); }\n"
+        ),
         set(&[call("Base", ".Work()", "INFERRED")])
     );
 }
@@ -200,7 +222,10 @@ fn aliased_base_preserves_namespace_and_case() {
         &c,
         "void Run(app::Derived& x) { x.Work(); x.work(); }",
         "namespace app { struct Base { void Work(); }; using Parent = Base; struct Derived : Parent {}; }",
-        &[("other.hpp", "namespace other { struct Base { void Work(); }; }")],
+        &[(
+            "other.hpp",
+            "namespace other { struct Base { void Work(); }; }",
+        )],
     );
     assert_eq!(
         calls(&result, "Run()"),
@@ -211,7 +236,9 @@ fn aliased_base_preserves_namespace_and_case() {
 #[test]
 fn a_scope_qualified_inherited_static_call() {
     assert_eq!(
-        one("\nstruct Base { static void Work(); }; struct Derived : Base {};\nvoid Run() { Derived::Work(); }\n"),
+        one(
+            "\nstruct Base { static void Work(); }; struct Derived : Base {};\nvoid Run() { Derived::Work(); }\n"
+        ),
         set(&[call("Base", ".Work()", "EXTRACTED")])
     );
 }
@@ -219,7 +246,9 @@ fn a_scope_qualified_inherited_static_call() {
 #[test]
 fn a_scope_qualified_call_preserves_receiver_case() {
     assert_eq!(
-        one("\nstruct Base { static void Work(); }; struct Derived : Base {};\nvoid Run() { DERIVED::Work(); }\n"),
+        one(
+            "\nstruct Base { static void Work(); }; struct Derived : Base {};\nvoid Run() { DERIVED::Work(); }\n"
+        ),
         none()
     );
 }
@@ -227,7 +256,9 @@ fn a_scope_qualified_call_preserves_receiver_case() {
 #[test]
 fn an_inherited_field_uses_its_declaring_class_alias() {
     assert_eq!(
-        one("\nstruct Actions { void Work(); };\nstruct Base { using Alias = Actions; Alias actions; }; struct Derived : Base {};\nvoid Run(Derived& x) { x.actions.Work(); }\n"),
+        one(
+            "\nstruct Actions { void Work(); };\nstruct Base { using Alias = Actions; Alias actions; }; struct Derived : Base {};\nvoid Run(Derived& x) { x.actions.Work(); }\n"
+        ),
         set(&[call("Actions", ".Work()", "INFERRED")])
     );
 }
@@ -249,7 +280,10 @@ fn deep_inheritance_stops_without_recursion_failure() {
     let mut types = vec!["struct Base0 { void Work(); };".to_string()];
     types.extend((1..128).map(|i| format!("struct Base{i} : Base{} {{}};", i - 1)));
     assert_eq!(
-        one(&format!("{}\nvoid Run(Base127& x) {{ x.Work(); }}", types.join("\n"))),
+        one(&format!(
+            "{}\nvoid Run(Base127& x) {{ x.Work(); }}",
+            types.join("\n")
+        )),
         none()
     );
 }
@@ -288,9 +322,8 @@ fn include_visibility_follows_include_positions() {
         .map(str::to_string)
         .into_iter()
         .collect::<BTreeSet<_>>();
-    let set_of = |v: std::rc::Rc<rustc_hash::FxHashSet<String>>| {
-        v.iter().cloned().collect::<BTreeSet<_>>()
-    };
+    let set_of =
+        |v: std::rc::Rc<rustc_hash::FxHashSet<String>>| v.iter().cloned().collect::<BTreeSet<_>>();
     assert_eq!(set_of(lookup.reachable("use.cpp", 100)), all);
     assert_eq!(set_of(lookup.reachable("use.cpp", 200)), all);
     assert_eq!(
@@ -323,5 +356,8 @@ fn absent_members_are_absent_through_shared_inheritance_subtrees() {
         .as_str()
         .unwrap()
         .to_string();
-    assert_eq!(lookup.member_owner(&owner, "Missing", "method"), Owner::Absent);
+    assert_eq!(
+        lookup.member_owner(&owner, "Missing", "method"),
+        Owner::Absent
+    );
 }

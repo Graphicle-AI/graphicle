@@ -14,8 +14,18 @@ use std::fs;
 const WORKER: &str = "struct Worker { void Run(); };";
 
 /// `_extract`: `client.hpp`, `worker.hpp`, `use.cpp`, then the extras.
-fn ex(c: &Corpus, client: &str, caller: &str, worker: &str, extra: &[(&str, &str)]) -> (Vec<std::path::PathBuf>, Value) {
-    let mut files = vec![("client.hpp", client), ("worker.hpp", worker), ("use.cpp", caller)];
+fn ex(
+    c: &Corpus,
+    client: &str,
+    caller: &str,
+    worker: &str,
+    extra: &[(&str, &str)],
+) -> (Vec<std::path::PathBuf>, Value) {
+    let mut files = vec![
+        ("client.hpp", client),
+        ("worker.hpp", worker),
+        ("use.cpp", caller),
+    ];
     files.extend(extra.iter().copied());
     c.run(&files)
 }
@@ -66,7 +76,9 @@ fn forward_field_type_is_completed_at_the_call_site() {
         let (_, result) = ex(
             &c,
             &format!("#include <memory>\nstruct Worker; struct Client {{ {declaration} }};"),
-            &format!("\n#include \"client.hpp\"\n#include \"worker.hpp\"\nvoid Tick(Client& c) {{ {expression}; }}\n"),
+            &format!(
+                "\n#include \"client.hpp\"\n#include \"worker.hpp\"\nvoid Tick(Client& c) {{ {expression}; }}\n"
+            ),
             WORKER,
             &[],
         );
@@ -182,7 +194,11 @@ fn same_file_completion_respects_the_definition_position() {
         );
         let c = Corpus::new();
         let (_, result) = ex(&c, "", &source, "", &[]);
-        let want = if before { files(&["use.cpp"]) } else { files(&[]) };
+        let want = if before {
+            files(&["use.cpp"])
+        } else {
+            files(&[])
+        };
         assert_eq!(run_files(&result), want, "before={before}");
     }
 }
@@ -207,7 +223,9 @@ fn scoped_includes_do_not_complete_a_global_forward_type() {
         let (_, result) = ex(
             &c,
             "struct Worker; struct Client { Worker* worker; };",
-            &format!("\n#include \"client.hpp\"\n{scope} {{\n#include \"worker.hpp\"\n}};\nvoid Tick(Client& c) {{ c.worker->Run(); }}\n"),
+            &format!(
+                "\n#include \"client.hpp\"\n{scope} {{\n#include \"worker.hpp\"\n}};\nvoid Tick(Client& c) {{ c.worker->Run(); }}\n"
+            ),
             WORKER,
             &[],
         );
@@ -262,7 +280,11 @@ fn base_alias_completion_stops_at_the_base_specifier() {
             "",
             &[],
         );
-        let want = if before { files(&["client.hpp"]) } else { files(&[]) };
+        let want = if before {
+            files(&["client.hpp"])
+        } else {
+            files(&[])
+        };
         assert_eq!(run_files(&result), want, "before={before}");
     }
 }
@@ -330,7 +352,10 @@ fn named_parent_lookup_survives_an_anonymous_namespace() {
         ("void Tick() { Worker::StaticRun(); }", ".StaticRun()"),
         ("void Tick(app::Client& c) { c.worker->Run(); }", ".Run()"),
     ] {
-        let result = anon(&format!("namespace app {{ namespace {{ {body} }} }}"), HEADER);
+        let result = anon(
+            &format!("namespace app {{ namespace {{ {body} }} }}"),
+            HEADER,
+        );
         assert_eq!(tick_calls(&result), hit(label), "{body}");
     }
 }
@@ -343,7 +368,9 @@ fn anonymous_declarations_block_outer_receiver_types() {
         "using Client = Missing;",
     ] {
         let result = anon(
-            &format!("\nnamespace app {{ namespace {{\n{declaration}\nvoid Tick(Client& c) {{ c.worker->Run(); }}\n}} }}\n"),
+            &format!(
+                "\nnamespace app {{ namespace {{\n{declaration}\nvoid Tick(Client& c) {{ c.worker->Run(); }}\n}} }}\n"
+            ),
             HEADER,
         );
         assert_eq!(tick_calls(&result), BTreeSet::new(), "{declaration}");
@@ -405,7 +432,9 @@ fn anonymous_aliases_block_outer_fallthrough_after_the_wrapper() {
             declaration = format!("namespace {{ {declaration} }}");
         }
         let result = anon(
-            &format!("namespace app {{ {declaration} void Tick(Client& c) {{ c.worker->Run(); }} }}"),
+            &format!(
+                "namespace app {{ {declaration} void Tick(Client& c) {{ c.worker->Run(); }} }}"
+            ),
             "\nstruct Worker { void Run(); }; struct OtherWorker { void Run(); };\nstruct Client { Worker* worker; }; struct Other { OtherWorker* worker; };\n",
         );
         assert_eq!(tick_calls(&result), BTreeSet::new(), "nested={nested}");

@@ -775,9 +775,7 @@ pub fn cpp_class_kind(node: Node<'_>, qualified: &str, seen: bool, source: &[u8]
 /// Python's `str.isidentifier`, near enough for a C++ member name.
 fn is_identifier(name: &str) -> bool {
     let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c == '_' || c.is_alphabetic())
+    chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
         && chars.all(|c| c == '_' || c.is_alphanumeric())
 }
 
@@ -787,12 +785,9 @@ fn is_identifier(name: &str) -> bool {
 /// else stays a record without one, which keeps the member ambiguous.
 pub fn cpp_member_record(node: Node<'_>, declarator: Node<'_>, name: &str, source: &[u8]) -> Value {
     let mut function = Some(declarator);
-    while let Some(f) = function.filter(|f| {
-        matches!(
-            f.kind_name(),
-            "pointer_declarator" | "reference_declarator"
-        )
-    }) {
+    while let Some(f) =
+        function.filter(|f| matches!(f.kind_name(), "pointer_declarator" | "reference_declarator"))
+    {
         function = f.child_by_field_name("declarator").or_else(|| {
             named(f).into_iter().find(|n| {
                 matches!(
@@ -803,8 +798,7 @@ pub fn cpp_member_record(node: Node<'_>, declarator: Node<'_>, name: &str, sourc
         });
     }
     let parameters = function.and_then(|f| f.child_by_field_name("parameters"));
-    let zero_args =
-        parameters.is_some_and(|p| named(p).iter().all(|n| n.kind_name() == "comment"));
+    let zero_args = parameters.is_some_and(|p| named(p).iter().all(|n| n.kind_name() == "comment"));
     let kind = if node.kind_name() == "function_definition" {
         "definition"
     } else {
@@ -850,18 +844,19 @@ pub fn cpp_member_record(node: Node<'_>, declarator: Node<'_>, name: &str, sourc
         .into_iter()
         .filter(|n| n.end_byte() <= declarator.start_byte() && *n != type_node)
         .collect::<Vec<_>>();
-    if suffix
-        .iter()
-        .any(|n| !matches!(n.kind_name(), "type_qualifier" | "ref_qualifier" | "noexcept"))
-        || prefix.iter().any(|n| {
-            n.kind_name() != "type_qualifier"
-                && !(n.kind_name() == "storage_class_specifier"
-                    && matches!(
-                        read_text(*n, source).as_str(),
-                        "static" | "inline" | "constexpr" | "consteval"
-                    ))
-        })
-    {
+    if suffix.iter().any(|n| {
+        !matches!(
+            n.kind_name(),
+            "type_qualifier" | "ref_qualifier" | "noexcept"
+        )
+    }) || prefix.iter().any(|n| {
+        n.kind_name() != "type_qualifier"
+            && !(n.kind_name() == "storage_class_specifier"
+                && matches!(
+                    read_text(*n, source).as_str(),
+                    "static" | "inline" | "constexpr" | "consteval"
+                ))
+    }) {
         return record;
     }
     let declarator_text =

@@ -312,7 +312,8 @@ fn context(
         }
         // An unconditional include still proves a C++ fold (Graphify
         // 0.9.106, dd8a3148).
-        if build::truthy(&e["_cpp_include_proof"]) && !build::truthy(&e["metadata"]["cpp_conditions"])
+        if build::truthy(&e["_cpp_include_proof"])
+            && !build::truthy(&e["metadata"]["cpp_conditions"])
         {
             c["_cpp_include_proof"] = json!(true);
         }

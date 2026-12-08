@@ -334,8 +334,14 @@ pub fn merge_cpp_forward_classes(
             if path.is_empty() {
                 continue;
             }
-            remap.insert(s(declaration, "id").to_string(), s(keeper, "id").to_string());
-            sites.push((declaration_file, s(declaration, "source_location").to_string()));
+            remap.insert(
+                s(declaration, "id").to_string(),
+                s(keeper, "id").to_string(),
+            );
+            sites.push((
+                declaration_file,
+                s(declaration, "source_location").to_string(),
+            ));
             proof_files.extend(path);
         }
         if !sites.is_empty() {
@@ -387,7 +393,10 @@ impl MemberFold {
                 call.rec_set_str(key, &to);
             }
         }
-        let caller = call.rec_get("caller_nid").and_then(Value::as_str).unwrap_or("");
+        let caller = call
+            .rec_get("caller_nid")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let Some(owner) = self.owners.get(caller) else {
             return;
         };
@@ -439,7 +448,10 @@ pub fn merge_cpp_member_declarations(
             owners.entry(qualified).or_default().push(n);
         }
         for record in records(n) {
-            members.entry(s(record, "qualified")).or_default().push((i, n));
+            members
+                .entry(s(record, "qualified"))
+                .or_default()
+                .push((i, n));
         }
     }
     let owned = edges
@@ -531,10 +543,7 @@ pub fn merge_cpp_member_declarations(
         .collect::<FxHashMap<_, _>>();
     for (owner, member) in &owned {
         let label = by_id.get(member).map_or("", |n| s(n, "label"));
-        if let Some(name) = label
-            .strip_prefix('.')
-            .and_then(|l| l.strip_suffix("()"))
-        {
+        if let Some(name) = label.strip_prefix('.').and_then(|l| l.strip_suffix("()")) {
             fold.member_names
                 .entry(owner.to_string())
                 .or_default()
@@ -608,11 +617,7 @@ pub fn reconcile_additions<P: crate::extract::per_file::PerFile>(
     if context_nodes.is_empty() {
         return None;
     }
-    let text = |n: &P::R, key: &str| {
-        n.rec_get(key)
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    };
+    let text = |n: &P::R, key: &str| n.rec_get(key).and_then(Value::as_str).map(str::to_string);
     let mut cpp_names = FxHashSet::default();
     let mut member_files: FxHashMap<String, BTreeSet<String>> = FxHashMap::default();
     for n in per.iter().flat_map(|r| r.nodes().into_iter().flatten()) {
@@ -624,7 +629,10 @@ pub fn reconcile_additions<P: crate::extract::per_file::PerFile>(
             member_files
                 .entry(text(n, "_cpp_qualified").unwrap_or_default())
                 .or_default()
-                .insert(cpp_source_key(&text(n, "source_file").unwrap_or_default(), root));
+                .insert(cpp_source_key(
+                    &text(n, "source_file").unwrap_or_default(),
+                    root,
+                ));
         }
     }
     if cpp_names.is_empty() && member_files.is_empty() {
@@ -641,7 +649,10 @@ pub fn reconcile_additions<P: crate::extract::per_file::PerFile>(
             let mut sources = FxHashMap::default();
             for n in per.iter().flat_map(|r| r.nodes().into_iter().flatten()) {
                 let id = n.rec_get("id").and_then(Value::as_str).unwrap_or("");
-                let sf = n.rec_get("source_file").and_then(Value::as_str).unwrap_or("");
+                let sf = n
+                    .rec_get("source_file")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 sources.insert(id, sf);
             }
             for n in context_nodes {
@@ -705,13 +716,19 @@ mod tests {
             relpath(Path::new("/a/b/c.h"), Path::new("/a/d")).as_deref(),
             Some("../b/c.h")
         );
-        assert_eq!(relpath(Path::new("/a"), Path::new("/a")).as_deref(), Some("."));
+        assert_eq!(
+            relpath(Path::new("/a"), Path::new("/a")).as_deref(),
+            Some(".")
+        );
     }
 
     #[test]
     fn include_path_is_breadth_first() {
         let mut includes = FxHashMap::default();
-        includes.insert("a".to_string(), BTreeSet::from(["b".to_string(), "c".to_string()]));
+        includes.insert(
+            "a".to_string(),
+            BTreeSet::from(["b".to_string(), "c".to_string()]),
+        );
         includes.insert("b".to_string(), BTreeSet::from(["d".to_string()]));
         includes.insert("c".to_string(), BTreeSet::from(["d".to_string()]));
         assert_eq!(cpp_include_path(&includes, "a", "d"), ["a", "b", "d"]);

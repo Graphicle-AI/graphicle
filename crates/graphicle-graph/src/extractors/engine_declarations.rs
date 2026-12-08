@@ -1547,8 +1547,7 @@ impl<'a, 't> Engine<'a, 't> {
                         // for the member fold (Graphify 0.9.106, c7141279).
                         self.cpp_qualified
                             .insert(id.clone(), cpp_qualified_name(n, &name, self.source));
-                        let record =
-                            super::engine_cpp::cpp_member_record(n, d, &name, self.source);
+                        let record = super::engine_cpp::cpp_member_record(n, d, &name, self.source);
                         self.push_cpp_member_record(&id, record);
                         self.callable.insert(id);
                     } else {

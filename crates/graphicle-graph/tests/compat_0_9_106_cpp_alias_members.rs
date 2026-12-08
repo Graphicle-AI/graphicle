@@ -41,8 +41,16 @@ fn namespace_alias_receiver() {
         ("typedef Worker Alias;", "Alias&", "x.Work()"),
         ("using Alias = Worker*;", "Alias", "x->Work()"),
         ("typedef Worker* Alias;", "Alias", "x->Work()"),
-        ("using First = Worker; using Alias = First;", "Alias&", "x.Work()"),
-        ("using Alias = std::unique_ptr<Worker>;", "Alias&", "x->Work()"),
+        (
+            "using First = Worker; using Alias = First;",
+            "Alias&",
+            "x.Work()",
+        ),
+        (
+            "using Alias = std::unique_ptr<Worker>;",
+            "Alias&",
+            "x->Work()",
+        ),
     ] {
         let c = Corpus::new();
         let (_, result) = ex(
@@ -120,15 +128,14 @@ void Hidden() { using Alias = Missing; Alias x; x.Work(); }
     for mixed in [false, true] {
         for final_newline in [false, true] {
             let c = Corpus::new();
-            let files = [("types.hpp", types), ("use.cpp", uses)]
-                .map(|(name, text)| {
-                    let text = if final_newline {
-                        text.to_string()
-                    } else {
-                        text.trim_end_matches('\n').to_string()
-                    };
-                    (name, text)
-                });
+            let files = [("types.hpp", types), ("use.cpp", uses)].map(|(name, text)| {
+                let text = if final_newline {
+                    text.to_string()
+                } else {
+                    text.trim_end_matches('\n').to_string()
+                };
+                (name, text)
+            });
             let paths = files
                 .iter()
                 .map(|(name, text)| c.write(name, text))
@@ -224,7 +231,10 @@ fn include_after_a_receiver_declaration_is_not_retroactive() {
         &c,
         "void Run(Alias& x) { x.Work(); }\n#include \"other.hpp\"",
         "",
-        &[("other.hpp", "struct Worker { void Work(); }; using Alias = Worker;")],
+        &[(
+            "other.hpp",
+            "struct Worker { void Work(); }; using Alias = Worker;",
+        )],
     );
     assert_eq!(calls(&result, "Run()"), none());
 }
@@ -236,7 +246,10 @@ fn transitive_include_alias() {
         &c,
         "void Run(Alias& x) { x.Work(); }",
         "#include \"other.hpp\"",
-        &[("other.hpp", "struct Worker { void Work(); }; using Alias = Worker;")],
+        &[(
+            "other.hpp",
+            "struct Worker { void Work(); }; using Alias = Worker;",
+        )],
     );
     assert_eq!(
         calls(&result, "Run()"),
@@ -256,7 +269,9 @@ fn unknown_or_unsupported_alias_does_not_guess() {
         let c = Corpus::new();
         let (_, result) = ex(
             &c,
-            &format!("\nstruct Worker {{ void Work(); }}; {declaration}\nvoid Run(Alias& x) {{ x.Work(); }}\n"),
+            &format!(
+                "\nstruct Worker {{ void Work(); }}; {declaration}\nvoid Run(Alias& x) {{ x.Work(); }}\n"
+            ),
             "",
             &[],
         );
@@ -283,7 +298,10 @@ fn unincluded_alias_and_target_are_not_visible() {
         &c,
         "void Run(Alias& x) { x.Work(); }",
         "",
-        &[("other.hpp", "struct Worker { void Work(); }; using Alias = Worker;")],
+        &[(
+            "other.hpp",
+            "struct Worker { void Work(); }; using Alias = Worker;",
+        )],
     );
     assert_eq!(calls(&result, "Run()"), none());
 }
@@ -559,7 +577,9 @@ fn smart_pointer_pointees_do_not_erase_reference_aliases() {
         let c = Corpus::new();
         let (_, result) = ex(
             &c,
-            &format!("\nstruct Worker {{ void Work(); }}; using Ref = Worker&; using Alias = {target};\nvoid Run(Alias& x) {{ x->Work(); }}\n"),
+            &format!(
+                "\nstruct Worker {{ void Work(); }}; using Ref = Worker&; using Alias = {target};\nvoid Run(Alias& x) {{ x->Work(); }}\n"
+            ),
             "",
             &[],
         );

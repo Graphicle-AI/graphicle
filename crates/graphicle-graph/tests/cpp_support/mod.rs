@@ -39,7 +39,12 @@ impl Corpus {
         extract(paths, &self.options()).unwrap()
     }
     /// An incremental run of `paths` with the rest of the graph as context.
-    pub fn extract_with_context(&self, paths: &[PathBuf], nodes: Vec<Value>, edges: Vec<Value>) -> Value {
+    pub fn extract_with_context(
+        &self,
+        paths: &[PathBuf],
+        nodes: Vec<Value>,
+        edges: Vec<Value>,
+    ) -> Value {
         extract(
             paths,
             &ExtractOptions {

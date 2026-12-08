@@ -166,7 +166,10 @@ fn forward_and_reachable_definition_have_one_identity_and_all_sites() {
 fn unproven_or_ambiguous_classes_stay_separate() {
     let cases: &[(&[(&str, &str)], usize)] = &[
         (
-            &[("forward.hpp", "class Service;"), ("service.hpp", "class Service {};")],
+            &[
+                ("forward.hpp", "class Service;"),
+                ("service.hpp", "class Service {};"),
+            ],
             2,
         ),
         (
@@ -434,7 +437,12 @@ fn changed_forward_rebuilds_only_its_group_and_preserves_incoming_edges() {
 #[test]
 fn group_refresh_stays_inside_the_permitted_corpus_and_handles_deletions() {
     let (_dir, root) = tmp();
-    for name in ["forward.hpp", "service.hpp", "excluded.hpp", "unrelated.hpp"] {
+    for name in [
+        "forward.hpp",
+        "service.hpp",
+        "excluded.hpp",
+        "unrelated.hpp",
+    ] {
         fs::write(root.join(name), "class Service;").unwrap();
     }
     let nodes = [json!({"_cpp_reconcile_files": [
@@ -641,7 +649,7 @@ fn same_stem_conflicts_keep_distinct_class_member_ids_and_provenance_after_expor
     let saved = persist(&result, &root, &root.join("graph.json"));
     let owners = classes(&saved["nodes"], "Service");
     assert_eq!(
-        owners.iter().map(|n| &n["id"]).collect::<BTreeSet<_>>().len(),
+        owners.iter().map(|n| n["id"].as_str()).collect::<BTreeSet<_>>().len(),
         2
     );
     assert_eq!(
@@ -664,14 +672,17 @@ fn same_stem_conflicts_keep_distinct_class_member_ids_and_provenance_after_expor
     assert_eq!(
         members
             .iter()
-            .map(|e| &e["target"])
+            .map(|e| e["target"].as_str())
             .collect::<BTreeSet<_>>()
             .len(),
         2
     );
-    assert!(members.iter().all(|e| nodes[e["source"].as_str().unwrap()]
-        ["source_file"]
-        == nodes[e["target"].as_str().unwrap()]["source_file"]));
+    assert!(
+        members
+            .iter()
+            .all(|e| nodes[e["source"].as_str().unwrap()]["source_file"]
+                == nodes[e["target"].as_str().unwrap()]["source_file"])
+    );
 }
 
 #[test]

@@ -165,7 +165,10 @@ fn literal_return_shapes_and_conventional_guards_are_supported() {
         );
         let found = members(&result["nodes"]);
         assert_eq!(found.len(), 1, "{returns}");
-        assert_eq!(found[0]["definition_file"], "implementation.cpp", "{returns}");
+        assert_eq!(
+            found[0]["definition_file"], "implementation.cpp",
+            "{returns}"
+        );
     }
 }
 
@@ -175,7 +178,10 @@ fn signature_family_or_condition_uncertainty_does_not_merge() {
         ("int Run();", "long api::Service::Run() {}"),
         ("int Run() const;", "int api::Service::Run() {}"),
         ("int Run() &;", "int api::Service::Run() && {}"),
-        ("int Run() noexcept;", "int api::Service::Run() noexcept(false) {}"),
+        (
+            "int Run() noexcept;",
+            "int api::Service::Run() noexcept(false) {}",
+        ),
         ("int* Run();", "int& api::Service::Run() {}"),
         ("int Run(); int Run(int);", "int api::Service::Run() {}"),
         ("int Run(int);", "int api::Service::Run(int n) {}"),
@@ -184,7 +190,10 @@ fn signature_family_or_condition_uncertainty_does_not_merge() {
             "template<class T> int api::Service::Run() {}",
         ),
         ("int Run() = 0;", "int api::Service::Run() {}"),
-        ("#ifdef FEATURE\nint Run();\n#endif", "int api::Service::Run() {}"),
+        (
+            "#ifdef FEATURE\nint Run();\n#endif",
+            "int api::Service::Run() {}",
+        ),
     ] {
         let (_dir, root) = tmp();
         let header = format!("namespace api {{ class Service {{ public:\n{declaration}\n}}; }}");
@@ -279,14 +288,24 @@ fn sibling_stem_does_not_bypass_qualifier_uncertainty() {
     let result = run(
         &root,
         &[
-            ("service.hpp", "class Service { public: void Run() const; };"),
-            ("service.cpp", "#include \"service.hpp\"\nvoid Service::Run() {}"),
+            (
+                "service.hpp",
+                "class Service { public: void Run() const; };",
+            ),
+            (
+                "service.cpp",
+                "#include \"service.hpp\"\nvoid Service::Run() {}",
+            ),
         ],
         false,
     );
     let found = members(&result["nodes"]);
     assert_eq!(
-        found.iter().map(|n| &n["id"]).collect::<BTreeSet<_>>().len(),
+        found
+            .iter()
+            .map(|n| &n["id"])
+            .collect::<BTreeSet<_>>()
+            .len(),
         2
     );
     assert_eq!(
@@ -361,7 +380,10 @@ fn reconciled_body_binds_its_own_member_before_a_same_named_free_function() {
     let result = run(
         &root,
         &[
-            ("api.hpp", "class Service { public: void Run(); void Say(); };"),
+            (
+                "api.hpp",
+                "class Service { public: void Run(); void Say(); };",
+            ),
             (
                 "implementation.cpp",
                 "#include \"api.hpp\"\nvoid Service::Run() { Say(); }\nvoid Service::Say() {}",
@@ -476,11 +498,7 @@ fn incremental_updates_recheck_member_proofs_and_keep_incoming_calls() {
             };
             assert_eq!(found.len(), expected, "{update} {change}");
             let merged = matches!(change, "body" | "new-definition");
-            assert_eq!(
-                found.iter().any(|n| folded(n)),
-                merged,
-                "{update} {change}"
-            );
+            assert_eq!(found.iter().any(|n| folded(n)), merged, "{update} {change}");
             if merged {
                 assert!(
                     links(&saved).iter().any(|e| e["relation"] == "calls"
