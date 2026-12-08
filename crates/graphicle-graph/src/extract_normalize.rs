@@ -434,16 +434,16 @@ pub fn stylesheet_import_targets(
             continue;
         }
         let raw = PathBuf::from(&tf);
-        if !raw
+        if raw
             .extension()
-            .is_some_and(|x| x.to_string_lossy().to_lowercase() == "css")
+            .is_none_or(|x| x.to_string_lossy().to_lowercase() != "css")
         {
             continue;
         }
         let (relation, context) = (s(e, "relation"), s(e, "context"));
         if matches!(relation, "imports" | "re_exports")
             && matches!(context, "import" | "re-export")
-            && crate::extract_merge::family(&s(e, "source_file")) == Some("jsts")
+            && crate::extract_merge::family(s(e, "source_file")) == Some("jsts")
             && crate::rcfile::effective_suffix(&raw) == ".css"
         {
             dropped.push(i);
