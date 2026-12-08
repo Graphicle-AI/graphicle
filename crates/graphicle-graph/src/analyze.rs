@@ -46,6 +46,12 @@ fn py_eq(a: &Value, b: &Value) -> bool {
             .is_some_and(|(a, b)| a == b),
     }
 }
+/// A `_src`/`_tgt` marker that names a direction: null or empty is none.
+fn marker<'a>(attrs: &'a crate::record::Attributes, key: &str) -> Option<&'a Value> {
+    attrs
+        .get(key)
+        .filter(|m| !m.is_null() && m.as_str() != Some(""))
+}
 fn get(attrs: &impl crate::record::Properties, name: &str, default: &str) -> Value {
     attrs.get(name).cloned().unwrap_or_else(|| json!(default))
 }
@@ -761,10 +767,10 @@ pub fn graph_diff(old: &Graph, new: &Graph) -> Result<Value> {
             .iter_edges()
             .zip(keys)
             .map(|((_, _, e), key)| {
-                let dir = e
-                    .attributes
-                    .get("_src")
-                    .zip(e.attributes.get("_tgt"))
+                // A null or empty marker is no direction (Graphify 0.9.127,
+                // cc925894).
+                let dir = marker(&e.attributes, "_src")
+                    .zip(marker(&e.attributes, "_tgt"))
                     .map(|(s, t)| [s, t]);
                 (*key, dir)
             })
@@ -786,7 +792,7 @@ pub fn graph_diff(old: &Graph, new: &Graph) -> Result<Value> {
     let unchanged =
         |key: &usize, other: &HashMap<usize, _>| other.contains_key(key) && !reversed.contains(key);
     fn changes(graph: &Graph, keys: &[usize], unchanged: impl Fn(&usize) -> bool) -> Vec<Value> {
-        graph.iter_edges().zip(keys).filter(|(_,key)|!unchanged(key)).map(|((u,v,e),_)|json!({"source":e.attributes.get("_src").unwrap_or(&graph.nodes[u].id),"target":e.attributes.get("_tgt").unwrap_or(&graph.nodes[v].id),"relation":get(&e.attributes,"relation",""),"confidence":get(&e.attributes,"confidence","")})).collect()
+        graph.iter_edges().zip(keys).filter(|(_,key)|!unchanged(key)).map(|((u,v,e),_)|json!({"source":marker(&e.attributes,"_src").unwrap_or(&graph.nodes[u].id),"target":marker(&e.attributes,"_tgt").unwrap_or(&graph.nodes[v].id),"relation":get(&e.attributes,"relation",""),"confidence":get(&e.attributes,"confidence","")})).collect()
     }
     let added_edges = changes(new, &new_keys, |key| unchanged(key, &old_dirs));
     let removed_edges = changes(old, &old_keys, |key| unchanged(key, &new_dirs));

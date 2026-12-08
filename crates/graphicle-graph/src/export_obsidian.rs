@@ -551,7 +551,13 @@ pub fn to_canvas(
     let mut weighted = vec![];
     for (u, v, e) in graph.iter_edges() {
         // JSON Canvas draws the arrowhead at toNode: use the stored direction.
-        let end = |marker: &str, i: usize| match e.attributes.get(marker) {
+        // A null or empty marker is no direction (Graphify 0.9.127,
+        // e16d8889).
+        let end = |marker: &str, i: usize| match e
+            .attributes
+            .get(marker)
+            .filter(|m| !m.is_null() && m.as_str() != Some(""))
+        {
             Some(id) => graph.node_index(id),
             None => Some(i),
         };

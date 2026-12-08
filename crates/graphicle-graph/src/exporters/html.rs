@@ -436,10 +436,22 @@ pub fn to_html(
     let mut vis_edges = vec![];
     for (u, v, e) in graph.iter_edges() {
         let d = &e.attributes;
-        let confidence = d.get("confidence").cloned().unwrap_or(json!("EXTRACTED"));
-        let relation = d.get("relation").cloned().unwrap_or(json!(""));
+        // A falsy confidence or relation takes the default, and a null or
+        // empty `_src`/`_tgt` marker is no direction (Graphify 0.9.127,
+        // e16d8889).
+        let confidence = d
+            .get("confidence")
+            .filter(|v| crate::build::truthy(v))
+            .cloned()
+            .unwrap_or(json!("EXTRACTED"));
+        let relation = d
+            .get("relation")
+            .filter(|v| crate::build::truthy(v))
+            .cloned()
+            .unwrap_or(json!(""));
         let extracted = confidence == "EXTRACTED";
-        vis_edges.push(json!({"from":d.get("_src").unwrap_or(&graph.nodes[u].id),"to":d.get("_tgt").unwrap_or(&graph.nodes[v].id),"label":relation,"title":security::sanitize_label(&json!(format!("{} [{}]",string(&relation),string(&confidence)))),"dashes":!extracted,"width":if extracted{2}else{1},"color":{"opacity":if extracted{0.7}else{0.35}},"confidence":confidence}));
+        let marker = |key: &str| d.get(key).filter(|m| !m.is_null() && m.as_str() != Some(""));
+        vis_edges.push(json!({"from":marker("_src").unwrap_or(&graph.nodes[u].id),"to":marker("_tgt").unwrap_or(&graph.nodes[v].id),"label":relation,"title":security::sanitize_label(&json!(format!("{} [{}]",string(&relation),string(&confidence)))),"dashes":!extracted,"width":if extracted{2}else{1},"color":{"opacity":if extracted{0.7}else{0.35}},"confidence":confidence}));
     }
     let legend=labels.keys().map(|cid|{
         let count=communities.iter().find(|(c,_)|c==cid).map(|(_,m)|m.len()).unwrap_or(0);
