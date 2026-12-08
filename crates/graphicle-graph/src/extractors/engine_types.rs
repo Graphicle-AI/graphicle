@@ -2584,6 +2584,10 @@ pub fn cpp_dialect_qualifiers(path: &str) -> &'static [&'static str] {
         _ => &[],
     }
 }
+/// The role prefix of a type reference written `std::`-qualified
+/// (`_CppStdName`, Graphify 0.9.112, #5219): the label stays the tail, but
+/// the reference gets a stub of its own that the corpus rewire skips.
+pub const CPP_STD_ROLE: &str = "std:";
 pub fn cpp_collect_type_refs(
     node: Option<Node<'_>>,
     source: &[u8],
@@ -2617,7 +2621,39 @@ fn cpp_collect_type_refs_in(
     match n.kind_name() {
         "type_identifier" => push_type(out, read_text(n, source)),
         "qualified_identifier" => {
-            if let Some(name) = n.child_by_field_name("name") {
+            let mut name = n.child_by_field_name("name");
+            if n.child_by_field_name("scope")
+                .is_some_and(|scope| read_text(scope, source) == "std")
+            {
+                // `std::chrono::seconds`, `std::vector<HttpClient>`: the name
+                // is the standard library's, never a project symbol; its
+                // template arguments are still the project's own types
+                // (Graphify 0.9.112, #5219).
+                while let Some(q) = name.filter(|q| q.kind_name() == "qualified_identifier") {
+                    name = q.child_by_field_name("name");
+                }
+                let Some(name) = name else { return };
+                let push_std = |out: &mut TypeRefs, text: String| {
+                    if !text.is_empty() && !dialect.contains(&text.as_str()) {
+                        out.push((text, format!("{CPP_STD_ROLE}{}", role(generic))));
+                    }
+                };
+                match name.kind_name() {
+                    "type_identifier" => push_std(out, read_text(name, source)),
+                    "template_type" => {
+                        let base = name.child_by_field_name("name");
+                        push_std(out, base.map(|b| read_text(b, source)).unwrap_or_default());
+                        if let Some(args) = name.child_by_field_name("arguments") {
+                            for c in named(args) {
+                                cpp_collect_type_refs_in(c, source, true, out, skip, dialect)
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if let Some(name) = name {
                 cpp_collect_type_refs_in(name, source, generic, out, skip, dialect)
             }
         }

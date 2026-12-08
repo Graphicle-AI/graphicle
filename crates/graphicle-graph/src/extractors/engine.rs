@@ -475,6 +475,19 @@ impl<'a, 't> Engine<'a, 't> {
         }
         id
     }
+    /// A `std::`-qualified C++ type is the standard library's, not a name
+    /// this file or the corpus declares: its own stub (`std_<name>`,
+    /// `_cpp_std`), which the rewire skips, so a project `seconds` never
+    /// captures `std::chrono::seconds` (Graphify 0.9.112, #5219). The label
+    /// stays the tail.
+    pub fn ensure_cpp_std(&mut self, name: &str) -> String {
+        let id = make_id(["std", name]);
+        if self.seen.insert(id.clone()) {
+            self.nodes.push(json!({"id":id,"label":name,"file_type":"code","source_file":"",
+                "source_location":"","origin_file":self.path,"_cpp_std":true}));
+        }
+        id
+    }
     /// #4334: a forward reference to a class defined later in this file whose
     /// id equals the file stem's resolves to that class, and the sourceless
     /// stub goes. Anything else keeps the stub for the cross-file rewire.
@@ -570,7 +583,10 @@ impl<'a, 't> Engine<'a, 't> {
             _ => {}
         }
         for (name, role) in refs {
-            let target = self.ensure(&name, true);
+            let (target, role) = match role.strip_prefix(CPP_STD_ROLE) {
+                Some(role) => (self.ensure_cpp_std(&name), role.to_string()),
+                None => (self.ensure(&name, true), role),
+            };
             if !skip_self || target != owner {
                 self.edge(
                     owner,

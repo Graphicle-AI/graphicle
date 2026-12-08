@@ -368,7 +368,9 @@ fn rewire_unique_stub_edges_with(
             } else if top_function(n) {
                 funcs.entry(key).or_default().push(n);
             }
-        } else {
+        } else if !n.get("_cpp_std").is_some_and(crate::build::truthy) {
+            // The standard library's own type: never a project symbol
+            // (Graphify 0.9.112, #5219).
             stubs.push(n);
         }
     }
