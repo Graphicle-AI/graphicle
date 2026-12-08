@@ -1402,19 +1402,36 @@ pub enum CsharpBinding {
     /// variable is typed cross-file from P's declared type.
     Member(String, String),
 }
+/// `_csharp_identifier_path` (Graphify 0.9.121, #5473): `["A", "B", "C"]`
+/// for a C# expression written `A.B.C`. Only plain identifiers joined by `.`
+/// qualify: a call, an index, `this`, a generic name or `global::` is not a
+/// name the type resolver can read.
+pub fn csharp_identifier_path(node: Option<Node<'_>>, source: &[u8]) -> Option<Vec<String>> {
+    let mut parts = vec![];
+    let mut node = node;
+    while let Some(n) = node.filter(|n| n.kind_name() == "member_access_expression") {
+        let name = n
+            .child_by_field_name("name")
+            .filter(|x| x.kind_name() == "identifier")?;
+        parts.push(read_text(name, source));
+        node = n.child_by_field_name("expression");
+    }
+    let head = node.filter(|n| n.kind_name() == "identifier")?;
+    parts.push(read_text(head, source));
+    parts.reverse();
+    Some(parts)
+}
 /// `_csharp_deferred_member` (Graphify 0.9.115, #5376): the deferred binding
-/// of `var x = T.P`, for a plain `identifier.identifier` access only.
+/// of `var x = T.P`, or of a qualified `N.T.P` whose receiver is a dotted
+/// chain of identifiers, kept dotted (`"N.T"`) for the call site to resolve
+/// as a type path (Graphify 0.9.121, #5473).
 pub fn csharp_deferred_member(access: Node<'_>, source: &[u8]) -> Option<CsharpBinding> {
-    let inner = access
-        .child_by_field_name("expression")
-        .filter(|i| i.kind_name() == "identifier")?;
     let name = access
         .child_by_field_name("name")
         .filter(|n| n.kind_name() == "identifier")?;
-    Some(CsharpBinding::Member(
-        read_text(inner, source),
-        read_text(name, source),
-    ))
+    let path = csharp_identifier_path(access.child_by_field_name("expression"), source)
+        .filter(|p| !p.is_empty())?;
+    Some(CsharpBinding::Member(path.join("."), read_text(name, source)))
 }
 /// `_csharp_receiver_is_declared` (Graphify 0.9.115): whether `name` is a
 /// local, parameter, field or property at `call_byte`, typed or not.

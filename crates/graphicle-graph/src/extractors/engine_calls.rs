@@ -822,6 +822,27 @@ impl<'a, 't> Engine<'a, 't> {
                                             _ => {}
                                         }
                                     }
+                                    // `Acme.Audio.Mixer.Reset()`: a dotted
+                                    // receiver whose head no local, parameter,
+                                    // field or property names is a qualified
+                                    // type path, resolved cross-file
+                                    // (Graphify 0.9.121, #5473).
+                                    (Some(inner), Some(field))
+                                        if inner.kind_name() == "member_access_expression"
+                                            && field.kind_name() == "identifier"
+                                            && receivers.csharp.is_some() =>
+                                    {
+                                        if let Some(path) =
+                                            csharp_identifier_path(Some(r), self.source)
+                                            && !csharp_receiver_is_declared(
+                                                receivers.csharp.as_ref(),
+                                                &path[0],
+                                                n.start_byte() as i64,
+                                            )
+                                        {
+                                            c.csharp_path = Some(path);
+                                        }
+                                    }
                                     _ => {}
                                 }
                             } else if r.kind_name() == "element_access_expression" {
@@ -1784,6 +1805,24 @@ impl<'a, 't> Engine<'a, 't> {
                                 // `var a = T.P; a.M()` (0.9.115, #5376): `a` has
                                 // P's declared type. T is a typed value here,
                                 // else a type when nothing named T is in scope.
+                                // `var a = N.T.P; a.M()` (Graphify 0.9.121,
+                                // #5473): `N.T` is a qualified type path
+                                // unless a value named like its head is in
+                                // scope.
+                                Some(CsharpBinding::Member(recv, member)) if recv.contains('.') => {
+                                    let mut path =
+                                        recv.split('.').map(str::to_string).collect::<Vec<_>>();
+                                    if receivers.csharp.is_some()
+                                        && !csharp_receiver_is_declared(
+                                            receivers.csharp.as_ref(),
+                                            &path[0],
+                                            at,
+                                        )
+                                    {
+                                        path.push(member);
+                                        raw["receiver_var_path"] = json!(path);
+                                    }
+                                }
                                 Some(CsharpBinding::Member(recv, member)) => {
                                     match csharp_scoped_receiver_type(
                                         receivers.csharp.as_ref(),

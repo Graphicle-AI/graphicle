@@ -317,6 +317,11 @@ pub struct CsharpNameResolver {
     /// C# type id -> the types it inherits from, by `inherits` edges
     /// (Graphify 0.9.110, #5185).
     pub base_types_by_holder: BTreeMap<String, Vec<String>>,
+    /// Every namespace a C# file declares, with its enclosing namespaces
+    /// (`namespace A.B.C` declares `A` and `A.B` too; Graphify 0.9.121).
+    pub declared_namespaces: BTreeSet<String>,
+    /// The label of every nested type in the corpus (Graphify 0.9.121).
+    pub nested_type_labels: BTreeSet<String>,
 }
 impl CsharpNameResolver {
     pub fn new(nodes: &[Value], edges: &[Value]) -> Self {
@@ -348,7 +353,20 @@ impl CsharpNameResolver {
             static_usings_by_file: BTreeMap::new(),
             nested_types_by_holder: BTreeMap::new(),
             base_types_by_holder: BTreeMap::new(),
+            declared_namespaces: BTreeSet::new(),
+            nested_type_labels: BTreeSet::new(),
         };
+        for node in nodes {
+            if node["type"] == "namespace"
+                && let Some(label) = node["label"].as_str().filter(|l| !l.is_empty())
+                && is_cs_file(&node["source_file"])
+            {
+                let parts = label.split('.').collect::<Vec<_>>();
+                for i in 1..=parts.len() {
+                    out.declared_namespaces.insert(parts[..i].join("."));
+                }
+            }
+        }
         for edge in edges {
             if *edge_at(edge, "relation") != "imports" {
                 continue;
@@ -471,9 +489,79 @@ impl CsharpNameResolver {
                 .or_default()
                 .insert(label, canonical);
         }
+        out.nested_type_labels = by_holder
+            .values()
+            .flat_map(|nested| nested.keys().cloned())
+            .collect();
         out.nested_types_by_holder = by_holder;
         out.base_types_by_holder = bases;
         out
+    }
+    /// `resolve_receiver_type_path` (Graphify 0.9.121, #5473): the one type
+    /// a dotted call receiver names (`["Audio", "Mixer"]`), else None. The
+    /// caller has ruled out a value named like the head. A head that is a
+    /// type or alias in scope makes the rest a nested-type or alias path;
+    /// otherwise the head is a namespace, looked up in each enclosing
+    /// namespace of the caller from the innermost outwards, and the first
+    /// level declaring it binds. A head that is both a type and a namespace
+    /// here, or that any nested type in the corpus is named like, is left
+    /// unresolved.
+    pub fn resolve_receiver_type_path(
+        &self,
+        segments: &[String],
+        node: &Value,
+        file: &str,
+    ) -> Option<String> {
+        if segments.len() < 2 || segments.iter().any(String::is_empty) {
+            return None;
+        }
+        let head = &segments[0];
+        if self.nested_type_labels.contains(head) {
+            return None;
+        }
+        let namespace = Self::namespace(node);
+        let parts = namespace
+            .split('.')
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>();
+        let mut head_is_namespace = false;
+        let mut namespace_type = None;
+        for i in (0..=parts.len()).rev() {
+            let mut candidate = parts[..i].iter().map(|p| p.to_string()).collect::<Vec<_>>();
+            candidate.push(head.clone());
+            if self.declared_namespaces.contains(&candidate.join(".")) {
+                head_is_namespace = true;
+                let mut full = parts[..i].iter().map(|p| p.to_string()).collect::<Vec<_>>();
+                full.extend(segments.iter().cloned());
+                namespace_type = self.resolve_holder(&full.join("."));
+                break;
+            }
+        }
+        let (head_type, decisive) = self.resolve_type_name(head, node, file);
+        if head_type.is_some() || decisive {
+            if head_is_namespace {
+                return None;
+            }
+            return self.resolve_type_name(&segments.join("."), node, file).0;
+        }
+        if !head_is_namespace {
+            return None;
+        }
+        namespace_type
+    }
+    /// `static_using_holders`: type ids of the `using static` directives in
+    /// scope at `node`.
+    pub fn static_using_holders(&self, node: &Value, file: &str) -> Vec<String> {
+        let mut holders: Vec<String> = vec![];
+        for entry in self.static_usings_by_file.get(file).into_iter().flatten() {
+            if Self::using_in_scope(&entry.scope_kind, &entry.scope_id, node)
+                && let Some(holder) = self.resolve_holder(&entry.target)
+                && !holders.contains(&holder)
+            {
+                holders.push(holder);
+            }
+        }
+        holders
     }
     /// `_resolve_nested_type`: the type `name` nested in `holder`, or in a
     /// type it inherits from; unique, and only while every type walked is C#

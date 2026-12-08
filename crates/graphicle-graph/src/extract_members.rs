@@ -1452,6 +1452,69 @@ pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
         let owner = node_by_id.get(owner.as_str()).copied();
         resolve_type(&ty, owner, owner.map_or("", |o| s(o, "source_file")))
     };
+    // A nested type's enclosing type: its static members are in scope too
+    // (Graphify 0.9.121, #5473).
+    let outer_type_of = resolver
+        .nested_types_by_holder
+        .iter()
+        .flat_map(|(holder, nested)| nested.values().map(move |n| (n.clone(), holder.clone())))
+        .collect::<BTreeMap<_, _>>();
+    // Whether a field or property named `head` is in scope at the caller:
+    // its own type, a base, an enclosing type or a `using static` type
+    // declaring it makes `head.X` a member access on a value.
+    let head_is_visible_value = |head: &str, caller: &str, caller_node: &Value, file: &str| {
+        let mut frontier = own_type(caller).into_iter().collect::<Vec<_>>();
+        frontier.extend(resolver.static_using_holders(caller_node, file));
+        let mut seen = BTreeSet::new();
+        while let Some(nid) = frontier.pop() {
+            if !seen.insert(nid.clone()) {
+                continue;
+            }
+            if class_fields.get(&nid).is_some_and(|f| f.contains_key(head)) {
+                return true;
+            }
+            frontier.extend(bases_of.get(&nid).into_iter().flatten().cloned());
+            if let Some(outer) = outer_type_of.get(&nid) {
+                frontier.push(outer.clone());
+            }
+        }
+        false
+    };
+    // The type of a dotted receiver: `(type id, named in source)`. The path
+    // is a qualified type path, optionally followed by one static member
+    // whose declared type is the receiver's; `member_only` rules out the
+    // whole path naming a type (a `var` initializer is a value). If both
+    // readings resolve, nothing is guessed.
+    let receiver_path_type = |path: &[String],
+                              caller: &str,
+                              caller_node: Option<&Value>,
+                              file: &str,
+                              member_only: bool|
+     -> (Option<String>, bool) {
+        let Some(caller_node) = caller_node else {
+            return (None, false);
+        };
+        if path.is_empty() || head_is_visible_value(&path[0], caller, caller_node, file) {
+            return (None, false);
+        }
+        let whole = if member_only {
+            None
+        } else {
+            resolver.resolve_receiver_type_path(path, caller_node, file)
+        };
+        let via_member = if path.len() >= 3 {
+            resolver
+                .resolve_receiver_type_path(&path[..path.len() - 1], caller_node, file)
+                .and_then(|owner| field_type_nid(&owner, &path[path.len() - 1]))
+        } else {
+            None
+        };
+        match (whole, via_member) {
+            (Some(_), Some(_)) => (None, false),
+            (Some(whole), None) => (Some(whole), true),
+            (None, via_member) => (via_member, false),
+        }
+    };
     let method_returns = bind_field_table_values(per, nodes_ro, "csharp_returns");
     // The type a `var` gets from `R.M<A>()`: M's declared return type, or the
     // call site's type argument when M returns its own type parameter.
@@ -1508,21 +1571,42 @@ pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        if (receiver.is_empty() && chain.is_empty()) || callee.is_empty() || caller.is_empty() {
+        let strings_of = |v: &Value| {
+            v.as_array()
+                .map(|a| a.iter().map(string).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        let receiver_path = strings_of(at(rc, "receiver_path"));
+        if (receiver.is_empty() && chain.is_empty() && receiver_path.is_empty())
+            || callee.is_empty()
+            || caller.is_empty()
+        {
             continue;
         }
         let file = rs(rc, "source_file");
         let caller_node = node_by_id.get(caller).copied();
         let receiver_type = rs(rc, "receiver_type");
+        let var_path = strings_of(at(rc, "receiver_var_path"));
         let (type_nid, qualified) = if receiver.is_empty() {
             // `x.F.M()` -> [type of x, "F"]; `xs[i].M()` -> [element type].
-            let mut type_nid = resolve_type(chain[0].as_str().unwrap_or(""), caller_node, file);
-            for field in &chain[1..] {
-                let Some(current) = type_nid else { break };
-                type_nid = field_type_nid(&current, field.as_str().unwrap_or(""));
+            let mut type_nid = None;
+            if let Some(head) = chain.first() {
+                type_nid = resolve_type(head.as_str().unwrap_or(""), caller_node, file);
+                for field in &chain[1..] {
+                    let Some(current) = type_nid else { break };
+                    type_nid = field_type_nid(&current, field.as_str().unwrap_or(""));
+                }
+            }
+            let mut qualified = false;
+            if type_nid.is_none() && !receiver_path.is_empty() {
+                // `Acme.Audio.Mixer.Reset()` / `...Mixer.Instance.Play()`: a
+                // qualified type path, then at most one static member
+                // (Graphify 0.9.121, #5473).
+                (type_nid, qualified) =
+                    receiver_path_type(&receiver_path, caller, caller_node, file, false);
             }
             let Some(type_nid) = type_nid else { continue };
-            (type_nid, false)
+            (type_nid, qualified)
         } else if receiver == "this" {
             let Some(type_nid) = own_type(caller) else {
                 continue;
@@ -1548,6 +1632,14 @@ pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
                 type_nid = field_type_nid(&current, field.as_str().unwrap_or(""));
             }
             let Some(type_nid) = type_nid else { continue };
+            (type_nid, false)
+        } else if !var_path.is_empty() {
+            // `var a = Acme.Audio.Mixer.Instance; a.M()`: `a` has the declared
+            // type of the static member ending the path (Graphify 0.9.121).
+            let Some(type_nid) = receiver_path_type(&var_path, caller, caller_node, file, true).0
+            else {
+                continue;
+            };
             (type_nid, false)
         } else if upper(receiver) {
             // `Type.M()` names the type, but a same-named field, property or
