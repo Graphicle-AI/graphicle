@@ -536,6 +536,9 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
         .collect::<Vec<_>>();
     let mut prune = strings(&detection["deleted_files"]);
     prune.extend(strings(&detection["excluded_files"]));
+    // The sources of the stored graph that left the scan (filtered for
+    // import() placeholders after the AST pass).
+    let mut graph_stale: Vec<String> = vec![];
     let mut seen = files
         .as_object()
         .into_iter()
@@ -558,6 +561,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
         }
         let (stale, kept) =
             state::stale_sources_in(stored, &graph_path, &target, &seen, &detection);
+        graph_stale.clone_from(&stale);
         prune.extend(stale);
         if kept > 0 {
             out.warn(format!("[graphicle] fail-closed: kept node(s) from {kept} source file(s) that left the scan corpus but still exist on disk"));
@@ -765,6 +769,30 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 out.warn(format!("AST extraction failed: {e}"));
                 incomplete = true;
             }
+        }
+    }
+    // An unresolved `import()` target is a node whose source_file is the
+    // specifier, read above as a deleted file; the placeholders a full build
+    // keeps stay out of the prune (Graphify 0.9.123, 01cbc526, fa1cdecf).
+    if !graph_stale.is_empty() && graph_path.exists() {
+        let emitted = ar(&ast["nodes"])
+            .iter()
+            .filter_map(|n| n["source_file"].as_str().map(str::to_string))
+            .collect::<std::collections::BTreeSet<_>>();
+        let placeholders = state::placeholder_stale_sources(
+            &graph_path,
+            &manifest_path,
+            &target,
+            &graph_stale,
+            &emitted,
+            &code,
+        );
+        if !placeholders.is_empty() {
+            let detected = strings(&detection["deleted_files"])
+                .into_iter()
+                .chain(strings(&detection["excluded_files"]))
+                .collect::<std::collections::BTreeSet<_>>();
+            prune.retain(|p| detected.contains(p) || !placeholders.contains(p));
         }
     }
     let failed = strings(&ast["failed_sources"]);

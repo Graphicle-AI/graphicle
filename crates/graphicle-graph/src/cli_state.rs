@@ -4,7 +4,7 @@
 use crate::{Result, build, paths};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     time::Instant,
@@ -492,4 +492,119 @@ mod tests {
             vec![unchanged[1].clone()]
         );
     }
+}
+/// `_placeholder_stale_sources` (Graphify 0.9.123, 01cbc526 + fa1cdecf,
+/// refs #4160, #4161): stale graph sources that are placeholders a full
+/// build keeps (an unresolved `import('left-pad')` node whose source_file
+/// is the specifier), not deleted files. A path that produced located
+/// nodes or any edge was a real file and is pruned. Otherwise it stays when
+/// this run's AST pass emitted it again, or when manifest.json never listed
+/// it and an edge from a file neither stale nor re-extracted points at it;
+/// that last rule needs a manifest listing a current source. Paths compare
+/// root-relative and NFC-normalized; non-string sources are skipped.
+pub fn placeholder_stale_sources(
+    graph: &Path,
+    manifest: &Path,
+    root: &Path,
+    stale: &[String],
+    emitted: &BTreeSet<String>,
+    rebuilt: &[PathBuf],
+) -> BTreeSet<String> {
+    if stale.is_empty() {
+        return BTreeSet::new();
+    }
+    let root = resolve(root);
+    let Ok(data) = read_graph(graph) else {
+        return BTreeSet::new();
+    };
+    if !data.is_object() {
+        return BTreeSet::new();
+    }
+    let manifest = crate::fsutil::read_local(manifest)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let rel = |value: &str| -> String {
+        let p = Path::new(value);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.join(p)
+        };
+        let text = match resolve(&full).strip_prefix(&root) {
+            Ok(r) => r.to_string_lossy().replace('\\', "/"),
+            Err(_) => value.to_string(),
+        };
+        paths::nfc(&text)
+    };
+    let source = |record: &Value| -> String {
+        record
+            .get("source_file")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let stale: BTreeSet<&str> = stale.iter().map(String::as_str).collect();
+    let nodes: Vec<&Value> = ar(&data["nodes"]).iter().filter(|n| !source(n).is_empty()).collect();
+    let edge_list = if data.get("links").is_some() {
+        &data["links"]
+    } else {
+        &data["edges"]
+    };
+    let edges: Vec<&Value> = ar(edge_list).iter().filter(|e| !source(e).is_empty()).collect();
+    let mut owner: BTreeMap<String, String> = BTreeMap::new();
+    let mut produced: BTreeSet<String> = BTreeSet::new();
+    for n in &nodes {
+        let s = source(n);
+        if !stale.contains(s.as_str()) {
+            continue;
+        }
+        if let Some(id) = n["id"].as_str() {
+            owner.insert(id.to_string(), s.clone());
+        }
+        if build::truthy(&n["source_location"]) {
+            produced.insert(s);
+        }
+    }
+    for e in &edges {
+        let s = source(e);
+        if stale.contains(s.as_str()) {
+            produced.insert(s);
+        }
+    }
+    let emitted: BTreeSet<String> = emitted.iter().filter(|s| !s.is_empty()).map(|s| rel(s)).collect();
+    let mut keep: BTreeSet<String> = stale
+        .iter()
+        .filter(|s| emitted.contains(&rel(s)))
+        .map(|s| s.to_string())
+        .collect();
+    let scanned: BTreeSet<String> = manifest
+        .as_ref()
+        .and_then(Value::as_object)
+        .map(|m| m.keys().map(|k| rel(k)).collect())
+        .unwrap_or_default();
+    let live: BTreeSet<String> = nodes
+        .iter()
+        .map(|n| source(n))
+        .filter(|s| !stale.contains(s.as_str()))
+        .map(|s| rel(&s))
+        .collect();
+    if !scanned.is_disjoint(&live) {
+        let rebuilt: BTreeSet<String> = rebuilt.iter().map(|p| rel(&p.to_string_lossy())).collect();
+        for e in &edges {
+            let s = source(e);
+            if stale.contains(s.as_str()) || rebuilt.contains(&rel(&s)) {
+                continue;
+            }
+            for endpoint in [&e["source"], &e["target"]] {
+                let key = crate::python_compat::string(endpoint);
+                if let Some(placeholder) = owner.get(&key)
+                    && !scanned.contains(&rel(placeholder))
+                {
+                    keep.insert(placeholder.clone());
+                }
+            }
+        }
+    }
+    keep.retain(|s| !produced.contains(s));
+    keep
 }
