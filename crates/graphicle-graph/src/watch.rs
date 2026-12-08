@@ -3108,6 +3108,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             },
         );
         targets.extend(partners);
+        let after_collision = targets.len();
         // Importers of a deleted file keep their unresolved placeholders
         // (Graphify 0.9.124, #5638).
         let edges = if existing.get("links").is_some() {
@@ -3170,6 +3171,22 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             &|p: &Path| semantic_docs.contains(p),
         );
         targets.extend(barrel_importers);
+        // A file the chain adds after the collision pass needs its own
+        // collision partners, or it is re-extracted alone and loses the
+        // salt a full build gives (Graphify 0.9.128, 9e1ea4f0).
+        if targets.len() > after_collision {
+            let later = id_collision_partners(
+                &targets,
+                &deleted_ids.iter().map(|d| d.replace('\\', "/")).collect(),
+                &code,
+                items_ref(&existing, "nodes"),
+                &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
+                &watch_root,
+                &|p: &Path| semantic_docs.contains(p),
+                edges,
+            );
+            targets.extend(later);
+        }
         neighbour_partners = targets[before_partners..].to_vec();
         let live = code
             .iter()

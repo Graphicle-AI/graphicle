@@ -818,6 +818,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 },
             );
             code.extend(partners);
+            let after_collision = code.len();
             // Importers of a deleted file keep their unresolved
             // placeholders (Graphify 0.9.124, #5638).
             let links = if existing.get("links").is_some() {
@@ -880,6 +881,22 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 &|_| false,
             );
             code.extend(barrel_importers);
+            // A file the chain adds after the collision pass needs its own
+            // collision partners, or it is re-extracted alone and loses the
+            // salt a full build gives (Graphify 0.9.128, 9e1ea4f0).
+            if code.len() > after_collision {
+                let later = crate::watch::id_collision_partners(
+                    &code,
+                    &gone,
+                    &paths_for(&files, "code"),
+                    ar(&existing["nodes"]),
+                    &identity,
+                    &target,
+                    &|_| false,
+                    links,
+                );
+                code.extend(later);
+            }
             neighbour_partners = code[before_partners..].to_vec();
         }
         let extracted = (!code.is_empty()).then(|| {
