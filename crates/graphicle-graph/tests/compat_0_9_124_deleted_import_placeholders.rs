@@ -38,9 +38,12 @@ fn shape(root: &Path) -> Shape {
     (nodes, edges)
 }
 
+/// (files, deleted file).
+type Case<'a> = (Vec<(&'a str, &'a str)>, &'a str);
+
 #[test]
 fn incremental_update_keeps_unresolved_placeholder_after_delete() {
-    let cases: [(Vec<(&str, &str)>, &str); 4] = [
+    let cases: [Case; 4] = [
         (
             vec![
                 ("a.py", "def f():\n    return 1\n"),

@@ -54,9 +54,12 @@ fn touch(path: &Path) {
     fs::write(path, format!("{text}// touched\n")).unwrap();
 }
 
+/// (name, files, importer).
+type Tree<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
+
 #[test]
 fn update_of_importer_keeps_salted_import_target() {
-    let trees: [(&str, Vec<(&str, &str)>, &str); 3] = [
+    let trees: [Tree; 3] = [
         (
             "c",
             vec![
