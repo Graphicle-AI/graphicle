@@ -207,3 +207,51 @@ fn function_local_import_shadows_module_alias() {
         BTreeSet::from([call("check()", "text()", "replacement.py")])
     );
 }
+
+/// Graphify 0.9.124 (12c1e9f9, review of #5428): a call inside a nested
+/// function, to a name its enclosing function imported, does not bind to
+/// the same-named definition of this file.
+#[test]
+fn nested_function_call_does_not_bind_to_same_file_definition() {
+    let c = Corpus::new();
+    c.write("pkg/__init__.py", "");
+    let helper = c.write("pkg/helper.py", "def run(): pass\n");
+    let module = c.write(
+        "pkg/mod.py",
+        "def run(): pass\n\n\
+         def outer():\n\
+         \x20   from .helper import run\n\
+         \x20   def inner():\n\
+         \x20       run()\n\
+         \x20   return inner\n",
+    );
+    let result = c.extract(&[module, helper]);
+    let calls = calls(&result, &[]);
+    assert!(
+        calls
+            .iter()
+            .any(|(_, target, path, _)| target == "run()" && path == "pkg/helper.py"),
+        "{calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(_, target, path, _)| target == "run()" && path == "pkg/mod.py"),
+        "{calls:?}"
+    );
+}
+
+/// Graphify 0.9.124 (12c1e9f9): an import inside a function of a package
+/// `__init__.py` is no package re-export.
+#[test]
+fn function_local_import_is_not_a_package_reexport() {
+    let c = Corpus::new();
+    let init = c.write(
+        "pkg/__init__.py",
+        "def setup():\n    from .helper import run\n    return run\n",
+    );
+    let helper = c.write("pkg/helper.py", "def run(): pass\n");
+    let consumer = c.write("app.py", "from pkg import run\ndef main():\n    run()\n");
+    let result = c.extract(&[consumer, helper, init]);
+    assert_eq!(calls(&result, &[]), BTreeSet::new());
+}

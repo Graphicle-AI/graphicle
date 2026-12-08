@@ -2336,6 +2336,8 @@ pub fn collect_python(
             Box::new(visit),
         );
         for (level, module, line, names, scope) in imports {
+            // `scope` names the enclosing top-level function body.
+            let function_local = scope.is_some();
             if level == 0 && ambiguous.contains(&make_id([module.as_str()])) {
                 continue;
             }
@@ -2386,7 +2388,10 @@ pub fn collect_python(
                         )
                         .scoped(scope.clone()),
                     );
-                    if path.file_stem().is_some_and(|n| n == "__init__") {
+                    // A function-local import in a package `__init__`
+                    // binds only inside that function: no package
+                    // re-export (Graphify 0.9.124, 12c1e9f9).
+                    if path.file_stem().is_some_and(|n| n == "__init__") && !function_local {
                         part.exports.push(SymbolExportFact::reexport(
                             path.clone(),
                             local,
