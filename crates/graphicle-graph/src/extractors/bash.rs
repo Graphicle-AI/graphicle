@@ -617,9 +617,12 @@ impl<'tree> Extractor<'tree, '_> {
                     } else {
                         (self.probe(&candidate), base.clone())
                     };
+                    // A tracked path is kept as written, but a link on the
+                    // way may not lead out of the scan root either.
                     if let Some(resolved) = resolved
                         && within_tree(&ceiling, &resolved)
                         && self.allowed(&resolved)
+                        && (tracked.is_none() || self.probe(&resolved).is_some())
                         && crate::inputs::is_file(&resolved)
                     {
                         let record = fsutil::path_string(&resolved);

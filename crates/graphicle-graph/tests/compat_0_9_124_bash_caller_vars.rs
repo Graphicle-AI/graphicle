@@ -655,3 +655,39 @@ fn cross_file_unc_var_base_is_never_probed() {
     .unwrap();
     assert!(has_edge(&edges, "b", Some("share_x")), "{edges:?}");
 }
+
+// ------------------------------------------------- Graphicle guards and caps
+
+/// A tracked folder reached through a link that leads out of the scan root
+/// is not followed; a link that stays inside still binds, spelled as
+/// written.
+#[cfg(unix)]
+#[test]
+fn tracked_var_through_link_out_of_root_is_not_followed() {
+    let (_dir, base) = tmp();
+    let project = base.join("project");
+    write(&base.join("outside/x.sh"), "secret() { :; }\n");
+    write(&project.join("real/y.sh"), "inner() { :; }\n");
+    std::os::unix::fs::symlink(base.join("outside"), project.join("lib")).unwrap();
+    std::os::unix::fs::symlink(project.join("real"), project.join("inner")).unwrap();
+    let script = write(
+        &project.join("run.sh"),
+        "#!/bin/bash\nD=./lib\nsource \"$D/x.sh\"\nE=./inner\nsource \"$E/y.sh\"\n",
+    );
+    let _root = enter_scan_root(Some(&project));
+    let result = extract_bash(&script).unwrap();
+    let targets = relation(&result, "imports_from")
+        .iter()
+        .map(|e| s(&e["target_file"]))
+        .collect::<Vec<_>>();
+    assert!(
+        !targets.iter().any(|t| t.ends_with("x.sh")),
+        "{result}"
+    );
+    assert!(
+        targets.iter().any(|t| t.ends_with("inner/y.sh")),
+        "{result}"
+    );
+    let recorded = result["bash_sources"].to_string();
+    assert!(!recorded.contains("x.sh"), "{result}");
+}
