@@ -51,12 +51,15 @@ fn write(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
+/// Files written into a tree: (relative path, text).
+type Files<'a> = &'a [(&'a str, &'a str)];
+
 const IMPORTER: &str = "from pkg.mod import f\n\ndef g():\n    return f()\n";
 const MODULE: &str = "def f():\n    return 1\n";
 
 #[test]
 fn importer_of_added_module_matches_full_build() {
-    let cases: [(&str, &[(&str, &str)], &[(&str, &str)]); 2] = [
+    let cases: [(&str, Files, Files); 2] = [
         (
             "package-module",
             &[("b.py", IMPORTER)],
