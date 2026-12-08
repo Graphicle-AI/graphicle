@@ -1468,6 +1468,11 @@ impl<'r> GoModules<'r> {
                 GoMod::Module(module) => module,
             };
             let sub = crate::fsutil::rel_string(dir.strip_prefix(base).ok()?);
+            // A package vendored at `<module>/vendor/<path>` is imported as
+            // `<path>` (Graphify 0.9.128, 1310f9e8).
+            if let Some(vendored) = sub.strip_prefix("vendor/").filter(|v| !v.is_empty()) {
+                return Some(vendored.to_string());
+            }
             return Some(if sub.is_empty() {
                 module.clone()
             } else {
