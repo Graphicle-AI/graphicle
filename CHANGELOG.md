@@ -3,7 +3,14 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
-## Unreleased
+## 0.1.24 - 2026-12-08
+
+Every crate is at 0.1.24, and `graphicle --version` prints
+`graphicle 0.1.24 (core)`. The Python and TypeScript SDKs are at 0.1.24 too.
+This release adds private memory per key (memory namespaces, #45). The first
+time 0.1.24 opens a data folder it upgrades the store to format 2, which
+earlier releases refuse to open: take a backup first if you may need to go
+back (see After upgrading).
 
 ### Added
 
@@ -35,8 +42,8 @@ library (`graphicle-memory`) and the `graphicle` program.
   symbol pins. Deleting a project deletes its namespaced memory. An
   embedding job that writes a namespace's vectors to the embedding cache
   while the namespace is deleted removes them again, so the cache does not
-  keep what the receipt says was removed. On PostgreSQL, calls and jobs of one namespace run side by side: they share
-  a lock on the namespace that only its deletion and import wait for, and
+  keep what the receipt says was removed. On PostgreSQL, calls and jobs of
+  one namespace run side by side: they share a lock on the namespace that only its deletion and import wait for, and
   the times `stats` reports are recorded after each call commits (#45, by
   @andreimerlescu).
 - `graphicle wiki build` and `wiki update` with a namespaced key write that
