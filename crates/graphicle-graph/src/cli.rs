@@ -197,6 +197,7 @@ impl Args {
                 "retrieval",
                 "explain",
                 "include-tests",
+                "no-tests",
                 "docs",
                 "no-doc-demotion",
                 "no-demote-docs",

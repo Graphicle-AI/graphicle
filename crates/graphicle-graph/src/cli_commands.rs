@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 /// `query` usage, printed for a lone `--help` (Graphify 0.9.97, #4830).
-pub const QUERY_USAGE: &str = "query \"<question>\" [--dfs] [--no-doc-demotion] [--context C] [--seed X] [--budget N] [--depth N] [--graph PATH]";
+pub const QUERY_USAGE: &str = "query \"<question>\" [--dfs] [--no-doc-demotion] [--context C] [--seed X] [--no-tests] [--exclude REGEX] [--budget N] [--depth N] [--graph PATH]";
 /// `section` usage (Graphify 0.9.110, 0391b037).
 pub const SECTION_USAGE: &str =
     "section \"<heading>\" | \"path/file.md::<heading>\" [--max-chars N] [--graph PATH]";
@@ -92,6 +92,52 @@ fn query_loaded(
     match command {
         "query" => {
             a.require(0, QUERY_USAGE)?;
+            // `--no-tests` and `--exclude REGEX` drop nodes by source path
+            // before traversal: they can neither seed nor connect results
+            // (Graphify 0.9.123, fd287899).
+            let mut exclusions = vec![];
+            for pattern in a.all("exclude") {
+                if pattern.is_empty() {
+                    return Err("error: --exclude needs a source path regex".into());
+                }
+                exclusions.push(
+                    fancy_regex::Regex::new(&pattern)
+                        .map_err(|e| format!("error: invalid --exclude regex: {e}"))?,
+                );
+            }
+            let no_tests = a.flag("no-tests");
+            let filtered = if no_tests || !exclusions.is_empty() {
+                let excluded: Vec<Value> = g
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        let source = n
+                            .attributes
+                            .get("source_file")
+                            .filter(|v| crate::build::truthy(v))
+                            .map(crate::python_compat::string)
+                            .unwrap_or_default()
+                            .replace('\\', "/");
+                        (no_tests && crate::paths::is_test_path(&source))
+                            || exclusions.iter().any(|rx| rx.is_match(&source).unwrap_or(false))
+                    })
+                    .map(|n| n.id.clone())
+                    .collect();
+                if excluded.is_empty() {
+                    None
+                } else {
+                    let mut kept = (*g).clone();
+                    kept.remove_nodes_from(&excluded)?;
+                    let kept_index = search::SearchIndex::new(&kept);
+                    Some((Arc::new(kept), kept_index))
+                }
+            } else {
+                None
+            };
+            let (g, index) = match &filtered {
+                Some((kept, kept_index)) => (kept.clone(), kept_index),
+                None => (g.clone(), index),
+            };
             let mode = if a.flag("dfs") { "dfs" } else { "bfs" };
             // `--depth` (1-6) and the project's `.graphiclerc` defaults
             // `query_budget`/`query_depth`; explicit options win (Graphify
