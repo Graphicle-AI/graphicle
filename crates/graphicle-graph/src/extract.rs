@@ -55,6 +55,10 @@ pub struct ExtractOptions {
     /// Precise-mode passes beyond the upstream port's (`extractors::precise_python`).
     /// Defaults to `--precise` / `GRAPHICLE_PRECISE=1`; parity is off.
     pub precise: bool,
+    /// Reparse Astro files instead of reading their cached results, after a
+    /// JS/TS resolver input changed; the fresh results replace the cached
+    /// ones (Graphify 0.9.122, #5533).
+    pub refresh_astro_cache: bool,
 }
 /// Keys of an extraction result that only steer the current run (#2543,
 /// #3411). They hold the absolute paths of this run's inputs, so a writer that
@@ -104,6 +108,7 @@ impl Default for ExtractOptions {
             receiver_resolution: precise(),
             test_identities: false,
             precise: precise(),
+            refresh_astro_cache: false,
         }
     }
 }
@@ -1028,7 +1033,8 @@ fn records_in(
             report.unsupported += 1;
             continue;
         }
-        if options.use_cache && !bypass(path) {
+        let refresh = options.refresh_astro_cache && effective_suffix(path) == ".astro";
+        if options.use_cache && !bypass(path) && !refresh {
             candidates.push(i);
         } else {
             work.push((i, path));

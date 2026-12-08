@@ -618,6 +618,15 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
             }
         }
     }
+    // An unchanged importer may resolve differently after a resolver input
+    // changed: the code corpus is re-extracted without the stored graph's
+    // context, while the existing graph and its semantic layer are still
+    // merged (Graphify 0.9.122, #5533).
+    let refresh_js = build::truthy(&detection["resolution_inputs_changed"]);
+    if refresh_js {
+        out.line("[graphicle extract] JS/TS resolution inputs changed; re-extracting all code.");
+        code = paths_for(&files, "code");
+    }
     if code_only {
         semantic.clear();
     } else if deep && incremental {
@@ -705,6 +714,9 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
     }
     let mut runtime = llm::Runtime::new(cfg);
     let mut incomplete = !ar(&detection["walk_errors"]).is_empty();
+    // The AST pass alone: a refresh whose pass was incomplete keeps the
+    // previous manifest, so the next run refreshes again (#5533).
+    let mut ast_incomplete = incomplete;
     let mut ast = empty();
     // The AST edges assembly left as compact records: they stay beside `ast`
     // (whose `edges` is then empty) and come before every other edge.
@@ -785,7 +797,11 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
             code.extend(barrel_importers);
         }
         let extracted = (!code.is_empty()).then(|| {
-            let (ns, es) = context(&existing, &target, &detection["unchanged_files"], &code);
+            let (ns, es) = if refresh_js {
+                (vec![], vec![])
+            } else {
+                context(&existing, &target, &detection["unchanged_files"], &code)
+            };
             extract::extract_assembled(
                 &code,
                 &extract::ExtractOptions {
@@ -794,6 +810,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                     max_workers: workers.map(|n| n as usize),
                     resolution_context_nodes: ns,
                     resolution_context_edges: es,
+                    refresh_astro_cache: refresh_js || force,
                     ..Default::default()
                 },
             )
@@ -807,6 +824,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 }
                 out.warn(format!("AST extraction failed: {e}"));
                 incomplete = true;
+                ast_incomplete = true;
             }
         }
     }
@@ -1133,6 +1151,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
         Ok(())
     };
     let no_changes = incremental
+        && !(refresh_js && ast_incomplete)
         && code.is_empty()
         && semantic.is_empty()
         && ar(&detection["deleted_files"]).is_empty()
@@ -1362,7 +1381,16 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
         target.to_string_lossy().as_bytes(),
     )
     .map_err(crate::Error::from)?;
-    if has_path {
+    // Retrying only a failed callee would not repair the edges of its
+    // unchanged callers: an incomplete refresh keeps the previous resolver
+    // snapshot, so the next run refreshes again, even for a deleted input.
+    let hold_manifest = refresh_js && (ast_incomplete || !failed.is_empty());
+    let resolution_inputs = strings(&detection["resolution_inputs"]);
+    if has_path && !hold_manifest {
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .insert("resolution_inputs".into(), json!(resolution_inputs));
         let stamped = manifest
             .as_object()
             .unwrap()
@@ -1387,6 +1415,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                         .into_iter()
                         .flatten()
                         .flat_map(|(_, v)| strings(v))
+                        .chain(resolution_inputs.iter().cloned())
                         .collect(),
                 ),
                 clear_semantic: Some(clear),
@@ -1398,7 +1427,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 ..Default::default()
             },
         )?;
-    } else {
+    } else if !has_path {
         let _ = fs::remove_file(manifest_path);
     }
     if !incomplete {

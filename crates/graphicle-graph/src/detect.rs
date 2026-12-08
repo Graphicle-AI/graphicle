@@ -17,7 +17,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -137,7 +137,10 @@ impl Detector {
                     };
                     if is_dir {
                         dirs.push(path);
-                    } else if !ty::contains("_SKIP_FILES", &entry.file_name().to_string_lossy())
+                    } else if (!ty::contains("_SKIP_FILES", &entry.file_name().to_string_lossy())
+                        // A skipped lock file that steers JS/TS resolution is
+                        // tracked outside the corpus (Graphify 0.9.122, #5533).
+                        || crate::watch::is_resolution_input(&path))
                         && !ty::is_installed_rule_file(&path)
                         && state.seen.insert(path.clone())
                     {
@@ -313,6 +316,7 @@ impl Detector {
             .map(|t| (t.as_str().into(), json!([])))
             .collect();
         let mut unclassified = vec![];
+        let mut resolution_inputs = BTreeSet::new();
         let mut total_words = 0usize;
         // The per-file checks (ignore rules, symlink targets, file type,
         // sensitive names, classification by extension or content) decide
@@ -324,6 +328,7 @@ impl Detector {
             Ignored(String),
             Sensitive(String),
             Unclassified(String),
+            ResolutionInput,
             Admit(FileType),
         }
         let memory_prefix = fsutil::path_string(&walk.memory);
@@ -357,6 +362,14 @@ impl Detector {
                     if is_sensitive(p) {
                         return Checked::Sensitive(path);
                     }
+                    // These lock files can move JS/TS edges without changing
+                    // source bytes: tracked for the manifest, outside the
+                    // corpus (Graphify 0.9.122, #5533).
+                    if ty::contains("_SKIP_FILES", &p.file_name().unwrap_or_default().to_string_lossy())
+                        && crate::watch::is_resolution_input(p)
+                    {
+                        return Checked::ResolutionInput;
+                    }
                     match classify_file(p) {
                         Some(kind) => Checked::Admit(kind),
                         None => Checked::Unclassified(path),
@@ -381,6 +394,10 @@ impl Detector {
                 }
                 Checked::Unclassified(path) => {
                     unclassified.push(path);
+                    continue;
+                }
+                Checked::ResolutionInput => {
+                    resolution_inputs.insert(path);
                     continue;
                 }
                 Checked::Admit(kind) => kind,
@@ -514,7 +531,7 @@ impl Detector {
         walk.noise.sort();
         let unclassified_warning = unclassified_warning(unclassified.len(), total_files);
         Ok(
-            json!({"files":files,"total_files":total_files,"total_words":total_words,"needs_graph":needs_graph,"warning":warning,"unclassified_warning":unclassified_warning,"skipped_sensitive":walk.sensitive,"unclassified":unclassified,"walk_errors":walk.walk_errors,"ignored":walk.ignored,"pruned_noise_dirs":walk.noise,"ignore_patterns":rules.patterns.len(),"scan_root":fsutil::path_string(&root)}),
+            json!({"files":files,"total_files":total_files,"total_words":total_words,"needs_graph":needs_graph,"warning":warning,"unclassified_warning":unclassified_warning,"skipped_sensitive":walk.sensitive,"unclassified":unclassified,"walk_errors":walk.walk_errors,"ignored":walk.ignored,"pruned_noise_dirs":walk.noise,"ignore_patterns":rules.patterns.len(),"scan_root":fsutil::path_string(&root),"resolution_inputs":resolution_inputs}),
         )
     }
     pub fn detect_incremental(

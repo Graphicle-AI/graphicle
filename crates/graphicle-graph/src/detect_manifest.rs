@@ -593,6 +593,46 @@ pub fn incremental_from_full(
     let mut unchanged = empty();
     let mut current_files = HashSet::new();
     let mut total = 0;
+    // Whether a file differs from its manifest row, judged by `kind`'s
+    // hash.
+    let file_changed = |p: &str, kind: &str| -> bool {
+        let stored = manifest.get(&paths::nfc(p)).unwrap_or(&Value::Null);
+        let current = mtime(Path::new(p)).unwrap_or(0.0);
+        // A language change invalidates even identical bytes and legacy
+        // rows (0.9.87, #2961).
+        let stored_lang = stored.get("language").filter(|v| !v.is_null()).cloned();
+        if !stored.is_null()
+            && crate::rcfile::cache_salt(p).map(Value::String) != stored_lang
+        {
+            true
+        } else if let Some(n) = numeric(stored) {
+            current != n
+        } else if stored.is_object() {
+            let stored = normalized_entry(stored).unwrap();
+            let hash_key = if kind == "semantic" {
+                "semantic_hash"
+            } else {
+                "ast_hash"
+            };
+            let hash = &stored[hash_key];
+            if !crate::cache_paths::truth(hash) {
+                true
+            } else {
+                let old = if stored["mtime"].is_object() {
+                    numeric(&stored["mtime"]["mtime"])
+                } else {
+                    numeric(&stored["mtime"])
+                };
+                if old != Some(current) || mtime_may_hide_a_rewrite(current, &stored) {
+                    json!(md5_file(Path::new(p))) != *hash
+                } else {
+                    false
+                }
+            }
+        } else {
+            true
+        }
+    };
     for (ftype, files) in files {
         for p in files
             .as_array()
@@ -601,42 +641,7 @@ pub fn incremental_from_full(
             .filter_map(Value::as_str)
         {
             current_files.insert(paths::nfc(p));
-            let stored = manifest.get(&paths::nfc(p)).unwrap_or(&Value::Null);
-            let current = mtime(Path::new(p)).unwrap_or(0.0);
-            // A language change invalidates even identical bytes and legacy
-            // rows (0.9.87, #2961).
-            let stored_lang = stored.get("language").filter(|v| !v.is_null()).cloned();
-            let changed = if !stored.is_null()
-                && crate::rcfile::cache_salt(p).map(Value::String) != stored_lang
-            {
-                true
-            } else if let Some(n) = numeric(stored) {
-                current != n
-            } else if stored.is_object() {
-                let stored = normalized_entry(stored).unwrap();
-                let hash_key = if kind == "semantic" {
-                    "semantic_hash"
-                } else {
-                    "ast_hash"
-                };
-                let hash = &stored[hash_key];
-                if !crate::cache_paths::truth(hash) {
-                    true
-                } else {
-                    let old = if stored["mtime"].is_object() {
-                        numeric(&stored["mtime"]["mtime"])
-                    } else {
-                        numeric(&stored["mtime"])
-                    };
-                    if old != Some(current) || mtime_may_hide_a_rewrite(current, &stored) {
-                        json!(md5_file(Path::new(p))) != *hash
-                    } else {
-                        false
-                    }
-                }
-            } else {
-                true
-            };
+            let changed = file_changed(p, kind);
             if changed {
                 new[ftype].as_array_mut().unwrap().push(json!(p));
                 total += 1;
@@ -645,6 +650,12 @@ pub fn incremental_from_full(
             }
         }
     }
+    // JS/TS resolution inputs kept out of the corpus (lock files): their
+    // rows are compared by content and they are not files that left the
+    // scan (Graphify 0.9.122, #5533).
+    let resolution_inputs = strings_of(&full["resolution_inputs"]);
+    let lockfile_changed = resolution_inputs.iter().any(|p| file_changed(p, "ast"));
+    current_files.extend(resolution_inputs.iter().map(|p| paths::nfc(p)));
     let root = root.map(|r| fsutil::resolve_missing(r).unwrap_or_else(|_| r.to_path_buf()));
     let in_root = |p: &str| {
         root.as_ref().is_none_or(|r| {
@@ -669,8 +680,38 @@ pub fn incremental_from_full(
     object.insert("unchanged_files".into(), unchanged);
     object.insert("new_total".into(), json!(total));
     object.insert("deleted_files".into(), json!(deleted));
+    // A resolver input that changed, appeared or left re-resolves every
+    // JS/TS importer (Graphify 0.9.122, #5533).
+    let input_moved = new
+        .as_object()
+        .into_iter()
+        .flat_map(|buckets| buckets.values())
+        .flat_map(strings_of)
+        .chain(deleted.iter().cloned())
+        .chain(excluded.iter().cloned())
+        .any(|p| crate::watch::is_resolution_input(Path::new(&p)));
+    let object = full.as_object_mut().unwrap();
+    object.insert("incremental".into(), json!(true));
+    object.insert("new_files".into(), new);
+    object.insert("unchanged_files".into(), unchanged);
+    object.insert("new_total".into(), json!(total));
+    object.insert("deleted_files".into(), json!(deleted));
     object.insert("excluded_files".into(), json!(excluded));
+    object.insert(
+        "resolution_inputs_changed".into(),
+        json!(lockfile_changed || input_moved),
+    );
     Ok(full)
+}
+
+fn strings_of(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
 #[cfg(test)]
