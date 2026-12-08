@@ -237,18 +237,43 @@ fn pairs<'a, K: SeenKey<'a>, E: Rec>(edges: &'a [E], calls_only: bool) -> Seen<K
     seen
 }
 fn inherited_field(fields: &Fields, bases: &Index, owner: &str, field: &str) -> Option<String> {
+    inherited_field_at(fields, bases, owner, field).map(|(ty, _)| ty)
+}
+/// [`inherited_field`] with the class that declares the field, the context
+/// its type name is read in (Graphify 0.9.110, #5185).
+fn inherited_field_at(
+    fields: &Fields,
+    bases: &Index,
+    owner: &str,
+    field: &str,
+) -> Option<(String, String)> {
     let mut q = VecDeque::from([owner.to_string()]);
     let mut seen = BTreeSet::new();
     while let Some(c) = q.pop_front() {
         if c.is_empty() || !seen.insert(c.clone()) {
             continue;
         }
-        if let Some(t) = fields.get(&c).and_then(|t| t.get(field)) {
-            return Some(t.clone());
+        if let Some(t) = fields.get(&c).and_then(|t| t.get(field)).filter(|t| !t.is_empty()) {
+            return Some((t.clone(), c));
         }
         q.extend(bases.get(&c).into_iter().flatten().cloned());
     }
     None
+}
+/// A table that names its type's path (Graphify 0.9.110, #5185) binds only
+/// to a class of that path and namespace: same-named nested types under
+/// different owners stay apart.
+fn same_type_path(entry: &Value, candidates: &mut Vec<&Value>) {
+    let path = &entry["type_path"];
+    if !truthy(path) {
+        return;
+    }
+    let namespace = entry.get("namespace").cloned().unwrap_or_else(|| json!(""));
+    candidates.retain(|n| {
+        let md = &n["metadata"];
+        md.get("type_path") == Some(path)
+            && md.get("namespace").cloned().unwrap_or_else(|| json!("")) == namespace
+    });
 }
 /// `_bind_member_field_tables`: each per-file table (keyed by class label
 /// and source file, so it survives every id remap) bound to the one class
@@ -281,6 +306,7 @@ pub fn bind_field_table_values<P: PerFile>(
             .get(s(entry, "class_label"))
             .cloned()
             .unwrap_or_default();
+        same_type_path(entry, &mut candidates);
         if candidates.len() > 1 {
             let exact = candidates
                 .iter()
@@ -331,6 +357,7 @@ pub fn bind_field_tables<P: PerFile>(per: &[P], nodes: &[Value], lang: &str) -> 
             .get(s(entry, "class_label"))
             .cloned()
             .unwrap_or_default();
+        same_type_path(entry, &mut candidates);
         if candidates.len() > 1 {
             let exact = candidates
                 .iter()
@@ -437,9 +464,9 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
             }
         }
     }
-    if lang == "swift" && tables.is_empty()
-        || lang == "typescript" && tables.is_empty() && ts_fields.is_empty()
-    {
+    // Swift runs without any receiver table too: a type-qualified call
+    // (`Outer.Builder.make()`) needs none (Graphify 0.9.110, #5185).
+    if lang == "typescript" && tables.is_empty() && ts_fields.is_empty() {
         return None;
     }
     // The nodes as they were on entry, by id (the last of equal ids).
@@ -453,11 +480,15 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
         .map(|e| rs(e, "target"))
         .collect::<FxHashSet<_>>();
     let mut defs: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    let mut swift_top: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for n in nodes {
         // Only the JS/TS interop family declares a type a TS receiver can
         // hold (SFC script blocks included).
         let declared = if lang == "typescript" {
             family(s(n, "source_file")) == Some("jsts")
+        } else if lang == "swift" {
+            // Only Swift declares a type a Swift receiver holds (0.9.110).
+            s(n, "source_file").to_lowercase().ends_with(".swift")
         } else {
             !s(n, "source_file").is_empty()
         };
@@ -469,9 +500,94 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
             defs.entry(key(s(n, "label"), lang))
                 .or_default()
                 .push(s(n, "id"));
+            if lang == "swift" {
+                let path = n["metadata"]
+                    .get("type_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or(s(n, "label"));
+                if !path.contains('.') {
+                    swift_top
+                        .entry(key(s(n, "label"), lang))
+                        .or_default()
+                        .push(s(n, "id"));
+                }
+            }
         }
     }
     drop(contained);
+    // Swift lexical scope (Graphify 0.9.110, #5185): each type's and method's
+    // enclosing type, and the types nested in each type by folded label.
+    let mut swift_parents: FxHashMap<&str, &str> = FxHashMap::default();
+    let mut swift_nested: BTreeMap<(&str, String), BTreeSet<&str>> = BTreeMap::new();
+    if lang == "swift" {
+        let type_ids: FxHashSet<&str> = defs.values().flatten().copied().collect();
+        for e in edges {
+            let (parent, child) = (at(e, "source"), at(e, "target"));
+            let (Some(parent), Some(child)) = (parent.as_str(), child.as_str()) else {
+                continue;
+            };
+            if !type_ids.contains(parent) {
+                continue;
+            }
+            match rs(e, "relation") {
+                "contains" if type_ids.contains(child) => {
+                    swift_parents.insert(child, parent);
+                    let label = snapshot.get(child).map_or("", |n| s(n, "label"));
+                    swift_nested
+                        .entry((parent, key(label, lang)))
+                        .or_default()
+                        .insert(child);
+                }
+                "method" => {
+                    swift_parents.insert(child, parent);
+                }
+                _ => {}
+            }
+        }
+    }
+    // `scoped_type_definitions`: a dotted name walks the nested types of its
+    // head; a simple one is looked up in the caller's enclosing types,
+    // innermost first, then among top-level types.
+    fn scoped<'n>(
+        name: &str,
+        caller: &str,
+        parents: &FxHashMap<&'n str, &'n str>,
+        nested: &BTreeMap<(&'n str, String), BTreeSet<&'n str>>,
+        snapshot: &FxHashMap<&str, &Value>,
+        top: &BTreeMap<String, Vec<&'n str>>,
+    ) -> Vec<&'n str> {
+        if let Some((first, rest)) = name.split_once('.') {
+            let mut found = scoped(first, caller, parents, nested, snapshot, top);
+            for segment in rest.split('.') {
+                if found.len() != 1 {
+                    return vec![];
+                }
+                found = nested
+                    .get(&(found[0], key(segment, "swift")))
+                    .map(|set| set.iter().copied().collect())
+                    .unwrap_or_default();
+            }
+            return found;
+        }
+        let mut scope = parents.get(caller).copied();
+        let mut seen = BTreeSet::new();
+        while let Some(current) = scope {
+            if !seen.insert(current) {
+                break;
+            }
+            if let Some(hit) = nested.get(&(current, key(name, "swift"))).filter(|h| !h.is_empty())
+            {
+                return hit.iter().copied().collect();
+            }
+            if key(snapshot.get(current).map_or("", |n| s(n, "label")), "swift")
+                == key(name, "swift")
+            {
+                return vec![current];
+            }
+            scope = parents.get(current).copied();
+        }
+        top.get(&key(name, "swift")).cloned().unwrap_or_default()
+    }
     let mut methods: BTreeMap<(&str, String), &str> = BTreeMap::new();
     let mut enclosing: BTreeMap<&str, &str> = BTreeMap::new();
     // TS: the class of each method (the last `method` edge names it).
@@ -726,6 +842,9 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
         if matches!(lang, "cpp" | "objc") && rs(raw, "lang") != lang {
             continue;
         }
+        if lang == "swift" && !rs(raw, "source_file").to_lowercase().ends_with(".swift") {
+            continue;
+        }
         let (receiver, callee, caller, file) = (
             rs(raw, "receiver"),
             rs(raw, "callee"),
@@ -824,6 +943,9 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
         if matches!(lang, "swift" | "typescript") && is_language_builtin(&ty) {
             continue;
         }
+        let swift_found = (lang == "swift" && direct.is_none() && !ty.is_empty()).then(|| {
+            scoped(&ty, caller, &swift_parents, &swift_nested, &snapshot, &swift_top)
+        });
         if direct.is_none() {
             if ty.is_empty() {
                 continue;
@@ -860,12 +982,17 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                     continue;
                 }
                 direct = Some(*visible[0]);
+            } else if let Some(found) = &swift_found {
+                direct = (found.len() == 1).then(|| found[0]);
             } else {
                 direct = type_lookup(&ty);
             }
         }
         let Some(owner) = direct else {
-            let absent = defs.get(&key(&ty, lang)).is_none_or(Vec::is_empty);
+            let absent = match &swift_found {
+                Some(found) => found.is_empty(),
+                None => defs.get(&key(&ty, lang)).is_none_or(Vec::is_empty),
+            };
             // A builtin ObjC type (NSString, ...) is not what another repo
             // declares (#3152).
             if absent
@@ -1506,11 +1633,47 @@ const CSHARP_WELL_KNOWN_TYPES: [&str; 19] = [
 /// Member names a BCL type owns: never bound through an out-of-corpus
 /// receiver, whose instance members cannot be enumerated (#4828).
 const CSHARP_BCL_MEMBER_NAMES: [&str; 41] = [
-    "Add", "Any", "Cast", "Clear", "Compare", "CompareTo", "Concat", "Contains", "CopyTo",
-    "Count", "Dispose", "Equals", "First", "ForEach", "Format", "GetEnumerator", "GetHashCode",
-    "GetType", "GetValue", "IndexOf", "Insert", "Join", "Keys", "Last", "Length", "Parse",
-    "Remove", "Replace", "Select", "Split", "Substring", "ToArray", "ToDictionary", "ToLower",
-    "ToList", "ToString", "ToUpper", "Trim", "TryParse", "Values", "Where",
+    "Add",
+    "Any",
+    "Cast",
+    "Clear",
+    "Compare",
+    "CompareTo",
+    "Concat",
+    "Contains",
+    "CopyTo",
+    "Count",
+    "Dispose",
+    "Equals",
+    "First",
+    "ForEach",
+    "Format",
+    "GetEnumerator",
+    "GetHashCode",
+    "GetType",
+    "GetValue",
+    "IndexOf",
+    "Insert",
+    "Join",
+    "Keys",
+    "Last",
+    "Length",
+    "Parse",
+    "Remove",
+    "Replace",
+    "Select",
+    "Split",
+    "Substring",
+    "ToArray",
+    "ToDictionary",
+    "ToLower",
+    "ToList",
+    "ToString",
+    "ToUpper",
+    "Trim",
+    "TryParse",
+    "Values",
+    "Where",
 ];
 /// A C# keyword type and its System type are one type (Graphify 0.9.108,
 /// #5174).
@@ -1666,7 +1829,10 @@ pub fn csharp_extension_calls<P: PerFile, E: Rec>(per: &[P], nodes: &[Value], ed
         {
             continue;
         }
-        supers.entry(rs(e, "source")).or_default().insert(rs(e, "target"));
+        supers
+            .entry(rs(e, "source"))
+            .or_default()
+            .insert(rs(e, "target"));
     }
     let closure = |nid: &str| -> (BTreeSet<String>, bool) {
         let mut out = BTreeSet::new();
@@ -1733,7 +1899,10 @@ pub fn csharp_extension_calls<P: PerFile, E: Rec>(per: &[P], nodes: &[Value], ed
         }
         let (caller, callee, receiver) =
             (rs(rc, "caller_nid"), rs(rc, "callee"), rs(rc, "receiver"));
-        let Some(argc) = at(rc, "arity").as_i64().filter(|_| at(rc, "arity").is_i64()) else {
+        let Some(argc) = at(rc, "arity")
+            .as_i64()
+            .filter(|_| at(rc, "arity").is_i64())
+        else {
             continue;
         };
         if caller.is_empty() || callee.is_empty() || receiver == "base" {
@@ -1868,7 +2037,7 @@ pub fn csharp_extension_calls<P: PerFile, E: Rec>(per: &[P], nodes: &[Value], ed
         };
         let fits = applicable
             .into_iter()
-            .filter(|d| d.low <= argc && (argc <= d.arity - 1 || d.variadic))
+            .filter(|d| d.low <= argc && (argc < d.arity || d.variadic))
             .collect::<Vec<_>>();
         let [fit] = fits.as_slice() else {
             continue;
@@ -1895,7 +2064,11 @@ struct JavaTables<'a> {
     method_on: &'a MethodOn<'a>,
     returned: &'a dyn Fn(&str) -> Option<String>,
     type_named: &'a dyn Fn(&str, &str) -> Option<String>,
-    static_field: &'a dyn Fn(&str, &str) -> Option<String>,
+    /// A static field's declared type and the class declaring it.
+    static_field: &'a dyn Fn(&str, &str) -> Option<(String, String)>,
+    /// An instance field's declared type and the class declaring it, from
+    /// the caller's class up its supertypes (Graphify 0.9.110, #5185).
+    field_type: &'a dyn Fn(&str, &str) -> Option<(String, String)>,
 }
 impl JavaTables<'_> {
     /// `_chain_type`: `["type", T]`, `["this"]`, `["super"]` or
@@ -1905,6 +2078,12 @@ impl JavaTables<'_> {
         let items = chain.as_array().filter(|_| depth <= 16)?;
         match items.first()?.as_str()? {
             "type" => (self.type_named)(items.get(1)?.as_str()?, caller),
+            // A field, typed in the class that declares it.
+            "field_type" => {
+                let owner = self.enclosing.get(caller).map(String::as_str).unwrap_or("");
+                let (ty, class) = (self.field_type)(owner, items.get(1)?.as_str()?)?;
+                (self.type_named)(&ty, &class)
+            }
             "this" => self.enclosing.get(caller).cloned(),
             "super" => {
                 (self.jvm_bases)(self.enclosing.get(caller).map(String::as_str).unwrap_or(""))
@@ -1932,8 +2111,8 @@ impl JavaTables<'_> {
             "field" => {
                 let owner = self.chain_type(items.get(2)?, caller, depth + 1)?;
                 let name = items.get(1).map(string).unwrap_or_default();
-                let declared = (self.static_field)(&owner, &name).filter(|d| !d.is_empty())?;
-                (self.type_named)(&declared, &owner)
+                let (declared, class) = (self.static_field)(&owner, &name)?;
+                (self.type_named)(&declared, &class)
             }
             _ => None,
         }
@@ -2159,15 +2338,148 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             }
             one(&hits, argc)
         };
-    // A name declared more than once (a nested `Builder` in many classes) is
-    // the one in the file that names it, or none.
-    let type_named = |name: &str, near: &str| -> Option<String> {
-        let mut defs = type_defs.get(&java_key(name)).cloned().unwrap_or_default();
-        if defs.len() > 1 {
-            let here = node_by_id.get(near).map(|n| s(n, "source_file"));
-            defs.retain(|nid| node_by_id.get(nid.as_str()).map(|n| s(n, "source_file")) == here);
+    // Each Java type by its qualified name, package then path
+    // (`com.acme.Outer.Builder`, Graphify 0.9.110, #5185).
+    let mut qualified_types: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for n in nodes_ro {
+        let identity = &n["_java_type"];
+        if !identity.is_object() || !contained.contains(s(n, "id")) {
+            continue;
         }
-        (defs.len() == 1).then(|| defs.remove(0))
+        let qualified = [&identity["package"], &identity["path"]]
+            .into_iter()
+            .filter(|part| truthy(part))
+            .map(string)
+            .collect::<Vec<_>>()
+            .join(".");
+        qualified_types
+            .entry(qualified)
+            .or_default()
+            .push(s(n, "id").into());
+    }
+    let java_type = |nid: &str| -> Value {
+        node_by_id
+            .get(nid)
+            .map(|n| n["_java_type"].clone())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}))
+    };
+    // `member_types`: the types called `member` nested in `scope`, or in the
+    // nearest supertypes declaring one.
+    let member_types = |scope: &str, member: &str| -> BTreeSet<String> {
+        let mut hits = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut frontier = vec![scope.to_string()];
+        while let Some(nid) = frontier.pop() {
+            if !seen.insert(nid.clone()) {
+                continue;
+            }
+            let identity = java_type(&nid);
+            if identity.as_object().is_none_or(|o| o.is_empty()) {
+                continue;
+            }
+            let qualified = [&identity["package"], &identity["path"], &json!(member)]
+                .into_iter()
+                .filter(|part| truthy(part))
+                .map(string)
+                .collect::<Vec<_>>()
+                .join(".");
+            match qualified_types.get(&qualified).filter(|d| !d.is_empty()) {
+                Some(declared) => hits.extend(declared.iter().cloned()),
+                None => frontier.extend(supertypes.get(&nid).into_iter().flatten().cloned()),
+            }
+        }
+        hits
+    };
+    let unique = |defs: &BTreeSet<String>| -> Option<String> {
+        (defs.len() == 1).then(|| defs.iter().next().unwrap().clone())
+    };
+    let nested_type = |defs: &BTreeSet<String>, suffix: &str| -> Option<String> {
+        let mut target = unique(defs);
+        for member in suffix.split('.').filter(|_| !suffix.is_empty()) {
+            target = unique(&member_types(&target?, member));
+        }
+        target
+    };
+    let lookup = |qualified: &str| -> BTreeSet<String> {
+        qualified_types
+            .get(qualified)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect()
+    };
+    // `_type_named`: a type name read where `near` (a method or type) sits:
+    // the enclosing types' own and inherited nested types, innermost first,
+    // then the explicit imports, the file's package and the fully qualified
+    // name, then the wildcard imports; a corpus-unique simple name only when
+    // the file imports nothing.
+    let type_named = |name: &str, near: &str| -> Option<String> {
+        let name = java_key(name);
+        let owner = enclosing.get(near).map_or(near, String::as_str);
+        let context = java_type(owner);
+        let package = context["package"].as_str().unwrap_or("").to_string();
+        let join = |a: &str, b: &str| match (a.is_empty(), b.is_empty()) {
+            (true, _) => b.to_string(),
+            (_, true) => a.to_string(),
+            _ => format!("{a}.{b}"),
+        };
+        let (first, rest) = name.split_once('.').unwrap_or((name.as_str(), ""));
+        let dot = name.contains('.');
+        let mut path = context["path"].as_str().unwrap_or("").to_string();
+        while !path.is_empty() {
+            let scopes = lookup(&join(&package, &path));
+            if path.rsplit('.').next() == Some(first) {
+                return nested_type(&scopes, rest);
+            }
+            let members: BTreeSet<String> = scopes
+                .iter()
+                .flat_map(|scope| member_types(scope, first))
+                .collect();
+            if !members.is_empty() {
+                return nested_type(&members, rest);
+            }
+            path = path.rsplit_once('.').map_or(String::new(), |(head, _)| head.to_string());
+        }
+        let imports: Vec<String> = context["imports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(string)
+            .collect();
+        let explicit: Vec<&String> = imports
+            .iter()
+            .filter(|i| !i.ends_with(".*") && i.rsplit('.').next() == Some(first))
+            .collect();
+        if !explicit.is_empty() {
+            let hits = explicit.iter().flat_map(|i| lookup(i.as_str())).collect();
+            return nested_type(&hits, rest);
+        }
+        let mut forms = vec![join(&package, &name)];
+        if !forms.contains(&name) {
+            forms.push(name.clone());
+        }
+        for qualified in forms {
+            let parts: Vec<&str> = qualified.split('.').collect();
+            for length in 1..=parts.len() {
+                let hits = lookup(&parts[..length].join("."));
+                if !hits.is_empty() {
+                    return nested_type(&hits, &parts[length..].join("."));
+                }
+            }
+        }
+        let wildcard: BTreeSet<String> = imports
+            .iter()
+            .filter(|i| i.ends_with(".*"))
+            .flat_map(|i| lookup(&format!("{}{first}", &i[..i.len() - 1])))
+            .collect();
+        if !wildcard.is_empty() {
+            return nested_type(&wildcard, rest);
+        }
+        if dot || !imports.is_empty() {
+            return None;
+        }
+        unique(&type_defs.get(&name).into_iter().flatten().cloned().collect())
     };
     let returned = |method: &str| {
         node_by_id
@@ -2176,8 +2488,11 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             .filter(|r| truthy(r))
             .map(string)
     };
-    let static_field =
-        |owner: &str, field: &str| inherited_field(&static_fields, &inherits_bases, owner, field);
+    let static_field = |owner: &str, field: &str| {
+        inherited_field_at(&static_fields, &inherits_bases, owner, field)
+    };
+    let field_type =
+        |owner: &str, field: &str| inherited_field_at(&class_fields, &supertypes, owner, field);
     let tables = JavaTables {
         enclosing: &enclosing,
         jvm_bases: &jvm_bases,
@@ -2185,6 +2500,7 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
         returned: &returned,
         type_named: &type_named,
         static_field: &static_field,
+        field_type: &field_type,
     };
     let mut parked = Vec::new();
     let mut added = vec![];
@@ -2261,11 +2577,23 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
         } else {
             let owner = enclosing.get(caller).map(String::as_str).unwrap_or("");
             let mut ty = rs(raw, "receiver_type").to_string();
-            if ty.is_empty() && raw.rec_get("receiver_unbound").is_some_and(truthy) {
+            // The type name is read in the context of the class declaring the
+            // field it came from (Graphify 0.9.110, #5185).
+            let mut context = caller.to_string();
+            let field = rs(raw, "receiver_field");
+            if !field.is_empty() {
+                let Some((declared, class)) = field_type(owner, field) else {
+                    continue;
+                };
+                (ty, context) = (declared, class);
+            }
+            if ty.is_empty()
+                && raw.rec_get("receiver_unbound").is_some_and(truthy)
+                && let Some((declared, class)) = field_type(owner, receiver)
+            {
                 // A field the caller's file could not bind, typed through the
                 // class's supertypes in other files.
-                ty = inherited_field(&class_fields, &supertypes, owner, receiver)
-                    .unwrap_or_default();
+                (ty, context) = (declared, class);
             }
             if ty.is_empty() && upper(receiver) {
                 ty = receiver.into();
@@ -2273,24 +2601,26 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             }
             if ty.is_empty()
                 && let Some(field) = receiver.strip_prefix("this.")
+                && let Some((declared, class)) =
+                    inherited_field_at(&class_fields, &inherits_bases, owner, field)
             {
-                ty = inherited_field(&class_fields, &inherits_bases, owner, field)
-                    .unwrap_or_default();
+                (ty, context) = (declared, class);
             }
             if ty.is_empty() {
                 continue;
             }
-            let defs = type_defs.get(&java_key(&ty)).cloned().unwrap_or_default();
-            if defs.is_empty() {
+            let found = type_named(&ty, &context);
+            let simple = ty.rsplit('.').next().unwrap_or(&ty);
+            if found.is_none() && type_defs.get(&java_key(simple)).is_none_or(Vec::is_empty) {
                 // Declared nowhere in this corpus: park it for a merged graph
                 // (#3152). An ambiguous name stays dropped.
                 parked.push((caller.to_string(), callee.to_string(), ty, raw));
                 continue;
             }
-            if defs.len() != 1 {
+            let Some(found) = found else {
                 continue;
-            }
-            defs[0].clone()
+            };
+            found
         };
         let Some(method) = method_on_type_or_bases(
             &type_nid,
@@ -3531,8 +3861,8 @@ pub fn jvm_references<P: PerFile>(
     }
     edges.extend(added);
 }
-pub fn kotlin_imports<P: PerFile>(per: &[P], edges: &mut [Value]) {
-    let mut symbols: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+pub fn kotlin_imports<P: PerFile>(per: &[P], nodes: &[Value], edges: &mut [Value]) {
+    let mut symbols: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     for r in per {
         let pkg = r
             .key("kotlin_package")
@@ -3551,8 +3881,29 @@ pub fn kotlin_imports<P: PerFile>(per: &[P], edges: &mut [Value]) {
                 symbols
                     .entry((pkg.into(), label.trim_matches(['(', ')']).into()))
                     .or_default()
-                    .push(rs(n, "id").into());
+                    .insert(rs(n, "id").into());
             }
+        }
+    }
+    // A Kotlin declaration carries its package and nested type path
+    // (Graphify 0.9.110, #5185), so `import p.Outer.Inner` names it.
+    for n in nodes {
+        let label = s(n, "label");
+        let package = s(&n["metadata"], "namespace");
+        if [".kt", ".kts"].iter().any(|suf| s(n, "source_file").ends_with(suf))
+            && !package.is_empty()
+            && !label.is_empty()
+            && !label.starts_with('.')
+            && s(n, "type") != "namespace"
+        {
+            let key = n["metadata"]
+                .get("type_path")
+                .and_then(Value::as_str)
+                .map_or_else(|| label.trim_matches(['(', ')']).to_string(), str::to_string);
+            symbols
+                .entry((package.into(), key))
+                .or_default()
+                .insert(s(n, "id").into());
         }
     }
     for e in edges {
@@ -3561,11 +3912,14 @@ pub fn kotlin_imports<P: PerFile>(per: &[P], edges: &mut [Value]) {
                 .iter()
                 .any(|suf| s(e, "source_file").ends_with(suf))
             && let Some((pkg, name)) = s(&e["metadata"], "target_fqn").rsplit_once('.')
+            && !pkg.is_empty()
+            && !name.is_empty()
             && let Some(c) = symbols
                 .get(&(pkg.into(), name.into()))
                 .filter(|c| c.len() == 1)
+            && let Some(id) = c.iter().next()
         {
-            e["target"] = json!(c[0]);
+            e["target"] = json!(id);
         }
     }
 }
@@ -3741,6 +4095,33 @@ pub fn kotlin_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
             .or_default()
             .push(rs(e, "target").into());
     }
+    // A Kotlin file's explicit imports (aliases included) name exactly the
+    // types its receivers mean (Graphify 0.9.110, #5185).
+    let type_ids: FxHashSet<&str> = types.values().flatten().map(String::as_str).collect();
+    let mut imported: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
+    for e in edges_ro.iter().filter(|e| rs(*e, "relation") == "imports") {
+        let file = rs(e, "source_file");
+        if !(file.ends_with(".kt") || file.ends_with(".kts")) {
+            continue;
+        }
+        let meta = at(e, "metadata");
+        let Some(fqn) = meta["target_fqn"]
+            .as_str()
+            .filter(|f| !f.is_empty() && !f.ends_with(".*"))
+        else {
+            continue;
+        };
+        let local = match meta["alias"].as_str().filter(|a| !a.is_empty()) {
+            Some(alias) => alias,
+            None => fqn.rsplit('.').next().unwrap_or(fqn),
+        };
+        imported
+            .entry(file.to_string())
+            .or_default()
+            .entry(local.to_string())
+            .or_default()
+            .insert(rs(e, "target").to_string());
+    }
     let mut parked = Vec::new();
     let mut seen = pairs(edges_ro, false);
     let mut added = vec![];
@@ -3757,7 +4138,20 @@ pub fn kotlin_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
         {
             continue;
         }
-        let found = types.get(receiver).filter(|t| !t.is_empty());
+        let explicit: Option<Vec<String>> = imported
+            .get(rs(raw, "source_file"))
+            .and_then(|names| names.get(receiver))
+            .map(|targets| {
+                targets
+                    .iter()
+                    .filter(|t| type_ids.contains(t.as_str()))
+                    .cloned()
+                    .collect()
+            });
+        let found = match &explicit {
+            Some(listed) => Some(listed).filter(|t| !t.is_empty()),
+            None => types.get(receiver).filter(|t| !t.is_empty()),
+        };
         let Some(ts) = found.filter(|t| t.len() == 1) else {
             // Declared nowhere here: usually in a repo this build does not
             // contain, so park it for the merge (#3152, #3388); a builtin

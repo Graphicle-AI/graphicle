@@ -2311,6 +2311,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                 "_ts_public_twin",
                 "_py_property",
                 "_java_ret",
+                "_java_type",
                 "_ts_fields",
                 "_ts_static_fields",
                 "_py_fixture",
@@ -2331,11 +2332,21 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                 "python_opaque_bases",
                 "ruby_reopened",
                 "ruby_external_method_owners",
+                // Nested type identity (Graphify 0.9.110, #5185).
+                "type_path",
+                "namespace",
+                "scope_chain",
+                "is_nested_type",
+                "is_partial",
                 "language",
                 "kind",
                 "module",
                 "name",
                 "arity",
+                // C# overloads (#4584): which one a call's argument count fits.
+                "min_arity",
+                "variadic",
+                "signature",
             ] {
                 if let Some(v) = n["metadata"].get(k) {
                     meta[k] = v.clone();

@@ -1338,6 +1338,10 @@ impl<'a, 't> Engine<'a, 't> {
                             .as_deref()
                             .is_some_and(|s| ["self", "cls", "super"].contains(&s)))
                         || (self.is("java") && call.member)
+                        // A Swift member call off `self` names a method of
+                        // its receiver's type, never the caller's own
+                        // same-named one (Graphify 0.9.110, #5185).
+                        || (self.is("swift") && call.member && call.self_receiver.is_none())
                         || (self.is("lua") && call.member && !lua_self_qualified)
                         || (call.member && builtin && !php_builtin_self_call)
                         || call.scoped
@@ -1725,6 +1729,37 @@ impl<'a, 't> Engine<'a, 't> {
                                 raw["arity"] = json!(argc);
                             }
                             let receiver = call.receiver.as_deref().unwrap_or("");
+                            // The fields this class and its enclosing classes
+                            // declare, less the names a closure rebinds: a call
+                            // through one is typed in the declaring class
+                            // (Graphify 0.9.110, #5185).
+                            let owner = self
+                                .method_owner
+                                .get(caller)
+                                .cloned()
+                                .unwrap_or_else(|| caller.to_string());
+                            if !self.java_owner_fields.contains_key(&owner) {
+                                let names: BTreeSet<String> = self
+                                    .up_chain(&owner)
+                                    .iter()
+                                    .flat_map(|class| {
+                                        self.java_field_names.get(class).into_iter().flatten()
+                                    })
+                                    .cloned()
+                                    .collect();
+                                self.java_owner_fields.insert(owner.clone(), names);
+                            }
+                            let field_names: BTreeSet<String> = self.java_owner_fields[&owner]
+                                .iter()
+                                .filter(|name| !extra.contains(*name))
+                                .cloned()
+                                .collect();
+                            if !receiver.is_empty()
+                                && (call.this_field || field_names.contains(receiver))
+                            {
+                                raw["receiver_field"] =
+                                    json!(receiver.strip_prefix("this.").unwrap_or(receiver));
+                            }
                             if let Some(ty) = receivers.java.get(receiver).filter(|t| !t.is_empty())
                             {
                                 raw["receiver_type"] = json!(ty);
@@ -1744,7 +1779,14 @@ impl<'a, 't> Engine<'a, 't> {
                             if let Some(chain) = call
                                 .java_chain
                                 .as_ref()
-                                .and_then(|chain| java_type_chain_leaf(chain, &receivers.java))
+                                .and_then(|chain| {
+                                    java_type_chain_leaf(
+                                        chain,
+                                        &receivers.java,
+                                        self.java_bound.get(caller).unwrap_or(&BTreeSet::new()),
+                                        &field_names,
+                                    )
+                                })
                             {
                                 raw["java_receiver_chain"] = chain;
                             }
@@ -2239,7 +2281,13 @@ impl<'a, 't> Engine<'a, 't> {
                 }
             }
         }
+        // Java: each body's own bound names are its locals for the call walk
+        // (Graphify 0.9.110, #5185).
+        let mut java_locals: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
         if self.is("java") {
+            for (body, (method, _)) in &self.method_scopes {
+                java_locals.insert(*body, java_bound_names(*method, self.source));
+            }
             // Names a receiver can be without being an inherited field, per
             // caller: overloads share one node, so their names are pooled.
             let callers: BTreeMap<usize, String> = self
@@ -2247,11 +2295,11 @@ impl<'a, 't> Engine<'a, 't> {
                 .iter()
                 .map(|(caller, body)| (body.id(), caller.clone()))
                 .collect();
-            for (body, (method, class)) in &self.method_scopes {
+            for (body, (_, class)) in &self.method_scopes {
                 let Some(caller) = callers.get(body) else {
                     continue;
                 };
-                let mut names = java_bound_names(*method, self.source);
+                let mut names = java_locals.get(body).cloned().unwrap_or_default();
                 for ancestor in self.up_chain(class) {
                     names.extend(
                         self.java_field_names
@@ -2336,11 +2384,12 @@ impl<'a, 't> Engine<'a, 't> {
                 table.ruby = engine_ruby::local_class_bindings(body, self.source);
                 table.ruby_locals = engine_ruby::local_names(body, self.source);
             }
-            let extra = self
+            let mut extra = self
                 .closure_locals
                 .get(&body.id())
                 .cloned()
                 .unwrap_or_default();
+            extra.extend(java_locals.get(&body.id()).into_iter().flatten().cloned());
             self.walk_calls(body, &caller, &table, &extra);
         }
         for (caller, n) in self.initializers.clone() {
@@ -2416,7 +2465,14 @@ impl<'a, 't> Engine<'a, 't> {
                 && let Some(n) = self.nodes.iter().find(|n| n["id"] == class)
                 && n["label"].as_str().is_some_and(|l| !l.is_empty())
             {
-                fields.push(json!({"lang":lang,"class_label":n["label"],"source_file":n["source_file"],"fields":table}));
+                // The type's path and namespace tell same-named nested types
+                // apart (Graphify 0.9.110, #5185).
+                let namespace = n["metadata"]
+                    .get("namespace")
+                    .cloned()
+                    .unwrap_or_else(|| json!(""));
+                fields.push(json!({"lang":lang,"class_label":n["label"],"source_file":n["source_file"],"fields":table,
+                    "type_path":self.type_paths.get(class),"namespace":namespace}));
             }
         }
         for n in &mut self.nodes {
@@ -2505,6 +2561,25 @@ impl<'a, 't> Engine<'a, 't> {
                 .trim();
             if !name.is_empty() {
                 out["kotlin_package"] = json!(name);
+                // Each callable carries its package, so an import resolves to
+                // the declaration it names (Graphify 0.9.110, #5185).
+                if let Some(nodes) = out["nodes"].as_array_mut() {
+                    for n in nodes {
+                        if self.callable.contains(n["id"].as_str().unwrap_or("")) {
+                            let mut merged =
+                                n["metadata"].as_object().cloned().unwrap_or_default();
+                            merged.insert("namespace".into(), json!(name));
+                            n["metadata"] = Value::Object(crate::security::sanitize_metadata(
+                                Some(&Value::Object(merged)),
+                            ));
+                        }
+                    }
+                }
+                if let Some(tables) = out["member_field_tables"].as_array_mut() {
+                    for entry in tables {
+                        entry["namespace"] = json!(name);
+                    }
+                }
             }
         }
         if !self.swift_extensions.is_empty() {

@@ -46,51 +46,25 @@ impl<'a, 't> Engine<'a, 't> {
             self.namespace.join(".").as_str(),
             name_for_id.as_str(),
         ]);
+        // A nested type is qualified by its enclosing type in every language
+        // but Ruby, whose label already carries the scope (Python 0.9.81,
+        // #4228; all languages Graphify 0.9.110, #5185).
+        if !self.is("ruby")
+            && let Some(parent) = parent
+        {
+            id = make_id([parent, name_for_id.as_str()]);
+        }
         if self.is("c_sharp") {
             // `Pair` / `_Pair` in one file share an id otherwise (#4415).
             id = python_underscore_salted_nid(&id, &name, &self.csharp_type_groups);
         }
-        // Python nested classes are qualified by their class (0.9.81, #4228);
-        // a module-level class colliding with a function or class is salted
+        // A module-level class colliding with a function or class is salted
         // apart (`Session` / `session()`, `Foo` / `FOO`, 0.9.92, #2810).
-        if self.is("python")
-            && let Some(parent) = parent
-        {
-            id = make_id([parent, name.as_str()]);
-        } else if self.is("python") {
+        if self.is("python") && parent.is_none() {
             id = python_underscore_salted_nid(&id, &name, &self.underscore);
         }
         let mut meta = json!({});
         if self.is("c_sharp") {
-            // The type's path within its namespace, enclosing types first with
-            // their arities; None when an enclosing path is unknown or two
-            // declarations of this id disagree (0.9.87, #4363).
-            let mut type_path = match parent {
-                Some(parent) => self
-                    .csharp_type_paths
-                    .get(parent)
-                    .cloned()
-                    .flatten()
-                    .map(|outer| format!("{outer}.{name_for_id}")),
-                None => Some(name_for_id.clone()),
-            };
-            match self.csharp_type_paths.get(&id) {
-                None => {
-                    self.csharp_type_paths.insert(id.clone(), type_path.clone());
-                }
-                Some(previous) if *previous != type_path => {
-                    self.csharp_type_paths.insert(id.clone(), None);
-                    type_path = None;
-                    for node in &mut self.nodes {
-                        if node["id"] == id.as_str()
-                            && let Some(m) = node["metadata"].as_object_mut()
-                        {
-                            m.remove("type_path");
-                        }
-                    }
-                }
-                Some(_) => {}
-            }
             if parent.is_some() {
                 meta["is_nested_type"] = json!(true);
             }
@@ -106,9 +80,6 @@ impl<'a, 't> Engine<'a, 't> {
                     .any(|c| c.kind_name() == "modifier" && self.text(*c) == "partial")
             {
                 meta["is_partial"] = json!(true);
-                if let Some(path) = type_path {
-                    meta["type_path"] = json!(path);
-                }
             }
         }
         if self.is("python")
@@ -140,6 +111,29 @@ impl<'a, 't> Engine<'a, 't> {
         // A class whose id is the file's gets its own (Graphify 0.9.98, #4854).
         let id = self.decl_id(&id, &name, "type");
         self.add_node(&id, &name, line, None, meta.clone());
+        // Every type records its path within its namespace or package,
+        // enclosing types first; a Java type also its package and imports,
+        // the context its type names resolve in (Graphify 0.9.110, #5185).
+        let type_path = match parent.and_then(|p| self.type_paths.get(p)) {
+            Some(outer) if !outer.is_empty() && !self.is("ruby") => {
+                format!("{outer}.{name_for_id}")
+            }
+            _ => name_for_id.clone(),
+        };
+        self.type_paths.insert(id.clone(), type_path.clone());
+        let java = self.is("java").then(|| {
+            json!({"path": type_path, "package": self.java_package, "imports": self.java_imports})
+        });
+        if let Some(node) = self.nodes.iter_mut().find(|v| v["id"] == id.as_str()) {
+            let mut merged = node["metadata"].as_object().cloned().unwrap_or_default();
+            merged.insert("type_path".into(), json!(type_path));
+            node["metadata"] = Value::Object(crate::security::sanitize_metadata(Some(
+                &Value::Object(merged),
+            )));
+            if let Some(java) = java {
+                node["_java_type"] = java;
+            }
+        }
         if self.is("cpp") {
             let qualified = cpp_qualified_name(n, &name, self.source);
             self.note_cpp_qualified(&id, qualified);
@@ -935,10 +929,11 @@ impl<'a, 't> Engine<'a, 't> {
             if self.is("swift") {
                 let mut refs = vec![];
                 swift_collect_type_refs(ty, self.source, false, &mut refs);
-                if let (Some(name), Some((kind, _))) = (
-                    p.child_by_field_name("name"),
-                    refs.into_iter().find(|(_, r)| r == "type"),
-                ) {
+                // The dotted declared type first (`Outer.Builder`, Graphify
+                // 0.9.110, #5185), else the first type it references.
+                let declared = swift_receiver_type_name(ty, self.source)
+                    .or_else(|| refs.into_iter().find(|(_, r)| r == "type").map(|(k, _)| k));
+                if let (Some(name), Some(kind)) = (p.child_by_field_name("name"), declared) {
                     self.type_table.insert(self.text(name), kind);
                 }
             }
@@ -1428,10 +1423,11 @@ impl<'a, 't> Engine<'a, 't> {
             self.refs(parent, ty, line, "field", false);
             let mut refs = vec![];
             swift_collect_type_refs(ty, self.source, false, &mut refs);
-            let mut prop_type = refs
-                .into_iter()
-                .find(|(_, r)| r == "type")
-                .map(|(name, _)| name);
+            let mut prop_type = swift_receiver_type_name(ty, self.source).or_else(|| {
+                refs.into_iter()
+                    .find(|(_, r)| r == "type")
+                    .map(|(name, _)| name)
+            });
             let mut factory = None;
             for c in children(n) {
                 if self.config.call_types.contains(c.kind_name()) {

@@ -1265,7 +1265,14 @@ pub fn read_csharp_type_name(
 /// `_Pair` or `pair` are valid class names (0.9.108, #5174). `var` carries no
 /// name.
 pub fn csharp_receiver_type_name(node: Option<Node<'_>>, source: &[u8]) -> Option<String> {
-    let (name, _, _) = read_csharp_type_name(node, source)?;
+    let (name, qualified, prefix) = read_csharp_type_name(node, source)?;
+    // A qualified type keeps its qualifier (`Outer.Inner`), resolved against
+    // the owner chain (Graphify 0.9.110, #5185).
+    let name = if qualified && !prefix.is_empty() {
+        format!("{prefix}.{name}")
+    } else {
+        name
+    };
     (!name.is_empty()).then_some(name)
 }
 /// `_csharp_element_type_name` (0.9.83, #4246): the element type of a C#

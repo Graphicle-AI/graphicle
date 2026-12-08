@@ -126,14 +126,21 @@ pub(crate) struct Engine<'a, 't> {
     pub stem_forward_refs: Table,
     /// Java: every field name each class declares, typed or not (0.9.88).
     pub java_field_names: BTreeMap<String, BTreeSet<String>>,
+    /// Java: per class, the field names up its chain (memo for the call
+    /// walk, Graphify 0.9.110).
+    pub java_owner_fields: BTreeMap<String, BTreeSet<String>>,
     /// Java: method id -> the return type all its overloads declare.
     pub java_returns: Table,
     /// Java: per caller, the names a receiver can be without being an
     /// inherited field (`_java_bound_names` and the class's own fields).
     pub java_bound: BTreeMap<String, BTreeSet<String>>,
-    /// C#: type id -> its name within the namespace, enclosing types first
-    /// (`` Outer`1.Inner ``); None when two declarations disagree (#4363).
-    pub csharp_type_paths: BTreeMap<String, Option<String>>,
+    /// A type's path within its namespace or package, enclosing types first
+    /// (`` Outer`1.Inner ``), by type id (Graphify 0.9.110, #5185).
+    pub type_paths: BTreeMap<String, String>,
+    /// Java: the file's package and imports, the context a type name is
+    /// resolved in (Graphify 0.9.110, #5185).
+    pub java_package: String,
+    pub java_imports: Vec<String>,
     /// C#: class id -> method name -> `[return type, type-param count]` per
     /// overload, exported as `csharp_returns` (#4266); insertion order.
     pub csharp_returns: serde_json::Map<String, Value>,
@@ -1627,9 +1634,12 @@ pub fn extract_generic(path: &Path, config: &LanguageConfig, source: Option<&[u8
         stem_id,
         stem_forward_refs: Table::new(),
         java_field_names: BTreeMap::new(),
+        java_owner_fields: BTreeMap::new(),
         java_returns: Table::new(),
         java_bound: BTreeMap::new(),
-        csharp_type_paths: BTreeMap::new(),
+        type_paths: BTreeMap::new(),
+        java_package: String::new(),
+        java_imports: vec![],
         csharp_returns: serde_json::Map::new(),
         class_parent: Table::new(),
         lexical_bases: BTreeMap::new(),
@@ -1655,6 +1665,24 @@ pub fn extract_generic(path: &Path, config: &LanguageConfig, source: Option<&[u8
     }
     if e.is("swift") {
         (e.protocols, e.swift_classes) = swift_pre_scan(root, source);
+    }
+    if e.is("java") {
+        for child in children(root) {
+            let text = read_text(child, source);
+            let strip = |text: &str, keyword: &str| {
+                let rest = text.strip_prefix(keyword).unwrap_or(text);
+                rest.trim().trim_end_matches(';').trim().to_string()
+            };
+            match child.kind_name() {
+                "package_declaration" => e.java_package = strip(&text, "package"),
+                "import_declaration" => {
+                    let imported = strip(&text, "import");
+                    let imported = imported.strip_prefix("static ").unwrap_or(&imported);
+                    e.java_imports.push(imported.trim().to_string());
+                }
+                _ => {}
+            }
+        }
     }
     if e.is("python") {
         e.underscore = python_pre_scan_underscore_collisions(root, source, &stem);

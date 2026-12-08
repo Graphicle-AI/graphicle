@@ -314,6 +314,9 @@ pub struct CsharpNameResolver {
     pub static_usings_by_file: BTreeMap<String, Vec<Using>>,
     /// Holder type id -> nested type label -> the canonical nested type id.
     pub nested_types_by_holder: BTreeMap<String, BTreeMap<String, String>>,
+    /// C# type id -> the types it inherits from, by `inherits` edges
+    /// (Graphify 0.9.110, #5185).
+    pub base_types_by_holder: BTreeMap<String, Vec<String>>,
 }
 impl CsharpNameResolver {
     pub fn new(nodes: &[Value], edges: &[Value]) -> Self {
@@ -344,6 +347,7 @@ impl CsharpNameResolver {
             aliases_by_file: BTreeMap::new(),
             static_usings_by_file: BTreeMap::new(),
             nested_types_by_holder: BTreeMap::new(),
+            base_types_by_holder: BTreeMap::new(),
         };
         for edge in edges {
             if *edge_at(edge, "relation") != "imports" {
@@ -409,7 +413,18 @@ impl CsharpNameResolver {
         // several same-labelled nested nodes is the first by (source_file,
         // source_location, id).
         let mut nested: BTreeMap<(String, String), BTreeMap<String, &Value>> = BTreeMap::new();
+        let mut bases: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for edge in edges {
+            if *edge_at(edge, "relation") == "inherits"
+                && let (Some(holder), Some(base)) =
+                    (edge_at(edge, "source").as_str(), edge_at(edge, "target").as_str())
+                && out
+                    .node_by_id
+                    .get(holder)
+                    .is_some_and(|n| is_cs_file(&n["source_file"]))
+            {
+                bases.entry(holder.into()).or_default().push(base.into());
+            }
             if *edge_at(edge, "relation") != "contains" {
                 continue;
             }
@@ -455,7 +470,35 @@ impl CsharpNameResolver {
                 .insert(label, canonical);
         }
         out.nested_types_by_holder = by_holder;
+        out.base_types_by_holder = bases;
         out
+    }
+    /// `_resolve_nested_type`: the type `name` nested in `holder`, or in a
+    /// type it inherits from; unique, and only while every type walked is C#
+    /// in the corpus (Graphify 0.9.110, #5185).
+    pub fn resolve_nested_type(&self, holder: &str, name: &str) -> Option<String> {
+        let mut hits = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut frontier = vec![holder.to_string()];
+        while let Some(id) = frontier.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let node = self.node_by_id.get(&id)?;
+            if !is_cs_file(&node["source_file"]) {
+                return None;
+            }
+            if let Some(declared) = self
+                .nested_types_by_holder
+                .get(&id)
+                .and_then(|types| types.get(name))
+            {
+                hits.insert(declared.clone());
+                continue;
+            }
+            frontier.extend(self.base_types_by_holder.get(&id).into_iter().flatten().cloned());
+        }
+        (hits.len() == 1).then(|| hits.into_iter().next().unwrap())
     }
     /// `_resolve_holder_nid`: the type a `using static` target names, a
     /// top-level type or a type nested (at any depth) in one.
@@ -474,10 +517,7 @@ impl CsharpNameResolver {
             return Some(hit.clone());
         }
         let parent = self.resolve_holder(prefix)?;
-        self.nested_types_by_holder
-            .get(&parent)
-            .and_then(|types| types.get(name))
-            .cloned()
+        self.resolve_nested_type(&parent, name)
     }
     pub fn namespace(node: &Value) -> String {
         metadata(&node["metadata"])
@@ -585,6 +625,38 @@ impl CsharpNameResolver {
         node: &Value,
         file: &str,
     ) -> (Option<String>, bool) {
+        // `global::A.B` names a type from the root; `Outer.Inner` walks the
+        // nested types of what `Outer` names (Graphify 0.9.110, #5185).
+        if let Some(rest) = label.strip_prefix("global::") {
+            return (self.resolve_holder(rest), true);
+        }
+        if let Some((first, rest)) = label.split_once('.') {
+            let (holder, decisive) = self.resolve_type_name(first, node, file);
+            if let Some(mut holder) = holder {
+                for segment in rest.split('.') {
+                    match self.resolve_nested_type(&holder, segment) {
+                        Some(next) => holder = next,
+                        None => return (None, true),
+                    }
+                }
+                return (Some(holder), true);
+            }
+            if decisive && self.aliases(file, first).is_none() {
+                return (None, true);
+            }
+            let (qualifier, name) = label.rsplit_once('.').unwrap_or(("", label));
+            if let Some(qualified) = self.resolve_qualified(name, &json!(qualifier), node, file) {
+                return (Some(qualified), true);
+            }
+            return (
+                if decisive {
+                    None
+                } else {
+                    self.resolve_holder(label)
+                },
+                true,
+            );
+        }
         if self.aliases(file, label).is_some() {
             return (self.resolve_alias(label, node, file), true);
         }

@@ -232,13 +232,14 @@ pub fn csharp_pre_scan_name_collisions(
     source: &[u8],
     stem: &str,
 ) -> (NameGroups, NameGroups, BTreeSet<String>) {
+    /// Declarations by (namespace, enclosing type names), in walk order.
+    type Scopes<'a> = Vec<((String, Vec<String>), Vec<(Node<'a>, String)>)>;
     fn visit<'a>(
         n: Node<'a>,
         ns: &[String],
+        owners: &[String],
         source: &[u8],
-        stem: &str,
-        types: &mut NameGroups,
-        decls: &mut Vec<(Node<'a>, String, String)>,
+        scopes: &mut Scopes<'a>,
     ) {
         let mut scoped = ns.to_vec();
         for c in children(n) {
@@ -250,7 +251,7 @@ pub fn csharp_pre_scan_name_collisions(
                     if !name.is_empty() {
                         inner.push(name);
                     }
-                    visit(body, &inner, source, stem, types, decls);
+                    visit(body, &inner, owners, source, scopes);
                 }
             } else if kind == "file_scoped_namespace_declaration" {
                 // Applies to the rest of the file, as in the walk.
@@ -264,18 +265,19 @@ pub fn csharp_pre_scan_name_collisions(
                     .map(|n| read_text(n, source))
                     .unwrap_or_default();
                 if !name.is_empty() {
-                    let plain = make_id([
-                        stem,
-                        scoped.join(".").as_str(),
-                        csharp_type_name_for_id(c, &name).as_str(),
-                    ]);
-                    types.entry(plain.clone()).or_default().insert(name.clone());
-                    decls.push((c, plain, name));
+                    let key = (scoped.join("."), owners.to_vec());
+                    match scopes.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, decls)) => decls.push((c, name.clone())),
+                        None => scopes.push((key, vec![(c, name.clone())])),
+                    }
+                    // A nested type's id is qualified by its enclosing type
+                    // (Graphify 0.9.110, #5185).
+                    let mut inner = owners.to_vec();
+                    inner.push(csharp_type_name_for_id(c, &name));
+                    visit(c, &scoped, &inner, source, scopes);
                 }
-                // Nested types take the namespace, not the enclosing type.
-                visit(c, &scoped, source, stem, types, decls);
             } else if kind == "declaration_list" || kind.starts_with("preproc_") {
-                visit(c, &scoped, source, stem, types, decls);
+                visit(c, &scoped, owners, source, scopes);
             }
         }
     }
@@ -302,10 +304,42 @@ pub fn csharp_pre_scan_name_collisions(
             }
         }
     }
+    let mut scopes: Scopes<'_> = vec![];
+    visit(root, &[], &[], source, &mut scopes);
+    // Outer scopes first (a stable sort keeps walk order within a depth), so
+    // an enclosing type's final id is known before its nested types'.
+    scopes.sort_by_key(|((_, owners), _)| owners.len());
     let mut types = NameGroups::new();
+    let mut owner_ids: std::collections::HashMap<(String, Vec<String>), String> =
+        std::collections::HashMap::new();
     let mut decls = vec![];
-    visit(root, &[], source, stem, &mut types, &mut decls);
-    types.retain(|_, names| names.len() >= 2);
+    for ((namespace, owners), declarations) in scopes {
+        let parent = owner_ids.get(&(namespace.clone(), owners.clone())).cloned();
+        let mut names_by_id = NameGroups::new();
+        let mut proposed = vec![];
+        for (decl, name) in declarations {
+            let type_name = csharp_type_name_for_id(decl, &name);
+            let plain = match &parent {
+                Some(parent) => make_id([parent.as_str(), type_name.as_str()]),
+                None => make_id([stem, namespace.as_str(), type_name.as_str()]),
+            };
+            names_by_id
+                .entry(plain.clone())
+                .or_default()
+                .insert(name.clone());
+            proposed.push((decl, plain, name, type_name));
+        }
+        types.extend(names_by_id.into_iter().filter(|(_, names)| names.len() >= 2));
+        for (decl, plain, name, type_name) in proposed {
+            let mut key = owners.clone();
+            key.push(type_name);
+            owner_ids.insert(
+                (namespace.clone(), key),
+                python_underscore_salted_nid(&plain, &name, &types),
+            );
+            decls.push((decl, plain, name));
+        }
+    }
     let mut member_names = NameGroups::new();
     for (decl, plain, name) in decls {
         let type_id = python_underscore_salted_nid(&plain, &name, &types);
@@ -603,11 +637,9 @@ pub fn java_receiver_type_name(node: Option<Node<'_>>, source: &[u8]) -> Option<
     let node = node?;
     let name = match node.kind_name() {
         "type_identifier" => read_text(node, source),
-        "scoped_type_identifier" => read_text(node, source)
-            .rsplit('.')
-            .next()
-            .unwrap_or("")
-            .into(),
+        // The whole qualified name (`Outer.Builder`), resolved against the
+        // owner chain (Graphify 0.9.110, #5185).
+        "scoped_type_identifier" => read_text(node, source),
         "generic_type" => {
             return java_receiver_type_name(
                 first_child(node, &["type_identifier", "scoped_type_identifier"]),
@@ -695,17 +727,22 @@ pub fn java_receiver_chain(node: Option<Node<'_>>, source: &[u8], depth: usize) 
 }
 /// `_java_type_chain_leaf`: the `["name", x]` leaf of a receiver chain
 /// replaced by x's declared type (`["type", T]`); a capitalized name nothing
-/// declares is a type itself (`Foo.create().run()`). None when x is untyped.
+/// declares is a type itself (`Foo.create().run()`). A field (one of
+/// `field_names`, a `this.` name, or a lowercase name no local binds) stays
+/// `["field_type", name]`, typed in its declaring class's context (Graphify
+/// 0.9.110, #5185). None when x is an untyped local.
 pub fn java_type_chain_leaf(
     chain: &Value,
     receiver_types: &BTreeMap<String, String>,
+    bound: &BTreeSet<String>,
+    field_names: &BTreeSet<String>,
 ) -> Option<Value> {
     match chain[0].as_str() {
         Some("call") => {
             if chain[2].is_null() {
                 return Some(chain.clone());
             }
-            let inner = java_type_chain_leaf(&chain[2], receiver_types)?;
+            let inner = java_type_chain_leaf(&chain[2], receiver_types, bound, field_names)?;
             let mut out = vec![json!("call"), chain[1].clone(), inner];
             out.extend(chain.as_array().into_iter().flatten().skip(3).cloned());
             Some(Value::Array(out))
@@ -721,6 +758,7 @@ pub fn java_type_chain_leaf(
             let name = owner[1].as_str().unwrap_or("");
             if name.is_empty()
                 || receiver_types.contains_key(name)
+                || bound.contains(name)
                 || !name.chars().next().is_some_and(char::is_uppercase)
             {
                 return None;
@@ -729,13 +767,17 @@ pub fn java_type_chain_leaf(
         }
         Some("name") => {
             let name = chain[1].as_str().unwrap_or("");
+            let upper = name.chars().next().is_some_and(char::is_uppercase);
+            if field_names.contains(name)
+                || name.starts_with("this.")
+                || (!bound.contains(name) && !receiver_types.contains_key(name) && !upper)
+            {
+                return Some(json!(["field_type", name.strip_prefix("this.").unwrap_or(name)]));
+            }
             if let Some(declared) = receiver_types.get(name).filter(|s| !s.is_empty()) {
                 return Some(json!(["type", declared]));
             }
-            name.chars()
-                .next()
-                .is_some_and(char::is_uppercase)
-                .then(|| json!(["type", name]))
+            upper.then(|| json!(["type", name]))
         }
         _ => Some(chain.clone()),
     }
@@ -2335,6 +2377,11 @@ pub fn swift_property_name(node: Node<'_>, source: &[u8]) -> Option<String> {
 }
 pub fn swift_constructor_type(node: Node<'_>, source: &[u8]) -> Option<String> {
     let n = node.child(0)?;
+    if n.kind_name() == "navigation_expression" {
+        // `Outer.Builder()` constructs the nested type (Graphify 0.9.110,
+        // #5185).
+        return swift_receiver_name(Some(n), source).filter(|name| name.contains('.'));
+    }
     if n.kind_name() != "simple_identifier" {
         return None;
     }
@@ -2344,10 +2391,57 @@ pub fn swift_constructor_type(node: Node<'_>, source: &[u8]) -> Option<String> {
         .is_some_and(char::is_uppercase)
         .then_some(text)
 }
+/// `_swift_receiver_type_name`: the dotted name of a declared type
+/// (`Outer.Builder`), seen through optionals and annotations (Graphify
+/// 0.9.110, #5185).
+pub fn swift_receiver_type_name(node: Option<Node<'_>>, source: &[u8]) -> Option<String> {
+    let n = node?;
+    match n.kind_name() {
+        "user_type" => {
+            let names: Vec<String> = children(n)
+                .into_iter()
+                .filter(|c| c.kind_name() == "type_identifier")
+                .map(|c| read_text(c, source))
+                .collect();
+            (!names.is_empty()).then(|| names.join("."))
+        }
+        "type_annotation" | "optional_type" | "implicitly_unwrapped_optional_type" => named(n)
+            .into_iter()
+            .find_map(|c| swift_receiver_type_name(Some(c), source)),
+        _ => None,
+    }
+}
 pub fn swift_receiver_name(node: Option<Node<'_>>, source: &[u8]) -> Option<String> {
     let n = node?;
     if n.kind_name() == "simple_identifier" {
         return Some(read_text(n, source));
+    }
+    if n.kind_name() == "navigation_expression" {
+        // An all-uppercase chain names a nested type (`Outer.Builder`,
+        // Graphify 0.9.110, #5185).
+        let mut names = vec![];
+        let mut stack = vec![n];
+        let mut complete = true;
+        while let Some(c) = stack.pop() {
+            match c.kind_name() {
+                "simple_identifier" => names.push(read_text(c, source)),
+                "navigation_expression" | "navigation_suffix" => {
+                    stack.extend(named(c).into_iter().rev());
+                }
+                _ => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if complete
+            && !names.is_empty()
+            && names
+                .iter()
+                .all(|name| name.chars().next().is_some_and(char::is_uppercase))
+        {
+            return Some(names.join("."));
+        }
     }
     if n.kind_name() == "navigation_expression"
         && let Some(head) = n.child(0)

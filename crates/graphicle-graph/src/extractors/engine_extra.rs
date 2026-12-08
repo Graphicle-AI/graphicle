@@ -459,14 +459,24 @@ impl<'a, 't> Engine<'a, 't> {
             let name = n
                 .child_by_field_name("name")
                 .or_else(|| first_child(n, &["identifier", "nested_identifier", "string"]));
+            let mut pushed = false;
             if let Some(name) = name {
                 let name = self.text(name).trim_matches(['\'', '"', '`']).to_string();
                 if !name.is_empty() {
-                    let id = make_id([self.stem.as_str(), name.as_str()]);
+                    // A nested namespace's id carries its enclosing ones, and
+                    // its declarations are scoped by it (Graphify 0.9.110,
+                    // #5185).
+                    let id = make_id([
+                        self.stem.as_str(),
+                        self.namespace.join(".").as_str(),
+                        name.as_str(),
+                    ]);
                     let id = self.decl_id(&id, &name, "ns");
                     self.add_node(&id, &name, line, None, Value::Null);
                     let file = self.file.clone();
                     self.edge(&file, &id, "contains", line, None, Value::Null);
+                    self.namespace.push(name);
+                    pushed = true;
                 }
             }
             if let Some(b) = n
@@ -476,6 +486,9 @@ impl<'a, 't> Engine<'a, 't> {
                 for c in children(b) {
                     self.walk(c, parent);
                 }
+            }
+            if pushed {
+                self.namespace.pop();
             }
             return true;
         }
