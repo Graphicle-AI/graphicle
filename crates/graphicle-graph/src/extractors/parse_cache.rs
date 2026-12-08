@@ -496,7 +496,10 @@ mod tests {
             assert_eq!(&*source, b"y = 2\n");
             // Read again in this generation: the cached copy is served.
             assert!(Arc::ptr_eq(&source, &read(&file).unwrap()));
-            assert!(Arc::ptr_eq(&tree, &parse(&file, "python", python()).unwrap()));
+            assert!(Arc::ptr_eq(
+                &tree,
+                &parse(&file, "python", python()).unwrap()
+            ));
             keep_facts("test", &file, Box::new(2u8));
             assert_eq!(kept_clone::<u8>("test", &file), Some(2));
         }

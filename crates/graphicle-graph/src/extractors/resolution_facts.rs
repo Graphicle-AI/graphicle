@@ -647,7 +647,7 @@ fn use_refs(
     for (name, role) in refs {
         let source = f.source(id);
         f.members.push(JsUse {
-scoped: None,
+            scoped: None,
             local_name: name.into(),
             line,
             source,
@@ -688,7 +688,7 @@ fn ts_class_members(n: Node<'_>, s: &[u8], id: &str, f: &mut JsFileFacts) {
             for name in heritage_entries(c, s) {
                 let source = f.source(id);
                 f.members.push(JsUse {
-scoped: None,
+                    scoped: None,
                     local_name: name.into(),
                     line: (c.start_position().row + 1) as i64,
                     source,
@@ -929,7 +929,7 @@ fn js_declarations_imports(
                 // Also a namespace import, for member calls (0.9.106, #5114).
                 for imported in ["*", "default"] {
                     f.imports.push(JsImport {
-runtime: false,
+                        runtime: false,
                         local_name: local.as_str().into(),
                         imported_name: imported.into(),
                         target,
@@ -965,8 +965,8 @@ runtime: false,
             }
             let target = f.target(target);
             // A module-level value import (Graphify 0.9.124, #5614).
-            let runtime = n.parent().is_some_and(|p| p.kind_name() == "program")
-                && !has_type_keyword(n);
+            let runtime =
+                n.parent().is_some_and(|p| p.kind_name() == "program") && !has_type_keyword(n);
             let type_imports = if runtime {
                 type_specifiers(n, s, "import_specifier")
             } else {
@@ -992,7 +992,7 @@ runtime: false,
             }
             if let Some(name) = namespace {
                 f.imports.push(JsImport {
-runtime: false,
+                    runtime: false,
                     local_name: name.into(),
                     imported_name: "*".into(),
                     target,
@@ -1002,7 +1002,7 @@ runtime: false,
             for name in required {
                 for imported in ["*", "default"] {
                     f.imports.push(JsImport {
-runtime: false,
+                        runtime: false,
                         local_name: name.as_str().into(),
                         imported_name: imported.into(),
                         target,
@@ -1115,7 +1115,7 @@ fn cjs_default_export_local(right: Node<'_>, s: &[u8]) -> Option<String> {
 fn cjs_export_facts(n: Node<'_>, s: &[u8], line: i64, f: &mut JsFileFacts) {
     let mut export = |exported: String, local: String| {
         f.exports.push(JsExport {
-type_declaration: false,
+            type_declaration: false,
             exported_name: exported.into(),
             local_name: Some(local.into()),
             target: None,
@@ -1283,7 +1283,7 @@ fn js_exports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: &mut JsFileFa
                 });
             if let Some(name) = name {
                 f.exports.push(JsExport {
-type_declaration: false,
+                    type_declaration: false,
                     exported_name: "default".into(),
                     local_name: Some(read_text(name, s).into()),
                     target: None,
@@ -1391,7 +1391,7 @@ fn js_calls(path: &Path, parsed: &Parsed, f: &mut JsFileFacts, scope: Option<&Ts
             if let Some(name) = call_identifier(n, s, false) {
                 let source = f.source(&id);
                 f.calls.push(JsUse {
-scoped: None,
+                    scoped: None,
                     local_name: name.into(),
                     line: (n.start_position().row + 1) as i64,
                     source,
@@ -1434,7 +1434,7 @@ impl JsFileFacts {
             if scope.bodies.contains_key(caller) {
                 let source = self.source(caller);
                 self.calls.push(JsUse {
-scoped: None,
+                    scoped: None,
                     local_name: callee.as_str().into(),
                     line: *line,
                     source,
@@ -1882,16 +1882,21 @@ fn append_js_facts(files: Vec<JsFileFacts>, f: &mut SymbolResolutionFacts) {
         )
     }));
     // A scoped import use has no form among the plain facts.
-    f.uses.extend(facts.js_uses().filter(|u| u.scoped_import.is_none()).map(|u| {
-        SymbolUseFact::new(
-            u.file_path.into(),
-            u.source_id.into(),
-            u.local_name.into(),
-            u.relation.into(),
-            u.context.into(),
-            u.line,
-        )
-    }));
+    f.uses.extend(
+        facts
+            .js_uses()
+            .filter(|u| u.scoped_import.is_none())
+            .map(|u| {
+                SymbolUseFact::new(
+                    u.file_path.into(),
+                    u.source_id.into(),
+                    u.local_name.into(),
+                    u.relation.into(),
+                    u.context.into(),
+                    u.line,
+                )
+            }),
+    );
 }
 /// A declaration as a resolution pass reads it, from either form of facts.
 pub(crate) struct DeclarationRef<'a> {

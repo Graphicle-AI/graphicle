@@ -1522,7 +1522,6 @@ fn apply_pass_facts(
         retargeted = true;
     }
     facts.free_exports();
-    drop(path_map);
     // Retargeting above changed edge identities in place.
     if retargeted {
         let NewEdges { keys, added } = &mut new;
@@ -1845,6 +1844,8 @@ fn apply_pass_facts(
     let NewEdges { keys, mut added } = new;
     drop(keys);
     drop((rs, names, symbols, members, aliases, named, stars, file_ids));
+    // Kept until the scoped import uses name their target files (#5614).
+    drop(path_map);
     drop(scoped_aliases);
     if !retracted.is_empty() {
         let mut i = 0;
