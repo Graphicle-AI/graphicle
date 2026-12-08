@@ -510,11 +510,10 @@ fn unresolved_reexport_id(path: &str) -> String {
 #[test]
 fn unresolved_ts_reexport_ids_are_portable_across_checkout_paths() {
     isolate();
-    for (specifier, target) in [
-        ("./missing", None),
-        ("./directory", Some("directory/index.d.ts")),
-        ("./type", Some("type.d.ts")),
-    ] {
+    // The `.d.ts` shapes resolve since Graphify 0.9.121 (#5472, da0bf2e7):
+    // see `declaration_reexport_ids_are_portable_across_checkout_paths`.
+    #[allow(clippy::single_element_loop)]
+    for (specifier, target) in [("./missing", None::<&str>)] {
         for statement in [
             format!("export * from '{specifier}'\n"),
             format!("export * as values from '{specifier}'\n"),
@@ -562,6 +561,67 @@ fn unresolved_ts_reexport_ids_are_portable_across_checkout_paths() {
                 build("nested/checkout-b"),
                 "{statement}"
             );
+        }
+    }
+}
+
+/// Graphify 0.9.121 (#5472, da0bf2e7): an extensionless re-export of a
+/// `.d.ts` declaration reaches its file node, with portable ids.
+#[test]
+fn declaration_reexport_ids_are_portable_across_checkout_paths() {
+    isolate();
+    for (specifier, target) in [
+        ("./directory", "directory/index.d.ts"),
+        ("./type", "type.d.ts"),
+    ] {
+        for extract_target in [false, true] {
+            for statement in [
+                format!("export * from '{specifier}'\n"),
+                format!("export * as values from '{specifier}'\n"),
+                format!("export {{ Value }} from '{specifier}'\n"),
+            ] {
+                let outer = tempfile::tempdir().unwrap();
+                let outer_root = outer.path().canonicalize().unwrap();
+                let build = |checkout: &str| {
+                    let root = outer_root.join(checkout);
+                    let target_file = root.join(target);
+                    std::fs::create_dir_all(target_file.parent().unwrap()).unwrap();
+                    std::fs::write(&target_file, "export interface Value { id: string }\n")
+                        .unwrap();
+                    let barrel = root.join("index.ts");
+                    std::fs::write(&barrel, &statement).unwrap();
+                    let mut paths = vec![barrel];
+                    if extract_target {
+                        paths.push(target_file);
+                    }
+                    let r = extract(
+                        &paths,
+                        &ExtractOptions {
+                            cache_root: Some(root.clone()),
+                            parallel: false,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    let projection = json!({"nodes": r["nodes"], "edges": r["edges"]});
+                    let text = projection.to_string();
+                    assert!(!text.contains(root.to_string_lossy().as_ref()), "{statement}");
+                    assert!(!text.contains(&make_id([root.to_string_lossy().as_ref()])));
+                    let expected = make_id([file_stem(Path::new(target)).as_str()]);
+                    assert!(
+                        edges(&r)
+                            .iter()
+                            .any(|e| e["relation"] == "re_exports" && e["target"] == expected.as_str()),
+                        "{statement}: {projection}"
+                    );
+                    projection
+                };
+                assert_eq!(
+                    build("checkout-a"),
+                    build("nested/checkout-b"),
+                    "{statement}"
+                );
+            }
         }
     }
 }

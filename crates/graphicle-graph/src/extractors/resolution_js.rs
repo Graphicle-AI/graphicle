@@ -147,6 +147,18 @@ pub fn resolve_js_import_path(p: &Path) -> PathBuf {
             }
         }
     }
+    // A `.d.ts` declaration, tried last so a path that resolves to an
+    // implementation keeps its target (Graphify 0.9.121, #5472).
+    let declaration = p.with_file_name(format!("{name}.d.ts"));
+    if source_file(&declaration) && js_family(&declaration) {
+        return declaration;
+    }
+    if crate::inputs::is_dir(&p) {
+        let declaration = p.join("index.d.ts");
+        if source_file(&declaration) && js_family(&declaration) {
+            return declaration;
+        }
+    }
     p
 }
 pub fn strip_jsonc(text: &str) -> String {
@@ -638,17 +650,27 @@ pub fn resolve_workspace_import(raw: &str, start: &Path) -> Option<PathBuf> {
         // A built copy (`dist/`, `build/`, ...) is only a fallback for the
         // package's source entry (#3834).
         let mut build_fallback = None;
-        for p in package_entry_candidates(&dir, sub, importer_platform(start)) {
-            let p = resolve_js_import_path(&p);
+        // A declaration the entry did not name yields to source or build
+        // output (Graphify 0.9.121, #5472).
+        let mut declaration_fallback = None;
+        for candidate in package_entry_candidates(&dir, sub, importer_platform(start)) {
+            let p = resolve_js_import_path(&candidate);
             if source_file(&p) {
+                if p != norm(&candidate)
+                    && p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().ends_with(".d.ts"))
+                {
+                    declaration_fallback.get_or_insert(p);
+                    continue;
+                }
                 if !build_output_path(&p, &dir) {
                     return Some(p);
                 }
                 build_fallback.get_or_insert(p);
             }
         }
-        if build_fallback.is_some() {
-            return build_fallback;
+        if build_fallback.is_some() || declaration_fallback.is_some() {
+            return build_fallback.or(declaration_fallback);
         }
     }
     None
