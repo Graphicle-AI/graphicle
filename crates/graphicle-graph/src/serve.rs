@@ -449,7 +449,11 @@ fn int_arg(
         Value::Null => default,
         Value::Number(n) => n
             .as_i64()
-            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64))
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.trunc() as i64)
+            })
             .ok_or_else(error)?,
         Value::String(s) => crate::llm_config::parse_integer(s).ok_or_else(error)?,
         _ => return Err(error()),

@@ -56,7 +56,12 @@ fn calls(result: &Value) -> BTreeSet<(String, String)> {
         .unwrap()
         .iter()
         .filter(|e| e["relation"] == "calls")
-        .map(|e| (s(&nodes[&s(&e["source"])]["label"]), s(&nodes[&s(&e["target"])]["label"])))
+        .map(|e| {
+            (
+                s(&nodes[&s(&e["source"])]["label"]),
+                s(&nodes[&s(&e["target"])]["label"]),
+            )
+        })
         .collect()
 }
 
@@ -71,31 +76,44 @@ fn local_function_alias_resolves() {
     for suffix in [".ts", ".tsx"] {
         let (_d, root) = tmp();
         let name = format!("factory{suffix}");
-        let r = run(&root, &[(
-            &name,
-            "function save() {}\nexport function factory() {\n  const persist = save;\n  return persist();\n}\n",
-        )]);
-        assert_eq!(calls(&r), BTreeSet::from([pair("factory()", "save()")]), "{suffix}");
+        let r = run(
+            &root,
+            &[(
+                &name,
+                "function save() {}\nexport function factory() {\n  const persist = save;\n  return persist();\n}\n",
+            )],
+        );
+        assert_eq!(
+            calls(&r),
+            BTreeSet::from([pair("factory()", "save()")]),
+            "{suffix}"
+        );
     }
 }
 
 #[test]
 fn local_function_alias_inside_nested_callable() {
     let (_d, root) = tmp();
-    let r = run(&root, &[(
-        "factory.ts",
-        "function save() {}\nexport function factory() {\n  const scope = () => { const persist = save; return persist(); };\n  return { scope };\n}\n",
-    )]);
+    let r = run(
+        &root,
+        &[(
+            "factory.ts",
+            "function save() {}\nexport function factory() {\n  const scope = () => { const persist = save; return persist(); };\n  return { scope };\n}\n",
+        )],
+    );
     assert_eq!(calls(&r), BTreeSet::from([pair("scope()", "save()")]));
 }
 
 #[test]
 fn local_function_alias_hoisted_target() {
     let (_d, root) = tmp();
-    let r = run(&root, &[(
-        "factory.ts",
-        "export function factory() {\n  const persist = save;\n  return persist();\n}\nfunction save() {}\n",
-    )]);
+    let r = run(
+        &root,
+        &[(
+            "factory.ts",
+            "export function factory() {\n  const persist = save;\n  return persist();\n}\nfunction save() {}\n",
+        )],
+    );
     assert_eq!(calls(&r), BTreeSet::from([pair("factory()", "save()")]));
 }
 
@@ -143,13 +161,16 @@ fn local_alias_does_not_guess() {
 #[test]
 fn local_alias_does_not_shadow_the_import_path() {
     let (_d, root) = tmp();
-    let r = run(&root, &[
-        (
-            "factory.ts",
-            "import { save } from './target';\nexport function factory() {\n  const persist = save;\n  return persist();\n}\n",
-        ),
-        ("target.ts", "export function save() {}\n"),
-    ]);
+    let r = run(
+        &root,
+        &[
+            (
+                "factory.ts",
+                "import { save } from './target';\nexport function factory() {\n  const persist = save;\n  return persist();\n}\n",
+            ),
+            ("target.ts", "export function save() {}\n"),
+        ],
+    );
     let nodes = nodes(&r);
     let found: BTreeSet<(String, String, String)> = r["edges"]
         .as_array()
@@ -161,11 +182,18 @@ fn local_alias_does_not_shadow_the_import_path() {
             (
                 s(&nodes[&s(&e["source"])]["label"]),
                 s(&target["label"]),
-                Path::new(&s(&target["source_file"])).file_name().unwrap().to_string_lossy().into_owned(),
+                Path::new(&s(&target["source_file"]))
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
             )
         })
         .collect();
-    assert_eq!(found, BTreeSet::from([("factory()".into(), "save()".into(), "target.ts".into())]));
+    assert_eq!(
+        found,
+        BTreeSet::from([("factory()".into(), "save()".into(), "target.ts".into())])
+    );
 }
 
 // -- TypeScript generic type parameters (2360070c) ------------------------------
@@ -173,13 +201,19 @@ fn local_alias_does_not_shadow_the_import_path() {
 #[test]
 fn typescript_skips_generic_type_parameters_shadowing_imported_types() {
     let (_d, root) = tmp();
-    let r = run(&root, &[
-        ("models.ts", "export class Item {}\nexport class Result {}\nexport class Base {}\n"),
-        (
-            "gen.ts",
-            "import { Item, Result, Base } from './models';\n\nexport interface Repo<Item extends Base> {\n  fetch(x: Item): Result;\n}\n\nexport class Container<Item> {\n  item!: Item;\n  list!: Array<Item>;\n  results!: Array<Result>;\n  map<Result>(fn: (x: Item) => Result): Result {\n    throw new Error('unimplemented');\n  }\n}\n\nexport class Concrete {\n  item!: Item;\n  get(x: Item): Result {\n    throw new Error('unimplemented');\n  }\n}\n",
-        ),
-    ]);
+    let r = run(
+        &root,
+        &[
+            (
+                "models.ts",
+                "export class Item {}\nexport class Result {}\nexport class Base {}\n",
+            ),
+            (
+                "gen.ts",
+                "import { Item, Result, Base } from './models';\n\nexport interface Repo<Item extends Base> {\n  fetch(x: Item): Result;\n}\n\nexport class Container<Item> {\n  item!: Item;\n  list!: Array<Item>;\n  results!: Array<Result>;\n  map<Result>(fn: (x: Item) => Result): Result {\n    throw new Error('unimplemented');\n  }\n}\n\nexport class Concrete {\n  item!: Item;\n  get(x: Item): Result {\n    throw new Error('unimplemented');\n  }\n}\n",
+            ),
+        ],
+    );
     let refs: BTreeSet<(String, String, String)> = r["edges"]
         .as_array()
         .unwrap()
@@ -221,7 +255,11 @@ fn refs_from(result: &Value, source_label: &str) -> BTreeSet<(String, String)> {
         .unwrap()
         .iter()
         .filter(|e| e["relation"] == "references")
-        .filter(|e| nodes.get(&s(&e["source"])).is_some_and(|n| n["label"] == source_label))
+        .filter(|e| {
+            nodes
+                .get(&s(&e["source"]))
+                .is_some_and(|n| n["label"] == source_label)
+        })
         .map(|e| (s(&nodes[&s(&e["target"])]["label"]), s(&e["context"])))
         .collect()
 }
@@ -237,17 +275,27 @@ fn targets(refs: &BTreeSet<(String, String)>) -> BTreeSet<String> {
 
 #[test]
 fn pep695_function_type_params_skip_phantom_stubs() {
-    let r = py("class Item:\n    pass\n\n\ndef first[T](items: list[T], extra: Item) -> T:\n    return items[0]\n");
+    let r = py(
+        "class Item:\n    pass\n\n\ndef first[T](items: list[T], extra: Item) -> T:\n    return items[0]\n",
+    );
     let refs = refs_from(&r, "first()");
     assert!(!refs.contains(&pair("T", "generic_arg")), "{refs:?}");
     assert!(!refs.contains(&pair("T", "return_type")), "{refs:?}");
     assert!(refs.contains(&pair("Item", "parameter_type")), "{refs:?}");
-    assert!(!r["nodes"].as_array().unwrap().iter().any(|n| n["label"] == "T"));
+    assert!(
+        !r["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["label"] == "T")
+    );
 }
 
 #[test]
 fn pep695_class_and_method_type_params_in_scope() {
-    let r = py("class Base:\n    pass\n\n\nclass Item:\n    pass\n\n\nclass Box[K, V: Base]:\n    def map_val[U](self, k: K, v: V, fn: U, item: Item) -> tuple[V, U]:\n        return (v, fn)\n");
+    let r = py(
+        "class Base:\n    pass\n\n\nclass Item:\n    pass\n\n\nclass Box[K, V: Base]:\n    def map_val[U](self, k: K, v: V, fn: U, item: Item) -> tuple[V, U]:\n        return (v, fn)\n",
+    );
     let found = targets(&refs_from(&r, ".map_val()"));
     for name in ["K", "V", "U"] {
         assert!(!found.contains(name), "{found:?}");
@@ -257,15 +305,22 @@ fn pep695_class_and_method_type_params_in_scope() {
 
 #[test]
 fn pep695_bounded_type_param_keeps_concrete_bound_and_paramspec() {
-    let r = py("from typing import Callable\n\n\nclass Base:\n    pass\n\n\nclass Model:\n    pass\n\n\ndef wrap[T: Base, **P](x: T, b: Base, fn: Callable[P, Model]) -> T:\n    return x\n");
+    let r = py(
+        "from typing import Callable\n\n\nclass Base:\n    pass\n\n\nclass Model:\n    pass\n\n\ndef wrap[T: Base, **P](x: T, b: Base, fn: Callable[P, Model]) -> T:\n    return x\n",
+    );
     let found = targets(&refs_from(&r, "wrap()"));
     assert!(!found.contains("T") && !found.contains("P"), "{found:?}");
-    assert!(found.contains("Base") && found.contains("Model"), "{found:?}");
+    assert!(
+        found.contains("Base") && found.contains("Model"),
+        "{found:?}"
+    );
 }
 
 #[test]
 fn pep695_paramspec_and_typevartuple_skipped() {
-    let r = py("class Model:\n    pass\n\n\ndef invoke[*Ts, **P](args: tuple[*Ts], model: Model) -> list[Model]:\n    return [model]\n");
+    let r = py(
+        "class Model:\n    pass\n\n\ndef invoke[*Ts, **P](args: tuple[*Ts], model: Model) -> list[Model]:\n    return [model]\n",
+    );
     let found = targets(&refs_from(&r, "invoke()"));
     assert!(!found.contains("Ts"), "{found:?}");
     assert!(found.contains("Model"), "{found:?}");
@@ -273,9 +328,14 @@ fn pep695_paramspec_and_typevartuple_skipped() {
 
 #[test]
 fn pep695_outer_type_param_does_not_leak_to_top_level_sibling() {
-    let r = py("class T:\n    pass\n\n\ndef generic_fn[T](x: T) -> T:\n    return x\n\n\ndef concrete_fn(x: T) -> T:\n    return x\n");
+    let r = py(
+        "class T:\n    pass\n\n\ndef generic_fn[T](x: T) -> T:\n    return x\n\n\ndef concrete_fn(x: T) -> T:\n    return x\n",
+    );
     assert_eq!(refs_from(&r, "generic_fn()"), BTreeSet::new());
     let concrete = refs_from(&r, "concrete_fn()");
-    assert!(concrete.contains(&pair("T", "parameter_type")), "{concrete:?}");
+    assert!(
+        concrete.contains(&pair("T", "parameter_type")),
+        "{concrete:?}"
+    );
     assert!(concrete.contains(&pair("T", "return_type")), "{concrete:?}");
 }

@@ -249,7 +249,12 @@ pub fn build_community_labels(data: &Value, top_n: i64) -> Result<Value> {
     // Entries that are not records and invalid community ids are passed
     // over; a label is the text of `label` (or `id` when it is null or
     // empty), trimmed (Graphify 0.9.125, 2d2deaea).
-    for n in data["nodes"].as_array().into_iter().flatten().filter(|n| n.is_object()) {
+    for n in data["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| n.is_object())
+    {
         let Some(community) = community_id(&n["community"]) else {
             continue;
         };

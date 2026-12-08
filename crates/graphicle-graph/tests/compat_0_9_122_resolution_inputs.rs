@@ -31,7 +31,11 @@ fn typescript_project(base: &Path) -> PathBuf {
         "import { read } from \"@ports\";\nexport const acquire = () => read();\n",
     )
     .unwrap();
-    fs::write(root.join("tsconfig.json"), "{\"extends\":\"./tsconfig.base.json\"}").unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        "{\"extends\":\"./tsconfig.base.json\"}",
+    )
+    .unwrap();
     root
 }
 
@@ -55,7 +59,9 @@ fn run(root: &Path, out: &Path, raw: bool) -> (Value, String) {
     }
     let result = graphicle::cli::run(&args);
     assert_eq!(result.exit_code, 0, "{}{}", result.stdout, result.stderr);
-    let graph = serde_json::from_str(&fs::read_to_string(out.join(".graphicle/graph.json")).unwrap()).unwrap();
+    let graph =
+        serde_json::from_str(&fs::read_to_string(out.join(".graphicle/graph.json")).unwrap())
+            .unwrap();
     (graph, result.stdout)
 }
 
@@ -82,8 +88,15 @@ fn local_caller_edges(graph: &Value, caller: &str) -> BTreeSet<(String, String)>
     links(graph)
         .iter()
         .filter(|e| e["source_file"] == caller)
-        .filter(|e| ["imports_from", "imports", "calls"].contains(&e["relation"].as_str().unwrap_or("")))
-        .map(|e| (e["relation"].as_str().unwrap().to_string(), source_of(&e["target"])))
+        .filter(|e| {
+            ["imports_from", "imports", "calls"].contains(&e["relation"].as_str().unwrap_or(""))
+        })
+        .map(|e| {
+            (
+                e["relation"].as_str().unwrap().to_string(),
+                source_of(&e["target"]),
+            )
+        })
         .filter(|(_, target)| target == "alpha.ts" || target == "beta.ts")
         .collect()
 }
@@ -103,8 +116,16 @@ fn refreshes_unchanged_typescript_importers(raw: bool, change: &str) {
         point_to(&root, "alpha");
     }
     let (mut prior, _) = run(&root, &out, raw);
-    let expected = if change == "add" { BTreeSet::new() } else { all_to("alpha.ts") };
-    assert_eq!(local_caller_edges(&prior, "caller.ts"), expected, "{change} raw={raw}");
+    let expected = if change == "add" {
+        BTreeSet::new()
+    } else {
+        all_to("alpha.ts")
+    };
+    assert_eq!(
+        local_caller_edges(&prior, "caller.ts"),
+        expected,
+        "{change} raw={raw}"
+    );
     let semantic_note = json!({
         "id": "design_rationale", "label": "Port design rationale",
         "source_file": "caller.ts", "file_type": "code", "_origin": "semantic",
@@ -119,9 +140,21 @@ fn refreshes_unchanged_typescript_importers(raw: bool, change: &str) {
     }
     let (warm, _) = run(&root, &out, raw);
     let (clean, _) = run(&root, &base.join("fresh-output"), raw);
-    let expected = if change == "remove" { BTreeSet::new() } else { all_to("beta.ts") };
-    assert_eq!(local_caller_edges(&warm, "caller.ts"), expected, "{change} raw={raw}");
-    assert_eq!(local_caller_edges(&clean, "caller.ts"), expected, "{change} raw={raw}");
+    let expected = if change == "remove" {
+        BTreeSet::new()
+    } else {
+        all_to("beta.ts")
+    };
+    assert_eq!(
+        local_caller_edges(&warm, "caller.ts"),
+        expected,
+        "{change} raw={raw}"
+    );
+    assert_eq!(
+        local_caller_edges(&clean, "caller.ts"),
+        expected,
+        "{change} raw={raw}"
+    );
     assert!(
         warm["nodes"]
             .as_array()
@@ -158,7 +191,11 @@ fn extract_rechecks_lockfile_but_keeps_ordinary_edits_incremental() {
     let manifest = || fs::read_to_string(out.join(".graphicle/manifest.json")).unwrap();
     assert!(manifest().contains("pnpm-lock.yaml"), "{}", manifest());
     // The lock file is tracked, never extracted.
-    assert!(!first["nodes"].as_array().unwrap().iter().any(|n| n["source_file"].as_str().is_some_and(|s| s.contains("pnpm-lock"))));
+    assert!(!first["nodes"].as_array().unwrap().iter().any(|n| {
+        n["source_file"]
+            .as_str()
+            .is_some_and(|s| s.contains("pnpm-lock"))
+    }));
 
     let (_, stdout) = run(&root, &out, true);
     assert!(!stdout.contains(REFRESH), "{stdout}");
@@ -176,7 +213,11 @@ fn extract_rechecks_lockfile_but_keeps_ordinary_edits_incremental() {
     let (_, stdout) = run(&root, &out, true);
     assert!(!stdout.contains(REFRESH), "{stdout}");
 
-    fs::write(root.join("beta.ts"), "export function read() { return \"modified\"; }\n").unwrap();
+    fs::write(
+        root.join("beta.ts"),
+        "export function read() { return \"modified\"; }\n",
+    )
+    .unwrap();
     let (graph, stdout) = run(&root, &out, true);
     assert!(!stdout.contains(REFRESH), "{stdout}");
     assert_eq!(local_caller_edges(&graph, "caller.ts"), all_to("alpha.ts"));
@@ -194,13 +235,22 @@ fn extract_refreshes_cached_astro_imports() {
     .unwrap();
     point_to(&root, "alpha");
     let (prior, _) = run(&root, &out, true);
-    assert!(local_caller_edges(&prior, "page.astro").contains(&("imports_from".to_string(), "alpha.ts".to_string())));
+    assert!(
+        local_caller_edges(&prior, "page.astro")
+            .contains(&("imports_from".to_string(), "alpha.ts".to_string()))
+    );
 
     point_to(&root, "beta");
     let (warm, _) = run(&root, &out, true);
     let edges = local_caller_edges(&warm, "page.astro");
-    assert!(edges.contains(&("imports_from".to_string(), "beta.ts".to_string())), "{edges:?}");
-    assert!(!edges.contains(&("imports_from".to_string(), "alpha.ts".to_string())), "{edges:?}");
+    assert!(
+        edges.contains(&("imports_from".to_string(), "beta.ts".to_string())),
+        "{edges:?}"
+    );
+    assert!(
+        !edges.contains(&("imports_from".to_string(), "alpha.ts".to_string())),
+        "{edges:?}"
+    );
 }
 
 #[test]
@@ -216,9 +266,18 @@ fn a_lockfile_is_a_resolution_input_outside_the_corpus() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|v| Path::new(v.as_str().unwrap()).file_name().unwrap().to_string_lossy().into_owned())
+        .map(|v| {
+            Path::new(v.as_str().unwrap())
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect();
     assert_eq!(inputs, ["yarn.lock"]);
     let corpus = detected["files"].to_string();
-    assert!(!corpus.contains("yarn.lock") && !corpus.contains("Cargo.lock"), "{corpus}");
+    assert!(
+        !corpus.contains("yarn.lock") && !corpus.contains("Cargo.lock"),
+        "{corpus}"
+    );
 }

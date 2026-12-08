@@ -115,9 +115,12 @@ fn python_noise(name: &str) -> bool {
 /// `_collect_python_type_param_names` (Graphify 0.9.125, c341a42f): the
 /// names a PEP 695 type-parameter list declares (`T`, `T: int`, `T = int`,
 /// `*Ts`, `**P`).
+fn first_named<'t>(n: Node<'t>) -> Option<Node<'t>> {
+    named(n).into_iter().next()
+}
 fn python_type_param_names(list: Option<Node<'_>>, source: &[u8], names: &mut HashSet<String>) {
     let Some(list) = list else { return };
-    let first_named = |n: Node<'_>| named(n).into_iter().next();
+
     for child in children(list) {
         let node = if child.kind_name() == "type" {
             match first_named(child) {
@@ -166,7 +169,11 @@ pub fn python_type_parameters_in_scope(node: Node<'_>, source: &[u8]) -> HashSet
             "type_alias_statement" => {
                 if let Some(left) = n.child_by_field_name("left") {
                     let inner = first_child(left, &["generic_type"]).unwrap_or(left);
-                    python_type_param_names(first_child(inner, &["type_parameter"]), source, &mut names);
+                    python_type_param_names(
+                        first_child(inner, &["type_parameter"]),
+                        source,
+                        &mut names,
+                    );
                 }
             }
             _ => {}
@@ -3035,7 +3042,13 @@ pub fn python_collect_param_refs(node: Option<Node<'_>>, source: &[u8]) -> TypeR
             .into_iter()
             .filter(|c| matches!(c.kind_name(), "typed_parameter" | "typed_default_parameter"))
         {
-            python_collect_type_refs_with(child.child_by_field_name("type"), source, false, &mut out, &skip)
+            python_collect_type_refs_with(
+                child.child_by_field_name("type"),
+                source,
+                false,
+                &mut out,
+                &skip,
+            )
         }
     }
     out

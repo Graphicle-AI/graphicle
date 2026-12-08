@@ -22,7 +22,12 @@ fn s(v: &Value) -> String {
 
 // -- dedup --------------------------------------------------------------------
 
-fn dedup(nodes: Value, edges: Value, communities: Value, hyperedges: Option<&mut [Value]>) -> graphicle::dedup::DedupOutput {
+fn dedup(
+    nodes: Value,
+    edges: Value,
+    communities: Value,
+    hyperedges: Option<&mut [Value]>,
+) -> graphicle::dedup::DedupOutput {
     let options = graphicle::dedup::DedupOptions {
         communities: communities.as_object().unwrap().clone(),
         ..Default::default()
@@ -59,8 +64,15 @@ fn dedup_skips_non_dict_nodes_edges_and_hyperedges() {
         Some(&mut hyperedges),
     );
     let surviving: BTreeSet<String> = out.nodes.iter().map(|n| s(&n["id"])).collect();
-    let winner = if surviving.contains("cache_service") { "cache_service" } else { "cache_service_2" };
-    let expected: BTreeSet<String> = [winner, "null_lbl", "int_lbl"].iter().map(|s| s.to_string()).collect();
+    let winner = if surviving.contains("cache_service") {
+        "cache_service"
+    } else {
+        "cache_service_2"
+    };
+    let expected: BTreeSet<String> = [winner, "null_lbl", "int_lbl"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     assert_eq!(surviving, expected);
     assert_eq!(out.edges.len(), 1);
     assert_eq!(out.edges[0]["source"], winner);
@@ -76,7 +88,10 @@ fn dedup_handles_non_dict_entries_with_single_valid_node() {
         json!({"only": 0}),
         None,
     );
-    assert_eq!(out.nodes.iter().map(|n| s(&n["id"])).collect::<Vec<_>>(), ["only"]);
+    assert_eq!(
+        out.nodes.iter().map(|n| s(&n["id"])).collect::<Vec<_>>(),
+        ["only"]
+    );
     assert!(out.edges.is_empty());
 }
 
@@ -100,8 +115,14 @@ fn compute_pr_impact_skips_invalid_communities_and_non_str_paths() {
 #[test]
 fn build_community_labels_handles_malformed_data_and_non_string_labels() {
     use graphicle::prs::build_community_labels;
-    assert_eq!(build_community_labels(&json!(["not-a-dict"]), 4).unwrap(), json!({}));
-    assert_eq!(build_community_labels(&json!({"nodes": "not-a-list"}), 4).unwrap(), json!({}));
+    assert_eq!(
+        build_community_labels(&json!(["not-a-dict"]), 4).unwrap(),
+        json!({})
+    );
+    assert_eq!(
+        build_community_labels(&json!({"nodes": "not-a-list"}), 4).unwrap(),
+        json!({})
+    );
     let data = json!({"nodes": [
         "bad-node-str", null,
         {"id": "skip_comm", "label": "ignored", "community": "bad"},
@@ -147,11 +168,30 @@ fn sanitize_skips_non_dict_entries_and_non_string_fields() {
         ],
     });
     graphicle::semantic_cleanup::sanitize_semantic_fragment(&mut fragment).unwrap();
-    let ids: BTreeSet<String> = fragment["nodes"].as_array().unwrap().iter().map(|n| s(&n["id"])).collect();
-    assert_eq!(ids, ["bad_ft", "cfg", "svc"].iter().map(|s| s.to_string()).collect());
-    let svc = fragment["nodes"].as_array().unwrap().iter().find(|n| n["id"] == "svc").unwrap();
+    let ids: BTreeSet<String> = fragment["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| s(&n["id"]))
+        .collect();
+    assert_eq!(
+        ids,
+        ["bad_ft", "cfg", "svc"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    );
+    let svc = fragment["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "svc")
+        .unwrap();
     assert!(s(&svc["rationale"]).contains(prose));
-    assert_eq!(fragment["edges"], json!([{"source": "svc", "target": "cfg", "relation": "uses"}]));
+    assert_eq!(
+        fragment["edges"],
+        json!([{"source": "svc", "target": "cfg", "relation": "uses"}])
+    );
     assert_eq!(fragment["hyperedges"].as_array().unwrap().len(), 1);
     assert_eq!(fragment["hyperedges"][0]["nodes"], json!(["svc", "cfg"]));
 }
@@ -186,7 +226,8 @@ fn callflow(base: &Path, graph: Value, labels: Option<Value>, sections: Option<V
         max_sections: 4,
         ..Default::default()
     };
-    let written = graphicle::callflow_html::write_callflow_html(&options, Some("2026-12-08")).unwrap();
+    let written =
+        graphicle::callflow_html::write_callflow_html(&options, Some("2026-12-08")).unwrap();
     fs::read_to_string(written.path).unwrap()
 }
 
@@ -217,7 +258,10 @@ fn write_callflow_html_handles_malformed_nodes_links_and_hyperedges() {
     let content = callflow(dir.path(), graph, Some(json!(["not", "a", "dict"])), None);
     assert!(content.contains("ApiClient"));
     assert!(content.contains("Flow"));
-    assert!(content.contains("<tr><td>Hyperedges</td><td>3</td></tr>"), "{content}");
+    assert!(
+        content.contains("<tr><td>Hyperedges</td><td>3</td></tr>"),
+        "{content}"
+    );
 }
 
 #[test]
@@ -230,7 +274,12 @@ fn write_callflow_html_handles_malformed_sections_and_null_labels() {
         ],
         "links": [{"source": "a", "target": "b", "relation": "calls", "confidence_score": null}],
     });
-    let content = callflow(dir.path(), graph, Some(json!({"0": null, "1": "   "})), None);
+    let content = callflow(
+        dir.path(),
+        graph,
+        Some(json!({"0": null, "1": "   "})),
+        None,
+    );
     assert!(content.contains("AlphaService") && content.contains("BetaWorker"));
     assert!(!content.contains(". None<"));
 }
@@ -265,8 +314,13 @@ fn build_tree_skips_non_dict_nodes_and_non_string_source_file() {
         {"id": "blank_src", "label": "blank_fn", "source_file": "   ", "file_type": "code"},
         {"id": "good_fn", "label": "good_fn", "source_file": "src/app.py", "file_type": "code"},
     ], "links": []});
-    let rendered = graphicle::tree_html::build_tree(&graph, Some("src"), 200, None).unwrap().to_string();
-    assert!(rendered.contains("good_fn") && rendered.contains("app.py"), "{rendered}");
+    let rendered = graphicle::tree_html::build_tree(&graph, Some("src"), 200, None)
+        .unwrap()
+        .to_string();
+    assert!(
+        rendered.contains("good_fn") && rendered.contains("app.py"),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -277,7 +331,9 @@ fn build_tree_coerces_null_and_numeric_labels_for_code_nodes() {
         {"id": 777, "source_file": "src/app.py", "file_type": "code"},
         {"id": "real_sym", "label": "helper", "source_file": "src/app.py", "file_type": "code"},
     ], "links": []});
-    let rendered = graphicle::tree_html::build_tree(&graph, Some("src"), 200, None).unwrap().to_string();
+    let rendered = graphicle::tree_html::build_tree(&graph, Some("src"), 200, None)
+        .unwrap()
+        .to_string();
     for word in ["helper", "123", "777"] {
         assert!(rendered.contains(word), "{word}: {rendered}");
     }
@@ -352,13 +408,30 @@ fn mcp_tools_reject_malformed_numeric_arguments() {
         ],
         "links": [{"source": "main", "target": "helper", "relation": "calls"}],
     }));
-    let call = |name: &str, args: Value| graphicle::serve::call_graph_tool(&ctx, name, &args, None).unwrap();
-    assert!(call("query_graph", json!({"question": "helper", "depth": "bad"})).contains("error: depth must be an integer"));
-    assert!(call("query_graph", json!({"question": "helper", "token_budget": true})).contains("error: token_budget must be an integer"));
+    let call = |name: &str, args: Value| {
+        graphicle::serve::call_graph_tool(&ctx, name, &args, None).unwrap()
+    };
+    assert!(
+        call("query_graph", json!({"question": "helper", "depth": "bad"}))
+            .contains("error: depth must be an integer")
+    );
+    assert!(
+        call(
+            "query_graph",
+            json!({"question": "helper", "token_budget": true})
+        )
+        .contains("error: token_budget must be an integer")
+    );
     assert!(call("get_community", json!({})).contains("error: community_id must be an integer"));
-    assert!(call("get_community", json!({"community_id": "bad"})).contains("error: community_id must be an integer"));
+    assert!(
+        call("get_community", json!({"community_id": "bad"}))
+            .contains("error: community_id must be an integer")
+    );
     assert!(call("god_nodes", json!({"top_n": "bad"})).contains("error: top_n must be an integer"));
-    assert!(call("god_nodes", json!({"exclude_hubs_percentile": "bad"})).contains("error: exclude_hubs_percentile must be a number"));
+    assert!(
+        call("god_nodes", json!({"exclude_hubs_percentile": "bad"}))
+            .contains("error: exclude_hubs_percentile must be a number")
+    );
     // Integer strings count (upstream's `int()`).
     assert!(call("get_community", json!({"community_id": "0"})).contains("helper()"));
 }
@@ -377,7 +450,13 @@ fn query_graph_handles_mixed_int_and_str_node_ids() {
         ],
     }));
     for mode in ["bfs", "dfs"] {
-        let out = graphicle::serve::call_graph_tool(&ctx, "query_graph", &json!({"question": "alpha", "mode": mode, "depth": 2}), None).unwrap();
+        let out = graphicle::serve::call_graph_tool(
+            &ctx,
+            "query_graph",
+            &json!({"question": "alpha", "mode": mode, "depth": 2}),
+            None,
+        )
+        .unwrap();
         assert!(out.contains("beta"), "{mode}: {out}");
     }
 }
@@ -396,9 +475,18 @@ fn shortest_path_handles_null_empty_and_non_string_labels() {
             {"source": "2", "target": "3", "relation": "calls", "confidence": "EXTRACTED"},
         ],
     }));
-    let out = graphicle::serve::call_graph_tool(&ctx, "shortest_path", &json!({"source": "1", "target": "3"}), None).unwrap();
+    let out = graphicle::serve::call_graph_tool(
+        &ctx,
+        "shortest_path",
+        &json!({"source": "1", "target": "3"}),
+        None,
+    )
+    .unwrap();
     assert!(out.contains("Shortest path (2 hops):"), "{out}");
-    assert!(out.contains("1 --related--> 0 --calls [EXTRACTED]--> 3"), "{out}");
+    assert!(
+        out.contains("1 --related--> 0 --calls [EXTRACTED]--> 3"),
+        "{out}"
+    );
 }
 
 // -- report ---------------------------------------------------------------------
@@ -469,7 +557,10 @@ fn cluster_handles_null_bool_string_negative_and_non_finite_weights() {
         let communities = graphicle::cluster::cluster(&g, 1.0, None, backend).unwrap();
         let expected: BTreeSet<String> = "abcdefgh".chars().map(|c| c.to_string()).collect();
         assert_eq!(members(&communities), expected, "{backend}");
-        assert_eq!(graphicle::cluster::cluster(&g, 1.0, None, backend).unwrap(), communities);
+        assert_eq!(
+            graphicle::cluster::cluster(&g, 1.0, None, backend).unwrap(),
+            communities
+        );
     }
 }
 
@@ -489,7 +580,10 @@ fn cluster_digraph_and_multigraph_survive_malformed_weights() {
     )
     .unwrap();
     let found = members(&graphicle::cluster::cluster(&dg, 1.0, None, "auto").unwrap());
-    assert_eq!(found, ["x", "y", "z"].iter().map(|s| s.to_string()).collect());
+    assert_eq!(
+        found,
+        ["x", "y", "z"].iter().map(|s| s.to_string()).collect()
+    );
     let mg = Graph::from_node_link(
         &json!({
             "directed": false, "multigraph": true, "graph": {},

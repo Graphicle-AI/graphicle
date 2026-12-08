@@ -95,7 +95,11 @@ fn dominant_confidence(graph: &Graph, i: usize) -> Value {
 /// becomes `unnamed`), any other value its text (Graphify 0.9.125,
 /// c4ba0beb).
 fn tag_text(value: &Value) -> String {
-    if value.is_null() { String::new() } else { string(value) }
+    if value.is_null() {
+        String::new()
+    } else {
+        string(value)
+    }
 }
 pub fn to_obsidian(
     graph: &Graph,
@@ -262,7 +266,10 @@ pub fn to_obsidian(
     let mut used = BTreeSet::new();
     for (cid, _) in communities {
         let name = tag_text(&community_name(Some(*cid), labels));
-        let base = format!("{COMMUNITY_PREFIX}{}", obsidian_safe_stem(&name, comm_limit));
+        let base = format!(
+            "{COMMUNITY_PREFIX}{}",
+            obsidian_safe_stem(&name, comm_limit)
+        );
         let mut candidate = base.clone();
         let mut n = 1;
         while used.contains(&candidate.to_lowercase()) {

@@ -41,8 +41,16 @@ pub struct TsCallableScopes<'t> {
 fn ts_module_function_name(root: Node<'_>, name: &str, source: &[u8]) -> bool {
     named(root)
         .into_iter()
-        .filter(|c| matches!(c.kind_name(), "function_declaration" | "generator_function_declaration"))
-        .filter(|c| c.child_by_field_name("name").is_some_and(|n| read_text(n, source) == name))
+        .filter(|c| {
+            matches!(
+                c.kind_name(),
+                "function_declaration" | "generator_function_declaration"
+            )
+        })
+        .filter(|c| {
+            c.child_by_field_name("name")
+                .is_some_and(|n| read_text(n, source) == name)
+        })
         .count()
         == 1
 }
@@ -478,9 +486,9 @@ impl<'a, 't> Engine<'a, 't> {
             return None;
         }
         let target = read_text(initializer, self.source);
-        let scope = self
-            .ts_property_receiver_bindings
-            .binding_scope(initializer, &target, self.source)?;
+        let scope =
+            self.ts_property_receiver_bindings
+                .binding_scope(initializer, &target, self.source)?;
         let mut root = call;
         while let Some(p) = root.parent() {
             root = p;

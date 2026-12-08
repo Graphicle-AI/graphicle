@@ -601,9 +601,7 @@ pub fn incremental_from_full(
         // A language change invalidates even identical bytes and legacy
         // rows (0.9.87, #2961).
         let stored_lang = stored.get("language").filter(|v| !v.is_null()).cloned();
-        if !stored.is_null()
-            && crate::rcfile::cache_salt(p).map(Value::String) != stored_lang
-        {
+        if !stored.is_null() && crate::rcfile::cache_salt(p).map(Value::String) != stored_lang {
             true
         } else if let Some(n) = numeric(stored) {
             current != n
@@ -674,12 +672,6 @@ pub fn incremental_from_full(
             }
         }
     }
-    let object = full.as_object_mut().unwrap();
-    object.insert("incremental".into(), json!(true));
-    object.insert("new_files".into(), new);
-    object.insert("unchanged_files".into(), unchanged);
-    object.insert("new_total".into(), json!(total));
-    object.insert("deleted_files".into(), json!(deleted));
     // A resolver input that changed, appeared or left re-resolves every
     // JS/TS importer (Graphify 0.9.122, #5533).
     let input_moved = new

@@ -274,7 +274,9 @@ fn records(fragment: &Value, key: &str) -> Vec<Value> {
 }
 /// A non-empty string field.
 fn text_id<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
-    row.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+    row.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
 }
 pub fn sanitize_semantic_fragment(fragment: &mut Value) -> Result<Vec<String>> {
     if !fragment.is_object() {
@@ -322,7 +324,10 @@ pub fn sanitize_semantic_fragment(fragment: &mut Value) -> Result<Vec<String>> {
         let Some(source) = text_id(&nodes[i], "id") else {
             continue;
         };
-        let text = nodes[i]["label"].as_str().unwrap_or("").trim_matches(py_space);
+        let text = nodes[i]["label"]
+            .as_str()
+            .unwrap_or("")
+            .trim_matches(py_space);
         if text.is_empty() {
             continue;
         }

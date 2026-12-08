@@ -365,8 +365,10 @@ impl Detector {
                     // These lock files can move JS/TS edges without changing
                     // source bytes: tracked for the manifest, outside the
                     // corpus (Graphify 0.9.122, #5533).
-                    if ty::contains("_SKIP_FILES", &p.file_name().unwrap_or_default().to_string_lossy())
-                        && crate::watch::is_resolution_input(p)
+                    if ty::contains(
+                        "_SKIP_FILES",
+                        &p.file_name().unwrap_or_default().to_string_lossy(),
+                    ) && crate::watch::is_resolution_input(p)
                     {
                         return Checked::ResolutionInput;
                     }

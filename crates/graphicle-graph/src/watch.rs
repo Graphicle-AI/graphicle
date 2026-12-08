@@ -231,7 +231,11 @@ pub fn added_import_partners(
     let mut stored_sources = BTreeSet::new();
     let mut placeholders = BTreeSet::new();
     for node in stored_nodes {
-        let Some(id) = node.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(id) = node
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         match source_of(node) {
@@ -259,7 +263,8 @@ pub fn added_import_partners(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         // `./api` resolves to `api.d.ts` too: its module name is `api`.
-        if [".ts", ".mts", ".cts"].contains(&suffix.as_str()) && stem.to_lowercase().ends_with(".d") {
+        if [".ts", ".mts", ".cts"].contains(&suffix.as_str()) && stem.to_lowercase().ends_with(".d")
+        {
             stem.truncate(stem.len() - 2);
         }
         let directory = suffix == ".go" || ["index", "__init__", "mod"].contains(&stem.as_str());
@@ -268,7 +273,11 @@ pub fn added_import_partners(
             .and_then(Path::file_name)
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let parts = if directory { vec![stem, parent] } else { vec![stem] };
+        let parts = if directory {
+            vec![stem, parent]
+        } else {
+            vec![stem]
+        };
         for part in parts {
             let name = crate::ids::make_id([part.as_str()]);
             if !name.is_empty() {
@@ -307,7 +316,10 @@ pub fn added_import_partners(
             partners.insert(owner);
         }
     }
-    partners.iter().filter_map(|k| corpus.get(k).cloned()).collect()
+    partners
+        .iter()
+        .filter_map(|k| corpus.get(k).cloned())
+        .collect()
 }
 /// `_JS_REEXPORT_RE` (Graphify 0.9.124, #5636): `export * from`, `export *
 /// as ns from`, `export { a, b as c } from`, `export type { T } from`. A match

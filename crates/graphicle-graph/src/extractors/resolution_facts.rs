@@ -538,8 +538,14 @@ pub fn ts_type_parameters_in_scope(n: Node<'_>, s: &[u8]) -> HashSet<String> {
     let mut current = Some(n);
     while let Some(decl) = current {
         if TS_GENERIC_DECL_TYPES.contains(&decl.kind_name()) {
-            for params in children(decl).into_iter().filter(|c| c.kind_name() == "type_parameters") {
-                for param in children(params).into_iter().filter(|c| c.kind_name() == "type_parameter") {
+            for params in children(decl)
+                .into_iter()
+                .filter(|c| c.kind_name() == "type_parameters")
+            {
+                for param in children(params)
+                    .into_iter()
+                    .filter(|c| c.kind_name() == "type_parameter")
+                {
                     let name = param
                         .child_by_field_name("name")
                         .or_else(|| first_child(param, &["type_identifier"]));
