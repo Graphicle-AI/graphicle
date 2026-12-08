@@ -438,7 +438,7 @@ pub fn to_obsidian(
 }
 /// `_valid_canvas_weight` (Graphify 0.9.124, 24e1bb0e): an edge weight as
 /// a finite float, 1.0 for anything else.
-fn valid_canvas_weight(raw: &Value) -> f64 {
+pub(crate) fn valid_canvas_weight(raw: &Value) -> f64 {
     let w = match raw {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => s.trim().parse::<f64>().ok(),

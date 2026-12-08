@@ -194,15 +194,19 @@ fn random_position(rng: &mut Mt19937) -> f64 {
     let b = rng.next_u32() >> 6;
     ((a as u64) * 67_108_864 + b as u64) as f64 / 9_007_199_254_740_992.0
 }
-fn weights(graph: &Graph) -> Result<Vec<BTreeMap<usize, f64>>> {
+/// Edge weights for the layout. `safe` (Graphify 0.9.126, 01323c92, the
+/// SVG export): a null, bool, non-numeric or non-finite weight counts 1.0
+/// and a numeric string its value, instead of failing.
+fn weights(graph: &Graph, safe: bool) -> Result<Vec<BTreeMap<usize, f64>>> {
     let mut out = vec![BTreeMap::new(); graph.nodes.len()];
     for (u, v, e) in graph.iter_edges() {
-        let weight = e
-            .attributes
-            .get("weight")
-            .map(|v| v.as_f64().ok_or("SVG edge weight must be numeric"))
-            .transpose()?
-            .unwrap_or(1.0);
+        let weight = match e.attributes.get("weight") {
+            Some(raw) if safe => crate::export_obsidian::valid_canvas_weight(raw),
+            raw => raw
+                .map(|v| v.as_f64().ok_or("SVG edge weight must be numeric"))
+                .transpose()?
+                .unwrap_or(1.0),
+        };
         if !weight.is_finite() {
             return Err("SVG edge weight must be finite".into());
         }
@@ -214,6 +218,10 @@ fn weights(graph: &Graph) -> Result<Vec<BTreeMap<usize, f64>>> {
     Ok(out)
 }
 pub fn spring_layout(graph: &Graph) -> Result<Vec<[f64; 2]>> {
+    spring_layout_with(graph, false)
+}
+/// [`spring_layout`]; `safe` coerces invalid edge weights as [`weights`].
+fn spring_layout_with(graph: &Graph, safe: bool) -> Result<Vec<[f64; 2]>> {
     let n = graph.nodes.len();
     if n == 0 {
         return Ok(vec![]);
@@ -226,7 +234,7 @@ pub fn spring_layout(graph: &Graph) -> Result<Vec<[f64; 2]>> {
         .map(|_| [random_position(&mut rng), random_position(&mut rng)])
         .collect::<Vec<_>>();
     let k = 2.0 / ((n as f64).sqrt() + 1.0);
-    let w = weights(graph)?;
+    let w = weights(graph, safe)?;
     if n < 500 {
         let max = |d: usize| pos.iter().map(|p| p[d]).fold(f64::NEG_INFINITY, f64::max);
         let min = |d: usize| pos.iter().map(|p| p[d]).fold(f64::INFINITY, f64::min);
@@ -395,7 +403,7 @@ pub fn to_svg(
     if !figsize.0.is_finite() || !figsize.1.is_finite() || figsize.0 <= 0.0 || figsize.1 <= 0.0 {
         return Err("Figure size must be finite and positive".into());
     }
-    let pos = spring_layout(graph)?;
+    let pos = spring_layout_with(graph, true)?;
     let assign = assignments(graph, communities);
     let degree = (0..graph.nodes.len())
         .map(|i| analyze::degree(graph, i))
@@ -478,14 +486,22 @@ pub fn to_svg(
     }
     svg.push_str("</g>\n");
     if !labels.is_empty() {
-        let entries = labels
-            .iter()
+        // Ordered by the id's text, a null label shows the id (Graphify
+        // 0.9.126, 01323c92).
+        let mut ordered = labels.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|(cid, _)| cid.to_string());
+        let entries = ordered
+            .into_iter()
             .map(|(cid, label)| {
                 (
                     *cid,
                     format!(
                         "{} ({})",
-                        string(label),
+                        if label.is_null() {
+                            cid.to_string()
+                        } else {
+                            string(label)
+                        },
                         communities
                             .iter()
                             .find(|(c, _)| c == cid)
