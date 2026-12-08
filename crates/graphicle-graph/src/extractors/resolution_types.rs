@@ -283,6 +283,7 @@ pub fn merge_decl_def_classes(nodes: &mut Vec<Value>, edges: &mut Vec<Value>) {
         cpp_separate.extend(children);
     }
     let mut drop: BTreeSet<usize> = BTreeSet::new();
+    let mut merged_ids: BTreeSet<String> = BTreeSet::new();
     for (id, indices) in groups.iter().filter(|(_, v)| v.len() > 1) {
         if cpp_separate.contains(id) {
             continue;
@@ -364,6 +365,7 @@ pub fn merge_decl_def_classes(nodes: &mut Vec<Value>, edges: &mut Vec<Value>) {
             }
         }
         drop.extend(indices.iter().filter(|i| **i != keep).copied());
+        merged_ids.insert(id.to_string());
     }
     if drop.is_empty() {
         return;
@@ -376,6 +378,12 @@ pub fn merge_decl_def_classes(nodes: &mut Vec<Value>, edges: &mut Vec<Value>) {
     });
     let mut seen = BTreeSet::new();
     edges.retain(|e| {
+        // Only edges touching a merged id are twins: unrelated files can
+        // still share raw ids here, and self-loops are real (Graphify
+        // 0.9.121, 1f606507).
+        if !merged_ids.contains(s(e, "source")) && !merged_ids.contains(s(e, "target")) {
+            return true;
+        }
         // A repeat call site is not a merge twin: kept for the build's
         // `also_seen` (Graphify 0.9.115, #5362).
         let site = if s(e, "relation") == "calls" {

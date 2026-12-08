@@ -452,6 +452,9 @@ pub struct Plan {
     protected: HashSet<String>,
     /// Stored non-AST ids of the `<id>__ast_<hash>` form.
     stored_non_ast_aliases: HashSet<String>,
+    /// Sourceless AST reference nodes among `nodes` that a stored edge
+    /// touched (Graphify 0.9.121, 5867b1f6).
+    previously_referenced: BTreeSet<String>,
 }
 /// The part of [`reconcile`] that reads only the stored graph, the file
 /// system and the ignore rules, never the new extraction: every filter is a
@@ -739,6 +742,20 @@ pub fn plan(
             }
         }
     }
+    let sourceless_ast = nodes
+        .iter()
+        .filter(|n| !n.get("source_file").is_some_and(build::truthy) && build::is_ast_tier(n))
+        .map(|n| text(n, "id"))
+        .collect::<BTreeSet<_>>();
+    let previously_referenced = if sourceless_ast.is_empty() {
+        BTreeSet::new()
+    } else {
+        stored_edges
+            .iter()
+            .flat_map(|e| [text(e, "source"), text(e, "target")])
+            .filter(|id| sourceless_ast.contains(id))
+            .collect()
+    };
     Plan {
         sp,
         deleted_paths,
@@ -749,6 +766,7 @@ pub fn plan(
         carried_reverse,
         protected,
         stored_non_ast_aliases,
+        previously_referenced,
     }
 }
 /// The `_origin` a stored node has once upstream's `_backfill_origin` ran:
@@ -854,6 +872,7 @@ pub fn finish(
         carried_reverse,
         protected,
         stored_non_ast_aliases,
+        previously_referenced,
     } = plan;
     if !carried_reverse.is_empty() {
         for edge in result["edges"].as_array_mut().into_iter().flatten() {
@@ -973,7 +992,16 @@ pub fn finish(
     // An external import stub exists only so an import edge has a declared
     // endpoint (#2873), and every write mints the ones still needed: one whose
     // last edge is gone is dropped, as a fresh build would not have it (0.9.80).
-    if preserved.iter().any(build::is_external_stub) {
+    // A sourceless AST reference node (Kotlin's `MutableList`) that lost its
+    // last edge in this run goes too; one a full build leaves edgeless stays
+    // (Graphify 0.9.121, 5867b1f6).
+    let droppable = |node: &Value| {
+        build::is_external_stub(node)
+            || (!node.get("source_file").is_some_and(build::truthy)
+                && build::is_ast_tier(node)
+                && previously_referenced.contains(&text(node, "id")))
+    };
+    if preserved.iter().any(droppable) {
         let mut referenced = BTreeSet::new();
         for edge in result["edges"]
             .as_array()
@@ -1004,7 +1032,7 @@ pub fn finish(
             }
         }
         preserved.retain(|node| {
-            !build::is_external_stub(node)
+            !droppable(node)
                 || python_compat::scalar_key(node.get("id").unwrap_or(&Value::Null))
                     .is_some_and(|id| referenced.contains(&id))
         });

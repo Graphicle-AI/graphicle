@@ -2977,13 +2977,23 @@ fn python_import_bound_names(node: Node<'_>, source: &[u8]) -> Vec<String> {
     }
     names
 }
-/// `_python_call_shadowed_by_local_import` (Graphify 0.9.120, #5421):
-/// whether the nearest enclosing function or class body imports `name`
-/// itself (not in a nested def, class or lambda). Reached through anything
-/// but that body (a default, a decorator), the call is left unshadowed.
+/// `_python_call_shadowed_by_local_import` (Graphify 0.9.120, #5421;
+/// 0.9.121): whether an enclosing function body, or a directly enclosing
+/// class body, imports `name` itself (not in a nested def, class or
+/// lambda). Reached through anything but a function's body (a default, a
+/// decorator), the call is left unshadowed and the climb stops.
 fn python_call_shadowed_by_local_import(node: Node<'_>, name: &str, source: &[u8]) -> bool {
     let mut n = node;
+    // A closure keeps an outer function's own import visible to a nested
+    // `def`, so a miss climbs to the next enclosing function; a class body's
+    // own bindings reach only code directly in it (Graphify 0.9.121,
+    // 6383d5bd).
+    let mut own_scope = true;
     while let Some(parent) = n.parent() {
+        if parent.kind_name() == "class_definition" && !own_scope {
+            n = parent;
+            continue;
+        }
         if matches!(
             parent.kind_name(),
             "function_definition" | "class_definition"
@@ -2991,25 +3001,35 @@ fn python_call_shadowed_by_local_import(node: Node<'_>, name: &str, source: &[u8
             let Some(body) = parent.child_by_field_name("body").filter(|b| *b == n) else {
                 return false;
             };
-            let mut stack = children(body);
-            while let Some(child) = stack.pop() {
-                match child.kind_name() {
-                    "function_definition" | "class_definition" | "lambda" => {}
-                    "import_statement" | "import_from_statement" => {
-                        if python_import_bound_names(child, source)
-                            .iter()
-                            .any(|b| b == name)
-                        {
-                            return true;
-                        }
-                        stack.extend(children(child));
-                    }
-                    _ => stack.extend(children(child)),
-                }
+            if python_local_imports_bind(body, name, source) {
+                return true;
             }
-            return false;
+            own_scope = false;
+            n = parent;
+            continue;
         }
         n = parent;
+    }
+    false
+}
+/// `name in _python_local_import_names(parent)`: the body's own import
+/// statements (nested scopes excluded) bind `name`.
+fn python_local_imports_bind(body: Node<'_>, name: &str, source: &[u8]) -> bool {
+    let mut stack = children(body);
+    while let Some(child) = stack.pop() {
+        match child.kind_name() {
+            "function_definition" | "class_definition" | "lambda" => {}
+            "import_statement" | "import_from_statement" => {
+                if python_import_bound_names(child, source)
+                    .iter()
+                    .any(|b| b == name)
+                {
+                    return true;
+                }
+                stack.extend(children(child));
+            }
+            _ => stack.extend(children(child)),
+        }
     }
     false
 }

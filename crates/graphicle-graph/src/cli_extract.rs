@@ -714,6 +714,31 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 Some(&paths_for(&files, "code")[..]),
                 &prune.iter().map(PathBuf::from).collect::<Vec<_>>(),
             );
+            // Files whose ids collide with a changed or deleted one are
+            // salted apart only when extracted in one batch (Graphify
+            // 0.9.121, 5867b1f6).
+            let identity = |sf: &str| {
+                (!sf.is_empty()).then(|| {
+                    crate::detect_ignore::absolute_lexical(&target.join(sf))
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+            };
+            let gone = strings(&detection["deleted_files"])
+                .into_iter()
+                .chain(strings(&detection["excluded_files"]))
+                .filter_map(|p| identity(&p))
+                .collect();
+            let partners = crate::watch::id_collision_partners(
+                &code,
+                &gone,
+                &paths_for(&files, "code"),
+                ar(&existing["nodes"]),
+                &identity,
+                &target,
+                &|_| false,
+            );
+            code.extend(partners);
         }
         let extracted = (!code.is_empty()).then(|| {
             let (ns, es) = context(&existing, &target, &detection["unchanged_files"], &code);

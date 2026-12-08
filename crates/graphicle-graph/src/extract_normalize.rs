@@ -436,6 +436,29 @@ pub fn normalize_ids<P: PerFile>(
             }
         }
     }
+    // Nodes this batch emits for a file that is not in it, such as the
+    // code-behind class a XAML file embeds from Foo.xaml.cs: on an update
+    // that edits only Foo.xaml its scan-path id would keep the absolute
+    // checkout path (Graphify 0.9.121, 1b00dda7).
+    for n in nodes.iter() {
+        let sf = s(n, "source_file");
+        if sf.is_empty() {
+            continue;
+        }
+        let original = PathBuf::from(sf);
+        let full = resolved(&original);
+        if !seen.insert(full.clone()) {
+            continue;
+        }
+        if !full.starts_with(root) || !crate::inputs::is_file(&full) {
+            continue;
+        }
+        remap_paths.push(full.clone());
+        if original != full {
+            seen.insert(original.clone());
+            remap_paths.push(original);
+        }
+    }
     for path in remap_paths {
         let full = resolved(&path);
         let Ok(rel) = path.strip_prefix(root).or_else(|_| full.strip_prefix(root)) else {

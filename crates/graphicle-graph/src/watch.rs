@@ -111,6 +111,96 @@ fn open_marker_to_append(path: &Path) -> std::io::Result<File> {
     options.create(true).append(true);
     crate::fsutil::open_write_no_follow(path, &options)
 }
+/// `_id_collision_partners` (Graphify 0.9.121, 5867b1f6): corpus files that
+/// must be re-extracted together with `targets`. Extraction salts a node id
+/// two files both produce into `make_id(<path>, <id>)` only when they are in
+/// one batch, so an incremental run that re-extracted one alone gave it the
+/// bare id a full build never uses. Partners share a target's file-node id,
+/// or hold a salted node whose bare id a target's or deleted file's salted
+/// node also carries, repeated until no new file joins. `identity` maps a
+/// stored `source_file` to its absolute posix form; `exclude` drops files
+/// (semantic documents). Existence goes through `inputs::is_file`.
+pub fn id_collision_partners(
+    targets: &[PathBuf],
+    deleted: &BTreeSet<String>,
+    code_files: &[PathBuf],
+    stored_nodes: &[Value],
+    identity: &dyn Fn(&str) -> Option<String>,
+    root: &Path,
+    exclude: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let key = |p: &Path| {
+        crate::detect_ignore::absolute_lexical(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let root = crate::detect_ignore::absolute_lexical(root);
+    let rel = |p: &str| {
+        crate::detect_ignore::absolute_lexical(Path::new(p))
+            .strip_prefix(&root)
+            .ok()
+            .map(Path::to_path_buf)
+    };
+    let mut corpus: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for path in code_files {
+        let absolute = crate::detect_ignore::absolute_lexical(path);
+        if !exclude(&absolute) && crate::inputs::is_file(&absolute) {
+            corpus.insert(key(&absolute), absolute);
+        }
+    }
+    // Salted nodes per stored source: (source identity, bare id).
+    let mut salted: Vec<(String, String)> = vec![];
+    for node in stored_nodes {
+        let (Some(id), Some(source)) = (
+            node.get("id").and_then(Value::as_str),
+            identity(node.get("source_file").and_then(Value::as_str).unwrap_or("")),
+        ) else {
+            continue;
+        };
+        let Some(r) = rel(&source) else { continue };
+        let prefix = format!(
+            "{}_",
+            crate::ids::make_id([r.to_string_lossy().replace('\\', "/").as_str()])
+        );
+        if let Some(bare) = id.strip_prefix(&prefix).filter(|b| !b.is_empty()) {
+            salted.push((source, bare.to_string()));
+        }
+    }
+    let have = targets.iter().map(|p| key(p)).collect::<BTreeSet<_>>();
+    let mut group = have.iter().cloned().chain(deleted.iter().cloned()).collect::<BTreeSet<_>>();
+    let stems = group
+        .iter()
+        .filter_map(|g| rel(g))
+        .map(|r| crate::extract_merge::file_node_id(&r))
+        .collect::<BTreeSet<_>>();
+    for (k, absolute) in &corpus {
+        if rel(&absolute.to_string_lossy())
+            .is_some_and(|r| stems.contains(&crate::extract_merge::file_node_id(&r)))
+        {
+            group.insert(k.clone());
+        }
+    }
+    loop {
+        let bare = salted
+            .iter()
+            .filter(|(source, _)| group.contains(source))
+            .map(|(_, raw)| raw.as_str())
+            .collect::<BTreeSet<_>>();
+        let joined = salted
+            .iter()
+            .filter(|(source, raw)| bare.contains(raw.as_str()) && !group.contains(source))
+            .map(|(source, _)| source.clone())
+            .collect::<BTreeSet<_>>();
+        if joined.is_empty() {
+            break;
+        }
+        group.extend(joined);
+    }
+    group
+        .difference(&have)
+        .filter_map(|k| corpus.get(k).cloned())
+        .collect()
+}
 pub fn queue_pending(out: &Path, changed: &[PathBuf]) -> Result<()> {
     if changed.is_empty() {
         return Ok(());
@@ -2280,6 +2370,21 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             Some(&code[..]),
             &deleted_ids.iter().map(PathBuf::from).collect::<Vec<_>>(),
         );
+        // Files whose ids collide with a changed or deleted one are salted
+        // apart only when extracted in one batch (Graphify 0.9.121).
+        let partners = id_collision_partners(
+            &targets,
+            &deleted_ids
+                .iter()
+                .map(|d| d.replace('\\', "/"))
+                .collect(),
+            &code,
+            items_ref(&existing, "nodes"),
+            &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
+            &watch_root,
+            &|p: &Path| semantic_docs.contains(p),
+        );
+        targets.extend(partners);
         let live = code
             .iter()
             .map(|p| sp.absolute_identity(&p.to_string_lossy(), &project_root))
