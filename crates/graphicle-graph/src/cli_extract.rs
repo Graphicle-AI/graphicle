@@ -815,6 +815,17 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 &|_| false,
             );
             code.extend(shadowed);
+            // Python importers an added module or package now shadows or
+            // joins (Graphify 0.9.127, 4cb0331c).
+            let py_shadowed = crate::watch::py_shadowed_importers(
+                &code,
+                &paths_for(&files, "code"),
+                ar(&existing["nodes"]),
+                links,
+                &identity,
+                &|_| false,
+            );
+            code.extend(py_shadowed);
             // Importers that resolved through a changed or deleted JS/TS
             // barrel (Graphify 0.9.124, #5636).
             let barrel_importers = crate::watch::js_barrel_importers(

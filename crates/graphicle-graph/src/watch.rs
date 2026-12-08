@@ -452,6 +452,154 @@ pub fn js_shadowed_importers(
         .filter_map(|k| corpus.get(k).cloned())
         .collect()
 }
+/// `_PY_SHADOW_SUFFIXES` (Graphify 0.9.127, 4cb0331c).
+const PY_SHADOW_SUFFIXES: [&str; 2] = [".py", ".pyi"];
+fn is_py_source(source: &str) -> bool {
+    let lower = source.to_lowercase();
+    PY_SHADOW_SUFFIXES.iter().any(|s| lower.ends_with(s))
+}
+/// `_has_py_import`: whether a Python file holds an import statement. Read
+/// through [`crate::extractors::base::read_source_text`] (remote paths
+/// refused); an unreadable file has none.
+fn has_py_import(path: &Path) -> bool {
+    static IMPORT_STMT: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?:^|\n)\s*(?:from\b|import\b)").unwrap());
+    crate::extractors::base::read_source_text(path, false)
+        .is_ok_and(|text| IMPORT_STMT.is_match(&text))
+}
+/// `_py_shadowed_targets` (Graphify 0.9.127, 4cb0331c): the existing Python
+/// files whose importers may re-resolve when `source` is added, and the
+/// enclosing package `__init__` files, checked directly because a package
+/// `__init__.py` holding `from . import mod` has no self-import edge. For
+/// `pkg/mod.py`: `pkg/__init__.py(i)` and the sibling `mod.py(i)`. For
+/// `pkg/sub/__init__.py`: the sibling `__init__`, the parent
+/// `pkg/__init__.py(i)` and the module `pkg/sub.py(i)` the package shadows.
+fn py_shadowed_targets(source: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let posix = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let path = Path::new(source);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let mut targets = BTreeSet::new();
+    let mut enclosing = BTreeSet::new();
+    if stem == "__init__" {
+        for suffix in PY_SHADOW_SUFFIXES {
+            let sibling = posix(&parent.join(format!("__init__{suffix}")));
+            if sibling != source {
+                targets.insert(sibling);
+            }
+        }
+        if let Some(name) = parent.file_name().filter(|n| !n.is_empty())
+            && let Some(grand) = parent.parent().filter(|g| *g != parent)
+        {
+            let name = name.to_string_lossy();
+            for suffix in PY_SHADOW_SUFFIXES {
+                targets.insert(posix(&grand.join(format!("{name}{suffix}"))));
+                let init = posix(&grand.join(format!("__init__{suffix}")));
+                targets.insert(init.clone());
+                enclosing.insert(init);
+            }
+        }
+    } else {
+        for suffix in PY_SHADOW_SUFFIXES {
+            let sibling = posix(&parent.join(format!("{stem}{suffix}")));
+            if sibling != source {
+                targets.insert(sibling);
+            }
+            let init = posix(&parent.join(format!("__init__{suffix}")));
+            targets.insert(init.clone());
+            enclosing.insert(init);
+        }
+    }
+    (targets, enclosing)
+}
+/// `_py_shadowed_importers` (Graphify 0.9.127, 4cb0331c): unchanged Python
+/// files whose import can now bind to an added module or package, and the
+/// enclosing package `__init__` files that import anything.
+pub fn py_shadowed_importers(
+    targets: &[PathBuf],
+    code_files: &[PathBuf],
+    stored_nodes: &[Value],
+    stored_edges: &[Value],
+    identity: &dyn Fn(&str) -> Option<String>,
+    exclude: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut corpus: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for path in code_files {
+        let absolute = crate::detect_ignore::absolute_lexical(path);
+        if exclude(&absolute) || !crate::inputs::is_file(&absolute) {
+            continue;
+        }
+        if let Some(key) = identity(&absolute.to_string_lossy()) {
+            corpus.insert(key, absolute);
+        }
+    }
+    let source_of = |v: &Value| -> Option<String> {
+        v.get("source_file")
+            .filter(|s| crate::build::truthy(s))
+            .and_then(|s| identity(&crate::python_compat::string(s)))
+    };
+    let mut node_source: BTreeMap<&str, String> = BTreeMap::new();
+    for node in stored_nodes {
+        if let (Some(id), Some(source)) = (node.get("id").and_then(Value::as_str), source_of(node))
+        {
+            node_source.insert(id, source);
+        }
+    }
+    let stored_sources = node_source.values().cloned().collect::<BTreeSet<_>>();
+    let have = targets
+        .iter()
+        .filter_map(|p| identity(&p.to_string_lossy()))
+        .collect::<BTreeSet<_>>();
+    let mut shadowed = BTreeSet::new();
+    let mut enclosing = BTreeSet::new();
+    for source in have.difference(&stored_sources) {
+        if is_py_source(source) {
+            let (t, e) = py_shadowed_targets(source);
+            shadowed.extend(t);
+            enclosing.extend(e);
+        }
+    }
+    if shadowed.is_empty() {
+        return vec![];
+    }
+    let mut partners = BTreeSet::new();
+    for edge in stored_edges {
+        let relation = edge.get("relation").and_then(Value::as_str).unwrap_or("");
+        if !["imports", "imports_from", "re_exports"].contains(&relation) {
+            continue;
+        }
+        let Some(owner) = source_of(edge) else {
+            continue;
+        };
+        if have.contains(&owner) || !corpus.contains_key(&owner) || !is_py_source(&owner) {
+            continue;
+        }
+        if let Some(target) = edge
+            .get("target")
+            .and_then(Value::as_str)
+            .and_then(|t| node_source.get(t))
+            && *target != owner
+            && shadowed.contains(target)
+        {
+            partners.insert(owner);
+        }
+    }
+    for init in enclosing {
+        if !have.contains(&init)
+            && let Some(path) = corpus.get(&init)
+            && has_py_import(path)
+        {
+            partners.insert(init);
+        }
+    }
+    partners
+        .iter()
+        .filter_map(|k| corpus.get(k).cloned())
+        .collect()
+}
 /// `_js_barrel_importers` (Graphify 0.9.124, 937a7cf7, #5636): unchanged
 /// JS/TS files that resolved an import through a changed or deleted barrel,
 /// and through importers that are barrels themselves. A barrel had a
@@ -2871,6 +3019,17 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             &|p: &Path| semantic_docs.contains(p),
         );
         targets.extend(shadowed);
+        // Python importers an added module or package now shadows or joins
+        // (Graphify 0.9.127, 4cb0331c).
+        let py_shadowed = py_shadowed_importers(
+            &targets,
+            &code,
+            items_ref(&existing, "nodes"),
+            edges,
+            &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
+            &|p: &Path| semantic_docs.contains(p),
+        );
+        targets.extend(py_shadowed);
         // Importers that resolved through a changed or deleted JS/TS barrel
         // (Graphify 0.9.124, #5636).
         let barrel_importers = js_barrel_importers(
