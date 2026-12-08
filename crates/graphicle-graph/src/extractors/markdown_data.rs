@@ -120,7 +120,7 @@ pub const CODE_EXTENSIONS: &[&str] = &[
 /// Graphify 0.9.95 (#2214) moved `.yaml`/`.yml` to the code extensions; a
 /// code-span mention tests the union, which is unchanged.
 pub const DOC_EXTENSIONS: &[&str] = &[
-    ".html", ".j2", ".jinja", ".jinja2", ".md", ".mdx", ".qmd", ".rst", ".skill", ".txt",
+    ".html", ".j2", ".jinja", ".jinja2", ".md", ".mdx", ".qmd", ".rst", ".skill", ".tpl", ".txt",
 ];
 pub const SKIP_DIRS: &[&str] = &[
     "*.egg-info",

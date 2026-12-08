@@ -127,6 +127,7 @@
     ".qmd",
     ".rst",
     ".skill",
+    ".tpl",
     ".txt"
   ],
   "PAPER_EXTENSIONS": [

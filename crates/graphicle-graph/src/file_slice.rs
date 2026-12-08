@@ -23,6 +23,7 @@ pub const SPLITTABLE_TEXT_SUFFIXES: &[&str] = &[
     ".j2",
     ".jinja",
     ".jinja2",
+    ".tpl",
 ];
 pub const CONVERTED_TEXT_SUFFIXES: &[&str] = &[".pdf"];
 pub const CONVERTED_TEXT_CACHE_MAX: usize = 64;
