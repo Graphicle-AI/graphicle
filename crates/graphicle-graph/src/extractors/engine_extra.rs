@@ -554,6 +554,11 @@ impl<'a, 't> Engine<'a, 't> {
                     let file = self.file.clone();
                     self.edge(&file, &id, "contains", line, None, Value::Null);
                 }
+                // The alias's written qualified name (`Clock::duration` for
+                // `namespace Clock { using duration = ...; }`), so a qualified
+                // reference in another file can bind to it (0.9.127, #5219).
+                let qualified = super::engine_scope::cpp_qualified_name(n, &alias, self.source);
+                self.note_cpp_qualified(&id, qualified);
             }
             return false;
         }

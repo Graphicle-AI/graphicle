@@ -267,6 +267,9 @@ pub(crate) struct Engine<'a, 't> {
     /// C++: the literal qualified identity of each class and out-of-line
     /// definition, `""` when two disagree (Graphify 0.9.101).
     pub cpp_qualified: BTreeMap<String, String>,
+    /// C++: the file's `namespace N = outer::net;` aliases, read on the
+    /// first qualified type reference (Graphify 0.9.127, #5219).
+    pub cpp_namespace_aliases: Option<BTreeMap<String, String>>,
     /// Python: the labels of the file's non-method definitions; a bare `f()`
     /// in a method body never names a method (Graphify 0.9.101).
     pub python_free_labels: Table,
@@ -1054,6 +1057,50 @@ impl<'a, 't> Engine<'a, 't> {
         }
         id
     }
+    /// A C++ type written with a project qualifier (`Clock::duration`,
+    /// `_CppQualifiedName`, Graphify 0.9.127, #5219). A qualifier that is a
+    /// namespace alias of this file is expanded first (`std` then means the
+    /// standard library's stub). A local declaration of the same tail under
+    /// another qualifier is not this type. Not declared here: a stub of its
+    /// own remembering the qualifier, so the rewire binds it only to
+    /// `...::Clock::duration`. The slug alone folds `::`, `_` and case, so a
+    /// digest of the exact written path keeps each qualified name apart.
+    pub fn ensure_cpp_qualified(&mut self, name: &str, qualifier: &str, at: Node<'_>) -> String {
+        if self.cpp_namespace_aliases.is_none() {
+            let mut root = at;
+            while let Some(p) = root.parent() {
+                root = p;
+            }
+            self.cpp_namespace_aliases = Some(cpp_namespace_aliases(root, self.source));
+        }
+        let expanded = cpp_expand_namespace_alias(
+            qualifier,
+            self.cpp_namespace_aliases.as_ref().expect("aliases read above"),
+        );
+        if expanded == "std" || expanded.starts_with("std::") {
+            return self.ensure_cpp_std(name);
+        }
+        if let Some(declared) = self.decl.lookup(name) {
+            let known = self.cpp_qualified.get(&declared).filter(|q| !q.is_empty());
+            if known.is_none_or(|q| cpp_qualified_matches(q, &expanded, name)) {
+                return declared;
+            }
+        }
+        use sha1::Digest;
+        let exact = format!("{expanded}::{name}");
+        let digest = format!("{:x}", sha1::Sha1::digest(exact.as_bytes()));
+        let id = make_id([
+            "cpp_qualified",
+            expanded.replace("::", "_").as_str(),
+            name,
+            &digest[..8],
+        ]);
+        if self.seen.insert(id.clone()) {
+            self.nodes.push(json!({"id":id,"label":name,"file_type":"code","source_file":"",
+                "source_location":"","origin_file":self.path,"_cpp_qualifier":expanded}));
+        }
+        id
+    }
     /// #4334: a forward reference to a class defined later in this file whose
     /// id equals the file stem's resolves to that class, and the sourceless
     /// stub goes. Anything else keeps the stub for the cross-file rewire.
@@ -1149,9 +1196,19 @@ impl<'a, 't> Engine<'a, 't> {
             _ => {}
         }
         for (name, role) in refs {
-            let (target, role) = match role.strip_prefix(CPP_STD_ROLE) {
-                Some(role) => (self.ensure_cpp_std(&name), role.to_string()),
-                None => (self.ensure(&name, true), role),
+            let (target, role) = if let Some(role) = role.strip_prefix(CPP_STD_ROLE) {
+                (self.ensure_cpp_std(&name), role.to_string())
+            } else if let Some((role, qualifier)) = role
+                .strip_prefix(CPP_QUALIFIED_ROLE)
+                .and_then(|rest| rest.split_once(':'))
+            {
+                let target = match n {
+                    Some(at) => self.ensure_cpp_qualified(&name, qualifier, at),
+                    None => self.ensure(&name, true),
+                };
+                (target, role.to_string())
+            } else {
+                (self.ensure(&name, true), role)
             };
             if !skip_self || target != owner {
                 self.edge(
@@ -2575,6 +2632,7 @@ pub fn extract_generic_with(
         cpp_local_bindings: BTreeMap::new(),
         cpp_unknown_fields: BTreeMap::new(),
         cpp_qualified: BTreeMap::new(),
+        cpp_namespace_aliases: None,
         python_free_labels: Table::new(),
         seen_calls: BTreeSet::new(),
         preserve_call_sites,

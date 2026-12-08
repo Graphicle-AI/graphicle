@@ -766,6 +766,31 @@ fn rewire_unique_stub_edges_with(
         if id.is_empty() {
             continue;
         }
+        if let Some(qualifier) = n["_cpp_qualifier"].as_str().filter(|q| !q.is_empty()) {
+            // `Clock::duration` binds only to a definition whose qualified
+            // name ends with `Clock::duration`. A same-labelled node without
+            // that qualifier (a field `duration` of an unrelated struct) is
+            // not it, and no case-insensitive or function fallback applies
+            // (Graphify 0.9.127, #5219).
+            let label = string(n.get("label").unwrap_or(&Value::Null));
+            let qualified = defs
+                .get(&node_label_key(s(n, "label"), false))
+                .unwrap_or(&empty)
+                .iter()
+                .filter(|c| {
+                    c["_cpp_qualified"].as_str().is_some_and(|q| {
+                        crate::extractors::engine_types::cpp_qualified_matches(q, qualifier, &label)
+                    })
+                })
+                .collect::<Vec<_>>();
+            if let [only] = qualified.as_slice() {
+                let target = s(only, "id");
+                if !target.is_empty() && target != id {
+                    map.insert(id.to_string(), target.to_string());
+                }
+            }
+            continue;
+        }
         let mut candidates = scope.in_stub_crate(
             n,
             defs.get(&node_label_key(s(n, "label"), false))

@@ -2671,6 +2671,91 @@ pub fn cpp_dialect_qualifiers(path: &str) -> &'static [&'static str] {
 /// (`_CppStdName`, Graphify 0.9.112, #5219): the label stays the tail, but
 /// the reference gets a stub of its own that the corpus rewire skips.
 pub const CPP_STD_ROLE: &str = "std:";
+/// The role prefix of a type reference written with a project qualifier
+/// (`_CppQualifiedName`, Graphify 0.9.127, #5219): the role reads
+/// `cppq:<role>:<qualifier>` and the name stays the tail. When no local
+/// declaration matches, the reference gets a stub carrying the qualifier,
+/// and the corpus rewire binds that stub only to a definition whose
+/// qualified name ends with `<qualifier>::<name>`.
+pub const CPP_QUALIFIED_ROLE: &str = "cppq:";
+/// `_cpp_qualified_matches`: whether a definition's qualified name
+/// `ns::Clock::duration` is what `Clock::duration` names: equal, or ending
+/// with it at a `::` boundary.
+pub fn cpp_qualified_matches(qualified: &str, qualifier: &str, name: &str) -> bool {
+    let wanted = format!("{qualifier}::{name}");
+    qualified == wanted || qualified.ends_with(&format!("::{wanted}"))
+}
+/// `_cpp_scope_path`: `a` for a plain identifier scope of a qualified name;
+/// a template scope contributes its base name (`Box<T>::item` -> `Box`).
+/// None for any other form.
+fn cpp_scope_path(scope: Node<'_>, source: &[u8]) -> Option<String> {
+    let base = match scope.kind_name() {
+        "namespace_identifier" | "type_identifier" => Some(scope),
+        "template_type" => scope.child_by_field_name("name"),
+        _ => None,
+    }?;
+    Some(read_text(base, source)).filter(|t| !t.is_empty())
+}
+/// `_cpp_namespace_aliases`: `namespace N = outer::net;` declared anywhere in
+/// a file -> `{"N": "outer::net"}`. An alias bound to different targets
+/// within the file is left out: which one a use means depends on scope, so
+/// it stays unresolved rather than guessed (Graphify 0.9.127, #5219).
+pub fn cpp_namespace_aliases(root: Node<'_>, source: &[u8]) -> BTreeMap<String, String> {
+    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind_name() == "namespace_alias_definition" {
+            if let Some(name) = node.child_by_field_name("name")
+                && let Some(target) = named(node).into_iter().find(|c| {
+                    c.start_byte() > name.end_byte()
+                        && matches!(
+                            c.kind_name(),
+                            "namespace_identifier" | "nested_namespace_specifier"
+                        )
+                })
+            {
+                let text = read_text(target, source)
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>();
+                let text = text.trim_start_matches(':');
+                if !text.is_empty() {
+                    found
+                        .entry(read_text(name, source))
+                        .or_default()
+                        .insert(text.to_string());
+                }
+            }
+            continue;
+        }
+        stack.extend(children(node));
+    }
+    found
+        .into_iter()
+        .filter(|(_, targets)| targets.len() == 1)
+        .filter_map(|(alias, targets)| targets.into_iter().next().map(|t| (alias, t)))
+        .collect()
+}
+/// `_cpp_expand_namespace_alias`: `N::sub` with `N` an alias of
+/// `outer::net` -> `outer::net::sub`. Chained aliases expand in turn; a
+/// cycle stops after a bounded number of steps.
+pub fn cpp_expand_namespace_alias(qualifier: &str, aliases: &BTreeMap<String, String>) -> String {
+    let mut qualifier = qualifier.to_string();
+    for _ in 0..8 {
+        let (head, rest) = match qualifier.split_once("::") {
+            Some((head, rest)) => (head, Some(rest)),
+            None => (qualifier.as_str(), None),
+        };
+        let Some(target) = aliases.get(head) else {
+            break;
+        };
+        qualifier = match rest {
+            Some(rest) => format!("{target}::{rest}"),
+            None => target.clone(),
+        };
+    }
+    qualifier
+}
 pub fn cpp_collect_type_refs(
     node: Option<Node<'_>>,
     source: &[u8],
@@ -2733,6 +2818,47 @@ fn cpp_collect_type_refs_in(
                         }
                     }
                     _ => {}
+                }
+                return;
+            }
+            // `Clock::duration`, `net::Conn`, `a::b::C<int>`: keep the
+            // written qualifier with the tail, so a bare-name match elsewhere
+            // in the corpus (a field `duration` in an unrelated struct)
+            // cannot claim it (Graphify 0.9.127, #5219).
+            let mut scopes: Vec<String> = vec![];
+            let mut scope_node = n.child_by_field_name("scope");
+            let mut name_node = name;
+            while let (Some(scope), Some(nm)) = (scope_node, name_node) {
+                let Some(part) = cpp_scope_path(scope, source).filter(|p| !skip.contains(p)) else {
+                    scopes.clear();
+                    break;
+                };
+                scopes.push(part);
+                if nm.kind_name() != "qualified_identifier" {
+                    break;
+                }
+                scope_node = nm.child_by_field_name("scope");
+                name_node = nm.child_by_field_name("name");
+            }
+            if let Some(nm) = name_node.filter(|nm| {
+                !scopes.is_empty() && matches!(nm.kind_name(), "type_identifier" | "template_type")
+            }) {
+                let qualifier = scopes.join("::");
+                let base = if nm.kind_name() == "type_identifier" {
+                    Some(nm)
+                } else {
+                    nm.child_by_field_name("name")
+                };
+                let text = base.map(|b| read_text(b, source)).unwrap_or_default();
+                if !text.is_empty() && !dialect.contains(&text.as_str()) {
+                    out.push((text, format!("{CPP_QUALIFIED_ROLE}{}:{qualifier}", role(generic))));
+                }
+                if nm.kind_name() == "template_type"
+                    && let Some(args) = nm.child_by_field_name("arguments")
+                {
+                    for c in named(args) {
+                        cpp_collect_type_refs_in(c, source, true, out, skip, dialect)
+                    }
                 }
                 return;
             }
