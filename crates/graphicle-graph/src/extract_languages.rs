@@ -444,7 +444,8 @@ fn ts_qualified_import_types(source: &[u8]) -> Vec<(usize, usize)> {
         })
         .collect()
 }
-/// `_normalize_ts_tag_and_import_annotations` (Graphify 0.9.102): a typed
+/// `_normalize_ts_tag_and_import_annotations` (Graphify 0.9.102; typed
+/// tags the grammar confirms since 0.9.123, 732a3aed): a typed
 /// tagged template with an object-array type (`` tag<{a: T}[]>`...` ``) and an
 /// import-qualified generic annotation (`import("m").Name<T>`) are valid
 /// TypeScript the grammar can lose later declarations over. Only confirmed
@@ -461,7 +462,8 @@ pub fn normalize_ts_tag_and_import_annotations(source: &[u8], tsx: bool) -> Opti
         })
         .collect::<Vec<_>>();
     let imports = ts_qualified_import_types(source);
-    if tags.is_empty() && imports.is_empty() {
+    let endings = crate::extractors::typescript_tags::typed_tag_endings(source);
+    if endings.is_empty() && tags.is_empty() && imports.is_empty() {
         return None;
     }
     let mut parser = tree_sitter::Parser::new();
@@ -477,16 +479,25 @@ pub fn normalize_ts_tag_and_import_annotations(source: &[u8], tsx: bool) -> Opti
         .ok()?;
     let original = parser.parse(source, None)?;
     let root = original.root_node();
-    if !root.has_error() {
-        return None;
-    }
+    // Typed tagged templates the grammar confirms (Graphify 0.9.123,
+    // 732a3aed, #5590), on every file with such an ending.
+    let tagged = crate::extractors::typescript_tags::mask_ts_tag_type_arguments(
+        source,
+        &mut parser,
+        root,
+        &endings,
+    );
     // A missing token at the template's backtick tells the grammar failure
     // from a correctly parsed expression.
-    let missing = walk(root)
-        .into_iter()
-        .filter(|n| n.is_missing())
-        .map(|n| n.start_byte())
-        .collect::<Vec<_>>();
+    let missing = if root.has_error() && !tags.is_empty() {
+        walk(root)
+            .into_iter()
+            .filter(|n| n.is_missing())
+            .map(|n| n.start_byte())
+            .collect::<Vec<_>>()
+    } else {
+        vec![]
+    };
     let code = |at: usize| {
         root.descendant_for_byte_range(at, at + 1)
             .is_none_or(is_code)
@@ -504,15 +515,18 @@ pub fn normalize_ts_tag_and_import_annotations(source: &[u8], tsx: bool) -> Opti
             candidates.push((start, end, tag, true));
         }
     }
-    for (start, name) in imports {
-        if code(start) {
-            candidates.push((start, name, name, false));
+    if root.has_error() {
+        for (start, name) in imports {
+            if code(start) {
+                candidates.push((start, name, name, false));
+            }
         }
     }
     if candidates.is_empty() {
-        return None;
+        return tagged;
     }
-    let mut masked = source.to_vec();
+    let base = tagged.as_deref().unwrap_or(source);
+    let mut masked = base.to_vec();
     for &(start, end, _, _) in &candidates {
         for b in &mut masked[start..end] {
             if !matches!(*b, b'\r' | b'\n') {
@@ -520,8 +534,10 @@ pub fn normalize_ts_tag_and_import_annotations(source: &[u8], tsx: bool) -> Opti
             }
         }
     }
-    let recovered = parser.parse(&masked, None)?;
-    let mut result = source.to_vec();
+    let Some(recovered) = parser.parse(&masked, None) else {
+        return tagged;
+    };
+    let mut result = base.to_vec();
     let mut accepted = false;
     for (start, end, anchor, tag) in candidates {
         let mut node = recovered
@@ -545,7 +561,7 @@ pub fn normalize_ts_tag_and_import_annotations(source: &[u8], tsx: bool) -> Opti
             node = n.parent();
         }
     }
-    accepted.then_some(result)
+    if accepted { Some(result) } else { tagged }
 }
 fn is_code(mut n: Node<'_>) -> bool {
     let mut substitution = false;

@@ -204,7 +204,29 @@ pub fn parse_js_tree(path: &Path) -> Option<parse_cache::Tree> {
     } else {
         ("javascript", tree_sitter_javascript::LANGUAGE.into())
     };
-    parse(path, tag, lang, source)
+    let typescript = !component && matches!(ext, "ts" | "tsx" | "mts" | "cts");
+    let language: Language = lang;
+    let parsed = parse(path, tag, language.clone(), source)?;
+    // Typed tagged templates (Graphify 0.9.123, 732a3aed, #5590): the same
+    // byte-preserving recovery as extraction, so aliased tags keep their
+    // calls.
+    if typescript {
+        let endings = super::typescript_tags::typed_tag_endings(&parsed.source);
+        if !endings.is_empty() {
+            let mut parser = tree_sitter::Parser::new();
+            if parser.set_language(&language).is_ok()
+                && let Some(normalized) = super::typescript_tags::mask_ts_tag_type_arguments(
+                    &parsed.source,
+                    &mut parser,
+                    parsed.tree.root_node(),
+                    &endings,
+                )
+            {
+                return parse_cache::parse_bytes(language, normalized).map(Arc::new);
+            }
+        }
+    }
+    Some(parsed)
 }
 pub fn parse_python_tree(path: &Path) -> Option<parse_cache::Tree> {
     parse(path, "python", tree_sitter_python::LANGUAGE.into(), None)
