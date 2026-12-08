@@ -48,6 +48,7 @@ fn dump(out: &mut String, title: &str, result: &Value) {
     }
 }
 
+#[allow(dead_code)]
 fn run(out: &mut String, title: &str, files: &[(&str, &str)], parallel: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -70,71 +71,79 @@ fn run(out: &mut String, title: &str, files: &[(&str, &str)], parallel: bool) {
     dump(out, title, &result);
 }
 
+fn write_corpus(root: &std::path::Path) {
+    fs::write(root.join("worker.hpp"), "struct Worker { void Work(); };").unwrap();
+    fs::write(
+        root.join("types.hpp"),
+        "#include \"worker.hpp\"\nstruct Base { using Alias = Worker; Alias actions; }; struct Derived : Base {};",
+    )
+    .unwrap();
+    fs::write(
+        root.join("use.cpp"),
+        "#include \"types.hpp\"\nvoid Run(Derived& x) { x.actions.Work(); }",
+    )
+    .unwrap();
+}
+
 #[test]
 fn diag() {
-    let worker = ("worker.hpp", "struct Worker { void Work(); };");
-    let types = (
-        "types.hpp",
-        "#include \"worker.hpp\"\nstruct Base { using Alias = Worker; Alias actions; }; struct Derived : Base {};",
-    );
-    let uses = (
-        "use.cpp",
-        "#include \"types.hpp\"\nvoid Run(Derived& x) { x.actions.Work(); }",
-    );
     let mut out = String::new();
-    run(&mut out, "A three files", &[worker, types, uses], false);
-    run(&mut out, "A2 three files, use first", &[uses, types, worker], false);
-    run(&mut out, "B three files parallel", &[worker, types, uses], true);
-    run(
-        &mut out,
-        "C no alias",
-        &[
-            worker,
-            (
-                "types.hpp",
-                "#include \"worker.hpp\"\nstruct Base { Worker actions; }; struct Derived : Base {};",
-            ),
-            uses,
-        ],
-        false,
+    // CLI full build.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write_corpus(&root);
+    let res = graphicle::cli::run(
+        &["extract", root.to_str().unwrap(), "--code-only"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
     );
-    run(
-        &mut out,
-        "D no base",
-        &[
-            worker,
-            types,
-            (
-                "use.cpp",
-                "#include \"types.hpp\"\nvoid Run(Base& x) { x.actions.Work(); }",
-            ),
-        ],
-        false,
-    );
-    run(
-        &mut out,
-        "E two files",
-        &[
-            (
-                "types.hpp",
-                "struct Worker { void Work(); };\nstruct Base { using Alias = Worker; Alias actions; }; struct Derived : Base {};",
-            ),
-            uses,
-        ],
-        false,
-    );
-    run(
-        &mut out,
-        "F direct worker",
-        &[
-            worker,
-            types,
-            (
-                "use.cpp",
-                "#include \"types.hpp\"\nvoid Run(Worker& x) { x.Work(); }",
-            ),
-        ],
-        false,
-    );
+    let _ = writeln!(out, "CLI exit {} stdout {} stderr {}", res.exit_code, res.stdout, res.stderr);
+    let graph: Value = serde_json::from_str(
+        &fs::read_to_string(root.join(".graphicle/graph.json")).unwrap_or_default(),
+    )
+    .unwrap_or(Value::Null);
+    let mut g = graph.clone();
+    if g.get("edges").is_none() {
+        g["edges"] = graph["links"].clone();
+    }
+    dump(&mut out, "CLI graph", &g);
+    let mut listing = vec![];
+    for entry in walk(&root) {
+        listing.push(entry);
+    }
+    let _ = writeln!(out, "FILES {listing:?}");
+    // api extract with the CLI's cache root and default parallelism.
+    let dir2 = tempfile::tempdir().unwrap();
+    let root2 = dir2.path().canonicalize().unwrap();
+    write_corpus(&root2);
+    let paths = ["worker.hpp", "types.hpp", "use.cpp"].map(|n| root2.join(n));
+    let result = extract(
+        &paths,
+        &ExtractOptions {
+            root: Some(root2.clone()),
+            cache_root: Some(root2.join(".graphicle")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    dump(&mut out, "api default options", &result);
     panic!("{out}");
+}
+
+fn walk(root: &std::path::Path) -> Vec<String> {
+    let mut found = vec![];
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                found.push(p.strip_prefix(root).unwrap().to_string_lossy().to_string());
+            }
+        }
+    }
+    found.sort();
+    found
 }
