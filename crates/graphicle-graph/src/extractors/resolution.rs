@@ -113,12 +113,67 @@ pub fn js_source_path(source: &str, root: &Path) -> Option<PathBuf> {
         }))
     }
 }
+/// `_retarget_imports_to_context_file_nodes` (Graphify 0.9.124, 1e44659e):
+/// an import edge whose stamped `target_file` has no node in this batch and
+/// exactly one persisted file node among `context_nodes` takes that node's
+/// id, when the edge names the file's bare file id. A full build salts
+/// `foo.h`'s file node apart from `foo.c`'s; an update re-extracting only an
+/// includer would otherwise leave its include on the bare id. Symbol imports
+/// carry the same stamp but do not target the file id.
+fn retarget_imports_to_context_file_nodes(
+    nodes: &[Value],
+    edges: &mut [Value],
+    root: &Path,
+    context_nodes: &[Value],
+) {
+    if context_nodes.is_empty() {
+        return;
+    }
+    let mut keys = SourceKeys::new(root);
+    let batch: FxHashSet<String> = nodes.iter().map(|n| keys.node(n)).collect();
+    let mut file_ids: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    for n in context_nodes {
+        let source = s(n, "source_file");
+        let Some(id) = n["id"].as_str() else {
+            continue;
+        };
+        if source.is_empty()
+            || n["label"].as_str() != Path::new(source).file_name().and_then(|f| f.to_str())
+        {
+            continue;
+        }
+        let key = keys.key(source);
+        if !key.is_empty() && !batch.contains(&key) {
+            file_ids.entry(key).or_default().insert(id);
+        }
+    }
+    if file_ids.is_empty() {
+        return;
+    }
+    for e in edges.iter_mut() {
+        let target_file = s(e, "target_file");
+        if target_file.is_empty()
+            || !["imports", "imports_from", "re_exports", "references"].contains(&s(e, "relation"))
+        {
+            continue;
+        }
+        let key = keys.key(target_file);
+        let Some(ids) = file_ids.get(&key).filter(|ids| ids.len() == 1) else {
+            continue;
+        };
+        if s(e, "target") == crate::extract_merge::file_node_id(Path::new(&key)) {
+            e["target"] = json!(ids.iter().next().unwrap());
+        }
+    }
+}
 pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
     nodes: &mut [Value],
     edges: &mut [Value],
     raw: &mut [R],
     root: &Path,
+    context_nodes: &[Value],
 ) {
+    retarget_imports_to_context_file_nodes(nodes, edges, root, context_nodes);
     // Files whose copy of a node the Go fold absorbed into it (Graphify
     // 0.9.119, #5304): transient, always consumed here.
     let mut folded_files: BTreeMap<usize, Vec<String>> = BTreeMap::new();
@@ -1922,7 +1977,7 @@ pub fn dispatch(r: &Value) -> Result<Value> {
         ),
         "disambiguate" => {
             let mut raw = r["raw_calls"].as_array().cloned().unwrap_or_default();
-            disambiguate_colliding_node_ids(&mut nodes, &mut edges, &mut raw, root);
+            disambiguate_colliding_node_ids(&mut nodes, &mut edges, &mut raw, root, context_nodes);
             json!({"nodes":nodes,"edges":edges,"raw_calls":raw})
         }
         "apply_facts" => {

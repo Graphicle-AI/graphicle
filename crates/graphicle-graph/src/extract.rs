@@ -1576,7 +1576,13 @@ fn collect_records<P: PerFile>(
 /// Disambiguate colliding node ids. Raw call records are shared with the
 /// per-file results in the reference model: they are moved out for the pass
 /// and back again afterwards, and the per-file nodes follow the corpus nodes.
-fn disambiguate<P: PerFile>(per: &mut [P], nodes: &mut [Value], edges: &mut [Value], root: &Path) {
+fn disambiguate<P: PerFile>(
+    per: &mut [P],
+    nodes: &mut [Value],
+    edges: &mut [Value],
+    root: &Path,
+    context_nodes: &[Value],
+) {
     let mut raw = Vec::with_capacity(
         per.iter()
             .map(|r| r.raw_calls().map_or(0, <[P::R]>::len))
@@ -1591,7 +1597,7 @@ fn disambiguate<P: PerFile>(per: &mut [P], nodes: &mut [Value], edges: &mut [Val
         .iter()
         .map(|n| (s(n, "id").to_string(), s(n, "source_file").to_string()))
         .collect::<Vec<_>>();
-    resolution::disambiguate_colliding_node_ids(nodes, edges, &mut raw[..], root);
+    resolution::disambiguate_colliding_node_ids(nodes, edges, &mut raw[..], root, context_nodes);
     norm::sync_per_nodes(per, &before, nodes);
     drop(before);
     // Moved back rather than copied: `bind_raw_calls` below reads the records
@@ -2245,7 +2251,13 @@ fn assemble_records(
     drop(profiled);
     let profiled = crate::profile::span("assemble.disambiguate");
     per_dispatch!(&mut per, p => {
-        disambiguate(&mut p[..], &mut nodes, &mut edges, root);
+        disambiguate(
+            &mut p[..],
+            &mut nodes,
+            &mut edges,
+            root,
+            &options.resolution_context_nodes,
+        );
         // The C# partial merge runs after the colliding ids are salted apart
         // (0.9.91, #4411, #4428): it rewires every half's edges onto the
         // canonical half, and a canonical id that collides with another file's
