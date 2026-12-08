@@ -135,16 +135,16 @@ export class Project {
   }
   overview(options) { return this.#client.request("GET", this.#path + "/overview", undefined, options); }
   status(options) { return this.command("status", {}, options); }
-  context(question, args = {}, options) { return this.command("context", {...args, question}, options); }
-  read(sourceId, args = {}, options) { return this.command("read", {...args, source_id: sourceId}, options); }
-  graphSource(episode, path, args = {}, options) { return this.command("graph.source", {...args, episode, path}, options); }
+  context(question, args = {}, options) { return this.command("context", {...plainObject(args), question}, options); }
+  read(sourceId, args = {}, options) { return this.command("read", {...plainObject(args), source_id: sourceId}, options); }
+  graphSource(episode, path, args = {}, options) { return this.command("graph.source", {...plainObject(args), episode, path}, options); }
   projectGraph(options) { return this.command("graph.project", {}, options); }
   episodes(options) { return this.command("graph.episodes", {}, options); }
   graph(args = {}, options) { return this.command("graph.as_of", args, options); }
-  impact(base, head, args = {}, options) { return this.command("impact.report", {...args, base, head}, options); }
+  impact(base, head, args = {}, options) { return this.command("impact.report", {...plainObject(args), base, head}, options); }
   memories(args = {}, options) { return this.command("memories", args, options); }
-  history(memoryId, args = {}, options) { return this.command("memory.history", {...args, memory_id: memoryId}, options); }
-  enqueue(kind, args = {}, options) { return this.command("workflow.enqueue", {...args, kind}, options); }
+  history(memoryId, args = {}, options) { return this.command("memory.history", {...plainObject(args), memory_id: memoryId}, options); }
+  enqueue(kind, args = {}, options) { return this.command("workflow.enqueue", {...plainObject(args), kind}, options); }
   job(jobId, options) { return this.command("workflow.status", {job_id: jobId}, options); }
   cancel(jobId, options) { return this.command("workflow.cancel", {job_id: jobId}, options); }
   export(args = {}, options) { return this.command("memory.export", args, options); }
