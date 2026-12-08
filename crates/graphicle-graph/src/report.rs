@@ -21,6 +21,13 @@ fn s(v: &Value) -> String {
 fn field(v: &Value, key: &str, default: &str) -> String {
     v.get(key).map(s).unwrap_or_else(|| default.into())
 }
+/// `_valid_score` (Graphify 0.9.123, 8820ef8a, c4c145c8): a finite
+/// number (not a bool), else None.
+fn valid_score(v: Option<&Value>) -> Option<f64> {
+    v.filter(|v| v.is_number())
+        .and_then(Value::as_f64)
+        .filter(|f| f.is_finite())
+}
 fn number(v: &Value) -> Result<f64> {
     v.as_f64()
         .or_else(|| v.as_bool().map(|b| if b { 1.0 } else { 0.0 }))
@@ -259,9 +266,7 @@ pub fn generate(graph: &Graph, r: &Value) -> Result<String> {
     } else {
         let sum = inferred
             .iter()
-            .map(|(_, _, e)| number(e.attributes.get("confidence_score").unwrap_or(&json!(0.5))))
-            .collect::<Result<Vec<_>>>()?
-            .iter()
+            .map(|(_, _, e)| valid_score(e.attributes.get("confidence_score")).unwrap_or(0.5))
             .sum::<f64>();
         Some(
             format!("{:.2}", sum / inferred.len() as f64)
@@ -440,10 +445,14 @@ pub fn generate(graph: &Graph, r: &Value) -> Result<String> {
     for item in surprises {
         let relation = field(item, "relation", "related_to");
         let conf = field(item, "confidence", "EXTRACTED");
-        let tag = if conf == "INFERRED" && !item["confidence_score"].is_null() {
-            format!("INFERRED {:.2}", number(&item["confidence_score"])?)
+        let score = if conf == "INFERRED" {
+            valid_score(item.get("confidence_score"))
         } else {
-            conf
+            None
+        };
+        let tag = match score {
+            Some(score) => format!("INFERRED {score:.2}"),
+            None => conf,
         };
         let files = item.get("source_files").cloned().unwrap_or(json!(["", ""]));
         let files = array(&files)?;
@@ -509,10 +518,9 @@ pub fn generate(graph: &Graph, r: &Value) -> Result<String> {
                 .collect::<std::result::Result<Vec<_>, _>>()?
                 .join(", ");
             let conf = field(h, "confidence", "INFERRED");
-            let tag = if h["confidence_score"].is_null() {
-                conf
-            } else {
-                format!("{conf} {:.2}", number(&h["confidence_score"])?)
+            let tag = match valid_score(h.get("confidence_score")) {
+                Some(score) => format!("{conf} {score:.2}"),
+                None => conf,
             };
             lines.push(format!(
                 "- **{}** — {nodes} [{tag}]",
