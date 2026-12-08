@@ -20,7 +20,7 @@ fn coextracted_alias_keeps_real_target_ids() {
         .unwrap();
         fs::write(root.join("b.py"), "def beta():\n    return 2\n").unwrap();
         std::os::unix::fs::symlink("b.py", root.join("link.py")).unwrap();
-        let mut names = vec!["app.py", "b.py", "link.py"];
+        let mut names = ["app.py", "b.py", "link.py"];
         if reverse {
             names.reverse();
         }

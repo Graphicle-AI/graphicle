@@ -158,7 +158,9 @@ fn contested_keys(
         if minted.contains(&file) {
             continue;
         }
-        if let Some((_, prefixes)) = forms.get(&file)
+        if let Some((_, prefixes)) = forms
+            .get(&walked(Path::new(sf)))
+            .or_else(|| forms.get(&file))
             && prefixes.iter().any(|p| {
                 key.strip_prefix(p.as_str())
                     .is_some_and(|tail| tail.starts_with('_'))
@@ -388,6 +390,11 @@ fn edge_key(e: &Value) -> Vec<u8> {
 }
 /// The raw calls are rewritten where they sit, in the per-file results.
 /// `converted` is the resolved [`converted_dir`] of the run.
+/// `_walked` (Graphify 0.9.124, fbc8a5da): a path made absolute without
+/// following links.
+fn walked(p: &Path) -> PathBuf {
+    crate::detect_ignore::absolute_lexical(p)
+}
 pub fn normalize_ids<P: PerFile>(
     paths: &[PathBuf],
     nodes: &mut [Value],
@@ -459,9 +466,26 @@ pub fn normalize_ids<P: PerFile>(
             remap_paths.push(original);
         }
     }
+    // Co-indexed symlink aliases and their targets keep distinct source
+    // identities: an alias never claims the resolved id or stem of a target
+    // indexed in its own right (Graphify 0.9.124, fbc8a5da).
+    let real_paths: BTreeSet<PathBuf> = remap_paths
+        .iter()
+        .map(|p| walked(p))
+        .zip(remap_paths.iter().map(|p| resolved(p)))
+        .filter(|(w, r)| w == r)
+        .map(|(w, _)| w)
+        .collect();
     for path in remap_paths {
         let full = resolved(&path);
-        let Ok(rel) = path.strip_prefix(root).or_else(|_| full.strip_prefix(root)) else {
+        let walked_path = walked(&path);
+        if !full.starts_with(root) {
+            continue;
+        }
+        let Ok(rel) = walked_path
+            .strip_prefix(root)
+            .or_else(|_| full.strip_prefix(root))
+        else {
             continue;
         };
         let new = file_node_id(rel);
@@ -471,7 +495,8 @@ pub fn normalize_ids<P: PerFile>(
             map.insert(old.clone(), new.clone());
             owners.entry(old.clone()).or_default().insert(full.clone());
         }
-        if abs != new {
+        let owns_resolved = walked_path == full || !real_paths.contains(&full);
+        if owns_resolved && abs != new {
             map.insert(abs.clone(), new.clone());
             owners.entry(abs.clone()).or_default().insert(full.clone());
         }
@@ -481,7 +506,14 @@ pub fn normalize_ids<P: PerFile>(
         if old_pref != new {
             prefs.push((old_pref.clone(), new.clone()));
         }
-        if abs_pref != new && abs_pref != old_pref {
+        if !owns_resolved {
+            // Cached results can keep the absolute spelling of the alias.
+            let alias_pref = file_node_id(&walked_path);
+            if alias_pref != new && alias_pref != old_pref {
+                prefs.push((alias_pref, new.clone()));
+            }
+        }
+        if owns_resolved && abs_pref != new && abs_pref != old_pref {
             prefs.push((abs_pref.clone(), new.clone()));
         }
         // An Objective-C category (`Foo+Cat.h`) keys its class node and methods
@@ -496,7 +528,12 @@ pub fn normalize_ids<P: PerFile>(
             let base_rel = crate::extractors::objc::category_base_stem(&rel_stem);
             if base_rel != rel_stem {
                 let new_base = make_id([base_rel.as_str()]);
-                for form in [&path, &full] {
+                let forms_of: Vec<&PathBuf> = if owns_resolved {
+                    vec![&path, &full]
+                } else {
+                    vec![&path]
+                };
+                for form in forms_of {
                     let old_base = make_id([crate::extractors::objc::category_base_stem(
                         &crate::extractors::base::file_stem(form),
                     )
@@ -509,7 +546,11 @@ pub fn normalize_ids<P: PerFile>(
                 }
             }
         }
-        for (o, p) in [(&old, &old_pref), (&abs, &abs_pref)] {
+        let mut entry_forms = vec![(&old, &old_pref)];
+        if owns_resolved {
+            entry_forms.push((&abs, &abs_pref));
+        }
+        for (o, p) in entry_forms {
             if let Some(tail) = o.strip_prefix(p) {
                 let a = format!("{o}__entry");
                 let b = format!("{new}{tail}__entry");
@@ -519,9 +560,20 @@ pub fn normalize_ids<P: PerFile>(
             }
         }
         if !prefs.is_empty() {
-            prefix.insert(full.clone(), prefs);
+            if owns_resolved {
+                prefix.insert(full.clone(), prefs.clone());
+            }
+            prefix.insert(walked_path.clone(), prefs);
         }
-        forms.insert(full, (new.clone(), vec![abs_pref, old_pref, new]));
+        let prefixes = if owns_resolved {
+            vec![abs_pref, old_pref, new.clone()]
+        } else {
+            vec![old_pref, new.clone()]
+        };
+        if owns_resolved {
+            forms.insert(full, (new.clone(), prefixes.clone()));
+        }
+        forms.insert(walked_path, (new, prefixes));
     }
     let held = contested_keys(nodes, &map, &owners, &forms);
     if held.is_empty() {
@@ -545,7 +597,15 @@ pub fn normalize_ids<P: PerFile>(
             continue;
         }
         let entry = prefixed.entry(sf).or_insert_with(|| {
-            prefix.get(&resolved(Path::new(sf))).map(|entry| {
+            let full = resolved(Path::new(sf));
+            prefix
+                .get(&walked(Path::new(sf)))
+                .or_else(|| {
+                    (!real_paths.contains(&full))
+                        .then(|| prefix.get(&full))
+                        .flatten()
+                })
+                .map(|entry| {
                 entry
                     .iter()
                     .map(|(old, new)| (format!("{old}_"), format!("{new}_")))
@@ -640,7 +700,9 @@ pub fn normalize_ids<P: PerFile>(
         .map(|n| s(n, "id").to_string())
         .collect::<BTreeSet<_>>();
     let decompose = |target: &str, tf: &str| -> Option<(String, String)> {
-        let (canonical, prefixes) = forms.get(&resolved(Path::new(tf)))?;
+        let (canonical, prefixes) = forms
+            .get(&walked(Path::new(tf)))
+            .or_else(|| forms.get(&resolved(Path::new(tf))))?;
         for p in prefixes {
             if !p.is_empty()
                 && let Some(tail) = target.strip_prefix(&format!("{p}_"))

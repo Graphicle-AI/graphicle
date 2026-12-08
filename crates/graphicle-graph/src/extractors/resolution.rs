@@ -955,13 +955,31 @@ fn apply_pass_facts(
         root,
     );
     // Last spelling in `paths` per resolved path, as collecting into a map does.
+    // A symlink alias indexed beside its target does not take the target's
+    // spelling: the real input wins (Graphify 0.9.124, fbc8a5da).
     let mut path_map: FxHashMap<P, usize> = FxHashMap::default();
     let mut file_ids: FxHashMap<P, String> = FxHashMap::default();
+    let mut real_inputs: FxHashSet<P> = FxHashSet::default();
+    let mut alias_targets: FxHashSet<P> = FxHashSet::default();
     for (i, p) in paths.iter().enumerate() {
         let r = rs.get(p);
-        path_map.insert(r, i);
-        file_ids.insert(r, make_id([p.to_string_lossy().as_ref()]));
+        let real = match (p.parent(), p.file_name()) {
+            (Some(parent), Some(name)) => resolved(parent).join(name) == resolved(p),
+            _ => true,
+        };
+        if real {
+            real_inputs.insert(r);
+            path_map.insert(r, i);
+            file_ids.insert(r, make_id([p.to_string_lossy().as_ref()]));
+        } else {
+            alias_targets.insert(r);
+            path_map.entry(r).or_insert(i);
+            file_ids
+                .entry(r)
+                .or_insert_with(|| make_id([p.to_string_lossy().as_ref()]));
+        }
     }
+    let coindexed: FxHashSet<P> = alias_targets.intersection(&real_inputs).copied().collect();
     // `reexport_file_target`: a re-export whose target file is missing gets a
     // portable `unresolved_reexport` id salted with its root-relative path
     // instead of an id minted from the checkout's absolute path (#4257).
@@ -1044,6 +1062,19 @@ fn apply_pass_facts(
         let Some(path) = rs.source(s(n, "source_file"), root) else {
             continue;
         };
+        if coindexed.contains(&path) {
+            // A co-indexed alias does not own the target's symbols.
+            let walked = root.join(s(n, "source_file"));
+            let through_link = match (walked.parent(), walked.file_name()) {
+                (Some(parent), Some(name)) => {
+                    resolved(parent).join(name) != resolved(&root.join(s(n, "source_file")))
+                }
+                _ => false,
+            };
+            if through_link {
+                continue;
+            }
+        }
         let raw = s(n, "label").trim();
         let label = raw.trim_matches(['(', ')']).trim_start_matches('.');
         if label.is_empty() || s(n, "id").is_empty() {

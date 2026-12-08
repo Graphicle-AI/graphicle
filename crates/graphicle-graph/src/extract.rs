@@ -2916,6 +2916,22 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
                     .and_then(|source| resolution::js_source_path(source, root))
                     .is_some_and(|p| files.contains(p.to_string_lossy().as_ref()))
             });
+            // The candidate whose own (unresolved) spelling is the imported
+            // file wins over a symlink alias of it (Graphify 0.9.124,
+            // fbc8a5da).
+            let direct: Vec<String> = cs
+                .iter()
+                .filter(|c| {
+                    id_source.get(c.as_str()).is_some_and(|source| {
+                        let walked = crate::detect_ignore::absolute_lexical(&root.join(source));
+                        files.contains(walked.to_string_lossy().as_ref())
+                    })
+                })
+                .cloned()
+                .collect();
+            if !direct.is_empty() {
+                cs = direct;
+            }
         }
         if rs(rc, "language") == "go" {
             cs.retain(|c| !method_ids.contains(c.as_str()));
