@@ -58,11 +58,14 @@ fn props(attrs: &crate::record::Attributes) -> Map<String, Value> {
         .map(|(k, v)| (k.to_string(), v.clone()))
         .collect()
 }
+/// A node's Cypher label from its `file_type`; a missing, null, empty or
+/// non-string one is `Entity` (Graphify 0.9.121, adca4a87).
 fn node_label(attributes: &crate::record::Attributes) -> Result<String> {
-    let file_type = match attributes.get("file_type") {
-        None => "Entity",
-        Some(file_type) => file_type.as_str().ok_or("file_type must be a string")?,
-    };
+    let file_type = attributes
+        .get("file_type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Entity");
     Ok(safe_label(&capitalize(file_type)))
 }
 /// Distinct Cypher labels the node-upsert loop writes, sorted; derived exactly
@@ -118,18 +121,26 @@ fn each_statement(
         counts.nodes += 1;
     }
     for (u, v, e) in graph.iter_edges() {
+        // A missing, null, empty or non-string relation is RELATED_TO, and a
+        // null _src/_tgt falls back to the edge's ends (0.9.121, adca4a87).
         let relation = e
             .attributes
             .get("relation")
-            .map(|r| r.as_str().ok_or("relation must be a string"))
-            .transpose()?
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
             .unwrap_or("RELATED_TO");
         let relation = safe_relation(relation);
+        let end = |key: &str, fallback: usize| {
+            e.attributes
+                .get(key)
+                .filter(|v| !v.is_null())
+                .unwrap_or(&graph.nodes[fallback].id)
+        };
         send(Statement {
             query: format!(
                 "MATCH (a {{id: $src}}), (b {{id: $tgt}}) MERGE (a)-[r:{relation}]->(b) SET r += $props"
             ),
-            params: json!({"src":e.attributes.get("_src").unwrap_or(&graph.nodes[u].id),"tgt":e.attributes.get("_tgt").unwrap_or(&graph.nodes[v].id),"props":props(&e.attributes)}),
+            params: json!({"src":end("_src", u),"tgt":end("_tgt", v),"props":props(&e.attributes)}),
         })?;
         counts.edges += 1;
     }

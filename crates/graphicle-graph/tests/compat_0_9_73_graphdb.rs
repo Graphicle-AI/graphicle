@@ -342,20 +342,20 @@ fn falkordb_index_statements_send_no_parameter_header() {
     );
 }
 
+/// A non-string file_type is labelled `Entity` (Graphify 0.9.121,
+/// adca4a87); it used to stop the push before any query.
 #[test]
-fn falkordb_push_rejects_a_non_string_file_type_before_any_query() {
+fn falkordb_push_labels_a_non_string_file_type_entity() {
     let mut graph = sample_graph();
     graph
         .add_node(json!("bad"), attrs(json!({"label": "bad", "file_type": 3})))
         .unwrap();
     let (result, calls) = falkordb_push(&graph, false);
+    assert_eq!(result.unwrap(), PushCounts { nodes: 5, edges: 2 });
     assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("file_type must be a string")
+        calls.contains(&"CREATE INDEX FOR (n:Entity) ON (n.id)".to_string()),
+        "{calls:#?}"
     );
-    assert!(calls.is_empty(), "{calls:#?}");
 }
 
 #[test]
