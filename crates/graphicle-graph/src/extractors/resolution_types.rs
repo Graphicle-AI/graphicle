@@ -1510,7 +1510,10 @@ pub fn resolve_go_type_references<P: crate::extract::per_file::PerFile>(
     let mut go_modules = GoModules::new(root);
     for n in nodes.iter().chain(context_nodes) {
         let sf = s(n, "source_file");
-        if sf.is_empty()
+        // Only a Go declaration can answer a Go import: a `.mockery.yaml` in
+        // the same directory names the interfaces it mocks, which made them
+        // ambiguous (Graphify 0.9.128, 8cb8b5c1).
+        if !sf.ends_with(".go")
             || s(n, "id").is_empty()
             || !contained.contains(s(n, "id"))
             || !is_type_like_definition(n)
