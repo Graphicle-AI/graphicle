@@ -784,9 +784,6 @@ pub fn extract_with_report(
     paths: &[PathBuf],
     options: &ExtractOptions,
 ) -> Result<(Value, ExtractReport)> {
-    let _sources = extractors::parse_cache::RunScope::begin();
-    extractors::resolution_js::clear();
-    extractors::markdown::clear_link_index_cache();
     let root = resolved(
         options
             .root
@@ -794,9 +791,19 @@ pub fn extract_with_report(
             .or(options.cache_root.as_deref())
             .unwrap_or(&default_root(paths)),
     );
+    if let Some(retry) = cpp_reconcile_inputs(paths, options, &root) {
+        return extract_with_report(&retry.0, &retry.1);
+    }
+    let _sources = extractors::parse_cache::RunScope::begin();
+    extractors::resolution_js::clear();
+    extractors::markdown::clear_link_index_cache();
     let _scan = crate::fsutil::begin_scan(&root);
     let started = std::time::Instant::now();
     let (per, report) = records_list(paths, options, paths)?;
+    if let Some(retry) = cpp_reconcile_additions(&per, paths, options, &root) {
+        drop((per, _scan, _sources));
+        return extract_with_report(&retry.0, &retry.1);
+    }
     if std::env::var("GRAPHICLE_WATCH_TIMING").is_ok_and(|v| v == "1")
         && !options.resolution_context_nodes.is_empty()
     {
@@ -814,9 +821,6 @@ pub fn extract_with_report(
 /// rebuilt as JSON first. A list that a JSON-only pass left as JSON is
 /// converted here, on the run's workers, so the build holds no edge maps.
 pub(crate) fn extract_assembled(paths: &[PathBuf], options: &ExtractOptions) -> Result<Assembled> {
-    let _sources = extractors::parse_cache::RunScope::begin();
-    extractors::resolution_js::clear();
-    extractors::markdown::clear_link_index_cache();
     let root = resolved(
         options
             .root
@@ -824,9 +828,19 @@ pub(crate) fn extract_assembled(paths: &[PathBuf], options: &ExtractOptions) -> 
             .or(options.cache_root.as_deref())
             .unwrap_or(&default_root(paths)),
     );
+    if let Some(retry) = cpp_reconcile_inputs(paths, options, &root) {
+        return extract_assembled(&retry.0, &retry.1);
+    }
+    let _sources = extractors::parse_cache::RunScope::begin();
+    extractors::resolution_js::clear();
+    extractors::markdown::clear_link_index_cache();
     let _scan = crate::fsutil::begin_scan(&root);
     let started = std::time::Instant::now();
     let (per, _) = records_list(paths, options, paths)?;
+    if let Some(retry) = cpp_reconcile_additions(&per, paths, options, &root) {
+        drop((per, _scan, _sources));
+        return extract_assembled(&retry.0, &retry.1);
+    }
     if std::env::var("GRAPHICLE_WATCH_TIMING").is_ok_and(|v| v == "1")
         && !options.resolution_context_nodes.is_empty()
     {
@@ -839,6 +853,54 @@ pub(crate) fn extract_assembled(paths: &[PathBuf], options: &ExtractOptions) -> 
     // Lossless, and a list holding an edge that is no object stays JSON.
     let _ = assembled.edges.records();
     Ok(assembled)
+}
+
+/// A persisted C++ fold group that `paths` touch is extracted whole, and its
+/// files leave the resolution context (Graphify 0.9.106, dd8a3148).
+fn cpp_reconcile_inputs(
+    paths: &[PathBuf],
+    options: &ExtractOptions,
+    root: &Path,
+) -> Option<(Vec<PathBuf>, ExtractOptions)> {
+    let (paths, nodes, edges) = crate::cpp_reconcile::reconcile_inputs(
+        paths,
+        &options.resolution_context_nodes,
+        &options.resolution_context_edges,
+        root,
+    )?;
+    Some((
+        paths,
+        ExtractOptions {
+            resolution_context_nodes: nodes,
+            resolution_context_edges: edges,
+            ..options.clone()
+        },
+    ))
+}
+
+/// The unchanged files a fresh C++ declaration could fold with, added to the
+/// run (Graphify 0.9.106, dd8a3148, c7141279).
+fn cpp_reconcile_additions(
+    per: &PerList,
+    paths: &[PathBuf],
+    options: &ExtractOptions,
+    root: &Path,
+) -> Option<(Vec<PathBuf>, ExtractOptions)> {
+    let (paths, nodes, edges) = per_dispatch!(per, p => crate::cpp_reconcile::reconcile_additions(
+        &p[..],
+        paths,
+        &options.resolution_context_nodes,
+        &options.resolution_context_edges,
+        root,
+    ))?;
+    Some((
+        paths,
+        ExtractOptions {
+            resolution_context_nodes: nodes,
+            resolution_context_edges: edges,
+            ..options.clone()
+        },
+    ))
 }
 
 /// Parse/cache the immutable per-file inputs without performing cross-file resolution.
@@ -1787,7 +1849,9 @@ fn apply_python_import_bindings<P: PerFile>(
             if call
                 .rec_get("source_file")
                 .is_none_or(|v| !crate::build::truthy(v))
-                || call.rec_get("is_member_call").is_some_and(crate::build::truthy)
+                || call
+                    .rec_get("is_member_call")
+                    .is_some_and(crate::build::truthy)
                 || call.rec_get("indirect").is_some_and(crate::build::truthy)
             {
                 continue;
@@ -2124,6 +2188,36 @@ fn assemble_records(
     // the call edges bound below and the ~10^5-10^6 repointed Go imports are
     // cloned and added in that form. Passes that read only JSON get it back
     // losslessly for their run (`EdgeList`).
+    // Include-proven C++ forward declarations and zero-argument member
+    // definitions fold into their definition and declaration (Graphify
+    // 0.9.106, dd8a3148, c7141279).
+    let forward = crate::cpp_reconcile::merge_cpp_forward_classes(
+        &mut nodes,
+        &mut edges,
+        &options.resolution_context_nodes,
+        &options.resolution_context_edges,
+        root,
+    );
+    let member = crate::cpp_reconcile::merge_cpp_member_declarations(
+        &mut nodes,
+        &mut edges,
+        &options.resolution_context_nodes,
+        &options.resolution_context_edges,
+        root,
+    );
+    if !forward.is_empty() || !member.remap.is_empty() {
+        per_dispatch!(&mut per, p => {
+            for record in p.iter_mut() {
+                for call in record.raw_calls_mut().into_iter().flatten() {
+                    let caller = call.rec_get("caller_nid").and_then(Value::as_str);
+                    if let Some(to) = caller.and_then(|c| forward.get(c)).cloned() {
+                        call.rec_set_str("caller_nid", &to);
+                    }
+                    member.apply(call);
+                }
+            }
+        });
+    }
     // Qualified C++ definitions owned by a class their file includes
     // (Graphify 0.9.101): before the bare-name and member passes.
     per_dispatch!(&mut per, p => members::cpp_out_of_line_methods(

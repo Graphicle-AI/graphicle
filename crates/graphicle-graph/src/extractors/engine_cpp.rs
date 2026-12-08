@@ -724,3 +724,157 @@ pub fn cpp_local_binding_ranges(
     }
     ranges
 }
+
+/// True when an ancestor of `node` hides its identity from a plain
+/// declaration fold: a conditional (`#if`, other than a whole-file header
+/// guard) or one of `kinds`.
+fn cpp_enclosed_by(node: Node<'_>, source: &[u8], kinds: &[&str]) -> bool {
+    let mut parent = node.parent();
+    while let Some(p) = parent {
+        let kind = p.kind_name();
+        if (kind.starts_with("preproc_") && !cpp_is_header_guard(p, source))
+            || kinds.contains(&kind)
+        {
+            return true;
+        }
+        parent = p.parent();
+    }
+    false
+}
+
+/// The `_cpp_class_kind` of a class or struct (Graphify 0.9.106, dd8a3148):
+/// `definition` or `forward` for a plain named one at namespace scope, else
+/// `unsafe`. A second declaration under the same id in one file is unsafe.
+pub fn cpp_class_kind(node: Node<'_>, qualified: &str, seen: bool, source: &[u8]) -> &'static str {
+    let safe = matches!(node.kind_name(), "class_specifier" | "struct_specifier")
+        && node
+            .child_by_field_name("name")
+            .is_some_and(|n| n.kind_name() == "type_identifier")
+        && !qualified.is_empty()
+        && !node.has_error()
+        && !seen
+        && !cpp_enclosed_by(
+            node,
+            source,
+            &[
+                "template_declaration",
+                "function_definition",
+                "lambda_expression",
+                "class_specifier",
+                "struct_specifier",
+                "union_specifier",
+            ],
+        );
+    match (safe, node.child_by_field_name("body").is_some()) {
+        (false, _) => "unsafe",
+        (true, true) => "definition",
+        (true, false) => "forward",
+    }
+}
+
+/// Python's `str.isidentifier`, near enough for a C++ member name.
+fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_alphabetic())
+        && chars.all(|c| c == '_' || c.is_alphanumeric())
+}
+
+/// `_cpp_member_record` (Graphify 0.9.106, c7141279, ec499786): the literal
+/// facts of a member declaration or definition. Only a zero-argument member
+/// whose return and qualifiers are plain syntax gets a `signature`; anything
+/// else stays a record without one, which keeps the member ambiguous.
+pub fn cpp_member_record(node: Node<'_>, declarator: Node<'_>, name: &str, source: &[u8]) -> Value {
+    let mut function = Some(declarator);
+    while let Some(f) = function.filter(|f| {
+        matches!(
+            f.kind_name(),
+            "pointer_declarator" | "reference_declarator"
+        )
+    }) {
+        function = f.child_by_field_name("declarator").or_else(|| {
+            named(f).into_iter().find(|n| {
+                matches!(
+                    n.kind_name(),
+                    "function_declarator" | "pointer_declarator" | "reference_declarator"
+                )
+            })
+        });
+    }
+    let parameters = function.and_then(|f| f.child_by_field_name("parameters"));
+    let zero_args =
+        parameters.is_some_and(|p| named(p).iter().all(|n| n.kind_name() == "comment"));
+    let kind = if node.kind_name() == "function_definition" {
+        "definition"
+    } else {
+        "declaration"
+    };
+    let mut record = json!({
+        "qualified": super::engine_scope::cpp_qualified_name(node, name, source),
+        "kind": kind,
+        "zero_args": zero_args,
+        "signature": null,
+        "source_location": format!("L{}", declarator.start_position().row + 1),
+    });
+    let type_node = node.child_by_field_name("type");
+    let leaf = name.rsplit("::").next().unwrap_or(name);
+    let safe = zero_args
+        && type_node.is_some()
+        && !node.has_error()
+        && is_identifier(leaf)
+        && node.child_by_field_name("default_value").is_none()
+        && (node.kind_name() != "function_definition"
+            || node.child_by_field_name("body").is_some())
+        && !cpp_enclosed_by(
+            node,
+            source,
+            &[
+                "template_declaration",
+                "function_definition",
+                "lambda_expression",
+            ],
+        );
+    let (Some(function), Some(parameters), Some(type_node)) = (function, parameters, type_node)
+    else {
+        return record;
+    };
+    if !safe || function.kind_name() != "function_declarator" {
+        return record;
+    }
+    let suffix = named(function)
+        .into_iter()
+        .filter(|n| n.start_byte() >= parameters.end_byte() && n.kind_name() != "comment")
+        .collect::<Vec<_>>();
+    let prefix = named(node)
+        .into_iter()
+        .filter(|n| n.end_byte() <= declarator.start_byte() && *n != type_node)
+        .collect::<Vec<_>>();
+    if suffix
+        .iter()
+        .any(|n| !matches!(n.kind_name(), "type_qualifier" | "ref_qualifier" | "noexcept"))
+        || prefix.iter().any(|n| {
+            n.kind_name() != "type_qualifier"
+                && !(n.kind_name() == "storage_class_specifier"
+                    && matches!(
+                        read_text(*n, source).as_str(),
+                        "static" | "inline" | "constexpr" | "consteval"
+                    ))
+        })
+    {
+        return record;
+    }
+    let declarator_text =
+        String::from_utf8_lossy(&source[declarator.start_byte()..function.start_byte()]);
+    record["signature"] = json!({
+        "return_type": read_text(type_node, source),
+        "return_qualifiers": prefix
+            .iter()
+            .filter(|n| n.kind_name() == "type_qualifier")
+            .map(|n| read_text(*n, source))
+            .collect::<Vec<_>>(),
+        "return_declarator": declarator_text.trim(),
+        "member_qualifiers": suffix.iter().map(|n| read_text(*n, source)).collect::<Vec<_>>(),
+    });
+    record
+}

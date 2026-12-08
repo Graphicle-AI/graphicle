@@ -136,6 +136,13 @@ impl<'a, 't> Engine<'a, 't> {
         }
         if self.is("cpp") {
             let qualified = cpp_qualified_name(n, &name, self.source);
+            // Whether this is a plain forward declaration or definition the
+            // forward fold may join (Graphify 0.9.106, dd8a3148).
+            if let Some(node) = self.nodes.iter_mut().find(|v| v["id"] == id.as_str()) {
+                let seen = node.get("_cpp_class_kind").is_some();
+                let kind = super::engine_cpp::cpp_class_kind(n, &qualified, seen, self.source);
+                node["_cpp_class_kind"] = json!(kind);
+            }
             self.note_cpp_qualified(&id, qualified);
             // A class body's field types and lookup facts, read back by the
             // member resolver (Graphify 0.9.105, 0.9.106).
@@ -1533,6 +1540,13 @@ impl<'a, 't> Engine<'a, 't> {
                     if decl_is_method {
                         self.add_node(&id, &format!(".{name}()"), line, None, Value::Null);
                         self.edge(parent, &id, "method", line, None, Value::Null);
+                        // The declaration's identity and literal signature,
+                        // for the member fold (Graphify 0.9.106, c7141279).
+                        self.cpp_qualified
+                            .insert(id.clone(), cpp_qualified_name(n, &name, self.source));
+                        let record =
+                            super::engine_cpp::cpp_member_record(n, d, &name, self.source);
+                        self.push_cpp_member_record(&id, record);
                         self.callable.insert(id);
                     } else {
                         self.add_node(&id, &name, line, None, Value::Null);

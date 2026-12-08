@@ -55,8 +55,7 @@ pub(crate) struct Engine<'a, 't> {
     pub labels_ci: Table,
     /// C++: per function, the in-scope byte ranges of its named locals and
     /// parameters (Graphify 0.9.101).
-    pub cpp_local_bindings:
-        BTreeMap<String, BTreeMap<String, Vec<super::engine_cpp::CppBinding>>>,
+    pub cpp_local_bindings: BTreeMap<String, BTreeMap<String, Vec<super::engine_cpp::CppBinding>>>,
     /// C++ class id -> the fields whose type is unknown (Graphify 0.9.106).
     pub cpp_unknown_fields: BTreeMap<String, BTreeSet<String>>,
     /// C++: the literal qualified identity of each class and out-of-line
@@ -416,6 +415,15 @@ impl<'a, 't> Engine<'a, 't> {
     }
     /// One identity per id; two that disagree make it unknown (Graphify
     /// 0.9.101).
+    /// Append a `_cpp_member_record` to the node `id` (Graphify 0.9.106).
+    pub fn push_cpp_member_record(&mut self, id: &str, record: Value) {
+        if let Some(node) = self.nodes.iter_mut().find(|v| v["id"] == id) {
+            match node.get_mut("_cpp_member_records").and_then(Value::as_array_mut) {
+                Some(records) => records.push(record),
+                None => node["_cpp_member_records"] = json!([record]),
+            }
+        }
+    }
     pub fn note_cpp_qualified(&mut self, id: &str, qualified: String) {
         let kept = match self.cpp_qualified.get(id) {
             Some(previous) if *previous != qualified => String::new(),
@@ -891,12 +899,20 @@ impl<'a, 't> Engine<'a, 't> {
         {
             id = self.scala_member_nid(class, n, &sanitized);
         }
-        if parent.is_none() {
+        // An out-of-line `Foo::bar` whose literal identity is the member it
+        // defines in this file keeps that member's id (Graphify 0.9.106,
+        // a5e19b59).
+        let cpp_member_family = self.is("cpp")
+            && name.contains("::")
+            && self.cpp_qualified.get(&id).map(String::as_str)
+                == Some(cpp_qualified_name(n, &name, self.source).as_str());
+        if parent.is_none() && !cpp_member_family {
             // A top-level function whose id is the file's (Graphify 0.9.98,
             // #4854).
             id = self.decl_id(&id, &sanitized, "fn");
         }
-        if self.is("cpp") && name.contains("::") {
+        let cpp_member = self.is("cpp") && (parent.is_some() || name.contains("::"));
+        if cpp_member {
             let qualified = cpp_qualified_name(n, &name, self.source);
             self.note_cpp_qualified(&id, qualified);
         }
@@ -977,6 +993,10 @@ impl<'a, 't> Engine<'a, 't> {
             overloads.as_array_mut().unwrap().push(info);
         }
         self.callable.insert(id.clone());
+        if cpp_member && let Some(declarator) = n.child_by_field_name("declarator") {
+            let record = super::engine_cpp::cpp_member_record(n, declarator, &name, self.source);
+            self.push_cpp_member_record(&id, record);
+        }
         if self.is("python") {
             self.locals
                 .insert(id.clone(), python_local_bound_names(n, self.source));

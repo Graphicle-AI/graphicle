@@ -2204,7 +2204,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
     let full = changed_paths.is_none();
     let mut deleted = BTreeSet::new();
     let mut deleted_ids = BTreeSet::new();
-    let targets = if let Some(changed) = changed_paths {
+    let mut targets = if let Some(changed) = changed_paths {
         let code_set = code
             .iter()
             .map(|p| crate::detect_ignore::absolute_lexical(p))
@@ -2271,6 +2271,15 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
     let mut context_nodes = vec![];
     let mut context_edges = vec![];
     if !full && graph_path.exists() {
+        // A C++ fold is proved again from all its live files (Graphify
+        // 0.9.106, dd8a3148).
+        targets = crate::cpp_reconcile::cpp_reconciliation_paths(
+            &targets,
+            items_ref(&existing, "nodes"),
+            &project_root,
+            Some(&code[..]),
+            &deleted_ids.iter().map(PathBuf::from).collect::<Vec<_>>(),
+        );
         let live = code
             .iter()
             .map(|p| sp.absolute_identity(&p.to_string_lossy(), &project_root))
@@ -2344,6 +2353,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                 "ruby_method_kind",
                 "ruby_lookup_unsafe",
                 "python_opaque_bases",
+                "cpp_conditions",
                 "ruby_reopened",
                 "ruby_external_method_owners",
                 // Nested type identity (Graphify 0.9.110, #5185).
@@ -2397,6 +2407,13 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             let mut c = json!({});
             for k in ["source", "target", "relation", "source_file"] {
                 c[k] = e[k].clone();
+            }
+            // An unconditional include still proves a C++ fold (Graphify
+            // 0.9.106, dd8a3148).
+            if build::truthy(&e["_cpp_include_proof"])
+                && !build::truthy(&e["metadata"]["cpp_conditions"])
+            {
+                c["_cpp_include_proof"] = json!(true);
             }
             if return_type {
                 c["context"] = json!("return_type");

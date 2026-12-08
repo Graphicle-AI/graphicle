@@ -34,6 +34,7 @@ mod cli_guard;
 mod cli_merge;
 mod cli_state;
 pub mod cluster;
+pub mod cpp_reconcile;
 pub mod cpp_resolution;
 pub mod cross_repo_calls;
 pub mod cross_repo_types;

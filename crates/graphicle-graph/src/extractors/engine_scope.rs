@@ -966,7 +966,16 @@ pub fn get_cpp_func_name(n: Node<'_>, source: &[u8]) -> Option<String> {
     if let Some(decl) = n.child_by_field_name("declarator") {
         return get_cpp_func_name(decl, source);
     }
-    first_child(n, &["identifier"]).map(|n| read_text(n, source))
+    // A member declaration whose declarator wraps a function declarator
+    // names that function (Graphify 0.9.106, c7141279).
+    for c in children(n) {
+        match c.kind_name() {
+            "identifier" => return Some(read_text(c, source)),
+            "function_declarator" => return get_cpp_func_name(c, source),
+            _ => {}
+        }
+    }
+    None
 }
 /// `_cpp_parameter_types` (Graphify 0.9.101, #3215): `param -> Class` from
 /// the enclosing function's parameter list, by the rules of

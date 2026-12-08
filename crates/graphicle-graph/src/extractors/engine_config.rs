@@ -182,6 +182,19 @@ pub fn import(
                 {
                     let mut e = edge(make_id([p.to_string_lossy().as_ref()]), "imports", "import");
                     e["target_file"] = json!(p);
+                    // Only an include no `#if` encloses proves the forward and
+                    // member folds (Graphify 0.9.106, dd8a3148).
+                    let mut parent = n.parent();
+                    let mut unconditional = true;
+                    while let Some(q) = parent {
+                        if q.kind_name().starts_with("preproc_")
+                            && !super::engine_cpp::cpp_is_header_guard(q, s)
+                        {
+                            unconditional = false;
+                        }
+                        parent = q.parent();
+                    }
+                    e["_cpp_include_proof"] = json!(unconditional);
                     edges.push(e);
                     return None;
                 }

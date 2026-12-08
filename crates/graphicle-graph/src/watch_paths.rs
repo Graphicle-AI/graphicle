@@ -111,20 +111,42 @@ pub fn rebase(payload: &mut Value, source_root: &Path, target_root: &Path) {
                 && !(crate::fsutil::may_follow(&here) && here.exists())
         })
     };
+    let mut rebase_record = |record: &mut Value| {
+        for key in ["source_file", "definition_file"] {
+            let source = text(record, key);
+            if source.is_empty() || Path::new(&source).is_absolute() {
+                continue;
+            }
+            // A bare file name only: `\` separates too on Windows.
+            if !source.contains(['/', '\\']) && source != ".." && is_sidecar(&source) {
+                continue;
+            }
+            if let Ok(rel) = source_root.join(source).strip_prefix(target_root) {
+                record[key] = json!(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    };
     for bucket in ["nodes", "edges", "hyperedges"] {
         if let Some(a) = payload.get_mut(bucket).and_then(Value::as_array_mut) {
             for item in a {
-                for key in ["source_file", "definition_file"] {
-                    let source = text(item, key);
-                    if source.is_empty() || Path::new(&source).is_absolute() {
-                        continue;
-                    }
-                    // A bare file name only: `\` separates too on Windows.
-                    if !source.contains(['/', '\\']) && source != ".." && is_sidecar(&source) {
-                        continue;
-                    }
-                    if let Ok(rel) = source_root.join(source).strip_prefix(target_root) {
-                        item[key] = json!(rel.to_string_lossy().replace('\\', "/"));
+                rebase_record(item);
+                // A C++ fold's declaration sites and proof files move with
+                // it (Graphify 0.9.106, dd8a3148).
+                if let Some(sites) = item
+                    .get_mut("metadata")
+                    .and_then(|m| m.get_mut("cpp_declaration_sites"))
+                    .and_then(Value::as_array_mut)
+                {
+                    sites.iter_mut().for_each(&mut rebase_record);
+                }
+                if let Some(files) = item
+                    .get_mut("_cpp_reconcile_files")
+                    .and_then(Value::as_array_mut)
+                {
+                    for file in files.iter_mut() {
+                        let mut proof = json!({"source_file": file.clone()});
+                        rebase_record(&mut proof);
+                        *file = proof["source_file"].take();
                     }
                 }
             }
@@ -345,6 +367,27 @@ fn anchors(existing: &Value, root: &Path, sample: usize) -> bool {
 mod tests {
     use super::StoredSourcePaths;
     use serde_json::json;
+
+    /// Graphify 0.9.106 (dd8a3148),
+    /// `test_scoped_watch_paths_rebase_both_forward_sites_and_include_proofs`.
+    #[test]
+    fn scoped_watch_paths_rebase_both_forward_sites_and_include_proofs() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut payload = json!({"nodes": [{"source_file": "service.hpp",
+            "_cpp_reconcile_files": ["forward.hpp", "service.hpp"],
+            "metadata": {"cpp_declaration_sites": [
+                {"source_file": "forward.hpp", "source_location": "L2"}]}}]});
+        super::rebase(&mut payload, &temp.path().join("include"), temp.path());
+        let node = &payload["nodes"][0];
+        assert_eq!(
+            node["_cpp_reconcile_files"],
+            json!(["include/forward.hpp", "include/service.hpp"])
+        );
+        assert_eq!(
+            node["metadata"]["cpp_declaration_sites"],
+            json!([{"source_file": "include/forward.hpp", "source_location": "L2"}])
+        );
+    }
 
     /// 0.1.21 (O11): a shipped `.graphicle_root` naming another machine is
     /// not looked at (on Unix `//x` is the local `/x`, so a look would find

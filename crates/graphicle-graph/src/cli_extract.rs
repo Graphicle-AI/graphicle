@@ -259,6 +259,7 @@ fn context(
             "ruby_method_kind",
             "ruby_lookup_unsafe",
             "python_opaque_bases",
+            "cpp_conditions",
             "ruby_reopened",
             "ruby_external_method_owners",
             // Nested type identity (Graphify 0.9.110, #5185).
@@ -308,6 +309,12 @@ fn context(
         let mut c = json!({});
         for k in ["source", "target", "relation", "source_file"] {
             c[k] = e[k].clone();
+        }
+        // An unconditional include still proves a C++ fold (Graphify
+        // 0.9.106, dd8a3148).
+        if build::truthy(&e["_cpp_include_proof"]) && !build::truthy(&e["metadata"]["cpp_conditions"])
+        {
+            c["_cpp_include_proof"] = json!(true);
         }
         if return_type {
             c["context"] = json!("return_type");
@@ -690,26 +697,42 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
     // The AST edges assembly left as compact records: they stay beside `ast`
     // (whose `edges` is then empty) and come before every other edge.
     let mut ast_records = Vec::new();
-    if !code.is_empty() {
+    // An update that only deletes a file can still break a C++ fold group,
+    // so it reads the stored graph too (Graphify 0.9.106, dd8a3148).
+    if !code.is_empty() || (incremental && graph_path.exists()) {
         let existing = if incremental {
             state::read_graph(&graph_path)?
         } else {
             Value::Null
         };
-        let (ns, es) = context(&existing, &target, &detection["unchanged_files"], &code);
-        match extract::extract_assembled(
-            &code,
-            &extract::ExtractOptions {
-                root: Some(target.clone()),
-                cache_root: Some(out_root.clone()),
-                max_workers: workers.map(|n| n as usize),
-                resolution_context_nodes: ns,
-                resolution_context_edges: es,
-                ..Default::default()
-            },
-        ) {
-            Ok(assembled) => (ast, ast_records) = assembled.into_parts(),
-            Err(e) => {
+        // A C++ fold is proved again from all its live files.
+        if incremental {
+            code = crate::cpp_reconcile::cpp_reconciliation_paths(
+                &code,
+                ar(&existing["nodes"]),
+                &target,
+                Some(&paths_for(&files, "code")[..]),
+                &prune.iter().map(PathBuf::from).collect::<Vec<_>>(),
+            );
+        }
+        let extracted = (!code.is_empty()).then(|| {
+            let (ns, es) = context(&existing, &target, &detection["unchanged_files"], &code);
+            extract::extract_assembled(
+                &code,
+                &extract::ExtractOptions {
+                    root: Some(target.clone()),
+                    cache_root: Some(out_root.clone()),
+                    max_workers: workers.map(|n| n as usize),
+                    resolution_context_nodes: ns,
+                    resolution_context_edges: es,
+                    ..Default::default()
+                },
+            )
+        });
+        match extracted {
+            None => {}
+            Some(Ok(assembled)) => (ast, ast_records) = assembled.into_parts(),
+            Some(Err(e)) => {
                 if !allow_partial {
                     return Err(format!("AST extraction failed: {e}").into());
                 }

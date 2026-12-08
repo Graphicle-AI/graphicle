@@ -173,6 +173,7 @@ fn context_where(g: &Graph, keep: impl Fn(&str) -> bool) -> (Vec<Value>, Vec<Val
                 "ruby_method_kind",
                 "ruby_lookup_unsafe",
                 "python_opaque_bases",
+                "cpp_conditions",
                 "ruby_reopened",
                 "ruby_external_method_owners",
                 // Nested type identity (Graphify 0.9.110, #5185).
@@ -222,6 +223,19 @@ fn context_where(g: &Graph, keep: impl Fn(&str) -> bool) -> (Vec<Value>, Vec<Val
         }
         let mut c = json!({"source": g.nodes[u].id, "target": g.nodes[v].id, "relation": relation,
             "source_file": e.attributes.get("source_file").cloned().unwrap_or(Value::Null)});
+        // An unconditional include still proves a C++ fold (Graphify
+        // 0.9.106, dd8a3148).
+        if e.attributes
+            .get("_cpp_include_proof")
+            .is_some_and(crate::build::truthy)
+            && !e
+                .attributes
+                .get("metadata")
+                .and_then(|m| m.get("cpp_conditions"))
+                .is_some_and(crate::build::truthy)
+        {
+            c["_cpp_include_proof"] = json!(true);
+        }
         if return_type {
             c["context"] = json!("return_type");
         }

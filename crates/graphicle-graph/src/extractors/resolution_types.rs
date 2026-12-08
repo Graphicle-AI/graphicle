@@ -255,8 +255,46 @@ pub fn merge_decl_def_classes(nodes: &mut Vec<Value>, edges: &mut Vec<Value>) {
             groups.entry(s(n, "id").into()).or_default().push(i);
         }
     }
+    // Real C++ classes and their members need include and scope proof even
+    // when sibling stems collide: disambiguation keeps them apart for the
+    // forward and member folds (Graphify 0.9.106, dd8a3148).
+    let mut cpp_separate = groups
+        .iter()
+        .filter(|(_, v)| {
+            v.iter()
+                .filter(|i| nodes[**i].get("_cpp_class_kind").is_some())
+                .count()
+                > 1
+        })
+        .map(|(id, _)| id.clone())
+        .collect::<BTreeSet<String>>();
+    while !cpp_separate.is_empty() {
+        let children = edges
+            .iter()
+            .filter(|e| {
+                cpp_separate.contains(s(e, "source"))
+                    && matches!(s(e, "relation"), "method" | "defines" | "contains")
+            })
+            .map(|e| s(e, "target").to_string())
+            .collect::<BTreeSet<_>>();
+        if children.is_subset(&cpp_separate) {
+            break;
+        }
+        cpp_separate.extend(children);
+    }
     let mut drop: BTreeSet<usize> = BTreeSet::new();
-    for indices in groups.values().filter(|v| v.len() > 1) {
+    for (id, indices) in groups.iter().filter(|(_, v)| v.len() > 1) {
+        if cpp_separate.contains(id) {
+            continue;
+        }
+        // A zero-argument member pair waits for the member fold (c7141279).
+        if indices.iter().any(|i| {
+            nodes[*i]["_cpp_member_records"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(|r| r["zero_args"] == true))
+        }) {
+            continue;
+        }
         let mut keys = BTreeSet::new();
         let mut headers = vec![];
         let mut good = true;
