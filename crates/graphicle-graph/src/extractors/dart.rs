@@ -184,9 +184,7 @@ static P: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     // (Graphify 0.9.126): what tells a generic declaration from a call.
     decl_body: compile(r"^\s*(?:(?:async|sync)\*?\s*)?(?:\{|=>)"),
     decl_prefix: compile(r"(?:typedef|class|mixin|enum|extension\s+type)\s+$"),
-    expr_prefix: compile(
-        r"(?:\b(?:return|await|throw|yield|new|const|else)|[.=(\[,:?&|!+\-*/])$",
-    ),
+    expr_prefix: compile(r"(?:\b(?:return|await|throw|yield|new|const|else)|[.=(\[,:?&|!+\-*/])$"),
     type_param_name: compile(r"^\s*(?:covariant\s+)?([A-Za-z_]\w*)"),
     // A generic function or method declaration `name<T>(`.
     generic_declaration: compile(r"\b\w+\s*<([^>\n;]+)>\s*\("),

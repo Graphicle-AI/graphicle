@@ -34,7 +34,10 @@ fn report_handles_null_and_short_surprise_source_files() {
                 "suggested_questions": [], "today": "2026-12-09"}),
     )
     .unwrap();
-    assert!(out.contains("- `0` --related_to--> `b`  [EXTRACTED]"), "{out}");
+    assert!(
+        out.contains("- `0` --related_to--> `b`  [EXTRACTED]"),
+        "{out}"
+    );
     assert!(out.contains("  only_one.py → "), "{out}");
 }
 

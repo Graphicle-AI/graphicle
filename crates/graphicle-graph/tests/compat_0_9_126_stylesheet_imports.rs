@@ -49,10 +49,20 @@ fn stylesheet_reference_does_not_bind_to_a_source_node() {
             };
             let edges = data["edges"].as_array().unwrap();
             assert_eq!(edges.len(), 1, "{writer} {directory:?}: {edges:?}");
-            assert_eq!(edges[0]["target"], reference.as_str(), "{writer} {directory:?}");
+            assert_eq!(
+                edges[0]["target"],
+                reference.as_str(),
+                "{writer} {directory:?}"
+            );
             let nodes = nodes_by_id(&data);
-            assert_eq!(nodes[&reference]["source_file"], "", "{writer} {directory:?}");
-            assert_eq!(nodes[&reference]["external"], true, "{writer} {directory:?}");
+            assert_eq!(
+                nodes[&reference]["source_file"], "",
+                "{writer} {directory:?}"
+            );
+            assert_eq!(
+                nodes[&reference]["external"], true,
+                "{writer} {directory:?}"
+            );
         }
     }
 }
@@ -115,8 +125,7 @@ fn named_css_reexport_keeps_only_the_stylesheet_dependency() {
     assert_eq!(targets.len(), 1, "{targets:?}");
     let target = targets.into_iter().next().unwrap().to_string();
     let mut d = graphicle::build::Diagnostics::default();
-    let graph =
-        graphicle::build::build_from_json(&mut result, false, Some(&root), &mut d).unwrap();
+    let graph = graphicle::build::build_from_json(&mut result, false, Some(&root), &mut d).unwrap();
     let data = graph.to_node_link("links");
     let nodes = nodes_by_id(&data);
     assert_eq!(nodes[&target]["external"], true, "{:?}", nodes[&target]);
@@ -146,7 +155,10 @@ fn cycles_cli_distinguishes_stylesheet_import_from_self_import() {
         ),
         ("Card.css", ".card { display: block; }\n"),
         ("Page.tsx", "import \"./Card.css\";\n"),
-        ("self.ts", "import \"./self.ts\";\nexport const value = 1;\n"),
+        (
+            "self.ts",
+            "import \"./self.ts\";\nexport const value = 1;\n",
+        ),
         ("theme/layout/theme.liquid", "{{ content_for_layout }}\n"),
         ("theme/assets/Card.css", ".card {}\n"),
         ("theme/assets/Card.ts", "import \"./Card.css\";\n"),

@@ -60,7 +60,10 @@ const CASES: &[(&str, Files, Files)] = &[
             ("src/index.js", "export function b() { return 2; }\n"),
             ("src/use.ts", USE_INDEX),
         ],
-        &[("src/index.ts", "export function a(): number { return 1; }\n")],
+        &[(
+            "src/index.ts",
+            "export function a(): number { return 1; }\n",
+        )],
     ),
     (
         "ts-over-js",

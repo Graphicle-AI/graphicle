@@ -184,7 +184,9 @@ fn real_types_are_still_referenced() {
     assert!(has(".EMPTY", "Wrap", "lib.rs"), "{refs:?}");
     assert!(has("make_r()", "R", "other.rs"), "{refs:?}");
     assert!(
-        !refs.iter().any(|(src, tgt, _)| src != "make_r()" && tgt == "R"),
+        !refs
+            .iter()
+            .any(|(src, tgt, _)| src != "make_r()" && tgt == "R"),
         "{refs:?}"
     );
 }

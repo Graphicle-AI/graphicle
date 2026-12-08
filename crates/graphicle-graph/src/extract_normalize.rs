@@ -441,8 +441,8 @@ pub fn stylesheet_import_targets(
             continue;
         }
         let (relation, context) = (s(e, "relation"), s(e, "context"));
-        if matches!(relation.as_str(), "imports" | "re_exports")
-            && matches!(context.as_str(), "import" | "re-export")
+        if matches!(relation, "imports" | "re_exports")
+            && matches!(context, "import" | "re-export")
             && crate::extract_merge::family(&s(e, "source_file")) == Some("jsts")
             && crate::rcfile::effective_suffix(&raw) == ".css"
         {
