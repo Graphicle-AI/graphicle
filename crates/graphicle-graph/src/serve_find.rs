@@ -825,6 +825,7 @@ impl PathAnswer {
 /// stored edge direction (`_src`/`_tgt`, #2309) plus the implied reverse hop of
 /// each `contains` edge (#3878), or undirected.
 fn path_adjacency(g: &Graph, undirected: bool) -> PathAdjacency {
+    let key = path_sort_keys(g);
     // Neighbour lists in NetworkX insertion order: the search below visits
     // them as stored, which decides between equally short routes.
     let mut adj = vec![Vec::new(); g.nodes.len()];
@@ -837,7 +838,7 @@ fn path_adjacency(g: &Graph, undirected: bool) -> PathAdjacency {
         }
         for (u, set) in sets.into_iter().enumerate() {
             let mut neighbors = set.into_iter().collect::<Vec<_>>();
-            neighbors.sort_by_key(|i| id(g, *i));
+            neighbors.sort_by(|a, b| key[*a].cmp(&key[*b]));
             reverse[u] = neighbors.clone();
             adj[u] = neighbors;
         }
@@ -864,7 +865,7 @@ fn path_adjacency(g: &Graph, undirected: bool) -> PathAdjacency {
         }
         let mut seen = std::collections::HashSet::new();
         for mut batch in [stored, implied] {
-            batch.sort_by_cached_key(|(a, b)| (id(g, *a), id(g, *b)));
+            batch.sort_by(|(a, b), (c, d)| (&key[*a], &key[*b]).cmp(&(&key[*c], &key[*d])));
             for (a, b) in batch {
                 if seen.insert((a, b)) {
                     adj[a].push(b);
@@ -874,6 +875,32 @@ fn path_adjacency(g: &Graph, undirected: bool) -> PathAdjacency {
         }
     }
     (adj, reverse)
+}
+/// The order Python's `sorted` gives node ids (`_safe_sort_nodes`,
+/// `_safe_sort_edges`, Graphify 0.9.122, b4f1242a): strings by value,
+/// numbers numerically, and when the ids mix kinds (no total order in
+/// Python) by (type name, text).
+fn path_sort_keys(g: &Graph) -> Vec<(&'static str, i64, String)> {
+    let all_strings = g.nodes.iter().all(|n| n.id.is_string());
+    let all_numbers = !all_strings && g.nodes.iter().all(|n| n.id.is_number());
+    g.nodes
+        .iter()
+        .map(|n| {
+            if all_strings {
+                ("", 0, n.id.as_str().unwrap_or("").to_string())
+            } else if all_numbers {
+                let f = n.id.as_f64().unwrap_or(0.0);
+                let bits = f.to_bits() as i64;
+                ("", bits ^ ((((bits >> 63) as u64) >> 1) as i64), String::new())
+            } else {
+                (
+                    crate::python_compat::type_name(&n.id),
+                    0,
+                    crate::python_compat::string(&n.id),
+                )
+            }
+        })
+        .collect()
 }
 pub fn shortest_path(g: &Graph, index: &SearchIndex, args: &Value) -> Result<String> {
     Ok(shortest_path_with(g, index, args, false)?.text)
