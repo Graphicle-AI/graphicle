@@ -427,12 +427,17 @@ pub fn use_bindings(
 fn keep_type(text: &str, local_types: &HashSet<String>) -> bool {
     !text.is_empty() && (!RUST_BUILTIN_TYPES.contains(&text) || local_types.contains(text))
 }
+/// A bare name in `type_params` (the generic parameters in scope, see
+/// [`type_params_in_scope`]) is skipped: `R` in `fn f<R>(r: R)` is a
+/// placeholder, not a type the graph can point at. A qualified path never
+/// names a type parameter (Graphify 0.9.126, #5680).
 pub fn collect_type_refs(
     node: Option<Node<'_>>,
     source: &[u8],
     generic: bool,
     out: &mut Vec<(String, String)>,
     local_types: &HashSet<String>,
+    type_params: &HashSet<String>,
 ) {
     let Some(node) = node else {
         return;
@@ -449,7 +454,8 @@ pub fn collect_type_refs(
             // The keyword `Self` is declared nowhere; as a type ref it would
             // mint one corpus-wide sourceless stub (upstream PR #2963).
             let keyword = node.kind() == "type_identifier" && text == "Self";
-            if keep_type(text, local_types) && !keyword {
+            let param = node.kind() == "type_identifier" && type_params.contains(text);
+            if keep_type(text, local_types) && !keyword && !param {
                 out.push((
                     text.into(),
                     if generic { "generic_arg" } else { "type" }.into(),
@@ -464,7 +470,8 @@ pub fn collect_type_refs(
             }) {
                 let text = read_text(name, source);
                 let text = text.rsplit("::").next().unwrap_or("");
-                if keep_type(text, local_types) {
+                let param = name.kind() == "type_identifier" && type_params.contains(text);
+                if keep_type(text, local_types) && !param {
                     out.push((
                         text.into(),
                         if generic { "generic_arg" } else { "type" }.into(),
@@ -473,7 +480,7 @@ pub fn collect_type_refs(
             }
             for args in children(node).filter(|n| n.kind() == "type_arguments") {
                 for arg in named(args) {
-                    collect_type_refs(Some(arg), source, true, out, local_types);
+                    collect_type_refs(Some(arg), source, true, out, local_types, type_params);
                 }
             }
             return;
@@ -482,9 +489,52 @@ pub fn collect_type_refs(
     }
     if node.is_named() {
         for n in named(node) {
-            collect_type_refs(Some(n), source, generic, out, local_types);
+            collect_type_refs(Some(n), source, generic, out, local_types, type_params);
         }
     }
+}
+/// `_rust_type_param_name`: the name of one entry of a `type_parameters`
+/// list, None for a lifetime. Newer grammars wrap every parameter in
+/// `type_parameter`; older ones leave a plain `T` bare and use
+/// `constrained_type_parameter` (field `left`) and `optional_type_parameter`.
+fn type_param_name(param: Node<'_>, source: &[u8]) -> Option<String> {
+    let name = match param.kind() {
+        "type_identifier" => return Some(read_text(param, source)),
+        "type_parameter" | "const_parameter" | "optional_type_parameter" => {
+            param.child_by_field_name("name")?
+        }
+        "constrained_type_parameter" => param.child_by_field_name("left")?,
+        _ => return None,
+    };
+    if matches!(name.kind(), "type_identifier" | "identifier") {
+        Some(read_text(name, source))
+    } else {
+        type_param_name(name, source)
+    }
+}
+fn item_type_params(item: Node<'_>, source: &[u8]) -> HashSet<String> {
+    item.child_by_field_name("type_parameters")
+        .map(|params| {
+            named(params)
+                .filter_map(|p| type_param_name(p, source))
+                .filter(|n| !n.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+/// `_rust_type_params_in_scope` (Graphify 0.9.126, #5680): the generic type
+/// and const parameter names visible inside `item`: its own list and, for
+/// an associated item, its enclosing `impl` or `trait`'s.
+pub fn type_params_in_scope(item: Node<'_>, source: &[u8]) -> HashSet<String> {
+    let mut names = item_type_params(item, source);
+    if let Some(body) = item.parent().filter(|b| b.kind() == "declaration_list")
+        && let Some(owner) = body
+            .parent()
+            .filter(|o| matches!(o.kind(), "impl_item" | "trait_item"))
+    {
+        names.extend(item_type_params(owner, source));
+    }
+    names
 }
 pub fn simple_generic_impl_key(node: Node<'_>, source: &[u8]) -> Option<String> {
     if node.child_by_field_name("trait").is_some() {
@@ -568,6 +618,9 @@ struct Extractor<'source, 'tree> {
     /// references (upstream rebinds `local_type_names` to this set before
     /// walking), so an alias such as `type Result<T> = ...` mints no node.
     forward_types: HashSet<String>,
+    /// The generic parameters in scope of the item whose type references are
+    /// read (Graphify 0.9.126, #5680).
+    type_params: HashSet<String>,
     /// Data definitions (labels without `()`): a call onto one constructs.
     type_ids: HashSet<String>,
     /// `macro_rules!` macros defined in this file by bare name, kept apart
@@ -686,7 +739,14 @@ impl<'tree> Extractor<'_, 'tree> {
     }
     fn types(&self, node: Option<Node<'_>>) -> Vec<(String, String)> {
         let mut refs = vec![];
-        collect_type_refs(node, self.source, false, &mut refs, &self.forward_types);
+        collect_type_refs(
+            node,
+            self.source,
+            false,
+            &mut refs,
+            &self.forward_types,
+            &self.type_params,
+        );
         refs
     }
     fn refs(&mut self, node: Option<Node<'_>>, from: &str, line: usize, context: &str) {
@@ -708,6 +768,10 @@ impl<'tree> Extractor<'_, 'tree> {
         }
     }
     fn signatures(&mut self, node: Node<'_>, id: &str, line: usize) {
+        let outer = std::mem::replace(
+            &mut self.type_params,
+            type_params_in_scope(node, self.source),
+        );
         if let Some(params) = node.child_by_field_name("parameters") {
             for p in children(params).filter(|n| n.kind() == "parameter") {
                 self.refs(p.child_by_field_name("type"), id, line, "parameter_type");
@@ -719,6 +783,7 @@ impl<'tree> Extractor<'_, 'tree> {
             line,
             "return_type",
         );
+        self.type_params = outer;
     }
     /// `impl_member_nid` (Graphify 0.9.115): a method, const or static of an
     /// impl block whose name folds to a sibling's id (`fn foo` / `fn _foo`)
@@ -809,6 +874,7 @@ impl<'tree> Extractor<'_, 'tree> {
             }
             // `type` aliases and `union` items are type nodes too (0.9.95, #4581).
             "struct_item" | "enum_item" | "trait_item" | "union_item" | "type_item" => {
+                self.type_params = type_params_in_scope(node, self.source);
                 if let Some(name) = node.child_by_field_name("name") {
                     let name = read_text(name, self.source);
                     let id = self.file_item(make_id([self.stem.as_str(), name.as_str()]), &name);
@@ -928,6 +994,7 @@ impl<'tree> Extractor<'_, 'tree> {
                 return;
             }
             "static_item" | "const_item" => {
+                self.type_params = type_params_in_scope(node, self.source);
                 if let Some(name) = node.child_by_field_name("name") {
                     let name = read_text(name, self.source);
                     // `const _: () = ...;` is anonymous: an id of the stem alone
@@ -952,6 +1019,7 @@ impl<'tree> Extractor<'_, 'tree> {
                 return;
             }
             "impl_item" => {
+                self.type_params = type_params_in_scope(node, self.source);
                 let mut impl_pre = None;
                 let mut id = None;
                 let mut typ: Option<String> = None;
@@ -1368,7 +1436,14 @@ fn scan_type_items(
         if let Some(ty) = node.child_by_field_name("type") {
             let type_name = trim(&read_text(ty, source)).to_string();
             let mut refs = vec![];
-            collect_type_refs(Some(ty), source, false, &mut refs, &HashSet::new());
+            collect_type_refs(
+                Some(ty),
+                source,
+                false,
+                &mut refs,
+                &HashSet::new(),
+                &HashSet::new(),
+            );
             let bare = refs
                 .into_iter()
                 .find(|(_, role)| role == "type")
@@ -1453,6 +1528,7 @@ pub fn extract_rust(path: &Path) -> Value {
         raw_calls: vec![],
         local_types: HashSet::new(),
         forward_types: HashSet::new(),
+        type_params: HashSet::new(),
         type_ids: HashSet::new(),
         macros: HashMap::new(),
         file_items: HashMap::new(),
