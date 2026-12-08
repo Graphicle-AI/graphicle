@@ -280,7 +280,17 @@ pub fn stem_filename_budget(output_dir: &Path, reserve: i64, limit: i64) -> i64 
     #[cfg(unix)]
     {
         match component_name_max(output_dir) {
-            Some(name_max) => MIN_STEM_BUDGET.max(limit.min(name_max - reserve - 3)),
+            Some(name_max) => {
+                // The floor applies only where the filesystem has room for
+                // it; past that a shorter stem beats a rejected name
+                // (Graphify 0.9.123, d8559ca0).
+                let room = name_max - reserve - 3;
+                if room < MIN_STEM_BUDGET {
+                    room.max(1)
+                } else {
+                    MIN_STEM_BUDGET.max(limit.min(room))
+                }
+            }
             None => limit,
         }
     }

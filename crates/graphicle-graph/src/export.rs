@@ -188,6 +188,26 @@ pub fn cap_filename(s: &str, limit: i64) -> String {
         return s.into();
     }
     let digest = format!("{:x}", Sha1::digest(s.as_bytes()));
+    if limit <= 9 {
+        // No room for "_" + digest (a tiny NAME_MAX): keep what fits, or the
+        // start of the digest when not even one character does (Graphify
+        // 0.9.123, d8559ca0). Python slice semantics for a limit below 1.
+        let cut = |len: usize| -> usize {
+            if limit < 0 {
+                len.saturating_sub(limit.unsigned_abs() as usize)
+            } else {
+                len.min(limit as usize)
+            }
+        };
+        let mut end = cut(s.len());
+        while !s.is_char_boundary(end) {
+            end -= 1
+        }
+        if end > 0 {
+            return s[..end].into();
+        }
+        return digest[..cut(digest.len())].into();
+    }
     let keep = limit.saturating_sub(9);
     let mut end = if keep < 0 {
         s.len().saturating_sub(keep.unsigned_abs() as usize)

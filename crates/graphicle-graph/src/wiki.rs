@@ -82,14 +82,21 @@ pub fn safe_filename(name: &str, limit: i64) -> String {
     if s.is_empty() {
         return "unnamed".into();
     }
-    let n = if limit < 0 {
-        s.chars()
-            .count()
-            .saturating_sub(limit.unsigned_abs() as usize)
+    // UTF-8 bytes, as NAME_MAX counts them (Graphify 0.9.123, d8559ca0); a
+    // character split by the cut is dropped.
+    let mut end = if limit < 0 {
+        s.len().saturating_sub(limit.unsigned_abs() as usize)
     } else {
-        limit as usize
+        s.len().min(limit as usize)
     };
-    s.chars().take(n).collect()
+    while !s.is_char_boundary(end) {
+        end -= 1
+    }
+    if end == 0 {
+        "_".into()
+    } else {
+        s[..end].into()
+    }
 }
 pub fn md_link(label: &str, resolver: &Map<String, Value>) -> Result<String> {
     Ok(md_link_to(
