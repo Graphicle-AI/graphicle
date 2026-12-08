@@ -2447,9 +2447,21 @@ fn assemble_records(
     };
     // A Rust `use` group keeps one edge per binding; the group edge only
     // served the passes above (#4135).
+    // A `use crate::m::f;` edge still on its bare item placeholder keeps
+    // `_rust_use_module_path`: a later incremental run that adds m's file
+    // needs it to widen to this importer (Graphify 0.9.127, #5725). The
+    // resolved ids include the context nodes: on an incremental run `nodes`
+    // holds only the changed files.
+    let resolved_ids = nodes
+        .iter()
+        .chain(options.resolution_context_nodes.iter())
+        .filter(|n| n.get("source_file").is_some_and(crate::build::truthy))
+        .filter_map(|n| n.get("id").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect::<FxHashSet<_>>();
     match &mut edges {
-        EdgeList::Values(values) => drop_rust_use_groups(values),
-        EdgeList::Records(records) => drop_rust_use_groups(records),
+        EdgeList::Values(values) => drop_rust_use_groups(values, &resolved_ids),
+        EdgeList::Records(records) => drop_rust_use_groups(records, &resolved_ids),
     }
     let profiled = crate::profile::span("assemble.receiver_precise_routes");
     let unresolved_calls = if options.receiver_resolution {
@@ -2664,13 +2676,19 @@ impl<'a> JvmScope<'a> {
     }
 }
 /// Drop the Rust `use` group edges and the binding markers (#4135).
-fn drop_rust_use_groups<E: Rec>(edges: &mut Vec<E>) {
+fn drop_rust_use_groups<E: Rec>(edges: &mut Vec<E>, resolved_ids: &FxHashSet<String>) {
     edges.retain_mut(|e| {
         let group = e.rec_shift_remove("_rust_use_group");
         e.rec_shift_remove("_rust_use_binding");
         e.rec_shift_remove("_rust_use_name");
         e.rec_shift_remove("_rust_pub_use");
-        e.rec_shift_remove("_rust_use_module_path");
+        if e
+            .rec_get("target")
+            .and_then(Value::as_str)
+            .is_some_and(|t| resolved_ids.contains(t))
+        {
+            e.rec_shift_remove("_rust_use_module_path");
+        }
         !group.is_some_and(|g| crate::build::truthy(&g))
     });
 }

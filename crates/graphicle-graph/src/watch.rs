@@ -288,6 +288,7 @@ pub fn added_import_partners(
     if names.is_empty() {
         return vec![];
     }
+    let placeholders_all = placeholders.clone();
     let waiting = placeholders
         .into_iter()
         .filter(|id| {
@@ -296,17 +297,31 @@ pub fn added_import_partners(
                 .any(|name| **id == *name || id.ends_with(&format!("_{name}")))
         })
         .collect::<BTreeSet<_>>();
-    if waiting.is_empty() {
-        return vec![];
-    }
     let mut partners = BTreeSet::new();
     for edge in stored_edges {
-        if !edge
-            .get("target")
-            .and_then(Value::as_str)
-            .is_some_and(|t| waiting.contains(t))
-            || !build::is_ast_tier(edge)
-        {
+        if !build::is_ast_tier(edge) {
+            continue;
+        }
+        let target = edge.get("target").and_then(Value::as_str);
+        // A Rust `use crate::m::f;` placeholders on the item it binds (`f`),
+        // not the module, so an added `m.rs` never satisfies the id check:
+        // the edge's own path segments between the root and the item name
+        // the module (Graphify 0.9.127, #5725).
+        let hit = target.is_some_and(|t| waiting.contains(t))
+            || (target.is_some_and(|t| placeholders_all.contains(t))
+                && edge
+                    .get("_rust_use_module_path")
+                    .and_then(|info| info.get("segments"))
+                    .and_then(Value::as_array)
+                    .filter(|segments| segments.len() > 2)
+                    .is_some_and(|segments| {
+                        segments[1..segments.len() - 1].iter().any(|segment| {
+                            names.contains(&crate::ids::make_id([
+                                crate::python_compat::string(segment).as_str()
+                            ]))
+                        })
+                    }));
+        if !hit {
             continue;
         }
         if let Some(owner) = source_of(edge)

@@ -730,7 +730,7 @@ fn rust_use_lands_on_the_declaration_without_an_annotation() {
         .as_str()
         .unwrap()
         .to_string();
-    let mut want = vec!["fmt".to_string(), invoice];
+    let mut want = vec!["fmt".to_string(), invoice.clone()];
     want.sort();
     assert_eq!(rust_imports(&r, "billing.rs"), want);
     assert!(
@@ -738,12 +738,22 @@ fn rust_use_lands_on_the_declaration_without_an_annotation() {
             .iter()
             .all(|n| !n["source_file"].as_str().unwrap_or("").is_empty())
     );
+    // Since Graphify 0.9.127 (2c9af46b, #5725) an edge still on a bare
+    // placeholder (`fmt`) keeps `_rust_use_module_path` for a later
+    // incremental run; every other use-tree field is stripped, and a
+    // resolved edge loses the path too.
     assert!(edges(&r).iter().chain(nodes(&r)).all(|item| {
         item.as_object()
             .unwrap()
             .keys()
-            .all(|k| !k.starts_with("_rust_use"))
+            .all(|k| !k.starts_with("_rust_use") || k == "_rust_use_module_path")
     }));
+    assert!(
+        edges(&r)
+            .iter()
+            .filter(|e| e["target"] == invoice.as_str())
+            .all(|e| e.get("_rust_use_module_path").is_none())
+    );
 }
 
 #[test]

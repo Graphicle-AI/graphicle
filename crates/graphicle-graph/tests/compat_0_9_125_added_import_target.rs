@@ -68,7 +68,19 @@ type Case = (
     &'static [(&'static str, &'static str)],
 );
 
-const CASES: [Case; 6] = [
+const CASES: [Case; 7] = [
+    (
+        // A plain `use crate::m::f;` placeholders on the item it binds
+        // (`f`, the name `main` later calls), not the module (`m`), so the
+        // added file's module name never appears in the placeholder's id
+        // (Graphify 0.9.127, 2c9af46b, #5725).
+        "rust",
+        &[(
+            "src/main.rs",
+            "mod m;\nuse crate::m::f;\nfn main() { f(); }\n",
+        )],
+        &[("src/m.rs", "pub fn f() {}\n")],
+    ),
     (
         "go",
         &[
