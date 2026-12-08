@@ -1953,7 +1953,9 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
             continue;
         }
         let mut same_relation = None;
+        let mut replacing = false;
         if let Some(existing) = graph.edges_between(&src, &tgt).first() {
+            replacing = true;
             let old = &existing.attributes;
             let reverse = old.get("_src") == Some(&tgt) && old.get("_tgt") == Some(&src);
             // Different relations in opposite directions only share a pair
@@ -1990,32 +1992,31 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
                 }
             }
         }
-        match same_relation {
-            Some(true) => {
-                // The stored edge wins and records the incoming one's
-                // provenance (#4881).
-                if let Some(old) = graph.edge_attributes_mut(&src, &tgt, None) {
-                    fold_also_seen(old, &attrs);
-                }
-                continue;
+        if same_relation == Some(true) {
+            // The stored edge wins and records the incoming one's
+            // provenance (#4881).
+            if let Some(old) = graph.edge_attributes_mut(&src, &tgt, None) {
+                fold_also_seen(old, &attrs);
             }
-            Some(false) => {
-                // The stored attributes are merged with the incoming ones: a
-                // field only the loser carried (its score, its line) would
-                // otherwise stay on the winner.
-                let stale: Vec<&str> = EVIDENCE_KEYS
-                    .iter()
-                    .copied()
-                    .chain(["also_seen"])
-                    .filter(|k| attrs.get(k).is_none())
-                    .collect();
-                if let Some(old) = graph.edge_attributes_mut(&src, &tgt, None) {
-                    for key in stale {
-                        old.take_key(key);
-                    }
+            continue;
+        }
+        if replacing {
+            // The stored attributes are merged with the incoming ones: a
+            // field only the loser carried (its score, its line, its
+            // also_seen) would otherwise stay on the winner. That holds when
+            // a different relation replaces the stored edge too (Graphify
+            // 0.9.121, edbb8142).
+            let stale: Vec<&str> = EVIDENCE_KEYS
+                .iter()
+                .copied()
+                .chain(["also_seen"])
+                .filter(|k| attrs.get(k).is_none())
+                .collect();
+            if let Some(old) = graph.edge_attributes_mut(&src, &tgt, None) {
+                for key in stale {
+                    old.take_key(key);
                 }
             }
-            None => {}
         }
         graph.add_edge(src, tgt, None, attrs)?;
     }
