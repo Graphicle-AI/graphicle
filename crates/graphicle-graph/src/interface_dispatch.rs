@@ -204,9 +204,7 @@ fn dispatch_edges<P: PerFile, E: Rec>(
                     .get(&implementation)
                     .and_then(|names| names.iter().find(|(n, _)| n == name))
                     .map_or(&[][..], |(_, v)| v.as_slice());
-                for (source, target) in
-                    overload_pairs(declared, candidates, &by_id, match_arity)?
-                {
+                for (source, target) in overload_pairs(declared, candidates, &by_id, match_arity)? {
                     let pair = (key(&source)?, key(&target)?);
                     if pair.0 == pair.1 || !pairs.insert(pair) {
                         continue;

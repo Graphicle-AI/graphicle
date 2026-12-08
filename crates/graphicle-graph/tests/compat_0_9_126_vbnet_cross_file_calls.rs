@@ -140,11 +140,14 @@ fn graph_calls(result: &Value, caller: &str, file: &str, root: &Path) -> Calls {
         .collect()
 }
 
-const MODULE: &str = "Public Module Helpers\n Public Sub LogIt(msg As String)\n End Sub\nEnd Module\n";
+const MODULE: &str =
+    "Public Module Helpers\n Public Sub LogIt(msg As String)\n End Sub\nEnd Module\n";
 const WORKER: &str = "Public Class Worker\n Public Sub Save()\n End Sub\nEnd Class\n";
 
 fn caller(body: &str, members: &str, inherits: &str) -> String {
-    format!("Public Class Caller\n{inherits}{members} Public Sub Run()\n  {body}\n End Sub\nEnd Class\n")
+    format!(
+        "Public Class Caller\n{inherits}{members} Public Sub Run()\n  {body}\n End Sub\nEnd Class\n"
+    )
 }
 
 fn pair(name: &str, file: &str) -> (String, String) {
@@ -239,7 +242,10 @@ fn an_inherited_method_is_never_replaced_by_a_module_method() {
         &[
             ("Helpers.vb", MODULE),
             ("BaseC.vb", base),
-            ("Caller.vb", &caller("LogIt(\"x\")", "", " Inherits BaseC\n")),
+            (
+                "Caller.vb",
+                &caller("LogIt(\"x\")", "", " Inherits BaseC\n"),
+            ),
         ],
     );
     assert!(!calls(&r, "Run()", "Caller.vb").contains(&pair("LogIt()", "Helpers.vb")));
@@ -266,7 +272,9 @@ fn a_same_named_method_on_the_callers_class_hides_the_module_method_whatever_its
 fn two_modules_declaring_the_same_name_give_no_edge_to_either() {
     for signature in ["msg As String", "msg As String, n As Integer"] {
         let (_d, root) = tmp();
-        let second = format!("Public Module Helpers2\n Public Sub LogIt({signature})\n End Sub\nEnd Module\n");
+        let second = format!(
+            "Public Module Helpers2\n Public Sub LogIt({signature})\n End Sub\nEnd Module\n"
+        );
         let r = extract_files(
             &root,
             &[
@@ -340,13 +348,18 @@ fn the_case_of_a_call_does_not_change_what_it_binds_to() {
 #[test]
 fn same_file_and_partial_class_calls_keep_their_edges_and_evidence() {
     let (_d, root) = tmp();
-    let same_file = " Public Sub A_SameFileSelf()\n  B_Target()\n End Sub\n Public Sub B_Target()\n End Sub\n";
-    let first = "Public Partial Class Counter\n Public Sub Run()\n  Helper()\n End Sub\nEnd Class\n";
+    let same_file =
+        " Public Sub A_SameFileSelf()\n  B_Target()\n End Sub\n Public Sub B_Target()\n End Sub\n";
+    let first =
+        "Public Partial Class Counter\n Public Sub Run()\n  Helper()\n End Sub\nEnd Class\n";
     let second = "Partial Public Class Counter\n Private Sub Helper()\n End Sub\nEnd Class\n";
     let r = extract_files(
         &root,
         &[
-            ("Caller.vb", &format!("Public Class Caller\n{same_file}End Class\n")),
+            (
+                "Caller.vb",
+                &format!("Public Class Caller\n{same_file}End Class\n"),
+            ),
             ("Counter.vb", first),
             ("Counter.Designer.vb", second),
         ],
@@ -373,7 +386,10 @@ fn a_csharp_call_to_a_vb_module_function_keeps_its_edge() {
     let r = extract_files(&root, &[("Helpers.vb", MODULE), ("CsCaller.cs", cs)]);
     let edges = call_edges(&r, "G_CsToVb()", "CsCaller.cs");
     assert_eq!(edges.len(), 1, "{edges:?}");
-    assert_eq!(edges[0]["target"], node_id(&r, "LogIt()", "Helpers.vb").as_str());
+    assert_eq!(
+        edges[0]["target"],
+        node_id(&r, "LogIt()", "Helpers.vb").as_str()
+    );
     assert_eq!(edges[0]["confidence"], "EXTRACTED");
 }
 
@@ -431,7 +447,8 @@ fn a_field_named_like_the_module_hides_it() {
 #[test]
 fn a_nested_class_named_like_the_module_hides_it() {
     let (_d, root) = tmp();
-    let nested = " Public Class Helpers\n  Public Shared Sub LogIt(msg As String)\n  End Sub\n End Class\n";
+    let nested =
+        " Public Class Helpers\n  Public Shared Sub LogIt(msg As String)\n  End Sub\n End Class\n";
     let r = extract_files(
         &root,
         &[
@@ -450,7 +467,10 @@ fn a_call_through_an_inferred_local_reaches_the_types_method() {
         &root,
         &[
             ("Worker.vb", WORKER),
-            ("Caller.vb", &caller("Dim w = New Worker()\n  w.Save()", "", "")),
+            (
+                "Caller.vb",
+                &caller("Dim w = New Worker()\n  w.Save()", "", ""),
+            ),
         ],
     );
     assert!(calls(&r, "Run()", "Caller.vb").contains(&pair("Save()", "Worker.vb")));
@@ -505,16 +525,29 @@ fn an_unqualified_call_reaches_a_module_in_an_enclosing_namespace() {
 // P4: each cross-file form gives one edge of a known evidence level.
 #[test]
 fn edge_confidence_of_each_cross_file_form() {
-    let cs = "public static class CsRules { public static bool IsLocked(int id) { return false; } }\n";
+    let cs =
+        "public static class CsRules { public static bool IsLocked(int id) { return false; } }\n";
     let unqualified = caller("LogIt(\"x\")", "", "");
     let qualified = caller("Helpers.LogIt(\"x\")", "", "");
     let typed_local = caller("Dim w As New Worker()\n  w.Save()", "", "");
     let csharp_static = caller("Dim b = CsRules.IsLocked(1)", "", "");
     let cases: [(&[(&str, &str)], &str); 4] = [
-        (&[("Helpers.vb", MODULE), ("Caller.vb", &unqualified)], "LogIt()"),
-        (&[("Helpers.vb", MODULE), ("Caller.vb", &qualified)], "LogIt()"),
-        (&[("Worker.vb", WORKER), ("Caller.vb", &typed_local)], "Save()"),
-        (&[("CsRules.cs", cs), ("Caller.vb", &csharp_static)], "IsLocked()"),
+        (
+            &[("Helpers.vb", MODULE), ("Caller.vb", &unqualified)],
+            "LogIt()",
+        ),
+        (
+            &[("Helpers.vb", MODULE), ("Caller.vb", &qualified)],
+            "LogIt()",
+        ),
+        (
+            &[("Worker.vb", WORKER), ("Caller.vb", &typed_local)],
+            "Save()",
+        ),
+        (
+            &[("CsRules.cs", cs), ("Caller.vb", &csharp_static)],
+            "IsLocked()",
+        ),
     ];
     for (files, callee) in cases {
         let (_d, root) = tmp();
@@ -564,7 +597,10 @@ fn an_unqualified_call_reaches_the_method_inherited_from_a_base_class() {
         &[
             ("Helpers.vb", MODULE),
             ("BaseC.vb", base),
-            ("Caller.vb", &caller("LogIt(\"x\")", "", " Inherits BaseC\n")),
+            (
+                "Caller.vb",
+                &caller("LogIt(\"x\")", "", " Inherits BaseC\n"),
+            ),
         ],
     );
     assert_eq!(
@@ -643,10 +679,9 @@ fn an_incremental_rebuild_of_only_the_caller_keeps_its_call_into_an_unchanged_mo
     )
     .unwrap();
     assert!(partial.success, "{:?}", partial.messages);
-    let graph: Value = serde_json::from_str(
-        &fs::read_to_string(corpus.join(".graphicle/graph.json")).unwrap(),
-    )
-    .unwrap();
+    let graph: Value =
+        serde_json::from_str(&fs::read_to_string(corpus.join(".graphicle/graph.json")).unwrap())
+            .unwrap();
     let by_id = nodes(&graph)
         .iter()
         .map(|n| (n["id"].as_str().unwrap().to_string(), n))
@@ -664,7 +699,10 @@ fn an_incremental_rebuild_of_only_the_caller_keeps_its_call_into_an_unchanged_mo
             )
         })
         .collect::<BTreeSet<_>>();
-    assert!(called.contains(&pair("LogIt()", "Helpers.vb")), "{called:?}");
+    assert!(
+        called.contains(&pair("LogIt()", "Helpers.vb")),
+        "{called:?}"
+    );
 }
 
 // H17: a class whose base leaves the corpus (a Form, a Page) may inherit a
@@ -686,7 +724,10 @@ fn a_call_from_a_class_with_an_external_base_reaches_the_module_as_inferred() {
         );
         let edges = call_edges(&r, "Run()", "Caller.vb");
         assert_eq!(edges.len(), 1, "{call}: {edges:?}");
-        assert_eq!(edges[0]["target"], node_id(&r, "LogIt()", "Helpers.vb").as_str());
+        assert_eq!(
+            edges[0]["target"],
+            node_id(&r, "LogIt()", "Helpers.vb").as_str()
+        );
         assert_eq!(edges[0]["confidence"], "INFERRED");
         assert_eq!(edges[0]["confidence_score"], 0.85);
         assert_eq!(edges[0]["context"], "external_base_may_hide");
@@ -711,7 +752,8 @@ fn a_member_call_inside_a_with_block_is_not_a_call_on_the_callers_own_type() {
 fn a_call_of_a_local_delegate_is_not_a_call_of_a_same_named_method() {
     let (_d, root) = tmp();
     let own = " Public Sub handler(x As Integer)\n End Sub\n";
-    let body = "Dim handler As Action(Of Integer) = Sub(i As Integer) Console.WriteLine(i)\n  handler(1)";
+    let body =
+        "Dim handler As Action(Of Integer) = Sub(i As Integer) Console.WriteLine(i)\n  handler(1)";
     let r = extract_files(&root, &[("Caller.vb", &caller(body, own, ""))]);
     assert!(calls(&r, "Run()", "Caller.vb").is_empty());
 }

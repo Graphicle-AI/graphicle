@@ -574,8 +574,7 @@ fn a_csharp_pair_is_untouched_by_the_java_pass() {
 #[test]
 fn java_interface_and_implementation_are_untouched_by_the_csharp_pass() {
     let (nodes, mut edges) = pass_fixture("a.java");
-    graphicle::csharp_dispatch::resolve_csharp_interface_dispatch(&[], &nodes, &mut edges)
-        .unwrap();
+    graphicle::csharp_dispatch::resolve_csharp_interface_dispatch(&[], &nodes, &mut edges).unwrap();
     assert!(!edges.iter().any(|e| e["relation"] == "dispatches_to"));
     graphicle::java_dispatch::resolve_java_interface_dispatch(&[], &nodes, &mut edges).unwrap();
     assert!(edges.iter().any(|e| e["relation"] == "dispatches_to"));
@@ -585,10 +584,7 @@ fn java_interface_and_implementation_are_untouched_by_the_csharp_pass() {
 #[test]
 fn mixed_corpus_links_each_pair_within_its_own_language() {
     let (dispatch, r) = run(&[
-        (
-            "IReport.cs",
-            "public interface IReport { void Build(); }\n",
-        ),
+        ("IReport.cs", "public interface IReport { void Build(); }\n"),
         (
             "Report.cs",
             "public class Report : IReport { public void Build() { } }\n",

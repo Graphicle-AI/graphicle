@@ -431,13 +431,22 @@ static NAME: std::sync::LazyLock<regex::Regex> =
 static IDENT: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"^[A-Za-z_]\w*$").unwrap());
 static AS_NEW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(&format!(r"(?is)^As\s+New\s+(?:Global\.)?({NAME_PATTERN})\s*(.*)$")).unwrap()
+    regex::Regex::new(&format!(
+        r"(?is)^As\s+New\s+(?:Global\.)?({NAME_PATTERN})\s*(.*)$"
+    ))
+    .unwrap()
 });
 static AS_TYPE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(&format!(r"(?is)^As\s+(?:Global\.)?({NAME_PATTERN})\s*(.*)$")).unwrap()
+    regex::Regex::new(&format!(
+        r"(?is)^As\s+(?:Global\.)?({NAME_PATTERN})\s*(.*)$"
+    ))
+    .unwrap()
 });
 static NEW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(&format!(r"(?is)^New\s+(?:Global\.)?({NAME_PATTERN})\s*(.*)$")).unwrap()
+    regex::Regex::new(&format!(
+        r"(?is)^New\s+(?:Global\.)?({NAME_PATTERN})\s*(.*)$"
+    ))
+    .unwrap()
 });
 static GENERIC: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\(\s*Of\b").unwrap());
@@ -468,15 +477,16 @@ fn first<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
 /// name, as in the C# table).
 fn method_locals<'t>(body: Node<'t>, source: &[u8]) -> HashMap<String, Option<String>> {
     let mut table: HashMap<String, Option<String>> = HashMap::new();
-    let mut declare = |identifier: Node<'t>, as_clause: Option<Node<'t>>, initializer: Option<Node<'t>>| {
-        let key = casefold(&read_text(identifier, source));
-        let declared = declared_type(
-            as_clause.map(|n| read_text(n, source)).as_deref(),
-            initializer.map(|n| read_text(n, source)).as_deref(),
-        );
-        let poisoned = table.contains_key(&key);
-        table.insert(key, if poisoned { None } else { declared });
-    };
+    let mut declare =
+        |identifier: Node<'t>, as_clause: Option<Node<'t>>, initializer: Option<Node<'t>>| {
+            let key = casefold(&read_text(identifier, source));
+            let declared = declared_type(
+                as_clause.map(|n| read_text(n, source)).as_deref(),
+                initializer.map(|n| read_text(n, source)).as_deref(),
+            );
+            let poisoned = table.contains_key(&key);
+            table.insert(key, if poisoned { None } else { declared });
+        };
     if let Some(parameters) = body.child_by_field_name("parameters") {
         for parameter in named(parameters) {
             if parameter.kind() == "parameter"
@@ -689,8 +699,7 @@ pub fn extract_vbnet(path: &Path) -> Value {
         };
         x.add_edge(&method, &target, "handles", handled);
     }
-    for (body, caller, owner, type_name, namespace, nested_types) in std::mem::take(&mut x.bodies)
-    {
+    for (body, caller, owner, type_name, namespace, nested_types) in std::mem::take(&mut x.bodies) {
         let locals = method_locals(body, x.source);
         let mut stack = vec![body];
         while let Some(node) = stack.pop() {
@@ -833,7 +842,10 @@ fn enclosing_namespaces(namespace: &str) -> Vec<String> {
         return vec![];
     }
     let parts = namespace.split('.').collect::<Vec<_>>();
-    (1..=parts.len()).rev().map(|i| parts[..i].join(".")).collect()
+    (1..=parts.len())
+        .rev()
+        .map(|i| parts[..i].join("."))
+        .collect()
 }
 /// `_VbCallIndex` (Graphify 0.9.126, #4573): corpus-wide lookup tables for
 /// VB call resolution. Types are keyed by owner (the namespace-qualified
@@ -841,10 +853,14 @@ fn enclosing_namespaces(namespace: &str) -> Vec<String> {
 /// Members come from node metadata (`owner`, `name`, `accepted_arities`)
 /// and C# targets from their `method` edges, which is all an unchanged file
 /// contributes on an incremental build.
+/// (owner, name) -> (method id, accepted arities).
+/// (target, confidence, score, context).
+type Binding = (String, &'static str, f64, String);
+type MemberTable = HashMap<(String, String), Vec<(String, Vec<i64>)>>;
 struct VbCallIndex {
     kind: HashMap<String, String>,
     namespace: HashMap<String, String>,
-    members: HashMap<(String, String), Vec<(String, Vec<i64>)>>,
+    members: MemberTable,
     module_owners: HashMap<String, HashSet<String>>,
     data_members: HashMap<String, HashSet<String>>,
     bases: HashMap<String, std::collections::BTreeSet<TypeRef>>,
@@ -859,7 +875,7 @@ impl VbCallIndex {
         let mut owner_of: HashMap<String, String> = HashMap::new();
         let mut kind: HashMap<String, String> = HashMap::new();
         let mut namespace: HashMap<String, String> = HashMap::new();
-        let mut members: HashMap<(String, String), Vec<(String, Vec<i64>)>> = HashMap::new();
+        let mut members: MemberTable = HashMap::new();
         let mut module_owners: HashMap<String, HashSet<String>> = HashMap::new();
         let mut data_node_names: HashMap<String, String> = HashMap::new();
         let mut cs_candidates: Vec<(&str, &Value)> = vec![];
@@ -958,9 +974,13 @@ impl VbCallIndex {
                     ));
                 }
             } else if relation == "contains"
-                && let (Some(owner), Some(name)) = (owner_of.get(source), data_node_names.get(target))
+                && let (Some(owner), Some(name)) =
+                    (owner_of.get(source), data_node_names.get(target))
             {
-                data_members.entry(owner.clone()).or_default().insert(name.clone());
+                data_members
+                    .entry(owner.clone())
+                    .or_default()
+                    .insert(name.clone());
             } else if relation == "inherits"
                 && let Some(owner) = owner_of.get(source)
             {
@@ -1008,7 +1028,12 @@ impl VbCallIndex {
             || imports.iter().any(|i| i == namespace)
     }
     /// The types a written name can mean from this namespace, de-duplicated.
-    fn find_types(&self, written: &str, caller_namespace: &str, imports: &[String]) -> Vec<TypeRef> {
+    fn find_types(
+        &self,
+        written: &str,
+        caller_namespace: &str,
+        imports: &[String],
+    ) -> Vec<TypeRef> {
         let mut name = casefold(written);
         let prefixes = if let Some(rest) = name.strip_prefix("global.") {
             name = rest.to_string();
@@ -1120,7 +1145,12 @@ impl VbCallIndex {
     /// decides, at any arity (VB hides a base's or a Module's member by
     /// name). A VB target must accept the arity; a C# target has no arity
     /// here, so it must be the only method of that name.
-    fn lookup_member(&self, start: &TypeRef, name: &str, arity: i64) -> (Option<String>, bool, usize) {
+    fn lookup_member(
+        &self,
+        start: &TypeRef,
+        name: &str,
+        arity: i64,
+    ) -> (Option<String>, bool, usize) {
         let mut level = vec![start.clone()];
         let mut seen = HashSet::new();
         let mut depth = 0;
@@ -1173,16 +1203,25 @@ impl VbCallIndex {
     }
     /// `_edge`: a binding whose caller's base chain leaves the corpus (a
     /// Form, a Page...) may be hidden by that base, so it is INFERRED.
-    fn edge(target: Option<String>, external: bool, context: &str) -> Option<(String, &'static str, f64, String)> {
+    fn edge(
+        target: Option<String>,
+        external: bool,
+        context: &str,
+    ) -> Option<Binding> {
         let target = target?;
         Some(if external {
-            (target, "INFERRED", INFERRED_SCORE, "external_base_may_hide".into())
+            (
+                target,
+                "INFERRED",
+                INFERRED_SCORE,
+                "external_base_may_hide".into(),
+            )
         } else {
             (target, "EXTRACTED", 1.0, context.into())
         })
     }
     /// `resolve`: (target, confidence, score, context) for a raw call.
-    fn resolve<R: Rec>(&self, call: &R) -> Option<(String, &'static str, f64, String)> {
+    fn resolve<R: Rec>(&self, call: &R) -> Option<Binding> {
         let get = |key: &str| call.rec_get(key).unwrap_or(&Value::Null);
         let name = casefold(&text_or_empty(get("callee")));
         let arity = get("arity").as_i64().unwrap_or(-1);
@@ -1201,7 +1240,11 @@ impl VbCallIndex {
                 let (target, found, depth) =
                     self.lookup_member(&TypeRef::Vb(owner.clone()), &name, arity);
                 if found {
-                    let context = if depth == 0 { "partial_type_call" } else { "call" };
+                    let context = if depth == 0 {
+                        "partial_type_call"
+                    } else {
+                        "call"
+                    };
                     return target.map(|t| (t, "EXTRACTED", 1.0, context.into()));
                 }
                 if kind == "me" {
@@ -1284,7 +1327,9 @@ impl VbCallIndex {
                     TypeRef::Cs(nid) => {
                         let callee = get("callee");
                         self.cs_methods.get(nid).into_iter().flatten().any(
-                            |(method, _, written)| *method == target && callee.as_str() == Some(written.as_str()),
+                            |(method, _, written)| {
+                                *method == target && callee.as_str() == Some(written.as_str())
+                            },
                         )
                     }
                     TypeRef::Ext => false,
@@ -1325,11 +1370,7 @@ pub fn resolve_vbnet_partial_calls_any<P: PerFile, E: Rec>(
 /// [`resolve_vbnet_calls`] over the per-file results and the edges in
 /// either form. New edges are appended after the loop, which reads none of
 /// them.
-pub fn resolve_vbnet_calls_any<P: PerFile, E: Rec>(
-    per: &[P],
-    nodes: &[Value],
-    edges: &mut Vec<E>,
-) {
+pub fn resolve_vbnet_calls_any<P: PerFile, E: Rec>(per: &[P], nodes: &[Value], edges: &mut Vec<E>) {
     let index = VbCallIndex::new(nodes, edges.as_slice());
     let mut existing = edges
         .iter()

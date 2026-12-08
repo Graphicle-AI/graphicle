@@ -213,7 +213,8 @@ fn same_named_sibling_bases_under_two_owners() {
         one(node(&r, "Base", "A.cs", 10))
     );
     assert!(
-        targets(&r, &node(&r, ".A()", "A.cs", 6), "calls").contains(&node(&r, ".Ping()", "A.cs", 5))
+        targets(&r, &node(&r, ".A()", "A.cs", 6), "calls")
+            .contains(&node(&r, ".Ping()", "A.cs", 5))
     );
     assert!(
         targets(&r, &node(&r, ".B()", "A.cs", 11), "calls")
@@ -266,7 +267,8 @@ fn sibling_two_levels_up() {
         one(node(&r, "Base", "A.cs", 5))
     );
     assert!(
-        targets(&r, &node(&r, ".A()", "A.cs", 8), "calls").contains(&node(&r, ".Ping()", "A.cs", 5))
+        targets(&r, &node(&r, ".A()", "A.cs", 8), "calls")
+            .contains(&node(&r, ".Ping()", "A.cs", 5))
     );
 }
 
@@ -362,7 +364,10 @@ fn factory_returning_its_own_nested_type_keeps_the_construction() {
     assert!(targets(&r, &create, "references").contains(&ticket));
     let calls = targets(&r, &create, "calls");
     assert!(calls.contains(&ticket), "{calls:?}");
-    assert!(calls.contains(&node(&r, ".Ticket()", "A.cs", 8)), "{calls:?}");
+    assert!(
+        calls.contains(&node(&r, ".Ticket()", "A.cs", 8)),
+        "{calls:?}"
+    );
 }
 
 #[test]
@@ -396,7 +401,10 @@ fn construction_of_a_type_named_in_the_signature() {
     let make = node(&r, ".Make()", "A.cs", 5);
     let calls = targets(&r, &make, "calls");
     assert!(calls.contains(&node(&r, "Ticket", "B.cs", 3)), "{calls:?}");
-    assert!(calls.contains(&node(&r, ".Ticket()", "B.cs", 5)), "{calls:?}");
+    assert!(
+        calls.contains(&node(&r, ".Ticket()", "B.cs", 5)),
+        "{calls:?}"
+    );
 }
 
 #[test]
@@ -446,8 +454,14 @@ namespace Other { public class Remote { public bool Write() { return false; } } 
 "#,
     )]);
     let calls = targets(&r, &node(&r, ".Save()", "A.cs", 10), "calls");
-    assert!(calls.contains(&node(&r, ".Write()", "A.cs", 6)), "{calls:?}");
-    assert!(!calls.contains(&node(&r, ".Write()", "A.cs", 14)), "{calls:?}");
+    assert!(
+        calls.contains(&node(&r, ".Write()", "A.cs", 6)),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.contains(&node(&r, ".Write()", "A.cs", 14)),
+        "{calls:?}"
+    );
 }
 
 #[test]
