@@ -6,11 +6,15 @@
 //! including sequence-numbered fixed-format files (#3813) and both endpoints
 //! of `PERFORM A THRU Z` (#3814).
 use super::base::make_id;
-use crate::{fsutil, io_compat, path_syntax};
+use crate::{
+    extract::per_file::PerFile,
+    fsutil, io_compat, path_syntax, python_compat,
+    resolver_registry::{Rec, append_edges, at, edge_record},
+};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::Path,
     sync::LazyLock,
 };
@@ -79,7 +83,26 @@ static FIXED_MARKER: LazyLock<Regex> =
 static STRING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"'[^']*'|"[^"]*""#).unwrap());
 static QUOTED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"'(?:''|[^'])*'|"(?:""|[^"])*""#).unwrap());
-static EXEC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bEXEC\s+(?:SQL|CICS)\b").unwrap());
+static EXEC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bEXEC\s+(SQL|CICS)\b").unwrap());
+/// `_STATEMENT` (Graphify 0.9.121): a line that begins with a statement
+/// verb, a whole word (`OPEN-FILES.` is a name, not an OPEN statement). Only
+/// procedure code has these; a data description begins with a level number.
+static STATEMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:ACCEPT|ADD|ALLOCATE|ALTER|CALL|CANCEL|CLOSE|COMMIT|COMPUTE|CONTINUE",
+        r"|DELETE|DISPLAY|DIVIDE|ENTRY|EVALUATE|EXIT|FREE|GENERATE|GO|GOBACK|IF",
+        r"|INITIALIZE|INITIATE|INSPECT|INVOKE|JSON|MERGE|MOVE|MULTIPLY",
+        r"|NEXT\s+SENTENCE|OPEN|PERFORM|RAISE|READ|RELEASE|RESUME|RETURN|REWRITE",
+        r"|ROLLBACK|SEARCH|SET|SORT|START|STOP|STRING|SUBTRACT|SUPPRESS|TERMINATE",
+        r"|UNLOCK|UNSTRING|VALIDATE|WRITE|XML)(?:$|[^A-Z0-9-])"
+    ))
+    .unwrap()
+});
+/// `_SQL_DECLARATION`: what an EXEC SQL block does that is a declaration, not
+/// a statement to run; these stand in the DATA DIVISION as well.
+static SQL_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:INCLUDE|DECLARE|BEGIN\s+DECLARE|END\s+DECLARE)\b").unwrap()
+});
 
 const NOT_PARAGRAPHS: &[&str] = &[
     "IDENTIFICATION",
@@ -181,6 +204,72 @@ fn mask_strings(code: &str) -> String {
         .into_owned()
 }
 
+/// `_procedure_copybook_start` (Graphify 0.9.121): the line where the
+/// procedure code of a headerless copybook begins. Such a copybook is pasted
+/// into the PROCEDURE DIVISION of the program that copies it, so it has
+/// paragraphs and statements but no header; read by the header alone, every
+/// paragraph and PERFORM in it was lost.
+///
+/// The line of the first paragraph or section header, only when the file has
+/// neither a PROGRAM-ID nor a PROCEDURE DIVISION header and a statement
+/// follows that header (a data copybook can have a lone `SPACES.` line). An
+/// EXEC block after the header counts as a statement, except an EXEC SQL
+/// declaration (INCLUDE, DECLARE).
+fn procedure_copybook_start(lines: &[(usize, String)]) -> Option<usize> {
+    let mut start = None;
+    let mut has_statement = false;
+    let mut in_exec = false;
+    // Inside an EXEC SQL block whose first word, on a later line, has not
+    // been read yet: it decides what the block is.
+    let mut sql_undecided = false;
+    for (line, code) in lines {
+        // Quoted text is blanked: a VALUE can read `'EXEC SQL COMMIT'`.
+        let masked = mask_strings(&code.to_uppercase());
+        let upper = masked.trim();
+        if in_exec {
+            if sql_undecided && !upper.is_empty() {
+                sql_undecided = false;
+                if start.is_some() && !SQL_DECLARATION.is_match(upper) {
+                    has_statement = true;
+                }
+            }
+            if upper.contains("END-EXEC") {
+                in_exec = false;
+                sql_undecided = false;
+            }
+            continue;
+        }
+        if PROGRAM.is_match(upper) || upper.contains("PROCEDURE DIVISION") {
+            return None;
+        }
+        if let Some(embedded) = EXEC.captures(upper) {
+            if !upper.contains("END-EXEC") {
+                in_exec = true;
+            }
+            let rest = upper[embedded.get(0).unwrap().end()..].trim();
+            let sql = &embedded[1] == "SQL";
+            if sql && rest.is_empty() {
+                sql_undecided = in_exec;
+            } else if start.is_some() && !(sql && SQL_DECLARATION.is_match(rest)) {
+                // An embedded statement is procedure code once a paragraph
+                // has begun.
+                has_statement = true;
+            }
+            continue;
+        }
+        if start.is_none() {
+            if let Some(header) = PARAGRAPH.captures(upper)
+                && !NOT_PARAGRAPHS.contains(&&header[1])
+            {
+                start = Some(*line);
+            }
+        } else if STATEMENT.is_match(upper) {
+            has_statement = true;
+        }
+    }
+    start.filter(|_| has_statement)
+}
+
 /// Whether byte `offset` lies inside a COBOL quoted literal.
 fn starts_inside_string(code: &str, offset: usize) -> bool {
     QUOTED
@@ -232,6 +321,7 @@ impl Extractor {
         relation: &str,
         line: usize,
         target_file: Option<&str>,
+        context: Option<&str>,
     ) {
         if source_id.is_empty() || target_id.is_empty() || source_id == target_id {
             return;
@@ -254,6 +344,9 @@ impl Extractor {
         edge.insert("weight".into(), json!(1.0));
         if let Some(target_file) = target_file {
             edge.insert("target_file".into(), json!(target_file));
+        }
+        if let Some(context) = context {
+            edge.insert("context".into(), json!(context));
         }
         self.edges.push(Value::Object(edge));
     }
@@ -296,6 +389,12 @@ pub fn extract_cobol(path: &Path) -> Value {
     // pops back to it, so code after a contained program's end belongs to
     // the enclosing one again (Graphify 0.9.97).
     let mut program_stack: Vec<String> = Vec::new();
+    // Per program: its paragraphs and sections in written order, each with
+    // whether it is a section. `PERFORM A THRU Z` runs everything from A to
+    // Z in that order (Graphify 0.9.121).
+    let mut procedure_order: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+    let mut pending_ranges: Vec<(String, String, String, String, usize)> = Vec::new();
+    let procedure_start = procedure_copybook_start(&lines);
 
     for (line, code) in &lines {
         let line = *line;
@@ -332,6 +431,7 @@ pub fn extract_cobol(path: &Path) -> Value {
                 &current_program.clone(),
                 "contains",
                 line,
+                None,
                 None,
             );
             current_scope = current_program.clone();
@@ -374,6 +474,7 @@ pub fn extract_cobol(path: &Path) -> Value {
                 "contains",
                 line,
                 None,
+                None,
             );
             let target_id = make_id([target.as_str()]);
             ex.add_edge(
@@ -382,6 +483,7 @@ pub fn extract_cobol(path: &Path) -> Value {
                 "imports_from",
                 line,
                 Some(&target),
+                None,
             );
         }
 
@@ -389,6 +491,10 @@ pub fn extract_cobol(path: &Path) -> Value {
             in_procedure = true;
             current_scope = current_program.clone();
             continue;
+        }
+
+        if procedure_start.is_some_and(|start| line >= start) {
+            in_procedure = true;
         }
 
         if !in_procedure {
@@ -401,7 +507,7 @@ pub fn extract_cobol(path: &Path) -> Value {
                         name.to_lowercase().as_str(),
                     ]);
                     let item_id = ex.add_node(&item_id, &name, line, "data_item", false);
-                    ex.add_edge(&current_program.clone(), &item_id, "contains", line, None);
+                    ex.add_edge(&current_program.clone(), &item_id, "contains", line, None, None);
                 }
             }
             continue;
@@ -427,7 +533,11 @@ pub fn extract_cobol(path: &Path) -> Value {
                     };
                     let nid = ex.add_node(&nid, &name, line, kind, true);
                     paragraphs.insert(key, nid.clone());
-                    ex.add_edge(&current_program.clone(), &nid, "contains", line, None);
+                    procedure_order
+                        .entry(current_program.clone())
+                        .or_default()
+                        .push((nid.clone(), paragraph.get(2).is_some()));
+                    ex.add_edge(&current_program.clone(), &nid, "contains", line, None, None);
                     nid
                 }
             };
@@ -445,6 +555,22 @@ pub fn extract_cobol(path: &Path) -> Value {
                         current_scope.clone(),
                         current_program.clone(),
                         name,
+                        line,
+                    ));
+                }
+            }
+            // The paragraphs between the two ends are linked once the whole
+            // program has been read, since that needs their source order.
+            if let (Some(first), Some(last)) = (found.get(1), found.get(2)) {
+                let (first, last) = (first.as_str().to_uppercase(), last.as_str().to_uppercase());
+                if !PERFORM_MODIFIERS.contains(&first.as_str())
+                    && !PERFORM_MODIFIERS.contains(&last.as_str())
+                {
+                    pending_ranges.push((
+                        current_scope.clone(),
+                        current_program.clone(),
+                        first,
+                        last,
                         line,
                     ));
                 }
@@ -495,7 +621,20 @@ pub fn extract_cobol(path: &Path) -> Value {
     for (caller_id, program_id, name, line) in pending_performs {
         if let Some(target_id) = paragraphs.get(&(program_id, name.to_lowercase())) {
             let target_id = target_id.clone();
-            ex.add_edge(&caller_id, &target_id, "calls", line, None);
+            ex.add_edge(&caller_id, &target_id, "calls", line, None, None);
+        } else {
+            // Not a paragraph of this file. It may be one of a copybook the
+            // program copies, or of the program that copies this copybook:
+            // resolve_cobol_copybook_performs decides once every file is
+            // read (Graphify 0.9.121).
+            ex.raw_calls.push(json!({
+                "caller_nid": caller_id,
+                "callee": name,
+                "language": "cobol",
+                "cobol_perform": true,
+                "source_file": ex.source_file,
+                "source_location": format!("L{line}"),
+            }));
         }
     }
     // After the PERFORMs: a paragraph that both performs and jumps to one
@@ -503,11 +642,51 @@ pub fn extract_cobol(path: &Path) -> Value {
     for (caller_id, program_id, name, line) in pending_go_tos {
         if let Some(target_id) = paragraphs.get(&(program_id, name.to_lowercase())) {
             let target_id = target_id.clone();
-            let before = ex.edges.len();
-            ex.add_edge(&caller_id, &target_id, "calls", line, None);
-            if ex.edges.len() > before {
-                ex.edges.last_mut().unwrap()["context"] = json!("go_to");
+            ex.add_edge(&caller_id, &target_id, "calls", line, None, Some("go_to"));
+        }
+    }
+    // `PERFORM A THRU Z` also runs every paragraph written between A and Z
+    // (Graphify 0.9.121). Linked only when both ends are paragraphs of this
+    // program and Z is written after A; otherwise only the two endpoint
+    // edges above stand.
+    for (caller_id, program_id, first, last, line) in pending_ranges {
+        let (Some(start_id), Some(end_id)) = (
+            paragraphs.get(&(program_id.clone(), first.to_lowercase())),
+            paragraphs.get(&(program_id.clone(), last.to_lowercase())),
+        ) else {
+            continue;
+        };
+        let order = procedure_order
+            .get(&program_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let position = |id: &str| order.iter().position(|(nid, _)| nid == id);
+        let (Some(start), Some(mut end)) = (position(start_id), position(end_id)) else {
+            continue;
+        };
+        if end <= start {
+            continue;
+        }
+        // A range that ends on a section runs to the end of that section.
+        if order[end].1 {
+            while end + 1 < order.len() && !order[end + 1].1 {
+                end += 1;
             }
+        }
+        // The end of the range already has its endpoint edge.
+        let targets = order[start + 1..=end]
+            .iter()
+            .map(|(nid, _)| nid.clone())
+            .collect::<Vec<_>>();
+        for target_id in targets {
+            ex.add_edge(
+                &caller_id,
+                &target_id,
+                "calls",
+                line,
+                None,
+                Some("perform_range"),
+            );
         }
     }
 
@@ -524,4 +703,178 @@ pub fn extract_cobol(path: &Path) -> Value {
         .cloned()
         .collect();
     json!({"nodes": ex.nodes, "edges": clean_edges, "raw_calls": ex.raw_calls})
+}
+
+/// `resolve_cobol_copybook_performs` (Graphify 0.9.121): link a PERFORM to a
+/// paragraph in another file of the same program.
+///
+/// The compiler pastes every copybook into the program that copies it, so
+/// one program is spread over several files. The extractor leaves each
+/// PERFORM it cannot resolve in its own file in `raw_calls`
+/// (`cobol_perform`). A program's files are the program itself and every
+/// copybook reached from it through `imports_from` edges. A PERFORM is
+/// linked only to a paragraph of those files, and only when exactly one of
+/// them has a paragraph of that name. Nothing is matched by name across
+/// programs.
+pub fn resolve_cobol_copybook_performs(per: &[Value], nodes: &[Value], edges: &mut Vec<Value>) {
+    resolve_cobol_copybook_performs_any(per, nodes, edges);
+}
+
+/// [`resolve_cobol_copybook_performs`] over the per-file results and the
+/// edges in either form.
+pub fn resolve_cobol_copybook_performs_any<P: PerFile, E: Rec>(
+    per: &[P],
+    nodes: &[Value],
+    edges: &mut Vec<E>,
+) {
+    let mut cobol: HashMap<String, String> = HashMap::new();
+    for node in nodes {
+        let Some(metadata) = node.get("metadata").and_then(Value::as_object) else {
+            continue;
+        };
+        if metadata.get("language").and_then(Value::as_str) != Some("cobol") {
+            continue;
+        }
+        let Some(id) = node.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let kind = metadata
+            .get("kind")
+            .map(python_compat::string)
+            .unwrap_or_default();
+        cobol.insert(id.to_owned(), kind);
+    }
+    let kind_of = |id: &str| cobol.get(id).map(String::as_str);
+    // A paragraph belongs to the program or, in a copybook, to the file that
+    // contains it. A program's copybooks hang off the program node, a
+    // copybook's own off its file node.
+    let mut owner: HashMap<String, String> = HashMap::new();
+    let mut copied: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut existing: HashSet<(String, String)> = HashSet::new();
+    for edge in edges.iter() {
+        let (Some(source), Some(target)) = (at(edge, "source").as_str(), at(edge, "target").as_str())
+        else {
+            continue;
+        };
+        let relation = at(edge, "relation").as_str();
+        if relation == Some("calls") {
+            existing.insert((source.to_owned(), target.to_owned()));
+        } else if !cobol.contains_key(source) {
+            continue;
+        } else if relation == Some("contains")
+            && matches!(kind_of(target), Some("paragraph" | "section"))
+        {
+            owner.insert(target.to_owned(), source.to_owned());
+        } else if relation == Some("imports_from") && kind_of(target) == Some("file") {
+            copied
+                .entry(source.to_owned())
+                .or_default()
+                .insert(target.to_owned());
+        }
+    }
+    let mut labels: HashMap<&str, String> = HashMap::new();
+    for node in nodes {
+        if let Some(id) = node.get("id").and_then(Value::as_str)
+            && owner.contains_key(id)
+        {
+            let label = node.get("label").map(python_compat::string).unwrap_or_default();
+            labels.insert(id, label.to_uppercase());
+        }
+    }
+    let mut paragraphs: HashMap<&str, HashMap<String, Vec<&str>>> = HashMap::new();
+    for (paragraph_id, scope) in &owner {
+        let label = labels.get(paragraph_id.as_str()).cloned().unwrap_or_default();
+        paragraphs
+            .entry(scope.as_str())
+            .or_default()
+            .entry(label)
+            .or_default()
+            .push(paragraph_id.as_str());
+    }
+    let files_of = |root: &str| -> BTreeSet<String> {
+        let mut seen = BTreeSet::from([root.to_owned()]);
+        let mut stack = vec![root.to_owned()];
+        while let Some(next) = stack.pop() {
+            for copybook in copied.get(&next).into_iter().flatten() {
+                if seen.insert(copybook.clone()) {
+                    stack.push(copybook.clone());
+                }
+            }
+        }
+        seen
+    };
+    let mut program_ids = cobol
+        .iter()
+        .filter(|(_, kind)| *kind == "program")
+        .map(|(id, _)| id.as_str())
+        .collect::<Vec<_>>();
+    program_ids.sort_unstable();
+    let programs = program_ids
+        .into_iter()
+        .map(&files_of)
+        .collect::<Vec<_>>();
+    let mut added: Vec<E> = vec![];
+    for call in per.iter().flat_map(|r| r.raw_calls().into_iter().flatten()) {
+        if !call
+            .rec_get("cobol_perform")
+            .is_some_and(crate::build::truthy)
+        {
+            continue;
+        }
+        let Some(caller) = at(call, "caller_nid").as_str() else {
+            continue;
+        };
+        let name = call
+            .rec_get("callee")
+            .map(python_compat::string)
+            .unwrap_or_default()
+            .to_uppercase();
+        if name.is_empty() {
+            continue;
+        }
+        let scope = owner.get(caller).map_or(caller, String::as_str);
+        let mut units = programs
+            .iter()
+            .filter(|files| files.contains(scope))
+            .cloned()
+            .collect::<Vec<_>>();
+        if units.is_empty() && kind_of(scope) == Some("file") {
+            // A copybook no program in the corpus copies still has its own
+            // copybooks.
+            units.push(files_of(scope));
+        }
+        for files in units {
+            let mut candidates = files
+                .iter()
+                .filter(|other| other.as_str() != scope)
+                .flat_map(|other| {
+                    paragraphs
+                        .get(other.as_str())
+                        .and_then(|by_name| by_name.get(&name))
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                })
+                .collect::<Vec<_>>();
+            candidates.sort_unstable();
+            if candidates.len() != 1 || candidates[0] == caller {
+                continue;
+            }
+            if !existing.insert((caller.to_owned(), candidates[0].to_owned())) {
+                continue;
+            }
+            added.push(edge_record(json!({
+                "source": caller,
+                "target": candidates[0],
+                "relation": "calls",
+                "context": "copybook_perform",
+                "confidence": "EXTRACTED",
+                "confidence_score": 1.0,
+                "source_file": call.rec_get("source_file").cloned().unwrap_or(json!("")),
+                "source_location": at(call, "source_location"),
+                "weight": 1.0,
+            })));
+        }
+    }
+    append_edges(edges, added);
 }

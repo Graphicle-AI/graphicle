@@ -803,6 +803,7 @@ mod tests {
             "ruby_member_calls",
             "vbnet_partial_calls",
             "r_sourced_calls",
+            "cobol_copybook_performs",
             "solidity_type_references",
             "solidity_inherited_calls",
             "erlang_remote_calls",

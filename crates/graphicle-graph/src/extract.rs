@@ -510,6 +510,18 @@ pub fn register_resolvers() {
                 Ok(())
             }),
         );
+        // Both cases, as for R: the gate compares suffixes as written, and
+        // mainframe source often comes as `PROG.CBL` with `BOOK.CPY`.
+        add(
+            "cobol_copybook_performs",
+            &[
+                ".cbl", ".cob", ".cobol", ".cpy", ".CBL", ".COB", ".COBOL", ".CPY",
+            ],
+            Arc::new(|p, n, e| {
+                extractors::cobol::resolve_cobol_copybook_performs(p, n, e);
+                Ok(())
+            }),
+        );
         add(
             "solidity_type_references",
             &[".sol"],
@@ -652,6 +664,13 @@ pub fn register_resolvers() {
                 "r_sourced_calls",
                 resolver_registry::any_form!(|p, n, e| {
                     extractors::r::resolve_r_sourced_calls_any(p, n, e);
+                    Ok(())
+                }),
+            ),
+            (
+                "cobol_copybook_performs",
+                resolver_registry::any_form!(|p, n, e| {
+                    extractors::cobol::resolve_cobol_copybook_performs_any(p, n, e);
                     Ok(())
                 }),
             ),
@@ -2780,6 +2799,10 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
             // #4379). A corpus-wide match would link `_transfer()` to any
             // contract's `_transfer`.
             || rc.rec_get("solidity_call").is_some_and(crate::build::truthy)
+            // A COBOL paragraph name is visible only inside its own program:
+            // the program's file and the copybooks it copies, which
+            // resolve_cobol_copybook_performs binds (Graphify 0.9.121).
+            || rc.rec_get("cobol_perform").is_some_and(crate::build::truthy)
             || (rs(rc, "language") == "go" && extractors::go::PREDECLARED_FUNCS.contains(&callee))
         {
             continue;
