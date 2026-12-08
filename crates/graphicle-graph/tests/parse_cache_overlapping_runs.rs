@@ -11,7 +11,12 @@ use std::fs;
 use std::path::Path;
 
 fn run(project: &Path) {
-    let args = ["extract", project.to_str().unwrap(), "--code-only", "--no-cluster"];
+    let args = [
+        "extract",
+        project.to_str().unwrap(),
+        "--code-only",
+        "--no-cluster",
+    ];
     let out = graphicle::cli::run(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     assert_eq!(out.exit_code, 0, "{}{}", out.stdout, out.stderr);
 }
