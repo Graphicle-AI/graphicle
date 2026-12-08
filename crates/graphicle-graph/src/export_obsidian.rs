@@ -57,9 +57,20 @@ fn node_label(graph: &Graph, i: usize) -> String {
 fn data_text(graph: &Graph, i: usize, key: &str) -> String {
     string(graph.nodes[i].attributes.get(key).unwrap_or(&json!("")))
 }
+/// The most common confidence of a node's edges; a directed graph counts
+/// incoming edges too (Graphify 0.9.123, 707becd3); self-loops once.
 fn dominant_confidence(graph: &Graph, i: usize) -> Value {
     let mut counts: Vec<(Value, usize)> = vec![];
-    for (_, _, edge) in graph.out_edges(i) {
+    let incoming = if graph.directed {
+        graph
+            .in_edges(i)
+            .into_iter()
+            .filter(|(u, _, _)| *u != i)
+            .collect()
+    } else {
+        vec![]
+    };
+    for (_, _, edge) in graph.out_edges(i).into_iter().chain(incoming) {
         let c = edge
             .attributes
             .get("confidence")
@@ -217,9 +228,18 @@ pub fn to_obsidian(
             }
         }
     }
+    // `nx.all_neighbors`: predecessors count on a directed graph (0.9.123).
+    let predecessors: Vec<Vec<usize>> = if graph.directed {
+        (0..graph.nodes.len())
+            .map(|i| graph.in_edges(i).into_iter().map(|(u, _, _)| u).collect())
+            .collect()
+    } else {
+        vec![vec![]; graph.nodes.len()]
+    };
     let reach = |i: usize| {
         neighbors[i]
             .iter()
+            .chain(&predecessors[i])
             .filter_map(|j| assign[*j].filter(|c| Some(*c) != assign[i]))
             .collect::<BTreeSet<_>>()
             .len()
