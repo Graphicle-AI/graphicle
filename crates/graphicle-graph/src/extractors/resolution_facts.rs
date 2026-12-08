@@ -1288,7 +1288,11 @@ fn js_members(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: &mut JsFileFa
 fn js_file_facts(path: &Path, parsed: &Parsed) -> JsFileFacts {
     js_file_facts_with(path, parsed, None)
 }
-fn js_file_facts_with(path: &Path, parsed: &Parsed, scope: Option<&TsCallableScope>) -> JsFileFacts {
+fn js_file_facts_with(
+    path: &Path,
+    parsed: &Parsed,
+    scope: Option<&TsCallableScope>,
+) -> JsFileFacts {
     let mut out = JsFileFacts::new(path);
     let nodes = walk(parsed.tree.root_node());
     js_declarations_imports(path, parsed, &nodes, &mut out);
@@ -2506,7 +2510,7 @@ mod js_unit_tests {
         js_declarations_imports(&a, &ta, &walk(ta.tree.root_node()), &mut expected_a);
         let nodes_c = walk(tc.tree.root_node());
         js_exports(&a, &tc, &nodes_c, &mut expected_a);
-        js_calls(&a, &tc, &mut expected_a);
+        js_calls(&a, &tc, &mut expected_a, None);
         js_members(&a, &tc, &nodes_c, &mut expected_a);
         let mut expected = SymbolResolutionFacts::default();
         append_js_facts(

@@ -1562,9 +1562,11 @@ impl<'a, 't> Engine<'a, 't> {
                         && func.kind_name() == "identifier"
                         && (self.ts_scopes.body_owners.contains_key(caller)
                             || self.ts_scopes.local_names.contains(name))
-                        && let Some(binding) =
-                            self.ts_property_receiver_bindings
-                                .binding_scope(func, name, self.source)
+                        && let Some(binding) = self.ts_property_receiver_bindings.binding_scope(
+                            func,
+                            name,
+                            self.source,
+                        )
                         && binding.kind_name() != "program"
                     {
                         ts_local_binding = Some(binding);

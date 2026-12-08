@@ -1010,10 +1010,7 @@ fn apply_pass_facts(
             // Structural alias signatures are only members, never module
             // bindings (Graphify 0.9.121, f3382739); nor are factory-local
             // callables (Graphify 0.9.123, #5593).
-            if id.is_empty()
-                || fresh_ids.contains(id)
-                || is_member_only_kind(n)
-            {
+            if id.is_empty() || fresh_ids.contains(id) || is_member_only_kind(n) {
                 continue;
             }
             let Some(path) = rs.source(s(n, "source_file"), root) else {
@@ -1675,6 +1672,7 @@ pub fn is_member_only_kind(n: &Value) -> bool {
         Some("type_alias_method" | "ts_scoped_callable")
     )
 }
+#[allow(clippy::too_many_arguments)]
 pub fn augment_symbol_resolution_edges(
     paths: &[PathBuf],
     nodes: &mut Vec<Value>,

@@ -32,7 +32,10 @@ pub struct TsCallableScopes<'t> {
 /// `const` bindings of a block, and the inline members of the one object it
 /// returns (a concise arrow body is that object), as (name, function,
 /// relation). Accessors and members with a repeated name are left out.
-fn ts_direct_callables<'t>(body: Node<'t>, source: &[u8]) -> Vec<(Node<'t>, Node<'t>, &'static str)> {
+fn ts_direct_callables<'t>(
+    body: Node<'t>,
+    source: &[u8],
+) -> Vec<(Node<'t>, Node<'t>, &'static str)> {
     let mut out = vec![];
     let mut returned = vec![];
     if body.kind_name() == "statement_block" {
@@ -85,7 +88,9 @@ fn ts_direct_callables<'t>(body: Node<'t>, source: &[u8]) -> Vec<(Node<'t>, Node
                 (member.child_by_field_name("name"), member)
             }
             "pair" => match member.child_by_field_name("value") {
-                Some(function) if set("_JS_FUNCTION_VALUE_TYPES").contains(function.kind_name()) => {
+                Some(function)
+                    if set("_JS_FUNCTION_VALUE_TYPES").contains(function.kind_name()) =>
+                {
                     (member.child_by_field_name("key"), function)
                 }
                 _ => continue,

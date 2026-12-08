@@ -86,7 +86,12 @@ fn returned_factory_methods_own_their_calls() {
         fs::write(&store, "export function load() { return 1; }\n").unwrap();
         let result = run(&[factory, store], &root);
         let nodes = nodes(&result);
-        let label = |id: &Value| nodes[id.as_str().unwrap()]["label"].as_str().unwrap().to_string();
+        let label = |id: &Value| {
+            nodes[id.as_str().unwrap()]["label"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
         let mut owned = BTreeSet::new();
         for edge in edges(&result, &["contains", "method"]) {
             if label(&edge["source"]) != "make()" {
@@ -162,7 +167,12 @@ fn factory_method_ids_and_local_bindings_follow_their_owners() {
     let label = |id: &Value| labels[id.as_str().unwrap()].clone();
     let owners: BTreeMap<String, String> = edges(&result, &["contains", "method"])
         .filter(|e| ["first()", "second()", "concise()"].contains(&label(&e["source"]).as_str()))
-        .map(|e| (e["target"].as_str().unwrap().to_string(), label(&e["source"])))
+        .map(|e| {
+            (
+                e["target"].as_str().unwrap().to_string(),
+                label(&e["source"]),
+            )
+        })
         .collect();
     let mut owned: Vec<_> = owners
         .iter()
@@ -191,7 +201,10 @@ fn factory_method_ids_and_local_bindings_follow_their_owners() {
     let expected: BTreeSet<_> = [
         ((some("first()"), ".save()"), (some("first()"), "helper()")),
         ((some("first()"), "helper()"), (None, "one()")),
-        ((some("second()"), ".save()"), (some("second()"), "helper()")),
+        (
+            (some("second()"), ".save()"),
+            (some("second()"), "helper()"),
+        ),
         ((some("second()"), "helper()"), (None, "two()")),
         ((some("concise()"), ".save()"), (None, "one()")),
         ((some("concise()"), ".read()"), (None, "two()")),
