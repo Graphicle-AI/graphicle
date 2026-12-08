@@ -200,13 +200,29 @@ pub fn finalize_raw_graph_endpoints(data: &mut Value) -> usize {
     let mut declared = declared_ids(&*data);
     declared.sort();
     declared.dedup();
+    // A carried-over external stub is the last resort, as in
+    // build_from_json (Graphify 0.9.127, #5723): a cold build has no such
+    // node and resolves through the aliases.
+    let stub_ids: std::collections::HashSet<String> = data["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| crate::build_normalize::is_external_stub(n))
+        .filter_map(|n| n.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let mut stub_sorted = stub_ids.iter().cloned().collect::<Vec<_>>();
+    stub_sorted.sort();
+    let stub_norm: FxHashMap<String, String> = stub_sorted
+        .into_iter()
+        .map(|nid| (ids::normalize_id(&nid), nid))
+        .collect();
     // Two ids with one normalized spelling: the later in sorted order wins,
     // the same stable choice build_from_json makes (the reference iterates a set).
     // A stylesheet reference is never a normalized spelling of another id
     // (Graphify 0.9.126, 40d48bc1).
     let norm_to_id: FxHashMap<String, String> = declared
         .iter()
-        .filter(|nid| !nid.starts_with(ids::STYLESHEET_REFERENCE_PREFIX))
+        .filter(|nid| !nid.starts_with(ids::STYLESHEET_REFERENCE_PREFIX) && !stub_ids.contains(*nid))
         .map(|nid| (ids::normalize_id(nid), nid.clone()))
         .collect();
     // Only fills gaps: never overrides a real node id.
@@ -263,7 +279,7 @@ pub fn finalize_raw_graph_endpoints(data: &mut Value) -> usize {
             let Some(endpoint) = object.get(field).and_then(Value::as_str) else {
                 continue;
             };
-            if declared.contains(endpoint) {
+            if declared.contains(endpoint) && !stub_ids.contains(endpoint) {
                 continue;
             }
             // The asset identity is kept for external stubbing (Graphify
@@ -289,6 +305,7 @@ pub fn finalize_raw_graph_endpoints(data: &mut Value) -> usize {
                     .filter(|target| !(call && node_is_file.contains(target.as_str())))
                     .cloned()
             });
+            let canonical = canonical.or_else(|| stub_norm.get(&norm).cloned());
             if let Some(canonical) = canonical {
                 object.insert(field.into(), json!(canonical));
             }
@@ -1419,7 +1436,24 @@ fn build_core<R: Record, E: EdgeItem<Record = R>>(
     }
     drop(profiled);
     let profiled = crate::profile::span("build.core.ghosts_aliases");
-    let (norm_to_id, alias_to_id) = ghosts_and_aliases(&mut graph, dedup)?;
+    // An external stub carried over from an earlier graph is derived data:
+    // a cold build of the same tree has no such node and resolves the
+    // endpoint through the alias index. Letting the stub match first kept
+    // an incremental import on it after the file it names was added, so
+    // stubs are only the last resort (Graphify 0.9.127, #5723).
+    let stub_ids: FxHashSet<String> = graph
+        .nodes
+        .iter()
+        .filter(|n| external_stub_attributes(&n.attributes))
+        .filter_map(|n| n.id.as_str().map(str::to_owned))
+        .collect();
+    let mut stub_sorted = stub_ids.iter().cloned().collect::<Vec<_>>();
+    stub_sorted.sort();
+    let stub_norm: FxHashMap<String, String> = stub_sorted
+        .into_iter()
+        .map(|nid| (ids::normalize_id(&nid), nid))
+        .collect();
+    let (norm_to_id, alias_to_id) = ghosts_and_aliases(&mut graph, dedup, &stub_ids)?;
     drop(profiled);
     let profiled = crate::profile::span("build.core.edges");
     let edges = if consume {
@@ -1431,11 +1465,43 @@ fn build_core<R: Record, E: EdgeItem<Record = R>>(
         &mut graph,
         edges,
         (&norm_to_id, &alias_to_id),
+        (&stub_ids, &stub_norm),
         directed,
         multigraph,
         root,
         messages,
     )?;
+    // A carried-over stub whose edges now resolve elsewhere is referenced
+    // by nothing; a cold build never mints it, and the raw write path drops
+    // it too (#5723).
+    if !stub_ids.is_empty() {
+        let mut members = FxHashSet::default();
+        for he in extraction
+            .get("hyperedges")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|h| h.is_object())
+        {
+            for key in ["nodes", "members", "node_ids"] {
+                if let Some(list) = he.get(key).and_then(Value::as_array) {
+                    members.extend(list.iter().filter_map(Value::as_str).map(str::to_owned));
+                }
+            }
+        }
+        let mut lonely = stub_ids
+            .iter()
+            .filter(|s| !members.contains(*s))
+            .filter(|s| {
+                graph
+                    .node_index(&json!(s))
+                    .is_some_and(|i| graph.out_edges(i).is_empty() && graph.in_edges(i).is_empty())
+            })
+            .map(|s| json!(s))
+            .collect::<Vec<_>>();
+        lonely.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        graph.remove_nodes_from(&lonely)?;
+    }
     drop(profiled);
     if let Some(hyperedges) = extraction
         .get_mut("hyperedges")
@@ -1491,7 +1557,17 @@ fn build_core<R: Record, E: EdgeItem<Record = R>>(
 /// The normalized-id map (ghost remaps included) and, apart from it, the
 /// old-stem alias index (Graphify 0.9.101, #4941).
 type EndpointMaps = (FxHashMap<String, String>, FxHashMap<String, String>);
-fn ghosts_and_aliases(graph: &mut Graph, dedup: bool) -> Result<EndpointMaps> {
+/// `_is_external_stub` over a built node's attributes.
+fn external_stub_attributes(attributes: &crate::record::Attributes) -> bool {
+    attributes.get("external") == Some(&Value::Bool(true))
+        && attributes.get("type").and_then(Value::as_str) == Some("external")
+        && !attributes.get("source_file").is_some_and(truthy)
+}
+fn ghosts_and_aliases(
+    graph: &mut Graph,
+    dedup: bool,
+    stub_ids: &FxHashSet<String>,
+) -> Result<EndpointMaps> {
     // Node indices are stable until `remove_nodes_from` below, so the
     // sorted pass can address attributes directly instead of re-hashing ids.
     let mut sorted_nodes = graph
@@ -1651,6 +1727,7 @@ fn ghosts_and_aliases(graph: &mut Graph, dedup: bool) -> Result<EndpointMaps> {
     for (nid, _) in &sorted_nodes {
         if graph.node_index(&json!(nid)).is_some()
             && !nid.starts_with(ids::STYLESHEET_REFERENCE_PREFIX)
+            && !stub_ids.contains(nid)
         {
             norm_to_id.insert(ids::normalize_id(nid), nid.clone());
         }
@@ -1746,6 +1823,7 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
     graph: &mut Graph,
     mut edges: Vec<E>,
     (norm_to_id, alias_to_id): (&FxHashMap<String, String>, &FxHashMap<String, String>),
+    (stub_ids, stub_norm): (&FxHashSet<String>, &FxHashMap<String, String>),
     directed: bool,
     multigraph: bool,
     root: Option<&Path>,
@@ -1786,7 +1864,7 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
             .and_then(Value::as_str)
             .map(str::to_owned);
         for (endpoint, index, is_target) in [(&mut src, &mut u, false), (&mut tgt, &mut v, true)] {
-            if index.is_none() {
+            if index.is_none() || endpoint.as_str().is_some_and(|id| stub_ids.contains(id)) {
                 let id = endpoint.as_str().ok_or("Expected string edge endpoint")?;
                 // A stylesheet reference resolves to itself (Graphify
                 // 0.9.126, 40d48bc1).
@@ -1816,6 +1894,8 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
                         })
                         .cloned()
                 });
+                // A carried-over external stub is the last resort (#5723).
+                let new = new.or_else(|| stub_norm.get(&norm).cloned());
                 if let Some(new) = new {
                     *endpoint = json!(new);
                     *index = graph.node_index(endpoint);
