@@ -698,7 +698,7 @@ fn workflow_run_edges(
             // Upstream takes the `|`/`>` indicator's line plus one; the
             // parser here already marks a block scalar at its first
             // content line, and any other scalar at its own line.
-            let line_offset = tree.line(run) - 1;
+            let line_offset = tree.line(run).saturating_sub(1);
             let Ok(result) = super::bash::extract_bash_source(
                 run_text.as_bytes(),
                 super::bash::BashSource {
