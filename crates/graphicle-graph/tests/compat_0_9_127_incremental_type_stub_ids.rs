@@ -79,8 +79,10 @@ const SCALA_A: &str = "class A { def a(x: String): Int = 1 }\n";
 const SCALA_B: &str = "class B { def b(x: String): Int = 2 }\n";
 
 type Change = Vec<(&'static str, Option<String>)>;
+/// (name, initial tree, change: an edit, an addition or a deletion).
+type Case = (&'static str, Vec<(&'static str, &'static str)>, Change);
 
-fn cases() -> Vec<(&'static str, Vec<(&'static str, &'static str)>, Change)> {
+fn cases() -> Vec<Case> {
     let edited = |s: &str| Some(format!("{s}// edited\n"));
     vec![
         (
@@ -189,7 +191,7 @@ fn type_stub_ids_match_a_full_build() {
 
             let mut merged: BTreeMap<&str, Option<&str>> = BTreeMap::new();
             for (rel, text) in before_files.iter().chain(change_files.iter()) {
-                merged.insert(rel, *text);
+                merged.insert(*rel, *text);
             }
             let full_files = merged
                 .into_iter()
@@ -285,8 +287,8 @@ fn salted_stub_holders_reads_the_owner_from_the_stubs_edges() {
 
 #[test]
 fn collision_partners_join_only_the_last_other_stub_holder() {
-    type Case = (&'static [&'static str], &'static str, &'static [&'static str], &'static [&'static str]);
-    let cases: [Case; 4] = [
+    type PartnerCase = (&'static [&'static str], &'static str, &'static [&'static str], &'static [&'static str]);
+    let cases: [PartnerCase; 4] = [
         // Last other holder.
         (&["A.swift", "B.swift"], "A.swift", &[], &["B.swift"]),
         // Two others remain.
@@ -302,7 +304,7 @@ fn collision_partners_join_only_the_last_other_stub_holder() {
         let mut live = holders
             .iter()
             .chain([&target])
-            .filter(|r| !deleted.contains(r))
+            .filter(|r| !deleted.contains(*r))
             .copied()
             .collect::<Vec<_>>();
         live.sort();
