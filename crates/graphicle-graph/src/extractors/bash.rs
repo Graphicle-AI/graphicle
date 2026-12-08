@@ -25,6 +25,7 @@ static SOURCE_DIRNAME: LazyLock<Regex> =
     LazyLock::new(|| compile(r#"\$\(dirname\s+"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"\)"#));
 static LEADING_VAR: LazyLock<Regex> =
     LazyLock::new(|| compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)[^}]*\}|^\$([A-Za-z_][A-Za-z0-9_]*)"));
+static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| compile(r"^[A-Za-z_][A-Za-z0-9_]*$"));
 static DIRNAME_IDIOM: LazyLock<Regex> = LazyLock::new(|| compile(r"dirname[^)]*\)((?:/\.\.)*)"));
 /// The literal path after the idiom's closing `&& pwd)` (Graphify 0.9.123,
 /// #5560): `"$(cd "$(dirname "$0")/.." && pwd)/lib/x"` -> `/lib/x`.
@@ -109,6 +110,16 @@ pub fn within_tree(ceiling: &Path, target: &Path) -> bool {
     fsutil::lexically_within(ceiling, target)
 }
 pub fn bash_assignment_base(value: &str, script_dir: &Path) -> Option<PathBuf> {
+    bash_assignment_base_with(value, script_dir, None)
+}
+/// [`bash_assignment_base`] with the folders earlier top-level assignments
+/// gave their variables (Graphify 0.9.124, #5563): `"$ROOT/lib"` names
+/// `lib` below a tracked ROOT, when no command substitution is present.
+pub fn bash_assignment_base_with(
+    value: &str,
+    script_dir: &Path,
+    var_bases: Option<&HashMap<String, PathBuf>>,
+) -> Option<PathBuf> {
     let value = trim(value).trim_matches(['\'', '"']);
     if value.is_empty() {
         return None;
@@ -130,8 +141,23 @@ pub fn bash_assignment_base(value: &str, script_dir: &Path) -> Option<PathBuf> {
         }
         return Some(base);
     }
-    if value.contains(['$', '`']) {
+    if value.contains('`') || value.contains("$(") {
         return None;
+    }
+    if value.contains('$') {
+        let bases = var_bases.filter(|b| !b.is_empty())?;
+        let captured = LEADING_VAR.captures(value)?;
+        let name = captured.get(1).or_else(|| captured.get(2))?.as_str();
+        let base = bases.get(name)?;
+        let sub = value[captured.get(0)?.end()..].trim_start_matches('/');
+        if sub.contains('$') {
+            return None;
+        }
+        return Some(if sub.is_empty() {
+            base.clone()
+        } else {
+            PathBuf::from(paths::normpath(&fsutil::path_string(&base.join(sub))))
+        });
     }
     let candidate = PathBuf::from(value);
     Some(if candidate.is_absolute() {
@@ -170,6 +196,9 @@ fn call_allowed(node: Node<'_>) -> bool {
     }
     true
 }
+/// The folders (absolute text) and the blocked variables at one `source`
+/// line (#5563).
+type Site = (serde_json::Map<String, Value>, Vec<String>);
 struct Extractor<'tree, 'source> {
     source: &'source [u8],
     path: PathBuf,
@@ -181,11 +210,23 @@ struct Extractor<'tree, 'source> {
     edges: Vec<Value>,
     raw_calls: Vec<Value>,
     bash_sources: Vec<Value>,
+    /// `source` lines through a variable this script does not set
+    /// (Graphify 0.9.124, #5563), bound later through a caller's folders.
+    bash_var_sources: Vec<Value>,
     raw_seen: HashSet<(String, String)>,
     seen: HashSet<String>,
     bodies: Vec<(String, Option<Node<'tree>>)>,
     defined: HashSet<String>,
-    bases: HashMap<String, PathBuf>,
+    /// Top-level variables and their folders, in source order (#5563).
+    var_bases: HashMap<String, PathBuf>,
+    /// Variables a top-level line set to something untracked or unset: a
+    /// caller's folder for them does not reach this script past that line.
+    blocked_vars: HashSet<String>,
+    /// Variables unset, set empty or set outside the allowed tree: not
+    /// even the script-dir guess is tried for them.
+    unsafe_vars: HashSet<String>,
+    /// `source` lines inside function bodies, read after the whole file.
+    deferred_sources: Vec<(String, usize)>,
     /// Top-level assignments for script invocations (ffc38121): the end
     /// byte of the assignment and its folder; None when assigned more than
     /// once or not a tracked folder.
@@ -286,10 +327,118 @@ impl<'tree> Extractor<'tree, '_> {
             self.prescan(child);
         }
     }
-    fn source_record(&mut self, target: &str, line: usize) {
-        self.bash_sources.push(json!({"target_path":target,"source_file":self.path_text,"source_location":format!("L{line}")}));
+    /// `_anchorable_base_str` (Graphify 0.9.124, #5563): the absolute
+    /// spelling of a variable's folder that may be handed to the scripts
+    /// this one sources: never a UNC path, and inside the scan root (or
+    /// where it resolves to) when one is known. Purely lexical.
+    fn anchorable_base(&self, base: &Path) -> Option<PathBuf> {
+        let absolute = crate::detect_ignore::absolute_lexical(base);
+        if fsutil::is_unc_like(base) || fsutil::is_unc_like(&absolute) {
+            return None;
+        }
+        self.allowed(&absolute).then_some(absolute)
     }
-    fn import_resolved(&mut self, resolved: &Path, record: &str, line: usize, inferred: bool) {
+    /// `_snapshot_var_state`: the folders (absolute text) and the blocked
+    /// variables at a `source` line; a folder that may not be handed on
+    /// counts as blocked.
+    fn snapshot(&self) -> Site {
+        let mut bases = serde_json::Map::new();
+        let mut blocked = self.blocked_vars.clone();
+        let mut names = self.var_bases.keys().collect::<Vec<_>>();
+        names.sort();
+        for name in names {
+            match self.anchorable_base(&self.var_bases[name]) {
+                Some(base) => {
+                    bases.insert(name.clone(), fsutil::path_string(&base).into());
+                }
+                None => {
+                    blocked.insert(name.clone());
+                }
+            }
+        }
+        let mut blocked = blocked.into_iter().collect::<Vec<_>>();
+        blocked.sort();
+        (bases, blocked)
+    }
+    /// `_record_top_level_assignment` (#5563).
+    fn record_assignment(&mut self, assignment: Node<'tree>) {
+        let Some(name_node) = assignment.child_by_field_name("name") else {
+            return;
+        };
+        let text = read_text(name_node, self.source);
+        let name = trim(&text).to_string();
+        if name.is_empty() {
+            return;
+        }
+        let Some(value) = assignment.child_by_field_name("value") else {
+            self.var_bases.remove(&name);
+            self.blocked_vars.insert(name.clone());
+            self.unsafe_vars.insert(name);
+            return;
+        };
+        let rhs = read_text(value, self.source);
+        let base = bash_assignment_base_with(&rhs, &parent(&self.path), Some(&self.var_bases));
+        match base {
+            Some(base) if self.anchorable_base(&base).is_none() => {
+                self.var_bases.remove(&name);
+                self.blocked_vars.insert(name.clone());
+                self.unsafe_vars.insert(name);
+            }
+            Some(base) => {
+                self.var_bases.insert(name.clone(), base);
+                self.blocked_vars.remove(&name);
+                self.unsafe_vars.remove(&name);
+            }
+            None => {
+                // `NAME=$NAME` and `NAME=${NAME:-x}` keep what a caller gave.
+                let keeps = Regex::new(&format!(
+                    r#"^["']?\$\{{?{}(?::?-[^}}]*)?\}}?["']?$"#,
+                    regex::escape(&name)
+                ))
+                .is_ok_and(|keeps| keeps.is_match(rhs.trim()));
+                if !keeps {
+                    self.var_bases.remove(&name);
+                    self.blocked_vars.insert(name.clone());
+                    self.unsafe_vars.remove(&name);
+                }
+            }
+        }
+    }
+    /// `_apply_unset` (#5563): `unset NAME...` forgets the variables;
+    /// `unset -f` names functions.
+    fn apply_unset(&mut self, tokens: &[Option<String>]) {
+        if tokens.iter().any(|t| t.as_deref() == Some("-f")) {
+            return;
+        }
+        for name in tokens.iter().flatten() {
+            if !name.starts_with('-') && IDENTIFIER.is_match(name) {
+                self.var_bases.remove(name);
+                self.blocked_vars.insert(name.clone());
+                self.unsafe_vars.insert(name.clone());
+            }
+        }
+    }
+    fn site_entry(
+        &self,
+        mut entry: Value,
+        site: &Site,
+    ) -> Value {
+        if !site.0.is_empty() {
+            entry["var_bases"] = Value::Object(site.0.clone());
+        }
+        if !site.1.is_empty() {
+            entry["blocked_vars"] = json!(site.1);
+        }
+        entry
+    }
+    fn import_resolved(
+        &mut self,
+        resolved: &Path,
+        record: &str,
+        line: usize,
+        inferred: bool,
+        site: &Site,
+    ) {
         let target = fsutil::path_string(resolved);
         let id = make_id([target.as_str()]);
         self.edge(
@@ -303,15 +452,44 @@ impl<'tree> Extractor<'tree, '_> {
                 target_file: Some(&target),
             },
         );
-        self.source_record(record, line);
+        let entry = self.site_entry(
+            json!({"target_path":record,"source_file":self.path_text,"source_location":format!("L{line}")}),
+            site,
+        );
+        self.bash_sources.push(entry);
     }
+    /// A `source` line through a variable this script does not track
+    /// (#5563): recorded for the cross-file pass, with the file the
+    /// script-dir guess found, if any.
+    fn record_var_source(
+        &mut self,
+        variable: &str,
+        suffix: &str,
+        dirname: bool,
+        fallback: Option<&Path>,
+        line: usize,
+        site: &Site,
+    ) {
+        let mut entry = self.site_entry(
+            json!({"var_name":variable,"suffix":suffix,"dirname":dirname,"source_file":self.path_text,"source_location":format!("L{line}")}),
+            site,
+        );
+        if let Some(fallback) = fallback {
+            entry["fallback_target_path"] = fsutil::path_string(fallback).into();
+        }
+        self.bash_var_sources.push(entry);
+    }
+    /// `_process_source_command` (Graphify 0.9.124, #5563). Every path is
+    /// checked by [`Extractor::allowed`] / [`Extractor::probe`] before it is
+    /// looked at, and only then by `inputs::exists` / `inputs::is_file`.
     fn source_command(&mut self, raw: &str, line: usize) -> Result<()> {
+        let site = self.snapshot();
         let script_dir = parent(&self.path);
         if raw.starts_with(['.', '/']) {
             if let Some(resolved) = self.probe(&script_dir.join(raw))
                 && crate::inputs::exists(&resolved)
             {
-                self.import_resolved(&resolved, raw, line, false);
+                self.import_resolved(&resolved, raw, line, false, &site);
             }
         } else if raw.contains('$') {
             let dirname = SOURCE_DIRNAME
@@ -322,57 +500,92 @@ impl<'tree> Extractor<'tree, '_> {
                 if let Some(resolved) = self.probe(&inline)
                     && crate::inputs::is_file(&resolved)
                 {
-                    self.import_resolved(&resolved, &fsutil::path_string(&resolved), line, true);
+                    let record = fsutil::path_string(&resolved);
+                    self.import_resolved(&resolved, &record, line, true, &site);
                 }
             } else if let Some(captured) = dirname {
-                let variable = &captured[1];
-                let base = if let Some(base) = self.bases.get(variable) {
-                    parent(base)
-                } else {
-                    parent(&script_dir)
+                let variable = captured[1].to_string();
+                let tracked = self.var_bases.get(&variable).cloned();
+                let base = match &tracked {
+                    Some(base) => parent(base),
+                    None => parent(&script_dir),
                 };
                 let suffix = raw[captured.get(0).unwrap().end()..].trim_start_matches('/');
-                if !suffix.is_empty()
-                    && !suffix.contains('$')
-                    && !suffix.split('/').any(|s| s == "..")
-                    && let Some(resolved) = self.probe(&base.join(suffix))
-                    && crate::inputs::is_file(&resolved)
+                if !suffix.is_empty() && !suffix.contains('$') && !suffix.split('/').any(|s| s == "..")
                 {
-                    self.import_resolved(&resolved, &fsutil::path_string(&resolved), line, true);
+                    let mut found = None;
+                    if (tracked.is_some() || !self.unsafe_vars.contains(&variable))
+                        && self.allowed(&base)
+                        && let Some(resolved) = self.probe(&base.join(suffix))
+                        && crate::inputs::is_file(&resolved)
+                    {
+                        let record = fsutil::path_string(&resolved);
+                        self.import_resolved(&resolved, &record, line, true, &site);
+                        found = Some(resolved);
+                    }
+                    if tracked.is_none() && !self.blocked_vars.contains(&variable) {
+                        self.record_var_source(
+                            &variable,
+                            suffix,
+                            true,
+                            found.as_deref(),
+                            line,
+                            &site,
+                        );
+                    }
                 }
             } else {
                 let variable = LEADING_VAR
                     .captures(raw)
                     .and_then(|c| c.get(1).or_else(|| c.get(2)))
-                    .map(|m| m.as_str().to_string());
-                let tracked = variable
-                    .as_ref()
-                    .and_then(|name| self.bases.get(name))
-                    .cloned();
-                if let Some(suffix) = bash_source_suffix(raw, tracked.is_some()) {
-                    let base = tracked.as_ref().unwrap_or(&script_dir);
+                    .map(|m| m.as_str().to_string())
+                    .unwrap_or_default();
+                let tracked = if variable.is_empty() {
+                    None
+                } else {
+                    self.var_bases.get(&variable).cloned()
+                };
+                let mut fallback = None;
+                if let Some(suffix) = bash_source_suffix(raw, tracked.is_some())
+                    && (tracked.is_some() || !self.unsafe_vars.contains(&variable))
+                {
+                    let base = tracked.clone().unwrap_or_else(|| script_dir.clone());
+                    let candidate = base.join(&suffix);
                     let (resolved, ceiling) = if tracked.is_some() {
                         (
-                            Some(PathBuf::from(paths::normpath(&fsutil::path_string(
-                                &base.join(&suffix),
-                            )))),
-                            parent(base),
+                            (self.allowed(&base) && self.allowed(&candidate)).then(|| {
+                                PathBuf::from(paths::normpath(&fsutil::path_string(&candidate)))
+                            }),
+                            parent(&base),
                         )
                     } else {
-                        (self.probe(&base.join(&suffix)), base.clone())
+                        (self.probe(&candidate), base.clone())
                     };
                     if let Some(resolved) = resolved
                         && within_tree(&ceiling, &resolved)
                         && self.allowed(&resolved)
                         && crate::inputs::is_file(&resolved)
                     {
-                        self.import_resolved(
-                            &resolved,
-                            &fsutil::path_string(&resolved),
-                            line,
-                            true,
-                        );
+                        let record = fsutil::path_string(&resolved);
+                        self.import_resolved(&resolved, &record, line, true, &site);
+                        if tracked.is_none() {
+                            fallback = Some(resolved);
+                        }
                     }
+                }
+                if !variable.is_empty()
+                    && tracked.is_none()
+                    && !self.blocked_vars.contains(&variable)
+                    && let Some(suffix) = bash_source_suffix(raw, true)
+                {
+                    self.record_var_source(
+                        &variable,
+                        &suffix,
+                        false,
+                        fallback.as_deref(),
+                        line,
+                        &site,
+                    );
                 }
             }
         } else {
@@ -383,7 +596,7 @@ impl<'tree> Extractor<'tree, '_> {
                     .filter(|sibling| crate::inputs::is_file(sibling))
             };
             if let Some(sibling) = sibling {
-                self.import_resolved(&sibling, raw, line, true);
+                self.import_resolved(&sibling, raw, line, true, &site);
             } else {
                 let id = make_id([raw]);
                 if !id.is_empty() {
@@ -423,8 +636,20 @@ impl<'tree> Extractor<'tree, '_> {
         {
             if let Some(arg) = args.first() {
                 let raw = read_text(*arg, self.source);
-                self.source_command(trim(&raw).trim_matches(['\'', '"']), line)?;
+                let raw = trim(&raw).trim_matches(['\'', '"']).to_string();
+                if parent_id == self.file {
+                    self.source_command(&raw, line)?;
+                } else {
+                    // Inside a function body: read after the whole file.
+                    self.deferred_sources.push((raw, line));
+                }
             }
+        } else if command.as_deref() == Some("unset")
+            && !is_defined
+            && node.parent().is_some_and(|p| p.kind() == "program")
+        {
+            let tokens = args.iter().map(|a| self.literal(*a)).collect::<Vec<_>>();
+            self.apply_unset(&tokens);
         } else if !is_defined {
             let runner =
                 command.as_deref().is_some_and(|s| RUNNERS.contains(&s)) && !args.is_empty();
@@ -604,6 +829,32 @@ impl<'tree> Extractor<'tree, '_> {
             }
             return Ok(());
         }
+        if matches!(node.kind(), "variable_assignment" | "variable_assignments") {
+            // Top-level assignments, in source order (#5563).
+            if node.parent().is_some_and(|p| p.kind() == "program") {
+                if node.kind() == "variable_assignment" {
+                    self.record_assignment(node);
+                } else {
+                    for child in children(node).filter(|n| n.kind() == "variable_assignment") {
+                        self.record_assignment(child);
+                    }
+                }
+            }
+            for child in children(node) {
+                self.walk(child, parent_id)?;
+            }
+            return Ok(());
+        }
+        if node.kind() == "unset_command" {
+            if node.parent().is_some_and(|p| p.kind() == "program") {
+                let tokens = children(node)
+                    .filter(|c| matches!(c.kind(), "word" | "variable_name"))
+                    .map(|c| Some(trim(&read_text(c, self.source)).to_string()))
+                    .collect::<Vec<_>>();
+                self.apply_unset(&tokens);
+            }
+            return Ok(());
+        }
         if node.kind() == "command" {
             return self.command(node, parent_id);
         }
@@ -630,6 +881,7 @@ impl<'tree> Extractor<'tree, '_> {
                             );
                         }
                     }
+                    self.record_assignment(child);
                 }
             }
             return Ok(());
@@ -725,11 +977,15 @@ pub fn extract_bash(path: &Path) -> Result<Value> {
         edges: vec![],
         raw_calls: vec![],
         bash_sources: vec![],
+        bash_var_sources: vec![],
         raw_seen: HashSet::new(),
         seen: HashSet::new(),
         bodies: vec![],
         defined: HashSet::new(),
-        bases: HashMap::new(),
+        var_bases: HashMap::new(),
+        blocked_vars: HashSet::new(),
+        unsafe_vars: HashSet::new(),
+        deferred_sources: vec![],
         invocation_bases: HashMap::new(),
         root: None,
         real_root: None,
@@ -770,20 +1026,14 @@ pub fn extract_bash(path: &Path) -> Result<Value> {
                 );
             }
         }
-        if let (Some(name), Some(value)) = (
-            assignment.child_by_field_name("name"),
-            assignment.child_by_field_name("value"),
-        ) {
-            let text = read_text(name, &source);
-            let name = trim(&text);
-            if !name.is_empty()
-                && let Some(base) = bash_assignment_base(&read_text(value, &source), &parent(path))
-            {
-                ex.bases.insert(name.into(), base);
-            }
-        }
     }
+    // `var_bases` is tracked in source order inside `walk` (#5563), so each
+    // `source` line sees the folders set before it; `source` lines inside
+    // function bodies see the state at the end of the file.
     ex.walk(tree.root_node(), &file)?;
+    for (raw, line) in std::mem::take(&mut ex.deferred_sources) {
+        ex.source_command(&raw, line)?;
+    }
     ex.walk_calls(tree.root_node(), &entry, &mut HashSet::new());
     for (caller, body) in ex.bodies.clone() {
         if let Some(body) = body {
@@ -791,7 +1041,7 @@ pub fn extract_bash(path: &Path) -> Result<Value> {
         }
     }
     Ok(
-        json!({"nodes":ex.nodes,"edges":ex.edges,"raw_calls":ex.raw_calls,"bash_sources":ex.bash_sources}),
+        json!({"nodes":ex.nodes,"edges":ex.edges,"raw_calls":ex.raw_calls,"bash_sources":ex.bash_sources,"bash_var_sources":ex.bash_var_sources}),
     )
 }
 #[cfg(test)]

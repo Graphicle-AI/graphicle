@@ -499,13 +499,286 @@ fn context_file_nid(source_file: &str, root: &Path) -> Result<String> {
     }
     file_node_id_for_path(path, root)
 }
+/// `_resolve_bash_path` (Graphify 0.9.124, #5563): a `source` target
+/// resolved, refusing a UNC spelling before any filesystem call and, with
+/// `in_roots`, a path outside the scan root before and after resolution.
+fn bash_path(
+    raw: &Value,
+    source_dir: &Path,
+    safe_roots: &[PathBuf],
+    resolved_root: &Path,
+    in_roots: bool,
+) -> Option<PathBuf> {
+    let raw = raw.as_str().filter(|s| !strip(s).is_empty())?;
+    let mut candidate = PathBuf::from(raw);
+    if !candidate.is_absolute() {
+        candidate = source_dir.join(candidate);
+    }
+    if !bash_probe_allowed(&candidate, None) {
+        return None;
+    }
+    if in_roots
+        && !safe_roots
+            .iter()
+            .any(|root| bash_probe_allowed(&candidate, Some(root.as_path())))
+    {
+        return None;
+    }
+    let resolved = fsutil::resolve_missing(&candidate).ok()?;
+    if in_roots && !bash_probe_allowed(&resolved, Some(resolved_root)) {
+        return None;
+    }
+    Some(resolved)
+}
+/// `_safe_to_probe`: never a UNC path; inside `root` (compared lexically,
+/// no filesystem call) when one is given.
+fn bash_probe_allowed(target: &Path, root: Option<&Path>) -> bool {
+    if fsutil::is_unc_like(target) {
+        return false;
+    }
+    let Some(root) = root else {
+        return true;
+    };
+    let absolute = crate::detect_ignore::absolute_lexical(target);
+    !fsutil::is_unc_like(&absolute) && fsutil::lexically_within(root, &absolute)
+}
+/// `_site_var_state`: the folders and blocked variables recorded at one
+/// `source` line.
+fn bash_site_state(entry: &Value) -> BashSite {
+    let bases = entry
+        .get("var_bases")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter(|(k, v)| !k.is_empty() && v.as_str().is_some_and(|v| !v.is_empty()))
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let blocked = entry
+        .get("blocked_vars")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    (bases, blocked)
+}
+type BashSite = (BTreeMap<String, String>, HashSet<String>);
+/// The folders each script may receive for each variable (None: blocked).
+type BashIncoming = HashMap<String, HashMap<String, HashSet<Option<PathBuf>>>>;
+/// A file sourcing another: (source id, target id, the `bash_sources`
+/// entry, the source file's path, whether it is a script-dir guess a
+/// `bash_var_sources` entry also names).
+type BashSourceItem<'a> = (String, String, &'a Value, String, bool);
+/// `_propagate_bash_var_sources` (Graphify 0.9.124, #5563): bind each
+/// `source "$VAR/..."` line of a script that does not set VAR through the
+/// folder every script loading it gives VAR, directly or through the
+/// scripts loading those, to a fixed point. Two different folders, a
+/// blocked or unsafe one, or none leave the line unbound. Returns the
+/// bound targets and the script-dir guesses they replace.
+#[allow(clippy::type_complexity)]
+fn propagate_bash_var_sources(
+    var_sources: &BTreeMap<String, Vec<&Value>>,
+    concrete: &[(String, String, String, BashSite)],
+    fallback_for_entry: &BTreeMap<(String, usize), String>,
+    safe_roots: &[PathBuf],
+    resolved_root: &Path,
+    ids: &HashMap<PathBuf, String>,
+) -> (
+    BTreeMap<(String, usize), String>,
+    HashSet<(String, String, String)>,
+) {
+    let var_states: HashMap<(String, usize), BashSite> = var_sources
+        .iter()
+        .flat_map(|(source, items)| {
+            items
+                .iter()
+                .enumerate()
+                .map(move |(i, vs)| ((source.clone(), i), bash_site_state(vs)))
+        })
+        .collect();
+    let needed: std::collections::BTreeSet<String> = var_sources
+        .values()
+        .flatten()
+        .filter_map(|vs| vs["var_name"].as_str().filter(|s| !s.is_empty()))
+        .map(str::to_string)
+        .collect();
+    let mut resolved: BTreeMap<(String, usize), String> = BTreeMap::new();
+    let any_bases = concrete.iter().any(|(_, _, _, (b, _))| !b.is_empty())
+        || var_states.values().any(|(b, _)| !b.is_empty());
+    if !needed.is_empty() && any_bases {
+        let mut identities: HashMap<String, Option<PathBuf>> = HashMap::new();
+        for _ in 0..ids.len().max(1) + 2 {
+            let mut active: BTreeMap<String, Vec<(String, &BashSite)>> = BTreeMap::new();
+            for (source, target, _, site) in concrete {
+                if source != target {
+                    active
+                        .entry(target.clone())
+                        .or_default()
+                        .push((source.clone(), site));
+                }
+            }
+            for (key, target) in &resolved {
+                if key.0 != *target {
+                    active
+                        .entry(target.clone())
+                        .or_default()
+                        .push((key.0.clone(), &var_states[key]));
+                }
+            }
+            for (key, fallback) in fallback_for_entry {
+                if !resolved.contains_key(key) && key.0 != *fallback {
+                    active
+                        .entry(fallback.clone())
+                        .or_default()
+                        .push((key.0.clone(), &var_states[key]));
+                }
+            }
+            let mut incoming: BashIncoming = HashMap::new();
+            for var in &needed {
+                let mut changed = true;
+                while changed {
+                    changed = false;
+                    for (target, loaders) in &active {
+                        let mut added: Vec<Option<PathBuf>> = vec![];
+                        for (loader, (bases, blocked)) in loaders {
+                            if let Some(base) = bases.get(var) {
+                                let identity = identities
+                                    .entry(base.clone())
+                                    .or_insert_with(|| {
+                                        bash_base_identity(base, safe_roots, resolved_root)
+                                    })
+                                    .clone();
+                                added.push(identity);
+                            } else if blocked.contains(var) {
+                                added.push(None);
+                            } else if let Some(set) =
+                                incoming.get(loader).and_then(|vars| vars.get(var))
+                            {
+                                added.extend(set.iter().cloned());
+                            }
+                        }
+                        let current = incoming
+                            .entry(target.clone())
+                            .or_default()
+                            .entry(var.clone())
+                            .or_default();
+                        let before = current.len();
+                        current.extend(added);
+                        if current.len() != before {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            let mut next: BTreeMap<(String, usize), String> = BTreeMap::new();
+            for (source, items) in var_sources {
+                for (i, vs) in items.iter().enumerate() {
+                    let Some(var) = vs["var_name"].as_str().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let (bases, blocked) = &var_states[&(source.clone(), i)];
+                    if bases.contains_key(var) || blocked.contains(var) {
+                        continue;
+                    }
+                    let Some(candidates) = incoming.get(source).and_then(|vars| vars.get(var))
+                    else {
+                        continue;
+                    };
+                    if candidates.len() == 1
+                        && let Some(Some(base)) = candidates.iter().next()
+                        && let Some(target) =
+                            bash_var_source_target(vs, base, safe_roots, resolved_root, ids)
+                    {
+                        next.insert((source.clone(), i), target);
+                    }
+                }
+            }
+            if next == resolved {
+                break;
+            }
+            resolved = next;
+        }
+    }
+    let mut drop = HashSet::new();
+    if !fallback_for_entry.is_empty() && !resolved.is_empty() {
+        let always = concrete
+            .iter()
+            .map(|(s, t, loc, _)| (s.clone(), t.clone(), loc.clone()))
+            .collect::<HashSet<_>>();
+        let mut superseded = HashSet::new();
+        let mut surviving = HashSet::new();
+        for (key, fallback) in fallback_for_entry {
+            let loc = var_sources[&key.0][key.1]["source_location"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let triple = (key.0.clone(), fallback.clone(), loc);
+            if resolved.get(key).is_some_and(|target| target != fallback) {
+                superseded.insert(triple);
+            } else {
+                surviving.insert(triple);
+            }
+        }
+        drop = superseded
+            .into_iter()
+            .filter(|t| !always.contains(t) && !surviving.contains(t))
+            .collect();
+    }
+    (resolved, drop)
+}
+/// `_safe_bash_base_identity`: the resolved folder a caller's `var_bases`
+/// text names, when it is not a UNC path and stays in the scan root.
+fn bash_base_identity(base: &str, safe_roots: &[PathBuf], resolved_root: &Path) -> Option<PathBuf> {
+    if !bash_probe_allowed(Path::new(base), None) {
+        return None;
+    }
+    let normal = Value::String(paths::normpath(base));
+    bash_path(&normal, resolved_root, safe_roots, resolved_root, true)
+}
+/// `_resolve_bash_var_source_target`: the file id one `bash_var_sources`
+/// entry names below a caller's folder.
+fn bash_var_source_target(
+    entry: &Value,
+    base: &Path,
+    safe_roots: &[PathBuf],
+    resolved_root: &Path,
+    ids: &HashMap<PathBuf, String>,
+) -> Option<String> {
+    let suffix = entry["suffix"].as_str().filter(|s| !s.is_empty() && !s.contains('$'))?;
+    let dirname = truthy(&entry["dirname"]);
+    if (dirname && suffix.split('/').any(|p| p == "..")) || !bash_probe_allowed(base, None) {
+        return None;
+    }
+    let base_parent = base.parent().unwrap_or(base).to_path_buf();
+    let effective = if dirname { base_parent.clone() } else { base.to_path_buf() };
+    let candidate = paths::normpath(&fsutil::path_string(&effective.join(suffix)));
+    let ceiling = if dirname { effective } else { base_parent };
+    if !crate::extractors::bash::within_tree(&ceiling, Path::new(&candidate)) {
+        return None;
+    }
+    let resolved = bash_path(
+        &Value::String(candidate),
+        resolved_root,
+        safe_roots,
+        resolved_root,
+        true,
+    )?;
+    ids.get(&resolved).cloned()
+}
 pub fn resolve_bash_source_edges(
     per_file: &[Value],
     paths: &[PathBuf],
     root: &Path,
     edges: &[Value],
 ) -> Result<Vec<Value>> {
-    resolve_bash_source_edges_with(per_file, paths, root, edges, &[], &[])
+    let mut edges = edges.to_vec();
+    resolve_bash_source_edges_with(per_file, paths, root, &mut edges, &[], &[])
 }
 /// `resolve_bash_source_edges` with the incremental resolution context
 /// (Graphify 0.9.123, #5564): context Bash functions and `imports_from`
@@ -513,14 +786,28 @@ pub fn resolve_bash_source_edges(
 /// sources directly (EXTRACTED), then the files it reaches transitively
 /// (EXTRACTED), then the pool of an entry script that sources it
 /// (INFERRED, 0.85); more than one match at a tier leaves it unresolved.
+///
+/// A `source "$VAR/..."` line of a script that does not set VAR is bound
+/// through the folder its callers give VAR (Graphify 0.9.124, #5563,
+/// INFERRED 0.85); the script-dir guess the extractor made for that line
+/// is then removed from `edges` when it named another file. Every path is
+/// refused in a UNC spelling before it is resolved; a caller's folder must
+/// stay inside the scan root.
 pub fn resolve_bash_source_edges_with(
     per_file: &[Value],
     paths: &[PathBuf],
     root: &Path,
-    edges: &[Value],
+    edges: &mut Vec<Value>,
     context_nodes: &[Value],
     context_edges: &[Value],
 ) -> Result<Vec<Value>> {
+    let resolved_root = fsutil::resolve_missing(root).map_err(crate::Error::from)?;
+    let absolute_root = crate::detect_ignore::absolute_lexical(root);
+    let safe_roots = if absolute_root == resolved_root {
+        vec![resolved_root.clone()]
+    } else {
+        vec![absolute_root, resolved_root.clone()]
+    };
     let paths: Vec<PathBuf> = paths
         .iter()
         .map(|path| fsutil::resolve_missing(path).map_err(crate::Error::from))
@@ -529,8 +816,44 @@ pub fn resolve_bash_source_edges_with(
         .iter()
         .map(|path| file_node_id_for_path(path, root).map(|id| (path.clone(), id)))
         .collect::<Result<_>>()?;
+    let path_by_id: HashMap<&String, &PathBuf> = ids.iter().map(|(p, id)| (id, p)).collect();
     let mut functions: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut var_sources: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+    let mut fallback_for_entry: BTreeMap<(String, usize), String> = BTreeMap::new();
+    let mut fallback_counts: HashMap<(String, String, String), usize> = HashMap::new();
     for (result, path) in per_file.iter().zip(&paths) {
+        let file_id = &ids[path];
+        for vs in result
+            .get("bash_var_sources")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|v| v.is_object())
+        {
+            if vs["var_name"].as_str().is_none_or(str::is_empty)
+                || vs["suffix"].as_str().is_none_or(str::is_empty)
+            {
+                continue;
+            }
+            let list = var_sources.entry(file_id.clone()).or_default();
+            let index = list.len();
+            list.push(vs);
+            let fallback = bash_path(
+                &vs["fallback_target_path"],
+                path.parent().unwrap_or(Path::new(".")),
+                &safe_roots,
+                &resolved_root,
+                true,
+            )
+            .and_then(|p| ids.get(&p).cloned());
+            if let Some(fallback) = fallback {
+                let loc = vs["source_location"].as_str().unwrap_or("").to_string();
+                *fallback_counts
+                    .entry((file_id.clone(), fallback.clone(), loc))
+                    .or_default() += 1;
+                fallback_for_entry.insert((file_id.clone(), index), fallback);
+            }
+        }
         for node in result
             .get("nodes")
             .and_then(Value::as_array)
@@ -621,6 +944,81 @@ pub fn resolve_bash_source_edges_with(
             }
         }
     }
+    let mut items: Vec<BashSourceItem<'_>> = vec![];
+    for (result, path) in per_file.iter().zip(&paths) {
+        let source_id = &ids[path];
+        for source in result
+            .get("bash_sources")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|v| v.is_object())
+        {
+            // Relative paths resolve against the source file's folder.
+            let Some(target) = bash_path(
+                &source["target_path"],
+                path.parent().unwrap_or(Path::new(".")),
+                &safe_roots,
+                &resolved_root,
+                false,
+            ) else {
+                continue;
+            };
+            let Some(target_id) = ids.get(target.as_path()) else {
+                continue;
+            };
+            let loc = source["source_location"].as_str().unwrap_or("").to_string();
+            let key = (source_id.clone(), target_id.clone(), loc);
+            let guess = match fallback_counts.get_mut(&key) {
+                Some(count) if *count > 0 => {
+                    *count -= 1;
+                    true
+                }
+                _ => false,
+            };
+            items.push((
+                source_id.clone(),
+                target_id.clone(),
+                source,
+                fsutil::path_string(path),
+                guess,
+            ));
+        }
+    }
+    let mut var_targets = BTreeMap::new();
+    let mut superseded = HashSet::new();
+    if !var_sources.is_empty() {
+        let concrete = items
+            .iter()
+            .filter(|item| !item.4)
+            .map(|(s, t, entry, _, _)| {
+                (
+                    s.clone(),
+                    t.clone(),
+                    entry["source_location"].as_str().unwrap_or("").to_string(),
+                    bash_site_state(entry),
+                )
+            })
+            .collect::<Vec<_>>();
+        (var_targets, superseded) = propagate_bash_var_sources(
+            &var_sources,
+            &concrete,
+            &fallback_for_entry,
+            &safe_roots,
+            &resolved_root,
+            &ids,
+        );
+    }
+    if !superseded.is_empty() {
+        edges.retain(|e| {
+            !(e["relation"].as_str() == Some("imports_from")
+                && superseded.contains(&(
+                    text(e, "source"),
+                    text(e, "target"),
+                    text(e, "source_location"),
+                )))
+        });
+    }
     let mut existing = edges
         .iter()
         .filter(|edge| truthy(&edge["source"]) && truthy(&edge["target"]))
@@ -636,42 +1034,49 @@ pub fn resolve_bash_source_edges_with(
             )
         })
         .collect::<HashSet<_>>();
-    for (result, path) in per_file.iter().zip(&paths) {
-        let source_id = &ids[path];
-        for source in result
-            .get("bash_sources")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|v| v.is_object())
-        {
-            let Some(target) = source["target_path"]
-                .as_str()
-                .filter(|s| !strip(s).is_empty())
-            else {
-                continue;
-            };
-            let candidate = if Path::new(target).is_absolute() {
-                PathBuf::from(target)
-            } else {
-                path.parent().unwrap_or(Path::new(".")).join(target)
-            };
-            let Ok(target) = fsutil::resolve_missing(&candidate) else {
-                continue;
-            };
-            let Some(target_id) = ids.get(target.as_path()) else {
-                continue;
-            };
-            sourced
-                .entry(source_id.clone())
-                .or_default()
-                .insert(target_id.clone());
-            if !existing.insert((source_id.clone(), target_id.clone(), "imports_from".into())) {
-                continue;
-            }
-            resolved.push(json!({"source":source_id,"target":target_id,"relation":"imports_from","context":"import","confidence":"EXTRACTED","confidence_score":1.0,
-                "source_file":get(source,"source_file",json!(fsutil::path_string(path))),"source_location":get(source,"source_location",json!("")),"weight":1.0}));
+    let mut emit_import = |source: &String,
+                           target: &String,
+                           file: Value,
+                           loc: Value,
+                           confidence: &str,
+                           score: f64| {
+        sourced
+            .entry(source.clone())
+            .or_default()
+            .insert(target.clone());
+        if existing.insert((source.clone(), target.clone(), "imports_from".into())) {
+            resolved.push(json!({"source":source,"target":target,"relation":"imports_from","context":"import","confidence":confidence,"confidence_score":score,
+                "source_file":file,"source_location":loc,"weight":1.0}));
         }
+    };
+    for (source, target, entry, path, guess) in &items {
+        let loc = entry["source_location"].as_str().unwrap_or("").to_string();
+        if *guess && superseded.contains(&(source.clone(), target.clone(), loc.clone())) {
+            continue;
+        }
+        emit_import(
+            source,
+            target,
+            get(entry, "source_file", json!(path)),
+            json!(loc),
+            "EXTRACTED",
+            1.0,
+        );
+    }
+    for ((source, index), target) in &var_targets {
+        let vs = var_sources[source][*index];
+        let fallback_file = path_by_id
+            .get(source)
+            .map(|p| fsutil::path_string(p))
+            .unwrap_or_default();
+        emit_import(
+            source,
+            target,
+            get(vs, "source_file", json!(fallback_file)),
+            get(vs, "source_location", json!("")),
+            "INFERRED",
+            0.85,
+        );
     }
     let transitive_loads = |start: &str| {
         let mut seen = HashSet::new();
