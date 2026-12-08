@@ -155,7 +155,10 @@ fn leading_global_scope_and_nested_std_namespaces_are_covered() {
 fn unqualified_name_still_binds_to_the_project_symbol() {
     let r = run(&[
         ("types.hpp", "struct Ticks {};\n"),
-        ("user.cc", "#include \"types.hpp\"\nstruct Clock { Ticks t; };\n"),
+        (
+            "user.cc",
+            "#include \"types.hpp\"\nstruct Clock { Ticks t; };\n",
+        ),
     ]);
     assert!(has(&refs(&r), "Clock", "Ticks"));
     assert!(targets(&r, "Clock").contains(&project_symbol(&r, "Ticks")));
@@ -183,7 +186,10 @@ fn template_arguments_of_a_std_type_are_still_references() {
 fn a_project_type_in_a_project_namespace_still_resolves() {
     let r = run(&[
         ("net.hpp", "namespace net { struct Socket {}; }\n"),
-        ("app.cc", "#include \"net.hpp\"\nstruct App { net::Socket s; };\n"),
+        (
+            "app.cc",
+            "#include \"net.hpp\"\nstruct App { net::Socket s; };\n",
+        ),
     ]);
     assert!(has(&refs(&r), "App", "Socket"));
 }

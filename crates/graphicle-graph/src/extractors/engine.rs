@@ -44,8 +44,7 @@ pub(crate) struct Engine<'a, 't> {
     /// C++ class body `(class, start, end)` -> member-function collision
     /// groups, filled lazily (Graphify 0.9.109, 8511aff1).
     #[allow(clippy::type_complexity)]
-    pub cpp_member_groups:
-        BTreeMap<(String, usize, usize), BTreeMap<String, BTreeSet<String>>>,
+    pub cpp_member_groups: BTreeMap<(String, usize, usize), BTreeMap<String, BTreeSet<String>>>,
     pub locals: BTreeMap<String, BTreeSet<String>>,
     pub closure_locals: BTreeMap<usize, BTreeSet<String>>,
     pub parents: Table,
@@ -489,8 +488,10 @@ impl<'a, 't> Engine<'a, 't> {
     pub fn ensure_cpp_std(&mut self, name: &str) -> String {
         let id = make_id(["std", name]);
         if self.seen.insert(id.clone()) {
-            self.nodes.push(json!({"id":id,"label":name,"file_type":"code","source_file":"",
-                "source_location":"","origin_file":self.path,"_cpp_std":true}));
+            self.nodes.push(
+                json!({"id":id,"label":name,"file_type":"code","source_file":"",
+                "source_location":"","origin_file":self.path,"_cpp_std":true}),
+            );
         }
         id
     }
@@ -825,7 +826,9 @@ impl<'a, 't> Engine<'a, 't> {
         {
             let qualified = cpp_qualified_name(n, &primary, self.source);
             if !qualified.is_empty()
-                && self.cpp_qualified.get(&make_id([self.stem.as_str(), primary.as_str()]))
+                && self
+                    .cpp_qualified
+                    .get(&make_id([self.stem.as_str(), primary.as_str()]))
                     == Some(&qualified)
             {
                 name = primary;

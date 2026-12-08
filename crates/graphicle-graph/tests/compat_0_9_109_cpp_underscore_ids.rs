@@ -32,7 +32,11 @@ fn run(files: &[(&str, &str)]) -> Value {
 fn ids_by_label(result: &Value, source_file: &str) -> BTreeMap<String, Vec<String>> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for n in result["nodes"].as_array().unwrap() {
-        if n["source_file"].as_str().unwrap_or("").ends_with(source_file) {
+        if n["source_file"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with(source_file)
+        {
             out.entry(n["label"].as_str().unwrap().to_string())
                 .or_default()
                 .push(n["id"].as_str().unwrap().to_string());
@@ -127,7 +131,11 @@ fn trailing_underscore_twin_and_overloads() {
 fn case_only_and_destructor_twins_are_kept() {
     let result = run(&[("src/foo.cpp", FOO)]);
     let ids = ids_by_label(&result, "foo.cpp");
-    let (lower, upper, caller) = (one(&ids, ".run()"), one(&ids, ".Run()"), one(&ids, ".caller()"));
+    let (lower, upper, caller) = (
+        one(&ids, ".run()"),
+        one(&ids, ".Run()"),
+        one(&ids, ".caller()"),
+    );
     let (ctor, dtor) = (one(&ids, ".Foo()"), one(&ids, ".~Foo()"));
     assert!(lower != upper && ctor != dtor);
     let calls = calls(&result);
@@ -156,7 +164,11 @@ void Foo::caller() { bar(); bar_(); }
 fn split_header_calls_reach_each_twin() {
     let result = run(&[("src/foo.h", HEADER), ("src/foo.cpp", SOURCE)]);
     let ids = ids_by_label(&result, "foo.h");
-    let (bar, bar_, caller) = (one(&ids, ".bar()"), one(&ids, ".bar_()"), one(&ids, ".caller()"));
+    let (bar, bar_, caller) = (
+        one(&ids, ".bar()"),
+        one(&ids, ".bar_()"),
+        one(&ids, ".caller()"),
+    );
     assert_ne!(bar, bar_);
     let calls = calls(&result);
     assert!(has(&calls, &caller, &bar) && has(&calls, &caller, &bar_));

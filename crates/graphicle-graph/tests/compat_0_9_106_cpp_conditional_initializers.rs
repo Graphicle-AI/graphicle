@@ -216,7 +216,10 @@ fn repeated_conditional_calls(group_count: usize) {
         assert_eq!(calls.len(), 2 * group_count);
         let label = |id: &Value| nodes[id.as_str().unwrap()]["label"].as_str().unwrap();
         assert_eq!(
-            calls.iter().map(|e| label(&e["source"])).collect::<BTreeSet<_>>(),
+            calls
+                .iter()
+                .map(|e| label(&e["source"]))
+                .collect::<BTreeSet<_>>(),
             BTreeSet::from(["Run()"])
         );
         let found = calls
@@ -409,7 +412,10 @@ fn rejected_recovery_preserves_the_entire_original_result() {
             "branch views have conflicting symbol identities",
         ),
         (
-            format!("int values[] {{\n{}0}};\n", "#if FLAG\n1,\n#endif\n".repeat(129)),
+            format!(
+                "int values[] {{\n{}0}};\n",
+                "#if FLAG\n1,\n#endif\n".repeat(129)
+            ),
             "conditional-group limit exceeded",
         ),
     ];
@@ -422,11 +428,8 @@ fn rejected_recovery_preserves_the_entire_original_result() {
         let coverage = coverage(&result).clone();
         assert_eq!(coverage["status"], "unrecovered", "{reason}");
         assert_eq!(coverage["reason"], reason);
-        let mut expected = graphicle::extractors::engine::extract_generic(
-            &path,
-            &config,
-            Some(source.as_bytes()),
-        );
+        let mut expected =
+            graphicle::extractors::engine::extract_generic(&path, &config, Some(source.as_bytes()));
         assert_eq!(result["parse_errors"], expected["parse_errors"]);
         let file = &mut expected["nodes"][0];
         if !file["metadata"].is_object() {
@@ -522,7 +525,10 @@ fn multiline_directive_preserves_original_body_offsets() {
     let result = extract_cpp(source);
     assert!(!truthy(&result["parse_errors"]));
     let branch = &coverage(&result)["groups"][0]["branches"][0];
-    assert_eq!(branch["directive"], "#if defined(ONE) && \\\r\n defined(TWO)");
+    assert_eq!(
+        branch["directive"],
+        "#if defined(ONE) && \\\r\n defined(TWO)"
+    );
     let (start, end) = (
         branch["start_byte"].as_u64().unwrap() as usize,
         branch["end_byte"].as_u64().unwrap() as usize,

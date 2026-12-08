@@ -649,7 +649,11 @@ fn same_stem_conflicts_keep_distinct_class_member_ids_and_provenance_after_expor
     let saved = persist(&result, &root, &root.join("graph.json"));
     let owners = classes(&saved["nodes"], "Service");
     assert_eq!(
-        owners.iter().map(|n| n["id"].as_str()).collect::<BTreeSet<_>>().len(),
+        owners
+            .iter()
+            .map(|n| n["id"].as_str())
+            .collect::<BTreeSet<_>>()
+            .len(),
         2
     );
     assert_eq!(

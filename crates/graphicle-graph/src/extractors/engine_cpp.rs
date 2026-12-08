@@ -998,7 +998,8 @@ pub fn cpp_primary_template_function_name(
     };
     let template = primary.parent();
     let scope = node.parent().and_then(|p| p.parent());
-    let scope = scope.filter(|s| matches!(s.kind_name(), "translation_unit" | "declaration_list"))?;
+    let scope =
+        scope.filter(|s| matches!(s.kind_name(), "translation_unit" | "declaration_list"))?;
     let template = template.filter(|t| t.parent() == Some(scope))?;
     if cpp_plain_template_parameters(Some(template), source).len() != parameters.len()
         || primary

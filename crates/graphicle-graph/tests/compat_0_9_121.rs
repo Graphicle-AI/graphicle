@@ -291,7 +291,10 @@ fn editing_only_the_xaml_keeps_codebehind_ids_relative() {
         .to_lowercase();
     let slug = &slug[..slug.len().min(20)];
     let (nodes, edges) = shape(&incremental);
-    let leaked = nodes.iter().filter(|id| id.contains(slug)).collect::<Vec<_>>();
+    let leaked = nodes
+        .iter()
+        .filter(|id| id.contains(slug))
+        .collect::<Vec<_>>();
     assert!(leaked.is_empty(), "{leaked:?}");
     let full = base.join("full");
     write_xaml(&full);
@@ -305,13 +308,22 @@ fn editing_only_the_xaml_keeps_codebehind_ids_relative() {
 
 fn corpus(root: &std::path::Path) -> Vec<PathBuf> {
     let files = [
-        ("objc/Widget.h", "@interface Widget\n- (void)render;\n@end\n"),
+        (
+            "objc/Widget.h",
+            "@interface Widget\n- (void)render;\n@end\n",
+        ),
         (
             "objc/Widget.m",
             "#import \"Widget.h\"\n\n@implementation Widget\n- (void)render {\n}\n@end\n",
         ),
-        ("shader.cu", "struct Vec3 {\n    float x;\n    float y;\n};\n"),
-        ("shader.metal", "struct Vec3 {\n    float x;\n    float y;\n};\n"),
+        (
+            "shader.cu",
+            "struct Vec3 {\n    float x;\n    float y;\n};\n",
+        ),
+        (
+            "shader.metal",
+            "struct Vec3 {\n    float x;\n    float y;\n};\n",
+        ),
         (
             "rec.py",
             "def fact(n):\n    return 1 if n < 2 else n * fact(n - 1)\n",
@@ -378,8 +390,14 @@ fn same_stem_files_keep_their_own_member_edges() {
         let edges = edge_set(&extract_at(&paths, &root));
         for stem in ["shader_cu", "shader_metal"] {
             let owner = format!("{stem}_shader_vec3");
-            assert!(has_edge(&edges, &owner, &format!("{owner}_x"), "defines"), "{stem}");
-            assert!(has_edge(&edges, &owner, &format!("{owner}_y"), "defines"), "{stem}");
+            assert!(
+                has_edge(&edges, &owner, &format!("{owner}_x"), "defines"),
+                "{stem}"
+            );
+            assert!(
+                has_edge(&edges, &owner, &format!("{owner}_y"), "defines"),
+                "{stem}"
+            );
         }
     }
 }

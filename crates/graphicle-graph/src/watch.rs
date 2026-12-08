@@ -153,7 +153,11 @@ pub fn id_collision_partners(
     for node in stored_nodes {
         let (Some(id), Some(source)) = (
             node.get("id").and_then(Value::as_str),
-            identity(node.get("source_file").and_then(Value::as_str).unwrap_or("")),
+            identity(
+                node.get("source_file")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            ),
         ) else {
             continue;
         };
@@ -167,7 +171,11 @@ pub fn id_collision_partners(
         }
     }
     let have = targets.iter().map(|p| key(p)).collect::<BTreeSet<_>>();
-    let mut group = have.iter().cloned().chain(deleted.iter().cloned()).collect::<BTreeSet<_>>();
+    let mut group = have
+        .iter()
+        .cloned()
+        .chain(deleted.iter().cloned())
+        .collect::<BTreeSet<_>>();
     let stems = group
         .iter()
         .filter_map(|g| rel(g))
@@ -2374,10 +2382,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
         // apart only when extracted in one batch (Graphify 0.9.121).
         let partners = id_collision_partners(
             &targets,
-            &deleted_ids
-                .iter()
-                .map(|d| d.replace('\\', "/"))
-                .collect(),
+            &deleted_ids.iter().map(|d| d.replace('\\', "/")).collect(),
             &code,
             items_ref(&existing, "nodes"),
             &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),

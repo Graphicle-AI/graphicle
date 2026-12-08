@@ -43,14 +43,12 @@ static CODE_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?-u)[A-Za-z_][A-Za-z_0-9]*|[^\s]").unwrap());
 static BRACE_OWNER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?-u)\A(?:[A-Za-z_][A-Za-z_0-9]*|>|\])\z").unwrap());
-static TYPE_HEAD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?-u)\b(?:namespace|class|struct|enum|union|extern)\b").unwrap()
-});
+static TYPE_HEAD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?-u)\b(?:namespace|class|struct|enum|union|extern)\b").unwrap());
 static OPENING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?-u)#[ \t]*(?:if|ifdef|ifndef|elif)\b").unwrap());
 static ELIF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u)(#[ \t]*)elif\b").unwrap());
-static LOCATION: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"\AL(\d+)").unwrap());
+static LOCATION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\AL(\d+)").unwrap());
 
 const GROUP_LIMIT: usize = 128;
 const VARIANT_LIMIT: usize = 32;
@@ -514,8 +512,7 @@ pub fn recover(path: &Path, source: &[u8], original: Value) -> Value {
         // Guard validation needs every call site, not a branch-dependent
         // first call (53cc9278).
         let result = super::engine::extract_generic_with(path, &config, Some(&view), true);
-        if crate::build::truthy(&result["parse_errors"]) || crate::build::truthy(&result["error"])
-        {
+        if crate::build::truthy(&result["parse_errors"]) || crate::build::truthy(&result["error"]) {
             decline!("a branch view still has parse errors");
         }
         let Value::Object(mut result) = result else {
@@ -540,10 +537,7 @@ pub fn recover(path: &Path, source: &[u8], original: Value) -> Value {
                     .filter(|k| !KEYS.contains(&k.as_str()))
                     .cloned()
                     .collect::<BTreeSet<_>>();
-                if keys
-                    .iter()
-                    .any(|k| result.get(k) != previous.get(k))
-                {
+                if keys.iter().any(|k| result.get(k) != previous.get(k)) {
                     decline!("branch views have incompatible resolver metadata");
                 }
             }
@@ -647,10 +641,9 @@ pub fn stamp_condition_provenance<E: Rec>(nodes: &mut [Value], edges: &mut [E]) 
         };
         let sf = posix(sf);
         for group in groups {
-            let (Some(line), Some(branches)) = (
-                group["line"].as_i64(),
-                group["branches"].as_array(),
-            ) else {
+            let (Some(line), Some(branches)) =
+                (group["line"].as_i64(), group["branches"].as_array())
+            else {
                 continue;
             };
             for (index, branch) in branches.iter().enumerate() {
@@ -750,8 +743,14 @@ mod tests {
 
     #[test]
     fn malformed_and_unbalanced_directives_are_reported() {
-        assert_eq!(groups(b"#if\n#endif\n").1, Some("malformed conditional directive"));
-        assert_eq!(groups(b"#endif\n").1, Some("unbalanced conditional directives"));
+        assert_eq!(
+            groups(b"#if\n#endif\n").1,
+            Some("malformed conditional directive")
+        );
+        assert_eq!(
+            groups(b"#endif\n").1,
+            Some("unbalanced conditional directives")
+        );
         assert_eq!(
             groups(b"#if A\n#else\n#elif B\n#endif\n").1,
             Some("conditional branch after else")

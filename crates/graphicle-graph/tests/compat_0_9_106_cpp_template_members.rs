@@ -82,8 +82,7 @@ fn edges(result: &Value) -> &[Value] {
 
 #[test]
 fn template_declarations_and_definitions_keep_their_class() {
-    let result = one(
-        "
+    let result = one("
 struct Worker {
     template<class T> void Tick();
     template<class T> T& Get();
@@ -92,8 +91,7 @@ struct Worker {
 template<class T> void Worker::Tick() {}
 template<class T> T& Worker::Get() { static T value; return value; }
 void Run(Worker& w) { w.Tick<int>(); }
-",
-    );
+");
     let nodes = by_id(&result);
     let owner = nodes.values().find(|n| n["label"] == "Worker").unwrap()["id"].clone();
     let members = edges(&result)
@@ -106,7 +104,11 @@ void Run(Worker& w) { w.Tick<int>(); }
         BTreeSet::from([".Tick()".into(), ".Get()".into(), ".Inline()".into()])
     );
     assert_eq!(
-        members.iter().map(|n| &n["id"]).collect::<BTreeSet<_>>().len(),
+        members
+            .iter()
+            .map(|n| &n["id"])
+            .collect::<BTreeSet<_>>()
+            .len(),
         3
     );
     assert_eq!(
@@ -149,7 +151,11 @@ fn explicit_template_member_call_uses_the_known_owner() {
                 ("use.cpp", &caller),
             ],
         );
-        assert_eq!(labels(&calls(&result, "Run()")), [".Tick()"], "{expression}");
+        assert_eq!(
+            labels(&calls(&result, "Run()")),
+            [".Tick()"],
+            "{expression}"
+        );
     }
 }
 
@@ -174,8 +180,14 @@ fn colliding_template_member_owners_remain_ambiguous() {
     let result = run(
         &root,
         &[
-            ("a.hpp", "struct Worker { template<class T> void Tick() {} };"),
-            ("b.hpp", "struct Worker { template<class T> void Tick() {} };"),
+            (
+                "a.hpp",
+                "struct Worker { template<class T> void Tick() {} };",
+            ),
+            (
+                "b.hpp",
+                "struct Worker { template<class T> void Tick() {} };",
+            ),
             (
                 "use.cpp",
                 "#include \"a.hpp\"\n#include \"b.hpp\"\nvoid Run(Worker& w) { w.Tick<int>(); }",
@@ -187,8 +199,7 @@ fn colliding_template_member_owners_remain_ambiguous() {
 
 #[test]
 fn world_get_component_overload_family_is_owned_and_callable() {
-    let result = one(
-        "
+    let result = one("
 struct World {
     template<typename T> T& GetComponent(int entity);
     template<typename T> const T& GetComponent(int entity) const;
@@ -197,8 +208,7 @@ template<typename T> T& World::GetComponent(int entity) { static T t; return t; 
 template<typename T> const T& World::GetComponent(int entity) const { static T t; return t; }
 struct Health {};
 void Run(World& world) { world.GetComponent<Health>(1); }
-",
-    );
+");
     assert_eq!(labels(&calls(&result, "Run()")), [".GetComponent()"]);
     assert_eq!(
         result["nodes"]
@@ -213,13 +223,11 @@ void Run(World& world) { world.GetComponent<Health>(1); }
 
 #[test]
 fn generic_template_owner_does_not_attach_to_an_unrelated_class() {
-    let result = one(
-        "
+    let result = one("
 struct Worker { template<class T> void Tick(); };
 template<class T> void Other<T>::Tick() {}
 void Run(Worker& w) { w.Tick<int>(); }
-",
-    );
+");
     let targets = calls(&result, "Run()");
     assert_eq!(labels(&targets), [".Tick()"]);
     assert!(!targets.iter().any(|n| n["label"] == "Other<T>::Tick()"));
@@ -230,7 +238,11 @@ fn primary_template_definition_reuses_its_declared_member() {
     for (primary, parameters, arguments) in [
         ("class A", "class T", "T"),
         ("class A", "typename Value", "Value"),
-        ("class A, class B", "class First, typename Second", "First, Second"),
+        (
+            "class A, class B",
+            "class First, typename Second",
+            "First, Second",
+        ),
     ] {
         let result = one(&format!(
             "\ntemplate<{primary}> struct Box {{\n    void Run();\n    void Next();\n}};\ntemplate<{parameters}> void Box<{arguments}>::Run() {{ Next(); }}\n"
@@ -324,7 +336,10 @@ fn unproven_template_owner_keeps_its_separate_definition() {
         ),
     ] {
         let (_dir, root) = tmp();
-        let result = run(&root, &[("box.cpp", &format!("{declaration}\n{definition}"))]);
+        let result = run(
+            &root,
+            &[("box.cpp", &format!("{declaration}\n{definition}"))],
+        );
         let definitions = result["nodes"]
             .as_array()
             .unwrap()
@@ -420,7 +435,8 @@ fn primary_template_owner_records_are_order_and_cache_stable() {
                     .unwrap()
                     .iter()
                     .map(|r| {
-                        let sorted: BTreeMap<String, Value> = serde_json::from_value(r.clone()).unwrap();
+                        let sorted: BTreeMap<String, Value> =
+                            serde_json::from_value(r.clone()).unwrap();
                         serde_json::to_string(&sorted).unwrap()
                     })
                     .collect::<Vec<_>>();
@@ -436,8 +452,14 @@ fn primary_template_owner_records_are_order_and_cache_stable() {
 #[test]
 fn dependent_receiver_does_not_bind_to_a_global_template_parameter_name() {
     for (source, caller) in [
-        ("template<class T> void Run(T& x) { x.template Tick<int>(); }", "Run()"),
-        ("template<class T> void Run(T* x) { x->template Tick<int>(); }", "Run()"),
+        (
+            "template<class T> void Run(T& x) { x.template Tick<int>(); }",
+            "Run()",
+        ),
+        (
+            "template<class T> void Run(T* x) { x->template Tick<int>(); }",
+            "Run()",
+        ),
         (
             "template<class T> void Run(std::unique_ptr<T>& x) { x->template Tick<int>(); }",
             "Run()",
@@ -446,8 +468,14 @@ fn dependent_receiver_does_not_bind_to_a_global_template_parameter_name() {
             "template<class T> void Run(std::shared_ptr<T>& x) { x->template Tick<int>(); }",
             "Run()",
         ),
-        ("template<class T = int> void Run(T& x) { x.template Tick<int>(); }", "Run()"),
-        ("template<class T> void Run() { T::template Tick<int>(); }", "Run()"),
+        (
+            "template<class T = int> void Run(T& x) { x.template Tick<int>(); }",
+            "Run()",
+        ),
+        (
+            "template<class T> void Run() { T::template Tick<int>(); }",
+            "Run()",
+        ),
         (
             "template<class T> struct Holder { T value; void Run() { value.template Tick<int>(); } };",
             ".Run()",
@@ -474,13 +502,11 @@ fn dependent_nested_parameter_never_uses_a_same_named_concrete_type() {
             ));
             assert!(calls(&result, "Run()").is_empty(), "{parameters} {pointer}");
             assert!(
-                !result["nodes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|n| n["metadata"]["unresolved_calls"]
+                !result["nodes"].as_array().unwrap().iter().any(|n| {
+                    n["metadata"]["unresolved_calls"]
                         .as_array()
-                        .is_some_and(|a| !a.is_empty())),
+                        .is_some_and(|a| !a.is_empty())
+                }),
                 "{parameters} {pointer}"
             );
         }
@@ -502,12 +528,10 @@ fn dependent_nested_field_keeps_its_unknown_type() {
 
 #[test]
 fn template_template_inner_parameter_does_not_shadow_a_corpus_type() {
-    let result = one(
-        "
+    let result = one("
 struct Inner { void Work(); };
 template<template<class Inner> class A> void Run(Inner& x) { x.Work(); }
-",
-    );
+");
     assert_eq!(labels(&calls(&result, "Run()")), [".Work()"]);
 }
 
@@ -540,28 +564,24 @@ fn dependent_local_shapes_never_use_the_in_file_member_fallback() {
 
 #[test]
 fn dependent_binding_does_not_suppress_another_functions_auto_receiver() {
-    let result = one(
-        "
+    let result = one("
 struct Known { void Paint(); }; Known Make();
 template<class t> void Other(t& x) { x.Paint(); }
 void Run() { auto x = Make(); x.Paint(); }
-",
-    );
+");
     assert!(calls(&result, "Other()").is_empty());
     assert_eq!(labels(&calls(&result, "Run()")), [".Paint()"]);
 }
 
 #[test]
 fn auto_local_shadows_an_unknown_dependent_field() {
-    let result = one(
-        "
+    let result = one("
 struct Known { void Paint(); }; Known Make();
 template<class t> struct Holder {
     t value;
     void Run() { auto value = Make(); value.Paint(); }
 };
-",
-    );
+");
     assert_eq!(labels(&calls(&result, ".Run()")), [".Paint()"]);
 }
 
@@ -571,7 +591,10 @@ fn qualified_concrete_template_argument_stays_known_with_a_shadowing_parameter()
     let result = run(
         &root,
         &[
-            ("global.hpp", "struct T { template<class U> void Tick() {} };"),
+            (
+                "global.hpp",
+                "struct T { template<class U> void Tick() {} };",
+            ),
             (
                 "types.hpp",
                 "namespace ns { struct T { template<class U> void Tick() {} }; }",
@@ -595,12 +618,10 @@ fn qualified_concrete_template_argument_stays_known_with_a_shadowing_parameter()
 
 #[test]
 fn local_callable_shadows_a_free_template_function() {
-    let result = one(
-        "
+    let result = one("
 template<class T> void Tick() {}
 void Run() { auto Tick = [] {}; Tick<int>(); }
-",
-    );
+");
     assert!(calls(&result, "Run()").is_empty());
 }
 
@@ -610,7 +631,10 @@ fn incremental_template_call_uses_serialized_header_context() {
     let result = run(
         &root,
         &[
-            ("worker.hpp", "struct Worker { template<class T> void Tick() {} };"),
+            (
+                "worker.hpp",
+                "struct Worker { template<class T> void Tick() {} };",
+            ),
             (
                 "use.cpp",
                 "#include \"worker.hpp\"\nvoid Run(Worker& w) { w.Tick<int>(); }",

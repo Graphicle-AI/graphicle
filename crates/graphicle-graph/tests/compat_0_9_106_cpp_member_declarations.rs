@@ -303,7 +303,7 @@ fn sibling_stem_does_not_bypass_qualifier_uncertainty() {
     assert_eq!(
         found
             .iter()
-            .map(|n| &n["id"])
+            .map(|n| n["id"].as_str().unwrap())
             .collect::<BTreeSet<_>>()
             .len(),
         2
