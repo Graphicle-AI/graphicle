@@ -648,6 +648,12 @@ pub fn register_resolvers() {
             &[".kt", ".kts"],
             Arc::new(|p, n, e| crate::kotlin_dispatch::resolve_kotlin_interface_dispatch(p, n, e)),
         );
+        // Java interfaces too (Graphify 0.9.126, #5323).
+        add(
+            "java_interface_dispatch",
+            &[".java"],
+            Arc::new(|p, n, e| crate::java_dispatch::resolve_java_interface_dispatch(p, n, e)),
+        );
         add(
             "markdown_mentions",
             &[".md", ".mdx", ".qmd", ".skill", ".rst", ".txt"],
@@ -761,6 +767,12 @@ pub fn register_resolvers() {
                 "kotlin_interface_dispatch",
                 resolver_registry::any_form!(|p, n, e| {
                     crate::kotlin_dispatch::resolve_kotlin_interface_dispatch_any(p, n, e)
+                }),
+            ),
+            (
+                "java_interface_dispatch",
+                resolver_registry::any_form!(|p, n, e| {
+                    crate::java_dispatch::resolve_java_interface_dispatch_any(p, n, e)
                 }),
             ),
             (

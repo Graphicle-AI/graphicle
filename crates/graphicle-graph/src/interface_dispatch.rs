@@ -84,8 +84,20 @@ pub fn resolve_interface_dispatch_any<P: PerFile, E: Rec>(
     edges: &mut Vec<E>,
     suffixes: &[&str],
 ) -> Result<()> {
+    resolve_interface_dispatch_with(per_file, nodes, edges, suffixes, false)
+}
+/// [`resolve_interface_dispatch_any`] with `match_arity` (Graphify 0.9.126,
+/// #5323): a lone interface method and a lone implementer method of one name
+/// pair only when both record the same parameter count.
+pub fn resolve_interface_dispatch_with<P: PerFile, E: Rec>(
+    per_file: &[P],
+    nodes: &[Value],
+    edges: &mut Vec<E>,
+    suffixes: &[&str],
+    match_arity: bool,
+) -> Result<()> {
     let mut added = vec![];
-    dispatch_edges(per_file, nodes, edges, suffixes, &mut added)?;
+    dispatch_edges(per_file, nodes, edges, suffixes, match_arity, &mut added)?;
     append_edges(edges, added);
     Ok(())
 }
@@ -95,6 +107,7 @@ fn dispatch_edges<P: PerFile, E: Rec>(
     nodes: &[Value],
     edges: &[E],
     suffixes: &[&str],
+    match_arity: bool,
     added: &mut Vec<E>,
 ) -> Result<()> {
     // A result that is no object has no `source_file`.
@@ -191,7 +204,9 @@ fn dispatch_edges<P: PerFile, E: Rec>(
                     .get(&implementation)
                     .and_then(|names| names.iter().find(|(n, _)| n == name))
                     .map_or(&[][..], |(_, v)| v.as_slice());
-                for (source, target) in overload_pairs(declared, candidates, &by_id)? {
+                for (source, target) in
+                    overload_pairs(declared, candidates, &by_id, match_arity)?
+                {
                     let pair = (key(&source)?, key(&target)?);
                     if pair.0 == pair.1 || !pairs.insert(pair) {
                         continue;
@@ -209,15 +224,15 @@ fn dispatch_edges<P: PerFile, E: Rec>(
 /// (C# overloads) each interface method pairs with the one implementer method
 /// of the same declared signature, else of the same parameter count among
 /// those no signature claimed; no unique match, no edge. An implementer method
-/// takes at most one interface method.
+/// takes at most one interface method. With `match_arity` (Graphify
+/// 0.9.126, #5323) the one-of-each pair also needs the same recorded
+/// parameter count.
 fn overload_pairs(
     declared: &[Value],
     candidates: &[Value],
     by_id: &BTreeMap<ScalarKey, &Value>,
+    match_arity: bool,
 ) -> Result<Vec<(Value, Value)>> {
-    if declared.len() == 1 && candidates.len() == 1 {
-        return Ok(vec![(declared[0].clone(), candidates[0].clone())]);
-    }
     let null = Value::Null;
     let meta = |id: &Value| -> Result<&Value> {
         Ok(by_id
@@ -226,6 +241,12 @@ fn overload_pairs(
             .filter(|m| m.is_object())
             .unwrap_or(&null))
     };
+    if declared.len() == 1 && candidates.len() == 1 {
+        if match_arity && meta(&declared[0])?["arity"] != meta(&candidates[0])?["arity"] {
+            return Ok(vec![]);
+        }
+        return Ok(vec![(declared[0].clone(), candidates[0].clone())]);
+    }
     let mut sources = declared.to_vec();
     sources.sort_by_key(crate::python_compat::string);
     let mut pairs: Vec<(Value, Value)> = vec![];

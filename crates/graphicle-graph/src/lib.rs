@@ -130,6 +130,7 @@ mod prs_triage;
 // Internal helpers shared with first-party extension crates. They are not
 // part of the documented API and may change without notice.
 pub mod dfm_resolution;
+pub mod java_dispatch;
 pub mod kotlin_dispatch;
 pub mod pascal_class_resolution;
 pub mod pascal_singleton_resolution;
@@ -1272,6 +1273,9 @@ fn dispatch_inner(request: &Value) -> Result<Value> {
         }
         Some(operation) if operation.starts_with("kotlin_dispatch.") => {
             kotlin_dispatch::dispatch(request)
+        }
+        Some(operation) if operation.starts_with("java_dispatch.") => {
+            java_dispatch::dispatch(request)
         }
         Some(operation) if operation.starts_with("swift_dispatch.") => {
             swift_dispatch::dispatch(request)

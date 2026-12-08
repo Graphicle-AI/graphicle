@@ -1598,6 +1598,11 @@ impl<'a, 't> Engine<'a, 't> {
         if let Some(explicit) = explicit_meta.take() {
             meta = explicit;
         }
+        // A Java constructor is marked, so interface dispatch never pairs it
+        // with an interface method (Graphify 0.9.126, #5323).
+        if self.is("java") && parent.is_some() && n.kind_name() == "constructor_declaration" {
+            meta = json!({"kind": "constructor"});
+        }
         if self.is("ruby") && parent.is_some() {
             let kind = if n.kind_name() == "singleton_method" {
                 if self.singleton_depth == 0
