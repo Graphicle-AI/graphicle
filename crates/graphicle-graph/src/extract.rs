@@ -1052,6 +1052,8 @@ fn records_in(
         // A file the project remaps to another language keys its entry with
         // the declaration (`cache_salt`), so the same bytes cached under the
         // old extractor are a miss.
+        // Taken before the loader reads the files whose bytes key the entries.
+        let generation = extractors::parse_cache::generation();
         let loaded = cache.load_many_salted(
             &candidate_paths,
             &co,
@@ -1063,7 +1065,7 @@ fn records_in(
                     tighten(value);
                 }
                 if let Some(dir) = &syntax_dir {
-                    keep_cached_syntax(dir, path, entry);
+                    keep_cached_syntax(dir, path, entry, generation);
                 }
                 if let (Some(slots), Some(&k)) = (&early, position.get(path)) {
                     match FileRecords::from_value(std::mem::take(value)) {
@@ -1350,12 +1352,14 @@ fn encode_kept_syntax(path: &Path) -> Option<Vec<u8>> {
         path: &Path,
         encode: impl FnOnce(&T) -> Option<Vec<u8>>,
     ) -> Option<Vec<u8>> {
+        // Taken before the facts, so they are kept again no newer than they were.
+        let generation = parse_cache::generation();
         let kept = parse_cache::take_facts(kind, path)?;
         let (bytes, kept) = match kept.downcast::<T>() {
             Ok(syntax) => (encode(&syntax), syntax as parse_cache::Facts),
             Err(other) => (None, other),
         };
-        parse_cache::keep_facts(kind, path, kept);
+        parse_cache::keep_facts(kind, path, kept, generation);
         bytes
     }
     match stored_syntax(path)? {
@@ -1368,7 +1372,7 @@ fn encode_kept_syntax(path: &Path) -> Option<Vec<u8>> {
 }
 /// Keep the syntax facts stored beside the cached record `entry` of `path`
 /// for this run's cross-file passes, when there are any for it.
-fn keep_cached_syntax(dir: &Path, path: &Path, entry: &Path) {
+fn keep_cached_syntax(dir: &Path, path: &Path, entry: &Path, generation: u64) {
     use extractors::{parse_cache, resolution_facts as facts, resolution_types as types};
     let Some(kind) = stored_syntax(path) else {
         return;
@@ -1388,13 +1392,13 @@ fn keep_cached_syntax(dir: &Path, path: &Path, entry: &Path) {
     }
     let _ = match kind {
         StoredSyntax::Python => facts::PythonSyntax::decode(path, &bytes).map(|s| {
-            parse_cache::keep_facts(facts::PYTHON_SYNTAX, path, Box::new(s));
+            parse_cache::keep_facts(facts::PYTHON_SYNTAX, path, Box::new(s), generation);
         }),
         StoredSyntax::Java => types::JavaSyntax::decode(&bytes).map(|s| {
-            parse_cache::keep_facts(types::JAVA_SYNTAX, path, Box::new(s));
+            parse_cache::keep_facts(types::JAVA_SYNTAX, path, Box::new(s), generation);
         }),
         StoredSyntax::Php => types::PhpSyntax::decode(&bytes).map(|s| {
-            parse_cache::keep_facts(types::PHP_SYNTAX, path, Box::new(s));
+            parse_cache::keep_facts(types::PHP_SYNTAX, path, Box::new(s), generation);
         }),
     };
 }

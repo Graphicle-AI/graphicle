@@ -15,11 +15,12 @@
 //! Outside a run every call falls through to the filesystem, so nothing can go
 //! stale across `watch` iterations or ad-hoc single-file extraction.
 //! Runs that overlap in one process (parallel callers of the library, a
-//! resident server, a test binary) share the cache, so every run that begins
-//! while another is active starts a new generation: an entry from an earlier
-//! generation is served only after its file's current bytes are compared with
-//! it, and facts from an earlier generation are not served at all. A run thus
-//! never sees a file's contents from before it began.
+//! resident server, a test binary) share the cache, so every run begins a new
+//! generation, and generations never repeat: an entry records the generation
+//! taken before its bytes were read, an entry from an earlier generation is
+//! served only after its file's current bytes are compared with it, and facts
+//! from an earlier generation are not served at all. A run thus never sees a
+//! file's contents from before it began.
 use super::engine_parser::Parsed;
 use std::{
     collections::HashMap,
@@ -48,33 +49,74 @@ struct Cache {
     /// Worker threads the cross-file resolvers may use for per-file work
     /// while a run is active; 1 (the default) keeps them sequential.
     workers: usize,
-    /// Bumped when a run begins while another is active; every entry
-    /// records the generation in which its bytes were last read from disk.
+    /// Bumped whenever a run begins and never reset, so a value taken before
+    /// a read names a moment no later than the read. Every entry records the
+    /// generation taken before its bytes were read from disk; only an entry
+    /// of the current generation is served without comparing bytes.
     generation: u64,
+    /// The generation in which entries of earlier generations were last
+    /// dropped to make room (see [`Cache::make_room`]).
+    pruned: u64,
     source_bytes: usize,
+    /// Decoded source bytes of the retained trees (`Parsed::source`).
     tree_bytes: usize,
     sources: HashMap<PathBuf, (Source, u64)>,
     trees: HashMap<&'static str, HashMap<PathBuf, (Tree, u64)>>,
     /// Facts one pass derived from a file's tree for a later pass of the
-    /// same run (see [`keep_facts`]), by kind and path.
+    /// same run (see [`keep_facts`]), by kind and path. Every entry is of
+    /// the current generation: the map is emptied when a run begins.
     facts: HashMap<(&'static str, PathBuf), (Facts, u64)>,
 }
+
+impl Cache {
+    /// Once per generation, when a budget is full, drop the sources and trees
+    /// read in earlier generations (they are only served after a comparison
+    /// with the file's current bytes), so a newer run can still cache.
+    fn make_room(&mut self) {
+        if self.pruned == self.generation {
+            return;
+        }
+        let current = self.generation;
+        self.pruned = current;
+        self.sources
+            .retain(|_, (_, generation)| *generation == current);
+        self.source_bytes = self.sources.values().map(|(s, _)| s.len()).sum();
+        for trees in self.trees.values_mut() {
+            trees.retain(|_, (_, generation)| *generation == current);
+        }
+        self.tree_bytes = self
+            .trees
+            .values()
+            .flat_map(|m| m.values())
+            .map(|(t, _)| t.source.len())
+            .sum();
+    }
+}
+
 /// A later pass's facts about one file (see [`keep_facts`]).
 pub type Facts = Box<dyn std::any::Any + Send>;
 
 thread_local! {
     /// The tree this thread's extractor just built, for the same file's next
-    /// parse under the same grammar on this thread (see [`hand_off`]).
-    static HANDOFF: std::cell::RefCell<Option<(PathBuf, &'static str, Tree)>> =
+    /// parse under the same grammar on this thread (see [`hand_off`]), with
+    /// the generation taken before its bytes were read.
+    static HANDOFF: std::cell::RefCell<Option<(PathBuf, &'static str, Tree, u64)>> =
         const { std::cell::RefCell::new(None) };
+    /// [`HandoffScope`]s open on this thread.
+    static HANDOFF_SCOPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Keep `parsed`, the tree an extractor built from `path`'s own bytes under
 /// `tag`'s grammar, for the next [`parse`] of that path and grammar on this
 /// thread: the file's rationale pass then walks it instead of parsing again.
-/// Only one tree is kept per thread, and only within a [`HandoffScope`].
-pub fn hand_off(path: &Path, tag: &'static str, parsed: Tree) {
-    HANDOFF.with(|slot| *slot.borrow_mut() = Some((path.to_path_buf(), tag, parsed)));
+/// `generation` is [`generation`] taken before the bytes were read. Only one
+/// tree is kept per thread, and only within a [`HandoffScope`]: outside one
+/// nothing is kept, so no tree outlives the file it came from.
+pub fn hand_off(path: &Path, tag: &'static str, parsed: Tree, generation: u64) {
+    if HANDOFF_SCOPES.with(|scopes| scopes.get()) == 0 {
+        return;
+    }
+    HANDOFF.with(|slot| *slot.borrow_mut() = Some((path.to_path_buf(), tag, parsed, generation)));
 }
 
 /// One file's extraction: a tree handed off inside it is dropped when it ends
@@ -84,6 +126,7 @@ pub struct HandoffScope(());
 impl HandoffScope {
     pub fn begin() -> Self {
         HANDOFF.with(|slot| slot.borrow_mut().take());
+        HANDOFF_SCOPES.with(|scopes| scopes.set(scopes.get() + 1));
         HandoffScope(())
     }
 }
@@ -91,6 +134,7 @@ impl HandoffScope {
 impl Drop for HandoffScope {
     fn drop(&mut self) {
         HANDOFF.with(|slot| slot.borrow_mut().take());
+        HANDOFF_SCOPES.with(|scopes| scopes.set(scopes.get().saturating_sub(1)));
     }
 }
 
@@ -108,12 +152,19 @@ impl RunScope {
     pub fn begin() -> Self {
         let mut cache = lock();
         if cache.active == 0 {
-            *cache = Cache::default();
-        } else {
-            // Files may have changed since the active runs read them.
-            cache.generation += 1;
+            let generation = cache.generation;
+            *cache = Cache {
+                generation,
+                ..Cache::default()
+            };
         }
+        // Files may have changed since anything cached so far was read.
+        cache.generation += 1;
+        // Facts of an earlier generation are never served; drop them now.
+        let facts = std::mem::take(&mut cache.facts);
         cache.active += 1;
+        drop(cache);
+        drop(facts);
         RunScope(())
     }
 }
@@ -126,7 +177,16 @@ impl Drop for RunScope {
             // Releasing a corpus worth of trees is slow; the cache is reset
             // immediately and the old contents are freed off the caller's thread.
             // (A failed spawn drops the closure, freeing them inline instead.)
-            let retired = std::mem::take(&mut *cache);
+            // The generation carries on, so a read that began before this
+            // moment can never pass for one of a later run.
+            let generation = cache.generation;
+            let retired = std::mem::replace(
+                &mut *cache,
+                Cache {
+                    generation,
+                    ..Cache::default()
+                },
+            );
             drop(cache);
             let _ = std::thread::Builder::new()
                 .name("parse-cache-release".into())
@@ -137,6 +197,12 @@ impl Drop for RunScope {
 
 fn active(cache: &Cache) -> bool {
     cache.active > 0
+}
+
+/// The cache's current generation. Take it before reading the bytes that
+/// facts are derived from and pass it to [`keep_facts`] (or [`hand_off`]).
+pub fn generation() -> u64 {
+    lock().generation
 }
 
 /// An error for a path [`crate::fsutil::may_follow`] refuses: a file on
@@ -154,45 +220,81 @@ pub fn refuse_remote(path: &Path) -> io::Result<()> {
 pub fn read(path: &Path) -> io::Result<Source> {
     refuse_remote(path)?;
     crate::inputs::content(path);
-    let earlier = {
+    let (earlier, current) = {
         let cache = lock();
         if !active(&cache) {
             drop(cache);
             return std::fs::read(path).map(Source::from);
         }
+        let current = cache.generation;
         match cache.sources.get(path) {
-            Some((source, generation)) if *generation == cache.generation => {
+            Some((source, generation)) if *generation == current => {
                 return Ok(source.clone());
             }
-            Some((source, _)) => Some(source.clone()),
-            None => None,
+            Some((source, _)) => (Some(source.clone()), current),
+            None => (None, current),
         }
     };
-    let bytes = std::fs::read(path)?;
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(store_source(path, earlier, bytes, current)),
+        Err(e) => {
+            // The file is gone or unreadable now: an earlier generation's
+            // copy is of no further use.
+            let mut cache = lock();
+            if cache
+                .sources
+                .get(path)
+                .is_some_and(|(_, kept)| *kept < current)
+                && let Some((stale, _)) = cache.sources.remove(path)
+            {
+                cache.source_bytes = cache.source_bytes.saturating_sub(stale.len());
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Record `bytes`, read from `path` after generation `current` began
+/// (`earlier` is the copy an earlier generation cached, if any), and return
+/// the shared copy to serve.
+fn store_source(path: &Path, earlier: Option<Source>, bytes: Vec<u8>, current: u64) -> Source {
     let mut cache = lock();
-    let generation = cache.generation;
     if let Some(earlier) = earlier
         && *earlier == *bytes
     {
-        // Unchanged since an earlier generation read it: still current.
+        // Unchanged since an earlier generation read it: current as of the
+        // generation taken before this read, never a later one.
         if let Some(entry) = cache.sources.get_mut(path)
             && Arc::ptr_eq(&entry.0, &earlier)
         {
-            entry.1 = entry.1.max(generation);
+            entry.1 = entry.1.max(current);
         }
-        return Ok(earlier);
+        return earlier;
     }
     let source = Source::from(bytes);
-    if let Some((stale, _)) = cache.sources.remove(path) {
-        cache.source_bytes = cache.source_bytes.saturating_sub(stale.len());
+    match cache.sources.get(path).map(|(_, kept)| *kept > current) {
+        // A newer generation's read is cached: it stays.
+        Some(true) => return source,
+        Some(false) => {
+            if let Some((stale, _)) = cache.sources.remove(path) {
+                cache.source_bytes = cache.source_bytes.saturating_sub(stale.len());
+            }
+        }
+        None => {}
     }
-    if active(&cache) && cache.source_bytes + source.len() <= SOURCE_BUDGET {
+    if !active(&cache) {
+        return source;
+    }
+    if cache.source_bytes + source.len() > SOURCE_BUDGET {
+        cache.make_room();
+    }
+    if cache.source_bytes + source.len() <= SOURCE_BUDGET {
         cache.source_bytes += source.len();
         cache
             .sources
-            .insert(path.to_path_buf(), (source.clone(), generation));
+            .insert(path.to_path_buf(), (source.clone(), current));
     }
-    Ok(source)
+    source
 }
 
 /// Parse `path` with `language`, serving repeat parses from the run cache.
@@ -201,16 +303,20 @@ pub fn parse(path: &Path, tag: &'static str, language: Language) -> Option<Tree>
     let handed = HANDOFF.with(|slot| {
         let mut slot = slot.borrow_mut();
         match slot.as_ref() {
-            Some((p, t, _)) if *t == tag && p == path => slot.take().map(|(_, _, tree)| tree),
+            Some((p, t, _, _)) if *t == tag && p == path => slot
+                .take()
+                .map(|(_, _, tree, generation)| (tree, generation)),
             _ => None,
         }
     });
-    if handed.is_some() {
-        return handed;
+    if let Some((tree, generation)) = handed
+        && generation == lock().generation
+    {
+        return Some(tree);
     }
     // One look at the cache for both the tree and the bytes: every parse
     // of a parallel pass comes through here.
-    let (tree, source, retains) = {
+    let (tree, source, retains, current) = {
         let cache = lock();
         let current = cache.generation;
         let tree = cache.trees.get(tag).and_then(|m| m.get(path)).cloned();
@@ -228,10 +334,12 @@ pub fn parse(path: &Path, tag: &'static str, language: Language) -> Option<Tree>
             tree.map(|(tree, _)| tree),
             source,
             active(&cache) && cache.workers <= 1,
+            current,
         )
     };
     // A tree from an earlier generation is checked against the file's
     // current bytes (`read` compares them with the cached copy, if any).
+    // Either way the bytes were read after generation `current` began.
     let source = match source {
         Some(source) => source,
         None => read(path).ok()?,
@@ -244,53 +352,85 @@ pub fn parse(path: &Path, tag: &'static str, language: Language) -> Option<Tree>
         && tree.source == decoded
     {
         let mut cache = lock();
-        let generation = cache.generation;
         if let Some(entry) = cache.trees.get_mut(tag).and_then(|m| m.get_mut(path))
             && Arc::ptr_eq(&entry.0, &tree)
         {
-            entry.1 = entry.1.max(generation);
+            entry.1 = entry.1.max(current);
         }
         return Some(tree);
     }
-    let parsed = Tree::new(parse_bytes(language, decoded)?);
+    let parsed = parse_bytes(language, decoded).map(Tree::new);
     if !retains && !earlier_tree {
-        return Some(parsed);
+        return parsed;
     }
+    store_tree(path, tag, parsed, retains, current)
+}
+
+/// Record `parsed`, built from `path`'s bytes read after generation `current`
+/// began (`None` when they did not parse), in place of an earlier
+/// generation's tree; it is retained when `retains`.
+fn store_tree(
+    path: &Path,
+    tag: &'static str,
+    parsed: Option<Tree>,
+    retains: bool,
+    current: u64,
+) -> Option<Tree> {
     let mut cache = lock();
-    let generation = cache.generation;
-    if let Some((stale, _)) = cache.trees.get_mut(tag).and_then(|m| m.remove(path)) {
-        cache.tree_bytes = cache.tree_bytes.saturating_sub(stale.source.len());
+    match cache
+        .trees
+        .get(tag)
+        .and_then(|m| m.get(path))
+        .map(|(_, kept)| *kept > current)
+    {
+        // A newer generation's tree is cached: it stays.
+        Some(true) => return parsed,
+        Some(false) => {
+            if let Some((stale, _)) = cache.trees.get_mut(tag).and_then(|m| m.remove(path)) {
+                cache.tree_bytes = cache.tree_bytes.saturating_sub(stale.source.len());
+            }
+        }
+        None => {}
     }
-    if !retains {
+    let parsed = parsed?;
+    if !retains || !active(&cache) || cache.workers > 1 {
         return Some(parsed);
     }
-    if active(&cache) && cache.workers <= 1 && cache.tree_bytes + source.len() <= TREE_BUDGET {
-        cache.tree_bytes += source.len();
+    // Accounted by the bytes the tree holds, as they are released.
+    let size = parsed.source.len();
+    if cache.tree_bytes + size > TREE_BUDGET {
+        cache.make_room();
+    }
+    if cache.tree_bytes + size <= TREE_BUDGET {
+        cache.tree_bytes += size;
         cache
             .trees
             .entry(tag)
             .or_default()
-            .insert(path.to_path_buf(), (parsed.clone(), generation));
+            .insert(path.to_path_buf(), (parsed.clone(), current));
     }
     Some(parsed)
 }
 
 /// Keep `facts` a pass derived from `path`'s tree for a later pass of the
 /// current run that would otherwise parse the file again; they are dropped
-/// with the run. Outside a run nothing is kept.
-pub fn keep_facts(kind: &'static str, path: &Path, facts: Facts) {
+/// with the run. `generation` is [`generation`] taken before the bytes the
+/// facts describe were read (or before the facts they came from were
+/// taken): facts from before a run began are not kept, since that run must
+/// not see them. Outside a run nothing is kept.
+pub fn keep_facts(kind: &'static str, path: &Path, facts: Facts, generation: u64) {
     let mut cache = lock();
-    if active(&cache) {
-        let generation = cache.generation;
-        cache
+    if active(&cache) && generation == cache.generation {
+        let replaced = cache
             .facts
             .insert((kind, path.to_path_buf()), (facts, generation));
+        drop(cache);
+        drop(replaced);
     }
 }
 
-/// Take the facts [`keep_facts`] kept for `path`, if any. Facts kept before
-/// another run began may describe bytes the file no longer holds; they are
-/// dropped, and the caller derives them again.
+/// Take the facts [`keep_facts`] kept for `path`, if any; the caller derives
+/// them again otherwise.
 pub fn take_facts(kind: &'static str, path: &Path) -> Option<Facts> {
     let mut cache = lock();
     if cache.facts.is_empty() {
@@ -483,7 +623,7 @@ mod tests {
         let outer = RunScope::begin();
         assert_eq!(&*read(&file).unwrap(), b"x = 1\n");
         let old_tree = parse(&file, "python", python()).unwrap();
-        keep_facts("test", &file, Box::new(1u8));
+        keep_facts("test", &file, Box::new(1u8), generation());
         std::fs::write(&file, b"y = 2\n").unwrap();
         {
             let _inner = RunScope::begin();
@@ -500,7 +640,7 @@ mod tests {
                 &tree,
                 &parse(&file, "python", python()).unwrap()
             ));
-            keep_facts("test", &file, Box::new(2u8));
+            keep_facts("test", &file, Box::new(2u8), generation());
             assert_eq!(kept_clone::<u8>("test", &file), Some(2));
         }
         assert_eq!(&*read(&file).unwrap(), b"y = 2\n");
@@ -522,7 +662,7 @@ mod tests {
         {
             let _scope = HandoffScope::begin();
             let handed = Tree::new(parse_bytes(python(), bytes.to_vec()).unwrap());
-            hand_off(&file, "python", handed.clone());
+            hand_off(&file, "python", handed.clone(), generation());
             // Another grammar or another thread does not take it.
             assert!(!Arc::ptr_eq(
                 &handed,
@@ -545,9 +685,215 @@ mod tests {
                 &handed,
                 &parse(&file, "python", python()).unwrap()
             ));
-            hand_off(&file, "python", handed.clone());
+            hand_off(&file, "python", handed.clone(), generation());
         }
         // The scope drops an unused hand-off.
         assert!(HANDOFF.with(|slot| slot.borrow().is_none()));
+    }
+
+    fn python() -> Language {
+        tree_sitter_python::LANGUAGE.into()
+    }
+
+    /// A read that began before another run did and finishes after it began
+    /// keeps the generation it began in: the newer run reads the file again,
+    /// and a late copy never replaces the newer run's.
+    #[test]
+    fn a_read_that_finishes_after_a_newer_run_began_is_not_served_to_it() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.py");
+        std::fs::write(&file, b"x = 1\n").unwrap();
+        let outer = RunScope::begin();
+        let began = generation();
+        let old = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"y = 2\n").unwrap();
+        {
+            let _inner = RunScope::begin();
+            let late = store_source(&file, None, old.clone(), began);
+            assert_eq!(&*late, b"x = 1\n");
+            let newer = read(&file).unwrap();
+            assert_eq!(&*newer, b"y = 2\n");
+            store_source(&file, None, old, began);
+            assert!(Arc::ptr_eq(&newer, &read(&file).unwrap()));
+        }
+        drop(outer);
+    }
+
+    /// An earlier generation's copy found unchanged is current only as of
+    /// the generation taken before that read, not a run that began later.
+    #[test]
+    fn an_unchanged_copy_is_not_promoted_past_its_read() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.py");
+        std::fs::write(&file, b"x = 1\n").unwrap();
+        let outer = RunScope::begin();
+        let first = read(&file).unwrap();
+        let middle = RunScope::begin();
+        let began = generation();
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"y = 2\n").unwrap();
+        {
+            let _inner = RunScope::begin();
+            assert!(Arc::ptr_eq(
+                &first,
+                &store_source(&file, Some(first.clone()), bytes, began)
+            ));
+            assert_eq!(&*read(&file).unwrap(), b"y = 2\n");
+        }
+        drop(middle);
+        drop(outer);
+    }
+
+    /// The same for trees: one built from bytes read before a newer run
+    /// began is not served to it and never replaces its tree.
+    #[test]
+    fn a_tree_built_before_a_newer_run_began_is_not_served_to_it() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.py");
+        std::fs::write(&file, b"x = 1\n").unwrap();
+        let outer = RunScope::begin();
+        let began = generation();
+        let old = Tree::new(parse_bytes(python(), b"x = 1\n".to_vec()).unwrap());
+        std::fs::write(&file, b"y = 2\n").unwrap();
+        {
+            let _inner = RunScope::begin();
+            store_tree(&file, "python", Some(old.clone()), true, began);
+            let newer = parse(&file, "python", python()).unwrap();
+            assert_eq!(newer.source.as_slice(), b"y = 2\n");
+            store_tree(&file, "python", Some(old.clone()), true, began);
+            assert!(Arc::ptr_eq(
+                &newer,
+                &parse(&file, "python", python()).unwrap()
+            ));
+        }
+        drop(outer);
+    }
+
+    /// Facts derived from bytes read before a run began are not kept for
+    /// it, and a run's beginning drops every earlier generation's facts.
+    #[test]
+    fn facts_from_before_a_run_began_are_not_served_to_it() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.py");
+        std::fs::write(&file, b"x = 1\n").unwrap();
+        let outer = RunScope::begin();
+        let began = generation();
+        keep_facts("test", &file, Box::new(1u8), began);
+        assert_eq!(kept_clone::<u8>("test", &file), Some(1));
+        {
+            let _inner = RunScope::begin();
+            assert!(lock().facts.is_empty());
+            keep_facts("test", &file, Box::new(2u8), began);
+            assert!(kept_clone::<u8>("test", &file).is_none());
+            assert!(take_facts("test", &file).is_none());
+        }
+        drop(outer);
+    }
+
+    /// A tree handed off outside a file's extraction is not kept, and one
+    /// handed off before a run began is not served to that run.
+    #[test]
+    fn a_hand_off_outside_its_scope_or_generation_is_not_served() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.py");
+        std::fs::write(&file, b"x = 1\n").unwrap();
+        let handed = Tree::new(parse_bytes(python(), b"x = 1\n".to_vec()).unwrap());
+        hand_off(&file, "python", handed.clone(), generation());
+        assert!(HANDOFF.with(|slot| slot.borrow().is_none()));
+        let _scope = HandoffScope::begin();
+        hand_off(&file, "python", handed.clone(), generation());
+        std::fs::write(&file, b"y = 2\n").unwrap();
+        let _run = RunScope::begin();
+        let tree = parse(&file, "python", python()).unwrap();
+        assert!(!Arc::ptr_eq(&handed, &tree));
+        assert_eq!(tree.source.as_slice(), b"y = 2\n");
+    }
+
+    /// Generations never repeat, so a read that began during a run that
+    /// has since ended cannot pass for one of the next run.
+    #[test]
+    fn generations_carry_on_across_runs() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.py");
+        std::fs::write(&file, b"x = 1\n").unwrap();
+        let first = RunScope::begin();
+        let began = generation();
+        let old = std::fs::read(&file).unwrap();
+        drop(first);
+        std::fs::write(&file, b"y = 2\n").unwrap();
+        let _second = RunScope::begin();
+        assert!(generation() > began);
+        store_source(&file, None, old, began);
+        assert_eq!(&*read(&file).unwrap(), b"y = 2\n");
+    }
+
+    /// Trees are accounted by the decoded bytes they hold, on the way in
+    /// and on the way out (a cp1252 file decodes to more bytes).
+    #[test]
+    fn tree_bytes_count_the_decoded_source() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.py");
+        let raw: &[u8] = b"x = '\x93q\x94'\n";
+        std::fs::write(&file, raw).unwrap();
+        let outer = RunScope::begin();
+        let tree = parse(&file, "python", python()).unwrap();
+        assert!(tree.source.len() > raw.len());
+        assert_eq!(lock().tree_bytes, tree.source.len());
+        std::fs::write(&file, b"y = '\x93\x93q\x94\x94'\n").unwrap();
+        {
+            let _inner = RunScope::begin();
+            let newer = parse(&file, "python", python()).unwrap();
+            assert_eq!(lock().tree_bytes, newer.source.len());
+        }
+        drop(outer);
+    }
+
+    /// A file that cannot be read any more releases an earlier
+    /// generation's copy.
+    #[test]
+    fn an_unreadable_file_releases_its_earlier_copy() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.py");
+        std::fs::write(&file, b"x = 1\n").unwrap();
+        let outer = RunScope::begin();
+        read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        {
+            let _inner = RunScope::begin();
+            assert!(read(&file).is_err());
+            assert!(!lock().sources.contains_key(&file));
+        }
+        drop(outer);
+    }
+
+    /// When the budget is full of an earlier generation's copies, a newer
+    /// run's reads are still cached.
+    #[test]
+    fn a_full_budget_makes_room_for_a_newer_run() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        let size = SOURCE_BUDGET / 2 + 1;
+        std::fs::write(&a, vec![b'a'; size]).unwrap();
+        std::fs::write(&b, vec![b'b'; size]).unwrap();
+        let outer = RunScope::begin();
+        read(&a).unwrap();
+        assert!(lock().sources.contains_key(&a));
+        {
+            let _inner = RunScope::begin();
+            let first = read(&b).unwrap();
+            assert!(Arc::ptr_eq(&first, &read(&b).unwrap()));
+            assert!(!lock().sources.contains_key(&a));
+            assert_eq!(lock().source_bytes, size);
+        }
+        drop(outer);
     }
 }

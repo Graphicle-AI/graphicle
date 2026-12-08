@@ -2368,6 +2368,9 @@ pub fn extract_generic_with(
 ) -> Value {
     let loaded;
     let from_file = source.is_none();
+    // Taken before the file is read: facts and a tree derived from its bytes
+    // are kept under it (`parse_cache::keep_facts`, `hand_off`).
+    let generation = super::parse_cache::generation();
     let source: &[u8] = match source {
         Some(s) => s,
         None => match read_source_bytes(path) {
@@ -2589,7 +2592,12 @@ pub fn extract_generic_with(
             .as_ref(),
         )
     {
-        super::parse_cache::keep_facts(super::resolution_facts::JS_SYNTAX, path, Box::new(syntax));
+        super::parse_cache::keep_facts(
+            super::resolution_facts::JS_SYNTAX,
+            path,
+            Box::new(syntax),
+            generation,
+        );
     }
     // Likewise for the Java and PHP type passes, which parse with the same
     // grammar the extractor used.
@@ -2600,11 +2608,13 @@ pub fn extract_generic_with(
                 types::JAVA_SYNTAX,
                 path,
                 Box::new(types::java_syntax(&parsed)),
+                generation,
             ),
             ("tree_sitter_php", "language_php") => super::parse_cache::keep_facts(
                 types::PHP_SYNTAX,
                 path,
                 Box::new(types::php_syntax(&parsed)),
+                generation,
             ),
             _ => {}
         }
@@ -2618,9 +2628,10 @@ pub fn extract_generic_with(
                 super::resolution_facts::PYTHON_SYNTAX,
                 path,
                 Box::new(super::resolution_facts::python_syntax(path, &parsed)),
+                generation,
             );
         }
-        super::parse_cache::hand_off(path, "python", std::sync::Arc::new(parsed));
+        super::parse_cache::hand_off(path, "python", std::sync::Arc::new(parsed), generation);
     }
     result
 }

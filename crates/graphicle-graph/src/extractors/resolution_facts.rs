@@ -2561,6 +2561,8 @@ pub fn collect_python(
         overrides.install();
         let path: &PathBuf = path;
         let mut part = SymbolResolutionFacts::default();
+        // Taken before the syntax is taken or the file read.
+        let generation = parse_cache::generation();
         // The file's extraction kept its syntax when it parsed the file this
         // run; otherwise (a cached extraction) it is parsed here.
         let kept = parse_cache::take_facts(PYTHON_SYNTAX, path)
@@ -2609,6 +2611,7 @@ pub fn collect_python(
             super::resolution_types::PYTHON_VISIT_FACTS,
             path,
             Box::new(visit),
+            generation,
         );
         for (level, module, line, names, scope) in imports {
             // `scope` names the enclosing top-level function body.
