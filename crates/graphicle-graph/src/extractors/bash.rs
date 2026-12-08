@@ -139,7 +139,7 @@ struct Extractor<'tree, 'source> {
     real_root: Option<PathBuf>,
 }
 impl<'tree> Extractor<'tree, '_> {
-    /// Whether a path this script names may be looked at (Graphify 0.9.115,
+    /// Whether a path this script names may be looked at (Graphify 0.9.105,
     /// GHSA-g6c9-j4vm-mwq4): inside the scan root when one is known, else
     /// not a UNC path ([`fsutil::is_unc_like`]). Purely lexical: no
     /// filesystem call, so a refused path is never touched.

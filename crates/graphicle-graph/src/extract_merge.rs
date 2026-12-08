@@ -827,6 +827,11 @@ pub(crate) fn merge_csharp_partials_of<P: PerFile>(
                 if let Some(id) = map.get(rs(call, "caller_nid")) {
                     call.rec_set_str("caller_nid", id);
                 }
+                // A Markdown file citation's section owner follows its node
+                // the same way (Graphify 0.9.105, #4804).
+                if let Some(id) = map.get(rs(call, "evidence_owner")) {
+                    call.rec_set_str("evidence_owner", id);
+                }
             }
         }
     }

@@ -848,8 +848,10 @@ fn markdown_decoded_link_stays_external() {
 }
 
 #[test]
-fn markdown_code_span_file_names_of_every_code_language_are_not_mentions() {
+fn markdown_code_span_file_names_of_every_code_language_are_file_citations() {
     // The Markdown port's copy of detect's CODE_EXTENSIONS (0.9.88 values).
+    // Since Graphify 0.9.105 (#4804) a source-file span is a file citation:
+    // the path and no symbol names, never a symbol mention.
     for name in [
         "report.cbl",
         "copy.cpy",
@@ -858,8 +860,9 @@ fn markdown_code_span_file_names_of_every_code_language_are_not_mentions() {
         "Token.sol",
         "Main.vb",
     ] {
-        assert!(
-            graphicle::extractors::markdown::code_span_mention(name).is_none(),
+        assert_eq!(
+            graphicle::extractors::markdown::code_span_mention(name),
+            Some((Some(name.to_string()), vec![])),
             "{name}"
         );
     }

@@ -281,6 +281,13 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
         if let Some(id) = remap.get(&key) {
             r.rec_set_str("caller_nid", id);
         }
+        // A Markdown file citation's section owner (Graphify 0.9.105, #4804).
+        let owner = crate::resolver_registry::rs(r, "evidence_owner").to_string();
+        if !owner.is_empty()
+            && let Some(id) = remap.get(&(owner, key.1))
+        {
+            r.rec_set_str("evidence_owner", id);
+        }
     }
 }
 /// A resolved path of one resolution pass, as two numbers the pass's

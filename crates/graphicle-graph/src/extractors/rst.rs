@@ -172,7 +172,7 @@ struct Page {
     edges: Vec<Value>,
     calls: Vec<Value>,
     ids: HashSet<String>,
-    seen: HashSet<(String, Vec<String>)>,
+    seen: HashSet<(String, Vec<String>, Option<String>)>,
     links: HashSet<String>,
 }
 
@@ -207,10 +207,16 @@ impl Page {
         context: &str,
         line: usize,
     ) {
-        if names.is_empty() || !self.seen.insert((owner.into(), names.clone())) {
+        // A source-file literal (`setup.py`) has a path and no names: a file
+        // citation the resolver takes as section evidence (Graphify 0.9.105,
+        // #4804). The path keys it; a symbol mention stays keyed by its names.
+        let key_path = names.is_empty().then(|| path.clone()).flatten();
+        if (names.is_empty() && key_path.is_none())
+            || !self.seen.insert((owner.into(), names.clone(), key_path))
+        {
             return;
         }
-        let mut call = json!({"caller_nid": owner, "callee": names.last(), "is_member_call": false,
+        let mut call = json!({"caller_nid": owner, "callee": names.last().map_or("", String::as_str), "is_member_call": false,
             "language": "markdown", "context": context, "source_file": self.path,
             "source_location": format!("L{line}")});
         if let Some(path) = path {

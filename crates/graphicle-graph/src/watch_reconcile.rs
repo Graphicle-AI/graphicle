@@ -168,6 +168,18 @@ pub fn reconcile_markdown(
         }) {
             return true;
         }
+        // `_is_code_file_citation`: a page -> source-file link citation minted
+        // by Markdown resolution (Graphify 0.9.105, #4804).
+        if !build::truthy(&e["target_file"])
+            && byid.get(&text(e, "target")).is_some_and(|n| {
+                n["file_type"] == "code" && crate::markdown_resolution::is_file_node(n)
+            })
+            && byid
+                .get(&text(e, "source"))
+                .is_some_and(|n| n["file_type"] == "document")
+        {
+            return true;
+        }
         let owner = paths.normalize(&text(e, "source_file"));
         if !parsed.contains(&owner) {
             return true;

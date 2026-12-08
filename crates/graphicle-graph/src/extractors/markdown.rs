@@ -32,9 +32,19 @@ static INLINE: LazyLock<FancyRegex> = LazyLock::new(|| {
 static WIKI: LazyLock<FancyRegex> =
     LazyLock::new(|| fancy(r"(?<!\!)\[\[([^\]|#]*?)(?:#([^\]|]*))?(?:\\?\|[^\]]*)?\]\]"));
 static CODE: LazyLock<FancyRegex> = LazyLock::new(|| fancy(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)"));
+// Group 1 is the label, groups 2 and 3 the destination (Graphify 0.9.105,
+// #4806).
 static REF: LazyLock<FancyRegex> = LazyLock::new(|| {
-    fancy(r#"^\s{0,3}\[[^\]]+\]:\s*(?:<([^<>\n]+)>(?=\s*(?:["'(]|$))|<?([^\s>]+)>?)"#)
+    fancy(r#"^\s{0,3}\[([^\]]+)\]:\s*(?:<([^<>\n]+)>(?=\s*(?:["'(]|$))|<?([^\s>]+)>?)"#)
 });
+/// `_MD_REF_LINK_RE`: a reference-style link use, `[text][label]` or
+/// `[label][]`. The label resolves to a separate definition, so the use, not
+/// the definition, carries the citation evidence for its section (#4804).
+static REF_LINK: LazyLock<FancyRegex> =
+    LazyLock::new(|| fancy(r"(?<!\!)\[([^\]]*)\]\[([^\]]*)\]"));
+/// `_MD_FILE_SPAN_RE`: a code span naming a file path (`graphify/build.py`).
+static FILE_SPAN: LazyLock<Regex> =
+    LazyLock::new(|| regex_compat::compile(r"^([A-Za-z0-9_./\-]+\.([A-Za-z0-9]+))$"));
 // An ATX heading per CommonMark (Graphify 0.9.97, #4790): up to three
 // spaces of indent, 1-6 `#`, whitespace and the text; a closing run of `#`
 // after whitespace is not part of the text (`## Setup ##` is "Setup", while
@@ -272,6 +282,35 @@ pub fn vault_lookup(target: &str, root: &Path) -> crate::Result<Option<PathBuf>>
     Ok(matches.into_iter().min().map(|(_, _, path)| path.clone()))
 }
 
+/// `os.path.relpath(path, start)`: both made absolute against the working
+/// directory and normalized, then up from `start` to the common prefix and
+/// down. Another Windows drive has no relative form: the path itself.
+fn relpath(path: &Path, start: &Path) -> String {
+    let absolute = |p: &Path| {
+        if p.is_absolute() {
+            normpath(p)
+        } else {
+            normpath(&std::env::current_dir().unwrap_or_default().join(p))
+        }
+    };
+    let (a, b) = (absolute(path), absolute(start));
+    let (a, b): (Vec<_>, Vec<_>) = (a.components().collect(), b.components().collect());
+    if a.first() != b.first() {
+        return fsutil::path_string(path);
+    }
+    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let mut parts = vec!["..".to_string(); b.len() - common];
+    parts.extend(
+        a[common..]
+            .iter()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned()),
+    );
+    if parts.is_empty() {
+        ".".into()
+    } else {
+        parts.join("/")
+    }
+}
 fn normpath(path: &Path) -> PathBuf {
     let mut normalized = Vec::<String>::new();
     for part in path_syntax::posix_parts(&fsutil::path_string(path)) {
@@ -361,6 +400,24 @@ pub fn resolve_markdown_link(
     source_dir: &Path,
     wikilink: bool,
 ) -> crate::Result<Option<PathBuf>> {
+    resolve_link(raw, source_dir, wikilink, false)
+}
+/// `_MD_CITEABLE_EXTS`: a link may also name a source file, which becomes a
+/// file citation rather than a document edge (Graphify 0.9.105, #4804).
+fn is_citeable(suffix: &str) -> bool {
+    LINKABLE.contains(&suffix) || markdown_data::CODE_EXTENSIONS.contains(&suffix)
+}
+/// A source file, not a document or an asset.
+fn is_code_suffix(suffix: &str) -> bool {
+    markdown_data::CODE_EXTENSIONS.contains(&suffix) && !LINKABLE.contains(&suffix)
+}
+/// `_resolve_markdown_link` with `exts`: `citeable` accepts source files too.
+fn resolve_link(
+    raw: &str,
+    source_dir: &Path,
+    wikilink: bool,
+    citeable: bool,
+) -> crate::Result<Option<PathBuf>> {
     let raw = strip(raw)
         .split('#')
         .next()
@@ -385,7 +442,12 @@ pub fn resolve_markdown_link(
         target.push_str(".md");
         suffix = ".md".into();
     }
-    if !LINKABLE.contains(&suffix.as_str()) {
+    let linkable = if citeable {
+        is_citeable(&suffix)
+    } else {
+        LINKABLE.contains(&suffix.as_str())
+    };
+    if !linkable {
         if !wikilink {
             return Ok(None);
         }
@@ -433,12 +495,23 @@ pub fn code_span_mention(span: &str) -> Option<(Option<String>, Vec<String>)> {
             c[2].split("::").map(str::to_owned).collect(),
         ));
     }
+    // A source-file span (`graphify/build.py`) is a file citation: the path
+    // and no names (Graphify 0.9.105, #4804).
+    if !text.ends_with("()")
+        && let Some(c) = FILE_SPAN.captures(text)
+        && markdown_data::CODE_EXTENSIONS.contains(&format!(".{}", c[2].to_lowercase()).as_str())
+    {
+        return Some((Some(text.into()), vec![]));
+    }
     if let Some(c) = BARE_MENTION.captures(text) {
         if text.contains('.') {
             let ext = format!(".{}", &c[1]);
-            if markdown_data::CODE_EXTENSIONS.contains(&ext.as_str())
-                || markdown_data::DOC_EXTENSIONS.contains(&ext.as_str())
-            {
+            // Only code files are evidence for a bare mention; a document
+            // name (`README.md`) is not a mention.
+            if markdown_data::CODE_EXTENSIONS.contains(&ext.as_str()) {
+                return Some((Some(text.into()), vec![]));
+            }
+            if markdown_data::DOC_EXTENSIONS.contains(&ext.as_str()) {
                 return None;
             }
             return Some((
@@ -484,6 +557,8 @@ struct Extraction {
     ids: HashSet<String>,
     mentions: HashSet<(String, Option<String>, Vec<String>)>,
     links: HashSet<String>,
+    /// `seeded_citations`: (section owner, cited path) pairs already recorded.
+    citations: HashSet<(String, String)>,
 }
 impl Extraction {
     fn add_node(&mut self, id: &str, label: &str, line: usize, kind: &str) {
@@ -509,16 +584,34 @@ impl Extraction {
         }
         self.edges.push(edge);
     }
+    /// `add_link`: a document link becomes a page `references` edge; a link
+    /// to a source file is recorded as a file citation of `owner`, the section
+    /// holding it, which the resolver turns into an edge when the file was
+    /// scanned (Graphify 0.9.105, #4804).
+    #[allow(clippy::too_many_arguments)]
     fn add_link(
         &mut self,
         file_id: &str,
         dir: &Path,
         raw: &str,
         line: usize,
+        owner: &str,
         wiki: bool,
     ) -> crate::Result<()> {
-        if let Some(resolved) = resolve_markdown_link(raw, dir, wiki)? {
+        if let Some(resolved) = resolve_link(raw, dir, wiki, true)? {
             let file = fsutil::path_string(&resolved);
+            let parts = path_syntax::posix_parts(&file);
+            let suffix = path_syntax::suffix(path_syntax::posix_name(&parts)).to_lowercase();
+            if is_code_suffix(&suffix) {
+                let cited = relpath(&resolved, dir).replace('\\', "/");
+                if !self.citations.insert((owner.into(), cited.clone())) {
+                    return Ok(());
+                }
+                self.calls.push(json!({"caller_nid":file_id,"evidence_owner":owner,"callee":"",
+                    "is_member_call":false,"language":"markdown","context":cited,"source_file":self.path,
+                    "source_location":format!("L{line}"),"path":cited,"file_link":true,"wikilink":wiki}));
+                return Ok(());
+            }
             let target = make_id([file.as_str()]);
             if target != file_id && self.links.insert(target.clone()) {
                 let target_file = crate::inputs::is_file(&resolved).then_some(file);
@@ -526,6 +619,79 @@ impl Extraction {
             }
         }
         Ok(())
+    }
+    /// The inline, reference-style and wiki links of `text`, owned by `owner`.
+    /// A same-page `[[#Heading]]` anchor is kept for after the walk, on
+    /// behalf of `owner`.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_links(
+        &mut self,
+        file_id: &str,
+        dir: &Path,
+        text: &str,
+        line: usize,
+        owner: &str,
+        ref_defs: &HashMap<String, String>,
+        pending_anchors: &mut Vec<(String, usize, String)>,
+    ) -> crate::Result<()> {
+        // Each backtracking pattern needs a literal the line may not have: an
+        // inline link a `](`, a reference use a `][`, a wikilink a `[[`.
+        // Without it no match (and no matching error) is possible, so the
+        // pattern is not run.
+        for c in INLINE.captures_iter(if text.contains("](") { text } else { "" }) {
+            let c = c.map_err(|e| format!("Markdown inline-link pattern: {e}"))?;
+            let target = c.get(1).or_else(|| c.get(2)).map_or("", |m| m.as_str());
+            self.add_link(file_id, dir, target, line, owner, false)?;
+        }
+        for c in REF_LINK.captures_iter(if text.contains("][") { text } else { "" }) {
+            let c = c.map_err(|e| format!("Markdown reference-use pattern: {e}"))?;
+            let label = match c.get(2).map_or("", |m| m.as_str()) {
+                "" => c.get(1).map_or("", |m| m.as_str()),
+                label => label,
+            };
+            if let Some(target) = ref_defs.get(label) {
+                self.add_link(file_id, dir, target, line, owner, false)?;
+            }
+        }
+        for c in WIKI.captures_iter(if text.contains("[[") { text } else { "" }) {
+            let c = c.map_err(|e| format!("Markdown wikilink pattern: {e}"))?;
+            let page = c.get(1).map_or("", |m| m.as_str());
+            let anchor = c.get(2).map_or("", |m| strip(m.as_str()));
+            if strip(page).is_empty() && anchor.is_empty() {
+                continue;
+            }
+            if !anchor.is_empty() && Self::is_same_page(file_id, dir, page)? {
+                pending_anchors.push((anchor.to_owned(), line, owner.to_owned()));
+                continue;
+            }
+            self.add_link(file_id, dir, page, line, owner, true)?;
+        }
+        Ok(())
+    }
+    /// A reference definition is not a use: a document definition keeps its
+    /// page-level link edge, a source-file definition records nothing, only
+    /// its uses carry section evidence (Graphify 0.9.105, #4804).
+    fn ref_definition(
+        &mut self,
+        file_id: &str,
+        dir: &Path,
+        text: &str,
+        line: usize,
+    ) -> crate::Result<()> {
+        if !text.contains("]:") {
+            return Ok(());
+        }
+        let Some(c) = REF
+            .captures(text)
+            .map_err(|e| format!("Markdown reference-link pattern: {e}"))?
+        else {
+            return Ok(());
+        };
+        let target = c.get(2).or_else(|| c.get(3)).map_or("", |m| m.as_str());
+        if target.is_empty() || is_code_file_link(target, dir)? {
+            return Ok(());
+        }
+        self.add_link(file_id, dir, target, line, file_id, false)
     }
     /// Does `page` name this very file? An empty page name always does.
     fn is_same_page(file_id: &str, dir: &Path, page: &str) -> crate::Result<bool> {
@@ -549,7 +715,7 @@ impl Extraction {
                     .mentions
                     .insert((owner.into(), path.clone(), names.clone()))
             {
-                let mut call = json!({"caller_nid":owner,"callee":names.last(),"is_member_call":false,
+                let mut call = json!({"caller_nid":owner,"callee":names.last().map_or("", String::as_str),"is_member_call":false,
                     "language":"markdown","context":strip(span),"source_file":self.path,"source_location":format!("L{line}")});
                 if let Some(path) = path {
                     call["path"] = json!(path);
@@ -571,6 +737,40 @@ impl Extraction {
     }
 }
 
+/// `_is_code_file_link`: `raw` resolves to a source file, not a document or
+/// an asset.
+fn is_code_file_link(raw: &str, dir: &Path) -> crate::Result<bool> {
+    Ok(resolve_link(raw, dir, false, true)?.is_some_and(|resolved| {
+        let file = fsutil::path_string(&resolved);
+        let parts = path_syntax::posix_parts(&file);
+        is_code_suffix(&path_syntax::suffix(path_syntax::posix_name(&parts)).to_lowercase())
+    }))
+}
+/// The pre-scan of reference definitions, label to destination; a later
+/// definition of a label replaces an earlier one, as upstream's dict does.
+fn reference_definitions(lines: &[&str]) -> crate::Result<HashMap<String, String>> {
+    let mut defs = HashMap::new();
+    let mut in_fence = false;
+    for text in lines {
+        if strip(text).starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || !text.contains("]:") {
+            continue;
+        }
+        if let Some(c) = REF
+            .captures(text)
+            .map_err(|e| format!("Markdown reference-link pattern: {e}"))?
+        {
+            let target = c.get(2).or_else(|| c.get(3)).map_or("", |m| m.as_str());
+            if !target.is_empty() {
+                defs.insert(c[1].to_owned(), target.to_owned());
+            }
+        }
+    }
+    Ok(defs)
+}
 pub fn extract_markdown(path: &Path) -> crate::Result<Value> {
     let source = match super::base::read_source_text(path, true) {
         Ok(source) => source,
@@ -589,6 +789,7 @@ pub fn extract_markdown(path: &Path) -> crate::Result<Value> {
         ids: HashSet::new(),
         mentions: HashSet::new(),
         links: HashSet::new(),
+        citations: HashSet::new(),
     };
     let lines: Vec<&str> = fsutil::split_lines(&source).collect();
     let (fm, body_start) = split_frontmatter(&lines);
@@ -606,6 +807,10 @@ pub fn extract_markdown(path: &Path) -> crate::Result<Value> {
     // Same-page heading anchors are resolved after the walk: the heading a
     // `[[#Setup]]` names may be declared further down (upstream PR #3450).
     let mut pending_anchors: Vec<(String, usize, String)> = Vec::new();
+    // Reference definitions are read first, so a use may name a definition
+    // further down; a run of three backticks toggles a fence here, as
+    // upstream's pre-scan does (Graphify 0.9.105, #4806).
+    let ref_defs = reference_definitions(&lines)?;
     // The open fence, by CommonMark rules (Graphify 0.9.97, #4787).
     let mut fence: Option<(char, usize)> = None;
     for (offset, text) in lines.into_iter().enumerate() {
@@ -620,37 +825,11 @@ pub fn extract_markdown(path: &Path) -> crate::Result<Value> {
             fence = Some(open);
             continue;
         }
-        // Each backtracking pattern needs a literal the line may not have: an
-        // inline link a `](`, a wikilink a `[[`. Without it no match (and no
-        // matching error) is possible, so the pattern is not run.
-        for c in INLINE.captures_iter(if text.contains("](") { text } else { "" }) {
-            let c = c.map_err(|e| format!("Markdown inline-link pattern: {e}"))?;
-            let target = c.get(1).or_else(|| c.get(2)).map_or("", |m| m.as_str());
-            out.add_link(&file_id, dir, target, line, false)?;
-        }
-        for c in WIKI.captures_iter(if text.contains("[[") { text } else { "" }) {
-            let c = c.map_err(|e| format!("Markdown wikilink pattern: {e}"))?;
-            let page = c.get(1).map_or("", |m| m.as_str());
-            let anchor = c.get(2).map_or("", |m| strip(m.as_str()));
-            if strip(page).is_empty() && anchor.is_empty() {
-                continue;
-            }
-            if !anchor.is_empty() && Extraction::is_same_page(&file_id, dir, page)? {
-                let section = headings.last().map_or(&file_id, |(_, id)| id);
-                pending_anchors.push((anchor.to_owned(), line, section.clone()));
-                continue;
-            }
-            out.add_link(&file_id, dir, page, line, true)?;
-        }
-        if text.contains("]:")
-            && let Some(c) = REF
-                .captures(text)
-                .map_err(|e| format!("Markdown reference-link pattern: {e}"))?
-        {
-            let target = c.get(1).or_else(|| c.get(2)).map_or("", |m| m.as_str());
-            out.add_link(&file_id, dir, target, line, false)?;
-        }
         if offset < body_start {
+            // Inside the frontmatter a leading `#` is a YAML comment; links
+            // there are still real references, owned by the page.
+            out.scan_links(&file_id, dir, text, line, &file_id, &ref_defs, &mut pending_anchors)?;
+            out.ref_definition(&file_id, dir, text, line)?;
             continue;
         }
         let heading = HEADING.captures(text).and_then(|c| {
@@ -669,17 +848,22 @@ pub fn extract_markdown(path: &Path) -> crate::Result<Value> {
             }
             let parent = headings
                 .last()
-                .map(|(_, id)| id.as_str())
-                .unwrap_or(&file_id);
-            out.add_edge(parent, &id, "contains", line, None);
+                .map(|(_, id)| id.clone())
+                .unwrap_or_else(|| file_id.clone());
+            out.add_edge(&parent, &id, "contains", line, None);
+            headings.push((level, id.clone()));
+            // Links in the heading itself belong to this heading (Graphify
+            // 0.9.115, #4804).
+            out.scan_links(&file_id, dir, title, line, &id, &ref_defs, &mut pending_anchors)?;
             out.add_mentions(&id, title, line)?;
-            headings.push((level, id));
         } else {
             let owner = headings
                 .last()
-                .map(|(_, id)| id.as_str())
-                .unwrap_or(&file_id);
-            out.add_mentions(owner, text, line)?;
+                .map(|(_, id)| id.clone())
+                .unwrap_or_else(|| file_id.clone());
+            out.scan_links(&file_id, dir, text, line, &owner, &ref_defs, &mut pending_anchors)?;
+            out.ref_definition(&file_id, dir, text, line)?;
+            out.add_mentions(&owner, text, line)?;
         }
     }
     // Existence-gated like document links: an anchor naming no heading stays edge-free.

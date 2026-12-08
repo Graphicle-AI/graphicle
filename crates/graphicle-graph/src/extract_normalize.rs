@@ -124,6 +124,7 @@ pub fn apply_ids<P: PerFile>(
         if let Some(rs) = r.raw_calls_mut() {
             for rc in rs {
                 remap_record(rc, "caller_nid");
+                remap_record(rc, "evidence_owner");
             }
         }
         if let Some(es) = r.key_mut("swift_extensions").and_then(Value::as_array_mut) {
@@ -230,6 +231,9 @@ impl OwnedIds<'_> {
     fn raw_call<R: Rec>(&self, rc: &mut R) {
         let sf = rs(rc, "source_file").to_string();
         self.rewrite_record(rc, "caller_nid", &sf);
+        if !rs(rc, "evidence_owner").is_empty() {
+            self.rewrite_record(rc, "evidence_owner", &sf);
+        }
     }
     /// The remap over the corpus lists and the per-file results; the raw
     /// calls are rewritten where they sit, in the per-file results.

@@ -110,6 +110,162 @@ pub fn match_cited_file(
     let first = matches.next()?;
     matches.next().is_none().then(|| first.clone())
 }
+/// `_CAMEL_CASE_RE`, `_is_prose_like_label`: a bare label with no `_` and no
+/// lowercase-then-uppercase pair reads as prose (`token`, `raw`), so a bare
+/// free-function mention of it needs evidence (Graphify 0.9.105, #4804).
+pub fn is_prose_like_label(label: &str) -> bool {
+    let chars: Vec<char> = label.chars().collect();
+    !label.contains('_')
+        && !chars
+            .windows(2)
+            .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+}
+/// `_PASCAL_EXPORT_SUFFIXES`: languages that export PascalCase names.
+const PASCAL_EXPORT_SUFFIXES: &[&str] = &[
+    ".go", ".cs", ".vb", ".swift", ".scala", ".pas", ".dpr", ".lpr", ".ps1", ".psm1",
+];
+fn is_pascal_case_export_language(source_file: &str) -> bool {
+    PASCAL_EXPORT_SUFFIXES.contains(&splitext_suffix(&posix(source_file)).to_lowercase().as_str())
+}
+/// `os.path.splitext(path)[1]`: the last dot of the last segment, unless the
+/// segment is only leading dots before it.
+fn splitext_suffix(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rfind('.')
+        .filter(|&at| name[..at].chars().any(|c| c != '.'))
+        .map_or("", |at| &name[at..])
+}
+/// `os.path.isabs` for the POSIX spellings the corpus holds, and a native
+/// absolute path.
+fn is_abs(path: &str) -> bool {
+    path.starts_with('/') || std::path::Path::new(path).is_absolute()
+}
+/// `os.path.dirname` of a POSIX path.
+fn dirname(path: &str) -> &str {
+    let head = path.rfind('/').map_or("", |i| &path[..i + 1]);
+    if head.chars().all(|c| c == '/') {
+        head
+    } else {
+        head.trim_end_matches('/')
+    }
+}
+/// `os.path.normpath(os.path.join(dir, cited))`, POSIX.
+fn join_norm(dir: &str, cited: &str) -> String {
+    let joined = if cited.starts_with('/') || dir.is_empty() {
+        cited.to_owned()
+    } else {
+        format!("{dir}{}{cited}", if dir.ends_with('/') { "" } else { "/" })
+    };
+    posix(&normpath(&joined))
+}
+/// `os.path.relpath(path, start)` over POSIX strings: both made absolute
+/// against the working directory; `None` when no relative form exists (a
+/// Windows path on another drive).
+fn relpath(path: &str, start: &str) -> Option<String> {
+    let absolute = |p: &str| -> String {
+        if is_abs(p) {
+            posix(&normpath(p))
+        } else {
+            let cwd = posix(&crate::fsutil::path_string(
+                &std::env::current_dir().unwrap_or_default(),
+            ));
+            join_norm(&cwd, p)
+        }
+    };
+    let (a, b) = (absolute(path), absolute(start));
+    let drive = |p: &str| p.split('/').next().unwrap_or("").to_lowercase();
+    if drive(&a) != drive(&b) {
+        return None;
+    }
+    let parts = |p: &str| -> Vec<String> {
+        p.split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let (a, b) = (parts(&a), parts(&b));
+    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let mut out = vec!["..".to_string(); b.len() - common];
+    out.extend(a[common..].iter().cloned());
+    Some(if out.is_empty() {
+        ".".into()
+    } else {
+        out.join("/")
+    })
+}
+/// The scan root as a POSIX string: the one given, else the active one.
+fn root_string(scan_root: Option<&std::path::Path>) -> Option<String> {
+    scan_root
+        .map(std::path::Path::to_path_buf)
+        .or_else(crate::extractors::markdown::active_scan_root)
+        .map(|root| posix(&crate::fsutil::path_string(&root)))
+}
+/// The corpus files a joined path names when the citing document is absolute
+/// and the corpus relative: a unique corpus path the joined path ends with,
+/// inside the document's own directory tree.
+fn mixed_form_suffix(joined: &str, doc_file: &str, source_files: &HashSet<String>) -> Option<String> {
+    let doc = posix(doc_file);
+    let mut matches = source_files.iter().filter(|sf| {
+        joined == sf.as_str()
+            || (joined.ends_with(&format!("/{sf}")) && {
+                let prefix = &joined[..joined.len() - sf.len()];
+                prefix.ends_with('/') && doc.starts_with(prefix)
+            })
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then(|| first.clone())
+}
+/// `_match_cited_file_any_form`: [`match_cited_file`], and when a partial
+/// rebuild mixes path forms (an absolute citing document against a relative
+/// corpus) a suffix match anchored to the scan root (Graphify 0.9.105, #4804).
+pub fn match_cited_file_any_form(
+    cited: &str,
+    doc_file: &str,
+    source_files: &HashSet<String>,
+    form_mismatch: bool,
+    scan_root: Option<&std::path::Path>,
+) -> Option<String> {
+    let matched = match_cited_file(cited, doc_file, source_files);
+    if matched.is_some() || !form_mismatch {
+        return matched;
+    }
+    let joined = join_norm(dirname(&posix(doc_file)), &posix(cited));
+    if let Some(root) = root_string(scan_root) {
+        let rel = posix(&relpath(&joined, &root)?);
+        if rel.starts_with("..") || is_abs(&rel) {
+            return None;
+        }
+        let mut matches = source_files
+            .iter()
+            .filter(|sf| rel == **sf || rel.ends_with(&format!("/{sf}")));
+        let first = matches.next()?;
+        return matches.next().is_none().then(|| first.clone());
+    }
+    mixed_form_suffix(&joined, doc_file, source_files)
+}
+/// `_match_file_link`: an authored link to a source file resolves strictly
+/// against its target.
+pub fn match_file_link(
+    cited: &str,
+    doc_file: &str,
+    source_files: &HashSet<String>,
+    form_mismatch: bool,
+    scan_root: Option<&std::path::Path>,
+) -> Option<String> {
+    let relative = join_norm(dirname(&posix(doc_file)), &posix(cited));
+    if source_files.contains(&relative) {
+        return Some(relative);
+    }
+    if !form_mismatch {
+        return None;
+    }
+    if let Some(root) = root_string(scan_root) {
+        let rel = posix(&relpath(&relative, &root)?);
+        return (!rel.starts_with("..") && !is_abs(&rel) && source_files.contains(&rel))
+            .then_some(rel);
+    }
+    mixed_form_suffix(&relative, doc_file, source_files)
+}
 pub fn evidence(
     node_id: &str,
     nodes_by_id: &HashMap<String, &Value>,
@@ -196,7 +352,9 @@ pub fn resolve_markdown_mentions(
     resolve_markdown_mentions_any(per_file, all_nodes, all_edges);
 }
 /// `_add`: the `references` edge of a resolved mention, unless the graph has
-/// it already; either way the document's citation of `target` is recorded.
+/// it already; either way the citing section's citation of `target` is
+/// recorded (Graphify 0.9.105, #4804: keyed by the heading or page, no
+/// longer by the document).
 fn add_mention<R: Rec, E: Rec>(
     call: &R,
     target: Option<String>,
@@ -209,13 +367,15 @@ fn add_mention<R: Rec, E: Rec>(
     let Some(target) = target.filter(|target| *target != caller) else {
         return;
     };
-    let document = posix(&rtext(call, "source_file"));
     if existing.insert((caller.clone(), target.clone())) {
-        added.push(edge_record(json!({"source":caller,"target":target,"relation":"references",
-            "context":call.rec_get("context").unwrap_or(&json!("")),"confidence":confidence,"confidence_score":score,
-            "source_file":call.rec_get("source_file").unwrap_or(&json!("")),"source_location":call.rec_get("source_location"),"weight":1.0})));
+        added.push(reference(call, &caller, &target, confidence, score));
     }
-    cited.entry(document).or_default().insert(target);
+    cited.entry(caller).or_default().insert(target);
+}
+fn reference<R: Rec, E: Rec>(call: &R, caller: &str, target: &str, confidence: &str, score: f64) -> E {
+    edge_record(json!({"source":caller,"target":target,"relation":"references",
+        "context":call.rec_get("context").unwrap_or(&json!("")),"confidence":confidence,"confidence_score":score,
+        "source_file":call.rec_get("source_file").unwrap_or(&json!("")),"source_location":call.rec_get("source_location"),"weight":1.0}))
 }
 /// [`resolve_markdown_mentions`] over the per-file results and the edges in
 /// either form.
@@ -346,11 +506,87 @@ pub fn resolve_markdown_mentions_any<P: PerFile, E: Rec>(
             0.95,
         )
     };
-    // Targets each document already cites: owner evidence for a bare method
-    // mention in the same document (Graphify 0.9.94, #4609).
+    // `_section_chain`: a heading or page plus every heading enclosing it. A
+    // citation under a heading licenses bare mentions in that section and the
+    // sections nested in it, never a sibling (Graphify 0.9.105, #4804).
+    let section_chain = |caller: &str| -> HashSet<String> {
+        let mut chain = HashSet::from([caller.to_owned()]);
+        let mut frontier = vec![caller.to_owned()];
+        while let Some(id) = frontier.pop() {
+            for parent in parents.get(&id).into_iter().flatten() {
+                if chain.insert(parent.clone()) {
+                    frontier.push(parent.clone());
+                }
+            }
+        }
+        chain
+    };
+    // Targets each heading or page already cites: section-scoped evidence
+    // for passes 2b and 2c.
     let mut cited: HashMap<String, HashSet<String>> = HashMap::new();
     // New edges are appended after the pass; the loop reads none of them.
     let mut added: Vec<E> = vec![];
+    // Files cited by file spans, path-qualified mentions or links (#4804).
+    let code_file_nodes: HashMap<String, String> = all_nodes
+        .iter()
+        .filter(|node| {
+            truthy(&node["id"])
+                && node["file_type"].as_str() == Some("code")
+                && truthy(&node["source_file"])
+                && is_file_node(node)
+        })
+        .map(|node| (posix(&text(node, "source_file")), text(node, "id")))
+        .collect();
+    let citable: HashSet<String> = code_file_nodes.keys().cloned().collect();
+    // A partial rebuild may mix an absolute document with a relative corpus.
+    let corpus_relative = citable.iter().any(|file| !is_abs(file));
+    let root = crate::extractors::markdown::active_scan_root();
+    let match_file = |call: &P::R, strict: bool| -> Option<String> {
+        let document = posix(&rtext(call, "source_file"));
+        let mismatch = is_abs(&document) && corpus_relative;
+        let cited = rtext(call, "path");
+        if strict {
+            match_file_link(&cited, &document, &citable, mismatch, root.as_deref())
+        } else {
+            match_cited_file_any_form(&cited, &document, &citable, mismatch, root.as_deref())
+        }
+    };
+    let mut cited_files: HashMap<String, HashSet<String>> = HashMap::new();
+    for call in &mentions {
+        if !truthy(at(*call, "path")) {
+            continue;
+        }
+        let caller = match call.rec_get("evidence_owner").filter(|owner| truthy(owner)) {
+            Some(owner) => python_compat::string(owner),
+            None => rtext(*call, "caller_nid"),
+        };
+        if caller.is_empty() {
+            continue;
+        }
+        let strict = truthy(at(*call, "file_link")) && !truthy(at(*call, "wikilink"));
+        if let Some(file) = match_file(*call, strict) {
+            cited_files.entry(caller).or_default().insert(file);
+        }
+    }
+    // A link to a scanned source file is a page --references--> file edge.
+    for call in &mentions {
+        if !truthy(at(*call, "file_link")) {
+            continue;
+        }
+        let caller = rtext(*call, "caller_nid");
+        if caller.is_empty() || !nodes_by_id.contains_key(&caller) || !truthy(at(*call, "path")) {
+            continue;
+        }
+        let Some(target) = match_file(*call, !truthy(at(*call, "wikilink")))
+            .and_then(|file| code_file_nodes.get(&file).cloned())
+        else {
+            continue;
+        };
+        if target == caller || !existing.insert((caller.clone(), target.clone())) {
+            continue;
+        }
+        added.push(reference(*call, &caller, &target, "EXTRACTED", 1.0));
+    }
     // Pass 1: explicit evidence resolves on its own (a cited path, a dotted
     // qualifier chain, or a trailing `()`). Pass 2 takes the bare,
     // parenthesis-less, single-name mentions, where the word alone (`redis`,
@@ -390,34 +626,94 @@ pub fn resolve_markdown_mentions_any<P: PerFile, E: Rec>(
             bare.push((call, names));
         }
     }
-    // Pass 2a: bare mentions that name no method (a class or free function is
-    // specific enough), so the classes a method mention needs are on record.
+    // Pass 2a: a class, or a free function with a distinct name (snake_case,
+    // camelCase, PascalCase in a PascalCase-export language), is specific
+    // enough; methods and prose-like functions wait for evidence.
     let mut methods = vec![];
+    let mut functions = vec![];
     for (call, names) in bare {
         let (target, confidence, score) = resolve(call, &names);
-        match target.as_deref().and_then(method_owner) {
-            Some(owner) => methods.push((call, target, owner, confidence, score)),
-            None => add_mention(
+        let Some(target) = target else {
+            continue;
+        };
+        let node = nodes_by_id.get(&target).copied();
+        if node.is_some_and(|n| truthy(&n["_callable_class"])) {
+            add_mention(
                 call,
-                target,
+                Some(target),
                 (confidence, score),
                 &mut existing,
                 &mut added,
                 &mut cited,
-            ),
+            );
+        } else if let Some(owner) = method_owner(&target) {
+            methods.push((call, target, owner, confidence, score));
+        } else {
+            let (label, file) = node.map_or_else(Default::default, |n| {
+                (symbol_label(n), text(n, "source_file"))
+            });
+            let prose_like = if label.chars().next().is_some_and(char::is_uppercase) {
+                !is_pascal_case_export_language(&file)
+            } else {
+                is_prose_like_label(&label)
+            };
+            if prose_like {
+                functions.push((call, target, confidence, score));
+            } else {
+                add_mention(
+                    call,
+                    Some(target),
+                    (confidence, score),
+                    &mut existing,
+                    &mut added,
+                    &mut cited,
+                );
+            }
         }
     }
-    // Pass 2b: a bare method name is evidence only when the same document
-    // already cites the class that owns it.
+    // Pass 2b: a bare method name is evidence only when its section, or a
+    // section enclosing it, already cites the class that owns it (#4609).
     for (call, target, owner, confidence, score) in methods {
-        let document = posix(&rtext(call, "source_file"));
-        if cited
-            .get(&document)
-            .is_some_and(|targets| targets.contains(&owner))
+        let chain = section_chain(&rtext(call, "caller_nid"));
+        if chain
+            .iter()
+            .any(|c| cited.get(c).is_some_and(|targets| targets.contains(&owner)))
         {
             add_mention(
                 call,
-                target,
+                Some(target),
+                (confidence, score),
+                &mut existing,
+                &mut added,
+                &mut cited,
+            );
+        }
+    }
+    // Pass 2c: a bare prose-like free function name needs its defining file,
+    // or a symbol from it, cited in the section chain (#4804).
+    for (call, target, confidence, score) in functions {
+        let target_file = nodes_by_id
+            .get(&target)
+            .map(|n| posix(n["source_file"].as_str().unwrap_or("")))
+            .unwrap_or_default();
+        if target_file.is_empty() {
+            continue;
+        }
+        let chain = section_chain(&rtext(call, "caller_nid"));
+        let file_cited = chain
+            .iter()
+            .any(|c| cited_files.get(c).is_some_and(|files| files.contains(&target_file)));
+        let symbol_cited = || {
+            chain.iter().flat_map(|c| cited.get(c).into_iter().flatten()).any(|t| {
+                nodes_by_id
+                    .get(t)
+                    .is_some_and(|n| posix(n["source_file"].as_str().unwrap_or("")) == target_file)
+            })
+        };
+        if file_cited || symbol_cited() {
+            add_mention(
+                call,
+                Some(target),
                 (confidence, score),
                 &mut existing,
                 &mut added,

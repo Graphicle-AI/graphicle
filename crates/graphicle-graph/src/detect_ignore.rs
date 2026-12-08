@@ -1897,7 +1897,7 @@ mod tests {
     }
 
     /// A `.git` file whose `gitdir:` or `commondir` names a UNC path is
-    /// never followed, and git is not run beside it (Graphify 0.9.115,
+    /// never followed, and git is not run beside it (Graphify 0.9.105,
     /// GHSA-g6c9-j4vm-mwq4). On Unix `//x` is the local path `/x`, so a real
     /// folder reached that way shows the check comes before any look.
     #[test]
