@@ -806,6 +806,15 @@ pub fn js_local_bound_names(n: Node<'_>, source: &[u8]) -> BTreeSet<String> {
     bound
 }
 pub fn js_direct_lexical_names(n: Node<'_>, source: &[u8]) -> BTreeSet<String> {
+    js_direct_lexical_names_with(n, source, true)
+}
+/// `_js_direct_lexical_names(..., ignore_require=...)`: a property-alias
+/// lookup counts `const m = require(...)` as a binding too (0.9.122).
+pub fn js_direct_lexical_names_with(
+    n: Node<'_>,
+    source: &[u8],
+    ignore_require: bool,
+) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for child in children(n)
         .into_iter()
@@ -817,7 +826,8 @@ pub fn js_direct_lexical_names(n: Node<'_>, source: &[u8]) -> BTreeSet<String> {
         {
             // A whole-module `const m = require('./m')` is the import itself,
             // not a rebinding of it (Graphify 0.9.106, #5114).
-            if declarator
+            if ignore_require
+                && declarator
                 .child_by_field_name("value")
                 .filter(|v| v.kind_name() == "call_expression")
                 .and_then(|v| v.child_by_field_name("function"))
@@ -837,30 +847,56 @@ pub fn js_direct_lexical_names(n: Node<'_>, source: &[u8]) -> BTreeSet<String> {
 /// inner function traced on its own still sees an outer rebinding. The
 /// names each scope binds are kept by node, as upstream's
 /// `bindings_by_scope`.
+///
+/// `_js_receiver_binding_scope` (Graphify 0.9.122, a6f205d2): the nearest
+/// scope binding the name. The property-alias variant (`property_alias`)
+/// stops at a `switch_body` (its case labels share one scope this index
+/// does not model) and counts `require` bindings.
 #[derive(Default)]
-pub struct JsReceiverBindings(BTreeMap<usize, BTreeSet<String>>);
+pub struct JsReceiverBindings {
+    bound: BTreeMap<usize, BTreeSet<String>>,
+    pub property_alias: bool,
+}
 
 impl JsReceiverBindings {
+    pub fn for_property_alias() -> Self {
+        Self {
+            bound: BTreeMap::new(),
+            property_alias: true,
+        }
+    }
     pub fn shadowed(&mut self, n: Node<'_>, name: Option<&str>, source: &[u8]) -> bool {
         let Some(name) = name.filter(|name| !name.is_empty()) else {
             return false;
         };
+        self.binding_scope(n, name, source).is_some()
+    }
+    pub fn binding_scope<'t>(
+        &mut self,
+        n: Node<'t>,
+        name: &str,
+        source: &[u8],
+    ) -> Option<Node<'t>> {
         let mut scope = n.parent();
         while let Some(s) = scope {
+            if self.property_alias && s.kind_name() == "switch_body" {
+                return Some(s);
+            }
+            let ignore_require = !self.property_alias;
             let bound = self
-                .0
+                .bound
                 .entry(s.id())
-                .or_insert_with(|| js_scope_bindings(s, source));
+                .or_insert_with(|| js_scope_bindings(s, source, ignore_require));
             if bound.contains(name) {
-                return true;
+                return Some(s);
             }
             scope = s.parent();
         }
-        false
+        None
     }
 }
 
-fn js_scope_bindings(scope: Node<'_>, source: &[u8]) -> BTreeSet<String> {
+fn js_scope_bindings(scope: Node<'_>, source: &[u8], ignore_require: bool) -> BTreeSet<String> {
     let kind = scope.kind_name();
     let mut bound = BTreeSet::new();
     if set("_JS_SCOPE_BOUNDARY").contains(kind) {
@@ -872,7 +908,7 @@ fn js_scope_bindings(scope: Node<'_>, source: &[u8]) -> BTreeSet<String> {
         }
     }
     if matches!(kind, "program" | "statement_block" | "for_statement") {
-        bound.extend(js_direct_lexical_names(scope, source));
+        bound.extend(js_direct_lexical_names_with(scope, source, ignore_require));
         for child in named(scope) {
             if matches!(
                 child.kind_name(),
@@ -3071,7 +3107,11 @@ impl PythonLambdaShadow {
 /// direct alias (`type A = { ... }`) or an unqualified `Readonly<{ ... }>`
 /// alias.
 pub fn ts_alias_object_type<'t>(node: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
-    let value = node.child_by_field_name("value")?;
+    ts_object_literal_type(node.child_by_field_name("value")?, source)
+}
+/// `_ts_object_literal_type` (Graphify 0.9.122): a direct object literal
+/// type, or one wrapped in an unqualified `Readonly<...>`.
+pub fn ts_object_literal_type<'t>(value: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
     if value.kind_name() != "generic_type" {
         return (value.kind_name() == "object_type").then_some(value);
     }
@@ -3243,4 +3283,183 @@ pub fn ts_has_readonly_binding(
         scope = s.parent();
     }
     false
+}
+
+/// `_ts_receiver_type_binding` (Graphify 0.9.122, a6f205d2, #5529): the
+/// closest same-file declaration (a type parameter list, a class-like
+/// declaration) or unaliased named import of type `name`; the scope itself
+/// when several bind it there.
+pub fn ts_receiver_type_binding<'t>(
+    node: Node<'t>,
+    name: &str,
+    source: &[u8],
+    class_types: &dyn Fn(&str) -> bool,
+) -> Option<Node<'t>> {
+    let mut scope = node.parent();
+    while let Some(s) = scope {
+        if let Some(params) = s.child_by_field_name("type_parameters")
+            && named(params).into_iter().any(|c| {
+                c.kind_name() == "type_parameter"
+                    && c.child_by_field_name("name")
+                        .is_some_and(|i| read_text(i, source) == name)
+            })
+        {
+            return Some(params);
+        }
+        if TS_LEXICAL_SCOPES.contains(&s.kind_name()) {
+            let mut declarations = vec![];
+            for child in named(s) {
+                let mut child = Some(child);
+                if let Some(c) = child.filter(|c| c.kind_name() == "export_statement") {
+                    child = c.child_by_field_name("declaration");
+                }
+                if let Some(c) = child.filter(|c| c.kind_name() == "ambient_declaration") {
+                    child = named(c).into_iter().next();
+                }
+                let Some(child) = child else { continue };
+                if class_types(child.kind_name())
+                    && child
+                        .child_by_field_name("name")
+                        .is_some_and(|i| read_text(i, source) == name)
+                {
+                    declarations.push(child);
+                }
+                if child.kind_name() == "import_statement" {
+                    let mut stack = vec![child];
+                    let mut found = vec![];
+                    while let Some(n) = stack.pop() {
+                        if n.kind_name() == "import_specifier"
+                            && n.child_by_field_name("alias").is_none()
+                            && n.child_by_field_name("name")
+                                .is_some_and(|i| read_text(i, source) == name)
+                        {
+                            found.push(n);
+                        }
+                        let mut kids = children(n);
+                        kids.reverse();
+                        stack.extend(kids);
+                    }
+                    declarations.extend(found);
+                }
+            }
+            if !declarations.is_empty() {
+                return Some(if declarations.len() == 1 {
+                    declarations[0]
+                } else {
+                    s
+                });
+            }
+        }
+        scope = s.parent();
+    }
+    None
+}
+
+/// `_ts_property_receiver_type` (Graphify 0.9.122, a6f205d2, #5529): read
+/// `const alias = parameter.property` in `block`, where the parameter is
+/// annotated with an object type (inline or a same-file non-generic alias)
+/// whose one member `property` is a non-optional property typed by a plain
+/// type name declared at the top of this file or imported by name. Returns
+/// `(end byte of the alias declarator, type name, imported)`.
+pub fn ts_property_receiver_type(
+    block: Node<'_>,
+    name: &str,
+    source: &[u8],
+    bindings: &mut JsReceiverBindings,
+    // Whether an object literal found is usable (not under a shadowed
+    // `Readonly`).
+    object_literal_type: &dyn Fn(Node<'_>) -> bool,
+    class_types: &dyn Fn(&str) -> bool,
+) -> Option<(usize, String, bool)> {
+    let mut alias = None;
+    for declaration in named(block) {
+        if declaration.kind_name() != "lexical_declaration"
+            || !children(declaration).iter().any(|c| c.kind_name() == "const")
+        {
+            continue;
+        }
+        alias = named(declaration).into_iter().find(|c| {
+            c.kind_name() == "variable_declarator"
+                && c.child_by_field_name("name")
+                    .is_some_and(|t| t.kind_name() == "identifier" && read_text(t, source) == name)
+        });
+        if alias.is_some() {
+            break;
+        }
+    }
+    let alias = alias?;
+    let value = alias.child_by_field_name("value")?;
+    if alias.child_by_field_name("type").is_some()
+        || value.kind_name() != "member_expression"
+        || value.child_by_field_name("optional_chain").is_some()
+    {
+        return None;
+    }
+    let base = value
+        .child_by_field_name("object")
+        .filter(|b| b.kind_name() == "identifier")?;
+    let prop = value
+        .child_by_field_name("property")
+        .filter(|p| p.kind_name() == "property_identifier")?;
+    let base_name = read_text(base, source);
+    let function = bindings
+        .binding_scope(base, &base_name, source)
+        .filter(|f| TS_FUNCTION_NODES.contains(&f.kind_name()))?;
+    let params = function.child_by_field_name("parameters")?;
+    let param = named(params).into_iter().find(|item| {
+        item.kind_name() == "required_parameter"
+            && item
+                .child_by_field_name("pattern")
+                .is_some_and(|p| p.kind_name() == "identifier" && read_text(p, source) == base_name)
+    })?;
+    let annotation = param.child_by_field_name("type")?;
+    let mut shape = named(annotation).into_iter().find(|c| !c.is_extra());
+    if let Some(sh) = shape.filter(|s| s.kind_name() == "type_identifier") {
+        let binding = ts_receiver_type_binding(sh, &read_text(sh, source), source, class_types)
+            .filter(|b| {
+                b.kind_name() == "type_alias_declaration"
+                    && b.child_by_field_name("type_parameters").is_none()
+            })?;
+        shape = binding.child_by_field_name("value");
+    }
+    let body = ts_object_literal_type(shape?, source).filter(|b| object_literal_type(*b))?;
+    let prop_name = read_text(prop, source);
+    let members = named(body)
+        .into_iter()
+        .filter(|item| {
+            item.child_by_field_name("name")
+                .is_some_and(|m| read_text(m, source) == prop_name)
+        })
+        .collect::<Vec<_>>();
+    let [member] = members.as_slice() else {
+        return None;
+    };
+    if member.kind_name() != "property_signature" {
+        return None;
+    }
+    let annotation = member.child_by_field_name("type")?;
+    if children(*member).iter().any(|c| c.kind_name() == "?") {
+        return None;
+    }
+    let declared = named(annotation)
+        .into_iter()
+        .filter(|c| !c.is_extra())
+        .collect::<Vec<_>>();
+    let [declared] = declared.as_slice() else {
+        return None;
+    };
+    if declared.kind_name() != "type_identifier" {
+        return None;
+    }
+    let type_name = read_text(*declared, source);
+    let binding = ts_receiver_type_binding(*declared, &type_name, source, class_types)?;
+    if binding.kind_name() == "import_specifier" {
+        return Some((alias.end_byte(), type_name, true));
+    }
+    if class_types(binding.kind_name())
+        && ts_enclosing_scope(binding).is_some_and(|s| s.kind_name() == "program")
+    {
+        return Some((alias.end_byte(), type_name, false));
+    }
+    None
 }

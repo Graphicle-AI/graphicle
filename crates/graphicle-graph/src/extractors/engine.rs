@@ -116,6 +116,15 @@ pub(crate) struct Engine<'a, 't> {
     /// JS/TS: the names each lexical scope binds, asked again by every
     /// member call inside it (`_js_receiver_shadowed`, Graphify 0.9.102).
     pub js_receiver_bindings: super::engine_scope::JsReceiverBindings,
+    /// TypeScript typed property aliases (`const r = port.reader;
+    /// r.read()`, Graphify 0.9.122, #5529): the property-alias scope index,
+    /// and per `(block, name)` the alias's end byte, type and whether the
+    /// type is imported.
+    pub ts_property_receiver_bindings: super::engine_scope::JsReceiverBindings,
+    pub ts_property_receiver_types: BTreeMap<(usize, String), Option<(usize, String, bool)>>,
+    /// JS/TS: names an import binds to a module outside the corpus
+    /// (`_js_external_import_names`), computed on first use.
+    pub js_external_imports: Option<BTreeSet<String>>,
     /// Classes in the order their member field table was first opened, the
     /// order `member_field_tables` lists them (upstream dict order).
     pub field_order: Vec<String>,
@@ -216,6 +225,76 @@ impl<'a, 't> Engine<'a, 't> {
     }
     pub fn js(&self) -> bool {
         self.is("javascript") || self.is("typescript")
+    }
+    /// TypeScript: the `[type, imported]` a receiver identifier holds when
+    /// it is a `const alias = parameter.property` of a typed parameter
+    /// (Graphify 0.9.122, a6f205d2, #5529). Both scope indexes must find a
+    /// statement block binding it; the use must follow the alias, and the
+    /// type must not be an import from outside the corpus.
+    pub fn ts_property_receiver_at(&mut self, ident: Node<'t>, name: &str) -> Option<(String, bool)> {
+        let block = self.js_receiver_bindings.binding_scope(ident, name, self.source)?;
+        if block.kind_name() != "statement_block" {
+            return None;
+        }
+        let block = self
+            .ts_property_receiver_bindings
+            .binding_scope(ident, name, self.source)?;
+        if block.kind_name() != "statement_block" {
+            return None;
+        }
+        let key = (block.id(), name.to_string());
+        if !self.ts_property_receiver_types.contains_key(&key) {
+            let mut root = ident;
+            while let Some(p) = root.parent() {
+                root = p;
+            }
+            let declaration_file = [".d.ts", ".d.mts", ".d.cts"]
+                .iter()
+                .any(|s| self.path.ends_with(s));
+            if self.ts_readonly_bindings.is_none() {
+                self.ts_readonly_bindings = Some(super::engine_scope::ts_readonly_binding_scopes(
+                    root,
+                    self.source,
+                    &self.config.class_types,
+                    declaration_file,
+                ));
+            }
+            let source = self.source;
+            let readonly = self.ts_readonly_bindings.as_ref().unwrap();
+            let class_types = &self.config.class_types;
+            let hit = super::engine_scope::ts_property_receiver_type(
+                block,
+                name,
+                source,
+                &mut self.ts_property_receiver_bindings,
+                &|body| {
+                    !(body.parent().is_some_and(|p| p.kind() == "type_arguments")
+                        && super::engine_scope::ts_has_readonly_binding(
+                            body,
+                            source,
+                            declaration_file,
+                            readonly,
+                        ))
+                },
+                &|kind| class_types.contains(kind),
+            );
+            self.ts_property_receiver_types.insert(key.clone(), hit);
+        }
+        let (end, type_name, imported) = self.ts_property_receiver_types[&key].clone()?;
+        if ident.start_byte() < end {
+            return None;
+        }
+        if self.js_external_imports.is_none() {
+            let mut root = ident;
+            while let Some(p) = root.parent() {
+                root = p;
+            }
+            self.js_external_imports = Some(js_external_import_names(root, self.source, &self.path));
+        }
+        if self.js_external_imports.as_ref().unwrap().contains(&type_name) {
+            return None;
+        }
+        Some((type_name, imported))
     }
     /// Languages whose `self`/`this` member calls bind through
     /// [`Engine::self_call_target`] (0.9.75 `_SELF_CALL_LANGUAGES`; PHP since
@@ -1130,6 +1209,18 @@ impl<'a, 't> Engine<'a, 't> {
     /// id and every other colliding name is salted. Getter/setter pairs and
     /// overloads share one name, so they are no collision.
     pub fn js_member_nid(&mut self, class: &str, member: Node<'t>, name: &str) -> String {
+        self.js_member_nid_with(class, member, name, false)
+    }
+    /// `_js_member_nid(..., include_function_properties=...)`: object type
+    /// aliases also count function-typed properties as members (Graphify
+    /// 0.9.122, 859f56ea, #5525).
+    pub fn js_member_nid_with(
+        &mut self,
+        class: &str,
+        member: Node<'t>,
+        name: &str,
+        include_function_properties: bool,
+    ) -> String {
         let plain = make_id([class, name]);
         let Some(body) = member.parent() else {
             return plain;
@@ -1140,6 +1231,9 @@ impl<'a, 't> Engine<'a, 't> {
             for c in children(body) {
                 let name_node = match c.kind_name() {
                     "method_definition" | "method_signature" | "abstract_method_signature" => {
+                        c.child_by_field_name("name")
+                    }
+                    _ if include_function_properties && ts_function_property(c) => {
                         c.child_by_field_name("name")
                     }
                     "field_definition" | "public_field_definition" => {
@@ -1813,6 +1907,9 @@ pub fn extract_generic_with(
         python_module_instances: BTreeMap::new(),
         js_exported: None,
         js_receiver_bindings: Default::default(),
+        ts_property_receiver_bindings: super::engine_scope::JsReceiverBindings::for_property_alias(),
+        ts_property_receiver_types: BTreeMap::new(),
+        js_external_imports: None,
         field_order: vec![],
         java_static_fields: vec![],
         kotlin_tables: None,
@@ -1998,4 +2095,83 @@ pub fn dispatch(r: &Value) -> crate::Result<Value> {
     // from an earlier run's `paths` (Graphify 0.9.87 language-override tests).
     super::resolution_js::clear();
     Ok(extract_generic(path, &c, source))
+}
+
+/// `_ts_function_property` (Graphify 0.9.122, 859f56ea, #5525): a
+/// `property_signature` whose type is a function type, through type
+/// annotations and parentheses.
+pub fn ts_function_property(member: Node<'_>) -> bool {
+    if member.kind() != "property_signature" {
+        return false;
+    }
+    let mut annotation = member.child_by_field_name("type");
+    while let Some(a) = annotation
+        && matches!(a.kind(), "type_annotation" | "parenthesized_type")
+    {
+        let mut cursor = a.walk();
+        annotation = a.named_children(&mut cursor).find(|c| !c.is_extra());
+    }
+    annotation.is_some_and(|a| a.kind() == "function_type")
+}
+
+/// `_js_external_import_names`: names an `import` binds to a module the
+/// corpus cannot hold (unresolved, or resolved under `node_modules`).
+pub fn js_external_import_names(root: Node<'_>, source: &[u8], path: &str) -> BTreeSet<String> {
+    fn clause_names(clause: Node<'_>, source: &[u8], bound: &mut BTreeSet<String>) {
+        let mut cursor = clause.walk();
+        for c in clause.children(&mut cursor) {
+            match c.kind() {
+                "identifier" => {
+                    bound.insert(read_text(c, source));
+                }
+                "namespace_import" => {
+                    let mut cursor = c.walk();
+                    for ident in c.children(&mut cursor).filter(|i| i.kind() == "identifier") {
+                        bound.insert(read_text(ident, source));
+                    }
+                }
+                "named_imports" => {
+                    let mut cursor = c.walk();
+                    for spec in c.children(&mut cursor).filter(|s| s.kind() == "import_specifier") {
+                        let mut cursor = spec.walk();
+                        let last = spec
+                            .children(&mut cursor)
+                            .filter(|g| g.kind() == "identifier")
+                            .last();
+                        if let Some(last) = last {
+                            bound.insert(read_text(last, source));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn walk(n: Node<'_>, source: &[u8], path: &str, bound: &mut BTreeSet<String>) {
+        let mut cursor = n.walk();
+        for c in n.children(&mut cursor) {
+            if c.kind() == "import_statement" {
+                if let Some(src) = c.child_by_field_name("source") {
+                    let raw = read_text(src, source);
+                    let raw = raw.trim_matches(|ch| matches!(ch, '"' | '\'' | '`'));
+                    let external = match super::resolution_js::resolve_js_import_target(raw, path) {
+                        None => false,
+                        Some((_, None)) => true,
+                        Some((_, Some(p))) => p.components().any(|c| c.as_os_str() == "node_modules"),
+                    };
+                    if external {
+                        let mut cursor = c.walk();
+                        for clause in c.children(&mut cursor).filter(|k| k.kind() == "import_clause") {
+                            clause_names(clause, source, bound);
+                        }
+                    }
+                }
+                continue;
+            }
+            walk(c, source, path, bound);
+        }
+    }
+    let mut bound = BTreeSet::new();
+    walk(root, source, path, &mut bound);
+    bound
 }

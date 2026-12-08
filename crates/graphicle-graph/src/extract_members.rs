@@ -473,7 +473,13 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
     }
     // Swift runs without any receiver table too: a type-qualified call
     // (`Outer.Builder.make()`) needs none (Graphify 0.9.110, #5185).
-    if lang == "typescript" && tables.is_empty() && ts_fields.is_empty() {
+    // A typed property alias (`const r = port.reader; r.read()`) carries its
+    // own type (Graphify 0.9.122, a6f205d2, #5529).
+    let legacy_receivers = !tables.is_empty() || !ts_fields.is_empty();
+    if lang == "typescript"
+        && !legacy_receivers
+        && !raw_calls_of(per).any(|raw| truthy(at(raw, "_ts_property_receiver")))
+    {
         return None;
     }
     // The nodes as they were on entry, by id (the last of equal ids).
@@ -611,6 +617,8 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
     let mut bases: Index = BTreeMap::new();
     let mut file_of: BTreeMap<&str, &str> = BTreeMap::new();
     let mut imports: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    // Named symbol imports only (`imports`), for property aliases.
+    let mut symbol_imports: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     // TS (0.9.92, #4475): `updateHash` / `_updateHash` are two nodes of one
     // class, so the exact member name is tried first; the folded key stays the
     // fallback unless several members fold to it.
@@ -657,6 +665,15 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                     .entry(rs(e, "source"))
                     .or_default()
                     .insert(rs(e, "target"));
+                if rs(e, "relation") == "imports"
+                    && at(e, "source").is_string()
+                    && at(e, "target").is_string()
+                {
+                    symbol_imports
+                        .entry(rs(e, "source"))
+                        .or_default()
+                        .insert(rs(e, "target"));
+                }
             }
             _ => {}
         }
@@ -863,7 +880,15 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
         if receiver.is_empty() || callee.is_empty() || caller.is_empty() {
             continue;
         }
-        let mut exact = upper(receiver);
+        // `[type name, imported]` of a typed property alias (#5529).
+        let property = (lang == "typescript")
+            .then(|| at(raw, "_ts_property_receiver").as_array())
+            .flatten()
+            .and_then(|p| Some((p.first()?.as_str()?.to_string(), p.get(1)? == true)));
+        if lang == "typescript" && property.is_none() && !legacy_receivers {
+            continue;
+        }
+        let mut exact = upper(receiver) && property.is_none();
         let mut ty = String::new();
         let mut direct = None;
         // TS: the class whose field typed the receiver; the origin gate reads
@@ -874,7 +899,9 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
             (lang == "typescript" && !upper(receiver) && truthy(at(raw, "ts_this_field")))
                 .then(|| class_of_method.get(caller).copied())
                 .flatten();
-        if let Some(owner) = this_owner {
+        if let Some((name, _)) = &property {
+            ty = name.clone();
+        } else if let Some(owner) = this_owner {
             // `this.x` in a method of a known class reads that class's fields,
             // then its bases': never the file's table.
             if let Some((found, class)) =
@@ -971,7 +998,7 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                     // Table-typed only (an uppercase receiver also matches
                     // namespace aliases and npm default imports): park it for
                     // a merged graph (#3152).
-                    if !upper(receiver) && family(file) == Some("jsts") {
+                    if property.is_none() && !upper(receiver) && family(file) == Some("jsts") {
                         parked.push((caller.to_string(), callee.to_string(), ty, raw));
                     }
                     continue;
@@ -980,7 +1007,38 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                 // definitions (#4233): the one the caller's file defines,
                 // imports by name, or imports the module of. Exactly one
                 // visible definition binds; none or several emit nothing.
-                let cf = file_of.get(declaring.as_deref().unwrap_or(caller));
+                let mut cf = file_of.get(declaring.as_deref().unwrap_or(caller));
+                if let Some((name, imported)) = &property {
+                    // Nested functions are contained by their lexical owner;
+                    // imports belong to the outermost file node. The type
+                    // binds by exact label, through a named import or in
+                    // the caller's own file.
+                    let mut walked = BTreeSet::new();
+                    while let Some(f) = cf
+                        && walked.insert(*f)
+                        && let Some(up) = file_of.get(*f)
+                    {
+                        cf = Some(up);
+                    }
+                    let Some(cf) = cf else { continue };
+                    let visible = defs
+                        .get(&key(&ty, lang))
+                        .into_iter()
+                        .flatten()
+                        .filter(|nid| {
+                            snapshot.get(**nid).is_some_and(|n| s(n, "label") == name.as_str())
+                                && if *imported {
+                                    symbol_imports.get(*cf).is_some_and(|i| i.contains(**nid))
+                                } else {
+                                    file_of.get(**nid) == Some(cf)
+                                }
+                        })
+                        .collect::<Vec<_>>();
+                    if visible.len() != 1 {
+                        continue;
+                    }
+                    direct = Some(*visible[0]);
+                }
                 let imported = cf.and_then(|f| imports.get(f));
                 let visible = defs
                     .get(&key(&ty, lang))
@@ -994,10 +1052,12 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                             })
                     })
                     .collect::<Vec<_>>();
-                if visible.len() != 1 {
-                    continue;
+                if property.is_none() {
+                    if visible.len() != 1 {
+                        continue;
+                    }
+                    direct = Some(*visible[0]);
                 }
-                direct = Some(*visible[0]);
             } else if let Some(found) = &swift_found {
                 direct = (found.len() == 1).then(|| found[0]);
             } else {
@@ -1057,7 +1117,10 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
             if let Some(found) = method_exact.get(&(owner, callee.to_string())) {
                 target = Some(*found);
                 exact_name = true;
-            } else if method_key_ambiguous.contains(&(owner, key(callee, lang))) {
+            } else if property.is_some()
+                || method_key_ambiguous.contains(&(owner, key(callee, lang)))
+            {
+                // A property alias binds the exact member only.
                 target = None;
             }
         }
@@ -1065,6 +1128,7 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
         // naming the type is no instance (Graphify 0.9.121, f3382739).
         if lang == "typescript"
             && upper(receiver)
+            && property.is_none()
             && target
                 .and_then(|t| snapshot.get(t))
                 .is_some_and(|m| m["metadata"]["kind"] == "type_alias_method")

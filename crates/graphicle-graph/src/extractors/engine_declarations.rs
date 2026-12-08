@@ -697,9 +697,13 @@ impl<'a, 't> Engine<'a, 't> {
                     return;
                 }
             }
-            // Only direct signatures belong to the alias.
+            // Only direct callable members belong to the alias: method
+            // signatures and function-typed properties (Graphify 0.9.122,
+            // #5525); nested object properties are left alone.
             for member in named(body) {
-                if member.kind_name() != "method_signature" {
+                if member.kind_name() != "method_signature"
+                    && !super::engine::ts_function_property(member)
+                {
                     continue;
                 }
                 let name = member
@@ -709,7 +713,7 @@ impl<'a, 't> Engine<'a, 't> {
                 if crate::ids::normalize_id(&name).is_empty() {
                     continue;
                 }
-                let member_id = self.js_member_nid(&id, member, &name);
+                let member_id = self.js_member_nid_with(&id, member, &name, true);
                 let member_line = member.start_position().row + 1;
                 self.add_node(
                     &member_id,

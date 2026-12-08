@@ -63,6 +63,9 @@ struct Call {
     cpp_binding: Option<CppBinding>,
     /// C++ `x.template m<T>()`: the member is not a plain field name.
     cpp_templated_member: bool,
+    /// TypeScript `const r = port.reader; r.read()`: the alias's declared
+    /// type and whether it is imported (Graphify 0.9.122, #5529).
+    ts_property_receiver: Option<(String, bool)>,
 }
 fn upper(s: &str) -> bool {
     s.chars().next().is_some_and(char::is_uppercase)
@@ -1318,6 +1321,26 @@ impl<'a, 't> Engine<'a, 't> {
             } else {
                 self.call_name(n, receivers)
             };
+            let mut call = call;
+            // TypeScript typed property alias (Graphify 0.9.122, a6f205d2):
+            // read before the `const { x } = this` destructuring, which it
+            // replaces.
+            if self.is("typescript")
+                && n.kind_name() == "call_expression"
+                && call.member
+                && let Some(f) = n.child_by_field_name(&self.config.call_function_field)
+                && self.config.call_accessor_node_types.contains(f.kind_name())
+                && let Some(obj) = f
+                    .child_by_field_name(&self.config.call_accessor_object_field)
+                    .filter(|o| o.kind_name() == "identifier")
+            {
+                let name = self.text(obj);
+                if let Some(hit) = self.ts_property_receiver_at(obj, &name) {
+                    call.receiver = Some(name);
+                    call.this_field = false;
+                    call.ts_property_receiver = Some(hit);
+                }
+            }
             if self.is("c_sharp")
                 && let Some(f) = n.child_by_field_name("function")
             {
@@ -1473,6 +1496,7 @@ impl<'a, 't> Engine<'a, 't> {
                     // receiver rebuilds the caller's owner id exactly.
                     let js_factory_sibling = self.js()
                         && call.member
+                        && call.ts_property_receiver.is_none()
                         && call.receiver.as_deref().is_some_and(|r| {
                             !r.is_empty()
                                 && self.method_owner.get(caller).is_some_and(|owner| {
@@ -1722,6 +1746,9 @@ impl<'a, 't> Engine<'a, 't> {
                                     self.source,
                                 ));
                             raw["_js_construct"] = json!(n.kind_name() == "new_expression");
+                            if let Some((ty, imported)) = &call.ts_property_receiver {
+                                raw["_ts_property_receiver"] = json!([ty, imported]);
+                            }
                         }
                         if self.is("cpp") {
                             raw["lang"] = json!("cpp");
