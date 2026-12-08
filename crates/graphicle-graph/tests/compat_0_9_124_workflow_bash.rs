@@ -310,11 +310,11 @@ fn github_workflow_fail_closed_and_security() {
     };
     assert!(wf_res.get("error").is_none(), "{wf_res}");
     assert!(non_wf_res.get("error").is_none(), "{non_wf_res}");
-    let script_edges = script_edges(&wf_res);
-    assert_eq!(script_edges.len(), 1, "{script_edges:?}");
-    assert_eq!(script_edges[0]["source_location"], "L21");
+    let found = script_edges(&wf_res);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["source_location"], "L21");
     assert_eq!(
-        Path::new(&s(&script_edges[0]["target_file"]))
+        Path::new(&s(&found[0]["target_file"]))
             .canonicalize()
             .unwrap(),
         scripts.join("lint").canonicalize().unwrap()

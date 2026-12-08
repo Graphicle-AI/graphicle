@@ -452,11 +452,7 @@ impl<'tree> Extractor<'tree, '_> {
             }
         }
     }
-    fn site_entry(
-        &self,
-        mut entry: Value,
-        site: &Site,
-    ) -> Value {
+    fn site_entry(&self, mut entry: Value, site: &Site) -> Value {
         if !site.0.is_empty() {
             entry["var_bases"] = Value::Object(site.0.clone());
         }
@@ -554,7 +550,9 @@ impl<'tree> Extractor<'tree, '_> {
                     None => parent(&script_dir),
                 };
                 let suffix = raw[captured.get(0).unwrap().end()..].trim_start_matches('/');
-                if !suffix.is_empty() && !suffix.contains('$') && !suffix.split('/').any(|s| s == "..")
+                if !suffix.is_empty()
+                    && !suffix.contains('$')
+                    && !suffix.split('/').any(|s| s == "..")
                 {
                     let mut found = None;
                     if (tracked.is_some() || !self.unsafe_vars.contains(&variable))

@@ -750,13 +750,19 @@ fn bash_var_source_target(
     resolved_root: &Path,
     ids: &HashMap<PathBuf, String>,
 ) -> Option<String> {
-    let suffix = entry["suffix"].as_str().filter(|s| !s.is_empty() && !s.contains('$'))?;
+    let suffix = entry["suffix"]
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.contains('$'))?;
     let dirname = truthy(&entry["dirname"]);
     if (dirname && suffix.split('/').any(|p| p == "..")) || !bash_probe_allowed(base, None) {
         return None;
     }
     let base_parent = base.parent().unwrap_or(base).to_path_buf();
-    let effective = if dirname { base_parent.clone() } else { base.to_path_buf() };
+    let effective = if dirname {
+        base_parent.clone()
+    } else {
+        base.to_path_buf()
+    };
     let candidate = paths::normpath(&fsutil::path_string(&effective.join(suffix)));
     let ceiling = if dirname { effective } else { base_parent };
     if !crate::extractors::bash::within_tree(&ceiling, Path::new(&candidate)) {

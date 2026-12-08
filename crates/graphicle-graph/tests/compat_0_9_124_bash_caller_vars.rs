@@ -51,14 +51,14 @@ fn relation(result: &Value, relation: &str) -> Vec<Value> {
         .collect()
 }
 
-fn imports(result: &Value) -> BTreeSet<(String, String)> {
+fn imports_of(result: &Value) -> BTreeSet<(String, String)> {
     relation(result, "imports_from")
         .iter()
         .map(|e| (s(&e["source"]), s(&e["target"])))
         .collect()
 }
 
-fn calls(result: &Value) -> BTreeSet<(String, String, String)> {
+fn calls_of(result: &Value) -> BTreeSet<(String, String, String)> {
     relation(result, "calls")
         .iter()
         .map(|e| (s(&e["source"]), s(&e["target"]), s(&e["confidence"])))
@@ -100,11 +100,20 @@ fn caller_defined_var_resolves_sourced_chain_and_calls() {
         &options(&root, root.clone()),
     )
     .unwrap();
-    let imports = imports(&result);
-    let calls = calls(&result);
-    assert!(imports.contains(&pair("bin_tool", "lib_alpha")), "{imports:?}");
-    assert!(imports.contains(&pair("lib_alpha", "lib_beta")), "{imports:?}");
-    assert!(imports.contains(&pair("lib_alpha", "lib_delta")), "{imports:?}");
+    let imports = imports_of(&result);
+    let calls = calls_of(&result);
+    assert!(
+        imports.contains(&pair("bin_tool", "lib_alpha")),
+        "{imports:?}"
+    );
+    assert!(
+        imports.contains(&pair("lib_alpha", "lib_beta")),
+        "{imports:?}"
+    );
+    assert!(
+        imports.contains(&pair("lib_alpha", "lib_delta")),
+        "{imports:?}"
+    );
     assert!(
         calls.contains(&triple("bin_tool__entry", "lib_alpha_alpha", "EXTRACTED")),
         "{calls:?}"
@@ -114,7 +123,11 @@ fn caller_defined_var_resolves_sourced_chain_and_calls() {
         "{calls:?}"
     );
     assert!(
-        calls.contains(&triple("lib_alpha_alpha", "lib_delta_delta_fn", "EXTRACTED")),
+        calls.contains(&triple(
+            "lib_alpha_alpha",
+            "lib_delta_delta_fn",
+            "EXTRACTED"
+        )),
         "{calls:?}"
     );
     assert!(
@@ -163,7 +176,7 @@ fn source_order_snapshot_and_dynamic_overwrite() {
         &options(&root, root.join("c1")),
     )
     .unwrap();
-    let iso_imports = imports(&iso);
+    let iso_imports = imports_of(&iso);
     assert!(
         !iso_imports.contains(&pair("early", "dir_a_item")),
         "{iso_imports:?}"
@@ -185,11 +198,17 @@ fn source_order_snapshot_and_dynamic_overwrite() {
         &options(&root, root.join("c2")),
     )
     .unwrap();
-    let imports = imports(&res);
+    let imports = imports_of(&res);
     assert!(imports.contains(&pair("mid", "dir_a_item")), "{imports:?}");
     assert!(imports.contains(&pair("late", "dir_b_item")), "{imports:?}");
-    assert!(!imports.iter().any(|(s, _)| s == "after_dyn"), "{imports:?}");
-    assert!(!imports.iter().any(|(s, _)| s == "after_unset"), "{imports:?}");
+    assert!(
+        !imports.iter().any(|(s, _)| s == "after_dyn"),
+        "{imports:?}"
+    );
+    assert!(
+        !imports.iter().any(|(s, _)| s == "after_unset"),
+        "{imports:?}"
+    );
 
     // A reassignment within one file is read per `source` line.
     let seq = write(
@@ -256,17 +275,23 @@ fn nested_chain_additive_shadowing_and_decoy_supersede() {
         &options(&root, root.join("c_real")),
     )
     .unwrap();
-    let imports = imports(&res);
-    let calls = calls(&res)
+    let imports = imports_of(&res);
+    let calls = calls_of(&res)
         .into_iter()
         .map(|(s, t, _)| (s, t))
         .collect::<BTreeSet<_>>();
-    assert!(imports.contains(&pair("lib_mid", "lib_beta")), "{imports:?}");
+    assert!(
+        imports.contains(&pair("lib_mid", "lib_beta")),
+        "{imports:?}"
+    );
     assert!(
         !imports.contains(&pair("lib_mid", "lib_lib_beta")),
         "decoy survived: {imports:?}"
     );
-    assert!(imports.contains(&pair("lib_mid", "shadow_x")), "{imports:?}");
+    assert!(
+        imports.contains(&pair("lib_mid", "shadow_x")),
+        "{imports:?}"
+    );
     assert!(
         !imports.contains(&pair("lib_mid", "mod_x")),
         "shadowing failed: {imports:?}"
@@ -286,7 +311,7 @@ fn nested_chain_additive_shadowing_and_decoy_supersede() {
         &options(&root, root.join("c_fb")),
     )
     .unwrap();
-    let st_imports = imports(&standalone);
+    let st_imports = imports_of(&standalone);
     assert!(
         st_imports.contains(&pair("lib_mid", "lib_lib_beta")),
         "{st_imports:?}"
@@ -328,8 +353,11 @@ fn caller_var_fail_closed_and_cache_portability() {
     };
     let (proj_a, files_a) = build_tree(&base.join("root_a"));
     let res_a = extract(&files_a, &options(&proj_a, proj_a.clone())).unwrap();
-    let imports_a = imports(&res_a);
-    assert!(imports_a.contains(&pair("lib_alpha", "lib_beta")), "{imports_a:?}");
+    let imports_a = imports_of(&res_a);
+    assert!(
+        imports_a.contains(&pair("lib_alpha", "lib_beta")),
+        "{imports_a:?}"
+    );
     assert!(
         !res_a["edges"]
             .as_array()
@@ -367,7 +395,10 @@ fn caller_var_fail_closed_and_cache_portability() {
     let (cold_nodes, cold_edges) = ids(&cold);
     assert_eq!(warm_nodes, cold_nodes);
     assert_eq!(warm_edges, cold_edges);
-    assert!(!warm_nodes.iter().any(|id| id.contains("root_a")), "{warm_nodes:?}");
+    assert!(
+        !warm_nodes.iter().any(|id| id.contains("root_a")),
+        "{warm_nodes:?}"
+    );
     assert!(
         warm_edges.contains(&triple("lib_alpha_alpha", "lib_beta_beta", "calls")),
         "{warm_edges:?}"
@@ -538,11 +569,11 @@ fn tracked_var_unc_is_not_followed() {
         ),
     );
     let result = extract_bash(&script).unwrap();
-    let linked = result["edges"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|e| e["target_file"].as_str().is_some_and(|t| t.ends_with("x.sh")));
+    let linked = result["edges"].as_array().unwrap().iter().any(|e| {
+        e["target_file"]
+            .as_str()
+            .is_some_and(|t| t.ends_with("x.sh"))
+    });
     assert!(!linked, "{result}");
     assert!(lib.is_file());
     assert_eq!(result["bash_sources"], json!([]), "{result}");
@@ -566,10 +597,7 @@ fn out_of_tree_tracked_var_is_never_probed() {
     );
     let _root = enter_scan_root(Some(&project));
     let result = extract_bash(&script).unwrap();
-    assert!(
-        relation(&result, "imports_from").is_empty(),
-        "{result}"
-    );
+    assert!(relation(&result, "imports_from").is_empty(), "{result}");
     assert_eq!(result["bash_sources"], json!([]), "{result}");
     assert_eq!(result["bash_var_sources"], json!([]), "{result}");
 }
@@ -616,7 +644,11 @@ fn cross_file_unc_var_base_is_never_probed() {
             ),
             file(json!([]), json!([])),
         ],
-        &[root.join("a.sh"), root.join("b.sh"), root.join("share/x.sh")],
+        &[
+            root.join("a.sh"),
+            root.join("b.sh"),
+            root.join("share/x.sh"),
+        ],
         &root,
         &[],
     )
