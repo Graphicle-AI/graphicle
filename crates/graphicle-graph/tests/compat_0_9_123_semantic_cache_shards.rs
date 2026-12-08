@@ -31,7 +31,11 @@ fn semantic_entries_are_sharded_and_flat_entries_still_read() {
         ..CacheOptions::default()
     };
     ExtractionCache::default()
-        .save(&doc, &json!({"nodes": [{"id": "new", "source_file": "doc.md"}], "edges": []}), &options)
+        .save(
+            &doc,
+            &json!({"nodes": [{"id": "new", "source_file": "doc.md"}], "edges": []}),
+            &options,
+        )
         .unwrap();
     let mut files = vec![];
     json_files(&root, &mut files);
@@ -47,11 +51,23 @@ fn semantic_entries_are_sharded_and_flat_entries_still_read() {
     let namespace = shard.parent().unwrap();
     // An older flat entry of the same key loses to the shard.
     let flat = namespace.join(format!("{stem}.json"));
-    fs::write(&flat, fs::read_to_string(entry).unwrap().replace("\"new\"", "\"old\"")).unwrap();
-    let hit = ExtractionCache::default().load(&doc, &options).unwrap().unwrap();
+    fs::write(
+        &flat,
+        fs::read_to_string(entry)
+            .unwrap()
+            .replace("\"new\"", "\"old\""),
+    )
+    .unwrap();
+    let hit = ExtractionCache::default()
+        .load(&doc, &options)
+        .unwrap()
+        .unwrap();
     assert_eq!(hit["nodes"][0]["id"], "new");
     // Without the shard the flat entry is read.
     fs::remove_file(entry).unwrap();
-    let hit = ExtractionCache::default().load(&doc, &options).unwrap().unwrap();
+    let hit = ExtractionCache::default()
+        .load(&doc, &options)
+        .unwrap()
+        .unwrap();
     assert_eq!(hit["nodes"][0]["id"], "old");
 }

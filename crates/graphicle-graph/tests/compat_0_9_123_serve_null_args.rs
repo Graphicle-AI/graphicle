@@ -27,7 +27,8 @@ fn path(arguments: Value) -> String {
 
 #[test]
 fn shortest_path_handles_null_arguments() {
-    let out = path(json!({"source": "extract", "target": "build", "max_hops": null, "undirected": null}));
+    let out =
+        path(json!({"source": "extract", "target": "build", "max_hops": null, "undirected": null}));
     assert!(out.contains("extract") && out.contains("build"), "{out}");
     assert!(!out.contains("exceeds"), "{out}");
     // max_hops below 1 is raised to 1.

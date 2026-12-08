@@ -9,7 +9,10 @@ fn obsidian_stem_fits_a_limit_too_small_for_the_digest() {
     let long = "a".repeat(300);
     for limit in [1, 6, 9] {
         let stem = obsidian_safe_stem(&long, limit);
-        assert!(!stem.is_empty() && stem.len() <= limit as usize, "{limit} {stem}");
+        assert!(
+            !stem.is_empty() && stem.len() <= limit as usize,
+            "{limit} {stem}"
+        );
     }
 }
 

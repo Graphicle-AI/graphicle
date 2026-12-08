@@ -67,7 +67,11 @@ fn edges(result: &Value) -> BTreeSet<(String, String, String)> {
                     .unwrap_or(&"")
                     .to_string()
             };
-            (name("source"), e["relation"].as_str().unwrap_or("").to_string(), name("target"))
+            (
+                name("source"),
+                e["relation"].as_str().unwrap_or("").to_string(),
+                name("target"),
+            )
         })
         .collect()
 }
@@ -206,14 +210,21 @@ fn cpp_directive_comment_normalization_preserves_byte_offsets() {
     assert_ne!(normalized, source);
     assert_eq!(normalized.len(), source.len());
     let crlf = |s: &[u8]| -> Vec<usize> {
-        (0..s.len()).filter(|&i| matches!(s[i], b'\r' | b'\n')).collect()
+        (0..s.len())
+            .filter(|&i| matches!(s[i], b'\r' | b'\n'))
+            .collect()
     };
     assert_eq!(crlf(&normalized), crlf(source));
     let spliced = |s: &[u8]| -> Vec<usize> {
-        (0..s.len()).filter(|&i| s[i..].starts_with(b"\\\r\n")).collect()
+        (0..s.len())
+            .filter(|&i| s[i..].starts_with(b"\\\r\n"))
+            .collect()
     };
     assert_eq!(spliced(&normalized), spliced(source));
-    let at = normalized.windows(13).position(|w| w == b"real_function").unwrap();
+    let at = normalized
+        .windows(13)
+        .position(|w| w == b"real_function")
+        .unwrap();
     assert_eq!(normalized[..at].iter().filter(|b| **b == b'\n').count(), 5);
 }
 
@@ -336,7 +347,10 @@ fn cpp_export_macros_inside_comments_and_literals_are_unchanged() {
 fn cpp_export_macro_code_after_excluded_token_is_still_blanked() {
     let cases: &[(&[u8], &[u8])] = &[
         (b"/* c */ MYLIB_API int f();", b"/* c */           int f();"),
-        (b"\"s\"; class MODULE_API W {};", b"\"s\"; class            W {};"),
+        (
+            b"\"s\"; class MODULE_API W {};",
+            b"\"s\"; class            W {};",
+        ),
         (
             b"R\"x(\nMYLIB_API int hidden();\n)x\"\nMYLIB_API int f();",
             b"R\"x(\nMYLIB_API int hidden();\n)x\"\n          int f();",
@@ -367,7 +381,9 @@ fn cpp_export_macro_guard_and_blanking_preserve_crlf_positions() {
     let output = normalize_cpp_export_macros(source);
     assert_eq!(output, expected);
     let crlf = |s: &[u8]| -> Vec<usize> {
-        (0..s.len()).filter(|&i| matches!(s[i], b'\r' | b'\n')).collect()
+        (0..s.len())
+            .filter(|&i| matches!(s[i], b'\r' | b'\n'))
+            .collect()
     };
     assert_eq!(crlf(&output), crlf(source));
 }

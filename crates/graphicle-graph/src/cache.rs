@@ -1148,7 +1148,10 @@ impl ExtractionCache {
             fp.as_deref(),
         )?;
         let entry = entry_path(&dir, &options.kind, &hash, true);
-        if let Some(shard) = entry.parent().filter(|_| options.kind.starts_with("semantic")) {
+        if let Some(shard) = entry
+            .parent()
+            .filter(|_| options.kind.starts_with("semantic"))
+        {
             fs::create_dir_all(shard).map_err(crate::Error::from)?;
         }
         atomic_write(&entry, bytes, &format!("{hash}."))?;

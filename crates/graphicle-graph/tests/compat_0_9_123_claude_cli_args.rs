@@ -24,12 +24,23 @@ fn claude_cli_extra_arguments_are_passed_through() {
             .unwrap_or_else(|| panic!("{p}"));
         assert_eq!(args[at + 1], "--mcp-config");
         assert_eq!(args[at + 2], "{\"mcpServers\":{}}");
-        assert_eq!(&args[..4], &[json!("-p"), json!("--output-format"), json!("json"), json!("--no-session-persistence")]);
+        assert_eq!(
+            &args[..4],
+            &[
+                json!("-p"),
+                json!("--output-format"),
+                json!("json"),
+                json!("--no-session-persistence")
+            ]
+        );
     }
 }
 
 #[test]
 fn claude_cli_unbalanced_arguments_are_an_error() {
-    let p = plan(json!({"GRAPHICLE_CLAUDE_CLI_ARGS": "--mcp-config '{"}), true);
+    let p = plan(
+        json!({"GRAPHICLE_CLAUDE_CLI_ARGS": "--mcp-config '{"}),
+        true,
+    );
     assert!(p.to_string().contains("GRAPHICLE_CLAUDE_CLI_ARGS"), "{p}");
 }

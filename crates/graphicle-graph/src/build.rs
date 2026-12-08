@@ -1258,9 +1258,11 @@ fn build_core<R: Record, E: EdgeItem<Record = R>>(
         }
     }
     // Malformed field types (Graphify 0.9.122, #5539).
-    messages.stderr.extend(
-        crate::build_normalize::repair_extraction_field_types(extraction, edges),
-    );
+    messages
+        .stderr
+        .extend(crate::build_normalize::repair_extraction_field_types(
+            extraction, edges,
+        ));
     drop(profiled);
     let profiled = crate::profile::span("build.core.validate");
     // Dangling endpoints are expected here (they become external stubs or
@@ -2162,9 +2164,12 @@ fn build_combined<R: Record, E: EdgeItem<Record = R>>(
             }
         }
         // Before dedup, which keys on id and label (Graphify 0.9.122).
-        messages.stderr.extend(
-            crate::build_normalize::repair_extraction_field_types(&mut combined, &mut edges),
-        );
+        messages
+            .stderr
+            .extend(crate::build_normalize::repair_extraction_field_types(
+                &mut combined,
+                &mut edges,
+            ));
         for node in combined["nodes"].as_array_mut().unwrap() {
             fold_node_aliases(node);
             if node.is_object() {

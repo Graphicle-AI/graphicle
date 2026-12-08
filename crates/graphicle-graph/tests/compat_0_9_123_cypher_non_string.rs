@@ -25,7 +25,16 @@ fn to_cypher_handles_non_string_ids_labels_and_null_fields() {
     let out = dir.path().join("non_str.cypher");
     graphicle::export::to_cypher(&g, &out).unwrap();
     let text = std::fs::read_to_string(&out).unwrap();
-    assert!(text.contains("MERGE (n:Unknown {id: '1'}) SET n.label = '1'"), "{text}");
-    assert!(text.contains("MERGE (n:Unknown {id: 'n2'}) SET n.label = '0';"), "{text}");
-    assert!(text.contains("MERGE (a)-[:RELATES_TO {confidence: 'EXTRACTED'}]->(b);"), "{text}");
+    assert!(
+        text.contains("MERGE (n:Unknown {id: '1'}) SET n.label = '1'"),
+        "{text}"
+    );
+    assert!(
+        text.contains("MERGE (n:Unknown {id: 'n2'}) SET n.label = '0';"),
+        "{text}"
+    );
+    assert!(
+        text.contains("MERGE (a)-[:RELATES_TO {confidence: 'EXTRACTED'}]->(b);"),
+        "{text}"
+    );
 }

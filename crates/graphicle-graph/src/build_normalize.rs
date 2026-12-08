@@ -1255,7 +1255,11 @@ pub(crate) fn repair_extraction_field_types<E: crate::record::EdgeItem>(
             if n.get("label").is_some_and(|l| !l.is_string()) {
                 let label = match n.get("name") {
                     Some(Value::String(alias)) if !alias.is_empty() => alias.clone(),
-                    _ => n.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                    _ => n
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
                 };
                 n.insert("label".into(), json!(label));
                 repaired += 1;
@@ -1271,12 +1275,13 @@ pub(crate) fn repair_extraction_field_types<E: crate::record::EdgeItem>(
         if e.get("relation").is_some_and(|r| !r.is_string()) {
             fold_edge_record_aliases(e);
         }
-        let bad_endpoint = [("source", "from"), ("target", "to")]
-            .iter()
-            .any(|(canonical, alias)| {
-                let value = e.get(canonical).or_else(|| e.get(alias));
-                value.is_some_and(|v| !v.is_string())
-            });
+        let bad_endpoint =
+            [("source", "from"), ("target", "to")]
+                .iter()
+                .any(|(canonical, alias)| {
+                    let value = e.get(canonical).or_else(|| e.get(alias));
+                    value.is_some_and(|v| !v.is_string())
+                });
         if e.get("relation").is_some_and(|r| !r.is_string()) || bad_endpoint {
             *dropped += 1;
             return false;

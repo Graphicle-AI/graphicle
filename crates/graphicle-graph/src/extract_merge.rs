@@ -512,9 +512,15 @@ impl<'v> RustModulePaths<'_, 'v> {
             {
                 normalized_root
             } else if own.is_none() {
-                self.retarget(edge, self.unmanifested_module_nodes(&origin, &modules, &root_name));
+                self.retarget(
+                    edge,
+                    self.unmanifested_module_nodes(&origin, &modules, &root_name),
+                );
                 continue;
-            } else if self.declared_external_modules(&self.source_path(&origin)).contains(&root_name) {
+            } else if self
+                .declared_external_modules(&self.source_path(&origin))
+                .contains(&root_name)
+            {
                 // A leading segment declared beside this use is a local
                 // module path.
                 modules = segments.clone();

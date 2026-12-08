@@ -720,7 +720,11 @@ pub fn call_graph_tool(
                     Value::Null => Ok(default),
                     Value::Number(n) => n
                         .as_i64()
-                        .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64))
+                        .or_else(|| {
+                            n.as_f64()
+                                .filter(|f| f.is_finite())
+                                .map(|f| f.trunc() as i64)
+                        })
                         .map(|v| v.max(min))
                         .ok_or_else(|| format!("error: {key} must be an integer")),
                     Value::String(s) => s

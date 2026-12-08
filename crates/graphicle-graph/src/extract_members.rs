@@ -1026,7 +1026,9 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                         .into_iter()
                         .flatten()
                         .filter(|nid| {
-                            snapshot.get(**nid).is_some_and(|n| s(n, "label") == name.as_str())
+                            snapshot
+                                .get(**nid)
+                                .is_some_and(|n| s(n, "label") == name.as_str())
                                 && if *imported {
                                     symbol_imports.get(*cf).is_some_and(|i| i.contains(**nid))
                                 } else {

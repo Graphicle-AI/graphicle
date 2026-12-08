@@ -828,10 +828,12 @@ pub fn js_direct_lexical_names_with(
             // not a rebinding of it (Graphify 0.9.106, #5114).
             if ignore_require
                 && declarator
-                .child_by_field_name("value")
-                .filter(|v| v.kind_name() == "call_expression")
-                .and_then(|v| v.child_by_field_name("function"))
-                .is_some_and(|f| f.kind_name() == "identifier" && read_text(f, source) == "require")
+                    .child_by_field_name("value")
+                    .filter(|v| v.kind_name() == "call_expression")
+                    .and_then(|v| v.child_by_field_name("function"))
+                    .is_some_and(|f| {
+                        f.kind_name() == "identifier" && read_text(f, source) == "require"
+                    })
             {
                 continue;
             }
@@ -3374,7 +3376,9 @@ pub fn ts_property_receiver_type(
     let mut alias = None;
     for declaration in named(block) {
         if declaration.kind_name() != "lexical_declaration"
-            || !children(declaration).iter().any(|c| c.kind_name() == "const")
+            || !children(declaration)
+                .iter()
+                .any(|c| c.kind_name() == "const")
         {
             continue;
         }

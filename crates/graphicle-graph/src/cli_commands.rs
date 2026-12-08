@@ -119,7 +119,9 @@ fn query_loaded(
                             .unwrap_or_default()
                             .replace('\\', "/");
                         (no_tests && crate::paths::is_test_path(&source))
-                            || exclusions.iter().any(|rx| rx.is_match(&source).unwrap_or(false))
+                            || exclusions
+                                .iter()
+                                .any(|rx| rx.is_match(&source).unwrap_or(false))
                     })
                     .map(|n| n.id.clone())
                     .collect();

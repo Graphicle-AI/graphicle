@@ -780,7 +780,7 @@ pub fn normalize_cpp_export_macros(source: &[u8]) -> Vec<u8> {
     // rule is byte-level.
     let text = std::str::from_utf8(source).unwrap_or("");
     let decl = export_decl_macros(source);
-    let class_matches: Vec<_> = RE.captures_iter(text).map_while(Result::ok).collect();
+    let class_matches: Vec<_> = RE.captures_iter(text).map_while(|c| c.ok()).collect();
     if class_matches.is_empty() && decl.is_empty() {
         return source.to_vec();
     }
@@ -826,9 +826,15 @@ pub fn normalize_cpp_export_macros(source: &[u8]) -> Vec<u8> {
         if is_excluded(start) {
             continue;
         }
-        let line_start = out[..start].iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let line_start = out[..start]
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |i| i + 1);
         let head = &out[line_start..start];
-        let indent = head.iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
+        let indent = head
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
         if head[indent..].starts_with(b"#") || after_elaborated_keyword(&out, start) {
             continue;
         }
@@ -855,7 +861,8 @@ fn export_decl_macros(source: &[u8]) -> Vec<(usize, usize)> {
         }
         let w = &source[start..i];
         let shaped = w[0].is_ascii_uppercase()
-            && w.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+            && w.iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
             && ((w.len() > 6 && w.ends_with(b"EXPORT")) || (w.len() > 4 && w.ends_with(b"_API")));
         if !shaped {
             continue;

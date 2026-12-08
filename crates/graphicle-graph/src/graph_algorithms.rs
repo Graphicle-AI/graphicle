@@ -515,13 +515,10 @@ pub fn cycles_by_length(
                 continue;
             }
             let local_hashes: Vec<i64> = nodes.iter().map(|&g| hashes[g]).collect();
-            let found = directed_cycles_where(
-                rows,
-                &local_hashes,
-                length,
-                top - out.len(),
-                &|cycle| cycle.len() == length,
-            );
+            let found =
+                directed_cycles_where(rows, &local_hashes, length, top - out.len(), &|cycle| {
+                    cycle.len() == length
+                });
             out.extend(
                 found
                     .into_iter()

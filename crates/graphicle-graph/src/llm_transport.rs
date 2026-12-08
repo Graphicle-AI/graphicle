@@ -281,7 +281,7 @@ pub fn plan(
             // 0.9.123, 7fae1535, #1743).
             request.cli_args.extend(
                 crate::detect_types::shell_split(cfg::get(env, "GRAPHICLE_CLAUDE_CLI_ARGS"))
-                    .map_err(|e| format!("Invalid GRAPHICLE_CLAUDE_CLI_ARGS: {e}"))?,
+                    .map_err(|e| Error::value(format!("Invalid GRAPHICLE_CLAUDE_CLI_ARGS: {e}")))?,
             );
             if let Some(system) = system {
                 let mut dirs = BTreeSet::new();

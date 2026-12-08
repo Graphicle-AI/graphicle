@@ -231,8 +231,14 @@ impl<'a, 't> Engine<'a, 't> {
     /// (Graphify 0.9.122, a6f205d2, #5529). Both scope indexes must find a
     /// statement block binding it; the use must follow the alias, and the
     /// type must not be an import from outside the corpus.
-    pub fn ts_property_receiver_at(&mut self, ident: Node<'t>, name: &str) -> Option<(String, bool)> {
-        let block = self.js_receiver_bindings.binding_scope(ident, name, self.source)?;
+    pub fn ts_property_receiver_at(
+        &mut self,
+        ident: Node<'t>,
+        name: &str,
+    ) -> Option<(String, bool)> {
+        let block = self
+            .js_receiver_bindings
+            .binding_scope(ident, name, self.source)?;
         if block.kind_name() != "statement_block" {
             return None;
         }
@@ -289,9 +295,15 @@ impl<'a, 't> Engine<'a, 't> {
             while let Some(p) = root.parent() {
                 root = p;
             }
-            self.js_external_imports = Some(js_external_import_names(root, self.source, &self.path));
+            self.js_external_imports =
+                Some(js_external_import_names(root, self.source, &self.path));
         }
-        if self.js_external_imports.as_ref().unwrap().contains(&type_name) {
+        if self
+            .js_external_imports
+            .as_ref()
+            .unwrap()
+            .contains(&type_name)
+        {
             return None;
         }
         Some((type_name, imported))
@@ -1907,7 +1919,8 @@ pub fn extract_generic_with(
         python_module_instances: BTreeMap::new(),
         js_exported: None,
         js_receiver_bindings: Default::default(),
-        ts_property_receiver_bindings: super::engine_scope::JsReceiverBindings::for_property_alias(),
+        ts_property_receiver_bindings: super::engine_scope::JsReceiverBindings::for_property_alias(
+        ),
         ts_property_receiver_types: BTreeMap::new(),
         js_external_imports: None,
         field_order: vec![],
@@ -2132,7 +2145,10 @@ pub fn js_external_import_names(root: Node<'_>, source: &[u8], path: &str) -> BT
                 }
                 "named_imports" => {
                     let mut cursor = c.walk();
-                    for spec in c.children(&mut cursor).filter(|s| s.kind() == "import_specifier") {
+                    for spec in c
+                        .children(&mut cursor)
+                        .filter(|s| s.kind() == "import_specifier")
+                    {
                         let mut cursor = spec.walk();
                         let last = spec
                             .children(&mut cursor)
@@ -2157,11 +2173,16 @@ pub fn js_external_import_names(root: Node<'_>, source: &[u8], path: &str) -> BT
                     let external = match super::resolution_js::resolve_js_import_target(raw, path) {
                         None => false,
                         Some((_, None)) => true,
-                        Some((_, Some(p))) => p.components().any(|c| c.as_os_str() == "node_modules"),
+                        Some((_, Some(p))) => {
+                            p.components().any(|c| c.as_os_str() == "node_modules")
+                        }
                     };
                     if external {
                         let mut cursor = c.walk();
-                        for clause in c.children(&mut cursor).filter(|k| k.kind() == "import_clause") {
+                        for clause in c
+                            .children(&mut cursor)
+                            .filter(|k| k.kind() == "import_clause")
+                        {
                             clause_names(clause, source, bound);
                         }
                     }

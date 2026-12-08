@@ -118,7 +118,12 @@ fn imported_alias_callable_properties_resolve_to_distinct_members() {
         .map(|n| (n["id"].as_str().unwrap().to_string(), label(n)))
         .collect();
     let edges = result["edges"].as_array().unwrap();
-    let get = |e: &Value, k: &str| labels.get(e[k].as_str().unwrap_or("")).cloned().unwrap_or_default();
+    let get = |e: &Value, k: &str| {
+        labels
+            .get(e[k].as_str().unwrap_or(""))
+            .cloned()
+            .unwrap_or_default()
+    };
     let methods: BTreeSet<String> = edges
         .iter()
         .filter(|e| e["relation"] == "method" && get(e, "source") == "Port")
@@ -126,7 +131,10 @@ fn imported_alias_callable_properties_resolve_to_distinct_members() {
         .collect();
     assert_eq!(
         methods,
-        [".read()", "._read()"].iter().map(|s| s.to_string()).collect()
+        [".read()", "._read()"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
     );
     let calls: BTreeSet<(String, String)> = edges
         .iter()
@@ -228,14 +236,24 @@ fn rows(items: &[(&str, &str, &str, &str, &str)]) -> BTreeSet<CallRow> {
     items
         .iter()
         .map(|(a, b, c, d, e)| {
-            (a.to_string(), b.to_string(), Some(c.to_string()), d.to_string(), e.to_string())
+            (
+                a.to_string(),
+                b.to_string(),
+                Some(c.to_string()),
+                d.to_string(),
+                e.to_string(),
+            )
         })
         .collect()
 }
 
 #[test]
 fn property_alias_resolves_calls_in_callback() {
-    for annotation in ["{ authority: Port }", "Readonly<{ authority: Port }>", "Ports"] {
+    for annotation in [
+        "{ authority: Port }",
+        "Readonly<{ authority: Port }>",
+        "Ports",
+    ] {
         for incremental in [false, true] {
             let source = format!(
                 "import type {{ Port }} from './ports';\n\

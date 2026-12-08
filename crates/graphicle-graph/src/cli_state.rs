@@ -544,13 +544,19 @@ pub fn placeholder_stale_sources(
             .to_string()
     };
     let stale: BTreeSet<&str> = stale.iter().map(String::as_str).collect();
-    let nodes: Vec<&Value> = ar(&data["nodes"]).iter().filter(|n| !source(n).is_empty()).collect();
+    let nodes: Vec<&Value> = ar(&data["nodes"])
+        .iter()
+        .filter(|n| !source(n).is_empty())
+        .collect();
     let edge_list = if data.get("links").is_some() {
         &data["links"]
     } else {
         &data["edges"]
     };
-    let edges: Vec<&Value> = ar(edge_list).iter().filter(|e| !source(e).is_empty()).collect();
+    let edges: Vec<&Value> = ar(edge_list)
+        .iter()
+        .filter(|e| !source(e).is_empty())
+        .collect();
     let mut owner: BTreeMap<String, String> = BTreeMap::new();
     let mut produced: BTreeSet<String> = BTreeSet::new();
     for n in &nodes {
@@ -571,7 +577,11 @@ pub fn placeholder_stale_sources(
             produced.insert(s);
         }
     }
-    let emitted: BTreeSet<String> = emitted.iter().filter(|s| !s.is_empty()).map(|s| rel(s)).collect();
+    let emitted: BTreeSet<String> = emitted
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| rel(s))
+        .collect();
     let mut keep: BTreeSet<String> = stale
         .iter()
         .filter(|s| emitted.contains(&rel(s)))

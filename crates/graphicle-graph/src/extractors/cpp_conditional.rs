@@ -316,7 +316,9 @@ pub fn comment_and_literal_spans(source: &[u8]) -> Vec<(usize, usize)> {
     let mut spans = vec![];
     let mut pos = 0;
     while pos <= source.len() {
-        let Some(c) = TOKEN.captures_at(source, pos) else { break };
+        let Some(c) = TOKEN.captures_at(source, pos) else {
+            break;
+        };
         let m = c.get(0).unwrap();
         pos = m.end();
         let text = m.as_bytes();

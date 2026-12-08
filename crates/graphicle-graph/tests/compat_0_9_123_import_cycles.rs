@@ -52,7 +52,10 @@ fn cycles(g: &G, max: i64, top: i64) -> Vec<Value> {
 }
 
 fn lengths(cycles: &[Value]) -> Vec<u64> {
-    cycles.iter().map(|c| c["length"].as_u64().unwrap()).collect()
+    cycles
+        .iter()
+        .map(|c| c["length"].as_u64().unwrap())
+        .collect()
 }
 
 #[test]
@@ -111,7 +114,10 @@ fn three_file_cycle_survives_many_longer_cycles() {
         g.imp(a, b);
     }
     g.dense_ring();
-    assert_eq!(cycles(&g, 5, 1)[0]["cycle"], json!(["a.py", "b.py", "c.py"]));
+    assert_eq!(
+        cycles(&g, 5, 1)[0]["cycle"],
+        json!(["a.py", "b.py", "c.py"])
+    );
 }
 
 #[test]

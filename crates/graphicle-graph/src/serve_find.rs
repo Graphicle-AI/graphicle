@@ -891,7 +891,11 @@ fn path_sort_keys(g: &Graph) -> Vec<(&'static str, i64, String)> {
             } else if all_numbers {
                 let f = n.id.as_f64().unwrap_or(0.0);
                 let bits = f.to_bits() as i64;
-                ("", bits ^ ((((bits >> 63) as u64) >> 1) as i64), String::new())
+                (
+                    "",
+                    bits ^ ((((bits >> 63) as u64) >> 1) as i64),
+                    String::new(),
+                )
             } else {
                 (
                     crate::python_compat::type_name(&n.id),

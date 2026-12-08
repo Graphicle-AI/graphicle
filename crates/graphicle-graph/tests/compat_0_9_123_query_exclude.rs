@@ -37,14 +37,24 @@ fn query_path_exclusions_apply_before_traversal() {
     let graph = path.to_str().unwrap();
     for mode in [None, Some("--dfs")] {
         let mut argv = vec![
-            "query", "entry", "--graph", graph, "--no-tests", "--exclude", "^tools/",
+            "query",
+            "entry",
+            "--graph",
+            graph,
+            "--no-tests",
+            "--exclude",
+            "^tools/",
             "--exclude=^docs/",
         ];
         argv.extend(mode);
         let r = run(&argv);
         assert!(r.stdout.contains("NODE entry"), "{}", r.stdout);
         for excluded in ["fixture", "behind", "tool", "doc"] {
-            assert!(!r.stdout.contains(&format!("NODE {excluded}")), "{}", r.stdout);
+            assert!(
+                !r.stdout.contains(&format!("NODE {excluded}")),
+                "{}",
+                r.stdout
+            );
         }
         argv.extend(["--seed", "fixture"]);
         let r = run(&argv);
@@ -68,7 +78,11 @@ fn query_rejects_missing_or_invalid_path_regex() {
     )
     .unwrap();
     let graph = path.to_str().unwrap();
-    for option in [vec!["--exclude"], vec!["--exclude="], vec!["--exclude", "["]] {
+    for option in [
+        vec!["--exclude"],
+        vec!["--exclude="],
+        vec!["--exclude", "["],
+    ] {
         let mut argv = vec!["query", "entry", "--graph", graph];
         argv.extend(option.iter().copied());
         let r = run(&argv);
