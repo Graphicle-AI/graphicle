@@ -108,6 +108,11 @@ struct Patterns {
     export: Regex,
     import_branch: Regex,
     generic: Regex,
+    decl_body: Regex,
+    decl_prefix: Regex,
+    expr_prefix: Regex,
+    type_param_name: Regex,
+    generic_declaration: Regex,
 }
 static P: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     comment: compile(
@@ -137,7 +142,7 @@ static P: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     // parentheses, and the legacy `typedef int Compare(Object a, Object b);`
     // (0.9.93, #4582). Return-type tokens cannot hold whitespace, so a long
     // line that never reaches `(` fails in linear time.
-    typedef: compile(r"(?m)^\s*typedef\s+(\w+)\s*(?:<[^>]+>)?\s*=\s*([^;]+);"),
+    typedef: compile(r"(?m)^\s*typedef\s+(\w+)\s*(?:<([^>]+)>)?\s*=\s*([^;]+);"),
     // A token may carry one parameter list, so a function-typed return type
     // (`typedef int Function(int) Make();`) is skipped whole, and the name is
     // never `Function` (Graphify 0.9.109, #4641).
@@ -175,6 +180,16 @@ static P: LazyLock<Patterns> = LazyLock::new(|| Patterns {
         r#"{DIRECTIVE_CONDITION}(?P<quote>['"])(?P<uri>[^'"]+)\k<quote>"#
     )),
     generic: compile(r"\b\w+<([a-zA-Z0-9_.]+(?:<[a-zA-Z0-9_.,\s<>]+>)?)\s*>\s*\("),
+    // `_DART_DECL_BODY_RE`, `_DART_DECL_PREFIX_RE`, `_DART_EXPR_PREFIX_RE`
+    // (Graphify 0.9.126): what tells a generic declaration from a call.
+    decl_body: compile(r"^\s*(?:(?:async|sync)\*?\s*)?(?:\{|=>)"),
+    decl_prefix: compile(r"(?:typedef|class|mixin|enum|extension\s+type)\s+$"),
+    expr_prefix: compile(
+        r"(?:\b(?:return|await|throw|yield|new|const|else)|[.=(\[,:?&|!+\-*/])$",
+    ),
+    type_param_name: compile(r"^\s*(?:covariant\s+)?([A-Za-z_]\w*)"),
+    // A generic function or method declaration `name<T>(`.
+    generic_declaration: compile(r"\b\w+\s*<([^>\n;]+)>\s*\("),
 });
 fn captures<'a>(pattern: &Regex, text: &'a str) -> Result<Vec<fancy_regex::Captures<'a>>> {
     pattern
@@ -332,6 +347,96 @@ fn skip_group(text: &str, open: char, close: char) -> &str {
     }
     &text[end..]
 }
+/// `_parse_dart_type_params` (Graphify 0.9.126): the parameter names
+/// declared in the text inside `<...>`.
+fn parse_type_params(raw: &str) -> Result<HashSet<String>> {
+    let mut names = HashSet::new();
+    if raw.is_empty() {
+        return Ok(names);
+    }
+    let mut parts = vec![];
+    let mut current = String::new();
+    let (mut angle, mut paren) = (0usize, 0usize);
+    for c in raw.chars() {
+        match c {
+            '<' => angle += 1,
+            '>' if angle > 0 => angle -= 1,
+            '(' => paren += 1,
+            ')' if paren > 0 => paren -= 1,
+            ',' if angle == 0 && paren == 0 => {
+                parts.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    for part in parts {
+        if let Some(m) = find(&P.type_param_name, &part)? {
+            names.insert(m.get(1).unwrap().as_str().to_string());
+        }
+    }
+    Ok(names)
+}
+/// `_find_matching_paren`: the offset just after the `)` matching the `(`
+/// at `open`, skipping quoted text; None when unmatched.
+fn matching_paren(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0i64;
+    let (mut double, mut single, mut escape) = (false, false, false);
+    for (i, c) in text.get(open..)?.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        match c {
+            '\\' => escape = true,
+            '"' if !single => double = !double,
+            '\'' if !double => single = !single,
+            _ if !double && !single => {
+                if c == '(' {
+                    depth += 1;
+                } else if c == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(open + i + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+fn trim_end(s: &str) -> &str {
+    s.trim_end_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
+}
+/// `_is_dart_generic_declaration` (Graphify 0.9.126): whether the match
+/// `name<TypeArgs>(` spanning `start..end` (ending at its `(`) starts a
+/// declaration rather than an invocation.
+fn is_generic_declaration(text: &str, start: usize, end: usize) -> Result<bool> {
+    let line_start = text[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let prefix = &text[line_start..start];
+    if find(&P.decl_prefix, prefix)?.is_some() {
+        return Ok(true);
+    }
+    if trim_end(prefix).ends_with('.') {
+        return Ok(false);
+    }
+    let Some(after) = matching_paren(text, end - 1) else {
+        return Ok(false);
+    };
+    let tail = &text[after..];
+    if find(&P.decl_body, tail)?.is_some() {
+        return Ok(true);
+    }
+    let stripped = trim(prefix);
+    Ok(trim_start(tail).starts_with(';')
+        && !stripped.is_empty()
+        && find(&P.expr_prefix, stripped)?.is_none())
+}
 struct Output<'a> {
     src: &'a str,
     path: String,
@@ -340,8 +445,51 @@ struct Output<'a> {
     nodes: Vec<Value>,
     edges: Vec<Value>,
     defined: HashSet<String>,
+    /// Declared generic type parameters and the byte span they are in
+    /// scope over (Graphify 0.9.126).
+    type_param_spans: Vec<(usize, usize, HashSet<String>)>,
 }
 impl Output<'_> {
+    /// `_active_type_params`: the type parameters in scope at `offset`.
+    fn active_type_params(&self, offset: usize) -> HashSet<String> {
+        let mut active = HashSet::new();
+        for (start, end, names) in &self.type_param_spans {
+            if *start <= offset && offset < *end {
+                active.extend(names.iter().cloned());
+            }
+        }
+        active
+    }
+    /// Spans of generic function, method and extension-type declarations,
+    /// found before the variable step so later steps skip their parameters.
+    fn generic_declaration_spans(&mut self) -> Result<()> {
+        let src = self.src;
+        for m in captures(&P.generic_declaration, src)? {
+            let whole = m.get(0).unwrap();
+            if !is_generic_declaration(src, whole.start(), whole.end())? {
+                continue;
+            }
+            let names = parse_type_params(m.get(1).unwrap().as_str())?;
+            if names.is_empty() {
+                continue;
+            }
+            let Some(after) = matching_paren(src, whole.end() - 1) else {
+                continue;
+            };
+            let block = find(&P.decl_body, &src[after..])?
+                .is_some_and(|t| t.get(0).unwrap().as_str().ends_with('{'));
+            let end = if block {
+                matching_brace(src, after)
+            } else {
+                src[after..]
+                    .find(';')
+                    .map(|i| after + i + 1)
+                    .unwrap_or(src.len())
+            };
+            self.type_param_spans.push((whole.start(), end, names));
+        }
+        Ok(())
+    }
     fn line(&self, offset: usize) -> usize {
         self.src[..offset].bytes().filter(|b| *b == b'\n').count() + 1
     }
@@ -398,6 +546,7 @@ impl Output<'_> {
         body: &str,
         base: usize,
         owner: &str,
+        skip: &HashSet<String>,
     ) -> Result<()> {
         let ReferencePattern {
             pattern,
@@ -408,7 +557,7 @@ impl Output<'_> {
 
         for m in captures(pattern, body)? {
             let name = m.get(1).unwrap();
-            if !blacklist.contains(&name.as_str()) {
+            if !blacklist.contains(&name.as_str()) && !skip.contains(name.as_str()) {
                 self.reference(
                     owner,
                     name.as_str(),
@@ -436,6 +585,12 @@ impl Output<'_> {
             let line = self.line(name.start());
             let owner = self.declaration(name.as_str(), line);
             let rest = prefix(&src[m.get(0).unwrap().end()..], 500);
+            // The class's own generic parameters are in scope over its
+            // header and body (Graphify 0.9.126).
+            let class_params = match consume_generic_args(rest) {
+                (Some(params), _) => parse_type_params(params)?,
+                (None, _) => HashSet::new(),
+            };
             let rest = skip_group(skip_group(rest, '<', '>'), '(', ')');
             let end = rest
                 .find('{')
@@ -480,7 +635,10 @@ impl Output<'_> {
                 if let Some(generics) = generics.filter(|s| !s.is_empty()) {
                     for generic in split_types(generics) {
                         let name = trim(generic.split('<').next().unwrap());
-                        if !BASIC.contains(&name) {
+                        if !name.is_empty()
+                            && !BASIC.contains(&name)
+                            && !class_params.contains(name)
+                        {
                             self.reference(&owner, name, "references", None, line);
                         }
                     }
@@ -498,6 +656,11 @@ impl Output<'_> {
                 }
             }
             if let Some((offset, body)) = self.body(src, m.get(0).unwrap().start(), false) {
+                if !class_params.is_empty() {
+                    self.type_param_spans
+                        .push((offset, offset + body.len(), class_params.clone()));
+                }
+                let none = HashSet::new();
                 for (pattern, relation, context, blacklist) in [
                     (&P.event, "calls", "bloc_event", &[][..]),
                     (&P.state, "calls", "emit_state", STATE),
@@ -516,6 +679,11 @@ impl Output<'_> {
                         body,
                         offset,
                         &owner,
+                        if context == "bloc_lookup" {
+                            &class_params
+                        } else {
+                            &none
+                        },
                     )?;
                 }
             }
@@ -624,12 +792,17 @@ impl Output<'_> {
                 if index != 0 {
                     continue;
                 }
-                let target = trim(m.get(2).unwrap().as_str());
+                let params = parse_type_params(m.get(2).map_or("", |g| g.as_str()))?;
+                let target = trim(m.get(3).unwrap().as_str());
                 let Some(named) = P.typedef_target.captures(target)? else {
                     continue;
                 };
                 let typ = named.get(1).unwrap().as_str().rsplit('.').next().unwrap();
-                if !typ.is_empty() && !VARIABLE.contains(&typ) && typ != "Function" {
+                if !typ.is_empty()
+                    && !VARIABLE.contains(&typ)
+                    && typ != "Function"
+                    && !params.contains(typ)
+                {
                     self.reference(&id, typ, "references", Some("typedef"), line);
                 }
             }
@@ -650,6 +823,7 @@ impl Output<'_> {
             self.edge(&self.file_id.clone(), &id, "defines", None, line);
             self.reference(&id, target.as_str(), "extends", None, line);
         }
+        self.generic_declaration_spans()?;
         for m in captures(&P.variable, src)? {
             let typ = m.get(1).map(|s| s.as_str());
             if find(&P.variable_modifier, m.get(0).unwrap().as_str())?.is_none()
@@ -669,6 +843,12 @@ impl Output<'_> {
                 self.declaration(name.as_str(), line);
                 if let Some(typ) = typ.filter(|s| !s.is_empty() && !VARIABLE.contains(s)) {
                     let typ = trim(typ.split('<').next().unwrap().rsplit('.').next().unwrap());
+                    if self
+                        .active_type_params(m.get(1).unwrap().start())
+                        .contains(typ)
+                    {
+                        continue;
+                    }
                     self.reference(
                         &self.file_id.clone(),
                         typ,
@@ -744,6 +924,8 @@ impl Output<'_> {
             );
             let owner = self.declare(id, name, self.line(raw.start()));
             if let Some((offset, body)) = self.body(src, m.get(0).unwrap().start(), true) {
+                let body_params = self.active_type_params(offset);
+                let none = HashSet::new();
                 for (pattern, relation, context, blacklist) in [
                     (&P.provider, "references", "riverpod_reference", &[][..]),
                     (&P.add, "calls", "bloc_add_event", STATE),
@@ -759,6 +941,11 @@ impl Output<'_> {
                         body,
                         offset,
                         &owner,
+                        if context == "bloc_lookup" {
+                            &body_params
+                        } else {
+                            &none
+                        },
                     )?;
                 }
                 for (pattern, context) in [
@@ -822,10 +1009,17 @@ impl Output<'_> {
             }
         }
         for m in captures(&P.generic, src)? {
+            let whole = m.get(0).unwrap();
+            if is_generic_declaration(src, whole.start(), whole.end())? {
+                continue;
+            }
             let raw = m.get(1).unwrap();
             let typ = trim(raw.as_str().rsplit('.').next().unwrap());
             let clean = trim(typ.split('<').next().unwrap());
-            if !VARIABLE.contains(&clean) && !["Future", "Stream"].contains(&clean) {
+            if !VARIABLE.contains(&clean)
+                && !["Future", "Stream"].contains(&clean)
+                && !self.active_type_params(raw.start()).contains(clean)
+            {
                 self.reference(
                     &self.file_id.clone(),
                     clean,
@@ -879,6 +1073,7 @@ pub fn extract_dart(path: &Path) -> Result<Value> {
         nodes,
         edges: vec![],
         defined: HashSet::new(),
+        type_param_spans: vec![],
     };
     out.classes()?;
     out.annotations()?;
