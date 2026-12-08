@@ -472,3 +472,74 @@ fn direct_property_call_does_not_guess_from_unknown_receiver() {
         BTreeSet::new()
     );
 }
+
+/// Graphify 0.9.126 (3f072acc, #5655): an optional property is followed
+/// when the call or member access guarding it is optional.
+#[test]
+fn optional_property_calls_resolve_imported_dependencies_in_callbacks() {
+    for incremental in [false, true] {
+        let got = calls_with(
+            "import type { Dependencies } from './dependencies.js';\n\
+             export const makeRoutes = (deps: Pick<Dependencies, 'service' | 'config'>) => ({\n\
+             \x20 service: async () => deps.service?.get(),\n\
+             \x20 store: async () => deps.config?.store.get(),\n\
+             });\n",
+            incremental,
+            &[
+                ("service.ts", "export interface Service { get(): number }\n"),
+                ("store.ts", "export interface Store { get(): number }\n"),
+                (
+                    "dependencies.ts",
+                    "import type { Service } from './service.js';\n\
+                     import type { Store } from './store.js';\n\
+                     export type Dependencies = Readonly<{\n\
+                     \x20 service?: Service;\n\
+                     \x20 config?: Readonly<{ store: Store }>;\n\
+                     }>;\n",
+                ),
+            ],
+            Some("INFERRED"),
+        );
+        assert_eq!(
+            got,
+            rows(&[
+                (".service()", "service.ts", "Service", ".get()", "L3"),
+                (".store()", "store.ts", "Store", ".get()", "L4"),
+            ]),
+            "incremental {incremental}"
+        );
+    }
+}
+
+#[test]
+fn optional_property_calls_require_a_guard_for_each_optional_hop() {
+    let got = calls_with(
+        "import type { Port, OtherPort } from './ports';\n\
+         type Ports = Readonly<{\n\
+         \x20 direct?: Port;\n\
+         \x20 config?: Readonly<{ nested?: OtherPort }>;\n\
+         \x20 ambiguous?: Port | OtherPort;\n\
+         \x20 unknown?: unknown;\n\
+         }>;\n\
+         export function unguarded(ports: Ports) {\n\
+         \x20 ports.direct.inspect?.();\n\
+         \x20 ports.config?.nested.inspect();\n\
+         \x20 ports.config.nested?.inspect();\n\
+         \x20 (ports.config?.nested).inspect();\n\
+         \x20 ports.ambiguous?.inspect();\n\
+         \x20 ports.unknown?.inspect();\n\
+         }\n\
+         export const guarded = (ports: Ports) => ports.config?.nested?.inspect();\n\
+         export const asserted = (ports: Ports) => ports.config?.nested!.inspect();\n",
+        false,
+        &[],
+        Some("INFERRED"),
+    );
+    assert_eq!(
+        got,
+        rows(&[
+            ("guarded()", "ports.ts", "OtherPort", ".inspect()", "L16"),
+            ("asserted()", "ports.ts", "OtherPort", ".inspect()", "L17"),
+        ])
+    );
+}

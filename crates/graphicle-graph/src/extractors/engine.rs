@@ -740,8 +740,13 @@ impl<'a, 't> Engine<'a, 't> {
     /// `[shape, [[property, asserted], ...]]` for a call receiver
     /// `param.a.b` whose base is an explicitly typed parameter; an
     /// unshadowed `Pick` of literal keys keeps only the picked first hop.
-    pub fn ts_direct_property_receiver(&mut self, receiver: Node<'t>) -> Option<Value> {
-        let (ident, path) = super::engine_scope::ts_receiver_property_path(receiver, self.source)?;
+    pub fn ts_direct_property_receiver(
+        &mut self,
+        receiver: Node<'t>,
+        guarded: bool,
+    ) -> Option<Value> {
+        let (ident, path) =
+            super::engine_scope::ts_receiver_property_path(receiver, self.source, guarded)?;
         let mut annotation = super::engine_scope::ts_parameter_annotation(
             ident,
             self.source,

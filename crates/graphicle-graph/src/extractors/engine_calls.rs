@@ -1402,14 +1402,16 @@ impl<'a, 't> Engine<'a, 't> {
                 && call.receiver.is_none()
                 && let Some(f) = n.child_by_field_name(&self.config.call_function_field)
                 && self.config.call_accessor_node_types.contains(f.kind_name())
-                && f.child_by_field_name("optional_chain").is_none()
                 && let Some(obj) = f
                     .child_by_field_name(&self.config.call_accessor_object_field)
                     .filter(|o| {
                         matches!(o.kind_name(), "member_expression" | "non_null_expression")
                     })
             {
-                call.ts_property_path = self.ts_direct_property_receiver(obj);
+                // An optional call guards its receiver (Graphify 0.9.126,
+                // #5655).
+                let guarded = f.child_by_field_name("optional_chain").is_some();
+                call.ts_property_path = self.ts_direct_property_receiver(obj, guarded);
             }
             if self.is("c_sharp")
                 && let Some(f) = n.child_by_field_name("function")

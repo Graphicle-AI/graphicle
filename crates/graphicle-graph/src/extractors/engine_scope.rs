@@ -3920,9 +3920,15 @@ pub fn ts_property_shape(
 /// `_ts_receiver_property_path` (Graphify 0.9.123, 809666e5): a dotted
 /// receiver path `base.a.b!` read from the AST, as the base identifier and
 /// `[property, asserted]` hops (at most 8).
+///
+/// `guarded` (Graphify 0.9.126, 3f072acc, #5655): the call itself is an
+/// optional call (`a.b?.c()`), which guards the last receiver; an optional
+/// member access `obj?.prop` guards `obj` the same way, so an optional
+/// property is followed when each optional hop is asserted or guarded.
 pub fn ts_receiver_property_path<'t>(
     receiver: Node<'t>,
     source: &[u8],
+    mut guarded: bool,
 ) -> Option<(Node<'t>, Vec<(String, bool)>)> {
     let mut properties = vec![];
     let mut receiver = Some(receiver);
@@ -3937,12 +3943,11 @@ pub fn ts_receiver_property_path<'t>(
                 None => break,
             }
         }
-        if r.kind_name() == "identifier" && !asserted && !properties.is_empty() {
+        if r.kind_name() == "identifier" && !(asserted || guarded) && !properties.is_empty() {
             properties.reverse();
             return Some((r, properties));
         }
-        if r.kind_name() != "member_expression" || r.child_by_field_name("optional_chain").is_some()
-        {
+        if r.kind_name() != "member_expression" {
             break;
         }
         let Some(name) = r
@@ -3951,7 +3956,9 @@ pub fn ts_receiver_property_path<'t>(
         else {
             break;
         };
-        properties.push((read_text(name, source), asserted));
+        properties.push((read_text(name, source), asserted || guarded));
+        // `obj?.prop` guards `obj`, the next receiver in this reverse walk.
+        guarded = r.child_by_field_name("optional_chain").is_some();
         receiver = r.child_by_field_name("object");
     }
     None
