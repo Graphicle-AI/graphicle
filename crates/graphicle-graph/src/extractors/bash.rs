@@ -71,6 +71,23 @@ fn inline_script_dir_path(raw: &str, script_dir: &Path) -> Option<PathBuf> {
     Some(base.join(&tail[1]))
 }
 const SOURCE_COMMANDS: &[&str] = &["source", "."];
+/// What a GitHub Actions `${{ ... }}` expression becomes (#5565).
+const GHA_PLACEHOLDER: &str = "__GHA_EXPR__";
+/// `bash` options that take a value (#5565).
+const RUNNER_ARG_FLAGS: &[&str] = &["-o", "+o", "-O", "+O", "--rcfile", "--init-file"];
+const RUNNER_NOARG_LONG: &[&str] = &[
+    "--norc",
+    "--noprofile",
+    "--posix",
+    "--login",
+    "--restricted",
+];
+static RUNNER_NOARG_SHORT: LazyLock<Regex> =
+    LazyLock::new(|| compile(r"^[-+][abefhkmnptuvxBCHPlr]+$"));
+/// A command with a parse error in it (a workflow step's text).
+fn has_error_child(node: Node<'_>) -> bool {
+    children(node).any(|c| c.kind() == "ERROR" || c.is_error())
+}
 const RUNNERS: &[&str] = &["bash", "sh", "zsh", "ksh", "dash"];
 /// Non-shell interpreters a pipeline orchestrator hands a script path to
 /// (Graphify 0d2ade6, #3802): `python3 scripts/stage_one.py`, `node build.js`.
@@ -230,11 +247,25 @@ struct Extractor<'tree, 'source> {
     /// Top-level assignments for script invocations (ffc38121): the end
     /// byte of the assignment and its folder; None when assigned more than
     /// once or not a tracked folder.
-    invocation_bases: HashMap<String, (usize, Option<PathBuf>)>,
+    /// A workflow's repository-root variables are set before any line
+    /// (offset None, #5565).
+    invocation_bases: HashMap<String, (Option<usize>, Option<PathBuf>)>,
     /// The scan root ([`super::markdown::active_scan_root`]), absolute, and
     /// where it resolves to: the tree a path this script names must stay in.
     root: Option<PathBuf>,
     real_root: Option<PathBuf>,
+    /// The folder relative paths are read against (#5565).
+    base: PathBuf,
+    /// Lines before the script's first (a workflow `run:` step).
+    line_offset: usize,
+    /// Emit file, entry and function nodes ([`BashSource`]).
+    declarations: bool,
+    /// A GitHub Actions `run:` step ([`BashSource::gha_mode`]).
+    gha: bool,
+    /// `base` was given: `bash_sources` record resolved paths.
+    anchored: bool,
+    /// The variables set before the first line.
+    initial_vars: HashSet<String>,
 }
 impl<'tree> Extractor<'tree, '_> {
     /// Whether a path this script names may be looked at (Graphify 0.9.105,
@@ -262,6 +293,9 @@ impl<'tree> Extractor<'tree, '_> {
         }
         let resolved = resolve(candidate).ok()?;
         self.allowed(&resolved).then_some(resolved)
+    }
+    fn line_of(&self, row: usize) -> usize {
+        row + 1 + self.line_offset
     }
     fn node(&mut self, id: &str, label: &str, line: usize, kind: &str) {
         if !id.is_empty() && self.seen.insert(id.into()) {
@@ -377,7 +411,7 @@ impl<'tree> Extractor<'tree, '_> {
             return;
         };
         let rhs = read_text(value, self.source);
-        let base = bash_assignment_base_with(&rhs, &parent(&self.path), Some(&self.var_bases));
+        let base = bash_assignment_base_with(&rhs, &self.base, Some(&self.var_bases));
         match base {
             Some(base) if self.anchorable_base(&base).is_none() => {
                 self.var_bases.remove(&name);
@@ -452,6 +486,10 @@ impl<'tree> Extractor<'tree, '_> {
                 target_file: Some(&target),
             },
         );
+        // Anchored at a workflow step's folder, a relative target would be
+        // read against the workflow file's own folder later: record the
+        // resolved path instead (#5565).
+        let record = if self.anchored { target.as_str() } else { record };
         let entry = self.site_entry(
             json!({"target_path":record,"source_file":self.path_text,"source_location":format!("L{line}")}),
             site,
@@ -483,8 +521,13 @@ impl<'tree> Extractor<'tree, '_> {
     /// checked by [`Extractor::allowed`] / [`Extractor::probe`] before it is
     /// looked at, and only then by `inputs::exists` / `inputs::is_file`.
     fn source_command(&mut self, raw: &str, line: usize) -> Result<()> {
+        // A target holding a neutralised workflow expression cannot be
+        // known statically (Graphify 0.9.124, #5565).
+        if self.gha && raw.contains(GHA_PLACEHOLDER) {
+            return Ok(());
+        }
         let site = self.snapshot();
-        let script_dir = parent(&self.path);
+        let script_dir = self.base.clone();
         if raw.starts_with(['.', '/']) {
             if let Some(resolved) = self.probe(&script_dir.join(raw))
                 && crate::inputs::exists(&resolved)
@@ -545,6 +588,11 @@ impl<'tree> Extractor<'tree, '_> {
                 } else {
                     self.var_bases.get(&variable).cloned()
                 };
+                // In a workflow step an untracked variable has no script-dir
+                // guess to fall back on (#5565).
+                if self.gha && !variable.is_empty() && tracked.is_none() {
+                    return Ok(());
+                }
                 let mut fallback = None;
                 if let Some(suffix) = bash_source_suffix(raw, tracked.is_some())
                     && (tracked.is_some() || !self.unsafe_vars.contains(&variable))
@@ -556,7 +604,13 @@ impl<'tree> Extractor<'tree, '_> {
                             (self.allowed(&base) && self.allowed(&candidate)).then(|| {
                                 PathBuf::from(paths::normpath(&fsutil::path_string(&candidate)))
                             }),
-                            parent(&base),
+                            // A workflow's repository-root variable is not
+                            // left through `..` (#5565).
+                            if self.gha && self.initial_vars.contains(&variable) {
+                                base.clone()
+                            } else {
+                                parent(&base)
+                            },
                         )
                     } else {
                         (self.probe(&candidate), base.clone())
@@ -597,7 +651,9 @@ impl<'tree> Extractor<'tree, '_> {
             };
             if let Some(sibling) = sibling {
                 self.import_resolved(&sibling, raw, line, true, &site);
-            } else {
+            } else if !self.gha {
+                // In a workflow an unresolved bare name is no repository
+                // file: no opaque `imports` edge (#5565).
                 let id = make_id([raw]);
                 if !id.is_empty() {
                     self.edge(
@@ -617,7 +673,7 @@ impl<'tree> Extractor<'tree, '_> {
         Ok(())
     }
     fn command(&mut self, node: Node<'tree>, parent_id: &str) -> Result<()> {
-        if inside_expansion(node) {
+        if inside_expansion(node) || (self.gha && has_error_child(node)) {
             return Ok(());
         }
         let Some(name_node) = node.child_by_field_name("name").or_else(|| node.child(0)) else {
@@ -627,7 +683,7 @@ impl<'tree> Extractor<'tree, '_> {
         let args = children(node)
             .filter(|n| matches!(n.kind(), "word" | "string" | "concatenation") && *n != name_node)
             .collect::<Vec<_>>();
-        let line = node.start_position().row + 1;
+        let line = self.line_of(node.start_position().row);
         let is_defined = command.as_ref().is_some_and(|s| self.defined.contains(s));
         if command
             .as_deref()
@@ -653,8 +709,12 @@ impl<'tree> Extractor<'tree, '_> {
         } else if !is_defined {
             let runner =
                 command.as_deref().is_some_and(|s| RUNNERS.contains(&s)) && !args.is_empty();
-            let operand = if runner { args[0] } else { name_node };
-            if let Some(resolved) = self.invoked_script(operand, runner) {
+            let operand = if runner {
+                self.runner_target(&args)
+            } else {
+                Some(name_node)
+            };
+            if let Some(resolved) = operand.and_then(|operand| self.invoked_script(operand, runner)) {
                 let mut target = resolved.clone();
                 if !self.path.is_absolute() {
                     let cwd = resolve(&std::env::current_dir().map_err(crate::Error::from)?)?;
@@ -701,13 +761,14 @@ impl<'tree> Extractor<'tree, '_> {
         let interpreter_variable = command.is_none()
             && word.starts_with('$')
             && !word.contains("$(")
-            && !word.contains('/');
+            && !word.contains('/')
+            && !(self.gha && word.contains(GHA_PLACEHOLDER));
         if (known_interpreter || interpreter_variable)
             && let Some(arg) = args.first()
             && let Some(raw) = self
                 .literal(*arg)
                 .filter(|raw| INVOKABLE_SCRIPT_EXTENSIONS.iter().any(|e| raw.ends_with(e)))
-            && let Some(resolved) = self.probe(&parent(&self.path).join(&raw))
+            && let Some(resolved) = self.probe(&self.base.join(&raw))
             && crate::inputs::is_file(&resolved)
         {
             let mut target = resolved.clone();
@@ -741,6 +802,45 @@ impl<'tree> Extractor<'tree, '_> {
         }
         Ok(())
     }
+    /// `_bash_runner_target_arg` (Graphify 0.9.124, #5565): the script
+    /// operand of `bash [options] script`, past option flags and their
+    /// values (`-o name`, `-O extglob`, `--rcfile f`); none for `-c` or
+    /// `-s`, whose operand is not a script file, or an unknown option.
+    fn runner_target(&self, args: &[Node<'tree>]) -> Option<Node<'tree>> {
+        let mut i = 0;
+        while i < args.len() {
+            let node = args[i];
+            let Some(value) = self.literal(node) else {
+                return Some(node);
+            };
+            if value == "--" {
+                return args.get(i + 1).copied();
+            }
+            let signed = value.starts_with(['-', '+']);
+            let short = signed && !value.starts_with("--");
+            if RUNNER_ARG_FLAGS.contains(&value.as_str())
+                || (short
+                    && value.ends_with(['o', 'O'])
+                    && value.len() > 1
+                    && value[1..].chars().all(|c| "abefhkmnptuvxBCHPlroO".contains(c)))
+            {
+                i += 2;
+                continue;
+            }
+            if value.starts_with('-') && short && value[1..].contains(['c', 's']) {
+                return None;
+            }
+            if RUNNER_NOARG_SHORT.is_match(&value) || RUNNER_NOARG_LONG.contains(&value.as_str()) {
+                i += 1;
+                continue;
+            }
+            if signed {
+                return None;
+            }
+            return Some(node);
+        }
+        None
+    }
     /// `invoked_script` (Graphify 0.9.123: 8b196afa #5575, ffc38121,
     /// 4c8f0c76): the script a command runs. A literal operand is a path
     /// beside this script; `$(dirname "$0")/x.sh` is one in its own folder;
@@ -752,7 +852,10 @@ impl<'tree> Extractor<'tree, '_> {
         let mut raw = self.literal(operand);
         let full = read_text(operand, self.source);
         let mut word: &str = &full;
-        let mut base = parent(&self.path);
+        if self.gha && word.contains(GHA_PLACEHOLDER) {
+            return None;
+        }
+        let mut base = self.base.clone();
         if raw.is_none() {
             word = word.strip_prefix('"').unwrap_or(word);
             word = word.strip_suffix('"').unwrap_or(word);
@@ -768,7 +871,9 @@ impl<'tree> Extractor<'tree, '_> {
             {
                 let (offset, tracked) = entry;
                 let tracked = tracked.as_ref()?;
-                if *offset >= operand.start_byte() || m[3].split('/').any(|s| s == "..") {
+                if offset.is_some_and(|o| o >= operand.start_byte())
+                    || m[3].split('/').any(|s| s == "..")
+                {
                     return None;
                 }
                 base = tracked.clone();
@@ -804,8 +909,20 @@ impl<'tree> Extractor<'tree, '_> {
     fn walk(&mut self, node: Node<'tree>, parent_id: &str) -> Result<()> {
         if node.kind() == "function_definition" {
             if let Some(name) = self.function_name(node).filter(|s| !s.is_empty()) {
+                if !self.declarations {
+                    // A workflow step declares nothing: a function's body is
+                    // read as the step's own (#5565).
+                    self.defined.insert(name);
+                    let body = children(node).find(|n| n.kind() == "compound_statement");
+                    self.bodies.push((self.entry.clone(), body));
+                    if let Some(body) = body {
+                        let file = self.file.clone();
+                        self.walk(body, &file)?;
+                    }
+                    return Ok(());
+                }
                 let id = make_id([self.stem.as_str(), name.as_str()]);
-                let line = node.start_position().row + 1;
+                let line = self.line_of(node.start_position().row);
                 self.node(&id, &format!("{name}()"), line, "bash_function");
                 // Its file defines it, inside another function's body too,
                 // as bash does (#5573).
@@ -859,6 +976,9 @@ impl<'tree> Extractor<'tree, '_> {
             return self.command(node, parent_id);
         }
         if node.kind() == "declaration_command" {
+            if !self.declarations {
+                return Ok(());
+            }
             if node.parent().is_some_and(|n| n.kind() == "program") {
                 for child in children(node).filter(|n| n.kind() == "variable_assignment") {
                     if let Some(name) = child.child_by_field_name("name") {
@@ -866,7 +986,7 @@ impl<'tree> Extractor<'tree, '_> {
                         let name = trim(&text);
                         if !name.is_empty() {
                             let id = make_id([self.stem.as_str(), name]);
-                            let line = child.start_position().row + 1;
+                            let line = self.line_of(child.start_position().row);
                             self.node(&id, name, line, "code");
                             self.edge(
                                 &self.file.clone(),
@@ -901,6 +1021,10 @@ impl<'tree> Extractor<'tree, '_> {
             if child.kind() == "function_definition" {
                 continue;
             }
+            if child.kind() == "command" && self.gha && has_error_child(child) {
+                self.walk_calls(child, caller, seen);
+                continue;
+            }
             if child.kind() == "command"
                 && call_allowed(child)
                 && let Some(name_node) =
@@ -922,6 +1046,10 @@ impl<'tree> Extractor<'tree, '_> {
                     .filter(|s| !s.is_empty())
             {
                 if self.defined.contains(&name) {
+                    if !self.declarations {
+                        self.walk_calls(child, caller, seen);
+                        continue;
+                    }
                     let target = make_id([self.stem.as_str(), name.as_str()]);
                     if !target.is_empty() && seen.insert((caller.into(), target.clone())) {
                         self.edge(
@@ -929,7 +1057,7 @@ impl<'tree> Extractor<'tree, '_> {
                             &target,
                             "calls",
                             EdgeEvidence {
-                                line: child.start_position().row + 1,
+                                line: self.line_of(child.start_position().row),
                                 inferred: false,
                                 context: Some("call"),
                                 target_file: None,
@@ -940,7 +1068,7 @@ impl<'tree> Extractor<'tree, '_> {
                     && !RUNNERS.contains(&name.as_str())
                     && self.raw_seen.insert((caller.into(), name.clone()))
                 {
-                    self.raw_calls.push(json!({"language":"bash","callee":name,"caller_nid":caller,"source_file":self.path_text,"source_location":format!("L{}",child.start_position().row+1)}));
+                    self.raw_calls.push(json!({"language":"bash","callee":name,"caller_nid":caller,"source_file":self.path_text,"source_location":format!("L{}",self.line_of(child.start_position().row))}));
                 }
             }
             self.walk_calls(child, caller, seen);
@@ -954,20 +1082,133 @@ pub fn extract_bash(path: &Path) -> Result<Value> {
             return Ok(json!({"nodes":[],"edges":[],"error":io_compat::read_error(&error,path)}));
         }
     };
+    extract_bash_source(
+        &source[..],
+        BashSource {
+            scan_root: super::markdown::active_scan_root(),
+            ..BashSource::new(path)
+        },
+    )
+}
+/// Where in-memory Bash text comes from (`extract_bash_source`, Graphify
+/// 0.9.124, #5565): a workflow step's `run:` script is read as Bash
+/// anchored at the step's folder, with the workflow file's own node as
+/// both file and entry, its lines offset to the workflow's.
+pub struct BashSource<'a> {
+    pub source_path: &'a Path,
+    /// The folder relative paths are read against (default: the source
+    /// path's folder); when set, `bash_sources` record resolved paths.
+    pub base_dir: Option<PathBuf>,
+    pub file_nid: Option<String>,
+    pub entry_nid: Option<String>,
+    /// The tree every path must stay in; None: only UNC paths are refused.
+    pub scan_root: Option<PathBuf>,
+    pub line_offset: usize,
+    /// Emit the file, entry and function nodes and their edges.
+    pub include_declarations: bool,
+    /// Variables set before the first line (GITHUB_WORKSPACE).
+    pub initial_var_bases: HashMap<String, PathBuf>,
+    /// A GitHub Actions `run:` step: `${{ ... }}` expressions are opaque.
+    pub gha_mode: bool,
+}
+impl<'a> BashSource<'a> {
+    pub fn new(source_path: &'a Path) -> Self {
+        BashSource {
+            source_path,
+            base_dir: None,
+            file_nid: None,
+            entry_nid: None,
+            scan_root: None,
+            line_offset: 0,
+            include_declarations: true,
+            initial_var_bases: HashMap::new(),
+            gha_mode: false,
+        }
+    }
+}
+/// `_neutralize_gha_expressions`: each `${{ ... }}` becomes
+/// `${__GHA_EXPR__}` plus the newlines it spanned, so no expression text
+/// reaches the parser and line numbers stay.
+pub fn neutralize_gha_expressions(text: &str) -> String {
+    if !text.contains("${{") {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(found) = text[i..].find("${{") else {
+            out.push_str(&text[i..]);
+            break;
+        };
+        let start = i + found;
+        out.push_str(&text[i..start]);
+        let mut j = start + 3;
+        let mut in_single = false;
+        while j < bytes.len() {
+            let c = bytes[j];
+            if in_single {
+                if c == b'\'' && bytes.get(j + 1) == Some(&b'\'') {
+                    j += 2;
+                    continue;
+                }
+                if c == b'\'' {
+                    in_single = false;
+                }
+                j += 1;
+                continue;
+            }
+            if c == b'\'' {
+                in_single = true;
+                j += 1;
+                continue;
+            }
+            if bytes[j..].starts_with(b"}}") {
+                j += 2;
+                break;
+            }
+            j += 1;
+        }
+        let j = j.min(bytes.len());
+        out.push_str("${");
+        out.push_str(GHA_PLACEHOLDER);
+        out.push('}');
+        out.push_str(&"\n".repeat(bytes[start..j].iter().filter(|b| **b == b'\n').count()));
+        i = j;
+    }
+    out
+}
+/// `extract_bash_source`: Bash extraction of in-memory text.
+pub fn extract_bash_source(source: &[u8], options: BashSource<'_>) -> Result<Value> {
+    let neutralized;
+    let source = if options.gha_mode {
+        neutralized = neutralize_gha_expressions(&String::from_utf8_lossy(source)).into_bytes();
+        &neutralized[..]
+    } else {
+        source
+    };
+    let path = options.source_path;
     let mut parser = tree_sitter::Parser::new();
     if let Err(error) = parser.set_language(&tree_sitter_bash::LANGUAGE.into()) {
         return Ok(json!({"nodes":[],"edges":[],"error":error.to_string()}));
     }
-    let Some(tree) = parser.parse(&source, None) else {
+    let Some(tree) = parser.parse(source, None) else {
         return Ok(json!({"nodes":[],"edges":[],"error":"Bash parse cancelled"}));
     };
     let text = fsutil::path_string(path);
     let parts = path_syntax::posix_parts(&text);
     let name = path_syntax::posix_name(&parts);
-    let file = make_id([text.as_str()]);
-    let entry = file.clone() + "__entry";
+    let file = options
+        .file_nid
+        .clone()
+        .unwrap_or_else(|| make_id([text.as_str()]));
+    let entry = options
+        .entry_nid
+        .clone()
+        .unwrap_or_else(|| file.clone() + "__entry");
+    let base = options.base_dir.clone().unwrap_or_else(|| parent(path));
     let mut ex = Extractor {
-        source: &source,
+        source,
         path: path.into(),
         path_text: text,
         stem: file_stem(path),
@@ -986,43 +1227,60 @@ pub fn extract_bash(path: &Path) -> Result<Value> {
         blocked_vars: HashSet::new(),
         unsafe_vars: HashSet::new(),
         deferred_sources: vec![],
-        invocation_bases: HashMap::new(),
+        // GITHUB_WORKSPACE is set before the first line (#5565).
+        invocation_bases: options
+            .initial_var_bases
+            .iter()
+            .map(|(k, v)| (k.clone(), (None, Some(v.clone()))))
+            .collect(),
         root: None,
         real_root: None,
+        base: base.clone(),
+        line_offset: options.line_offset,
+        declarations: options.include_declarations,
+        gha: options.gha_mode,
+        anchored: options.base_dir.is_some(),
+        initial_vars: options.initial_var_bases.keys().cloned().collect(),
     };
-    if let Some(root) = super::markdown::active_scan_root() {
-        let root = crate::detect_ignore::absolute_lexical(&root);
+    ex.var_bases.extend(options.initial_var_bases.clone());
+    if let Some(root) = &options.scan_root {
+        let root = crate::detect_ignore::absolute_lexical(root);
         ex.real_root = fsutil::resolve_missing(&root).ok();
         ex.root = Some(root);
     }
-    ex.node(&file, name, 1, "file");
-    ex.node(&entry, &format!("{name} script"), 1, "bash_entrypoint");
-    ex.edge(
-        &file,
-        &entry,
-        "contains",
-        EdgeEvidence {
-            line: 1,
-            inferred: false,
-            context: None,
-            target_file: None,
-        },
-    );
+    if ex.declarations {
+        ex.node(&file, name, 1, "file");
+        ex.node(&entry, &format!("{name} script"), 1, "bash_entrypoint");
+        ex.edge(
+            &file,
+            &entry,
+            "contains",
+            EdgeEvidence {
+                line: 1,
+                inferred: false,
+                context: None,
+                target_file: None,
+            },
+        );
+    }
     ex.prescan(tree.root_node());
     for assignment in children(tree.root_node()).filter(|n| n.kind() == "variable_assignment") {
         // Script invocations read each top-level assignment once; a
         // repeated one makes the folder uncertain (ffc38121).
         if let Some(name) = assignment.child_by_field_name("name") {
-            let text = read_text(name, &source);
+            let text = read_text(name, source);
             let name = trim(&text);
             if !name.is_empty() {
-                let base = assignment.child_by_field_name("value").and_then(|value| {
-                    bash_assignment_base(&read_text(value, &source), &parent(path))
-                });
+                let base = assignment
+                    .child_by_field_name("value")
+                    .and_then(|value| bash_assignment_base(&read_text(value, source), &base));
                 let repeated = ex.invocation_bases.contains_key(name);
                 ex.invocation_bases.insert(
                     name.into(),
-                    (assignment.end_byte(), if repeated { None } else { base }),
+                    (
+                        Some(assignment.end_byte()),
+                        if repeated { None } else { base },
+                    ),
                 );
             }
         }

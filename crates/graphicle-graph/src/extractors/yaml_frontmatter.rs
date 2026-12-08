@@ -56,6 +56,12 @@ struct Builder {
     texts: Vec<Option<String>>,
     mark: usize,
     text: Option<String>,
+    /// Per node: a `str`-tagged scalar, and a block (`|`, `>`) scalar
+    /// (Graphify 0.9.124, #5565: a workflow's `run:` text and its line).
+    strs: Vec<bool>,
+    blocks: Vec<bool>,
+    scalar_str: bool,
+    scalar_block: bool,
 }
 impl Builder {
     fn add(&mut self, node: Node, anchor: usize) -> usize {
@@ -63,6 +69,8 @@ impl Builder {
         self.nodes.push(node);
         self.lines.push(self.mark);
         self.texts.push(self.text.take());
+        self.strs.push(std::mem::take(&mut self.scalar_str));
+        self.blocks.push(std::mem::take(&mut self.scalar_block));
         if anchor > 0 {
             self.anchors.insert(anchor, id);
         }
@@ -106,6 +114,9 @@ impl MarkedEventReceiver for Builder {
                     } else {
                         match scalar(&text, &kind, implicit) {
                             Ok(value) => {
+                                self.scalar_str = kind == "str";
+                                self.scalar_block =
+                                    matches!(style, TScalarStyle::Literal | TScalarStyle::Folded);
                                 self.add(Node::Scalar(value), anchor);
                             }
                             Err(error) if self.nonfinite && error.to_string() == NON_JSON_FLOAT => {
@@ -676,6 +687,8 @@ pub struct Tree {
     nodes: Vec<Node>,
     lines: Vec<usize>,
     texts: Vec<Option<String>>,
+    strs: Vec<bool>,
+    blocks: Vec<bool>,
     /// The root node of each document.
     pub roots: Vec<usize>,
 }
@@ -706,6 +719,18 @@ impl Tree {
     /// The 1-based line a node starts on.
     pub fn line(&self, id: usize) -> usize {
         self.lines[self.resolve(id)]
+    }
+    /// `_scalar_str`: the value of a `str` scalar node, else None.
+    pub fn scalar_str(&self, id: usize) -> Option<&str> {
+        let id = self.resolve(id);
+        match &self.nodes[id] {
+            Node::Scalar(Value::String(text)) if self.strs[id] => Some(text),
+            _ => None,
+        }
+    }
+    /// Whether a scalar node is written as a block (`|` or `>`).
+    pub fn is_block(&self, id: usize) -> bool {
+        self.blocks[self.resolve(id)]
     }
     /// The items of a sequence node.
     pub fn items(&self, id: usize) -> Vec<usize> {
@@ -797,6 +822,8 @@ pub fn parse_all_with_tree(text: &str) -> Result<(Vec<Loaded>, Tree)> {
         nodes: builder.nodes,
         lines: builder.lines,
         texts: builder.texts,
+        strs: builder.strs,
+        blocks: builder.blocks,
         roots: builder.roots,
     };
     Ok((docs, tree))

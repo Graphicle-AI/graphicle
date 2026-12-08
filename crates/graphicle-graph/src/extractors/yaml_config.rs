@@ -13,7 +13,11 @@ use super::{
 };
 use crate::{fsutil, ids::normalize_id, io_compat, python_compat};
 use serde_json::{Value, json};
-use std::{collections::HashSet, io::Read, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 pub const YAML_MAX_BYTES: usize = 1_048_576;
 const MAX_PAIRS: usize = 500;
@@ -121,7 +125,9 @@ fn is_config_yaml(
     if CONFIG_YAML_NAMES.contains(&casefold(name).as_str()) {
         return true;
     }
-    if casefold(str_path).contains("/.github/workflows/") {
+    if casefold(str_path).contains("/.github/workflows/")
+        || github_workflow_repo_root(Path::new(str_path)).is_some()
+    {
         return true;
     }
     let entries = match data {
@@ -359,6 +365,381 @@ impl Walk {
     }
 }
 
+/// The folder names of a path, case-folded.
+fn folded_parts(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|c| casefold(&c.as_os_str().to_string_lossy()))
+        .collect()
+}
+
+/// `path.parents[n]`, lexically.
+fn ancestor(path: &Path, n: usize) -> Option<PathBuf> {
+    path.ancestors().nth(n + 1).map(Path::to_path_buf)
+}
+
+/// `_github_workflow_repo_root` (Graphify 0.9.124, #5565): the repository
+/// root of a file directly under `.github/workflows/`.
+fn github_workflow_repo_root(path: &Path) -> Option<PathBuf> {
+    let parts = folded_parts(path);
+    let n = parts.len();
+    (n >= 3 && parts[n - 3] == ".github" && parts[n - 2] == "workflows")
+        .then(|| ancestor(path, 2))
+        .flatten()
+}
+
+/// `_composite_action_repo_root`: for an `action.yml`/`action.yaml`, the
+/// folder holding its nearest `.github`, else the scan root, else its own
+/// folder.
+fn composite_action_repo_root(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_string_lossy();
+    if !["action.yml", "action.yaml"].contains(&casefold(&name).as_str()) {
+        return None;
+    }
+    let parts = folded_parts(path);
+    for index in (0..parts.len().saturating_sub(1)).rev() {
+        if parts[index] == ".github" {
+            return ancestor(path, parts.len() - index - 1);
+        }
+    }
+    super::markdown::active_scan_root().or_else(|| path.parent().map(Path::to_path_buf))
+}
+
+/// A mapping node's values by key (`dict` of `_mapping_pairs`).
+fn mapping(tree: &Tree, id: usize) -> HashMap<String, usize> {
+    tree.pairs(id)
+        .into_iter()
+        .map(|(key, _, value)| (key, value))
+        .collect()
+}
+
+/// A `run` default: absent (None), or present as a string or not.
+type Setting = Option<Option<String>>;
+
+fn setting(tree: &Tree, map: &HashMap<String, usize>, key: &str) -> Setting {
+    map.get(key)
+        .map(|&id| tree.scalar_str(id).map(str::to_string))
+}
+
+/// `_run_defaults`: `(shell, working-directory)` of `defaults.run`.
+fn run_defaults(tree: &Tree, id: usize) -> (Setting, Setting) {
+    if tree.kind(id) != TreeKind::Map {
+        return (None, None);
+    }
+    let Some(&defaults) = mapping(tree, id).get("defaults") else {
+        return (None, None);
+    };
+    if tree.kind(defaults) != TreeKind::Map {
+        return (None, None);
+    }
+    let Some(&run) = mapping(tree, defaults).get("run") else {
+        return (None, None);
+    };
+    if tree.kind(run) != TreeKind::Map {
+        return (None, None);
+    }
+    let run = mapping(tree, run);
+    (
+        setting(tree, &run, "shell"),
+        setting(tree, &run, "working-directory"),
+    )
+}
+
+/// `_runs_on_defaults_to_bash`: `runs-on` names, with no expression, a
+/// runner whose default shell is Bash (not Windows, not only
+/// self-hosted/architecture labels).
+fn runs_on_defaults_to_bash(tree: &Tree, id: usize) -> bool {
+    const NON_OS: &[&str] = &["self-hosted", "x64", "x86", "arm", "arm64"];
+    let label = |id: usize| -> Option<String> {
+        let value = tree.scalar_str(id)?;
+        let cleaned = casefold(value.trim());
+        if cleaned.is_empty() || cleaned.contains('$') {
+            return None;
+        }
+        let windows = cleaned.starts_with("windows")
+            || cleaned
+                .split(|c: char| c == '-' || c == '_' || c == '/' || c.is_whitespace())
+                .any(|part| part == "windows");
+        (!windows).then_some(cleaned)
+    };
+    match tree.kind(id) {
+        TreeKind::Scalar => label(id).is_some_and(|l| !NON_OS.contains(&l.as_str())),
+        TreeKind::Seq => {
+            let items = tree.items(id);
+            if items.is_empty() {
+                return false;
+            }
+            let mut labels = vec![];
+            for item in items {
+                match label(item) {
+                    Some(l) => labels.push(l),
+                    None => return false,
+                }
+            }
+            labels.iter().any(|l| !NON_OS.contains(&l.as_str()))
+        }
+        TreeKind::Map => {
+            let runs = mapping(tree, id);
+            if let Some(&group) = runs.get("group")
+                && tree
+                    .scalar_str(group)
+                    .is_none_or(|g| g.is_empty() || g.contains('$'))
+            {
+                return false;
+            }
+            match runs.get("labels") {
+                Some(&labels) if tree.kind(labels) != TreeKind::Map => {
+                    runs_on_defaults_to_bash(tree, labels)
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+/// `_is_bash_shell`: the shell runs Bash (or another POSIX shell); an
+/// absent shell is the runner's default.
+fn is_bash_shell(shell: &Setting, default_is_bash: bool) -> bool {
+    let Some(shell) = shell else {
+        return default_is_bash;
+    };
+    let Some(shell) = shell else {
+        return false;
+    };
+    let cleaned = shell.trim();
+    if cleaned.is_empty() || cleaned.contains('$') || cleaned.contains('\0') {
+        return false;
+    }
+    let tokens = cleaned.split_whitespace().collect::<Vec<_>>();
+    let name = |token: &str| casefold(token.rsplit('/').next().unwrap_or(token));
+    let Some(&first) = tokens.first() else {
+        return false;
+    };
+    let mut exe = name(first);
+    if exe == "env" {
+        exe = tokens[1..]
+            .iter()
+            .copied()
+            .find(|t| !t.starts_with('-') && !t.contains('='))
+            .map(name)
+            .unwrap_or_default();
+    }
+    ["bash", "sh", "zsh", "ksh", "dash"].contains(&exe.as_str())
+}
+
+/// `_resolve_safe` for a workflow's own folders: `candidate` resolved, when
+/// it is no UNC path and lies inside `ceiling` (or where it resolves to)
+/// both before and after its links are followed. Lexical checks first: a
+/// refused path is never touched.
+fn resolve_within(candidate: &Path, ceiling: &[PathBuf]) -> Option<PathBuf> {
+    let inside = |path: &Path| {
+        let absolute = crate::detect_ignore::absolute_lexical(path);
+        !fsutil::is_unc_like(path)
+            && !fsutil::is_unc_like(&absolute)
+            && ceiling
+                .iter()
+                .any(|root| fsutil::lexically_within(root, &absolute))
+    };
+    if !inside(candidate) {
+        return None;
+    }
+    let resolved = fsutil::resolve_missing(candidate).ok()?;
+    inside(&resolved).then_some(resolved)
+}
+
+/// `_resolve_run_dir`: a step's working directory, inside the ceiling.
+fn resolve_run_dir(repo: &Path, working_directory: &Setting, ceiling: &[PathBuf]) -> Option<PathBuf> {
+    let candidate = match working_directory {
+        None => repo.to_path_buf(),
+        Some(None) => return None,
+        Some(Some(wd)) => {
+            let wd = wd.trim();
+            if wd.is_empty() || wd.starts_with(['/', '\\']) || wd.contains('$') || wd.contains('\0')
+            {
+                return None;
+            }
+            repo.join(wd)
+        }
+    };
+    let resolved = resolve_within(&candidate, ceiling)?;
+    crate::inputs::is_dir(&resolved).then_some(resolved)
+}
+
+/// A list of steps, whether its runner's default shell is Bash, and its
+/// default shell and working directory.
+type StepGroup = (usize, bool, Setting, Setting);
+
+/// The edges, raw calls and `bash_sources` of a workflow's Bash steps.
+type RunEdges = (Vec<Value>, Vec<Value>, Vec<Value>);
+
+/// `_extract_workflow_run_edges` (Graphify 0.9.124, #5565): each `run:`
+/// step of a workflow job (or of a composite action) whose shell is Bash
+/// is read as Bash in memory, anchored at the step's working directory
+/// with GITHUB_WORKSPACE at the repository root. Every folder and every
+/// path a step names stays inside the scan root (or, with none, the
+/// repository) and is checked before it is looked at; nothing is run and
+/// no file is written.
+fn workflow_run_edges(
+    path: &Path,
+    tree: &Tree,
+    root: usize,
+    file_nid: &str,
+    repo_root: &Path,
+    composite: bool,
+) -> RunEdges {
+    let none = (vec![], vec![], vec![]);
+    if tree.kind(root) != TreeKind::Map {
+        return none;
+    }
+    let absolute_repo = crate::detect_ignore::absolute_lexical(repo_root);
+    if fsutil::is_unc_like(repo_root) || fsutil::is_unc_like(&absolute_repo) {
+        return none;
+    }
+    let scan_root = super::markdown::active_scan_root();
+    let ceiling_root = match &scan_root {
+        Some(root) => crate::detect_ignore::absolute_lexical(root),
+        None => match fsutil::resolve_missing(&absolute_repo) {
+            Ok(resolved) => resolved,
+            Err(_) => return none,
+        },
+    };
+    let mut ceiling = vec![ceiling_root.clone()];
+    if let Ok(real) = fsutil::resolve_missing(&ceiling_root)
+        && real != ceiling_root
+    {
+        ceiling.push(real);
+    }
+    let Some(repo) = resolve_within(&absolute_repo, &ceiling) else {
+        return none;
+    };
+    let top = mapping(tree, root);
+    let (workflow_shell, workflow_wd) = run_defaults(tree, root);
+    let mut groups: Vec<StepGroup> = vec![];
+    if composite {
+        if let Some(&runs) = top.get("runs")
+            && tree.kind(runs) == TreeKind::Map
+        {
+            let runs = mapping(tree, runs);
+            let using = runs.get("using").and_then(|&u| tree.scalar_str(u));
+            if using.is_some_and(|u| casefold(u.trim()) == "composite")
+                && let Some(&steps) = runs.get("steps")
+                && tree.kind(steps) == TreeKind::Seq
+            {
+                groups.push((steps, false, None, None));
+            }
+        }
+    } else if let Some(&jobs) = top.get("jobs")
+        && tree.kind(jobs) == TreeKind::Map
+    {
+        for (_, _, job) in tree.pairs(jobs) {
+            if tree.kind(job) != TreeKind::Map {
+                continue;
+            }
+            let job_map = mapping(tree, job);
+            let Some(&steps) = job_map.get("steps") else {
+                continue;
+            };
+            if tree.kind(steps) != TreeKind::Seq {
+                continue;
+            }
+            let (job_shell, job_wd) = run_defaults(tree, job);
+            let shell = if job_shell.is_none() {
+                workflow_shell.clone()
+            } else {
+                job_shell
+            };
+            let wd = if job_wd.is_none() {
+                workflow_wd.clone()
+            } else {
+                job_wd
+            };
+            let default_is_bash = job_map
+                .get("runs-on")
+                .is_some_and(|&r| runs_on_defaults_to_bash(tree, r));
+            groups.push((steps, default_is_bash, shell, wd));
+        }
+    }
+    let (mut edges, mut raw_calls, mut sources) = none;
+    let mut seen_edges = HashSet::new();
+    let mut seen_raw = HashSet::new();
+    let text = |value: &Value, key: &str| python_compat::string(value.get(key).unwrap_or(&json!("")));
+    for (steps, default_is_bash, group_shell, group_wd) in groups {
+        for step in tree.items(steps) {
+            if tree.kind(step) != TreeKind::Map {
+                continue;
+            }
+            let step_map = mapping(tree, step);
+            let Some(&run) = step_map.get("run") else {
+                continue;
+            };
+            let Some(run_text) = tree.scalar_str(run).filter(|t| !t.trim().is_empty()) else {
+                continue;
+            };
+            let shell = if step_map.contains_key("shell") {
+                setting(tree, &step_map, "shell")
+            } else {
+                group_shell.clone()
+            };
+            if !is_bash_shell(&shell, default_is_bash) {
+                continue;
+            }
+            let wd = if step_map.contains_key("working-directory") {
+                setting(tree, &step_map, "working-directory")
+            } else {
+                group_wd.clone()
+            };
+            let Some(run_dir) = resolve_run_dir(&repo, &wd, &ceiling) else {
+                continue;
+            };
+            let line_offset = tree.line(run) - 1 + usize::from(tree.is_block(run));
+            let Ok(result) = super::bash::extract_bash_source(
+                run_text.as_bytes(),
+                super::bash::BashSource {
+                    base_dir: Some(run_dir),
+                    file_nid: Some(file_nid.to_string()),
+                    entry_nid: Some(file_nid.to_string()),
+                    scan_root: Some(ceiling_root.clone()),
+                    line_offset,
+                    include_declarations: false,
+                    initial_var_bases: HashMap::from([("GITHUB_WORKSPACE".to_string(), repo.clone())]),
+                    gha_mode: true,
+                    ..super::bash::BashSource::new(path)
+                },
+            ) else {
+                continue;
+            };
+            if result.get("error").is_some() {
+                continue;
+            }
+            for edge in result["edges"].as_array().into_iter().flatten() {
+                let key = (
+                    text(edge, "source"),
+                    text(edge, "target"),
+                    text(edge, "relation"),
+                    text(edge, "source_location"),
+                );
+                if seen_edges.insert(key) {
+                    edges.push(edge.clone());
+                }
+            }
+            let step_sources = result["bash_sources"].as_array().cloned().unwrap_or_default();
+            if !step_sources.is_empty() {
+                sources.extend(step_sources);
+                for call in result["raw_calls"].as_array().into_iter().flatten() {
+                    let key = (
+                        text(call, "caller_nid"),
+                        text(call, "callee"),
+                        text(call, "source_location"),
+                    );
+                    if seen_raw.insert(key) {
+                        raw_calls.push(call.clone());
+                    }
+                }
+            }
+        }
+    }
+    (edges, raw_calls, sources)
+}
+
 /// `{"nodes": [], "edges": [], key: value}`.
 fn empty(key: &str, value: impl Into<Value>) -> Value {
     let mut out = json!({"nodes":[],"edges":[]});
@@ -434,6 +815,17 @@ pub fn extract_yaml(path: &Path) -> Value {
     };
     let file_nid = make_id([str_path.as_str()]);
     walk.node(&file_nid, &name, 1);
+    // GitHub Actions `run:` steps read as Bash (Graphify 0.9.124, #5565).
+    let workflow_root = github_workflow_repo_root(path);
+    let action_root = if workflow_root.is_none() {
+        composite_action_repo_root(path)
+    } else {
+        None
+    };
+    let composite = workflow_root.is_none();
+    let gha_root = workflow_root.or(action_root);
+    let mut bash_sources = vec![];
+    let mut raw_calls = vec![];
     let multi = config_docs.len() > 1;
     for (index, (doc, root)) in config_docs.into_iter().enumerate() {
         if multi {
@@ -455,8 +847,20 @@ pub fn extract_yaml(path: &Path) -> Value {
         } else {
             walk.walk(&tree, root, &file_nid, None, 0);
         }
+        if let Some(repo_root) = &gha_root {
+            let (edges, calls, sources) =
+                workflow_run_edges(path, &tree, root, &file_nid, repo_root, composite);
+            walk.edges.extend(edges);
+            bash_sources.extend(sources);
+            raw_calls.extend(calls);
+        }
     }
-    json!({"nodes":walk.nodes,"edges":walk.edges})
+    let mut out = json!({"nodes":walk.nodes,"edges":walk.edges});
+    if !bash_sources.is_empty() {
+        out["bash_sources"] = bash_sources.into();
+        out["raw_calls"] = raw_calls.into();
+    }
+    out
 }
 
 #[cfg(test)]

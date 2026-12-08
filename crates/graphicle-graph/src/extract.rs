@@ -1786,6 +1786,10 @@ fn language_passes<P: PerFile>(
         .enumerate()
         .filter(|(_, (r, p))| {
             [".sh", ".bash"].contains(&languages::suffix(p).as_str())
+                // A workflow's Bash steps (Graphify 0.9.124, #5565).
+                || r.key("bash_sources")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
                 || r.nodes().into_iter().flatten().any(|n| {
                     n.rec_get("metadata")
                         .is_some_and(|m| m["language"] == "bash")
