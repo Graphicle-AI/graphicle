@@ -485,7 +485,11 @@ impl<'tree> Extractor<'tree, '_> {
         // Anchored at a workflow step's folder, a relative target would be
         // read against the workflow file's own folder later: record the
         // resolved path instead (#5565).
-        let record = if self.anchored { target.as_str() } else { record };
+        let record = if self.anchored {
+            target.as_str()
+        } else {
+            record
+        };
         let entry = self.site_entry(
             json!({"target_path":record,"source_file":self.path_text,"source_location":format!("L{line}")}),
             site,
@@ -712,7 +716,8 @@ impl<'tree> Extractor<'tree, '_> {
             } else {
                 Some(name_node)
             };
-            if let Some(resolved) = operand.and_then(|operand| self.invoked_script(operand, runner)) {
+            if let Some(resolved) = operand.and_then(|operand| self.invoked_script(operand, runner))
+            {
                 let mut target = resolved.clone();
                 if !self.path.is_absolute() {
                     let cwd = resolve(&std::env::current_dir().map_err(crate::Error::from)?)?;
@@ -820,7 +825,9 @@ impl<'tree> Extractor<'tree, '_> {
                 || (short
                     && value.ends_with(['o', 'O'])
                     && value.len() > 1
-                    && value[1..].chars().all(|c| "abefhkmnptuvxBCHPlroO".contains(c)))
+                    && value[1..]
+                        .chars()
+                        .all(|c| "abefhkmnptuvxBCHPlroO".contains(c)))
             {
                 i += 2;
                 continue;

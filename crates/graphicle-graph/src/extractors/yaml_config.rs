@@ -547,7 +547,11 @@ fn resolve_within(candidate: &Path, ceiling: &[PathBuf]) -> Option<PathBuf> {
 }
 
 /// `_resolve_run_dir`: a step's working directory, inside the ceiling.
-fn resolve_run_dir(repo: &Path, working_directory: &Setting, ceiling: &[PathBuf]) -> Option<PathBuf> {
+fn resolve_run_dir(
+    repo: &Path,
+    working_directory: &Setting,
+    ceiling: &[PathBuf],
+) -> Option<PathBuf> {
     let candidate = match working_directory {
         None => repo.to_path_buf(),
         Some(None) => return None,
@@ -661,7 +665,8 @@ fn workflow_run_edges(
     let (mut edges, mut raw_calls, mut sources) = none;
     let mut seen_edges = HashSet::new();
     let mut seen_raw = HashSet::new();
-    let text = |value: &Value, key: &str| python_compat::string(value.get(key).unwrap_or(&json!("")));
+    let text =
+        |value: &Value, key: &str| python_compat::string(value.get(key).unwrap_or(&json!("")));
     for (steps, default_is_bash, group_shell, group_wd) in groups {
         for step in tree.items(steps) {
             if tree.kind(step) != TreeKind::Map {
@@ -690,7 +695,10 @@ fn workflow_run_edges(
             let Some(run_dir) = resolve_run_dir(&repo, &wd, &ceiling) else {
                 continue;
             };
-            let line_offset = tree.line(run) - 1 + usize::from(tree.is_block(run));
+            // Upstream takes the `|`/`>` indicator's line plus one; the
+            // parser here already marks a block scalar at its first
+            // content line, and any other scalar at its own line.
+            let line_offset = tree.line(run) - 1;
             let Ok(result) = super::bash::extract_bash_source(
                 run_text.as_bytes(),
                 super::bash::BashSource {
@@ -700,7 +708,10 @@ fn workflow_run_edges(
                     scan_root: Some(ceiling_root.clone()),
                     line_offset,
                     include_declarations: false,
-                    initial_var_bases: HashMap::from([("GITHUB_WORKSPACE".to_string(), repo.clone())]),
+                    initial_var_bases: HashMap::from([(
+                        "GITHUB_WORKSPACE".to_string(),
+                        repo.clone(),
+                    )]),
                     gha_mode: true,
                     ..super::bash::BashSource::new(path)
                 },
@@ -721,7 +732,10 @@ fn workflow_run_edges(
                     edges.push(edge.clone());
                 }
             }
-            let step_sources = result["bash_sources"].as_array().cloned().unwrap_or_default();
+            let step_sources = result["bash_sources"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             if !step_sources.is_empty() {
                 sources.extend(step_sources);
                 for call in result["raw_calls"].as_array().into_iter().flatten() {

@@ -93,16 +93,32 @@ fn github_workflow_run_steps_emit_script_edges() {
          \x20     - run: bash scripts/check.sh\n\
          \x20     - run: ./scripts/lint\n",
     );
-    let check = write(&root.join("scripts/check.sh"), "#!/usr/bin/env bash\necho checked\n");
-    let lint = write(&root.join("scripts/lint"), "#!/usr/bin/env bash\necho linted\n");
+    let check = write(
+        &root.join("scripts/check.sh"),
+        "#!/usr/bin/env bash\necho checked\n",
+    );
+    let lint = write(
+        &root.join("scripts/lint"),
+        "#!/usr/bin/env bash\necho linted\n",
+    );
     let result = extract(&[ci, check, lint], &options(&root)).unwrap();
     let edges = edges4(&result);
     assert!(
-        edges.contains(&e4("github_workflows_ci", "calls", "scripts_check_sh__entry", "L7")),
+        edges.contains(&e4(
+            "github_workflows_ci",
+            "calls",
+            "scripts_check_sh__entry",
+            "L7"
+        )),
         "{edges:?}"
     );
     assert!(
-        edges.contains(&e4("github_workflows_ci", "calls", "scripts_lint__entry", "L8")),
+        edges.contains(&e4(
+            "github_workflows_ci",
+            "calls",
+            "scripts_lint__entry",
+            "L8"
+        )),
         "{edges:?}"
     );
     let mut data = result.clone();
@@ -146,13 +162,31 @@ fn github_workflow_multiline_flags_working_dir_and_source() {
     );
     let files = vec![
         ci,
-        write(&root.join("scripts/check.sh"), "#!/usr/bin/env bash\necho ok\n"),
-        write(&root.join("scripts/skip.sh"), "#!/usr/bin/env bash\necho skip\n"),
-        write(&root.join("scripts/skip_s.sh"), "#!/usr/bin/env bash\necho skip_s\n"),
-        write(&root.join("scripts/lint"), "#!/usr/bin/env bash\necho lint\n"),
+        write(
+            &root.join("scripts/check.sh"),
+            "#!/usr/bin/env bash\necho ok\n",
+        ),
+        write(
+            &root.join("scripts/skip.sh"),
+            "#!/usr/bin/env bash\necho skip\n",
+        ),
+        write(
+            &root.join("scripts/skip_s.sh"),
+            "#!/usr/bin/env bash\necho skip_s\n",
+        ),
+        write(
+            &root.join("scripts/lint"),
+            "#!/usr/bin/env bash\necho lint\n",
+        ),
         write(&root.join("scripts/verify.py"), "print('ok')\n"),
-        write(&root.join("scripts/lib.sh"), "lib_helper() { echo helper; }\n"),
-        write(&root.join("sub/inner.sh"), "#!/usr/bin/env bash\necho inner\n"),
+        write(
+            &root.join("scripts/lib.sh"),
+            "lib_helper() { echo helper; }\n",
+        ),
+        write(
+            &root.join("sub/inner.sh"),
+            "#!/usr/bin/env bash\necho inner\n",
+        ),
     ];
     let result = extract(&files, &options(&root)).unwrap();
     let edges = edges4(&result);
@@ -197,8 +231,14 @@ fn github_workflow_bash_features_and_sibling_calls() {
     );
     let files = vec![
         ci,
-        write(&root.join("scripts/check.sh"), "#!/usr/bin/env bash\necho ok\n"),
-        write(&root.join("scripts/lint"), "#!/usr/bin/env bash\necho lint\n"),
+        write(
+            &root.join("scripts/check.sh"),
+            "#!/usr/bin/env bash\necho ok\n",
+        ),
+        write(
+            &root.join("scripts/lint"),
+            "#!/usr/bin/env bash\necho lint\n",
+        ),
         write(&root.join("scripts/lib_a.sh"), "from_a() { from_b; }\n"),
         write(&root.join("scripts/lib_b.sh"), "from_b() { echo b; }\n"),
     ];
@@ -211,7 +251,12 @@ fn github_workflow_bash_features_and_sibling_calls() {
         e4(wf, "imports_from", "scripts_lib_a", "L11"),
         e4(wf, "imports_from", "scripts_lib_b", "L12"),
         e4(wf, "calls", "scripts_lib_a_from_a", "L13"),
-        e4("scripts_lib_a_from_a", "calls", "scripts_lib_b_from_b", "L1"),
+        e4(
+            "scripts_lib_a_from_a",
+            "calls",
+            "scripts_lib_b_from_b",
+            "L1",
+        ),
     ] {
         assert!(edges.contains(&expected), "{expected:?} not in {edges:?}");
     }
@@ -220,7 +265,10 @@ fn github_workflow_bash_features_and_sibling_calls() {
 #[test]
 fn github_workflow_shell_and_runner_gates() {
     let (_dir, root) = tmp();
-    let check = write(&root.join("scripts/check.sh"), "#!/usr/bin/env bash\necho ok\n");
+    let check = write(
+        &root.join("scripts/check.sh"),
+        "#!/usr/bin/env bash\necho ok\n",
+    );
     let ci = write(
         &root.join(".github/workflows/ci.yml"),
         "name: shells\n\
@@ -339,8 +387,14 @@ fn composite_action_run_steps_and_non_composite_action() {
          runs:\n  using: node20\n  main: index.js\n  steps:\n\
          \x20   - shell: bash\n      run: bash scripts/check.sh\n",
     );
-    let check = write(&root.join("scripts/check.sh"), "#!/usr/bin/env bash\necho ok\n");
-    let skip = write(&root.join("scripts/skip.sh"), "#!/usr/bin/env bash\necho skip\n");
+    let check = write(
+        &root.join("scripts/check.sh"),
+        "#!/usr/bin/env bash\necho ok\n",
+    );
+    let skip = write(
+        &root.join("scripts/skip.sh"),
+        "#!/usr/bin/env bash\necho skip\n",
+    );
     let result = extract(&[action, node_action, check, skip], &options(&root)).unwrap();
     let calls = result["edges"]
         .as_array()
@@ -363,7 +417,10 @@ fn composite_action_outside_github_dir() {
          runs:\n  using: composite\n  steps:\n\
          \x20   - shell: bash\n      run: bash scripts/check.sh\n",
     );
-    let check = write(&root.join("scripts/check.sh"), "#!/usr/bin/env bash\necho ok\n");
+    let check = write(
+        &root.join("scripts/check.sh"),
+        "#!/usr/bin/env bash\necho ok\n",
+    );
     let result = extract(&[action, check], &options(&root)).unwrap();
     let calls = result["edges"]
         .as_array()
@@ -386,7 +443,10 @@ const CI_WITH_SOURCE: &str = "name: ci\non: push\njobs:\n  check:\n    runs-on: 
 #[test]
 fn github_workflow_parses_in_memory() {
     let (_dir, root) = tmp();
-    let check = write(&root.join("scripts/check.sh"), "#!/usr/bin/env bash\necho ok\n");
+    let check = write(
+        &root.join("scripts/check.sh"),
+        "#!/usr/bin/env bash\necho ok\n",
+    );
     let lib = write(&root.join("scripts/lib.sh"), "lib_fn() { echo lib; }\n");
     let ci = write(&root.join(".github/workflows/ci.yml"), CI_WITH_SOURCE);
     let first = extract_yaml(&ci);
@@ -406,7 +466,11 @@ fn github_workflow_parses_in_memory() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|s| Path::new(s["target_path"].as_str().unwrap()).canonicalize().unwrap())
+        .map(|s| {
+            Path::new(s["target_path"].as_str().unwrap())
+                .canonicalize()
+                .unwrap()
+        })
         .collect::<Vec<_>>();
     assert_eq!(sources, [lib.canonicalize().unwrap()]);
 }
@@ -414,7 +478,10 @@ fn github_workflow_parses_in_memory() {
 #[test]
 fn github_workflow_extract_pipeline_resolves_sourced_calls() {
     let (_dir, root) = tmp();
-    let check = write(&root.join("scripts/check.sh"), "#!/usr/bin/env bash\necho ok\n");
+    let check = write(
+        &root.join("scripts/check.sh"),
+        "#!/usr/bin/env bash\necho ok\n",
+    );
     let lib = write(&root.join("scripts/lib.sh"), "lib_fn() { echo lib; }\n");
     let ci = write(&root.join(".github/workflows/ci.yml"), CI_WITH_SOURCE);
     let full = extract(&[ci, check, lib], &options(&root)).unwrap();
@@ -432,7 +499,10 @@ fn github_workflow_extract_pipeline_resolves_sourced_calls() {
 #[test]
 fn github_workflow_bash_shopt_flag_o() {
     let (_dir, root) = tmp();
-    let check = write(&root.join("scripts/check.sh"), "#!/usr/bin/env bash\necho ok\n");
+    let check = write(
+        &root.join("scripts/check.sh"),
+        "#!/usr/bin/env bash\necho ok\n",
+    );
     let ci = write(
         &root.join(".github/workflows/shopt.yml"),
         "name: shopt\n\
@@ -462,7 +532,10 @@ fn github_workflow_bash_shopt_flag_o() {
 #[test]
 fn github_workflow_unknown_or_matrix_runs_on_skips_default_bash() {
     let (_dir, root) = tmp();
-    let check = write(&root.join("scripts/check.sh"), "#!/usr/bin/env bash\necho ok\n");
+    let check = write(
+        &root.join("scripts/check.sh"),
+        "#!/usr/bin/env bash\necho ok\n",
+    );
     let ci = write(
         &root.join(".github/workflows/matrix.yml"),
         "name: matrix\n\
