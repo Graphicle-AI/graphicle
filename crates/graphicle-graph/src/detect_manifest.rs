@@ -330,6 +330,11 @@ pub struct ManifestOptions {
     /// (Graphify 0.9.94, #2879).
     pub ast_empty: Option<Vec<String>>,
     pub now: Option<f64>,
+    /// Keep the existing file stamps without reading any source (upstream
+    /// `restamp=False`, Graphify 0.9.122, 2b951350, #5531): no source was
+    /// extracted, so bytes edited since detection must not be stamped as
+    /// graph-backed. Pruning, clearing and key normalization still apply.
+    pub keep_stamps: bool,
 }
 /// `_checkout_prefix` (0.9.80): the longest directory prefix of `abs_key`
 /// whose remaining suffix (forward slashes, NFC) is one of `relative_keys`.
@@ -464,13 +469,14 @@ pub fn save_manifest(
             .min(32)
     }
     .min(all.len().max(1));
+    let stamp: Vec<String> = if options.keep_stamps { vec![] } else { all };
     // Files are claimed dynamically, so a few large ones do not idle the rest.
-    let hashed = crate::par::map(&all, workers, |p| stat_and_hash(p))
+    let hashed = crate::par::map(&stamp, workers, |p| stat_and_hash(p))
         .into_iter()
         .flatten()
         .map(|(p, t, h)| (p, (t, h)))
         .collect::<HashMap<_, _>>();
-    for p in all {
+    for p in stamp {
         let Some((mtime, hash)) = hashed.get(&p) else {
             continue;
         };

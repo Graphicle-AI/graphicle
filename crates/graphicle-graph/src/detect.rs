@@ -717,6 +717,7 @@ pub fn dispatch(r: &Value) -> Result<Value> {
                 clear_ast: r.get("clear_ast").filter(|v| !v.is_null()).map(string_list),
                 ast_empty: r.get("ast_empty").filter(|v| !v.is_null()).map(string_list),
                 now: r["now"].as_f64(),
+                keep_stamps: r["restamp"] == false,
             },
         )
         .map(|_| Value::Null),

@@ -1325,6 +1325,9 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 clear_semantic: Some(clear),
                 clear_ast: Some(failed),
                 ast_empty: (!skipped.is_empty()).then_some(skipped),
+                // A no-op `--no-cluster` run keeps the stamps it has
+                // (Graphify 0.9.122, #5531).
+                keep_stamps: a.flag("no-cluster") && no_changes,
                 ..Default::default()
             },
         )?;
