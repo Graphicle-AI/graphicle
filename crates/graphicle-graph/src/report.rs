@@ -444,9 +444,19 @@ pub fn generate(graph: &Graph, r: &Value) -> Result<String> {
     if surprises.is_empty() {
         lines.push("- None detected - all connections are within the same source files.".into());
     }
-    for item in surprises {
-        let relation = field(item, "relation", "related_to");
-        let conf = field(item, "confidence", "EXTRACTED");
+    // A surprise that is not a record is skipped; null or missing fields and
+    // short `source_files` print as empty text (Graphify 0.9.126, 409b94d0).
+    let or = |v: Option<&Value>, default: &str| match v {
+        Some(v) if truthy(v) => s(v),
+        _ => default.to_string(),
+    };
+    let text = |v: Option<&Value>| match v {
+        None | Some(Value::Null) => String::new(),
+        Some(v) => s(v),
+    };
+    for item in surprises.iter().filter(|i| i.is_object()) {
+        let relation = or(item.get("relation"), "related_to");
+        let conf = or(item.get("confidence"), "EXTRACTED");
         let score = if conf == "INFERRED" {
             valid_score(item.get("confidence_score"))
         } else {
@@ -456,15 +466,15 @@ pub fn generate(graph: &Graph, r: &Value) -> Result<String> {
             Some(score) => format!("INFERRED {score:.2}"),
             None => conf,
         };
-        let files = item.get("source_files").cloned().unwrap_or(json!(["", ""]));
-        let files = array(&files)?;
-        if files.len() < 2 {
-            return Err("IndexError: source_files".into());
-        }
+        let files = item
+            .get("source_files")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         lines.push(format!(
             "- `{}` --{relation}--> `{}`  [{tag}]{}",
-            s(item.get("source").ok_or("KeyError: source")?),
-            s(item.get("target").ok_or("KeyError: target")?),
+            text(item.get("source")),
+            text(item.get("target")),
             if relation == "semantically_similar_to" {
                 " [semantically similar]"
             } else {
@@ -473,8 +483,8 @@ pub fn generate(graph: &Graph, r: &Value) -> Result<String> {
         ));
         lines.push(format!(
             "  {} → {}{}",
-            s(&files[0]),
-            s(&files[1]),
+            text(files.first()),
+            text(files.get(1)),
             if truthy(&item["note"]) {
                 format!("  _{}_", s(&item["note"]))
             } else {
