@@ -100,9 +100,8 @@ static STATEMENT: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// `_SQL_DECLARATION`: what an EXEC SQL block does that is a declaration, not
 /// a statement to run; these stand in the DATA DIVISION as well.
-static SQL_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:INCLUDE|DECLARE|BEGIN\s+DECLARE|END\s+DECLARE)\b").unwrap()
-});
+static SQL_DECLARATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:INCLUDE|DECLARE|BEGIN\s+DECLARE|END\s+DECLARE)\b").unwrap());
 
 const NOT_PARAGRAPHS: &[&str] = &[
     "IDENTIFICATION",
@@ -507,7 +506,14 @@ pub fn extract_cobol(path: &Path) -> Value {
                         name.to_lowercase().as_str(),
                     ]);
                     let item_id = ex.add_node(&item_id, &name, line, "data_item", false);
-                    ex.add_edge(&current_program.clone(), &item_id, "contains", line, None, None);
+                    ex.add_edge(
+                        &current_program.clone(),
+                        &item_id,
+                        "contains",
+                        line,
+                        None,
+                        None,
+                    );
                 }
             }
             continue;
@@ -735,7 +741,11 @@ pub fn resolve_cobol_copybook_performs_any<P: PerFile, E: Rec>(
         if metadata.get("language").and_then(Value::as_str) != Some("cobol") {
             continue;
         }
-        let Some(id) = node.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+        let Some(id) = node
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
             continue;
         };
         let kind = metadata
@@ -752,7 +762,8 @@ pub fn resolve_cobol_copybook_performs_any<P: PerFile, E: Rec>(
     let mut copied: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut existing: HashSet<(String, String)> = HashSet::new();
     for edge in edges.iter() {
-        let (Some(source), Some(target)) = (at(edge, "source").as_str(), at(edge, "target").as_str())
+        let (Some(source), Some(target)) =
+            (at(edge, "source").as_str(), at(edge, "target").as_str())
         else {
             continue;
         };
@@ -777,13 +788,19 @@ pub fn resolve_cobol_copybook_performs_any<P: PerFile, E: Rec>(
         if let Some(id) = node.get("id").and_then(Value::as_str)
             && owner.contains_key(id)
         {
-            let label = node.get("label").map(python_compat::string).unwrap_or_default();
+            let label = node
+                .get("label")
+                .map(python_compat::string)
+                .unwrap_or_default();
             labels.insert(id, label.to_uppercase());
         }
     }
     let mut paragraphs: HashMap<&str, HashMap<String, Vec<&str>>> = HashMap::new();
     for (paragraph_id, scope) in &owner {
-        let label = labels.get(paragraph_id.as_str()).cloned().unwrap_or_default();
+        let label = labels
+            .get(paragraph_id.as_str())
+            .cloned()
+            .unwrap_or_default();
         paragraphs
             .entry(scope.as_str())
             .or_default()
@@ -809,10 +826,7 @@ pub fn resolve_cobol_copybook_performs_any<P: PerFile, E: Rec>(
         .map(|(id, _)| id.as_str())
         .collect::<Vec<_>>();
     program_ids.sort_unstable();
-    let programs = program_ids
-        .into_iter()
-        .map(&files_of)
-        .collect::<Vec<_>>();
+    let programs = program_ids.into_iter().map(&files_of).collect::<Vec<_>>();
     let mut added: Vec<E> = vec![];
     for call in per.iter().flat_map(|r| r.raw_calls().into_iter().flatten()) {
         if !call

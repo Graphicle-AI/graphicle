@@ -248,7 +248,8 @@ impl<'v> RustModulePaths<'_, 'v> {
         Self::resolve(&path)
     }
     fn resolve(path: &Path) -> PathBuf {
-        crate::extractors::resolution_paths::resolve_cached(path).unwrap_or_else(|_| path.to_path_buf())
+        crate::extractors::resolution_paths::resolve_cached(path)
+            .unwrap_or_else(|_| path.to_path_buf())
     }
     fn name_of(path: &Path) -> &str {
         path.file_name().and_then(|n| n.to_str()).unwrap_or("")
@@ -301,13 +302,17 @@ impl<'v> RustModulePaths<'_, 'v> {
             let source = crate::extractors::base::read_source_bytes(&path, false).ok()?;
             let source: &[u8] = &source;
             let mut parser = tree_sitter::Parser::new();
-            parser.set_language(&tree_sitter_rust::LANGUAGE.into()).ok()?;
+            parser
+                .set_language(&tree_sitter_rust::LANGUAGE.into())
+                .ok()?;
             let tree = parser.parse(source, None)?;
             let root = tree.root_node();
             let mut cursor = root.walk();
             let names = root
                 .named_children(&mut cursor)
-                .filter(|child| child.kind() == "mod_item" && child.child_by_field_name("body").is_none())
+                .filter(|child| {
+                    child.kind() == "mod_item" && child.child_by_field_name("body").is_none()
+                })
                 .filter_map(|child| child.child_by_field_name("name"))
                 .map(|name| String::from_utf8_lossy(&source[name.byte_range()]).into_owned())
                 .collect::<BTreeSet<_>>();
@@ -319,7 +324,12 @@ impl<'v> RustModulePaths<'_, 'v> {
         names
     }
     /// `_module_nodes_from`: follow a full module path from `parent_file`.
-    fn module_nodes_from(&self, base: &Path, modules: &[String], parent_file: Option<PathBuf>) -> Vec<&'v Value> {
+    fn module_nodes_from(
+        &self,
+        base: &Path,
+        modules: &[String],
+        parent_file: Option<PathBuf>,
+    ) -> Vec<&'v Value> {
         let Some(mut parent_file) = parent_file else {
             return vec![];
         };
@@ -369,7 +379,8 @@ impl<'v> RustModulePaths<'_, 'v> {
             return Some(crate_lib.to_path_buf());
         }
         let containing = Self::name_of(directory);
-        let parents = self.module_file_nodes(directory.parent().unwrap_or(Path::new("")), containing);
+        let parents =
+            self.module_file_nodes(directory.parent().unwrap_or(Path::new("")), containing);
         (parents.len() == 1).then(|| self.source_path(s(parents[0], "source_file")))
     }
     /// `_lib_file_for_crate`: the one `lib.rs` of a crate.
@@ -389,11 +400,17 @@ impl<'v> RustModulePaths<'_, 'v> {
             return libs.into_iter().next();
         }
         let own = self.source_path(origin);
-        (Self::name_of(&own) == "lib.rs" && self.crates.of(origin).as_deref() == Some(krate)).then_some(own)
+        (Self::name_of(&own) == "lib.rs" && self.crates.of(origin).as_deref() == Some(krate))
+            .then_some(own)
     }
     /// `_unmanifested_module_nodes`: with no Cargo.toml, resolve only modules
     /// declared along the module path of the `lib.rs` above `origin`.
-    fn unmanifested_module_nodes(&self, origin: &str, modules: &[String], root_name: &str) -> Vec<&'v Value> {
+    fn unmanifested_module_nodes(
+        &self,
+        origin: &str,
+        modules: &[String],
+        root_name: &str,
+    ) -> Vec<&'v Value> {
         let source = self.source_path(origin);
         let Some(mut directory) = source.parent().map(Path::to_path_buf) else {
             return vec![];
@@ -433,7 +450,10 @@ impl<'v> RustModulePaths<'_, 'v> {
                 source.clone(),
                 Self::submodule_base(&source, &["lib.rs", "main.rs", "mod.rs"]),
             ),
-            _ => (lib_path.clone(), lib_path.parent().unwrap_or(Path::new("")).to_path_buf()),
+            _ => (
+                lib_path.clone(),
+                lib_path.parent().unwrap_or(Path::new("")).to_path_buf(),
+            ),
         };
         if modules.is_empty() {
             return self
@@ -455,7 +475,12 @@ impl<'v> RustModulePaths<'_, 'v> {
                 .get("segments")
                 .and_then(Value::as_array)
                 .filter(|items| !items.is_empty())
-                .and_then(|items| items.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>())
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|v| v.as_str().map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()
+                })
             else {
                 continue;
             };
@@ -463,21 +488,28 @@ impl<'v> RustModulePaths<'_, 'v> {
                 continue;
             }
             let origin = s(edge, "source_file").to_owned();
-            let own = if origin.ends_with(".rs") { self.crates.of(&origin) } else { None };
+            let own = if origin.ends_with(".rs") {
+                self.crates.of(&origin)
+            } else {
+                None
+            };
             let normalized_root = root_name.replace('-', "_");
             let mut modules = segments[1..].to_vec();
             let mut local_root = false;
             let target_crate = if matches!(root_name.as_str(), "crate" | "self" | "super") {
                 match &own {
                     None => {
-                        self.retarget(edge, self.unmanifested_module_nodes(&origin, &modules, &root_name));
+                        self.retarget(
+                            edge,
+                            self.unmanifested_module_nodes(&origin, &modules, &root_name),
+                        );
                         continue;
                     }
                     Some(own) => own.clone(),
                 }
-            } else if own.as_deref() == Some(normalized_root.as_str()) {
-                normalized_root
-            } else if workspace.contains(&normalized_root) {
+            } else if own.as_deref() == Some(normalized_root.as_str())
+                || workspace.contains(&normalized_root)
+            {
                 normalized_root
             } else if own.is_none() {
                 self.retarget(edge, self.unmanifested_module_nodes(&origin, &modules, &root_name));
@@ -495,7 +527,8 @@ impl<'v> RustModulePaths<'_, 'v> {
             let source = self.source_path(&origin);
             let (parent_file, base) = if root_name == "super" {
                 let crate_lib = self.lib_file_for_crate(&target_crate, &origin);
-                let Some(parent_file) = self.super_parent_file(&origin, crate_lib.as_deref()) else {
+                let Some(parent_file) = self.super_parent_file(&origin, crate_lib.as_deref())
+                else {
                     continue;
                 };
                 let parent = source.parent().unwrap_or(Path::new(""));

@@ -39,12 +39,26 @@ fn assert_call(root: &Path) {
         .or_else(|| graph.get("edges"))
         .and_then(Value::as_array)
         .unwrap();
-    assert!(links.iter().any(|e| {
-        e["relation"] == "calls"
-            && nodes[e["source"].as_str().unwrap()]["label"] == "Run()"
-            && nodes[e["target"].as_str().unwrap()]["label"] == ".Work()"
-            && e["confidence"] == "INFERRED"
-    }));
+    let calls = links
+        .iter()
+        .filter(|e| e["relation"] == "calls")
+        .map(|e| {
+            (
+                nodes[e["source"].as_str().unwrap()]["label"].clone(),
+                nodes[e["target"].as_str().unwrap()]["label"].clone(),
+                e["confidence"].clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        links.iter().any(|e| {
+            e["relation"] == "calls"
+                && nodes[e["source"].as_str().unwrap()]["label"] == "Run()"
+                && nodes[e["target"].as_str().unwrap()]["label"] == ".Work()"
+                && e["confidence"] == "INFERRED"
+        }),
+        "calls: {calls:?}"
+    );
 }
 
 fn change(caller: &Path) {

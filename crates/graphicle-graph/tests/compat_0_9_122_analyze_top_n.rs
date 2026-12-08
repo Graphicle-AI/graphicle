@@ -13,16 +13,35 @@ fn attrs(value: Value) -> Map<String, Value> {
 
 fn graph() -> Graph {
     let mut g = Graph::new(false, false);
-    g.add_node(json!("hub"), attrs(json!({"label": "Auth", "source_file": "auth.py"})))
-        .unwrap();
-    g.add_node(json!("caller"), attrs(json!({"label": "login", "source_file": "routes.py"})))
-        .unwrap();
-    g.add_node(json!("non_str"), attrs(json!({"label": "weird", "source_file": 123})))
-        .unwrap();
-    g.add_edge(json!("caller"), json!("hub"), None, attrs(json!({"relation": "calls", "confidence": "INFERRED"})))
-        .unwrap();
-    g.add_edge(json!("non_str"), json!("hub"), None, attrs(json!({"relation": "calls", "confidence": "AMBIGUOUS"})))
-        .unwrap();
+    g.add_node(
+        json!("hub"),
+        attrs(json!({"label": "Auth", "source_file": "auth.py"})),
+    )
+    .unwrap();
+    g.add_node(
+        json!("caller"),
+        attrs(json!({"label": "login", "source_file": "routes.py"})),
+    )
+    .unwrap();
+    g.add_node(
+        json!("non_str"),
+        attrs(json!({"label": "weird", "source_file": 123})),
+    )
+    .unwrap();
+    g.add_edge(
+        json!("caller"),
+        json!("hub"),
+        None,
+        attrs(json!({"relation": "calls", "confidence": "INFERRED"})),
+    )
+    .unwrap();
+    g.add_edge(
+        json!("non_str"),
+        json!("hub"),
+        None,
+        attrs(json!({"relation": "calls", "confidence": "AMBIGUOUS"})),
+    )
+    .unwrap();
     g
 }
 
@@ -32,9 +51,21 @@ fn god_nodes_and_surprises_return_empty_when_top_n_non_positive() {
     assert!(god_nodes(&g, 0, None).unwrap().is_empty());
     assert!(god_nodes(&g, -1, None).unwrap().is_empty());
     let communities = vec![(0, vec![json!("hub")]), (1, vec![json!("caller")])];
-    assert!(surprising_connections(&g, &communities, 0).unwrap().is_empty());
-    assert!(surprising_connections(&g, &communities, -1).unwrap().is_empty());
-    assert!(surprising_connections(&g, &Vec::new(), 0).unwrap().is_empty());
+    assert!(
+        surprising_connections(&g, &communities, 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        surprising_connections(&g, &communities, -1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        surprising_connections(&g, &Vec::new(), 0)
+            .unwrap()
+            .is_empty()
+    );
     let non_str = g.node_index(&json!("non_str")).unwrap();
     assert!(is_concept_node(&g, non_str).unwrap());
 }
@@ -63,8 +94,15 @@ fn god_nodes_cli_top_zero_and_negative() {
     };
     let zero = run("0", true);
     assert_eq!(zero.exit_code, 0, "{}", zero.stderr);
-    assert_eq!(serde_json::from_str::<Value>(&zero.stdout).unwrap(), json!([]));
+    assert_eq!(
+        serde_json::from_str::<Value>(&zero.stdout).unwrap(),
+        json!([])
+    );
     let negative = run("-1", false);
     assert_eq!(negative.exit_code, 1);
-    assert!(negative.stderr.contains("--top must be >= 0"), "{}", negative.stderr);
+    assert!(
+        negative.stderr.contains("--top must be >= 0"),
+        "{}",
+        negative.stderr
+    );
 }

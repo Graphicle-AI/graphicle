@@ -59,9 +59,7 @@ fn node_id(result: &Value, suffix: &str) -> String {
         .as_array()
         .unwrap()
         .iter()
-        .find(|n| {
-            n["source_file"].as_str().unwrap_or("").ends_with(suffix) && n["label"] == name
-        })
+        .find(|n| n["source_file"].as_str().unwrap_or("").ends_with(suffix) && n["label"] == name)
         .unwrap_or_else(|| panic!("no file node for {suffix}"))["id"]
         .as_str()
         .unwrap()
@@ -75,7 +73,9 @@ fn import_targets(result: &Value, source: &str, line: usize) -> Vec<String> {
         .unwrap()
         .iter()
         .filter(|e| {
-            e["source"] == source && e["relation"] == "imports_from" && e["source_location"] == location
+            e["source"] == source
+                && e["relation"] == "imports_from"
+                && e["source_location"] == location
         })
         .map(|e| e["target"].as_str().unwrap().to_string())
         .collect()
@@ -93,7 +93,8 @@ fn assert_no_dangling_extraction_edges(result: &Value) {
         .unwrap()
         .iter()
         .filter(|e| {
-            !ids.contains(e["source"].as_str().unwrap()) || !ids.contains(e["target"].as_str().unwrap())
+            !ids.contains(e["source"].as_str().unwrap())
+                || !ids.contains(e["target"].as_str().unwrap())
         })
         .collect::<Vec<_>>();
     assert!(dangling.is_empty(), "{dangling:?}");
@@ -112,7 +113,8 @@ fn assert_no_dev_concept_in_build(root: &Path) {
     let out = graphicle::cli::run(&args);
     assert_eq!(out.exit_code, 0, "{}{}", out.stdout, out.stderr);
     let graph: Value =
-        serde_json::from_str(&fs::read_to_string(root.join(".graphicle/graph.json")).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(root.join(".graphicle/graph.json")).unwrap())
+            .unwrap();
     assert!(
         !graph["nodes"]
             .as_array()
@@ -134,7 +136,8 @@ fn check_resolved(f: &Fixture, source: &str, module: &str, line: usize) {
     assert_no_dev_concept_in_build(&f.root);
 }
 
-const BABA_CARGO: &str = "[package]\nname = \"baba-actions\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+const BABA_CARGO: &str =
+    "[package]\nname = \"baba-actions\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
 const MYAPP_CARGO: &str = "[package]\nname = \"myapp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
 
 #[test]

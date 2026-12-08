@@ -15,10 +15,16 @@ fn attrs(value: Value) -> Map<String, Value> {
 fn cypher_exports_distinct_call_sites_with_provenance() {
     let mut graph = Graph::new(false, true);
     graph
-        .add_node(json!("caller"), attrs(json!({"label": "Caller", "source_file": "src/a.py", "source_location": "L10"})))
+        .add_node(
+            json!("caller"),
+            attrs(json!({"label": "Caller", "source_file": "src/a.py", "source_location": "L10"})),
+        )
         .unwrap();
     graph
-        .add_node(json!("callee"), attrs(json!({"label": "Callee", "source_file": "src/b.py", "source_location": "L20"})))
+        .add_node(
+            json!("callee"),
+            attrs(json!({"label": "Callee", "source_file": "src/b.py", "source_location": "L20"})),
+        )
         .unwrap();
     for location in ["L42", "L77", "L77"] {
         graph
@@ -26,9 +32,11 @@ fn cypher_exports_distinct_call_sites_with_provenance() {
                 json!("callee"),
                 json!("caller"),
                 None,
-                attrs(json!({"_src": "caller", "_tgt": "callee", "relation": "calls",
+                attrs(
+                    json!({"_src": "caller", "_tgt": "callee", "relation": "calls",
                              "confidence": "EXTRACTED", "source_file": "src/a.py",
-                             "source_location": location, "context": "call"})),
+                             "source_location": location, "context": "call"}),
+                ),
             )
             .unwrap();
     }
@@ -57,7 +65,8 @@ fn cypher_exports_distinct_call_sites_with_provenance() {
     assert!(
         statements
             .iter()
-            .all(|line| line.contains("source_file = 'src/a.py'") && line.contains("context = 'call'"))
+            .all(|line| line.contains("source_file = 'src/a.py'")
+                && line.contains("context = 'call'"))
     );
     assert!(statements[0].contains("'L42'"));
     assert!(statements[1..].iter().all(|line| line.contains("'L77'")));

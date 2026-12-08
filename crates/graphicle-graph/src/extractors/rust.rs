@@ -280,7 +280,10 @@ pub fn use_path_info(written: &str) -> Option<Value> {
         LazyLock::new(|| regex::Regex::new(r"(?s)/\*.*?\*/|//[^\n]*").unwrap());
     let clean = COMMENTS.replace_all(written, " ");
     let clean = clean.trim();
-    let path = clean.split_once(" as ").map_or(clean, |(head, _)| head).trim();
+    let path = clean
+        .split_once(" as ")
+        .map_or(clean, |(head, _)| head)
+        .trim();
     if path.is_empty() {
         return None;
     }
@@ -1039,10 +1042,14 @@ impl<'tree> Extractor<'_, 'tree> {
                     let grouped = matches!(argument.kind(), "use_list" | "scoped_use_list");
                     // A plain use is read with comments and alias left out
                     // and records its module path (Graphify 0.9.121, #5398).
-                    let path_info = if grouped { None } else { use_path_info(&raw_use) };
-                    let written = path_info
-                        .as_ref()
-                        .map_or(raw_use.clone(), |info| info["written"].as_str().unwrap().to_owned());
+                    let path_info = if grouped {
+                        None
+                    } else {
+                        use_path_info(&raw_use)
+                    };
+                    let written = path_info.as_ref().map_or(raw_use.clone(), |info| {
+                        info["written"].as_str().unwrap().to_owned()
+                    });
                     let name = use_module(&written);
                     if !name.is_empty() {
                         self.edge(
@@ -1065,9 +1072,9 @@ impl<'tree> Extractor<'_, 'tree> {
                     if grouped {
                         for (binding, line) in use_bindings(argument, self.source, "", "") {
                             let path_info = use_path_info(&binding);
-                            let written = path_info
-                                .as_ref()
-                                .map_or(binding.clone(), |info| info["written"].as_str().unwrap().to_owned());
+                            let written = path_info.as_ref().map_or(binding.clone(), |info| {
+                                info["written"].as_str().unwrap().to_owned()
+                            });
                             let name = use_module(&written);
                             if !name.is_empty() {
                                 self.edge(

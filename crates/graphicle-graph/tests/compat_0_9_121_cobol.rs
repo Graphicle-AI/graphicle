@@ -237,12 +237,19 @@ fn perform_is_not_matched_by_name_across_programs() {
         &root.join("stranger.cbl"),
         &program(
             "STRANGER",
-            &["MAIN-PARA.", "    PERFORM ERR-CHECK.", "    PERFORM ONLY-HERE."],
+            &[
+                "MAIN-PARA.",
+                "    PERFORM ERR-CHECK.",
+                "    PERFORM ONLY-HERE.",
+            ],
         ),
     );
     let other = write(
         &root.join("other.cbl"),
-        &program("OTHER", &["ONLY-HERE.", "    DISPLAY 'in another program'."]),
+        &program(
+            "OTHER",
+            &["ONLY-HERE.", "    DISPLAY 'in another program'."],
+        ),
     );
     let cpy = write(
         &root.join("ERRORS.cpy"),
@@ -253,14 +260,12 @@ fn perform_is_not_matched_by_name_across_programs() {
         copybook_performs(&result),
         pairs(&[("copier.cbl:MAIN-PARA", "ERRORS.cpy:ERR-CHECK")])
     );
-    assert!(
-        !result["edges"].as_array().unwrap().iter().any(|e| {
-            e["relation"] == "calls"
-                && e["source_file"]
-                    .as_str()
-                    .is_some_and(|s| s.ends_with("stranger.cbl"))
-        })
-    );
+    assert!(!result["edges"].as_array().unwrap().iter().any(|e| {
+        e["relation"] == "calls"
+            && e["source_file"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("stranger.cbl"))
+    }));
 }
 
 #[test]

@@ -93,7 +93,12 @@ fn issue_alias_and_relative_imports_reach_affected_cli() {
             .collect::<Vec<_>>();
         assert_eq!(targets, std::slice::from_ref(&target), "{source}");
     }
-    let r = cli(&["extract", root.to_str().unwrap(), "--code-only", "--no-cluster"]);
+    let r = cli(&[
+        "extract",
+        root.to_str().unwrap(),
+        "--code-only",
+        "--no-cluster",
+    ]);
     assert_eq!(r.exit_code, 0, "{}{}", r.stdout, r.stderr);
     let graph = root.join(".graphicle/graph.json");
     let r = cli(&[
