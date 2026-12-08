@@ -425,6 +425,16 @@ pub fn to_obsidian(
     }
     Ok(count)
 }
+/// `_valid_canvas_weight` (Graphify 0.9.124, 24e1bb0e): an edge weight as
+/// a finite float, 1.0 for anything else.
+fn valid_canvas_weight(raw: &Value) -> f64 {
+    let w = match raw {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    w.filter(|w| w.is_finite()).unwrap_or(1.0)
+}
 pub fn to_canvas(
     graph: &Graph,
     communities: &Communities,
@@ -538,16 +548,20 @@ pub fn to_canvas(
             continue;
         };
         if all.contains(&u) && all.contains(&v) {
-            let w = e
+            // A null, boolean, non-numeric or non-finite weight is 1.0, and
+            // an empty relation or confidence takes the default (Graphify
+            // 0.9.124, 24e1bb0e).
+            let w = e.attributes.get("weight").map_or(1.0, valid_canvas_weight);
+            let r = e
                 .attributes
-                .get("weight")
-                .map(|v| v.as_f64().ok_or("Canvas edge weight must be numeric"))
-                .transpose()?
-                .unwrap_or(1.0);
-            let r = e.attributes.get("relation").cloned().unwrap_or(json!(""));
+                .get("relation")
+                .filter(|v| truth(v))
+                .cloned()
+                .unwrap_or(json!(""));
             let c = e
                 .attributes
                 .get("confidence")
+                .filter(|v| truth(v))
                 .cloned()
                 .unwrap_or(json!("EXTRACTED"));
             let label = if truth(&r) {

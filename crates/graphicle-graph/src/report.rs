@@ -288,16 +288,18 @@ pub fn generate(graph: &Graph, r: &Value) -> Result<String> {
     if truthy(&detection["warning"]) {
         lines.push(format!("- {}", s(&detection["warning"])));
     } else {
+        // Missing or null corpus stats read as 0 (Graphify 0.9.124, 2e76c152).
+        let stat = |key: &str| {
+            detection
+                .get(key)
+                .filter(|v| !v.is_null())
+                .cloned()
+                .unwrap_or(json!(0))
+        };
         lines.push(format!(
             "- {} files · ~{} words",
-            s(detection
-                .get("total_files")
-                .ok_or("KeyError: total_files")?),
-            comma(
-                detection
-                    .get("total_words")
-                    .ok_or("KeyError: total_words")?
-            )?
+            s(&stat("total_files")),
+            comma(&stat("total_words"))?
         ));
         lines.push("- Verdict: corpus is large enough that graph structure adds value.".into());
         if let Some(files) = detection.get("unclassified").filter(|v| truthy(v)) {

@@ -1290,8 +1290,15 @@ pub fn to_cypher(graph: &Graph, output: &Path) -> Result<()> {
             .filter(|v| truth(v))
             .map(&text)
             .unwrap_or_else(|| "EXTRACTED".into());
-        let u = text(e.attributes.get("_src").unwrap_or(&graph.nodes[u].id));
-        let v = text(e.attributes.get("_tgt").unwrap_or(&graph.nodes[v].id));
+        // A null or empty marker is no direction (Graphify 0.9.124,
+        // f7eaba1d).
+        let marker = |key: &str| {
+            e.attributes
+                .get(key)
+                .filter(|m| !m.is_null() && m.as_str() != Some(""))
+        };
+        let u = text(marker("_src").unwrap_or(&graph.nodes[u].id));
+        let v = text(marker("_tgt").unwrap_or(&graph.nodes[v].id));
         let (u, v) = (cypher_escape(&u), cypher_escape(&v));
         let mut identity = format!("confidence: '{}'", cypher_escape(&conf));
         if graph.multigraph {
