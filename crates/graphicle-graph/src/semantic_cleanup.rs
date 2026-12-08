@@ -1,10 +1,7 @@
 // Adapted from Graphify 0.9.103 (16218bfc), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/semantic_cleanup.py
 //! Native translation of graphify/semantic_cleanup.py.
-use crate::{
-    Result, hyperedge_members,
-    python_compat::{ScalarKey, scalar_key},
-};
+use crate::{Result, hyperedge_members};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -230,27 +227,16 @@ pub fn load_validated_semantic_fragment(
     let validation = validate_semantic_fragment_with(&mut fragment, limits);
     Ok((validation.errors.is_empty().then_some(fragment), validation))
 }
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64() != Some(0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
-}
 fn py_space(c: char) -> bool {
     matches!(c, '\t'..='\r' | '\x1c'..='\x20' | '\u{85}' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}')
 }
+/// `_is_sentence_like_rationale_label`; a label that is not a string is
+/// none (Graphify 0.9.125, 2090439d).
 pub fn is_sentence_like_rationale_label(label: &Value) -> Result<bool> {
-    if !truthy(label) {
+    let Some(label) = label.as_str().filter(|s| !s.is_empty()) else {
         return Ok(false);
-    }
-    let label = label
-        .as_str()
-        .ok_or("rationale label must be a string")?
-        .trim_matches(py_space);
+    };
+    let label = label.trim_matches(py_space);
     if label.chars().count() < RATIONALE_MIN_CHARS
         && label.split(py_space).filter(|w| !w.is_empty()).count() < RATIONALE_MIN_WORDS
     {
@@ -258,104 +244,96 @@ pub fn is_sentence_like_rationale_label(label: &Value) -> Result<bool> {
     }
     Ok(label.contains(['.', '!', '?', ':']))
 }
+/// `_append_rationale_attr`: an existing rationale that is not a string is
+/// replaced; one that is is trimmed (Graphify 0.9.125, 2090439d).
 pub fn append_rationale_attr(node: &mut Value, texts: &[String]) -> Result<()> {
-    let existing = node.get("rationale").unwrap_or(&Value::Null);
+    let existing = node
+        .get("rationale")
+        .and_then(Value::as_str)
+        .map(|s| s.trim_matches(py_space))
+        .unwrap_or("");
     let text = texts.join("\n\n");
     let text = text.trim_matches(py_space);
-    let value = if truthy(existing) {
-        format!(
-            "{}\n\n{text}",
-            existing
-                .as_str()
-                .ok_or("existing rationale must be a string")?
-        )
-    } else {
+    let value = if existing.is_empty() {
         text.to_string()
+    } else {
+        format!("{existing}\n\n{text}")
     };
     node.as_object_mut()
         .ok_or("rationale target must be an object")?
         .insert("rationale".into(), value.into());
     Ok(())
 }
-fn id(row: &Value, key: &str) -> Result<ScalarKey> {
-    match row.get(key) {
-        Some(value) => scalar_key(value).ok_or_else(|| "unhashable identifier".into()),
-        None => Ok(ScalarKey::Text(String::new())),
+/// The records (objects) of a fragment list; a missing or non-list value is
+/// empty (Graphify 0.9.125, 2090439d).
+fn records(fragment: &Value, key: &str) -> Vec<Value> {
+    match fragment.get(key) {
+        Some(Value::Array(items)) => items.iter().filter(|v| v.is_object()).cloned().collect(),
+        _ => vec![],
     }
 }
-fn rows(fragment: &Value, key: &str) -> Result<Vec<Value>> {
-    match fragment.get(key) {
-        None => Ok(vec![]),
-        Some(value) => Ok(value
-            .as_array()
-            .cloned()
-            .ok_or_else(|| format!("{key} must be a list"))?),
-    }
+/// A non-empty string field.
+fn text_id<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
+    row.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 pub fn sanitize_semantic_fragment(fragment: &mut Value) -> Result<Vec<String>> {
     if !fragment.is_object() {
         return Err("fragment must be an object".into());
     }
-    let mut nodes = rows(fragment, "nodes")?;
-    let edges = rows(fragment, "edges")?;
-    let hyperedges = if fragment.get("hyperedges").is_some_and(truthy) {
-        rows(fragment, "hyperedges")?
-    } else {
-        vec![]
-    };
+    // Entries that are not records, and ids that are not strings, are
+    // passed over (Graphify 0.9.125, 2090439d).
+    let mut nodes = records(fragment, "nodes");
+    let edges = records(fragment, "edges");
+    let hyperedges = records(fragment, "hyperedges");
     let mut node_by_id = BTreeMap::new();
     for (i, node) in nodes.iter().enumerate() {
-        if !node.is_object() {
-            return Err("node must be an object".into());
-        }
-        if truthy(&node["id"]) {
-            node_by_id.insert(id(node, "id")?, i);
+        if let Some(nid) = text_id(node, "id") {
+            node_by_id.insert(nid.to_string(), i);
         }
     }
-    let mut sources = BTreeSet::new();
-    for edge in &edges {
-        if !edge.is_object() {
-            return Err("edge must be an object".into());
-        }
-        if edge["relation"] == "rationale_for" && truthy(&edge["source"]) {
-            sources.insert(id(edge, "source")?);
-        }
-    }
+    let sources: BTreeSet<&str> = edges
+        .iter()
+        .filter(|e| e["relation"] == "rationale_for")
+        .filter_map(|e| text_id(e, "source"))
+        .collect();
     let mut candidates = vec![];
     let mut removed = BTreeSet::new();
     let mut kept = vec![];
     for (i, node) in nodes.iter().enumerate() {
-        if !truthy(&node["id"]) {
+        // A node without an id cannot be referenced: discarded.
+        let Some(nid) = text_id(node, "id") else {
             continue;
-        }
-        let nid = id(node, "id")?;
-        if matches!(node["file_type"].as_str(), Some("rationale" | "concept")) {
+        };
+        let file_type = node["file_type"].as_str().unwrap_or("");
+        if matches!(file_type, "rationale" | "concept") {
             if is_sentence_like_rationale_label(&node["label"])? {
                 candidates.push(i);
             }
-            removed.insert(nid);
-        } else if sources.contains(&nid) && is_sentence_like_rationale_label(&node["label"])? {
+            removed.insert(nid.to_string());
+        } else if sources.contains(nid) && is_sentence_like_rationale_label(&node["label"])? {
             candidates.push(i);
-            removed.insert(nid);
+            removed.insert(nid.to_string());
         } else {
             kept.push(i);
         }
     }
     let mut attrs: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for i in candidates {
-        let source = id(&nodes[i], "id")?;
-        let text = nodes[i]["label"].as_str().unwrap().trim_matches(py_space);
+        let Some(source) = text_id(&nodes[i], "id") else {
+            continue;
+        };
+        let text = nodes[i]["label"].as_str().unwrap_or("").trim_matches(py_space);
+        if text.is_empty() {
+            continue;
+        }
         for edge in &edges {
-            if edge["relation"] != "rationale_for"
-                || scalar_key(&edge["source"]).as_ref() != Some(&source)
-            {
+            if edge["relation"] != "rationale_for" || edge["source"].as_str() != Some(source) {
                 continue;
             }
-            let target = scalar_key(&edge["target"]).ok_or("unhashable identifier")?;
-            if let Some(&index) = node_by_id
-                .get(&target)
-                .filter(|_| !removed.contains(&target))
-            {
+            let Some(target) = edge["target"].as_str() else {
+                continue;
+            };
+            if let Some(&index) = node_by_id.get(target).filter(|_| !removed.contains(target)) {
                 attrs.entry(index).or_default().push(text.into());
             }
         }
@@ -364,29 +342,24 @@ pub fn sanitize_semantic_fragment(fragment: &mut Value) -> Result<Vec<String>> {
         append_rationale_attr(&mut nodes[index], &texts)?;
     }
     let kept_nodes: Vec<_> = kept.into_iter().map(|i| nodes[i].clone()).collect();
-    let mut kept_edges = vec![];
-    for edge in edges {
-        if !removed.contains(&id(&edge, "source")?) && !removed.contains(&id(&edge, "target")?) {
-            kept_edges.push(edge);
-        }
-    }
-    let surviving: BTreeSet<_> = kept_nodes
-        .iter()
-        .map(|n| id(n, "id"))
-        .collect::<Result<_>>()?;
+    let kept_edges: Vec<Value> = edges
+        .into_iter()
+        .filter(|e| match (e["source"].as_str(), e["target"].as_str()) {
+            (Some(s), Some(t)) => !removed.contains(s) && !removed.contains(t),
+            _ => false,
+        })
+        .collect();
+    let surviving: BTreeSet<&str> = kept_nodes.iter().filter_map(|n| n["id"].as_str()).collect();
     let mut kept_hyperedges = vec![];
     let mut warnings = vec![];
     for mut he in hyperedges {
-        if !he.is_object() {
-            continue;
-        }
         warnings.extend(hyperedge_members::normalize(&mut he));
         let Some(members) = he["nodes"].as_array() else {
             continue;
         };
         let filtered: Vec<_> = members
             .iter()
-            .filter(|v| v.is_string() && scalar_key(v).is_some_and(|k| surviving.contains(&k)))
+            .filter(|v| v.as_str().is_some_and(|k| surviving.contains(k)))
             .cloned()
             .collect();
         if filtered.len() < 2 {

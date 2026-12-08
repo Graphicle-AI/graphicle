@@ -783,6 +783,17 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 &|_| false,
             );
             code.extend(importers);
+            // Importers waiting on a placeholder an added file may satisfy
+            // (Graphify 0.9.125, #5651).
+            let added = crate::watch::added_import_partners(
+                &code,
+                &paths_for(&files, "code"),
+                ar(&existing["nodes"]),
+                links,
+                &identity,
+                &|_| false,
+            );
+            code.extend(added);
             // Importers that resolved through a changed or deleted JS/TS
             // barrel (Graphify 0.9.124, #5636).
             let barrel_importers = crate::watch::js_barrel_importers(

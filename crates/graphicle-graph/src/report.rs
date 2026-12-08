@@ -513,24 +513,34 @@ pub fn generate(graph: &Graph, r: &Value) -> Result<String> {
     }
     if let Some(hyper) = graph.attributes.get("hyperedges").filter(|v| truthy(v)) {
         lines.extend(["".into(), "## Hyperedges (group relationships)".into()]);
-        for h in array(hyper)? {
-            let nodes = array(h.get("nodes").unwrap_or(&list))?
-                .iter()
-                .map(|v| v.as_str().ok_or("TypeError: hyperedge node string"))
-                .collect::<std::result::Result<Vec<_>, _>>()?
-                .join(", ");
-            let conf = field(h, "confidence", "INFERRED");
+        // A hyperedge that is not a record is skipped; its members are
+        // printed as text, a null or empty confidence is INFERRED, and a null
+        // or empty label falls back to the id, 0 included (Graphify 0.9.125,
+        // 6213d2c1).
+        for h in array(hyper)?.iter().filter(|h| h.is_object()) {
+            let nodes = h["nodes"]
+                .as_array()
+                .map(|members| members.iter().map(s).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+            let conf = h
+                .get("confidence")
+                .filter(|v| truthy(v))
+                .map(s)
+                .unwrap_or_else(|| "INFERRED".into());
             let tag = match valid_score(h.get("confidence_score")) {
                 Some(score) => format!("{conf} {score:.2}"),
                 None => conf,
             };
-            lines.push(format!(
-                "- **{}** — {nodes} [{tag}]",
-                h.get("label")
-                    .or_else(|| h.get("id"))
-                    .map(s)
-                    .unwrap_or_default()
-            ));
+            let label = match h.get("label") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(l)) if l.is_empty() => None,
+                Some(label) => Some(s(label)),
+            };
+            let label = label.unwrap_or_else(|| match h.get("id") {
+                None | Some(Value::Null) => String::new(),
+                Some(id) => s(id),
+            });
+            lines.push(format!("- **{label}** — {nodes} [{tag}]"));
         }
     }
     lines.extend([

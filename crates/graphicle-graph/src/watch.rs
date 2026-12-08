@@ -195,6 +195,120 @@ pub fn deleted_import_partners(
         .filter_map(|k| corpus.get(k).cloned())
         .collect()
 }
+/// `_added_import_partners` (Graphify 0.9.125, b2b8ab4f, #5651): unchanged
+/// files waiting on an unresolved import that an added file may satisfy.
+/// An importer extracted before the file it imports existed holds an
+/// unresolved-import placeholder (`a`, `ref_m`, `go_pkg_ex_p`) and none of
+/// the edges a full build draws into the file; only re-extracting it
+/// re-resolves them. A placeholder id ends with the module the import names:
+/// the added file's stem (`api` for `api.d.ts`), or its directory for a
+/// directory module (`index`, `__init__`, `mod`, or any Go file). Only
+/// placeholders ending with one of those names as whole `_`-separated tokens
+/// are followed; a same-named package only costs a re-extraction.
+pub fn added_import_partners(
+    targets: &[PathBuf],
+    code_files: &[PathBuf],
+    stored_nodes: &[Value],
+    stored_edges: &[Value],
+    identity: &dyn Fn(&str) -> Option<String>,
+    exclude: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut corpus: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for path in code_files {
+        let absolute = crate::detect_ignore::absolute_lexical(path);
+        if exclude(&absolute) || !crate::inputs::is_file(&absolute) {
+            continue;
+        }
+        if let Some(key) = identity(&absolute.to_string_lossy()) {
+            corpus.insert(key, absolute);
+        }
+    }
+    let source_of = |v: &Value| -> Option<String> {
+        v.get("source_file")
+            .filter(|s| crate::build::truthy(s))
+            .and_then(|s| identity(&crate::python_compat::string(s)))
+    };
+    let mut stored_sources = BTreeSet::new();
+    let mut placeholders = BTreeSet::new();
+    for node in stored_nodes {
+        let Some(id) = node.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        match source_of(node) {
+            Some(source) => {
+                stored_sources.insert(source);
+            }
+            None => {
+                placeholders.insert(id);
+            }
+        }
+    }
+    let have = targets
+        .iter()
+        .filter_map(|p| identity(&p.to_string_lossy()))
+        .collect::<BTreeSet<_>>();
+    let mut names = BTreeSet::new();
+    for key in have.difference(&stored_sources) {
+        let path = Path::new(key);
+        let suffix = path
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+            .unwrap_or_default();
+        let mut stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // `./api` resolves to `api.d.ts` too: its module name is `api`.
+        if [".ts", ".mts", ".cts"].contains(&suffix.as_str()) && stem.to_lowercase().ends_with(".d") {
+            stem.truncate(stem.len() - 2);
+        }
+        let directory = suffix == ".go" || ["index", "__init__", "mod"].contains(&stem.as_str());
+        let parent = path
+            .parent()
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let parts = if directory { vec![stem, parent] } else { vec![stem] };
+        for part in parts {
+            let name = crate::ids::make_id([part.as_str()]);
+            if !name.is_empty() {
+                names.insert(name);
+            }
+        }
+    }
+    if names.is_empty() {
+        return vec![];
+    }
+    let waiting = placeholders
+        .into_iter()
+        .filter(|id| {
+            names
+                .iter()
+                .any(|name| **id == *name || id.ends_with(&format!("_{name}")))
+        })
+        .collect::<BTreeSet<_>>();
+    if waiting.is_empty() {
+        return vec![];
+    }
+    let mut partners = BTreeSet::new();
+    for edge in stored_edges {
+        if !edge
+            .get("target")
+            .and_then(Value::as_str)
+            .is_some_and(|t| waiting.contains(t))
+            || !build::is_ast_tier(edge)
+        {
+            continue;
+        }
+        if let Some(owner) = source_of(edge)
+            && !have.contains(&owner)
+            && corpus.contains_key(&owner)
+        {
+            partners.insert(owner);
+        }
+    }
+    partners.iter().filter_map(|k| corpus.get(k).cloned()).collect()
+}
 /// `_JS_REEXPORT_RE` (Graphify 0.9.124, #5636): `export * from`, `export *
 /// as ns from`, `export { a, b as c } from`, `export type { T } from`. A match
 /// inside a comment only widens the re-extraction.
@@ -2601,6 +2715,17 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             &|p: &Path| semantic_docs.contains(p),
         );
         targets.extend(importers);
+        // Importers waiting on a placeholder an added file may satisfy
+        // (Graphify 0.9.125, #5651).
+        let added = added_import_partners(
+            &targets,
+            &code,
+            items_ref(&existing, "nodes"),
+            edges,
+            &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
+            &|p: &Path| semantic_docs.contains(p),
+        );
+        targets.extend(added);
         // Importers that resolved through a changed or deleted JS/TS barrel
         // (Graphify 0.9.124, #5636).
         let barrel_importers = js_barrel_importers(

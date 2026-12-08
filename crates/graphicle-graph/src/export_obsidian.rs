@@ -71,9 +71,12 @@ fn dominant_confidence(graph: &Graph, i: usize) -> Value {
         vec![]
     };
     for (_, _, edge) in graph.out_edges(i).into_iter().chain(incoming) {
+        // A null or empty confidence counts as EXTRACTED (Graphify 0.9.125,
+        // c4ba0beb).
         let c = edge
             .attributes
             .get("confidence")
+            .filter(|v| truth(v))
             .cloned()
             .unwrap_or(json!("EXTRACTED"));
         if let Some((_, n)) = counts.iter_mut().find(|(v, _)| *v == c) {
@@ -87,6 +90,12 @@ fn dominant_confidence(graph: &Graph, i: usize) -> Value {
         .first()
         .map(|(v, _)| v.clone())
         .unwrap_or(json!("EXTRACTED"))
+}
+/// The text a tag or file name is made from: a null name is empty (so it
+/// becomes `unnamed`), any other value its text (Graphify 0.9.125,
+/// c4ba0beb).
+fn tag_text(value: &Value) -> String {
+    if value.is_null() { String::new() } else { string(value) }
 }
 pub fn to_obsidian(
     graph: &Graph,
@@ -131,9 +140,7 @@ pub fn to_obsidian(
     for (i, n) in graph.nodes.iter().enumerate() {
         let label = node_label(graph, i);
         let community = community_name(assign[i], labels);
-        let cname = community
-            .as_str()
-            .ok_or("Community name must be a string")?;
+        let cname = tag_text(&community);
         let ftype = n.attributes.get("file_type").cloned().unwrap_or(json!(""));
         // File type and confidence pass through the same tag sanitizer as the
         // community tag, so a crafted value cannot break out of the YAML list
@@ -149,7 +156,7 @@ pub fn to_obsidian(
                 "graphicle/{}",
                 obsidian_tag(&string(&dominant_confidence(graph, i)))
             ),
-            format!("community/{}", obsidian_tag(cname)),
+            format!("community/{}", obsidian_tag(&cname)),
         ];
         let mut lines = vec![
             "---".into(),
@@ -254,9 +261,8 @@ pub fn to_obsidian(
     let mut community_files = BTreeMap::new();
     let mut used = BTreeSet::new();
     for (cid, _) in communities {
-        let name = community_name(Some(*cid), labels);
-        let name = name.as_str().ok_or("Community name must be a string")?;
-        let base = format!("{COMMUNITY_PREFIX}{}", obsidian_safe_stem(name, comm_limit));
+        let name = tag_text(&community_name(Some(*cid), labels));
+        let base = format!("{COMMUNITY_PREFIX}{}", obsidian_safe_stem(&name, comm_limit));
         let mut candidate = base.clone();
         let mut n = 1;
         while used.contains(&candidate.to_lowercase()) {
@@ -268,9 +274,7 @@ pub fn to_obsidian(
     }
     for (cid, all_members) in communities {
         let community = community_name(Some(*cid), labels);
-        let cname = community
-            .as_str()
-            .ok_or("Community name must be a string")?;
+        let cname = string(&community);
         let members = all_members
             .iter()
             .filter_map(|id| graph.node_index(id))
@@ -321,7 +325,7 @@ pub fn to_obsidian(
             "```dataview".into(),
             format!(
                 "TABLE source_file, type FROM #community/{}",
-                obsidian_tag(cname)
+                obsidian_tag(&tag_text(&community))
             ),
             "SORT file.name ASC".into(),
             "```".into(),
@@ -375,7 +379,7 @@ pub fn to_obsidian(
             count += 1
         }
     }
-    let groups=labels.iter().map(|(c,label)|->Result<Value>{let label=label.as_str().ok_or("Community name must be a string")?;let color=COMMUNITY_COLORS[c.rem_euclid(10) as usize];Ok(json!({"query":format!("tag:#community/{}",obsidian_tag(label)),"color":{"a":1,"rgb":u32::from_str_radix(color.trim_start_matches('#'),16).unwrap()}}))}).collect::<Result<Vec<_>>>()?;
+    let groups=labels.iter().map(|(c,label)|->Result<Value>{let label=tag_text(label);let color=COMMUNITY_COLORS[c.rem_euclid(10) as usize];Ok(json!({"query":format!("tag:#community/{}",obsidian_tag(&label)),"color":{"a":1,"rgb":u32::from_str_radix(color.trim_start_matches('#'),16).unwrap()}}))}).collect::<Result<Vec<_>>>()?;
     files.write(
         ".obsidian/graph.json",
         &json_text(&json!({"colorGroups":groups}), Some(2), true)?,

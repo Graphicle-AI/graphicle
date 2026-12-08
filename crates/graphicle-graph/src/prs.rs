@@ -180,22 +180,16 @@ pub fn path_match(graph_src: &str, pr_file: &str) -> bool {
         || graph_src.ends_with(&format!("/{pr_file}"))
         || pr_file.ends_with(&format!("/{graph_src}"))
 }
-pub(crate) fn integer(value: &Value) -> Result<i64> {
-    if let Some(i) = value.as_i64() {
-        return Ok(i);
+/// `_parse_community_id` (Graphify 0.9.125, 2d2deaea): an integer
+/// community id, or an integer string; a boolean, a float, null or any other
+/// value is no community.
+pub(crate) fn community_id(value: &Value) -> Option<i64> {
+    match value {
+        Value::Bool(_) | Value::Null => None,
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => crate::llm_config::parse_integer(s),
+        _ => None,
     }
-    if let Some(v) = value.as_bool() {
-        return Ok(i64::from(v));
-    }
-    if let Some(s) = value.as_str() {
-        return Ok(crate::llm_config::parse_integer(s)
-            .ok_or_else(|| format!("Invalid integer: {}", python_compat::repr(value)))?);
-    }
-    value
-        .as_f64()
-        .filter(|v| v.is_finite() && *v >= i64::MIN as f64 && *v < i64::MAX as f64)
-        .map(|v| v.trunc() as i64)
-        .ok_or_else(|| "Invalid community number".into())
 }
 #[derive(Default)]
 pub struct ImpactIndex {
@@ -205,17 +199,22 @@ impl ImpactIndex {
     pub fn from_nodes<'a>(nodes: impl Iterator<Item = &'a Value>) -> Result<Self> {
         let mut indices = BTreeMap::new();
         let mut files: Vec<(String, BTreeSet<i64>, i64)> = Vec::new();
-        for node in nodes {
-            let src = node.get("source_file").filter(|v| crate::build::truthy(v));
-            let Some(src) = src else { continue };
-            let src = src.as_str().ok_or("Graph source_file must be a string")?;
+        // A node that is not a record, or whose source_file is not a
+        // non-empty string, is passed over (Graphify 0.9.125, 2d2deaea).
+        for node in nodes.filter(|n| n.is_object()) {
+            let Some(src) = node.get("source_file").and_then(Value::as_str) else {
+                continue;
+            };
+            if src.is_empty() {
+                continue;
+            }
             let next = files.len();
             let i = *indices.entry(src.to_owned()).or_insert_with(|| {
                 files.push((src.into(), BTreeSet::new(), 0));
                 next
             });
-            if !node["community"].is_null() {
-                files[i].1.insert(integer(&node["community"])?);
+            if let Some(community) = community_id(&node["community"]) {
+                files[i].1.insert(community);
             }
             files[i].2 += 1;
         }
@@ -225,7 +224,7 @@ impl ImpactIndex {
         let mut matched = BTreeSet::new();
         let mut communities = BTreeSet::new();
         let mut nodes = 0;
-        for f in files {
+        for f in files.iter().filter(|f| !f.is_empty()) {
             for (i, (source, cs, count)) in self.files.iter().enumerate() {
                 if !matched.contains(&i) && path_match(source, f) {
                     matched.insert(i);
@@ -247,22 +246,29 @@ pub fn compute_pr_impact(files: &[String], graph: &Graph) -> Result<(Vec<i64>, i
 }
 pub fn build_community_labels(data: &Value, top_n: i64) -> Result<Value> {
     let mut result = serde_json::Map::new();
-    for n in data["nodes"].as_array().into_iter().flatten() {
-        if n["community"].is_null() {
+    // Entries that are not records and invalid community ids are passed
+    // over; a label is the text of `label` (or `id` when it is null or
+    // empty), trimmed (Graphify 0.9.125, 2d2deaea).
+    for n in data["nodes"].as_array().into_iter().flatten().filter(|n| n.is_object()) {
+        let Some(community) = community_id(&n["community"]) else {
             continue;
-        }
-        let label = n
-            .get("label")
-            .filter(|v| crate::build::truthy(v))
-            .or_else(|| n.get("id").filter(|v| crate::build::truthy(v)));
-        if let Some(label) = label {
-            let key = integer(&n["community"])?.to_string();
+        };
+        let raw = match n.get("label") {
+            None | Some(Value::Null) => n.get("id"),
+            Some(Value::String(s)) if s.is_empty() => n.get("id"),
+            label => label,
+        };
+        let label = match raw {
+            None | Some(Value::Null) => String::new(),
+            Some(raw) => python_compat::string(raw).trim().to_string(),
+        };
+        if !label.is_empty() {
             result
-                .entry(key)
+                .entry(community.to_string())
                 .or_insert_with(|| json!([]))
                 .as_array_mut()
                 .unwrap()
-                .push(label.clone());
+                .push(json!(label));
         }
     }
     for labels in result.values_mut() {

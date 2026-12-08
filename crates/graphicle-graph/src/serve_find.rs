@@ -1047,7 +1047,13 @@ fn shortest_path_with(
             "Path exceeds max_hops={max} ({hops} hops found)."
         )));
     }
-    let mut segments = vec![label(g, src)];
+    // A null or empty label prints the node id (Graphify 0.9.125, 91e8e323).
+    let hop_label = |i: usize| match g.nodes[i].attributes.get("label") {
+        None | Some(Value::Null) => id(g, i),
+        Some(Value::String(s)) if s.is_empty() => id(g, i),
+        Some(label) => string(label),
+    };
+    let mut segments = vec![hop_label(src)];
     let mut hop_datas: Vec<Vec<&crate::record::Attributes>> = Vec::new();
     for pair in path.windows(2) {
         let (v, (forward, data)) = (pair[1], hop_edges(g, pair[0], pair[1]));
@@ -1085,9 +1091,9 @@ fn shortest_path_with(
             format!(" [{conf}]")
         };
         segments.push(if forward {
-            format!("--{rel}{conf}--> {}", label(g, v))
+            format!("--{rel}{conf}--> {}", hop_label(v))
         } else {
-            format!("<--{rel}{conf}-- {}", label(g, v))
+            format!("<--{rel}{conf}-- {}", hop_label(v))
         });
     }
     let prefix = if warnings.is_empty() {

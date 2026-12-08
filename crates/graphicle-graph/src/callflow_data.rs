@@ -304,12 +304,17 @@ pub fn load_data(data: &Value, path: &str) -> Result<Value> {
         .filter(|(_, v)| v.is_object())
         .filter_map(|(i, e)| normalize_edge(e, i))
         .collect::<Vec<_>>();
-    let hyper = first_list(&[
+    // Hyperedges that are not records are dropped (Graphify 0.9.125,
+    // 5f70253a).
+    let hyper: Vec<Value> = first_list(&[
         &data["hyperedges"],
         &gb["hyperedges"],
         &data["groups"],
         &gb["groups"],
-    ]);
+    ])
+    .into_iter()
+    .filter(Value::is_object)
+    .collect();
     let mut meta = gb.as_object().unwrap().clone();
     meta.extend(mb.as_object().unwrap().clone());
     for k in [
@@ -350,19 +355,23 @@ pub fn labels_data(mut d: Value) -> Value {
     if d["communities"].is_object() {
         d = d["communities"].clone()
     }
+    // A null label is no label, and one is kept trimmed and only when not
+    // empty (Graphify 0.9.125, 5f70253a).
     Value::Object(
         d.as_object()
             .unwrap()
             .iter()
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    json!(s(&if v.is_object() {
-                        first(v, &["label", "name", "title"], json!(k))
-                    } else {
-                        v.clone()
-                    })),
-                )
+            .filter_map(|(k, v)| {
+                let value = if v.is_object() {
+                    first(v, &["label", "name", "title"], json!(k))
+                } else {
+                    v.clone()
+                };
+                if value.is_null() {
+                    return None;
+                }
+                let text = s(&value).trim().to_string();
+                (!text.is_empty()).then(|| (k.clone(), json!(text)))
             })
             .collect(),
     )

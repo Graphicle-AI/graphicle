@@ -168,15 +168,19 @@ fn attach_files(
         let p = ensure_dir(&parent, &mut index, arena, top);
         let mut children = Vec::new();
         for n in syms {
-            let fallback = json!("?");
-            let label = n.get("label").or_else(|| n.get("id")).unwrap_or(&fallback);
-            if n["file_type"] == "code" && build_labels::is_file_node_label(label, &json!(src)) {
+            // A null label falls back to the id, and any other value is
+            // shown as text (Graphify 0.9.125, dbf7da39).
+            let raw = match n.get("label") {
+                None | Some(Value::Null) => n.get("id").filter(|v| !v.is_null()),
+                label => label,
+            };
+            let label = raw.map_or_else(|| "?".to_string(), crate::python_compat::string);
+            if n["file_type"] == "code"
+                && build_labels::is_file_node_label(&json!(label), &json!(src))
+            {
                 continue;
             }
-            let label = label
-                .as_str()
-                .ok_or("TypeError: symbol label must be a string")?;
-            children.push(push(arena, label.into(), 1, vec![]));
+            children.push(push(arena, label, 1, vec![]));
         }
         children.sort_by(|a, b| {
             arena[*a]
@@ -223,18 +227,29 @@ pub fn build_tree(
     if max_children < 0 {
         return Err("--max-children must be nonnegative".into());
     }
-    let empty = vec![];
-    let nodes = graph
+    // Only the records of a `nodes` list count (Graphify 0.9.125, dbf7da39).
+    let records: Vec<Value> = graph
         .get("nodes")
-        .map(|v| v.as_array().ok_or("TypeError: graph nodes"))
-        .transpose()?
-        .unwrap_or(&empty);
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|n| n.is_object())
+        .cloned()
+        .collect();
+    let nodes = &records;
+    // A source file is a string with text (Graphify 0.9.125, dbf7da39).
+    let source_of = |n: &Value| -> Option<String> {
+        n.get("source_file")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    };
     // A node without `source_file` takes it from an alias, in the order the
     // build folds them (`src` last), so a graph carrying `src`, `file`, `path`
     // or `filepath` renders a populated tree (Graphify 0.9.104, #5030).
     const ALIASES: [&str; 4] = ["file", "path", "filepath", "src"];
     let alias_of = |n: &Value| -> Option<(&'static str, String)> {
-        if n.get("source_file").is_some_and(crate::build::truthy) {
+        if source_of(n).is_some() {
             return None;
         }
         ALIASES.iter().find_map(|alias| {
@@ -271,15 +286,10 @@ pub fn build_tree(
     let mut untagged: (Files, Vec<String>) = Default::default();
     let mut paths = Vec::new();
     for n in nodes {
-        if let Some(src) = n
-            .get("source_file")
-            .filter(|v| !v.is_null() && **v != json!("") && **v != json!(false))
-        {
-            let src = src
-                .as_str()
-                .ok_or("TypeError: source_file must be a path")?;
+        if let Some(raw) = source_of(n) {
+            let src = raw.trim();
             files.entry(src.into()).or_default().push(n);
-            paths.push(src.to_string());
+            paths.push(raw.clone());
             let group = match n
                 .get("repo")
                 .and_then(Value::as_str)

@@ -1317,6 +1317,19 @@ pub(crate) fn deduplicate_records<R: Record, E: EdgeItem<Record = R>>(
     mut hyperedges: Option<&mut [Value]>,
     mut client: Option<&mut dyn TiebreakClient>,
 ) -> Result<(DedupOutput, Vec<E>)> {
+    // Entries that are not records are dropped before anything reads them
+    // (Graphify 0.9.125, ac6d0810); hyperedges that are not records are
+    // passed over where they are read.
+    let nodes: Vec<Value> = if nodes.iter().all(Value::is_object) {
+        nodes
+    } else {
+        nodes.into_iter().filter(Value::is_object).collect()
+    };
+    let edges: Vec<E> = if edges.iter().all(|e| e.record().is_some()) {
+        edges
+    } else {
+        edges.into_iter().filter(|e| e.record().is_some()).collect()
+    };
     let repos: BTreeSet<_> = nodes
         .iter()
         .filter_map(|n| n["repo"].as_str())
@@ -1428,7 +1441,11 @@ pub(crate) fn deduplicate_records<R: Record, E: EdgeItem<Record = R>>(
         if is_code(node) {
             return None;
         }
-        let key = norm(label(node));
+        // A null label keys by the id (Graphify 0.9.125, ac6d0810).
+        let key = match field(node, "label") {
+            Some(label) if !label.is_null() => norm(label),
+            _ => norm(field(node, "id").unwrap_or(&Value::Null)),
+        };
         if key.is_empty() {
             return None;
         }

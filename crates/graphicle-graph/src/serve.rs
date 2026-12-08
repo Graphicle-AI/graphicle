@@ -433,6 +433,30 @@ pub fn graph_stats(ctx: &GraphContext, audit: bool, path: Option<&Path>) -> Stri
     }
     out
 }
+/// `_safe_int_arg` (Graphify 0.9.125, 18fd7eab): an integer tool argument;
+/// null is the default, an integer string or a finite number counts (a
+/// number truncated), and a boolean or any other value is the structured
+/// error the tool returns. The result is clamped to `min`/`max`.
+fn int_arg(
+    args: &Value,
+    key: &str,
+    default: i64,
+    min: Option<i64>,
+    max: Option<i64>,
+) -> std::result::Result<i64, String> {
+    let error = || format!("error: {key} must be an integer");
+    let value = match &args[key] {
+        Value::Null => default,
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64))
+            .ok_or_else(error)?,
+        Value::String(s) => crate::llm_config::parse_integer(s).ok_or_else(error)?,
+        _ => return Err(error()),
+    };
+    let value = min.map_or(value, |min| value.max(min));
+    Ok(max.map_or(value, |max| value.min(max)))
+}
 pub fn call_graph_tool(
     ctx: &GraphContext,
     name: &str,
@@ -446,8 +470,10 @@ pub fn call_graph_tool(
             .ok_or_else(|| format!("missing required string: {key}"))
     };
     // `_int_arg` (Graphify 0.9.123, 370dc1b0): null is the default, and
-    // the budget and depth are clamped.
-    let budget = args["token_budget"].as_i64().unwrap_or(2000).max(1);
+    // the budget and depth are clamped; a malformed or boolean value is a
+    // structured error where upstream checks it (`_safe_int_arg`, Graphify
+    // 0.9.125, 18fd7eab).
+    let budget_arg = int_arg(args, "token_budget", 2000, Some(1), None);
     let node_query = || {
         ["label", "node_id", "id"]
             .into_iter()
@@ -460,7 +486,14 @@ pub fn call_graph_tool(
         "query_graph" => {
             let q = required("question")?;
             let mode = args["mode"].as_str().unwrap_or("bfs");
-            let depth = args["depth"].as_i64().unwrap_or(3).clamp(1, 6);
+            let depth = match int_arg(args, "depth", 3, Some(1), Some(6)) {
+                Ok(depth) => depth,
+                Err(e) => return Ok(e),
+            };
+            let budget = match budget_arg {
+                Ok(budget) => budget,
+                Err(e) => return Ok(e),
+            };
             let filters = args["context_filter"]
                 .as_array()
                 .into_iter()
@@ -630,19 +663,16 @@ pub fn call_graph_tool(
                 Ok(i) => i,
                 Err(e) => return Ok(e),
             };
-            let max_chars = match &args["max_chars"] {
-                Value::Null => crate::sections::DEFAULT_MAX_CHARS as i64,
-                Value::Number(n) => match n.as_i64() {
-                    Some(n) => n,
-                    None => return Ok("error: max_chars must be an integer".into()),
-                },
-                Value::String(s) => match s.trim().parse::<i64>() {
-                    Ok(n) => n,
-                    Err(_) => return Ok("error: max_chars must be an integer".into()),
-                },
-                _ => return Ok("error: max_chars must be an integer".into()),
-            }
-            .max(1) as usize;
+            let max_chars = match int_arg(
+                args,
+                "max_chars",
+                crate::sections::DEFAULT_MAX_CHARS as i64,
+                Some(1),
+                None,
+            ) {
+                Ok(n) => n as usize,
+                Err(e) => return Ok(e),
+            };
             let Some(path) = path else {
                 return Ok("No graph file to read sections against.".into());
             };
@@ -660,6 +690,10 @@ pub fn call_graph_tool(
             }
         }
         "get_neighbors" => {
+            let budget = match budget_arg {
+                Ok(budget) => budget,
+                Err(e) => return Ok(e),
+            };
             let query = node_query();
             if query.is_empty() {
                 return Ok(
@@ -683,9 +717,19 @@ pub fn call_graph_tool(
             ))
         }
         "get_community" => {
-            let cid = args["community_id"]
-                .as_i64()
-                .ok_or("community_id is required")?;
+            // Graphify 0.9.125 (18fd7eab): a missing, boolean or malformed
+            // id is a structured error.
+            let cid = match &args["community_id"] {
+                Value::Null | Value::Bool(_) => None,
+                _ => int_arg(args, "community_id", 0, None, None).ok(),
+            };
+            let Some(cid) = cid else {
+                return Ok("error: community_id must be an integer".into());
+            };
+            let budget = match budget_arg {
+                Ok(budget) => budget,
+                Err(e) => return Ok(e),
+            };
             let Some((_, ns)) = ctx
                 .communities
                 .iter()
@@ -747,11 +791,25 @@ pub fn call_graph_tool(
             Ok(crate::analyze::format_import_cycles_text(&found))
         }
         "god_nodes" => {
-            let ns = crate::analyze::god_nodes(
-                g,
-                args["top_n"].as_i64().unwrap_or(10),
-                args["exclude_hubs_percentile"].as_f64(),
-            )?;
+            // Graphify 0.9.125 (18fd7eab): a malformed percentile or top_n is
+            // a structured error.
+            let percentile = match &args["exclude_hubs_percentile"] {
+                Value::Null => None,
+                Value::Number(n) => n.as_f64(),
+                Value::String(s) => match s.trim().parse::<f64>() {
+                    Ok(v) => Some(v),
+                    Err(_) => return Ok("error: exclude_hubs_percentile must be a number".into()),
+                },
+                _ => return Ok("error: exclude_hubs_percentile must be a number".into()),
+            };
+            if percentile.is_some_and(|p| !p.is_finite()) {
+                return Ok("error: exclude_hubs_percentile must be a finite number".into());
+            }
+            let top_n = match int_arg(args, "top_n", 10, Some(0), None) {
+                Ok(n) => n,
+                Err(e) => return Ok(e),
+            };
+            let ns = crate::analyze::god_nodes(g, top_n, percentile)?;
             let mut lines = vec!["God nodes (most connected):".into()];
             lines.extend(ns.iter().enumerate().map(|(i, n)| {
                 format!(

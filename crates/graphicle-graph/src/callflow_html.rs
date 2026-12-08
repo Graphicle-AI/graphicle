@@ -1070,15 +1070,24 @@ pub fn write_callflow_html(options: &CallflowOptions, now: Option<&str>) -> Resu
                 .into(),
         );
         for he in hyper.iter().take(9) {
-            let label = get(he, "label", &get(he, "id", "?"));
+            // A null or empty id or label falls back; a null relation is
+            // empty (Graphify 0.9.125, 5f70253a).
+            let present = |key: &str| {
+                he.get(key)
+                    .filter(|v| !v.is_null() && v.as_str() != Some(""))
+                    .map(s)
+            };
+            let id = present("id").unwrap_or_else(|| "?".into());
+            let label = present("label").unwrap_or(id);
+            let relation = he
+                .get("relation")
+                .filter(|v| !v.is_null())
+                .map(s)
+                .unwrap_or_default();
             let hn = ar(&he["nodes"]);
             html.push(render(
                 "write_callflow_html:1791",
-                &[
-                    esc(&label),
-                    esc(&get(he, "relation", "")),
-                    hn.len().to_string(),
-                ],
+                &[esc(&label), esc(&relation), hn.len().to_string()],
             ));
             for n in hn.iter().take(5) {
                 html.push(format!("      <li><code>{}</code></li>", esc(&s(n))))
