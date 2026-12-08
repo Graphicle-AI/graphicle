@@ -1,7 +1,7 @@
 // Adapted from Graphify 0.9.122 (859f56ea, a6f205d2), Apache-2.0; see
 // NOTICE.md.
 // Upstream: tests/test_ts_object_alias_methods.py,
-// tests/test_ts_typed_property_receivers.py
+// tests/test_ts_typed_property_receivers.py (0.9.123: 809666e5, #5585)
 //! TypeScript object type aliases: function-typed properties are members
 //! (#5525), and a `const alias = parameter.property` of a typed parameter
 //! resolves its calls through the property's declared type (#5529).
@@ -157,24 +157,41 @@ type CallRow = (String, String, Option<String>, String, String);
 /// `_calls`: (caller label, target file name, target owner label, target
 /// label, call line) of every `calls` edge of `caller.ts`.
 fn calls(source: &str, incremental: bool) -> BTreeSet<CallRow> {
+    calls_with(source, incremental, &[], None)
+}
+
+/// `_calls` (0.9.123, 809666e5): the shared files, then `extra`, then the
+/// caller; with `confidence`, every call edge must carry it.
+fn calls_with(
+    source: &str,
+    incremental: bool,
+    extra: &[(&str, &str)],
+    confidence: Option<&str>,
+) -> BTreeSet<CallRow> {
     let (_dir, root) = tmp();
-    let paths = [
-        root.join("ports.ts"),
-        root.join("other.ts"),
-        root.join("caller.ts"),
+    let mut files = vec![
+        (
+            "ports.ts",
+            "export type Port = Readonly<{ inspect(): number; redeem(): number }>;\n\
+             export interface OtherPort { inspect(): number }\n",
+        ),
+        ("other.ts", "export interface Port { inspect(): number }\n"),
     ];
-    fs::write(
-        &paths[0],
-        "export type Port = Readonly<{ inspect(): number; redeem(): number }>;\n\
-         export interface OtherPort { inspect(): number }\n",
-    )
-    .unwrap();
-    fs::write(&paths[1], "export interface Port { inspect(): number }\n").unwrap();
-    fs::write(&paths[2], source).unwrap();
+    files.extend(extra.iter().copied());
+    files.push(("caller.ts", source));
+    let paths = files
+        .iter()
+        .map(|(name, text)| {
+            let path = root.join(name);
+            fs::write(&path, text).unwrap();
+            path
+        })
+        .collect::<Vec<_>>();
+    let last = paths.len() - 1;
     let (result, nodes, ownership) = if incremental {
-        let baseline = extract(&paths[..2], &options(&root)).unwrap();
+        let baseline = extract(&paths[..last], &options(&root)).unwrap();
         let result = extract(
-            &paths[2..],
+            &paths[last..],
             &ExtractOptions {
                 resolution_context_nodes: baseline["nodes"].as_array().unwrap().clone(),
                 resolution_context_edges: baseline["edges"].as_array().unwrap().clone(),
@@ -191,7 +208,8 @@ fn calls(source: &str, incremental: bool) -> BTreeSet<CallRow> {
         {
             nodes.insert(n["id"].as_str().unwrap().to_string(), n.clone());
         }
-        let ownership = baseline["edges"].as_array().unwrap().clone();
+        let mut ownership = baseline["edges"].as_array().unwrap().clone();
+        ownership.extend(result["edges"].as_array().unwrap().iter().cloned());
         (result, nodes, ownership)
     } else {
         let result = extract(&paths, &options(&root)).unwrap();
@@ -214,11 +232,20 @@ fn calls(source: &str, incremental: bool) -> BTreeSet<CallRow> {
             )
         })
         .collect();
-    result["edges"]
+    let call_edges = result["edges"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|e| e["relation"] == "calls")
+        .collect::<Vec<_>>();
+    if let Some(confidence) = confidence {
+        assert!(
+            call_edges.iter().all(|e| e["confidence"] == confidence),
+            "{call_edges:?}"
+        );
+    }
+    call_edges
+        .into_iter()
         .map(|e| {
             let target = e["target"].as_str().unwrap();
             (
@@ -361,4 +388,87 @@ function beforeDeclaration(ports: { authority: OtherPort }) {\n\
   const authority = ports.authority;\n\
 }\n";
     assert_eq!(calls(source, false), BTreeSet::new());
+}
+
+#[test]
+fn direct_property_call_resolves_exact_member_in_callback() {
+    for annotation in [
+        "{ authority: Port; fallback?: OtherPort }",
+        "Readonly<{ authority: Port; fallback?: OtherPort }>",
+        "Ports",
+        "PortInterface",
+    ] {
+        let source = format!(
+            "import type {{ Port, OtherPort }} from './ports';\n\
+             type Ports = Readonly<{{ authority: Port; fallback?: OtherPort }}>;\n\
+             interface PortInterface {{ authority: Port; fallback?: OtherPort }}\n\
+             export const resolve = (ports: {annotation}) => [\n\
+             \x20 () => ports.authority.inspect(),\n\
+             \x20 () => ports.fallback!.inspect(),\n\
+             ];\n\
+             function nested(ports: {{ root: Ports }}) {{ ports.root.authority.inspect(); }}\n"
+        );
+        assert_eq!(
+            calls_with(&source, false, &[], Some("INFERRED")),
+            rows(&[
+                ("resolve()", "ports.ts", "Port", ".inspect()", "L5"),
+                ("resolve()", "ports.ts", "OtherPort", ".inspect()", "L6"),
+                ("nested()", "ports.ts", "Port", ".inspect()", "L8"),
+            ]),
+            "{annotation}"
+        );
+    }
+}
+
+#[test]
+fn direct_property_call_resolves_imported_pick_and_barrel() {
+    for incremental in [false, true] {
+        assert_eq!(
+            calls_with(
+                "import type { Dependencies } from './dependencies.js';\n\
+                 import type { Port } from './other.js';\n\
+                 export function routes(deps: Pick<Dependencies, 'arrival' | 'ready'>, decoy: Port) {\n\
+                 \x20 return () => deps.arrival!.inspect();\n\
+                 }\n",
+                incremental,
+                &[
+                    ("api.ts", "export * from './ports.js';\n"),
+                    (
+                        "dependencies.ts",
+                        "import type { Port } from './api.js';\n\
+                         export type Dependencies = Readonly<{ ready: boolean; arrival?: Port }>;\n",
+                    ),
+                ],
+                Some("INFERRED"),
+            ),
+            rows(&[("routes()", "ports.ts", "Port", ".inspect()", "L4")]),
+            "incremental={incremental}"
+        );
+    }
+}
+
+#[test]
+fn direct_property_call_does_not_guess_from_unknown_receiver() {
+    assert_eq!(
+        calls(
+            "import type { OtherPort } from './ports';\n\
+             type Ports = { authority: OtherPort; optional?: OtherPort };\n\
+             type Identity<T> = T;\n\
+             function inspect() {}\n\
+             function untyped(ports) { ports.authority.inspect(); }\n\
+             function missingType(ports: { authority: Port }) { ports.authority.inspect(); }\n\
+             function missingMember(ports: Ports) { ports.authority._inspect(); }\n\
+             function optional(ports: Ports) { ports.optional.inspect(); }\n\
+             function computed(ports: Ports) { ports['authority'].inspect(); }\n\
+             function missingHop(ports: { nested: Ports }) { ports.nested.unknown.inspect(); }\n\
+             function missingKey(ports: Pick<Ports, 'optional'>) { ports.authority.inspect(); }\n\
+             function shadowedPick<Pick>(ports: Pick<Ports, 'authority'>) { ports.authority.inspect(); }\n\
+             function generic(ports: Identity<Ports>) { ports.authority.inspect(); }\n\
+             function shadowedParameter(ports: Ports) {\n\
+             \x20 return (ports) => ports.authority.inspect();\n\
+             }\n",
+            false
+        ),
+        BTreeSet::new()
+    );
 }

@@ -142,6 +142,7 @@ fn context_where(g: &Graph, keep: impl Fn(&str) -> bool) -> (Vec<Value>, Vec<Val
             "_java_type",
             "_ts_fields",
             "_ts_static_fields",
+            "_ts_property_shape",
             "_py_fixture",
             "_cpp_qualified",
             "_cpp_class_kind",

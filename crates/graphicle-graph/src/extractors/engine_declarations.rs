@@ -134,6 +134,33 @@ impl<'a, 't> Engine<'a, 't> {
                 node["_java_type"] = java;
             }
         }
+        // The explicitly declared properties of a top-level, non-generic
+        // object alias or interface, read by typed property-path receivers
+        // (Graphify 0.9.123, 809666e5, #5585).
+        if self.is("typescript")
+            && matches!(t, "type_alias_declaration" | "interface_declaration")
+            && n.child_by_field_name("type_parameters").is_none()
+            && let Some(name_node) = n.child_by_field_name("name")
+        {
+            let class_types = &self.config.class_types;
+            let named_here = super::engine_scope::ts_named_receiver_type(
+                name_node,
+                self.source,
+                &|kind| class_types.contains(kind),
+            );
+            let value = n.child_by_field_name(if t == "type_alias_declaration" {
+                "value"
+            } else {
+                "body"
+            });
+            if named_here == Some((name.clone(), false))
+                && let Some(value) = value.filter(|v| v.kind_name() != "type_identifier")
+                && let Some(shape) = self.ts_property_shape(Some(value))
+                && let Some(node) = self.nodes.iter_mut().find(|v| v["id"] == id.as_str())
+            {
+                node["_ts_property_shape"] = shape;
+            }
+        }
         if self.is("cpp") {
             let qualified = cpp_qualified_name(n, &name, self.source);
             // Whether this is a plain forward declaration or definition the

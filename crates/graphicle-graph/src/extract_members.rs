@@ -478,7 +478,9 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
     let legacy_receivers = !tables.is_empty() || !ts_fields.is_empty();
     if lang == "typescript"
         && !legacy_receivers
-        && !raw_calls_of(per).any(|raw| truthy(at(raw, "_ts_property_receiver")))
+        && !raw_calls_of(per).any(|raw| {
+            truthy(at(raw, "_ts_property_receiver")) || !at(raw, "_ts_property_path").is_null()
+        })
     {
         return None;
     }
@@ -859,6 +861,80 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
             .filter(|d| d.len() == 1)
             .map(|d| d[0])
     };
+    // TS typed property paths (Graphify 0.9.123, 809666e5, #5585): the
+    // outermost file of a node; the one type a `[name, imported]` reference
+    // names in a file; the type a `[shape, path]` receiver ends at, with
+    // the file its last annotation was declared in.
+    let outer_file = |nid: &str| -> Option<&str> {
+        let mut file = file_of.get(nid).copied();
+        let mut walked = BTreeSet::new();
+        while let Some(f) = file
+            && let Some(up) = file_of.get(f)
+            && walked.insert(f)
+        {
+            file = Some(*up);
+        }
+        file.filter(|f| !walked.contains(f))
+    };
+    let reference = |v: &Value| -> Option<(String, bool)> {
+        match v.as_array().map(Vec::as_slice) {
+            Some([Value::String(name), Value::Bool(imported)]) => Some((name.clone(), *imported)),
+            _ => None,
+        }
+    };
+    let exact_property_type = |r: &(String, bool), file: Option<&str>| -> Option<&str> {
+        let file = file?;
+        let found = defs
+            .get(&key(&r.0, lang))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|nid| {
+                snapshot
+                    .get(*nid)
+                    .is_some_and(|n| s(n, "label") == r.0.as_str())
+                    && if r.1 {
+                        symbol_imports.get(file).is_some_and(|i| i.contains(*nid))
+                    } else {
+                        file_of.get(*nid).copied() == Some(file)
+                    }
+            })
+            .collect::<BTreeSet<_>>();
+        (found.len() == 1).then(|| *found.iter().next().unwrap())
+    };
+    let property_path_receiver = |path: &Value, caller: &str| {
+        let [shape, hops] = path.as_array()?.as_slice() else {
+            return None;
+        };
+        let mut shape = shape.clone();
+        let mut file = outer_file(caller);
+        for hop in hops.as_array()? {
+            let (Some(name), Some(asserted)) = (hop[0].as_str(), hop[1].as_bool()) else {
+                return None;
+            };
+            if !shape.is_object() {
+                let owner = exact_property_type(&reference(&shape)?, file)?;
+                // Imports in a property annotation belong to its
+                // declaration's file.
+                file = outer_file(owner);
+                shape = snapshot
+                    .get(owner)
+                    .map(|n| at(n, "_ts_property_shape").clone())
+                    .unwrap_or(Value::Null);
+            }
+            let binding = shape.as_object().and_then(|o| o.get(name))?;
+            let [Value::Bool(optional), inner] = binding.as_array()?.as_slice() else {
+                return None;
+            };
+            if *optional && !asserted {
+                return None;
+            }
+            shape = inner.clone();
+        }
+        let r = reference(&shape)?;
+        exact_property_type(&r, file)?;
+        Some((r, file))
+    };
     let mut seen: Seen<&str> = pairs(edges, false);
     let mut added = vec![];
     for raw in raw_calls_of(per) {
@@ -877,14 +953,29 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
             rs(raw, "caller_nid"),
             rs(raw, "source_file"),
         );
-        if receiver.is_empty() || callee.is_empty() || caller.is_empty() {
+        let property_path = (lang == "typescript")
+            .then(|| at(raw, "_ts_property_path"))
+            .filter(|p| !p.is_null());
+        if (receiver.is_empty() && property_path.is_none()) || callee.is_empty() || caller.is_empty()
+        {
             continue;
         }
         // `[type name, imported]` of a typed property alias (#5529).
-        let property = (lang == "typescript")
+        let mut property = (lang == "typescript")
             .then(|| at(raw, "_ts_property_receiver").as_array())
             .flatten()
             .and_then(|p| Some((p.first()?.as_str()?.to_string(), p.get(1)? == true)));
+        let mut property_file = None;
+        if let Some(path) = property_path {
+            let Some((hit, file)) = property_path_receiver(path, caller) else {
+                continue;
+            };
+            property = Some(hit);
+            property_file = file;
+        }
+        if property.is_none() && receiver.is_empty() {
+            continue;
+        }
         if lang == "typescript" && property.is_none() && !legacy_receivers {
             continue;
         }
@@ -1007,39 +1098,18 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                 // definitions (#4233): the one the caller's file defines,
                 // imports by name, or imports the module of. Exactly one
                 // visible definition binds; none or several emit nothing.
-                let mut cf = file_of.get(declaring.as_deref().unwrap_or(caller));
-                if let Some((name, imported)) = &property {
+                let cf = file_of.get(declaring.as_deref().unwrap_or(caller));
+                if let Some(r) = &property {
                     // Nested functions are contained by their lexical owner;
                     // imports belong to the outermost file node. The type
                     // binds by exact label, through a named import or in
-                    // the caller's own file.
-                    let mut walked = BTreeSet::new();
-                    while let Some(f) = cf
-                        && walked.insert(*f)
-                        && let Some(up) = file_of.get(*f)
-                    {
-                        cf = Some(up);
-                    }
-                    let Some(cf) = cf else { continue };
-                    let visible = defs
-                        .get(&key(&ty, lang))
-                        .into_iter()
-                        .flatten()
-                        .filter(|nid| {
-                            snapshot
-                                .get(**nid)
-                                .is_some_and(|n| s(n, "label") == name.as_str())
-                                && if *imported {
-                                    symbol_imports.get(*cf).is_some_and(|i| i.contains(**nid))
-                                } else {
-                                    file_of.get(**nid) == Some(cf)
-                                }
-                        })
-                        .collect::<Vec<_>>();
-                    if visible.len() != 1 {
+                    // the file that declares the annotation.
+                    let Some(target) =
+                        exact_property_type(r, property_file.or_else(|| outer_file(caller)))
+                    else {
                         continue;
-                    }
-                    direct = Some(*visible[0]);
+                    };
+                    direct = Some(target);
                 }
                 let imported = cf.and_then(|f| imports.get(f));
                 let visible = defs

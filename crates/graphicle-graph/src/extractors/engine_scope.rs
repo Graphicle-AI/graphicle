@@ -3216,6 +3216,17 @@ pub fn ts_readonly_binding_scopes(
     class_types: &BTreeSet<String>,
     declaration_file: bool,
 ) -> TsReadonlyBindings {
+    ts_type_binding_scopes(root, source, class_types, declaration_file, "Readonly")
+}
+/// `_ts_type_binding_scopes` (Graphify 0.9.123, 809666e5): lexical and
+/// exported namespace bindings of a utility type name.
+pub fn ts_type_binding_scopes(
+    root: Node<'_>,
+    source: &[u8],
+    class_types: &BTreeSet<String>,
+    declaration_file: bool,
+    type_name: &str,
+) -> TsReadonlyBindings {
     let mut scopes = BTreeSet::new();
     let mut exports = BTreeSet::new();
     let mut stack = vec![root];
@@ -3242,7 +3253,7 @@ pub fn ts_readonly_binding_scopes(
         let Some(parent) = node.parent() else {
             continue;
         };
-        if name.is_none_or(|n| read_text(n, source) != "Readonly") {
+        if name.is_none_or(|n| read_text(n, source) != type_name) {
             continue;
         }
         let scope = if kind == "type_parameter" {
@@ -3405,19 +3416,7 @@ pub fn ts_property_receiver_type(
     let prop = value
         .child_by_field_name("property")
         .filter(|p| p.kind_name() == "property_identifier")?;
-    let base_name = read_text(base, source);
-    let function = bindings
-        .binding_scope(base, &base_name, source)
-        .filter(|f| TS_FUNCTION_NODES.contains(&f.kind_name()))?;
-    let params = function.child_by_field_name("parameters")?;
-    let param = named(params).into_iter().find(|item| {
-        item.kind_name() == "required_parameter"
-            && item
-                .child_by_field_name("pattern")
-                .is_some_and(|p| p.kind_name() == "identifier" && read_text(p, source) == base_name)
-    })?;
-    let annotation = param.child_by_field_name("type")?;
-    let mut shape = named(annotation).into_iter().find(|c| !c.is_extra());
+    let mut shape = ts_parameter_annotation(base, source, bindings);
     if let Some(sh) = shape.filter(|s| s.kind_name() == "type_identifier") {
         let binding = ts_receiver_type_binding(sh, &read_text(sh, source), source, class_types)
             .filter(|b| {
@@ -3452,18 +3451,193 @@ pub fn ts_property_receiver_type(
     let [declared] = declared.as_slice() else {
         return None;
     };
-    if declared.kind_name() != "type_identifier" {
+    let (type_name, imported) = ts_named_receiver_type(*declared, source, class_types)?;
+    Some((alias.end_byte(), type_name, imported))
+}
+
+/// `_ts_parameter_annotation` (Graphify 0.9.123, 809666e5): the annotation
+/// of the nearest explicitly typed, named parameter `ident` binds.
+pub fn ts_parameter_annotation<'t>(
+    ident: Node<'t>,
+    source: &[u8],
+    bindings: &mut JsReceiverBindings,
+) -> Option<Node<'t>> {
+    let name = read_text(ident, source);
+    let scope = bindings
+        .binding_scope(ident, &name, source)
+        .filter(|f| TS_FUNCTION_NODES.contains(&f.kind_name()))?;
+    let params = scope.child_by_field_name("parameters")?;
+    for param in named(params) {
+        let Some(pattern) = param.child_by_field_name("pattern") else {
+            continue;
+        };
+        if param.kind_name() == "required_parameter"
+            && pattern.kind_name() == "identifier"
+            && read_text(pattern, source) == name
+            && let Some(annotation) = param.child_by_field_name("type")
+        {
+            return named(annotation).into_iter().find(|c| !c.is_extra());
+        }
+    }
+    None
+}
+
+/// `_ts_named_receiver_type` (Graphify 0.9.123, 809666e5): a plain type
+/// name declared at the top of this file `(name, false)` or imported by
+/// name `(name, true)`.
+pub fn ts_named_receiver_type(
+    node: Node<'_>,
+    source: &[u8],
+    class_types: &dyn Fn(&str) -> bool,
+) -> Option<(String, bool)> {
+    if node.kind_name() != "type_identifier" {
         return None;
     }
-    let type_name = read_text(*declared, source);
-    let binding = ts_receiver_type_binding(*declared, &type_name, source, class_types)?;
+    let name = read_text(node, source);
+    let binding = ts_receiver_type_binding(node, &name, source, class_types)?;
     if binding.kind_name() == "import_specifier" {
-        return Some((alias.end_byte(), type_name, true));
+        return Some((name, true));
     }
     if class_types(binding.kind_name())
         && ts_enclosing_scope(binding).is_some_and(|s| s.kind_name() == "program")
     {
-        return Some((alias.end_byte(), type_name, false));
+        return Some((name, false));
     }
     None
+}
+
+/// `_ts_property_shape` (Graphify 0.9.123, 809666e5): only the explicitly
+/// declared properties of an object type and their lexical type origins:
+/// `{name: [optional, shape]}`, or `[type name, imported]` for a named
+/// type. Depth limit 8.
+pub fn ts_property_shape(
+    node: Option<Node<'_>>,
+    source: &[u8],
+    object_literal_type: &dyn Fn(Node<'_>) -> bool,
+    class_types: &dyn Fn(&str) -> bool,
+    depth: usize,
+) -> Option<Value> {
+    let node = node?;
+    if depth >= 8 {
+        return None;
+    }
+    if node.kind_name() == "type_identifier" {
+        return ts_named_receiver_type(node, source, class_types)
+            .map(|(name, imported)| json!([name, imported]));
+    }
+    let body = if node.kind_name() == "interface_body" {
+        Some(node)
+    } else {
+        ts_object_literal_type(node, source).filter(|b| object_literal_type(*b))
+    };
+    let body = body.filter(|b| !b.has_error())?;
+    let mut properties = serde_json::Map::new();
+    let mut seen = BTreeSet::new();
+    for member in named(body) {
+        let Some(ident) = member
+            .child_by_field_name("name")
+            .filter(|i| i.kind_name() == "property_identifier")
+        else {
+            continue;
+        };
+        let name = read_text(ident, source);
+        if !seen.insert(name.clone()) {
+            properties.shift_remove(&name);
+            continue;
+        }
+        let annotation = if member.kind_name() == "property_signature" {
+            member.child_by_field_name("type")
+        } else {
+            None
+        };
+        let Some(annotation) = annotation else {
+            continue;
+        };
+        let value = named(annotation).into_iter().find(|c| !c.is_extra());
+        if let Some(shape) =
+            ts_property_shape(value, source, object_literal_type, class_types, depth + 1)
+        {
+            let optional = children(member).iter().any(|c| c.kind_name() == "?");
+            properties.insert(name, json!([optional, shape]));
+        }
+    }
+    (!properties.is_empty()).then(|| Value::Object(properties))
+}
+
+/// `_ts_receiver_property_path` (Graphify 0.9.123, 809666e5): a dotted
+/// receiver path `base.a.b!` read from the AST, as the base identifier and
+/// `[property, asserted]` hops (at most 8).
+pub fn ts_receiver_property_path<'t>(
+    receiver: Node<'t>,
+    source: &[u8],
+) -> Option<(Node<'t>, Vec<(String, bool)>)> {
+    let mut properties = vec![];
+    let mut receiver = Some(receiver);
+    while let Some(mut r) = receiver {
+        if properties.len() >= 8 {
+            break;
+        }
+        let asserted = r.kind_name() == "non_null_expression";
+        if asserted {
+            match named(r).into_iter().find(|c| !c.is_extra()) {
+                Some(inner) => r = inner,
+                None => break,
+            }
+        }
+        if r.kind_name() == "identifier" && !asserted && !properties.is_empty() {
+            properties.reverse();
+            return Some((r, properties));
+        }
+        if r.kind_name() != "member_expression"
+            || r.child_by_field_name("optional_chain").is_some()
+        {
+            break;
+        }
+        let Some(name) = r
+            .child_by_field_name("property")
+            .filter(|n| n.kind_name() == "property_identifier")
+        else {
+            break;
+        };
+        properties.push((read_text(name, source), asserted));
+        receiver = r.child_by_field_name("object");
+    }
+    None
+}
+
+/// `_ts_pick_property` (Graphify 0.9.123, 809666e5): the picked type of a
+/// `Pick<T, "a" | "b">` of plain string literal keys that names `member`.
+pub fn ts_pick_property<'t>(node: Node<'t>, member: &str, source: &[u8]) -> Option<Node<'t>> {
+    let types = node
+        .child_by_field_name("type_arguments")
+        .map(|a| {
+            named(a)
+                .into_iter()
+                .filter(|c| !c.is_extra())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let [picked, keys] = types.as_slice() else {
+        return None;
+    };
+    let mut pending = vec![*keys];
+    let mut selected = false;
+    while let Some(key) = pending.pop() {
+        if key.kind_name() == "union_type" {
+            pending.extend(named(key).into_iter().filter(|c| !c.is_extra()));
+            continue;
+        }
+        let literal = named(key).into_iter().find(|c| !c.is_extra());
+        let literal = literal.filter(|l| key.kind_name() == "literal_type" && l.kind_name() == "string")?;
+        // Escaped keys need evaluation; keep this syntactic lookup exact.
+        if named(literal)
+            .iter()
+            .any(|c| c.kind_name() == "escape_sequence")
+        {
+            return None;
+        }
+        let text = read_text(literal, source);
+        selected |= text.get(1..text.len().saturating_sub(1)) == Some(member);
+    }
+    selected.then_some(*picked)
 }

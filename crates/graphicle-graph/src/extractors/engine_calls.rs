@@ -66,6 +66,9 @@ struct Call {
     /// TypeScript `const r = port.reader; r.read()`: the alias's declared
     /// type and whether it is imported (Graphify 0.9.122, #5529).
     ts_property_receiver: Option<(String, bool)>,
+    /// TypeScript `deps.port.inspect()` off an explicitly typed parameter:
+    /// `[shape, [[property, asserted], ...]]` (Graphify 0.9.123, #5585).
+    ts_property_path: Option<Value>,
 }
 fn upper(s: &str) -> bool {
     s.chars().next().is_some_and(char::is_uppercase)
@@ -1341,6 +1344,20 @@ impl<'a, 't> Engine<'a, 't> {
                     call.ts_property_receiver = Some(hit);
                 }
             }
+            // A dotted property path from an explicitly typed parameter
+            // (Graphify 0.9.123, 809666e5, #5585).
+            if self.is("typescript")
+                && n.kind_name() == "call_expression"
+                && call.receiver.is_none()
+                && let Some(f) = n.child_by_field_name(&self.config.call_function_field)
+                && self.config.call_accessor_node_types.contains(f.kind_name())
+                && f.child_by_field_name("optional_chain").is_none()
+                && let Some(obj) = f
+                    .child_by_field_name(&self.config.call_accessor_object_field)
+                    .filter(|o| matches!(o.kind_name(), "member_expression" | "non_null_expression"))
+            {
+                call.ts_property_path = self.ts_direct_property_receiver(obj);
+            }
             if self.is("c_sharp")
                 && let Some(f) = n.child_by_field_name("function")
             {
@@ -1748,6 +1765,9 @@ impl<'a, 't> Engine<'a, 't> {
                             raw["_js_construct"] = json!(n.kind_name() == "new_expression");
                             if let Some((ty, imported)) = &call.ts_property_receiver {
                                 raw["_ts_property_receiver"] = json!([ty, imported]);
+                            }
+                            if let Some(path) = &call.ts_property_path {
+                                raw["_ts_property_path"] = path.clone();
                             }
                         }
                         if self.is("cpp") {

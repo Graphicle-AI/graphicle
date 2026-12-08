@@ -41,6 +41,9 @@ pub(crate) struct Engine<'a, 't> {
     /// TypeScript: local `Readonly` bindings, built at the first
     /// `Readonly<{...}>` alias (Graphify 0.9.121).
     pub ts_readonly_bindings: Option<super::engine_scope::TsReadonlyBindings>,
+    /// TypeScript: local `Pick` bindings, built at the first `Pick<...>`
+    /// parameter annotation (Graphify 0.9.123, 809666e5).
+    pub ts_pick_bindings: Option<super::engine_scope::TsReadonlyBindings>,
     /// C++ class body `(class, start, end)` -> member-function collision
     /// groups, filled lazily (Graphify 0.9.109, 8511aff1).
     #[allow(clippy::type_complexity)]
@@ -307,6 +310,98 @@ impl<'a, 't> Engine<'a, 't> {
             return None;
         }
         Some((type_name, imported))
+    }
+    fn ts_declaration_file(&self) -> bool {
+        [".d.ts", ".d.mts", ".d.cts"]
+            .iter()
+            .any(|s| self.path.ends_with(s))
+    }
+    /// Build the `Readonly` (and with `pick`, the `Pick`) binding indexes
+    /// of this file once.
+    fn ts_utility_bindings(&mut self, node: Node<'t>, pick: bool) {
+        let mut root = node;
+        while let Some(p) = root.parent() {
+            root = p;
+        }
+        let declaration_file = self.ts_declaration_file();
+        if self.ts_readonly_bindings.is_none() {
+            self.ts_readonly_bindings = Some(super::engine_scope::ts_readonly_binding_scopes(
+                root,
+                self.source,
+                &self.config.class_types,
+                declaration_file,
+            ));
+        }
+        if pick && self.ts_pick_bindings.is_none() {
+            self.ts_pick_bindings = Some(super::engine_scope::ts_type_binding_scopes(
+                root,
+                self.source,
+                &self.config.class_types,
+                declaration_file,
+                "Pick",
+            ));
+        }
+    }
+    /// `_ts_property_shape` of a declaration or annotation node, with the
+    /// Readonly shadowing of `ts_object_literal_type` (Graphify 0.9.123,
+    /// 809666e5).
+    pub fn ts_property_shape(&mut self, node: Option<Node<'t>>) -> Option<Value> {
+        let node = node?;
+        self.ts_utility_bindings(node, false);
+        let declaration_file = self.ts_declaration_file();
+        let source = self.source;
+        let readonly = self.ts_readonly_bindings.as_ref().unwrap();
+        let class_types = &self.config.class_types;
+        super::engine_scope::ts_property_shape(
+            Some(node),
+            source,
+            &|body| {
+                !(body.parent().is_some_and(|p| p.kind() == "type_arguments")
+                    && super::engine_scope::ts_has_readonly_binding(
+                        body,
+                        source,
+                        declaration_file,
+                        readonly,
+                    ))
+            },
+            &|kind| class_types.contains(kind),
+            0,
+        )
+    }
+    /// `ts_direct_property_receiver` (Graphify 0.9.123, 809666e5, #5585):
+    /// `[shape, [[property, asserted], ...]]` for a call receiver
+    /// `param.a.b` whose base is an explicitly typed parameter; an
+    /// unshadowed `Pick` of literal keys keeps only the picked first hop.
+    pub fn ts_direct_property_receiver(&mut self, receiver: Node<'t>) -> Option<Value> {
+        let (ident, path) = super::engine_scope::ts_receiver_property_path(receiver, self.source)?;
+        let mut annotation = super::engine_scope::ts_parameter_annotation(
+            ident,
+            self.source,
+            &mut self.ts_property_receiver_bindings,
+        );
+        if let Some(a) = annotation.filter(|a| a.kind_name() == "generic_type")
+            && a.child_by_field_name("name").is_some_and(|n| {
+                n.kind_name() == "type_identifier" && read_text(n, self.source) == "Pick"
+            })
+        {
+            self.ts_utility_bindings(a, true);
+            if super::engine_scope::ts_has_readonly_binding(
+                a,
+                self.source,
+                self.ts_declaration_file(),
+                self.ts_pick_bindings.as_ref().unwrap(),
+            ) {
+                return None;
+            }
+            annotation = super::engine_scope::ts_pick_property(a, &path[0].0, self.source);
+        }
+        let shape = self.ts_property_shape(annotation)?;
+        Some(json!([
+            shape,
+            path.iter()
+                .map(|(name, asserted)| json!([name, asserted]))
+                .collect::<Vec<_>>()
+        ]))
     }
     /// Languages whose `self`/`this` member calls bind through
     /// [`Engine::self_call_target`] (0.9.75 `_SELF_CALL_LANGUAGES`; PHP since
@@ -1893,6 +1988,7 @@ pub fn extract_generic_with(
         preserve_call_sites,
         cpp_classes: BTreeMap::new(),
         ts_readonly_bindings: None,
+        ts_pick_bindings: None,
         cpp_member_groups: BTreeMap::new(),
         seen_indirect: BTreeSet::new(),
         external: BTreeSet::new(),
