@@ -120,31 +120,31 @@ fn sibling_pool_precedence_multipool_ambiguity_and_isolation() {
         &options(&root, root.clone()),
     )
     .unwrap();
-    let calls = calls(&result);
+    let got = calls(&result);
     assert!(
-        has(&calls, "lib_shared_run_all", "lib_b1_shout", "INFERRED"),
-        "{calls:?}"
+        has(&got, "lib_shared_run_all", "lib_b1_shout", "INFERRED"),
+        "{got:?}"
     );
     assert!(
-        has(&calls, "lib_shared_run_all", "lib_b2_shout", "INFERRED"),
-        "{calls:?}"
+        has(&got, "lib_shared_run_all", "lib_b2_shout", "INFERRED"),
+        "{got:?}"
     );
     assert!(
         has(
-            &calls,
+            &got,
             "lib_shared_run_all",
             "lib_own_local_first",
             "EXTRACTED"
         ),
-        "{calls:?}"
+        "{got:?}"
     );
     assert!(
-        !calls.iter().any(|c| c.1 == "lib_b1_local_first"),
-        "{calls:?}"
+        !got.iter().any(|c| c.1 == "lib_b1_local_first"),
+        "{got:?}"
     );
     assert!(
-        !calls.iter().any(|c| c.1 == "lib_unrelated_never_cross"),
-        "{calls:?}"
+        !got.iter().any(|c| c.1 == "lib_unrelated_never_cross"),
+        "{got:?}"
     );
 
     // Ambiguity inside one pool (the tool loads both b1 and b2).
