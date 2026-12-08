@@ -16,6 +16,7 @@ use super::{
 use crate::rcfile::effective_suffix;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -1720,7 +1721,13 @@ pub fn python_imported_names(n: Node<'_>, s: &[u8]) -> Vec<(String, String)> {
         }
         if c.kind_name() == "dotted_name" {
             let name = read_text(c, s);
-            let local = name.rsplit('.').next().unwrap_or("").into();
+            // `import a.b` binds `a`; `from m import a` binds `a` (Graphify
+            // 0.9.115, #5229).
+            let local = if n.kind_name() == "import_statement" {
+                name.split('.').next().unwrap_or("").into()
+            } else {
+                name.rsplit('.').next().unwrap_or("").into()
+            };
             out.push((name, local));
         } else if c.kind_name() == "aliased_import"
             && let Some(name) = c.child_by_field_name("name")
@@ -1883,6 +1890,20 @@ pub struct PythonSyntax {
     imports: super::resolution_types::PythonImportFroms,
     uses: Vec<SymbolUseFact>,
     visit: super::resolution_types::PythonVisitFacts,
+    /// The module-level `from` imports and the function-local import
+    /// scopes, for the import bindings of direct calls (#5229).
+    bindings: super::resolution_types::PythonImportSyntax,
+}
+/// What a Python file's direct calls bind through its imports (Graphify
+/// 0.9.115, #5229): each module-level `from` import's local name, as
+/// `(imported name, absolute module or "" when relative, resolved target
+/// file)`, and the byte spans of the functions that import a name locally,
+/// where the module-level binding is shadowed.
+#[derive(Clone, Debug, Default)]
+pub struct PythonImportBindings {
+    pub path: PathBuf,
+    pub imported: BTreeMap<String, (String, String, Option<PathBuf>)>,
+    pub local_scopes: BTreeMap<String, Vec<(usize, usize)>>,
 }
 /// The kind under which [`PythonSyntax`] is kept in the run cache.
 pub const PYTHON_SYNTAX: &str = "python_syntax";
@@ -1899,8 +1920,9 @@ struct StoredPythonSyntax {
     /// `(caller id, callee, line)` of each use (all `calls` from a call).
     calls: Vec<(String, String, i64)>,
     visit: super::resolution_types::PythonVisitFacts,
+    bindings: super::resolution_types::PythonImportSyntax,
 }
-const STORED_PYTHON_SYNTAX_FORMAT: u32 = 2;
+const STORED_PYTHON_SYNTAX_FORMAT: u32 = 3;
 impl PythonSyntax {
     /// The bytes the AST cache keeps for these facts, recorded for `path`.
     pub fn encode(&self, path: &Path) -> Option<Vec<u8>> {
@@ -1914,6 +1936,7 @@ impl PythonSyntax {
                 .map(|u| (u.source_id.clone(), u.local_name.clone(), u.line))
                 .collect(),
             visit: self.visit.clone(),
+            bindings: self.bindings.clone(),
         })
         .ok()
     }
@@ -1942,11 +1965,12 @@ impl PythonSyntax {
             imports: stored.imports,
             uses,
             visit: stored.visit,
+            bindings: stored.bindings,
         })
     }
 }
 pub fn python_syntax(path: &Path, parsed: &super::engine_parser::Parsed) -> PythonSyntax {
-    let (visit, imports, calls) = super::resolution_types::record_python_syntax(
+    let (visit, imports, calls, bindings) = super::resolution_types::record_python_syntax_full(
         Some(path),
         parsed.tree.root_node(),
         &parsed.source,
@@ -1968,14 +1992,17 @@ pub fn python_syntax(path: &Path, parsed: &super::engine_parser::Parsed) -> Pyth
         imports,
         uses,
         visit,
+        bindings,
     }
 }
+/// The facts of every Python file, and each file's import bindings for its
+/// direct calls (#5229), in path order.
 pub fn collect_python(
     paths: &[PathBuf],
     root: &Path,
     f: &mut SymbolResolutionFacts,
     ambiguous: &AmbiguousModules,
-) {
+) -> Vec<PythonImportBindings> {
     let paths = paths
         .iter()
         .filter(|p| effective_suffix(p) == ".py")
@@ -1997,7 +2024,7 @@ pub fn collect_python(
             Some(syntax) => *syntax,
             None => {
                 let Some(parsed) = parse_python_tree(path) else {
-                    return (part, vec![]);
+                    return (part, vec![], PythonImportBindings::default());
                 };
                 python_syntax(path, &parsed)
             }
@@ -2006,7 +2033,31 @@ pub fn collect_python(
             imports,
             uses,
             visit,
+            bindings: (top_imports, local_imports),
         } = syntax;
+        let mut file_bindings = PythonImportBindings {
+            path: path.clone(),
+            ..Default::default()
+        };
+        for (local, start, end) in local_imports {
+            file_bindings
+                .local_scopes
+                .entry(local)
+                .or_default()
+                .push((start, end));
+        }
+        for (level, module, names) in top_imports {
+            if level == 0 && ambiguous.contains(&make_id([module.as_str()])) {
+                continue;
+            }
+            let target = resolve_python_module_path(&module, path, root, level);
+            let module = if level == 0 { module } else { String::new() };
+            for (imported, local) in names {
+                file_bindings
+                    .imported
+                    .insert(local, (imported, module.clone(), target.clone()));
+            }
+        }
         // What the later cross-file import pass reads from this tree, kept so
         // it does not parse the file again.
         parse_cache::keep_facts(
@@ -2079,9 +2130,16 @@ pub fn collect_python(
                 }
             }
         }
-        (part, uses)
+        (part, uses, file_bindings)
     });
-    let (parts, uses): (Vec<_>, Vec<_>) = per_file.into_iter().unzip();
+    let mut parts = Vec::with_capacity(per_file.len());
+    let mut uses = Vec::with_capacity(per_file.len());
+    let mut bindings = Vec::with_capacity(per_file.len());
+    for (part, used, bound) in per_file {
+        parts.push(part);
+        uses.push(used);
+        bindings.push(bound);
+    }
     f.module_imports
         .reserve_exact(parts.iter().map(|p| p.module_imports.len()).sum());
     f.imports
@@ -2095,6 +2153,7 @@ pub fn collect_python(
     }
     f.uses.reserve_exact(uses.iter().map(Vec::len).sum());
     f.uses.extend(uses.into_iter().flatten());
+    bindings
 }
 
 #[cfg(test)]

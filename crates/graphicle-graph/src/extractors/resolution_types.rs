@@ -399,11 +399,32 @@ pub type PythonBodyCalls = Vec<(String, String, i64)>;
 /// statements and, given the file's path, the calls in its top-level function
 /// bodies) and the cross-file import pass ([`PythonVisitFacts`]), in the
 /// order separate walks of the tree would list them.
+/// A Python file's module-level `from` imports, `(level, module, (imported,
+/// local) names)`, and its function-local imports, `(local name, function
+/// start byte, function end byte)` (Graphify 0.9.115, #5229).
+pub type PythonImportSyntax = (
+    Vec<(usize, String, Vec<(String, String)>)>,
+    Vec<(String, usize, usize)>,
+);
 pub fn record_python_syntax(
     path: Option<&Path>,
     root: Node<'_>,
     source: &[u8],
 ) -> (PythonVisitFacts, PythonImportFroms, PythonBodyCalls) {
+    let (visit, imports, calls, _) = record_python_syntax_full(path, root, source);
+    (visit, imports, calls)
+}
+/// [`record_python_syntax`], with the file's [`PythonImportSyntax`].
+pub fn record_python_syntax_full(
+    path: Option<&Path>,
+    root: Node<'_>,
+    source: &[u8],
+) -> (
+    PythonVisitFacts,
+    PythonImportFroms,
+    PythonBodyCalls,
+    PythonImportSyntax,
+) {
     let mut walk = SyntaxWalk {
         source,
         facts: PythonVisitFacts::default(),
@@ -415,6 +436,7 @@ pub fn record_python_syntax(
         bodies: HashMap::new(),
         body: None,
         param_shadow: Default::default(),
+        bindings: Default::default(),
     };
     if let Some(path) = path {
         // `top_bodies(path, root, source, true)`: each top-level function's
@@ -465,7 +487,7 @@ pub fn record_python_syntax(
         }
     }
     walk.visit(root);
-    (walk.facts, walk.import_froms, walk.calls)
+    (walk.facts, walk.import_froms, walk.calls, walk.bindings)
 }
 struct SyntaxWalk<'s> {
     source: &'s [u8],
@@ -481,6 +503,8 @@ struct SyntaxWalk<'s> {
     body: Option<String>,
     /// A parameter named like an import hides it (Graphify 0.9.119, #5418).
     param_shadow: super::engine_scope::PythonParamShadow,
+    /// The import bindings of direct calls (#5229).
+    bindings: PythonImportSyntax,
 }
 impl SyntaxWalk<'_> {
     fn visit(&mut self, n: Node<'_>) {
@@ -498,6 +522,38 @@ impl SyntaxWalk<'_> {
         }
     }
 }
+/// `_collect_python_facts_for_path`'s import bindings (#5229): a name an
+/// import inside a function binds shadows the module-level binding within
+/// that function; a module-level `from` import binds its names file-wide.
+fn record_import_binding(n: Node<'_>, kind: &str, walk: &mut SyntaxWalk<'_>) {
+    let source = walk.source;
+    let pairs = super::resolution_facts::python_imported_names(n, source);
+    let mut scope = n.parent();
+    while let Some(s) = scope {
+        if matches!(
+            s.kind_name(),
+            "module" | "function_definition" | "class_definition" | "lambda"
+        ) {
+            break;
+        }
+        scope = s.parent();
+    }
+    if let Some(s) = scope
+        && s.kind_name() == "function_definition"
+    {
+        for (_, local) in &pairs {
+            walk.bindings
+                .1
+                .push((local.clone(), s.start_byte(), s.end_byte()));
+        }
+    }
+    if kind == "import_from_statement"
+        && n.parent().is_some_and(|p| p.kind_name() == "module")
+        && let Some((level, module)) = super::resolution_facts::python_import_from_module(n, source)
+    {
+        walk.bindings.0.push((level, module, pairs));
+    }
+}
 fn record_visit(n: Node<'_>, walk: &mut SyntaxWalk<'_>) {
     let source = walk.source;
     if let Some(owner) = &walk.body
@@ -508,6 +564,9 @@ fn record_visit(n: Node<'_>, walk: &mut SyntaxWalk<'_>) {
             .push((owner.clone(), name, (n.start_position().row + 1) as i64));
     }
     let kind = n.kind_name();
+    if matches!(kind, "import_statement" | "import_from_statement") {
+        record_import_binding(n, kind, walk);
+    }
     if kind == "import_from_statement" {
         let names = super::resolution_facts::python_imported_names(n, source);
         if let Some((level, module)) = super::resolution_facts::python_import_from_module(n, source)

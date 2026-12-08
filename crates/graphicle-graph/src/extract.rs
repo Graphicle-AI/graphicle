@@ -1741,6 +1741,92 @@ fn language_passes<P: PerFile>(
     Ok(())
 }
 
+/// `_apply_python_import_bindings` (Graphify 0.9.115, #5229): a direct
+/// Python call of a name a module-level `from` import binds may only reach
+/// that name in that module, so the bare-name pass cannot bind it to an
+/// unrelated namesake (an alias's included). The call keeps its import as
+/// `_python_import_binding` and the files the module names as
+/// `_python_import_files` (none when the module is not in the corpus). A
+/// function that imports the name itself shadows the binding, and a file
+/// outside the scan root keeps the plain fallback. In memory only: the
+/// results were cached before resolution, so warm and incremental runs
+/// bind alike.
+fn apply_python_import_bindings<P: PerFile>(
+    per: &mut [P],
+    paths: &[PathBuf],
+    bindings: &[extractors::resolution_facts::PythonImportBindings],
+    module_files: &extract_python::ModuleFiles,
+    root: &Path,
+) {
+    let by_path = bindings
+        .iter()
+        .filter(|b| !b.imported.is_empty())
+        .map(|b| (b.path.as_path(), b))
+        .collect::<FxHashMap<_, _>>();
+    if by_path.is_empty() {
+        return;
+    }
+    let root = resolved(root);
+    for (result, path) in per.iter_mut().zip(paths) {
+        let Some(file) = by_path.get(path.as_path()) else {
+            continue;
+        };
+        if !resolved(path).starts_with(&root) {
+            continue;
+        }
+        let Some(calls) = result.raw_calls_mut() else {
+            continue;
+        };
+        for call in calls.iter_mut() {
+            let callee = call.rec_get("callee").and_then(Value::as_str).unwrap_or("");
+            let Some((imported, module, target)) = file.imported.get(callee) else {
+                continue;
+            };
+            if call
+                .rec_get("source_file")
+                .is_none_or(|v| !crate::build::truthy(v))
+                || call.rec_get("is_member_call").is_some_and(crate::build::truthy)
+                || call.rec_get("indirect").is_some_and(crate::build::truthy)
+            {
+                continue;
+            }
+            if let Some(scopes) = file.local_scopes.get(callee) {
+                let site = call
+                    .rec_get("_python_call_site")
+                    .and_then(Value::as_array)
+                    .and_then(|s| s.first())
+                    .and_then(Value::as_u64);
+                // A nearer import shadows the module binding.
+                if site.is_none_or(|at| {
+                    scopes
+                        .iter()
+                        .any(|(start, end)| (*start as u64) <= at && at < *end as u64)
+                }) {
+                    continue;
+                }
+            }
+            let files: Vec<Value> = match target {
+                Some(target) => vec![json!(resolved(target).to_string_lossy())],
+                None => module_files
+                    .get(&extractors::base::make_id([module.as_str()]))
+                    .into_iter()
+                    .flatten()
+                    .map(|f| json!(f))
+                    .collect(),
+            };
+            call.rec_set(
+                "_python_import_binding",
+                json!([
+                    imported,
+                    module,
+                    target.as_ref().map(|t| t.to_string_lossy().into_owned())
+                ]),
+            );
+            call.rec_set("_python_import_files", Value::Array(files));
+        }
+    }
+}
+
 /// Every raw call record of the per-file results, in file order.
 fn raw_calls_of<P: PerFile>(per: &[P]) -> Vec<&P::R> {
     per.iter()
@@ -1962,7 +2048,6 @@ fn assemble_records(
         &module_files,
         root,
     ));
-    drop(module_files);
     drop(profiled);
     phase("python_modules", t);
     let t = std::time::Instant::now();
@@ -1971,7 +2056,7 @@ fn assemble_records(
     // object (Graphify 0.9.102, #4963).
     let js_member_calls =
         per_dispatch!(&per, p => resolution::JsMemberCall::collect(raw_calls_of(&p[..])));
-    resolution::augment_symbol_resolution_edges(
+    let python_bindings = resolution::augment_symbol_resolution_edges(
         paths,
         &mut nodes,
         &mut edges,
@@ -1981,6 +2066,15 @@ fn assemble_records(
         &js_member_calls,
     );
     drop(js_member_calls);
+    per_dispatch!(&mut per, p => apply_python_import_bindings(
+        &mut p[..],
+        paths,
+        &python_bindings,
+        &module_files,
+        root,
+    ));
+    drop(python_bindings);
+    drop(module_files);
     drop(profiled);
     phase("symbol_resolution", t);
     let profiled = crate::profile::span("assemble.merge_decl_def");
@@ -2551,7 +2645,22 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         {
             continue;
         }
-        let callee = rs(rc, "callee");
+        // A name a Python `from` import binds reaches only that name in that
+        // module (Graphify 0.9.115, #5229).
+        let python_import = rc
+            .rec_get("_python_import_binding")
+            .and_then(Value::as_array)
+            .and_then(|b| b.first())
+            .and_then(Value::as_str);
+        let python_import_files: Option<FxHashSet<&str>> = python_import.map(|_| {
+            rc.rec_get("_python_import_files")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect()
+        });
+        let callee = python_import.unwrap_or_else(|| rs(rc, "callee"));
         let sf = rs(rc, "source_file");
         if callee.is_empty()
             || is_language_builtin(callee)
@@ -2599,6 +2708,14 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         let mut cs = labels.get(callee).cloned().unwrap_or_default();
         if cs.is_empty() && merge::case_insensitive(sf) {
             cs = ci.get(&callee.to_lowercase()).cloned().unwrap_or_default();
+        }
+        if let Some(files) = &python_import_files {
+            cs.retain(|c| {
+                id_source
+                    .get(c.as_str())
+                    .and_then(|source| resolution::js_source_path(source, root))
+                    .is_some_and(|p| files.contains(p.to_string_lossy().as_ref()))
+            });
         }
         if rs(rc, "language") == "go" {
             cs.retain(|c| !method_ids.contains(c.as_str()));

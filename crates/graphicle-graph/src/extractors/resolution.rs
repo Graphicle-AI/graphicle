@@ -1602,7 +1602,7 @@ pub fn augment_symbol_resolution_edges(
     ambiguous: &super::resolution_facts::AmbiguousModules,
     context_nodes: &[Value],
     js_member_calls: &[JsMemberCall],
-) {
+) -> Vec<super::resolution_facts::PythonImportBindings> {
     // The JS/TS facts stay in the compact per-file form the files' passes
     // derived them in; only Python's are collected whole.
     let span = crate::profile::span("assemble.symbol_resolution.collect_js");
@@ -1610,7 +1610,7 @@ pub fn augment_symbol_resolution_edges(
     drop(span);
     let span = crate::profile::span("assemble.symbol_resolution.collect_python");
     let mut python = SymbolResolutionFacts::default();
-    super::resolution_facts::collect_python(paths, root, &mut python, ambiguous);
+    let bindings = super::resolution_facts::collect_python(paths, root, &mut python, ambiguous);
     drop(span);
     let facts = PassFacts::new(js, python);
     apply_pass_facts(
@@ -1622,6 +1622,7 @@ pub fn augment_symbol_resolution_edges(
         context_nodes,
         js_member_calls,
     );
+    bindings
 }
 /// A JS/TS member call the extractor left unresolved, as the pass through a
 /// default-exported object reads it (Graphify 0.9.102, #4963).
