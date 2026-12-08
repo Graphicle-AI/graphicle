@@ -138,6 +138,15 @@ fn namespace_src_module_parts<'a, 'p>(
     (after.len() >= 2 && !is_python_stdlib_module(&after[0].as_os_str().to_string_lossy()))
         .then_some(after)
 }
+/// `_is_yaml_source`: whether a node comes from a YAML file, whose keys the
+/// YAML extractor emits.
+fn is_yaml_source(source_file: &str) -> bool {
+    !source_file.is_empty()
+        && matches!(
+            effective_suffix(source_file).to_lowercase().as_str(),
+            ".yaml" | ".yml"
+        )
+}
 /// `_rewire_unique_stub_nodes`: map each sourceless stub to the unique real
 /// definition with its label, rewire the edges, and drop the stubs no edge
 /// names any more.
@@ -763,6 +772,12 @@ fn rewire_unique_stub_edges_with(
                 .unwrap_or(&empty)
                 .clone(),
         );
+        // A YAML mapping key (`command:` in a docker-compose file) is data,
+        // not a definition code can name: a stub referenced from code never
+        // binds to one (Graphify 0.9.127, 77fd04fa).
+        if fams.get(id).is_some_and(|f| !f.is_empty()) {
+            candidates.retain(|c| !is_yaml_source(s(c, "source_file")));
+        }
         // #4283: a Rust type with `impl` blocks in other files has one node
         // per file, but only its declaration carries `_rust_declaration_count`.
         // Exactly one declaration in total is one type; anything else (or a
