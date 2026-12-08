@@ -9,7 +9,7 @@ use rustpython_parser::{Parse, ast};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
 };
 use unicode_normalization::UnicodeNormalization;
@@ -569,6 +569,16 @@ fn bash_site_state(entry: &Value) -> BashSite {
     (bases, blocked)
 }
 type BashSite = (BTreeMap<String, String>, HashSet<String>);
+/// Whether a line blocks `var`: it names it, or it records that every
+/// variable is blocked ([`crate::extractors::bash::ALL_BLOCKED`]).
+fn bash_blocks(blocked: &HashSet<String>, var: &str) -> bool {
+    blocked.contains(var) || blocked.contains(crate::extractors::bash::ALL_BLOCKED)
+}
+/// Add a folder to the set a script may receive for a variable; a set of
+/// two already leaves the line unbound, so it grows no further.
+fn add_bash_folder(set: &mut HashSet<Option<PathBuf>>, value: Option<PathBuf>) -> bool {
+    set.len() < 2 && set.insert(value)
+}
 /// The folders each script may receive for each variable (None: blocked).
 type BashIncoming = HashMap<String, HashMap<String, HashSet<Option<PathBuf>>>>;
 /// A file sourcing another: (source id, target id, the `bash_sources`
@@ -639,41 +649,66 @@ fn propagate_bash_var_sources(
                         .push((key.0.clone(), &var_states[key]));
                 }
             }
+            // Each variable's folders flow from the lines that give or block
+            // it, then from loader to target through lines that do neither,
+            // as a work list over an index of the lines each script holds.
+            // A set stops at two folders: one more cannot make it one again.
+            let mut onward: HashMap<&str, Vec<(&str, &BashSite)>> = HashMap::new();
+            for (target, loaders) in &active {
+                for (loader, site) in loaders {
+                    onward
+                        .entry(loader.as_str())
+                        .or_default()
+                        .push((target.as_str(), *site));
+                }
+            }
             let mut incoming: BashIncoming = HashMap::new();
             for var in &needed {
-                let mut changed = true;
-                while changed {
-                    changed = false;
-                    for (target, loaders) in &active {
-                        let mut added: Vec<Option<PathBuf>> = vec![];
-                        for (loader, (bases, blocked)) in loaders {
-                            if let Some(base) = bases.get(var) {
-                                let identity = identities
-                                    .entry(base.clone())
-                                    .or_insert_with(|| {
-                                        bash_base_identity(base, safe_roots, resolved_root)
-                                    })
-                                    .clone();
-                                added.push(identity);
-                            } else if blocked.contains(var) {
-                                added.push(None);
-                            } else if let Some(set) =
-                                incoming.get(loader).and_then(|vars| vars.get(var))
-                            {
-                                added.extend(set.iter().cloned());
-                            }
-                        }
-                        let current = incoming
-                            .entry(target.clone())
-                            .or_default()
-                            .entry(var.clone())
-                            .or_default();
-                        let before = current.len();
-                        current.extend(added);
-                        if current.len() != before {
-                            changed = true;
+                let mut sets: HashMap<&str, HashSet<Option<PathBuf>>> = HashMap::new();
+                let mut queue: VecDeque<&str> = VecDeque::new();
+                for (target, loaders) in &active {
+                    for (_, (bases, blocked)) in loaders {
+                        let value = if let Some(base) = bases.get(var) {
+                            identities
+                                .entry(base.clone())
+                                .or_insert_with(|| {
+                                    bash_base_identity(base, safe_roots, resolved_root)
+                                })
+                                .clone()
+                        } else if bash_blocks(blocked, var) {
+                            None
+                        } else {
+                            continue;
+                        };
+                        if add_bash_folder(sets.entry(target.as_str()).or_default(), value) {
+                            queue.push_back(target.as_str());
                         }
                     }
+                }
+                while let Some(loader) = queue.pop_front() {
+                    let Some(lines) = onward.get(loader) else {
+                        continue;
+                    };
+                    let from = sets.get(loader).cloned().unwrap_or_default();
+                    for (target, (bases, blocked)) in lines {
+                        if bases.contains_key(var) || bash_blocks(blocked, var) {
+                            continue;
+                        }
+                        let set = sets.entry(*target).or_default();
+                        let mut grew = false;
+                        for value in &from {
+                            grew |= add_bash_folder(set, value.clone());
+                        }
+                        if grew {
+                            queue.push_back(*target);
+                        }
+                    }
+                }
+                for (target, set) in sets {
+                    incoming
+                        .entry(target.to_string())
+                        .or_default()
+                        .insert(var.clone(), set);
                 }
             }
             let mut next: BTreeMap<(String, usize), String> = BTreeMap::new();
@@ -683,7 +718,7 @@ fn propagate_bash_var_sources(
                         continue;
                     };
                     let (bases, blocked) = &var_states[&(source.clone(), i)];
-                    if bases.contains_key(var) || blocked.contains(var) {
+                    if bases.contains_key(var) || bash_blocks(blocked, var) {
                         continue;
                     }
                     let Some(candidates) = incoming.get(source).and_then(|vars| vars.get(var))

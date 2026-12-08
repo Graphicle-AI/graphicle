@@ -691,3 +691,116 @@ fn tracked_var_through_link_out_of_root_is_not_followed() {
     let recorded = result["bash_sources"].to_string();
     assert!(!recorded.contains("x.sh"), "{result}");
 }
+
+/// The `source` lines of one file record at most a budget of variable
+/// names; the lines past it record that every variable is blocked.
+#[test]
+fn source_lines_record_at_most_the_site_budget() {
+    use graphicle::extractors::bash::{ALL_BLOCKED, SITE_STATE_BUDGET};
+    let (_dir, root) = tmp();
+    let count = 400;
+    let mut text = String::from("#!/bin/bash\n");
+    for i in 0..count {
+        text.push_str(&format!("V{i}=./d{i}\n"));
+    }
+    for i in 0..count {
+        text.push_str(&format!(". \"$U/a{i}.sh\"\n"));
+    }
+    let script = write(&root.join("many.sh"), &text);
+    let result = extract_bash(&script).unwrap();
+    let entries = result["bash_var_sources"].as_array().unwrap();
+    assert_eq!(entries.len(), count);
+    let names = |e: &Value| {
+        e["var_bases"].as_object().map_or(0, |m| m.len())
+            + e["blocked_vars"].as_array().map_or(0, |b| b.len())
+    };
+    assert_eq!(names(&entries[0]), count);
+    let total = entries.iter().map(names).sum::<usize>();
+    assert!(total <= SITE_STATE_BUDGET + count, "{total}");
+    let last = &entries[count - 1];
+    assert!(last.get("var_bases").is_none(), "{last}");
+    assert_eq!(last["blocked_vars"], json!([ALL_BLOCKED]), "{last}");
+}
+
+/// A line that records every variable as blocked binds nothing through
+/// it, on either side: a folder a caller's caller gives does not pass a
+/// loader's all-blocked line, and an all-blocked `source` line is not
+/// bound.
+#[test]
+fn all_blocked_line_binds_nothing() {
+    let (_dir, root) = tmp();
+    let a_target = write(&root.join("a/target.sh"), "t_fn() { :; }\n");
+    let shared = write(&root.join("shared.sh"), ". \"$ROOT/target.sh\"\n");
+    let top = write(&root.join("top.sh"), "#!/usr/bin/env bash\n");
+    let c1 = write(&root.join("c1.sh"), "#!/usr/bin/env bash\n");
+    let a = root.join("a").display().to_string();
+    let run = |loader: Value, var_source: Value| {
+        resolve_bash_source_edges(
+            &[
+                file(
+                    json!([{"target_path": "./c1.sh", "var_bases": {"ROOT": a}}]),
+                    json!([]),
+                ),
+                file(loader, json!([])),
+                file(json!([]), var_source),
+                file(json!([]), json!([])),
+            ],
+            &[top.clone(), c1.clone(), shared.clone(), a_target.clone()],
+            &root,
+            &[],
+        )
+        .unwrap()
+    };
+    let var = json!([{"var_name": "ROOT", "suffix": "target.sh", "dirname": false}]);
+    let bound = run(json!([{"target_path": "./shared.sh"}]), var.clone());
+    assert!(has_edge(&bound, "shared", Some("a_target")), "{bound:?}");
+    let loader_blocked = run(
+        json!([{"target_path": "./shared.sh", "blocked_vars": ["*"]}]),
+        var.clone(),
+    );
+    assert!(
+        !has_edge(&loader_blocked, "shared", Some("a_target")),
+        "{loader_blocked:?}"
+    );
+    let line_blocked = run(
+        json!([{"target_path": "./shared.sh"}]),
+        json!([{"var_name": "ROOT", "suffix": "target.sh", "dirname": false, "blocked_vars": ["*"]}]),
+    );
+    assert!(
+        !has_edge(&line_blocked, "shared", Some("a_target")),
+        "{line_blocked:?}"
+    );
+}
+
+/// A chain of scripts, each sourcing the next through a folder only the
+/// first sets, binds link by link to its end.
+#[test]
+fn long_caller_var_chain_binds_to_its_end() {
+    let (_dir, root) = tmp();
+    let length = 40;
+    let mut files = vec![write(
+        &root.join("main.sh"),
+        "#!/bin/bash\nROOT=./lib\nsource ./lib/b0.sh\n",
+    )];
+    files.push(write(
+        &root.join("lib/b0.sh"),
+        "source \"$ROOT/sub/b1.sh\"\n",
+    ));
+    for k in 1..length {
+        files.push(write(
+            &root.join(format!("lib/sub/b{k}.sh")),
+            &format!("source \"$ROOT/sub/b{}.sh\"\nf{k}() {{ :; }}\n", k + 1),
+        ));
+    }
+    let result = extract(&files, &options(&root, root.clone())).unwrap();
+    let imports = imports_of(&result);
+    for k in 1..length - 1 {
+        assert!(
+            imports.contains(&pair(
+                &format!("lib_sub_b{k}"),
+                &format!("lib_sub_b{}", k + 1)
+            )),
+            "{k}: {imports:?}"
+        );
+    }
+}

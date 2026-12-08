@@ -71,6 +71,37 @@ fn inline_script_dir_path(raw: &str, script_dir: &Path) -> Option<PathBuf> {
     Some(base.join(&tail[1]))
 }
 const SOURCE_COMMANDS: &[&str] = &["source", "."];
+/// The variable names the `source` lines of one file record in all
+/// (`var_bases` and `blocked_vars` at each line, #5563): a file with many
+/// variables and many `source` lines would otherwise record their product.
+pub const SITE_STATE_BUDGET: usize = 100_000;
+/// The `blocked_vars` entry of a line past [`SITE_STATE_BUDGET`]: every
+/// variable counts as blocked there. No variable has this name.
+pub const ALL_BLOCKED: &str = "*";
+/// `NAME=$NAME`, `NAME=${NAME}` or `NAME=${NAME:-x}` (quoted or not): the
+/// line keeps the value a caller gave NAME. The same text the pattern
+/// `^["']?\$\{?NAME(?::?-[^}]*)?\}?["']?$` matches, without compiling one
+/// per assignment.
+fn keeps_caller_value(rhs: &str, name: &str) -> bool {
+    let text = rhs.trim();
+    let text = text.strip_prefix(['"', '\'']).unwrap_or(text);
+    let Some(text) = text.strip_prefix('$') else {
+        return false;
+    };
+    let text = text.strip_prefix('{').unwrap_or(text);
+    let Some(rest) = text.strip_prefix(name) else {
+        return false;
+    };
+    let tail = |t: &str| matches!(t, "" | "}" | "'" | "\"" | "}'" | "}\"");
+    if tail(rest) {
+        return true;
+    }
+    let Some(default) = rest.strip_prefix(":-").or_else(|| rest.strip_prefix('-')) else {
+        return false;
+    };
+    // The default runs to the first `}`, which may only close the text.
+    default.find('}').is_none_or(|at| tail(&default[at..]))
+}
 /// What a GitHub Actions `${{ ... }}` expression becomes (#5565).
 const GHA_PLACEHOLDER: &str = "__GHA_EXPR__";
 /// `bash` options that take a value (#5565).
@@ -266,6 +297,9 @@ struct Extractor<'tree, 'source> {
     anchored: bool,
     /// The variables set before the first line.
     initial_vars: HashSet<String>,
+    /// How many more variable names the `source` lines of this file may
+    /// record ([`SITE_STATE_BUDGET`]).
+    site_budget: usize,
 }
 impl<'tree> Extractor<'tree, '_> {
     /// Whether a path this script names may be looked at (Graphify 0.9.105,
@@ -375,7 +409,15 @@ impl<'tree> Extractor<'tree, '_> {
     /// `_snapshot_var_state`: the folders (absolute text) and the blocked
     /// variables at a `source` line; a folder that may not be handed on
     /// counts as blocked.
-    fn snapshot(&self) -> Site {
+    fn snapshot(&mut self) -> Site {
+        // Every line records every variable: past the budget a line records
+        // that all are blocked, so nothing binds through it.
+        let size = self.var_bases.len() + self.blocked_vars.len();
+        if size > self.site_budget {
+            self.site_budget = 0;
+            return (serde_json::Map::new(), vec![ALL_BLOCKED.to_string()]);
+        }
+        self.site_budget -= size;
         let mut bases = serde_json::Map::new();
         let mut blocked = self.blocked_vars.clone();
         let mut names = self.var_bases.keys().collect::<Vec<_>>();
@@ -425,12 +467,7 @@ impl<'tree> Extractor<'tree, '_> {
             }
             None => {
                 // `NAME=$NAME` and `NAME=${NAME:-x}` keep what a caller gave.
-                let keeps = Regex::new(&format!(
-                    r#"^["']?\$\{{?{}(?::?-[^}}]*)?\}}?["']?$"#,
-                    regex::escape(&name)
-                ))
-                .is_ok_and(|keeps| keeps.is_match(rhs.trim()));
-                if !keeps {
+                if !keeps_caller_value(&rhs, &name) {
                     self.var_bases.remove(&name);
                     self.blocked_vars.insert(name.clone());
                     self.unsafe_vars.remove(&name);
@@ -1249,6 +1286,7 @@ pub fn extract_bash_source(source: &[u8], options: BashSource<'_>) -> Result<Val
         gha: options.gha_mode,
         anchored: options.base_dir.is_some(),
         initial_vars: options.initial_var_bases.keys().cloned().collect(),
+        site_budget: SITE_STATE_BUDGET,
     };
     ex.var_bases.extend(options.initial_var_bases.clone());
     if let Some(root) = &options.scan_root {
@@ -1324,6 +1362,62 @@ mod tests {
         assert!(super::within_tree(Path::new(root), Path::new(inside)));
         assert!(super::within_tree(Path::new(root), Path::new(root)));
         assert!(!super::within_tree(Path::new(root), Path::new(beside)));
+    }
+    /// `keeps_caller_value` accepts exactly what the per-assignment
+    /// pattern it replaces accepted.
+    #[test]
+    fn keeps_caller_value_matches_the_pattern() {
+        let pattern = |name: &str| {
+            regex::Regex::new(&format!(
+                r#"^["']?\$\{{?{}(?::?-[^}}]*)?\}}?["']?$"#,
+                regex::escape(name)
+            ))
+            .unwrap()
+        };
+        let samples = [
+            "$ROOT",
+            "${ROOT}",
+            "\"$ROOT\"",
+            "'${ROOT}'",
+            "${ROOT:-/opt}",
+            "${ROOT-/opt}",
+            "\"${ROOT:-$(pwd)}\"",
+            "${ROOT:-a}b}",
+            "${ROOT:-a}}",
+            "${ROOT:-a\"}",
+            "${ROOT:-a}'",
+            "${ROOT:+x}",
+            "${ROOTS}",
+            "$ROOTS",
+            "$ROOT/lib",
+            "${ROOT}/lib",
+            "${ROOT",
+            "$ROOT}",
+            "'$ROOT\"",
+            "  $ROOT  ",
+            "${ROOT:-}",
+            "${ROOT:-x y}",
+            "${ROOT:-\u{e9}}",
+            "${ROOT:=x}",
+            "x$ROOT",
+            "$",
+            "",
+            "\"",
+            "${OTHER}",
+            "${ROOT}\"\"",
+            "${R-}x",
+            "$R-}",
+        ];
+        for name in ["ROOT", "R"] {
+            let pattern = pattern(name);
+            for sample in samples {
+                assert_eq!(
+                    super::keeps_caller_value(sample, name),
+                    pattern.is_match(sample.trim()),
+                    "{name} {sample:?}"
+                );
+            }
+        }
     }
     #[test]
     fn grammar_matches_pinned_reference() {
