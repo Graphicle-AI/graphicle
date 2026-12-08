@@ -729,6 +729,10 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
         } else {
             Value::Null
         };
+        // Unchanged files re-extracted only because a neighbour changed:
+        // their AST cache entry would replay the old resolution (Graphify
+        // 0.9.126, #5722).
+        let mut neighbour_partners: Vec<PathBuf> = vec![];
         // A C++ fold is proved again from all its live files.
         if incremental {
             code = crate::cpp_reconcile::cpp_reconciliation_paths(
@@ -756,6 +760,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 .chain(graph_stale.iter().cloned())
                 .filter_map(|p| identity(&p))
                 .collect();
+            let before_partners = code.len();
             let partners = crate::watch::id_collision_partners(
                 &code,
                 &gone,
@@ -817,6 +822,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 &|_| false,
             );
             code.extend(barrel_importers);
+            neighbour_partners = code[before_partners..].to_vec();
         }
         let extracted = (!code.is_empty()).then(|| {
             let (ns, es) = if refresh_js {
@@ -833,6 +839,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                     resolution_context_nodes: ns,
                     resolution_context_edges: es,
                     refresh_astro_cache: refresh_js || force,
+                    refresh_paths: neighbour_partners,
                     ..Default::default()
                 },
             )

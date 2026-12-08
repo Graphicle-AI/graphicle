@@ -59,6 +59,12 @@ pub struct ExtractOptions {
     /// JS/TS resolver input changed; the fresh results replace the cached
     /// ones (Graphify 0.9.122, #5533).
     pub refresh_astro_cache: bool,
+    /// Files to parse even on an AST cache hit: the unchanged files an
+    /// incremental run re-extracts because a neighbour changed, whose cache
+    /// entry (keyed on their own content) would replay how their imports
+    /// resolved before that change. Fresh results replace the cached ones
+    /// (Graphify 0.9.126, #5722).
+    pub refresh_paths: Vec<PathBuf>,
 }
 /// Keys of an extraction result that only steer the current run (#2543,
 /// #3411). They hold the absolute paths of this run's inputs, so a writer that
@@ -109,6 +115,7 @@ impl Default for ExtractOptions {
             test_identities: false,
             precise: precise(),
             refresh_astro_cache: false,
+            refresh_paths: vec![],
         }
     }
 }
@@ -1026,6 +1033,11 @@ fn records_in(
     // Cache entries are located and read back in parallel (hashing every
     // source is most of a warm run); the stat index and counters are updated
     // in path order afterwards, as a sequential loop would.
+    let refresh_paths = options
+        .refresh_paths
+        .iter()
+        .map(|p| crate::detect_ignore::absolute_lexical(p))
+        .collect::<FxHashSet<_>>();
     let mut candidates = vec![];
     for (i, path) in paths.iter().enumerate() {
         if get_extractor(path).is_none() {
@@ -1033,7 +1045,9 @@ fn records_in(
             report.unsupported += 1;
             continue;
         }
-        let refresh = options.refresh_astro_cache && effective_suffix(path) == ".astro";
+        let refresh = (options.refresh_astro_cache && effective_suffix(path) == ".astro")
+            || (!refresh_paths.is_empty()
+                && refresh_paths.contains(&crate::detect_ignore::absolute_lexical(path)));
         if options.use_cache && !bypass(path) && !refresh {
             candidates.push(i);
         } else {

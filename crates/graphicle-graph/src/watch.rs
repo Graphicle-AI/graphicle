@@ -2790,6 +2790,10 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
     };
     let mut context_nodes = vec![];
     let mut context_edges = vec![];
+    // Unchanged files re-extracted only because a neighbour changed: their
+    // AST cache entry would replay how their imports resolved before the
+    // change, so they are parsed again (Graphify 0.9.126, #5722).
+    let mut neighbour_partners: Vec<PathBuf> = vec![];
     if !full && graph_path.exists() {
         // A C++ fold is proved again from all its live files (Graphify
         // 0.9.106, dd8a3148).
@@ -2802,6 +2806,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
         );
         // Files whose ids collide with a changed or deleted one are salted
         // apart only when extracted in one batch (Graphify 0.9.121).
+        let before_partners = targets.len();
         let partners = id_collision_partners(
             &targets,
             &deleted_ids.iter().map(|d| d.replace('\\', "/")).collect(),
@@ -2863,6 +2868,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             &|p: &Path| semantic_docs.contains(p),
         );
         targets.extend(barrel_importers);
+        neighbour_partners = targets[before_partners..].to_vec();
         let live = code
             .iter()
             .map(|p| sp.absolute_identity(&p.to_string_lossy(), &project_root))
@@ -3078,6 +3084,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                 cache_root: Some(watch_root.clone()),
                 resolution_context_nodes: context_nodes,
                 resolution_context_edges: context_edges,
+                refresh_paths: neighbour_partners,
                 ..Default::default()
             },
         )
