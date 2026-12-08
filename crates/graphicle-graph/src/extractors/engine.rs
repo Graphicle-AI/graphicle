@@ -38,6 +38,11 @@ pub(crate) struct Engine<'a, 't> {
     /// C++ classes by normalized name, for matching an out-of-line template
     /// member to its primary template (Graphify 0.9.106, 7d978cdf).
     pub cpp_classes: BTreeMap<String, Vec<Node<'t>>>,
+    /// C++ class body `(class, start, end)` -> member-function collision
+    /// groups, filled lazily (Graphify 0.9.109, 8511aff1).
+    #[allow(clippy::type_complexity)]
+    pub cpp_member_groups:
+        BTreeMap<(String, usize, usize), BTreeMap<String, BTreeSet<String>>>,
     pub locals: BTreeMap<String, BTreeSet<String>>,
     pub closure_locals: BTreeMap<usize, BTreeSet<String>>,
     pub parents: Table,
@@ -931,6 +936,25 @@ impl<'a, 't> Engine<'a, 't> {
             )
         {
             id = self.scala_member_nid(class, n, &sanitized);
+        } else if self.is("cpp")
+            && let Some(class) = parent
+            && n.kind_name() == "function_definition"
+        {
+            id = self.cpp_member_nid(class, n, &sanitized);
+        }
+        if self.is("cpp") && name.contains("::") {
+            // `void Foo::_bar() {}` beside a class body whose `_bar` was
+            // salted away from `bar` lands on that salted member (8511aff1).
+            let qualified = cpp_qualified_name(n, &name, self.source);
+            if self.cpp_qualified.get(&id) != Some(&qualified) {
+                use sha1::Digest;
+                let leaf = name.rsplit("::").next().unwrap_or(&name);
+                let hash = format!("{:x}", sha1::Sha1::digest(leaf.as_bytes()));
+                let salted = make_id([id.as_str(), &hash[..6]]);
+                if self.cpp_qualified.get(&salted) == Some(&qualified) {
+                    id = salted;
+                }
+            }
         }
         // An out-of-line `Foo::bar` whose literal identity is the member it
         // defines in this file keeps that member's id (Graphify 0.9.106,
@@ -1384,6 +1408,70 @@ impl<'a, 't> Engine<'a, 't> {
             None,
         )
     }
+    /// `_cpp_member_nid` (Graphify 0.9.109, 8511aff1): a C++ member
+    /// function's id, salted when a sibling in the same class body collides
+    /// (`find`/`find_`, `_bar`/`bar`, `Run`/`run`, `Foo`/`~Foo`). The inline
+    /// definitions and the prototypes of the body (also under `template`)
+    /// are grouped by the id they would get; a unique public name keeps the
+    /// plain id. Overloads share one name; operators are left alone.
+    pub fn cpp_member_nid(&mut self, class: &str, member: Node<'t>, name: &str) -> String {
+        let plain = make_id([class, name]);
+        let mut body = member.parent();
+        while let Some(b) = body.filter(|b| b.kind_name() == "template_declaration") {
+            body = b.parent();
+        }
+        let Some(body) = body.filter(|b| b.kind_name() == "field_declaration_list") else {
+            return plain;
+        };
+        let key = (class.to_string(), body.start_byte(), body.end_byte());
+        if !self.cpp_member_groups.contains_key(&key) {
+            let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut stack = children(body);
+            while let Some(c) = stack.pop() {
+                let mut texts = vec![];
+                match c.kind_name() {
+                    "function_definition" => texts.extend(
+                        c.child_by_field_name("declarator")
+                            .and_then(|d| get_cpp_func_name(d, self.source)),
+                    ),
+                    "template_declaration" => stack.extend(children(c)),
+                    kind if kind == "field_declaration"
+                        || (kind == "declaration"
+                            && c.parent()
+                                .is_some_and(|p| p.kind_name() == "template_declaration")) =>
+                    {
+                        texts.extend(
+                            c.children_by_field_name("declarator", &mut c.walk())
+                                .filter(|d| cpp_is_method_declarator(*d))
+                                .filter_map(|d| get_cpp_func_name(d, self.source)),
+                        )
+                    }
+                    _ => {}
+                }
+                for text in texts {
+                    if !text.contains("::")
+                        && !text.starts_with("operator")
+                        && !crate::ids::normalize_id(&text).is_empty()
+                    {
+                        names
+                            .entry(make_id([class, text.as_str()]))
+                            .or_default()
+                            .insert(text);
+                    }
+                }
+            }
+            names.retain(|_, ns| ns.len() >= 2);
+            self.cpp_member_groups.insert(key.clone(), names);
+        }
+        underscore_salted_nid_with(
+            &plain,
+            name,
+            &self.cpp_member_groups[&key],
+            &['_', '~'],
+            &["_"],
+            None,
+        )
+    }
     /// `_swift_member_nid` (Graphify 0.9.109): a Swift method's id, salted
     /// when a sibling collides (`_flatMap`/`flatMap`, `run`/`Run`). A type
     /// and its same-file extensions share an id, so the methods of all of
@@ -1673,6 +1761,7 @@ pub fn extract_generic_with(
         seen_calls: BTreeSet::new(),
         preserve_call_sites,
         cpp_classes: BTreeMap::new(),
+        cpp_member_groups: BTreeMap::new(),
         seen_indirect: BTreeSet::new(),
         external: BTreeSet::new(),
         seen_dynamic: BTreeSet::new(),

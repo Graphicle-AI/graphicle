@@ -2,7 +2,7 @@
 // Upstream: tests/test_cpp_member_declaration_identity.py
 //! A proven zero-argument member declaration and its out-of-line definition
 //! share one identity, without overload guessing (Graphify 0.9.106:
-//! c7141279, a5e19b59, 78f65f6c, cbadcd3f).
+//! c7141279, a5e19b59, 78f65f6c, cbadcd3f; 0.9.109: 8511aff1).
 use graphicle::api::{ExtractOptions, extract};
 use graphicle::build::{Diagnostics, build_from_json};
 use graphicle::watch::{self, RebuildOptions};
@@ -199,6 +199,40 @@ fn signature_family_or_condition_uncertainty_does_not_merge() {
             "{declaration} / {definition}"
         );
     }
+}
+
+/// `Run` / `_Run` once shared one node carrying two member records, so the
+/// fold refused it. They are separate members now (Graphify 0.9.109,
+/// 8511aff1): `Run` folds with its exact definition, `_Run` stays an
+/// unmerged declaration of its own.
+#[test]
+fn underscore_twin_keeps_its_own_node_and_does_not_block_the_fold() {
+    let (_dir, root) = tmp();
+    let result = run(
+        &root,
+        &[
+            (
+                "api.hpp",
+                "namespace api { class Service { public:\nint Run(); int _Run();\n}; }",
+            ),
+            (
+                "implementation.cpp",
+                "#include \"api.hpp\"\nint api::Service::Run() {}",
+            ),
+        ],
+        false,
+    );
+    let run = members(&result["nodes"]);
+    assert_eq!(run.len(), 1);
+    assert_eq!(run[0]["definition_file"], "implementation.cpp");
+    let twin = result["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["label"] == "._Run()")
+        .collect::<Vec<_>>();
+    assert_eq!(twin.len(), 1);
+    assert!(!folded(twin[0]));
 }
 
 #[test]

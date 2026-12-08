@@ -1533,16 +1533,14 @@ impl<'a, 't> Engine<'a, 't> {
             }
             for d in decls {
                 if let Some(name) = get_cpp_func_name(d, self.source) {
-                    let id = make_id([parent, name.as_str()]);
+                    let mut id = make_id([parent, name.as_str()]);
                     let line = d.start_position().row + 1;
                     // A member-function declaration (prototype, virtual, or pure
                     // virtual) shares the method shape of its definition.
-                    let decl_is_method = d.kind_name() == "function_declarator"
-                        || (matches!(d.kind_name(), "pointer_declarator" | "reference_declarator")
-                            && children(d)
-                                .iter()
-                                .any(|c| c.kind_name() == "function_declarator"));
+                    let decl_is_method = super::engine_types::cpp_is_method_declarator(d);
                     if decl_is_method {
+                        // Twins in one class body get apart ids (8511aff1).
+                        id = self.cpp_member_nid(parent, n, &name);
                         self.add_node(&id, &format!(".{name}()"), line, None, Value::Null);
                         self.edge(parent, &id, "method", line, None, Value::Null);
                         // The declaration's identity and literal signature,
