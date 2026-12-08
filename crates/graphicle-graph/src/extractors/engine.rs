@@ -307,7 +307,7 @@ pub(crate) struct Engine<'a, 't> {
     /// them (computed on first use), per `(block, name)` the binding read,
     /// and per merged-interface member node its owner id and member name.
     pub ts_destructuring: Option<(BTreeSet<String>, super::engine_scope::TsAliasWrites<'t>)>,
-    pub ts_destructured_methods: BTreeMap<(usize, String), Option<(usize, String, String, bool)>>,
+    pub ts_destructured_methods: BTreeMap<(usize, String), Option<DestructuredMethod>>,
     pub ts_merged_methods: BTreeMap<usize, (String, String)>,
     /// JS/TS: names an import binds to a module outside the corpus
     /// (`_js_external_import_names`), computed on first use.
@@ -651,7 +651,7 @@ impl<'a, 't> Engine<'a, 't> {
         &mut self,
         block: Node<'t>,
         name: &str,
-    ) -> Option<(usize, String, String, bool)> {
+    ) -> Option<DestructuredMethod> {
         let key = (block.id(), name.to_string());
         if !self.ts_destructured_methods.contains_key(&key) {
             let source = self.source;
@@ -2757,6 +2757,9 @@ pub fn ts_function_property(member: Node<'_>) -> bool {
         .is_some_and(|a| a.kind() == "function_type")
 }
 
+/// The destructuring declarator's end byte, the member, its type name and
+/// whether the type is imported (Graphify 0.9.124, #5612).
+pub type DestructuredMethod = (usize, String, String, bool);
 /// The alias end byte, type name and whether the type is imported.
 pub type PropertyReceiverType = (usize, String, bool);
 /// `_js_external_import_names`: names an `import` binds to a module the
