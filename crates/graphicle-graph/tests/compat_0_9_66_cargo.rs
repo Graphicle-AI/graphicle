@@ -275,5 +275,49 @@ fn missing_or_malformed_workspace_dependencies_are_ignored() {
     }
 }
 
+/// Graphify 0.9.121 (46a8166c): inherited `[workspace.dependencies]` paths
+/// resolve against the workspace manifest's directory, not the scan root.
+#[test]
+fn inherited_workspace_dependencies_resolve_from_the_manifest_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let tauri = dir.path().join("src-tauri");
+    write(
+        &tauri.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.dependencies]\ncore = { path = \"crates/core\" }\ndb = { path = \"crates/storage\", package = \"internal-storage\" }\nserde = \"1\"\n",
+    );
+    write(
+        &tauri.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ncore = { workspace = true }\ndb = { workspace = true }\nserde = { workspace = true }\n",
+    );
+    write(
+        &tauri.join("crates/core/Cargo.toml"),
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &tauri.join("crates/storage/Cargo.toml"),
+        "[package]\nname = \"internal-storage\"\nversion = \"0.1.0\"\n",
+    );
+    let result = introspect_cargo(dir.path()).unwrap();
+    assert_eq!(
+        node_ids(&result),
+        BTreeSet::from(
+            ["crate:app", "crate:core", "crate:internal-storage"].map(String::from)
+        )
+    );
+    assert_eq!(
+        edge_pairs(&result).into_iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            ("crate:app".to_string(), "crate:core".to_string()),
+            ("crate:app".to_string(), "crate:internal-storage".to_string()),
+        ])
+    );
+    for edge in result["edges"].as_array().unwrap() {
+        assert_eq!(edge["source_file"], "src-tauri/crates/app/Cargo.toml");
+        assert_eq!(edge["relation"], "crate_depends_on");
+        assert_eq!(edge["context"], "cargo_dependency");
+        assert_eq!(edge["confidence"], "EXTRACTED");
+    }
+}
+
 // The two `--cargo` executable tests (#3677) live in cli/tests/cargo_flag.rs,
 // the package that owns the executable.
