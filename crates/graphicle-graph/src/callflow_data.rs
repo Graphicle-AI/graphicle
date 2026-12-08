@@ -1119,3 +1119,31 @@ pub fn classify(edges: &[Value], sections: &Value) -> Value {
     }
     json!({"intra":intra,"inter":inter,"orphan":orphan,"node_section":ns})
 }
+
+#[cfg(test)]
+mod archetype_tests {
+    use super::ASSETS;
+
+    /// Upstream test_archetype_keywords_are_single_ascii_words (Graphify
+    /// 0.9.121, e0f2d600): every archetype declares keywords, each a single
+    /// lower-case ASCII word.
+    #[test]
+    fn archetype_keywords_are_single_ascii_words() {
+        let archetypes = ASSETS["SECTION_ARCHETYPES"].as_array().unwrap();
+        assert!(!archetypes.is_empty());
+        for archetype in archetypes {
+            let keywords = archetype[3].as_array().unwrap();
+            assert!(!keywords.is_empty(), "{archetype}");
+            for keyword in keywords {
+                let keyword = keyword.as_str().unwrap();
+                assert!(
+                    !keyword.is_empty()
+                        && keyword
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+                    "{keyword:?}"
+                );
+            }
+        }
+    }
+}
