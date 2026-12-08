@@ -515,6 +515,45 @@ impl CsharpNameResolver {
         }
         scopes
     }
+    /// `visible_namespaces` (Graphify 0.9.105, #4828): the namespaces visible
+    /// to extension-method lookup, innermost level first. For each enclosing
+    /// namespace declaration, innermost first and ending with the compilation
+    /// unit, that namespace and the `using` directives declared at that
+    /// level. A file-level using belongs to the compilation unit, so it is
+    /// considered only at the outermost level; a namespace-scoped using is
+    /// visible at every level inside it.
+    pub fn visible_namespaces(&self, node: &Value, file: &str) -> Vec<BTreeSet<String>> {
+        let namespace = Self::namespace(node);
+        let chain = namespace
+            .split('.')
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>();
+        let usings = self
+            .namespace_usings_by_file
+            .get(file)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        (0..=chain.len())
+            .rev()
+            .map(|i| {
+                let mut visible = BTreeSet::from([chain[..i].join(".")]);
+                for entry in usings {
+                    if entry.scope_kind == "file" {
+                        if i == 0 {
+                            visible.insert(entry.target.clone());
+                        }
+                    } else if Self::using_in_scope(&entry.scope_kind, &entry.scope_id, node) {
+                        visible.insert(entry.target.clone());
+                    }
+                }
+                visible
+            })
+            .collect()
+    }
+    /// Whether `file` has a `using` alias named `label`.
+    pub fn has_alias(&self, file: &str, label: &str) -> bool {
+        self.aliases(file, label).is_some()
+    }
     fn aliases(&self, file: &str, label: &str) -> Option<&Vec<Using>> {
         self.aliases_by_file
             .get(file)?

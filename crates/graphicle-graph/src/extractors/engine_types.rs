@@ -1820,6 +1820,22 @@ pub fn csharp_signature_of(
         .or_else(|| node.child_by_field_name("parameters"))
         .map(children)
         .unwrap_or_default();
+    // The method's own type parameters, so `this T` can be told apart from a
+    // method on a real class that happens to be named T (Graphify 0.9.105,
+    // #4828).
+    let type_param_nodes = children(node)
+        .into_iter()
+        .filter(|c| c.kind_name() == "type_parameter_list")
+        .flat_map(children)
+        .filter(|p| matches!(p.kind_name(), "type_parameter" | "identifier"))
+        .collect::<Vec<_>>();
+    let type_param_names = type_param_nodes
+        .iter()
+        .map(|p| squeeze(*p))
+        .collect::<BTreeSet<_>>();
+    let mut extended_type: Option<String> = None;
+    let mut extended_arity = 0usize;
+    let mut extended_is_type_param = false;
     for (i, c) in params.iter().enumerate() {
         if c.kind_name() == "parameter" {
             let mut words = children(*c)
@@ -1837,6 +1853,26 @@ pub fn csharp_signature_of(
             arity += 1;
             if this && arity == 1 {
                 extension = true;
+                // The extended type is the join key an extension call site
+                // needs: the same simple name a receiver is stamped with.
+                let type_node = c.child_by_field_name("type");
+                if let Some((name, _, _)) =
+                    super::engine_scope::read_csharp_type_name(type_node, source)
+                        .filter(|info| !info.0.is_empty())
+                {
+                    extended_type = Some(name);
+                    extended_arity = type_node
+                        .map(children)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|ch| ch.kind_name() == "type_argument_list")
+                        .flat_map(children)
+                        .filter(|a| a.is_named())
+                        .count();
+                }
+                extended_is_type_param = extended_type
+                    .as_ref()
+                    .is_some_and(|t| type_param_names.contains(t));
             }
             if !children(*c).into_iter().any(|x| x.kind_name() == "=") {
                 required += 1;
@@ -1853,12 +1889,7 @@ pub fn csharp_signature_of(
     let type_params = if primary.is_some() {
         0
     } else {
-        children(node)
-            .into_iter()
-            .filter(|c| c.kind_name() == "type_parameter_list")
-            .flat_map(children)
-            .filter(|p| matches!(p.kind_name(), "type_parameter" | "identifier"))
-            .count()
+        type_param_nodes.len()
     };
     let mut signature = parts.join(",");
     if type_params > 0 {
@@ -1872,6 +1903,19 @@ pub fn csharp_signature_of(
     }
     if variadic {
         meta["variadic"] = json!(true);
+    }
+    if extension {
+        // Call-side facts: the extension pass indexes declarations by
+        // `extended_type` and binds `recv.M(args)` against `[min_arity,
+        // arity]` (Graphify 0.9.105, #4828).
+        meta["extension"] = json!(true);
+        if let Some(ext) = extended_type {
+            meta["extended_type"] = json!(ext);
+            meta["extended_type_arity"] = json!(extended_arity);
+        }
+        if extended_is_type_param {
+            meta["extended_is_type_param"] = json!(true);
+        }
     }
     (signature, meta)
 }

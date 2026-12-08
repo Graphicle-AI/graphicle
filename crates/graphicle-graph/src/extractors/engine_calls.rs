@@ -50,6 +50,9 @@ struct Call {
     /// C# `x.F.M()` / `xs[i].M()`: the receiver's type, then the member read
     /// on it (0.9.83, #4246).
     csharp_chain: Option<Vec<String>>,
+    /// C# `T.P.M()`: the chain is a type path, not a value's members
+    /// (`receiver_path`, Graphify 0.9.115, #5376).
+    csharp_path: Option<Vec<String>>,
     /// Java: a receiver that is itself an expression (0.9.88, #4304).
     java_chain: Option<Value>,
 }
@@ -806,6 +809,7 @@ impl<'a, 't> Engine<'a, 't> {
                                             {
                                                 c.csharp_chain =
                                                     Some(vec![text(inner), text(field)]);
+                                                c.csharp_path = c.csharp_chain.clone();
                                             }
                                             _ => {}
                                         }
@@ -1638,6 +1642,9 @@ impl<'a, 't> Engine<'a, 't> {
                             if let Some(chain) = &call.csharp_chain {
                                 raw["receiver_chain"] = json!(chain);
                             }
+                            if let Some(path) = &call.csharp_path {
+                                raw["receiver_path"] = json!(path);
+                            }
                             let at = n.start_byte() as i64;
                             match csharp_scoped_receiver_type(
                                 receivers.csharp.as_ref(),
@@ -1695,7 +1702,21 @@ impl<'a, 't> Engine<'a, 't> {
                                         _ => {}
                                     }
                                 }
-                                _ => {}
+                                // Not a value in scope: `_Pair.Make()` and
+                                // `pair.Create()` name a type, whatever its
+                                // case (Graphify 0.9.108, #5174).
+                                _ => {
+                                    if let Some(r) =
+                                        call.receiver.as_deref().filter(|r| !r.is_empty())
+                                        && !csharp_receiver_is_declared(
+                                            receivers.csharp.as_ref(),
+                                            r,
+                                            at,
+                                        )
+                                    {
+                                        raw["receiver_undeclared"] = json!(true);
+                                    }
+                                }
                             }
                         }
                         if self.is("java") {

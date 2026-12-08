@@ -1258,12 +1258,15 @@ pub fn read_csharp_type_name(
         .into_iter()
         .find_map(|c| read_csharp_type_name(Some(c), source))
 }
+/// `_csharp_receiver_type_name`: a C# declared type as a receiver type name.
+/// Predefined primitives (`int`, `string`) and `dynamic` own no definition in
+/// the corpus, but they are still returned: an extension method (`this
+/// string`) dispatches on exactly that name (Graphify 0.9.105, #4828), and
+/// `_Pair` or `pair` are valid class names (0.9.108, #5174). `var` carries no
+/// name.
 pub fn csharp_receiver_type_name(node: Option<Node<'_>>, source: &[u8]) -> Option<String> {
     let (name, _, _) = read_csharp_type_name(node, source)?;
-    name.chars()
-        .next()
-        .is_some_and(char::is_uppercase)
-        .then_some(name)
+    (!name.is_empty()).then_some(name)
 }
 /// `_csharp_element_type_name` (0.9.83, #4246): the element type of a C#
 /// `T[]` / `List<T>` / `IList<T>` / `IReadOnlyList<T>`, so `xs[i].M()` reads
@@ -1507,7 +1510,10 @@ pub fn csharp_deferred_call(invocation: Node<'_>, source: &[u8]) -> Option<Cshar
     Some(CsharpBinding::Call(receiver, read_text(name, source), args))
 }
 pub type ScopedBindings = BTreeMap<String, Vec<(usize, usize, Option<CsharpBinding>)>>;
-pub type CsharpReceiverTable = (ScopedBindings, BTreeMap<String, String>);
+/// Scoped bindings, and the base scope of class fields and properties: a
+/// field a local re-types is poisoned (`None`): it types nothing, but the
+/// name is still declared (Graphify 0.9.108, #5174).
+pub type CsharpReceiverTable = (ScopedBindings, BTreeMap<String, Option<String>>);
 pub fn csharp_method_receiver_types(
     method: Node<'_>,
     source: &[u8],
@@ -1745,8 +1751,7 @@ pub fn csharp_method_receiver_types(
     }
     let base = fields
         .iter()
-        .filter(|(name, _)| !out.poisoned.contains(*name))
-        .map(|(k, v)| (k.clone(), v.clone()))
+        .map(|(k, v)| (k.clone(), (!out.poisoned.contains(k)).then(|| v.clone())))
         .collect();
     out.bindings.retain(|name, _| !out.poisoned.contains(name));
     (out.bindings, base)
@@ -1765,7 +1770,7 @@ pub fn csharp_scoped_receiver_type(
         .filter(|(start, end, _)| *start as i64 <= call_byte && call_byte < *end as i64)
         .collect();
     let Some(inner) = candidates.iter().map(|(start, end, _)| end - start).min() else {
-        return base.get(name).cloned().map(CsharpBinding::Type);
+        return base.get(name).cloned().flatten().map(CsharpBinding::Type);
     };
     let mut winners = candidates
         .iter()

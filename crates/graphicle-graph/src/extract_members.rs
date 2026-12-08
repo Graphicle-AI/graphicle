@@ -1262,8 +1262,13 @@ pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
             .filter(|d| d.len() == 1)
             .map(|d| d[0].clone())
     };
-    let absent =
-        |name: &str| !name.is_empty() && type_defs.get(&ckey(name)).is_none_or(Vec::is_empty);
+    // A well-known BCL name is not a cross-repo candidate: `string`/`int`
+    // receivers are typed for the extension pass (Graphify 0.9.105, #4828).
+    let absent = |name: &str| {
+        !name.is_empty()
+            && type_defs.get(&ckey(name)).is_none_or(Vec::is_empty)
+            && !CSHARP_WELL_KNOWN_TYPES.contains(&name.to_lowercase().as_str())
+    };
     let class_fields = bind_field_tables(per, nodes_ro, "csharp");
     let type_nids = type_defs
         .values()
@@ -1425,10 +1430,23 @@ pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
                 continue;
             };
             (type_nid, false)
-        } else {
-            if receiver_type.is_empty() {
+        } else if receiver_type.is_empty() {
+            // `_Pair.Make()` / `pair.Create()`: nothing named so is in scope,
+            // so the receiver names a type whatever its case; bound only to
+            // exactly one declared type, never parked. A field inherited from
+            // a base comes first (Graphify 0.9.108, #5174).
+            if !rc.rec_get("receiver_undeclared").is_some_and(truthy) {
                 continue;
             }
+            if let Some(type_nid) = own_type(caller).and_then(|t| field_type_nid(&t, receiver)) {
+                (type_nid, false)
+            } else {
+                let Some(type_nid) = resolve_type(receiver, caller_node, file) else {
+                    continue;
+                };
+                (type_nid, true)
+            }
+        } else {
             let Some(type_nid) = resolve_type(receiver_type, caller_node, file) else {
                 if absent(receiver_type) {
                     parked.push((
@@ -1477,6 +1495,396 @@ pub fn csharp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
     drop(contained);
     append(edges, added);
     apply_parks(nodes, parked, "csharp");
+}
+/// C# predefined type names a corpus never declares: a receiver of one is
+/// still an extension target (`this string`) but never a cross-repo
+/// candidate (Graphify 0.9.105, #4828).
+const CSHARP_WELL_KNOWN_TYPES: [&str; 19] = [
+    "bool", "byte", "char", "decimal", "double", "dynamic", "float", "int", "long", "nint",
+    "nuint", "object", "sbyte", "short", "string", "uint", "ulong", "ushort", "void",
+];
+/// Member names a BCL type owns: never bound through an out-of-corpus
+/// receiver, whose instance members cannot be enumerated (#4828).
+const CSHARP_BCL_MEMBER_NAMES: [&str; 41] = [
+    "Add", "Any", "Cast", "Clear", "Compare", "CompareTo", "Concat", "Contains", "CopyTo",
+    "Count", "Dispose", "Equals", "First", "ForEach", "Format", "GetEnumerator", "GetHashCode",
+    "GetType", "GetValue", "IndexOf", "Insert", "Join", "Keys", "Last", "Length", "Parse",
+    "Remove", "Replace", "Select", "Split", "Substring", "ToArray", "ToDictionary", "ToLower",
+    "ToList", "ToString", "ToUpper", "Trim", "TryParse", "Values", "Where",
+];
+/// A C# keyword type and its System type are one type (Graphify 0.9.108,
+/// #5174).
+const CSHARP_KEYWORD_TYPE_ALIASES: [(&str, &str); 17] = [
+    ("bool", "Boolean"),
+    ("byte", "Byte"),
+    ("sbyte", "SByte"),
+    ("char", "Char"),
+    ("decimal", "Decimal"),
+    ("double", "Double"),
+    ("float", "Single"),
+    ("int", "Int32"),
+    ("uint", "UInt32"),
+    ("nint", "IntPtr"),
+    ("nuint", "UIntPtr"),
+    ("long", "Int64"),
+    ("ulong", "UInt64"),
+    ("short", "Int16"),
+    ("ushort", "UInt16"),
+    ("object", "Object"),
+    ("string", "String"),
+];
+fn csharp_is_keyword_type(name: &str) -> bool {
+    CSHARP_KEYWORD_TYPE_ALIASES.iter().any(|(k, _)| *k == name)
+}
+/// `_csharp_keyword_type`: the keyword spelling of a built-in type name
+/// (`System.Boolean`, `Boolean` -> `bool`), else the name unchanged.
+fn csharp_keyword_type(name: &str) -> String {
+    let name = name.strip_prefix("global::").unwrap_or(name);
+    let bare = name.strip_prefix("System.").unwrap_or(name);
+    if let Some((k, _)) = CSHARP_KEYWORD_TYPE_ALIASES.iter().find(|(_, v)| *v == bare) {
+        return k.to_string();
+    }
+    if csharp_is_keyword_type(bare) {
+        bare.to_string()
+    } else {
+        name.to_string()
+    }
+}
+/// A keyword value type owns no `Value` member: `x.Value` on one is
+/// `Nullable<T>.Value`, typed T.
+fn csharp_is_keyword_value_type(name: &str) -> bool {
+    csharp_is_keyword_type(name) && !matches!(name, "object" | "string")
+}
+/// An extension method declaration, by the facts its node carries.
+struct CsharpExtension {
+    method: String,
+    extended: String,
+    is_type_param: bool,
+    arity: i64,
+    low: i64,
+    variadic: bool,
+    namespace: String,
+}
+/// `_resolve_csharp_extension_calls` (Graphify 0.9.105, #4828): a C#
+/// extension-method call (`recv.Ext()`) bound to its declaration, a
+/// `this`-parameter method on a static class. Runs after the nominal member
+/// pass, so an instance member has already won; anything unprovable binds
+/// nothing:
+///
+/// * the receiver's declared type must be in the corpus with its base chain
+///   fully resolved, and declare no instance member of that name;
+/// * the declaring class's namespace must be visible at the call site, the
+///   innermost level that has a candidate wins;
+/// * the extended type is the receiver's type (a keyword type and its System
+///   type are one, #5174) or a resolved base; an open generic (`this T`) or
+///   `this object` applies only when no exact or base match exists;
+/// * the declaration must accept the call's argument count;
+/// * a receiver whose type the corpus never declares (`string`, a third-party
+///   type) or an untyped chained receiver binds only a name no BCL type owns
+///   and no regular corpus method spells, at INFERRED 0.75.
+pub fn csharp_extension_calls<P: PerFile, E: Rec>(per: &[P], nodes: &[Value], edges: &mut Vec<E>) {
+    let ckey = |label: &str| {
+        label
+            .chars()
+            .filter(|c| crate::export::python_word(*c))
+            .collect::<String>()
+    };
+    let edges_ro: &[E] = edges;
+    let node_by_id: FxHashMap<&str, &Value> = nodes.iter().map(|n| (s(n, "id"), n)).collect();
+    let contained = edges_ro
+        .iter()
+        .filter(|e| rs(*e, "relation") == "contains")
+        .map(|e| rs(e, "target"))
+        .collect::<FxHashSet<_>>();
+    let mut type_defs: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for nid in contained.iter().copied().collect::<BTreeSet<_>>() {
+        if let Some(n) = node_by_id.get(nid)
+            && is_cs_file(&n["source_file"])
+            && is_type_like_definition(n)
+        {
+            type_defs.entry(ckey(s(n, "label"))).or_default().push(nid);
+        }
+    }
+    let resolver = CsharpNameResolver::new_of(nodes, edges_ro);
+    let mut ext_by_name: BTreeMap<String, Vec<CsharpExtension>> = BTreeMap::new();
+    let mut method_owner: FxHashMap<&str, &str> = FxHashMap::default();
+    let mut method_index: BTreeMap<(&str, String), Vec<&str>> = BTreeMap::new();
+    for e in edges_ro.iter().filter(|e| rs(*e, "relation") == "method") {
+        let (owner, method) = (rs(e, "source"), rs(e, "target"));
+        let Some(mnode) = node_by_id.get(method) else {
+            continue;
+        };
+        if !is_cs_file(&mnode["source_file"]) {
+            continue;
+        }
+        method_owner.entry(method).or_insert(owner);
+        method_index
+            .entry((owner, ckey(s(mnode, "label"))))
+            .or_default()
+            .push(method);
+        let meta = &mnode["metadata"];
+        let Some(arity) = meta["arity"].as_i64().filter(|_| meta["arity"].is_i64()) else {
+            continue;
+        };
+        if !truthy(&meta["extension"]) {
+            continue;
+        }
+        ext_by_name
+            .entry(ckey(s(mnode, "label")))
+            .or_default()
+            .push(CsharpExtension {
+                method: method.to_string(),
+                extended: meta["extended_type"].as_str().unwrap_or("").to_string(),
+                is_type_param: truthy(&meta["extended_is_type_param"]),
+                arity,
+                low: meta["min_arity"].as_i64().unwrap_or(arity),
+                variadic: truthy(&meta["variadic"]),
+                namespace: meta["namespace"].as_str().unwrap_or("").to_string(),
+            });
+    }
+    if ext_by_name.is_empty() {
+        return;
+    }
+    let ext_ids = ext_by_name
+        .values()
+        .flatten()
+        .map(|d| d.method.as_str())
+        .collect::<BTreeSet<_>>();
+    let regular_names = method_index
+        .iter()
+        .filter(|(_, mids)| mids.iter().any(|m| !ext_ids.contains(m)))
+        .map(|((_, key), _)| key.clone())
+        .collect::<BTreeSet<_>>();
+    // Supertypes; a target without a source file is a type the corpus never
+    // declares, and a chain through it is unresolved.
+    let mut supers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for e in edges_ro.iter() {
+        if !matches!(rs(e, "relation"), "inherits" | "implements")
+            || !is_cs_file(at(e, "source_file"))
+            || !at(e, "source").is_string()
+            || !at(e, "target").is_string()
+        {
+            continue;
+        }
+        supers.entry(rs(e, "source")).or_default().insert(rs(e, "target"));
+    }
+    let closure = |nid: &str| -> (BTreeSet<String>, bool) {
+        let mut out = BTreeSet::new();
+        let mut unresolved = false;
+        let mut stack = vec![nid.to_string()];
+        while let Some(cur) = stack.pop() {
+            if !out.insert(cur.clone()) {
+                continue;
+            }
+            for sup in supers.get(cur.as_str()).into_iter().flatten() {
+                if node_by_id
+                    .get(sup)
+                    .is_none_or(|n| !n.get("source_file").is_some_and(truthy))
+                {
+                    unresolved = true;
+                    continue;
+                }
+                stack.push(sup.to_string());
+            }
+        }
+        (out, unresolved)
+    };
+    // (definition, decisive): (None, true) is ambiguous or known to scoping
+    // and unresolvable; (None, false) is declared nowhere in the corpus.
+    let resolve_type = |name: &str, caller: &Value, file: &str| -> (Option<String>, bool) {
+        if name.is_empty() {
+            return (None, false);
+        }
+        let (resolved, decisive) = resolver.resolve_type_name(name, caller, file);
+        if resolved.is_some() {
+            return (resolved, true);
+        }
+        if decisive {
+            let bare = name.strip_prefix("global::").unwrap_or(name);
+            if bare.starts_with("System.")
+                && csharp_is_keyword_type(&csharp_keyword_type(name))
+                && (name.starts_with("global::") || !resolver.has_alias(file, "System"))
+            {
+                return (None, false);
+            }
+            return (None, true);
+        }
+        match type_defs.get(&ckey(name)).map(Vec::as_slice) {
+            Some([one]) => (Some(one.to_string()), true),
+            Some(hits) => (None, !hits.is_empty()),
+            None => (None, false),
+        }
+    };
+    let same_type = |extended: &str, recv: &str| -> bool {
+        if ckey(extended) == ckey(recv) {
+            return true;
+        }
+        if type_defs.contains_key(&ckey(extended)) || type_defs.contains_key(&ckey(recv)) {
+            return false;
+        }
+        let kw = csharp_keyword_type(extended);
+        csharp_is_keyword_type(&kw) && kw == csharp_keyword_type(recv)
+    };
+    let mut seen: Seen = pairs(edges_ro, false);
+    let mut added = vec![];
+    for rc in raw_calls_of(per) {
+        if rs(rc, "lang") != "csharp" || !rc.rec_get("is_member_call").is_some_and(truthy) {
+            continue;
+        }
+        let (caller, callee, receiver) =
+            (rs(rc, "caller_nid"), rs(rc, "callee"), rs(rc, "receiver"));
+        let Some(argc) = at(rc, "arity").as_i64().filter(|_| at(rc, "arity").is_i64()) else {
+            continue;
+        };
+        if caller.is_empty() || callee.is_empty() || receiver == "base" {
+            continue;
+        }
+        let file = rs(rc, "source_file");
+        let Some(caller_node) = node_by_id.get(caller).copied() else {
+            continue;
+        };
+        let mut chain = at(rc, "receiver_chain")
+            .as_array()
+            .map(|c| c.iter().map(string).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut recv_name = rs(rc, "receiver_type").to_string();
+        if recv_name.is_empty()
+            && chain.len() == 2
+            && chain[1] == "Value"
+            && csharp_is_keyword_value_type(&csharp_keyword_type(&chain[0]))
+            && !type_defs.contains_key(&ckey(&chain[0]))
+        {
+            // `char? c; c.Value.IsWs()`: Nullable<T>.Value, typed T (#5174).
+            chain.truncate(1);
+        }
+        if recv_name.is_empty() && !chain.is_empty() {
+            if chain.len() > 1 {
+                // `x.F.M()` needs F's declared type, not x's. `T.P.M()` (the
+                // chain is also the type path, #5376) has no value root:
+                // untyped, like `Ns.T.P.M()` (Graphify 0.9.127).
+                let path = at(rc, "receiver_path")
+                    .as_array()
+                    .map(|c| c.iter().map(string).collect::<Vec<_>>());
+                if path.as_ref() != Some(&chain) {
+                    continue;
+                }
+            } else {
+                recv_name = chain[0].clone();
+            }
+        }
+        if recv_name.is_empty() && receiver == "this" {
+            recv_name = method_owner
+                .get(caller)
+                .and_then(|o| node_by_id.get(o))
+                .map(|n| s(n, "label").to_string())
+                .unwrap_or_default();
+        }
+        let Some(candidates) = ext_by_name.get(&ckey(callee)) else {
+            continue;
+        };
+        let mut family_closure = BTreeSet::new();
+        let roc = if recv_name.is_empty() {
+            // A capitalized untyped receiver is a type named in source
+            // (`Convert.ToInt32(x)`), not a value an extension applies to.
+            if !receiver.is_empty() && rs(rc, "receiver_type").is_empty() && upper(receiver) {
+                continue;
+            }
+            true
+        } else {
+            let (recv_nid, decisive) = resolve_type(&recv_name, caller_node, file);
+            match recv_nid {
+                None if decisive => continue,
+                None => true,
+                Some(recv_nid) => {
+                    let (members, unresolved) = closure(&recv_nid);
+                    if unresolved
+                        || members.iter().any(|owner| {
+                            method_index
+                                .get(&(owner.as_str(), ckey(callee)))
+                                .is_some_and(|m| !m.is_empty())
+                        })
+                    {
+                        // An out-of-corpus base may declare the name, or an
+                        // instance member (or override) wins.
+                        continue;
+                    }
+                    family_closure = members;
+                    false
+                }
+            }
+        };
+        if roc
+            && (CSHARP_BCL_MEMBER_NAMES.contains(&callee) || regular_names.contains(&ckey(callee)))
+        {
+            continue;
+        }
+        let Some(candidates) = resolver
+            .visible_namespaces(caller_node, file)
+            .into_iter()
+            .map(|visible| {
+                candidates
+                    .iter()
+                    .filter(|d| visible.contains(&d.namespace))
+                    .collect::<Vec<_>>()
+            })
+            .find(|level| !level.is_empty())
+        else {
+            continue;
+        };
+        let applicable = if recv_name.is_empty() {
+            candidates
+        } else {
+            let exact = candidates
+                .iter()
+                .copied()
+                .filter(|d| !d.is_type_param && same_type(&d.extended, &recv_name))
+                .collect::<Vec<_>>();
+            let inherited = if roc {
+                vec![]
+            } else {
+                let labels = family_closure
+                    .iter()
+                    .map(|c| ckey(node_by_id.get(c.as_str()).map_or("", |n| s(n, "label"))))
+                    .collect::<BTreeSet<_>>();
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|d| !d.is_type_param && labels.contains(&ckey(&d.extended)))
+                    .collect()
+            };
+            if !exact.is_empty() {
+                exact
+            } else if !inherited.is_empty() {
+                inherited
+            } else {
+                candidates
+                    .into_iter()
+                    .filter(|d| {
+                        d.is_type_param
+                            || matches!(d.extended.to_lowercase().as_str(), "object" | "dynamic")
+                    })
+                    .collect()
+            }
+        };
+        let fits = applicable
+            .into_iter()
+            .filter(|d| d.low <= argc && (argc <= d.arity - 1 || d.variadic))
+            .collect::<Vec<_>>();
+        let [fit] = fits.as_slice() else {
+            continue;
+        };
+        let method = fit.method.as_str();
+        if method == caller || !seen.insert(caller, method) {
+            continue;
+        }
+        // 0.85 when the extractor's table typed the receiver; 0.75 when the
+        // binding rests on the BCL and regular-name guards (#4828).
+        added.push(json!({"source":caller,"target":method,"relation":"calls","context":"call","confidence":"INFERRED","confidence_score":if roc{0.75}else{0.85},"source_file":file,"source_location":rc.rec_get("source_location").cloned().unwrap_or(Value::Null),"weight":1.0}));
+    }
+    drop(seen);
+    drop(resolver);
+    drop(contained);
+    append(edges, added);
 }
 /// A method of a type by name and argument count.
 type MethodOn<'a> = dyn Fn(&str, &str, Option<i64>) -> Option<String> + 'a;

@@ -452,7 +452,7 @@ impl<'a, 't> Engine<'a, 't> {
                     let ty = p.child_by_field_name("type");
                     if let Some(name) = p.child_by_field_name("name")
                         && let Some(recv) = csharp_receiver_type_name(ty, self.source)
-                            .filter(|s| upper(s) && !params.contains(s))
+                            .filter(|s| !params.contains(s))
                     {
                         let name = self.text(name);
                         self.field_table(&id).insert(name, recv);
@@ -1281,7 +1281,10 @@ impl<'a, 't> Engine<'a, 't> {
                         n.child_by_field_name("name")
                             .map(|n| vec![self.text(n)])
                             .unwrap_or_default()
-                    } else if upper(&recv) {
+                    } else {
+                        // Any declared type name, as for properties: `_Pair`
+                        // and `pair` are valid classes, and a primitive simply
+                        // finds no definition (Graphify 0.9.108, #5174).
                         self.field_table(parent);
                         decl.map(children)
                             .unwrap_or_default()
@@ -1293,8 +1296,6 @@ impl<'a, 't> Engine<'a, 't> {
                             })
                             .map(|n| self.text(n))
                             .collect()
-                    } else {
-                        vec![]
                     };
                     // `name[]` types an element, for `_items[i].M()` (#4246);
                     // `name{}` (`name.Values{}`, `name.Keys{}`) what a

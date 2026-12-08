@@ -477,6 +477,15 @@ pub fn register_resolvers() {
             ),
             ("objc_member_calls", "objc", vec![".m", ".mm", ".h"]),
             ("csharp_member_calls", "csharp", vec![".cs"]),
+        ] {
+            member_pass!(name, ext, |p, n, e| members::resolve_members(lang, p, n, e));
+        }
+        // C# extension-method calls, after the nominal pass so an instance
+        // member has already won (Graphify 0.9.105, #4828).
+        member_pass!("csharp_extension_calls", [".cs"], |p, n, e| {
+            members::csharp_extension_calls(p, n, e)
+        });
+        for (name, lang, ext) in [
             ("java_member_calls", "java", vec![".java"]),
             ("php_member_calls", "php", vec![".php"]),
         ] {
