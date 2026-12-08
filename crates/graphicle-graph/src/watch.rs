@@ -696,6 +696,99 @@ pub fn js_barrel_importers(
         .filter_map(|k| corpus.get(k).cloned())
         .collect()
 }
+/// `_salted_stub_holders` (Graphify 0.9.127, 3ede0a29, #5800): bare id ->
+/// the files that hold a path-salted sourceless stub of it. A type no file
+/// defines (Swift `Int`) is a sourceless stub; when two files of one batch
+/// reference it, extraction salts a copy per file (`a_swift_int`,
+/// `b_swift_int`). The stored stub has no `source_file`, so its owner is
+/// read from its edges: a salted copy is referenced from one file only, its
+/// id starts with that file's `make_id(<path>)_` prefix, and the rest of
+/// the id is the id of its label (which keeps out a bare stub whose own name
+/// merely starts like the path).
+pub fn salted_stub_holders(
+    stored_nodes: &[Value],
+    stored_edges: &[Value],
+    identity: &dyn Fn(&str) -> Option<String>,
+    root: &Path,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let stubs = stored_nodes
+        .iter()
+        .filter(|n| !n.get("source_file").is_some_and(crate::build::truthy))
+        .filter_map(|n| {
+            let id = n.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+            Some((id, n.get("label").and_then(Value::as_str)))
+        })
+        .collect::<BTreeMap<_, _>>();
+    if stubs.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut referrers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for edge in stored_edges {
+        let Some(source_file) = edge
+            .get("source_file")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        for end in ["target", "source"] {
+            if let Some(end) = edge.get(end).and_then(Value::as_str)
+                && stubs.contains_key(end)
+            {
+                referrers.entry(end).or_default().insert(source_file);
+            }
+        }
+    }
+    let root = crate::detect_ignore::absolute_lexical(root);
+    let mut owners: BTreeMap<&str, Option<(String, String)>> = BTreeMap::new();
+    let mut holders: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (nid, files) in referrers {
+        if files.len() != 1 {
+            continue;
+        }
+        let raw = *files.iter().next().unwrap();
+        let owner = owners
+            .entry(raw)
+            .or_insert_with(|| {
+                let source = identity(raw)?;
+                let rel = crate::detect_ignore::absolute_lexical(Path::new(&source))
+                    .strip_prefix(&root)
+                    .ok()?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let prefix = format!("{}_", crate::ids::make_id([rel.as_str()]));
+                Some((source, prefix))
+            })
+            .clone();
+        let Some((source, prefix)) = owner else {
+            continue;
+        };
+        let Some(bare) = nid.strip_prefix(&prefix).filter(|b| !b.is_empty()) else {
+            continue;
+        };
+        if stubs[nid].is_some_and(|label| crate::ids::make_id([label]) == bare) {
+            holders.entry(bare.to_string()).or_default().insert(source);
+        }
+    }
+    holders
+}
+/// `_context_salted_stub_ids` (Graphify 0.9.127, #5800): the bare stub ids
+/// a live file outside this run's batch already holds salted. A
+/// re-extracted file referencing the same type salts its copy too, as a
+/// full build would. `live` holds the identities of the unchanged files.
+pub fn context_salted_stub_ids(
+    stored_nodes: &[Value],
+    stored_edges: &[Value],
+    identity: &dyn Fn(&str) -> Option<String>,
+    root: &Path,
+    live: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    salted_stub_holders(stored_nodes, stored_edges, identity, root)
+        .into_iter()
+        .filter(|(_, files)| !files.is_disjoint(live))
+        .map(|(bare, _)| bare)
+        .collect()
+}
 /// `_id_collision_partners` (Graphify 0.9.121, 5867b1f6): corpus files that
 /// must be re-extracted together with `targets`. Extraction salts a node id
 /// two files both produce into `make_id(<path>, <id>)` only when they are in
@@ -705,6 +798,14 @@ pub fn js_barrel_importers(
 /// node also carries, repeated until no new file joins. `identity` maps a
 /// stored `source_file` to its absolute posix form; `exclude` drops files
 /// (semantic documents). Existence goes through `inputs::is_file`.
+///
+/// A salted sourceless stub needs no partner while another unchanged file
+/// holds it: extraction is told the id is taken
+/// ([`context_salted_stub_ids`]). Only the last other holder is joined,
+/// when a target or deleted file shared the stub with exactly one unchanged
+/// file: that file returns to the bare id if it ends up the only one
+/// referencing it (Graphify 0.9.127, #5800).
+#[allow(clippy::too_many_arguments)]
 pub fn id_collision_partners(
     targets: &[PathBuf],
     deleted: &BTreeSet<String>,
@@ -713,7 +814,13 @@ pub fn id_collision_partners(
     identity: &dyn Fn(&str) -> Option<String>,
     root: &Path,
     exclude: &dyn Fn(&Path) -> bool,
+    stored_edges: &[Value],
 ) -> Vec<PathBuf> {
+    let holders = if stored_edges.is_empty() {
+        BTreeMap::new()
+    } else {
+        salted_stub_holders(stored_nodes, stored_edges, identity, root)
+    };
     let key = |p: &Path| {
         crate::detect_ignore::absolute_lexical(p)
             .to_string_lossy()
@@ -771,6 +878,21 @@ pub fn id_collision_partners(
             .is_some_and(|r| stems.contains(&crate::extract_merge::file_node_id(&r)))
         {
             group.insert(k.clone());
+        }
+    }
+    if !holders.is_empty() {
+        let changed = group.clone();
+        for files in holders.values() {
+            if files.is_disjoint(&changed) {
+                continue;
+            }
+            let others = files
+                .iter()
+                .filter(|f| !changed.contains(*f) && corpus.contains_key(*f))
+                .collect::<Vec<_>>();
+            if let [only] = others.as_slice() {
+                group.insert((*only).clone());
+            }
         }
     }
     loop {
@@ -2953,6 +3075,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
     };
     let mut context_nodes = vec![];
     let mut context_edges = vec![];
+    let mut context_stub_ids = BTreeSet::new();
     // Unchanged files re-extracted only because a neighbour changed: their
     // AST cache entry would replay how their imports resolved before the
     // change, so they are parsed again (Graphify 0.9.126, #5722).
@@ -2978,6 +3101,11 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
             &watch_root,
             &|p: &Path| semantic_docs.contains(p),
+            if existing.get("links").is_some() {
+                items_ref(&existing, "links")
+            } else {
+                items_ref(&existing, "edges")
+            },
         );
         targets.extend(partners);
         // Importers of a deleted file keep their unresolved placeholders
@@ -3053,6 +3181,20 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                         .any(|p| sp.absolute_identity(&p.to_string_lossy(), &project_root) == *s)
             })
             .collect::<BTreeSet<_>>();
+        // Sourceless stub ids an unchanged file holds salted with its path:
+        // a re-extracted file referencing the same type salts its copy as
+        // well (Graphify 0.9.127, #5800).
+        context_stub_ids = context_salted_stub_ids(
+            items_ref(&existing, "nodes"),
+            if existing.get("links").is_some() {
+                items_ref(&existing, "links")
+            } else {
+                items_ref(&existing, "edges")
+            },
+            &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
+            &watch_root,
+            &live,
+        );
         for n in items_ref(&existing, "nodes") {
             if text(n, "id").is_empty()
                 || !build::is_ast_tier(n)
@@ -3263,6 +3405,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                 cache_root: Some(watch_root.clone()),
                 resolution_context_nodes: context_nodes,
                 resolution_context_edges: context_edges,
+                resolution_context_stub_ids: context_stub_ids.into_iter().collect(),
                 refresh_paths: neighbour_partners,
                 ..Default::default()
             },

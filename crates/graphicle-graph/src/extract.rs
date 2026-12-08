@@ -65,6 +65,13 @@ pub struct ExtractOptions {
     /// resolved before that change. Fresh results replace the cached ones
     /// (Graphify 0.9.126, #5722).
     pub refresh_paths: Vec<PathBuf>,
+    /// Bare ids of sourceless stubs that a file NOT extracted this run holds
+    /// salted with its path (a type two files reference, `a_swift_int` /
+    /// `b_swift_int`). A stub of the same id from the batch is salted too,
+    /// as it would be had both files been extracted together (Graphify
+    /// 0.9.127, #5800).
+    #[serde(deserialize_with = "null_as_empty_strings")]
+    pub resolution_context_stub_ids: Vec<String>,
 }
 /// Keys of an extraction result that only steer the current run (#2543,
 /// #3411). They hold the absolute paths of this run's inputs, so a writer that
@@ -116,8 +123,15 @@ impl Default for ExtractOptions {
             precise: precise(),
             refresh_astro_cache: false,
             refresh_paths: vec![],
+            resolution_context_stub_ids: vec![],
         }
     }
+}
+/// A stub id list given as JSON `null` is empty.
+fn null_as_empty_strings<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
 }
 /// A context list given as JSON `null` is empty.
 fn null_as_empty<'de, D: serde::Deserializer<'de>>(
@@ -1626,6 +1640,7 @@ fn disambiguate<P: PerFile>(
     edges: &mut [Value],
     root: &Path,
     context_nodes: &[Value],
+    context_stub_ids: &[String],
 ) {
     let mut raw = Vec::with_capacity(
         per.iter()
@@ -1641,7 +1656,14 @@ fn disambiguate<P: PerFile>(
         .iter()
         .map(|n| (s(n, "id").to_string(), s(n, "source_file").to_string()))
         .collect::<Vec<_>>();
-    resolution::disambiguate_colliding_node_ids(nodes, edges, &mut raw[..], root, context_nodes);
+    resolution::disambiguate_colliding_node_ids(
+        nodes,
+        edges,
+        &mut raw[..],
+        root,
+        context_nodes,
+        context_stub_ids,
+    );
     norm::sync_per_nodes(per, &before, nodes);
     drop(before);
     // Moved back rather than copied: `bind_raw_calls` below reads the records
@@ -2308,6 +2330,7 @@ fn assemble_records(
             &mut edges,
             root,
             &options.resolution_context_nodes,
+            &options.resolution_context_stub_ids,
         );
         // The C# partial merge runs after the colliding ids are salted apart
         // (0.9.91, #4411, #4428): it rewires every half's edges onto the

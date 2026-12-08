@@ -345,6 +345,39 @@ fn context(
     }
     (ns, es)
 }
+/// `_context_salted_stub_ids` over the stored graph for the files
+/// [`context`] reads as live (Graphify 0.9.127, #5800).
+fn context_stub_ids(existing: &Value, root: &Path, files: &Value, code: &[PathBuf]) -> Vec<String> {
+    let identity = |s: &str| {
+        crate::cache_paths::normalize(&root.join(s))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut live = files
+        .as_object()
+        .into_iter()
+        .flatten()
+        .flat_map(|(_, v)| strings(v))
+        .map(|s| identity(&s))
+        .collect::<BTreeSet<_>>();
+    for p in code {
+        live.remove(&identity(&p.to_string_lossy()));
+    }
+    let edges = if existing.get("links").is_some() {
+        ar(&existing["links"])
+    } else {
+        ar(&existing["edges"])
+    };
+    crate::watch::context_salted_stub_ids(
+        ar(&existing["nodes"]),
+        edges,
+        &|s: &str| (!s.is_empty()).then(|| identity(s)),
+        root,
+        &live,
+    )
+    .into_iter()
+    .collect()
+}
 /// The warning for a semantic pass that returned fewer files than it was sent
 /// (#3105). When none of its chunks was truncated or hollow, the model simply
 /// did not address every file, and re-sending the same chunk reproduces the
@@ -774,6 +807,11 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 &identity,
                 &target,
                 &|_| false,
+                if existing.get("links").is_some() {
+                    ar(&existing["links"])
+                } else {
+                    ar(&existing["edges"])
+                },
             );
             code.extend(partners);
             // Importers of a deleted file keep their unresolved
@@ -846,6 +884,14 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
             } else {
                 context(&existing, &target, &detection["unchanged_files"], &code)
             };
+            // Sourceless stub ids an unchanged file holds salted with its
+            // path: a re-extracted file referencing the same type salts its
+            // copy as well (Graphify 0.9.127, #5800).
+            let stub_ids = if refresh_js {
+                vec![]
+            } else {
+                context_stub_ids(&existing, &target, &detection["unchanged_files"], &code)
+            };
             extract::extract_assembled(
                 &code,
                 &extract::ExtractOptions {
@@ -854,6 +900,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                     max_workers: workers.map(|n| n as usize),
                     resolution_context_nodes: ns,
                     resolution_context_edges: es,
+                    resolution_context_stub_ids: stub_ids,
                     refresh_astro_cache: refresh_js || force,
                     refresh_paths: neighbour_partners,
                     ..Default::default()

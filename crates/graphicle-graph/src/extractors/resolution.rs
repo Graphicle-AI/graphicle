@@ -172,6 +172,7 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
     raw: &mut [R],
     root: &Path,
     context_nodes: &[Value],
+    context_stub_ids: &[String],
 ) {
     retarget_imports_to_context_file_nodes(nodes, edges, root, context_nodes);
     // Files whose copy of a node the Go fold absorbed into it (Graphify
@@ -208,14 +209,21 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
     let mut file_remaps: BTreeMap<(String, &'static str), BTreeSet<String>> = BTreeMap::new();
     let mut source_keys = SourceKeys::new(root);
     for (old, group) in &groups {
-        if group.len() < 2 {
+        // Alone in this batch, but a file outside it holds the same salted
+        // sourceless stub (Graphify 0.9.127, #5800): salted as in a full
+        // build.
+        let taken = context_stub_ids.iter().any(|t| t == old)
+            && !group
+                .iter()
+                .any(|i| crate::build::truthy(&nodes[*i]["source_file"]));
+        if group.len() < 2 && !taken {
             continue;
         }
         let keys = group
             .iter()
             .map(|i| source_keys.node(&nodes[*i]))
             .collect::<BTreeSet<_>>();
-        if group.len() < 2 || keys.len() < 2 {
+        if (group.len() < 2 || keys.len() < 2) && !taken {
             continue;
         }
         let naive = keys
@@ -2255,7 +2263,16 @@ pub fn dispatch(r: &Value) -> Result<Value> {
         ),
         "disambiguate" => {
             let mut raw = r["raw_calls"].as_array().cloned().unwrap_or_default();
-            disambiguate_colliding_node_ids(&mut nodes, &mut edges, &mut raw, root, context_nodes);
+            let stub_ids = r["context_stub_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            disambiguate_colliding_node_ids(
+                &mut nodes, &mut edges, &mut raw, root, context_nodes, &stub_ids,
+            );
             json!({"nodes":nodes,"edges":edges,"raw_calls":raw})
         }
         "apply_facts" => {
