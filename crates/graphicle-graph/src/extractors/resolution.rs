@@ -137,12 +137,12 @@ fn retarget_imports_to_context_file_nodes(
         let Some(id) = n["id"].as_str() else {
             continue;
         };
-        if source.is_empty()
-            || n["label"].as_str() != Path::new(source).file_name().and_then(|f| f.to_str())
-        {
+        // A qualified file label (`assets/Card.css`) counts too, and a
+        // relative source is read from the root (Graphify 0.9.126, 40d48bc1).
+        if !crate::build_labels::is_file_node_label(&n["label"], &n["source_file"]) {
             continue;
         }
-        let key = keys.key(source);
+        let key = keys.key(&crate::fsutil::path_string(&root.join(source)));
         if !key.is_empty() && !batch.contains(&key) {
             file_ids.entry(key).or_default().insert(id);
         }

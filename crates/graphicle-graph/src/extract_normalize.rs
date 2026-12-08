@@ -395,6 +395,89 @@ fn edge_key(e: &Value) -> Vec<u8> {
 fn walked(p: &Path) -> PathBuf {
     crate::detect_ignore::absolute_lexical(p)
 }
+/// Stylesheet imports of JS/TS files (Graphify 0.9.126, 40d48bc1). CSS
+/// extraction indexes selectors, not named exports, so a named import or
+/// re-export edge toward a `.css` file is dropped (the file-level import
+/// keeps the dependency at the same line). A file-level import, or a
+/// re-export the cross-file pass drew, of a stylesheet no CSS file node
+/// indexes targets a source-less reference keyed by its portable path with
+/// the extension, instead of an extensionless id a same-named code file
+/// could take.
+pub fn stylesheet_import_targets(
+    nodes: &[Value],
+    context_nodes: &[Value],
+    edges: &mut Vec<Value>,
+    root: &Path,
+) {
+    let sources = |nodes: &[Value], anchor: Option<&Path>| {
+        nodes
+            .iter()
+            .filter_map(|n| {
+                let sf = n.get("source_file").and_then(Value::as_str)?;
+                (sf.to_lowercase().ends_with(".css")
+                    && crate::build_labels::is_file_node_label(
+                        n.get("label").unwrap_or(&Value::Null),
+                        &n["source_file"],
+                    ))
+                .then(|| match anchor {
+                    Some(anchor) => resolved(&anchor.join(sf)),
+                    None => resolved(Path::new(sf)),
+                })
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let mut indexed: Option<BTreeSet<PathBuf>> = None;
+    let mut dropped = vec![];
+    for (i, e) in edges.iter_mut().enumerate() {
+        let tf = s(e, "target_file");
+        if tf.is_empty() {
+            continue;
+        }
+        let raw = PathBuf::from(&tf);
+        if !raw
+            .extension()
+            .is_some_and(|x| x.to_string_lossy().to_lowercase() == "css")
+        {
+            continue;
+        }
+        let (relation, context) = (s(e, "relation"), s(e, "context"));
+        if matches!(relation.as_str(), "imports" | "re_exports")
+            && matches!(context.as_str(), "import" | "re-export")
+            && crate::extract_merge::family(&s(e, "source_file")) == Some("jsts")
+            && crate::rcfile::effective_suffix(&raw) == ".css"
+        {
+            dropped.push(i);
+            continue;
+        }
+        if relation == "imports_from" || (relation == "re_exports" && context == "export") {
+            let target = resolved(&raw);
+            let indexed = indexed
+                .get_or_insert_with(|| &sources(nodes, None) | &sources(context_nodes, Some(root)));
+            if indexed.contains(&target) {
+                continue;
+            }
+            let reference = match target.strip_prefix(root) {
+                Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+                Err(_) => portable_outside(&target, root),
+            };
+            e["target"] = json!(format!(
+                "{}{reference}",
+                crate::ids::STYLESHEET_REFERENCE_PREFIX
+            ));
+            if let Some(object) = e.as_object_mut() {
+                object.remove("target_file");
+            }
+        }
+    }
+    if !dropped.is_empty() {
+        let mut index = 0;
+        edges.retain(|_| {
+            let keep = dropped.binary_search(&index).is_err();
+            index += 1;
+            keep
+        });
+    }
+}
 pub fn normalize_ids<P: PerFile>(
     paths: &[PathBuf],
     nodes: &mut [Value],

@@ -202,8 +202,11 @@ pub fn finalize_raw_graph_endpoints(data: &mut Value) -> usize {
     declared.dedup();
     // Two ids with one normalized spelling: the later in sorted order wins,
     // the same stable choice build_from_json makes (the reference iterates a set).
+    // A stylesheet reference is never a normalized spelling of another id
+    // (Graphify 0.9.126, 40d48bc1).
     let norm_to_id: FxHashMap<String, String> = declared
         .iter()
+        .filter(|nid| !nid.starts_with(ids::STYLESHEET_REFERENCE_PREFIX))
         .map(|nid| (ids::normalize_id(nid), nid.clone()))
         .collect();
     // Only fills gaps: never overrides a real node id.
@@ -261,6 +264,11 @@ pub fn finalize_raw_graph_endpoints(data: &mut Value) -> usize {
                 continue;
             };
             if declared.contains(endpoint) {
+                continue;
+            }
+            // The asset identity is kept for external stubbing (Graphify
+            // 0.9.126, 40d48bc1).
+            if primary == "target" && endpoint.starts_with(ids::STYLESHEET_REFERENCE_PREFIX) {
                 continue;
             }
             let norm = ids::normalize_id(endpoint);
@@ -1641,7 +1649,9 @@ fn ghosts_and_aliases(graph: &mut Graph, dedup: bool) -> Result<EndpointMaps> {
     // Stable order resolves the reference's hash-order ambiguity when two IDs
     // have the same normalized spelling; no insertion is allowed to mint a node.
     for (nid, _) in &sorted_nodes {
-        if graph.node_index(&json!(nid)).is_some() {
+        if graph.node_index(&json!(nid)).is_some()
+            && !nid.starts_with(ids::STYLESHEET_REFERENCE_PREFIX)
+        {
             norm_to_id.insert(ids::normalize_id(nid), nid.clone());
         }
     }
@@ -1778,6 +1788,11 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
         for (endpoint, index, is_target) in [(&mut src, &mut u, false), (&mut tgt, &mut v, true)] {
             if index.is_none() {
                 let id = endpoint.as_str().ok_or("Expected string edge endpoint")?;
+                // A stylesheet reference resolves to itself (Graphify
+                // 0.9.126, 40d48bc1).
+                if id.starts_with(ids::STYLESHEET_REFERENCE_PREFIX) {
+                    continue;
+                }
                 let norm = ids::normalize_id(id);
                 let call = matches!(relation_text.as_deref(), Some("calls" | "indirect_call"));
                 let new = norm_to_id.get(&norm).cloned().or_else(|| {

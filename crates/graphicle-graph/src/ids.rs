@@ -21,6 +21,10 @@ fn python_word(c: char) -> bool {
     let index = WORD_RANGES.partition_point(|&(start, _)| start <= cp);
     index > 0 && cp <= WORD_RANGES[index - 1].1
 }
+/// `STYLESHEET_REFERENCE_PREFIX` (Graphify 0.9.126, 40d48bc1): the id of a
+/// stylesheet a JS/TS file imports that no CSS file node indexes. The colon
+/// keeps it apart from canonical file and symbol ids.
+pub const STYLESHEET_REFERENCE_PREFIX: &str = "ref:stylesheet:";
 
 /// Full Unicode casefold then NFKC, iterated to the upstream six-pass bound.
 /// Python's Unicode word predicate excludes combining marks; Rust regex `\w`

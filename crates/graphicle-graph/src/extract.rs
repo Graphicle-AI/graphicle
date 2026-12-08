@@ -2278,6 +2278,12 @@ fn assemble_records(
     // folder), which `resolved` leaves as it is spelled.
     .filter(|dir| crate::fsutil::may_follow(dir) && dir.is_dir());
     let converted = converted.as_deref();
+    norm::stylesheet_import_targets(
+        &nodes,
+        &options.resolution_context_nodes,
+        &mut edges,
+        root,
+    );
     per_dispatch!(&mut per, p => norm::normalize_ids(paths, &mut nodes, &mut edges, &mut p[..], root, converted));
     drop(profiled);
     let profiled = crate::profile::span("assemble.repoint_python_imports");
