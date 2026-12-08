@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.106 to 0.9.120, Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.106 to 0.9.123, Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extract.py
 //! C++ initializers and argument lists that conditional directives break
 //! (Graphify 0.9.106: c848ea2a, 81ade8f8, 53cc9278).
@@ -153,6 +153,247 @@ impl Group {
             b["end_byte"].as_u64().unwrap_or(0) as usize,
         )
     }
+}
+
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Python's `(?:\\[\s\S]|[^q\\])*q` from `from`: the end past the closing
+/// quote, or None.
+fn quoted_end(text: &[u8], from: usize, quote: u8) -> Option<usize> {
+    let mut j = from;
+    while j < text.len() {
+        match text[j] {
+            b'\\' if j + 1 < text.len() => j += 2,
+            b'\\' => return None,
+            b if b == quote => return Some(j + 1),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Length of an optional `u8|u|U|L` encoding prefix at `i` followed by
+/// `next` (tried in upstream's alternation order).
+fn prefixed(text: &[u8], i: usize, next: &[u8]) -> Option<usize> {
+    for p in [b"u8".as_slice(), b"u", b"U", b"L", b""] {
+        let rest = &text[i..];
+        if rest.starts_with(p) && rest[p.len()..].starts_with(next) {
+            return Some(p.len());
+        }
+    }
+    None
+}
+
+/// `_CPP_DIRECTIVE_COMMENT_RE.finditer(text)`: raw strings, strings,
+/// numbers, chars, line comments and closed block comments, as
+/// `(start, end, is_block_comment)`.
+fn directive_comment_tokens(text: &[u8]) -> Vec<(usize, usize, bool)> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < text.len() {
+        let mut found: Option<(usize, bool)> = None;
+        // Raw string: (?:u8|u|U|L)?R"delim( ... )delim"
+        if let Some(p) = prefixed(text, i, b"R\"") {
+            let open = i + p + 2;
+            let delim_len = text[open..]
+                .iter()
+                .take_while(|b| !b" ()\\\t\x0b\x0c\r\n".contains(b))
+                .count();
+            if delim_len <= 16 && text.get(open + delim_len) == Some(&b'(') {
+                let delim = &text[open..open + delim_len];
+                let mut close = b")".to_vec();
+                close.extend_from_slice(delim);
+                close.push(b'"');
+                if let Some(at) = find(text, &close, open + delim_len + 1) {
+                    found = Some((at + close.len(), false));
+                }
+            }
+        }
+        if found.is_none()
+            && let Some(p) = prefixed(text, i, b"\"")
+            && let Some(end) = quoted_end(text, i + p + 1, b'"')
+        {
+            found = Some((end, false));
+        }
+        if found.is_none() && text[i].is_ascii_digit() && (i == 0 || !is_word(text[i - 1])) {
+            let mut j = i + 1;
+            loop {
+                match text.get(j) {
+                    Some(b) if b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.' => j += 1,
+                    Some(b'\'') if text.get(j + 1).is_some_and(|b| is_word(*b)) => j += 2,
+                    _ => break,
+                }
+            }
+            found = Some((j, false));
+        }
+        if found.is_none()
+            && let Some(p) = prefixed(text, i, b"'")
+            && let Some(end) = quoted_end(text, i + p + 1, b'\'')
+        {
+            found = Some((end, false));
+        }
+        if found.is_none() && text[i..].starts_with(b"//") {
+            let mut j = i + 2;
+            while j < text.len() {
+                if text[j] == b'\\' && text[j + 1..].starts_with(b"\n") {
+                    j += 2;
+                } else if text[j] == b'\\' && text[j + 1..].starts_with(b"\r\n") {
+                    j += 3;
+                } else if matches!(text[j], b'\r' | b'\n') {
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+            found = Some((j, false));
+        }
+        if found.is_none()
+            && text[i..].starts_with(b"/*")
+            && let Some(at) = find(text, b"*/", i + 2)
+        {
+            found = Some((at + 2, true));
+        }
+        match found {
+            Some((end, comment)) => {
+                out.push((i, end, comment));
+                i = end;
+            }
+            None => i += 1,
+        }
+    }
+    out
+}
+
+fn after_splice(source: &[u8], start: usize) -> bool {
+    let before = &source[start.saturating_sub(3)..start];
+    before.ends_with(b"\\\n") || before.ends_with(b"\\\r\n")
+}
+
+/// `_normalize_cpp_directive_comments` (Graphify 0.9.122, 57100ed1, #5551):
+/// closed block comments inside `#define` directive spans become spaces,
+/// keeping CR/LF and line-splice backslashes, so tree-sitter-cpp does not
+/// end the define at the comment. None when nothing changed.
+pub fn normalize_directive_comments(source: &[u8]) -> Option<Vec<u8>> {
+    find(source, b"/*", 0)?;
+    let mut out: Option<Vec<u8>> = None;
+    for token in tokens(source) {
+        let Some((ws, we)) = token.word else { continue };
+        if &source[ws..we] != b"define" || after_splice(source, token.start) {
+            continue;
+        }
+        let text = &source[token.start..token.end];
+        if find(text, b"/*", 0).is_none() {
+            continue;
+        }
+        for (s, e, comment) in directive_comment_tokens(text) {
+            if !comment {
+                continue;
+            }
+            let buf = out.get_or_insert_with(|| source.to_vec());
+            let comment = &text[s..e];
+            for (k, b) in comment.iter().enumerate() {
+                let keep = matches!(b, b'\r' | b'\n')
+                    || (*b == b'\\'
+                        && (comment[k + 1..].starts_with(b"\n")
+                            || comment[k + 1..].starts_with(b"\r\n")));
+                if !keep {
+                    buf[token.start + s + k] = b' ';
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `_cpp_comment_and_literal_spans` (Graphify 0.9.123, d48507c9, #5581):
+/// sorted, merged spans of comments and string, char and raw-string
+/// literals. Directive lines contribute their own comments and literals;
+/// a block comment opened on a directive line runs to its close; a quote
+/// that crosses an unspliced newline is not a literal.
+pub fn comment_and_literal_spans(source: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = vec![];
+    let mut pos = 0;
+    while pos <= source.len() {
+        let Some(c) = TOKEN.captures_at(source, pos) else { break };
+        let m = c.get(0).unwrap();
+        pos = m.end();
+        let text = m.as_bytes();
+        if let Some(delimiter) = c.get(1) {
+            let mut needle = b")".to_vec();
+            needle.extend_from_slice(delimiter.as_bytes());
+            needle.push(b'"');
+            pos = match find(source, &needle, pos) {
+                Some(end) => end + delimiter.len() + 2,
+                None => source.len(),
+            };
+            spans.push((m.start(), pos));
+        } else if c.get(2).is_some() {
+            let start = m.start();
+            let mut own = vec![];
+            for (s, e, _) in directive_comment_tokens(text) {
+                if text[s].is_ascii_digit() {
+                    continue;
+                }
+                own.push((s, e));
+                spans.push((start + s, start + e));
+            }
+            let mut at = find(text, b"/*", 0);
+            while let Some(i) = at {
+                if !own.iter().any(|(s, e)| *s <= i && i < *e) {
+                    let open = start + i;
+                    let end = find(source, b"*/", open + 2).map_or(source.len(), |c| c + 2);
+                    spans.push((open, end));
+                    break;
+                }
+                at = find(text, b"/*", i + 2);
+            }
+        } else if !text.first().is_some_and(u8::is_ascii_digit) {
+            if matches!(text.first(), Some(b'"' | b'\'')) && crosses_unspliced_newline(text) {
+                pos = m.start() + 1;
+            } else {
+                spans.push((m.start(), pos));
+            }
+        }
+        if m.is_empty() && pos == m.end() {
+            pos += 1;
+        }
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = vec![];
+    for (s, e) in spans {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    merged
+}
+
+/// Any `\r\n|\r|\n` in a quoted token that is a bare CR, at the start, or
+/// not preceded by a backslash.
+fn crosses_unspliced_newline(text: &[u8]) -> bool {
+    let mut i = 0;
+    while i < text.len() {
+        match text[i] {
+            b'\r' if text.get(i + 1) == Some(&b'\n') => {
+                if i == 0 || text[i - 1] != b'\\' {
+                    return true;
+                }
+                i += 2;
+            }
+            b'\r' => return true,
+            b'\n' => {
+                if i == 0 || text[i - 1] != b'\\' {
+                    return true;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// `_cpp_conditional_groups`: conditional ranges only; no macro is

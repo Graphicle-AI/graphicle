@@ -759,6 +759,13 @@ pub fn normalize_cpp_cli(source: &[u8]) -> Option<Vec<u8>> {
 /// specialisations are not handled, as upstream documents. The pattern is
 /// upstream's bytes regex: its classes are ASCII and `\b` is the ASCII word
 /// boundary spelled as a lookbehind.
+///
+/// Graphify 0.9.122 (a394308a, #5550) also blanks a conventional export
+/// macro (`[A-Z][A-Z0-9_]*` ending in `EXPORT` or `_API`, non-empty prefix)
+/// leading a function or variable declaration, except on a preprocessor
+/// line or right after `class`/`struct`/`union`/`enum`. Since 0.9.123
+/// (d48507c9, #5581) neither rule touches a match that starts inside a
+/// comment or a string, char or raw-string literal.
 pub fn normalize_cpp_export_macros(source: &[u8]) -> Vec<u8> {
     static RE: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
         fancy_regex::Regex::new(concat!(
@@ -769,14 +776,23 @@ pub fn normalize_cpp_export_macros(source: &[u8]) -> Vec<u8> {
         ))
         .unwrap()
     });
-    let Ok(text) = std::str::from_utf8(source) else {
+    // The class rule runs on UTF-8 text only (as before); the declaration
+    // rule is byte-level.
+    let text = std::str::from_utf8(source).unwrap_or("");
+    let decl = export_decl_macros(source);
+    let class_matches: Vec<_> = RE.captures_iter(text).map_while(Result::ok).collect();
+    if class_matches.is_empty() && decl.is_empty() {
         return source.to_vec();
+    }
+    let excluded = crate::extractors::cpp_conditional::comment_and_literal_spans(source);
+    let is_excluded = |start: usize| {
+        let i = excluded.partition_point(|(s, _)| *s <= start);
+        i > 0 && start < excluded[i - 1].1
     };
     let space = |b: &u8| matches!(*b, b' ' | b'\t' | b'\r' | b'\n');
     let mut out = Vec::with_capacity(source.len());
     let mut last = 0;
-    for c in RE.captures_iter(text) {
-        let Ok(c) = c else { break };
+    for c in class_matches {
         let whole = c.get(0).unwrap();
         out.extend_from_slice(&source[last..whole.start()]);
         last = whole.end();
@@ -792,7 +808,7 @@ pub fn normalize_cpp_export_macros(source: &[u8]) -> Vec<u8> {
                 .iter()
                 .find(|b| !space(b))
                 .is_some_and(|b| b"0123456789\"'-".contains(b));
-        if opens_paren || initialiser {
+        if is_excluded(whole.start()) || opens_paren || initialiser {
             out.extend_from_slice(whole.as_str().as_bytes());
             continue;
         }
@@ -805,7 +821,82 @@ pub fn normalize_cpp_export_macros(source: &[u8]) -> Vec<u8> {
         out.extend_from_slice(c[4].as_bytes());
     }
     out.extend_from_slice(&source[last..]);
+    // The declaration rule reads the class-rule output (same length).
+    for (start, end) in export_decl_macros(&out) {
+        if is_excluded(start) {
+            continue;
+        }
+        let line_start = out[..start].iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let head = &out[line_start..start];
+        let indent = head.iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
+        if head[indent..].starts_with(b"#") || after_elaborated_keyword(&out, start) {
+            continue;
+        }
+        out[start..end].fill(b' ');
+    }
     out
+}
+
+/// `_CPP_EXPORT_DECL_MACRO_RE` matches: a whole ASCII word of `[A-Z0-9_]`
+/// starting with a capital, ending in `EXPORT` or `_API` after a non-empty
+/// prefix, followed by whitespace and `[A-Za-z_:]`.
+fn export_decl_macros(source: &[u8]) -> Vec<(usize, usize)> {
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = vec![];
+    let mut i = 0;
+    while i < source.len() {
+        if !word(source[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < source.len() && word(source[i]) {
+            i += 1;
+        }
+        let w = &source[start..i];
+        let shaped = w[0].is_ascii_uppercase()
+            && w.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+            && ((w.len() > 6 && w.ends_with(b"EXPORT")) || (w.len() > 4 && w.ends_with(b"_API")));
+        if !shaped {
+            continue;
+        }
+        let gap = source[i..]
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            .count();
+        if gap > 0
+            && source
+                .get(i + gap)
+                .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b':'))
+        {
+            out.push((start, i));
+        }
+    }
+    out
+}
+
+/// `_CPP_ELABORATED_KEYWORD_TAIL_RE` searched in the 64 bytes before
+/// `start`: `class`/`struct`/`union`/`enum` then whitespace up to `start`.
+fn after_elaborated_keyword(source: &[u8], start: usize) -> bool {
+    let window = start.saturating_sub(64);
+    let gap = source[window..start]
+        .iter()
+        .rev()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .count();
+    if gap == 0 {
+        return false;
+    }
+    let end = start - gap;
+    ["class", "struct", "union", "enum"].iter().any(|k| {
+        let k = k.as_bytes();
+        end >= window + k.len()
+            && &source[end - k.len()..end] == k
+            && (end - k.len() == 0 || {
+                let b = source[end - k.len() - 1];
+                !(b.is_ascii_alphanumeric() || b == b'_')
+            })
+    })
 }
 pub fn cpp_string_tests(path: &Path, r: &mut Value) {
     let Ok(source) = read_source_text(path, false) else {
@@ -2033,7 +2124,12 @@ pub fn extract_language(path: &Path, language: &str) -> Value {
     } else if language == "CPP" {
         if let Ok(s) = read_source_bytes(path, true) {
             let cli = normalize_cpp_cli(&s);
-            source = Some(normalize_cpp_export_macros(cli.as_deref().unwrap_or(&s)));
+            let macros = normalize_cpp_export_macros(cli.as_deref().unwrap_or(&s));
+            // Block comments inside `#define` spans (Graphify 0.9.122, #5551).
+            source = Some(
+                crate::extractors::cpp_conditional::normalize_directive_comments(&macros)
+                    .unwrap_or(macros),
+            );
         }
     } else if language == "PHP" {
         // `(void)` and casts on `match (...)` the grammar cannot parse (#4202).
@@ -2262,6 +2358,10 @@ pub fn dispatch(r: &Value) -> Result<Value> {
             json!(normalize_ts_export_type_star(&bytes_arg(r)))
         }
         "normalize_cpp_export_macros" => json!(normalize_cpp_export_macros(&bytes_arg(r))),
+        "normalize_cpp_directive_comments" => {
+            let b = bytes_arg(r);
+            json!(crate::extractors::cpp_conditional::normalize_directive_comments(&b).unwrap_or(b))
+        }
         "php_blank_casts" => json!(php_blank_unparsed_casts(&bytes_arg(r))),
         "csharp_verbatim" => json!(normalize_csharp_verbatim_interpolation(&bytes_arg(r))),
         "csharp_broken_escapes" => json!(csharp_broken_escape_offsets(&bytes_arg(r))),
