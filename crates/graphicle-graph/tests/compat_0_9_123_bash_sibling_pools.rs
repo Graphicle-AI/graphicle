@@ -138,10 +138,7 @@ fn sibling_pool_precedence_multipool_ambiguity_and_isolation() {
         ),
         "{got:?}"
     );
-    assert!(
-        !got.iter().any(|c| c.1 == "lib_b1_local_first"),
-        "{got:?}"
-    );
+    assert!(!got.iter().any(|c| c.1 == "lib_b1_local_first"), "{got:?}");
     assert!(
         !got.iter().any(|c| c.1 == "lib_unrelated_never_cross"),
         "{got:?}"

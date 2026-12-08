@@ -2526,6 +2526,11 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             {
                 c["_cpp_include_proof"] = json!(true);
             }
+            // An include's line maps it to its byte position in the C++
+            // type lookup (Graphify 0.9.106, 6edd017f).
+            if e["relation"] == "imports" && e["source_location"].is_string() {
+                c["source_location"] = e["source_location"].clone();
+            }
             if return_type {
                 c["context"] = json!("return_type");
             }
