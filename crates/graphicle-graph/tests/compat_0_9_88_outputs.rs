@@ -1541,3 +1541,17 @@ fn a_global_uninstall_removes_only_the_registration_it_wrote() {
     graphicle::install::uninstall("claude", &o).unwrap();
     assert_eq!(fs::read_to_string(&claude_md).unwrap(), hand);
 }
+
+/// Graphify 0.9.124 (ccb36413, #568): the community sidebar rows carry their
+/// community id and can be reordered; the order is remembered per page.
+#[test]
+fn community_order_controls_reach_the_graph_view() {
+    let html = html_page(
+        vec![json!({"id": "a", "label": "A", "file_type": "code", "source_file": "a.py"})],
+        vec![],
+        &[(0, &["a"])],
+    );
+    assert!(html.contains("enableLegendReordering(legendEl)"));
+    assert!(html.contains("item.dataset.community = String(c.cid)"));
+    assert!(html.contains(".legend-grip {"));
+}
