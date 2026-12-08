@@ -1128,6 +1128,10 @@ pub fn extract_go(path: &Path) -> Value {
     } else {
         scope.to_string()
     };
+    // The stem id is what the file node becomes once ids are made
+    // repo-relative. A blank `func _()` normalizes to it, so it is reserved
+    // to salt the function apart (Graphify 0.9.128, b92216fb).
+    let stem_id = make_id([stem.as_str()]);
     let mut ex = Extractor {
         source: &source,
         path: text,
@@ -1137,7 +1141,7 @@ pub fn extract_go(path: &Path) -> Value {
         nodes: vec![],
         edges: vec![],
         seen: HashSet::new(),
-        decl: crate::ids::DeclIdRegistry::new([file.as_str()]),
+        decl: crate::ids::DeclIdRegistry::new([file.as_str(), stem_id.as_str()]),
         bodies: vec![],
         callable: HashSet::new(),
         callable_class: HashSet::new(),
