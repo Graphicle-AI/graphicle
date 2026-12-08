@@ -225,17 +225,94 @@ fn standalone(path: &Path, text: &str, remove: bool) -> Result<()> {
     }
     Ok(())
 }
+/// Claude Code's project instruction files, in the order it prefers them.
+/// Its default `instructionFiles` mode reads AGENTS.md only when no
+/// CLAUDE.md-style file exists in the project or any folder above it
+/// (Graphify 0.9.112, 252fdd74).
+const CLAUDE_MD_FILES: [&str; 2] = ["CLAUDE.md", ".claude/CLAUDE.md"];
+const CLAUDE_MD_BLOCKERS: [&str; 3] = ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"];
+pub(crate) const CLAUDE_AGENTS_MD_FILES: [&str; 2] = ["AGENTS.md", ".claude/AGENTS.md"];
+/// `_claude_instructions_file`: the file Claude Code reads project
+/// instructions from. An existing CLAUDE.md (or .claude/CLAUDE.md) wins. With
+/// no CLAUDE.md-style file in the project or any folder above it, Claude Code
+/// reads the project's AGENTS.md instead, so that file is returned: a new
+/// CLAUDE.md beside it would hide it, and every AGENTS.md above it. Otherwise
+/// a new CLAUDE.md. The user-level CLAUDE.md (`CLAUDE_CONFIG_DIR`'s, else
+/// `~/.claude/CLAUDE.md`) is user memory and blocks nothing, even in an
+/// ancestor folder.
+pub fn claude_instructions_file(project_dir: &Path, o: &Options) -> std::path::PathBuf {
+    for name in CLAUDE_MD_FILES {
+        if project_dir.join(name).is_file() {
+            return project_dir.join(name);
+        }
+    }
+    let user_md = o
+        .claude_config_dir
+        .clone()
+        .unwrap_or_else(|| o.home.join(".claude"))
+        .join("CLAUDE.md");
+    let user_md = crate::fsutil::resolve_missing(&user_md).unwrap_or(user_md);
+    let resolved =
+        crate::fsutil::resolve_missing(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let blocked = resolved.ancestors().any(|dir| {
+        CLAUDE_MD_BLOCKERS.iter().any(|name| {
+            let b = dir.join(name);
+            b.is_file() && crate::fsutil::resolve_missing(&b).unwrap_or(b) != user_md
+        })
+    });
+    if !blocked {
+        for name in CLAUDE_AGENTS_MD_FILES {
+            if project_dir.join(name).is_file() {
+                return project_dir.join(name);
+            }
+        }
+    }
+    project_dir.join("CLAUDE.md")
+}
+fn is_agents_md(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "AGENTS.md")
+}
 pub fn configure(name: &str, o: &Options, remove: bool) -> Result<Vec<String>> {
     let name = canonical(name);
     let p = &o.project_dir;
     let mut messages = vec![];
     match name {
         "claude" | "windows" => {
-            md(&p.join("CLAUDE.md"), &always_on("claude-md")?, remove)?;
             if remove {
-                for rel in ["CLAUDE.local.md", ".claude/CLAUDE.local.md"] {
+                for rel in [
+                    "CLAUDE.md",
+                    ".claude/CLAUDE.md",
+                    "CLAUDE.local.md",
+                    ".claude/CLAUDE.local.md",
+                ] {
                     md(&p.join(rel), "", true)?;
                 }
+                // An install writes AGENTS.md when Claude Code reads it, but
+                // Codex and other agents read the same section there: it is
+                // left in place (Graphify 0.9.112, 252fdd74).
+                for rel in CLAUDE_AGENTS_MD_FILES {
+                    let path = p.join(rel);
+                    if fs::read(&path).is_ok_and(|b| {
+                        String::from_utf8_lossy(&b).contains("## graphicle")
+                    }) {
+                        messages.push(format!(
+                            "graphicle section in {} left in place: other agents read it too (`{} codex uninstall` removes it)",
+                            path.display(),
+                            crate::cli::program()
+                        ));
+                    }
+                }
+            } else {
+                // The file Claude Code reads; AGENTS.md takes the AGENTS.md
+                // block, a superset of the CLAUDE.md one, so lines other
+                // agents read there are kept.
+                let target = claude_instructions_file(p, o);
+                let block = if is_agents_md(&target) {
+                    "agents-md"
+                } else {
+                    "claude-md"
+                };
+                md(&target, &always_on(block)?, false)?;
             }
             hook(name, o, remove)?;
         }
@@ -349,6 +426,13 @@ pub fn install(name: &str, o: &Options) -> Result<Vec<String>> {
     }
     let dst = copy_skill(name, &actual)?;
     let mut messages = vec![format!("Skill installed: {}", dst.display())];
+    // A project install writes the section first: the registration below
+    // would otherwise be an existing .claude/CLAUDE.md that the section's
+    // target choice then picks over CLAUDE.md (Graphify 0.9.112, 252fdd74).
+    let claude_project = o.project && ["claude", "windows"].contains(&name);
+    if claude_project {
+        messages.extend(configure(name, &actual, false)?);
+    }
     // Gemini CLI prefers ~/.agents/skills over ~/.gemini/skills for a skill
     // of the same name, and a Windows install before Graphify 0.9.99 wrote
     // there (#2800). It may belong to the `agents` platform, so it is named,
@@ -366,7 +450,14 @@ pub fn install(name: &str, o: &Options) -> Result<Vec<String>> {
     }
     if ["claude", "windows"].contains(&name) {
         let target = if o.project {
-            o.project_dir.join(".claude/CLAUDE.md")
+            // Never create .claude/CLAUDE.md beside an AGENTS.md Claude Code
+            // reads: it would hide that AGENTS.md. Register there instead.
+            let section = claude_instructions_file(&o.project_dir, o);
+            if is_agents_md(&section) {
+                section
+            } else {
+                o.project_dir.join(".claude/CLAUDE.md")
+            }
         } else {
             o.claude_config_dir
                 .clone()
@@ -418,7 +509,8 @@ pub fn install(name: &str, o: &Options) -> Result<Vec<String>> {
         .contains(&name)
     {
         // Generic project-only skill installs match the upstream destinations.
-        if !(o.project && ["copilot", "pi", "kimi", "agents", "kilo", "codebuddy"].contains(&name))
+        if !(claude_project
+            || o.project && ["copilot", "pi", "kimi", "agents", "kilo", "codebuddy"].contains(&name))
         {
             messages.extend(configure(name, &actual, false)?);
         }
@@ -456,6 +548,14 @@ pub fn uninstall(name: &str, o: &Options) -> Result<Vec<String>> {
             "# graphicle",
             "# ",
         )?;
+        // `install --project` registers in AGENTS.md when Claude Code reads
+        // that file; only the registration the engine wrote goes.
+        for rel in CLAUDE_AGENTS_MD_FILES {
+            messages.extend(f::remove_global_registration(
+                &o.project_dir.join(rel),
+                "  AGENTS.md        ->  ",
+            ));
+        }
     }
     // A global install registers the skill in the user's CLAUDE.md
     // (CLAUDE_CONFIG_DIR's when set) or CODEBUDDY.md; the registration goes
