@@ -131,13 +131,7 @@ fn site_json(state: &BashSite) -> (Value, Value) {
                 .map(|(k, v)| (k.clone(), Value::String(v.clone())))
                 .collect(),
         ),
-        Value::Array(
-            state
-                .1
-                .iter()
-                .map(|v| Value::String(v.clone()))
-                .collect(),
-        ),
+        Value::Array(state.1.iter().map(|v| Value::String(v.clone())).collect()),
     )
 }
 
@@ -264,7 +258,10 @@ fn active_of<'a>(graph: &'a Graph) -> BashActive<'a> {
     let mut active: BashActive<'a> = BTreeMap::new();
     for (s, t, state) in &graph.loads {
         if s != t {
-            active.entry(t.clone()).or_default().push((s.clone(), state));
+            active
+                .entry(t.clone())
+                .or_default()
+                .push((s.clone(), state));
         }
     }
     active
@@ -279,13 +276,14 @@ fn work_list_decides_every_set_as_the_fixed_point_did() {
     for case in 0..5000 {
         let graph = random_graph(&mut rng, &tree, 10);
         let active = active_of(&graph);
-        let mut identity = |base: &str| {
-            (base != OUTSIDE).then(|| PathBuf::from(base))
-        };
+        let mut identity = |base: &str| (base != OUTSIDE).then(|| PathBuf::from(base));
         let old = decisions(&bash_incoming_fixed_point(&active, &needed, &mut identity));
         let new = decisions(&bash_incoming(&active, &needed, &mut identity));
         assert_eq!(old, new, "case {case}");
-        ones += new.values().filter(|d| matches!(d, Decision::One(Some(_)))).count();
+        ones += new
+            .values()
+            .filter(|d| matches!(d, Decision::One(Some(_))))
+            .count();
         manys += new.values().filter(|d| **d == Decision::Many).count();
     }
     // The cases reach both outcomes, so the comparison is not vacuous.
@@ -303,7 +301,10 @@ fn work_list_binds_generated_graphs_as_the_fixed_point_did() {
         bound += resolved.len();
         dropped += drop.len();
     }
-    assert!(bound > 100 && dropped > 10, "bound {bound}, dropped {dropped}");
+    assert!(
+        bound > 100 && dropped > 10,
+        "bound {bound}, dropped {dropped}"
+    );
 }
 
 #[test]
@@ -316,7 +317,8 @@ fn work_list_binds_shaped_graphs_as_the_fixed_point_did() {
 
     // Chain: s0 gives ROOT=d5 and loads s1, s1 -> s2 -> s3 pass it on.
     let mut g = Graph::default();
-    g.loads.push((s(0), s(1), site(&[("ROOT", d(5).as_str())], &[])));
+    g.loads
+        .push((s(0), s(1), site(&[("ROOT", d(5).as_str())], &[])));
     for k in 1..3 {
         g.loads.push((s(k), s(k + 1), site(&[], &[])));
     }
@@ -326,7 +328,8 @@ fn work_list_binds_shaped_graphs_as_the_fixed_point_did() {
     // Chain whose binding feeds a second round: s3's line binds to s5,
     // which then reads LIB from s3's line state.
     let mut g = Graph::default();
-    g.loads.push((s(0), s(1), site(&[("ROOT", d(5).as_str())], &[])));
+    g.loads
+        .push((s(0), s(1), site(&[("ROOT", d(5).as_str())], &[])));
     g.loads.push((s(1), s(3), site(&[], &[])));
     g.var_lines.insert(
         s(3),
@@ -337,8 +340,10 @@ fn work_list_binds_shaped_graphs_as_the_fixed_point_did() {
 
     // Diamond, both sides give the same folder: bound.
     let mut g = Graph::default();
-    g.loads.push((s(0), s(1), site(&[("ROOT", d(4).as_str())], &[])));
-    g.loads.push((s(0), s(2), site(&[("ROOT", d(4).as_str())], &[])));
+    g.loads
+        .push((s(0), s(1), site(&[("ROOT", d(4).as_str())], &[])));
+    g.loads
+        .push((s(0), s(2), site(&[("ROOT", d(4).as_str())], &[])));
     g.loads.push((s(1), s(3), site(&[], &[])));
     g.loads.push((s(2), s(3), site(&[], &[])));
     g.var_lines.insert(s(3), vec![line("ROOT")]);
@@ -346,8 +351,10 @@ fn work_list_binds_shaped_graphs_as_the_fixed_point_did() {
 
     // Conflicting folders: the sides give d4 and d5.
     let mut g = Graph::default();
-    g.loads.push((s(0), s(1), site(&[("ROOT", d(4).as_str())], &[])));
-    g.loads.push((s(0), s(2), site(&[("ROOT", d(5).as_str())], &[])));
+    g.loads
+        .push((s(0), s(1), site(&[("ROOT", d(4).as_str())], &[])));
+    g.loads
+        .push((s(0), s(2), site(&[("ROOT", d(5).as_str())], &[])));
     g.loads.push((s(1), s(3), site(&[], &[])));
     g.loads.push((s(2), s(3), site(&[], &[])));
     g.var_lines.insert(s(3), vec![line("ROOT")]);
@@ -355,7 +362,8 @@ fn work_list_binds_shaped_graphs_as_the_fixed_point_did() {
 
     // Cycle s1 <-> s2 entered from s0: both bind.
     let mut g = Graph::default();
-    g.loads.push((s(0), s(1), site(&[("ROOT", d(5).as_str())], &[])));
+    g.loads
+        .push((s(0), s(1), site(&[("ROOT", d(5).as_str())], &[])));
     g.loads.push((s(1), s(2), site(&[], &[])));
     g.loads.push((s(2), s(1), site(&[], &[])));
     g.var_lines.insert(s(1), vec![line("ROOT")]);
@@ -364,8 +372,10 @@ fn work_list_binds_shaped_graphs_as_the_fixed_point_did() {
 
     // Cycle with a second entry giving another folder: neither binds.
     let mut g = Graph::default();
-    g.loads.push((s(0), s(1), site(&[("ROOT", d(5).as_str())], &[])));
-    g.loads.push((s(0), s(2), site(&[("ROOT", d(4).as_str())], &[])));
+    g.loads
+        .push((s(0), s(1), site(&[("ROOT", d(5).as_str())], &[])));
+    g.loads
+        .push((s(0), s(2), site(&[("ROOT", d(4).as_str())], &[])));
     g.loads.push((s(1), s(2), site(&[], &[])));
     g.loads.push((s(2), s(1), site(&[], &[])));
     g.var_lines.insert(s(1), vec![line("ROOT")]);
@@ -374,7 +384,8 @@ fn work_list_binds_shaped_graphs_as_the_fixed_point_did() {
 
     // A blocked variable on one path: blocked and a folder make two.
     let mut g = Graph::default();
-    g.loads.push((s(0), s(1), site(&[("ROOT", d(5).as_str())], &[])));
+    g.loads
+        .push((s(0), s(1), site(&[("ROOT", d(5).as_str())], &[])));
     g.loads.push((s(0), s(2), site(&[], &["ROOT"])));
     g.loads.push((s(1), s(3), site(&[], &[])));
     g.loads.push((s(2), s(3), site(&[], &[])));
@@ -383,7 +394,8 @@ fn work_list_binds_shaped_graphs_as_the_fixed_point_did() {
 
     // A block on the line itself stops the chain there.
     let mut g = Graph::default();
-    g.loads.push((s(0), s(1), site(&[("ROOT", d(5).as_str())], &[])));
+    g.loads
+        .push((s(0), s(1), site(&[("ROOT", d(5).as_str())], &[])));
     g.loads.push((s(1), s(2), site(&[], &["ROOT"])));
     g.var_lines.insert(s(2), vec![line("ROOT")]);
     cases.push(("blocked in the chain", g, 0));
@@ -396,18 +408,18 @@ fn work_list_binds_shaped_graphs_as_the_fixed_point_did() {
 
     // Callers that never name the variable: no folder reaches s2.
     let mut g = Graph::default();
-    g.loads.push((s(0), s(1), site(&[("LIB", d(4).as_str())], &[])));
+    g.loads
+        .push((s(0), s(1), site(&[("LIB", d(4).as_str())], &[])));
     g.loads.push((s(1), s(2), site(&[], &[])));
     g.var_lines.insert(s(2), vec![line("ROOT")]);
     cases.push(("never named", g, 0));
 
     // A script-dir guess is superseded by the caller's folder.
     let mut g = Graph::default();
-    g.loads.push((s(0), s(1), site(&[("ROOT", d(5).as_str())], &[])));
-    g.var_lines.insert(
-        s(1),
-        vec![("ROOT".into(), site(&[], &[]), Some(s(4)))],
-    );
+    g.loads
+        .push((s(0), s(1), site(&[("ROOT", d(5).as_str())], &[])));
+    g.var_lines
+        .insert(s(1), vec![("ROOT".into(), site(&[], &[]), Some(s(4)))]);
     cases.push(("superseded guess", g, 1));
 
     for (what, graph, expect) in &cases {
