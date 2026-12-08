@@ -1384,7 +1384,7 @@ pub fn extract_bash_source(source: &[u8], options: BashSource<'_>) -> Result<Val
         nested_assignments(child, true, source, &mut nested);
     }
     for name in &nested {
-        exported_bases.remove(name);
+        exported_bases.shift_remove(name);
     }
     let exported_blocked = exported_blocked
         .into_iter()
