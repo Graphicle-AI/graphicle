@@ -672,13 +672,25 @@ impl ExtractionCache {
         root: &Path,
         cache_root: Option<&Path>,
     ) -> Result<String> {
+        self.file_hash_with(path, root, cache_root, false)
+    }
+    /// [`Self::file_hash`]; `include_frontmatter` keeps a Markdown file's
+    /// YAML frontmatter in the hash, as the AST cache needs since it affects
+    /// page facts (Graphify 0.9.122, #5480).
+    pub fn file_hash_with(
+        &mut self,
+        path: &Path,
+        root: &Path,
+        cache_root: Option<&Path>,
+        include_frontmatter: bool,
+    ) -> Result<String> {
         let p = normalize(path);
         let root = normalize(root);
         if !local_file(&p, &crate::fsutil::share_home(&root)) {
             return Err(format!("file_hash requires a file, got: {}", ps(&p)).into());
         }
         self.ensure_index(&root, cache_root)?;
-        let probe = self.probe_hash(&p, &root, &HashMemo::default());
+        let probe = self.probe_hash(&p, &root, &HashMemo::default(), include_frontmatter);
         self.apply_hash(probe)
     }
     /// [`Self::file_hash`] for many files: the stats, reads and SHA-256 run on
@@ -692,12 +704,24 @@ impl ExtractionCache {
         cache_root: Option<&Path>,
         workers: usize,
     ) -> Vec<Result<String>> {
+        self.file_hashes_with(paths, root, cache_root, workers, false)
+    }
+    /// [`Self::file_hashes`] with [`Self::file_hash_with`]'s
+    /// `include_frontmatter`.
+    pub fn file_hashes_with(
+        &mut self,
+        paths: &[&Path],
+        root: &Path,
+        cache_root: Option<&Path>,
+        workers: usize,
+        include_frontmatter: bool,
+    ) -> Vec<Result<String>> {
         let mut out = Vec::with_capacity(paths.len());
         // One by one until a file has loaded the index, so the first
         // `ensure_index` sees exactly what sequential hashing would.
         let mut next = 0;
         while next < paths.len() && self.stat_index_root.is_none() {
-            out.push(self.file_hash(paths[next], root, cache_root));
+            out.push(self.file_hash_with(paths[next], root, cache_root, include_frontmatter));
             next += 1;
         }
         let root = normalize(root);
@@ -711,7 +735,7 @@ impl ExtractionCache {
                     format!("file_hash requires a file, got: {}", ps(&p)).into(),
                 );
             }
-            this.probe_hash(&p, &root, &memo)
+            this.probe_hash(&p, &root, &memo, include_frontmatter)
         });
         out.extend(probes.into_iter().map(|probe| self.apply_hash(probe)));
         out
@@ -719,7 +743,13 @@ impl ExtractionCache {
     /// The read-only part of [`Self::file_hash`] (after its file check and
     /// index load): the digest, plus the stat-index change it implies, which
     /// [`Self::apply_hash`] records.
-    pub fn probe_hash(&self, p: &Path, root: &Path, memo: &HashMemo) -> HashProbe {
+    pub fn probe_hash(
+        &self,
+        p: &Path,
+        root: &Path,
+        memo: &HashMemo,
+        include_frontmatter: bool,
+    ) -> HashProbe {
         let probe = || -> Result<HashProbe> {
             let resolved = memo.resolve_file(p)?;
             let abs_key = ps(&resolved);
@@ -744,13 +774,22 @@ impl ExtractionCache {
             };
             // The salt keeps the path's case: case sensitivity belongs to
             // the volume, not the platform (Graphify 0.9.101, #4925).
+            let markdown = p
+                .extension()
+                .is_some_and(|s| s.to_string_lossy().to_lowercase() == "md");
+            // The two Markdown modes keep separate stat-index slots.
+            let slot = if markdown && include_frontmatter {
+                format!("ast-md\0{salt}")
+            } else {
+                salt.clone()
+            };
             let st = Stat::read(p).ok();
             if let Some(st) = st
                 && let Some(entry) = self.stat_index.get(&abs_key)
                 && stat_fresh(entry, st, memo.granularity(self))
                 && let Some(hash) = entry
                     .get("hashes")
-                    .and_then(|v| v.get(&salt))
+                    .and_then(|v| v.get(&slot))
                     .and_then(Value::as_str)
             {
                 return Ok(HashProbe {
@@ -761,10 +800,7 @@ impl ExtractionCache {
             }
             let at = self.now();
             let raw = fs::read(p).map_err(|e| crate::io_compat::read_error(&e, p))?;
-            let content = if p
-                .extension()
-                .is_some_and(|s| s.to_string_lossy().to_lowercase() == "md")
-            {
+            let content = if markdown && !include_frontmatter {
                 body_content(&raw)
             } else {
                 raw
@@ -778,7 +814,7 @@ impl ExtractionCache {
                 result: Ok(digest),
                 update: st.map(|stat| StatUpdate {
                     key: abs_key,
-                    salt,
+                    salt: slot,
                     stat,
                     at,
                 }),
@@ -916,7 +952,12 @@ impl ExtractionCache {
         path: &Path,
         options: &CacheOptions,
     ) -> Result<Option<CacheEntryLocation>> {
-        let Ok(hash) = self.file_hash(path, &options.root, options.cache_root.as_deref()) else {
+        let Ok(hash) = self.file_hash_with(
+            path,
+            &options.root,
+            options.cache_root.as_deref(),
+            options.kind == "ast",
+        ) else {
             return Ok(None);
         };
         let hash = salted_key(&hash, options.salt.as_deref());
@@ -1079,7 +1120,12 @@ impl ExtractionCache {
             return Ok(());
         }
         let hash = salted_key(
-            &self.file_hash(path, &options.root, options.cache_root.as_deref())?,
+            &self.file_hash_with(
+                path,
+                &options.root,
+                options.cache_root.as_deref(),
+                options.kind == "ast",
+            )?,
             options.salt.as_deref(),
         );
         let fp = self.resolve_prompt(options.prompt.as_ref(), options.prompt_file.as_deref());
@@ -1144,7 +1190,7 @@ impl ExtractionCache {
                 Err(format!("file_hash requires a file, got: {}", ps(&p)).into()),
             );
         }
-        let mut probe = self.probe_hash(&p, &normalize(&options.root), memo);
+        let mut probe = self.probe_hash(&p, &normalize(&options.root), memo, options.kind == "ast");
         let hash = match std::mem::replace(&mut probe.result, Ok(String::new())) {
             Ok(hash) => {
                 probe.result = Ok(hash.clone());
@@ -1233,7 +1279,13 @@ impl ExtractionCache {
                 })
                 .collect();
         }
-        let hashes = self.file_hashes(paths, &options.root, options.cache_root.as_deref(), workers);
+        let hashes = self.file_hashes_with(
+            paths,
+            &options.root,
+            options.cache_root.as_deref(),
+            workers,
+            options.kind == "ast",
+        );
         let location = options.cache_root.as_deref().unwrap_or(&options.root);
         // `locate` resolves the entry directory after each successful hash;
         // it is the same directory every time, created (and stale versions
