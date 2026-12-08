@@ -370,7 +370,7 @@ pub fn configure(name: &str, o: &Options, remove: bool) -> Result<Vec<String>> {
                 messages.extend(plugin(name, p, remove)?);
             }
         }
-        "copilot" | "pi" | "kimi" => {}
+        "copilot" | "pi" | "kimi" | "minimax" => {}
         _ => return Err(format!("Unknown platform: {name}").into()),
     }
     messages.push(format!(
@@ -511,7 +511,7 @@ pub fn install(name: &str, o: &Options) -> Result<Vec<String>> {
         // Generic project-only skill installs match the upstream destinations.
         if !(claude_project
             || o.project
-                && ["copilot", "pi", "kimi", "agents", "kilo", "codebuddy"].contains(&name))
+                && ["copilot", "pi", "kimi", "minimax", "agents", "kilo", "codebuddy"].contains(&name))
         {
             messages.extend(configure(name, &actual, false)?);
         }
@@ -585,7 +585,7 @@ pub fn uninstall(name: &str, o: &Options) -> Result<Vec<String>> {
             let _ = fs::remove_dir(parent);
         }
     }
-    if !(o.project && ["copilot", "pi", "kimi", "agents"].contains(&name)) {
+    if !(o.project && ["copilot", "pi", "kimi", "minimax", "agents"].contains(&name)) {
         messages.extend(configure(name, o, true)?);
     }
     Ok(messages)
