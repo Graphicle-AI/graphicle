@@ -107,25 +107,35 @@ fn retargeted_barrel_matches_full_build() {
 
 #[test]
 fn module_that_first_becomes_a_barrel_matches_full_build() {
-    for command in ["update", "extract"] {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
-        let incremental = base.join("incremental");
-        write_tree(&incremental, "x");
-        fs::write(
-            incremental.join("lib/index.ts"),
-            "export function x() { return 1; }\n",
-        )
-        .unwrap();
-        run(&incremental, command);
-        fs::write(incremental.join("lib/index.ts"), "export * from './z';\n").unwrap();
-        run(&incremental, command);
-        let full = base.join("full");
-        write_tree(&full, "z");
-        run(&full, command);
-        let (got, want) = (edges(&incremental), edges(&full));
-        assert!(calls_z(&want), "{command}: {want:?}");
-        assert_eq!(got, want, "{command}");
+    // Comments between the re-export's tokens must not hide it (Graphify
+    // 0.9.126, 572907f8).
+    for reexport in [
+        "export * from './z';",
+        "export /* barrel */ * from './z';",
+        "export // barrel\n* from './z';",
+        "export { x } /* from z */ from './z';",
+    ] {
+        for command in ["update", "extract"] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let incremental = base.join("incremental");
+            write_tree(&incremental, "x");
+            fs::write(
+                incremental.join("lib/index.ts"),
+                "export function x() { return 1; }\n",
+            )
+            .unwrap();
+            run(&incremental, command);
+            fs::write(incremental.join("lib/index.ts"), format!("{reexport}\n")).unwrap();
+            run(&incremental, command);
+            let full = base.join("full");
+            write_tree(&full, "z");
+            fs::write(full.join("lib/index.ts"), format!("{reexport}\n")).unwrap();
+            run(&full, command);
+            let (got, want) = (edges(&incremental), edges(&full));
+            assert!(calls_z(&want), "{command} {reexport:?}: {want:?}");
+            assert_eq!(got, want, "{command} {reexport:?}");
+        }
     }
 }
 

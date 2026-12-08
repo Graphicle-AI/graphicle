@@ -325,7 +325,11 @@ pub fn added_import_partners(
 /// as ns from`, `export { a, b as c } from`, `export type { T } from`. A match
 /// inside a comment only widens the re-extraction.
 static JS_REEXPORT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r#"\bexport\s+(?:type\s+)?(?:\*(?:\s*as\s+[\w$]+)?|\{[^}]*\})\s*from\s*['"]"#)
+    // Whitespace or comments between the tokens (Graphify 0.9.126, 572907f8).
+    let gap = r"(?:\s|/\*[\s\S]*?\*/|//[^\n]*)*";
+    regex::Regex::new(&format!(
+        r#"\bexport{gap}(?:type\b{gap})?(?:\*{gap}(?:as\b{gap}[\w$]+{gap})?|\{{[^}}]*\}}{gap})from{gap}['"]"#
+    ))
         .unwrap()
 });
 fn is_js_source(source: &str) -> bool {
