@@ -1611,7 +1611,7 @@ impl<'a, 't> Engine<'a, 't> {
                         .child_by_field_name("function")
                         .or_else(|| n.child_by_field_name("constructor"))
                         .filter(|f| f.kind_name() == "identifier");
-                    let ts_indexed = !(!call.member && ts_destructured_scope.is_some())
+                    let ts_indexed = ts_destructured_scope.is_none()
                         && self.is("typescript")
                         && !call.member
                         && ts_func.is_some()

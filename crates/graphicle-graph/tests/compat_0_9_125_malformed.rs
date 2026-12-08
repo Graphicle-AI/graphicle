@@ -538,7 +538,7 @@ fn cluster_handles_null_bool_string_negative_and_non_finite_weights() {
     let g = Graph::from_node_link(
         &json!({
             "directed": false, "multigraph": false, "graph": {},
-            "nodes": ["a", "b", "c", "d", "e", "f", "g", "h"].iter().map(|n| json!({"id": n, "label": n})).collect::<Vec<_>>(),
+            "nodes": (["a", "b", "c", "d", "e", "f", "g", "h"].iter().map(|n| json!({"id": n, "label": n})).collect::<Vec<_>>()),
             "links": [
                 {"source": "a", "target": "b", "weight": null, "confidence": "EXTRACTED"},
                 {"source": "b", "target": "c", "weight": "nan_str", "confidence": "AMBIGUOUS"},
@@ -607,7 +607,7 @@ fn cluster_string_weight_survives_louvain_fallback() {
     let g = Graph::from_node_link(
         &json!({
             "directed": false, "multigraph": false, "graph": {},
-            "nodes": "abcdef".chars().map(|n| json!({"id": n.to_string(), "label": n.to_string()})).collect::<Vec<_>>(),
+            "nodes": ("abcdef".chars().map(|n| json!({"id": n.to_string(), "label": n.to_string()})).collect::<Vec<_>>()),
             "links": [
                 {"source": "a", "target": "b", "weight": "2.5", "confidence": "EXTRACTED"},
                 {"source": "b", "target": "c", "weight": 3.0, "confidence": "EXTRACTED"},
