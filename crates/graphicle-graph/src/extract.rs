@@ -132,6 +132,13 @@ pub fn get_extractor_with(path: &Path, sniff_headers: bool) -> Option<String> {
     if crate::mcp_ingest::is_mcp_config_path(path) {
         return Some("mcp_config".into());
     }
+    // Shopify theme templates, section groups and settings files (inside a
+    // theme root) place sections; routed before generic `.json` so a
+    // `$schema` key does not send them to the config walker (Graphify
+    // 0.9.122, 87ee523d).
+    if extractors::shopify_theme_json::is_shopify_theme_json_path(path) {
+        return Some("shopify_theme_json".into());
+    }
     if crate::manifest_ingest::is_package_manifest_path(path) {
         return Some("package_manifest".into());
     }
@@ -266,6 +273,7 @@ pub fn extract_file(path: &Path, root: Option<&Path>) -> Value {
         "mcp_config" => Ok(crate::mcp_ingest::extract_mcp_config(path)),
         "package_manifest" => crate::manifest_ingest::extract_package_manifest(path),
         "robot" => Ok(extractors::robot::extract_robot(path)),
+        "css" => Ok(extractors::css::extract_css(path)),
         "yaml" => Ok(extractors::yaml_config::extract_yaml(path)),
         "rst" => extractors::rst::extract_rst(path),
         "lazarus_package" | "slnx" | "csproj" | "xaml" => {

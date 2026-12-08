@@ -43,6 +43,11 @@ pub struct AffectedHit {
     pub via_file: Option<String>,
     #[serde(default)]
     pub via_location: Option<String>,
+    /// Every line of the traversed edge in `via_file` (`source_location`
+    /// plus `also_seen`; Graphify 0.9.122). Display only: not part of the
+    /// serialized hit, so the protocol's hit shape is unchanged.
+    #[serde(default, skip_serializing)]
+    pub via_lines: Vec<u64>,
 }
 fn truthy(value: &Value) -> bool {
     match value {
@@ -484,6 +489,7 @@ pub fn affected_nodes(
                 via_relation: relation,
                 via_file: nonempty(&edge.attributes, "source_file"),
                 via_location: nonempty(&edge.attributes, "source_location"),
+                via_lines: crate::build::edge_lines(&edge.attributes),
             });
             if !queued {
                 queue.push_back((source, current_depth + 1));
@@ -530,6 +536,17 @@ pub fn format_affected(
             .ok_or("Affected node no longer exists")?;
         let data = &graph.nodes[index].attributes;
         let location = if let Some(location) = hit.via_location {
+            // An edge folded from several sites lists them all (Graphify
+            // 0.9.122).
+            let location = if hit.via_lines.len() > 1 {
+                hit.via_lines
+                    .iter()
+                    .map(|n| format!("L{n}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            } else {
+                location
+            };
             format!(
                 "{}:{location}",
                 hit.via_file

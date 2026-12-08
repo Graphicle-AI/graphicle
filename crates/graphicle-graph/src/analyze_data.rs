@@ -103,7 +103,8 @@ pub const JSON_NOISE_LABELS: &[&str] = &[
     "version",
 ];
 // graphify/detect.py sha256:b2274185dee20f13162afc617b0779808ebabdb40b45bab8d439de3f248108fa
-// plus the Graphify 0.9.66 additions (.vb, COBOL, Solidity, Erlang) — additive.
+// plus the Graphify 0.9.66 additions (.vb, COBOL, Solidity, Erlang) and the
+// 0.9.122 Shopify theme sources (.liquid, .css) — additive.
 pub const CODE_EXTENSIONS: &[&str] = &[
     ".F",
     ".F03",
@@ -124,6 +125,7 @@ pub const CODE_EXTENSIONS: &[&str] = &[
     ".cpp",
     ".cpy",
     ".cs",
+    ".css",
     ".cshtml",
     ".csproj",
     ".cts",
@@ -171,6 +173,7 @@ pub const CODE_EXTENSIONS: &[&str] = &[
     ".lpk",
     ".lpr",
     ".lsp",
+    ".liquid",
     ".lua",
     ".luau",
     ".m",

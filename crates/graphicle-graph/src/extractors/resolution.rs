@@ -290,7 +290,11 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
         let target_file = e
             .as_object_mut()
             .and_then(|o| o.shift_remove("target_file"));
-        let target_key = if ["imports", "imports_from", "re_exports"].contains(&s(e, "relation")) {
+        // A Liquid file's `references` to an asset carry the hint too
+        // (Graphify 0.9.122, 87ee523d).
+        let target_key = if ["imports", "imports_from", "re_exports", "references"]
+            .contains(&s(e, "relation"))
+        {
             target_file
                 .as_ref()
                 .and_then(Value::as_str)

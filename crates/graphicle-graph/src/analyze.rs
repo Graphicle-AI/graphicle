@@ -111,6 +111,7 @@ pub fn cross_language(a: &str, b: &str) -> bool {
             // Graphify 0.9.66 language families (additive; only reachable for
             // files with these extensions).
             ".cbl" | ".cob" | ".cobol" | ".cpy" => Some("cobol"),
+            ".liquid" => Some("liquid"),
             ".sol" => Some("solidity"),
             ".erl" | ".hrl" | ".escript" => Some("erlang"),
             _ => None,

@@ -106,6 +106,8 @@
     ".xaml",
     ".zig",
     ".vb",
+    ".liquid",
+    ".css",
     ".cbl",
     ".cob",
     ".cobol",

@@ -316,8 +316,15 @@ fn query_loaded(
                 }
             };
             let get = |k| search::text(search::field(&g, i, k));
+            // A node's `warning` (an unresolved Liquid metafield, Graphify
+            // 0.9.122) shows between its type and its community.
+            let warning = if crate::build::truthy(search::field(&g, i, "warning")) {
+                format!("\n  warning: {}", get("warning"))
+            } else {
+                String::new()
+            };
             out.line(format!(
-                "Node: {}\n  ID:        {}\n{}\n  Type:      {}\n  Community: {}",
+                "Node: {}\n  ID:        {}\n{}\n  Type:      {}{warning}\n  Community: {}",
                 search::label(&g, i),
                 search::id(&g, i),
                 format!(
@@ -388,7 +395,13 @@ fn query_loaded(
                 };
                 for (forward, nb, e) in &connections[..shown] {
                     let text = |k| e.get(k).map(search::text).unwrap_or_default();
-                    let loc = text("source_location");
+                    // Every line of a folded edge (Graphify 0.9.122).
+                    let lines = build::edge_lines(e);
+                    let loc = if lines.len() > 1 {
+                        lines.iter().map(|n| format!("L{n}")).collect::<Vec<_>>().join(",")
+                    } else {
+                        text("source_location")
+                    };
                     let at = if loc.is_empty() {
                         String::new()
                     } else {

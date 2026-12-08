@@ -810,6 +810,7 @@ fn family(extension: &str) -> Option<&'static str> {
         ".phtml" | ".php3" | ".php4" | ".php5" | ".php7" | ".phps" => "php",
         ".luau" => "lua",
         ".cbl" | ".cob" | ".cobol" | ".cpy" => "cobol",
+        ".liquid" => "liquid",
         ".r" => "r",
         ".sol" => "solidity",
         ".erl" | ".hrl" | ".escript" => "erlang",
@@ -1020,6 +1021,31 @@ pub fn edge_evidence(d: &dyn crate::record::Properties) -> Vec<&dyn crate::recor
         );
     }
     out
+}
+/// `edge_lines` (Graphify 0.9.122, 87ee523d): every line of an edge's own
+/// file where it was seen, ascending: `source_location` plus `also_seen`
+/// entries of the same file.
+pub fn edge_lines(d: &dyn crate::record::Properties) -> Vec<u64> {
+    let own = d.get("source_file").and_then(Value::as_str).unwrap_or("");
+    let mut lines = BTreeSet::new();
+    for (i, ev) in edge_evidence(d).into_iter().enumerate() {
+        let file = ev.get("source_file").and_then(Value::as_str);
+        if i > 0 && file.is_some_and(|f| !f.is_empty() && f != own) {
+            continue;
+        }
+        let location = ev
+            .get("source_location")
+            .map(python_compat::string)
+            .unwrap_or_default();
+        if let Some(digits) = location.strip_prefix('L')
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(n) = digits.parse()
+        {
+            lines.insert(n);
+        }
+    }
+    lines.into_iter().collect()
 }
 /// `_fold_also_seen`: record `loser`'s provenance on `winner` when the two
 /// collapse (#4881). Entries that repeat the winner's own provenance, or each
@@ -1867,7 +1893,10 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
                 {
                     continue;
                 }
-            } else if fa.is_some() && fb.is_some() && fa != fb {
+            } else if fa.is_some() && fb.is_some() && fa != fb && fa != Some("liquid") {
+                // A `.liquid` file legitimately references assets of other
+                // languages (`assets/x.js`); the Liquid extractor only emits
+                // file-verified edges (Graphify 0.9.122, 87ee523d).
                 continue;
             }
         }
