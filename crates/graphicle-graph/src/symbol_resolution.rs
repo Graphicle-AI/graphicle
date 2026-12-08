@@ -9,7 +9,7 @@ use rustpython_parser::{Parse, ast};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
 };
 use unicode_normalization::UnicodeNormalization;
@@ -581,6 +581,81 @@ fn add_bash_folder(set: &mut HashSet<Option<PathBuf>>, value: Option<PathBuf>) -
 }
 /// The folders each script may receive for each variable (None: blocked).
 type BashIncoming = HashMap<String, HashMap<String, HashSet<Option<PathBuf>>>>;
+/// The lines loading each script: target id -> (loader id, the loader's
+/// state at that line).
+type BashActive<'a> = BTreeMap<String, Vec<(String, &'a BashSite)>>;
+/// How [`propagate_bash_var_sources_with`] computes [`BashIncoming`] from
+/// the active lines, the variables named and the folder a base text names.
+type BashIncomingFn = for<'a, 'b> fn(
+    &'b BashActive<'a>,
+    &'b BTreeSet<String>,
+    &'b mut dyn FnMut(&str) -> Option<PathBuf>,
+) -> BashIncoming;
+/// The folders each script may receive for each variable. Each variable's
+/// folders flow from the lines that give or block it, then from loader to
+/// target through lines that do neither, as a work list over an index of
+/// the lines each script holds. A set stops at two folders: one more
+/// cannot make it one again. A script no line reaches has no set.
+fn bash_incoming(
+    active: &BashActive<'_>,
+    needed: &BTreeSet<String>,
+    identity: &mut dyn FnMut(&str) -> Option<PathBuf>,
+) -> BashIncoming {
+    let mut onward: HashMap<&str, Vec<(&str, &BashSite)>> = HashMap::new();
+    for (target, loaders) in active {
+        for (loader, site) in loaders {
+            onward
+                .entry(loader.as_str())
+                .or_default()
+                .push((target.as_str(), *site));
+        }
+    }
+    let mut incoming: BashIncoming = HashMap::new();
+    for var in needed {
+        let mut sets: HashMap<&str, HashSet<Option<PathBuf>>> = HashMap::new();
+        let mut queue: VecDeque<&str> = VecDeque::new();
+        for (target, loaders) in active {
+            for (_, (bases, blocked)) in loaders {
+                let value = if let Some(base) = bases.get(var) {
+                    identity(base.as_str())
+                } else if bash_blocks(blocked, var) {
+                    None
+                } else {
+                    continue;
+                };
+                if add_bash_folder(sets.entry(target.as_str()).or_default(), value) {
+                    queue.push_back(target.as_str());
+                }
+            }
+        }
+        while let Some(loader) = queue.pop_front() {
+            let Some(lines) = onward.get(loader) else {
+                continue;
+            };
+            let from = sets.get(loader).cloned().unwrap_or_default();
+            for (target, (bases, blocked)) in lines {
+                if bases.contains_key(var) || bash_blocks(blocked, var) {
+                    continue;
+                }
+                let set = sets.entry(*target).or_default();
+                let mut grew = false;
+                for value in &from {
+                    grew |= add_bash_folder(set, value.clone());
+                }
+                if grew {
+                    queue.push_back(*target);
+                }
+            }
+        }
+        for (target, set) in sets {
+            incoming
+                .entry(target.to_string())
+                .or_default()
+                .insert(var.clone(), set);
+        }
+    }
+    incoming
+}
 /// A file sourcing another: (source id, target id, the `bash_sources`
 /// entry, the source file's path, whether it is a script-dir guess a
 /// `bash_var_sources` entry also names).
@@ -603,6 +678,31 @@ fn propagate_bash_var_sources(
     BTreeMap<(String, usize), String>,
     HashSet<(String, String, String)>,
 ) {
+    propagate_bash_var_sources_with(
+        var_sources,
+        concrete,
+        fallback_for_entry,
+        safe_roots,
+        resolved_root,
+        ids,
+        bash_incoming,
+    )
+}
+/// [`propagate_bash_var_sources`] with the way [`BashIncoming`] is
+/// computed given (tests compare it with the earlier fixed-point sweep).
+#[allow(clippy::type_complexity)]
+fn propagate_bash_var_sources_with(
+    var_sources: &BTreeMap<String, Vec<&Value>>,
+    concrete: &[(String, String, String, BashSite)],
+    fallback_for_entry: &BTreeMap<(String, usize), String>,
+    safe_roots: &[PathBuf],
+    resolved_root: &Path,
+    ids: &HashMap<PathBuf, String>,
+    incoming_for: BashIncomingFn,
+) -> (
+    BTreeMap<(String, usize), String>,
+    HashSet<(String, String, String)>,
+) {
     let var_states: HashMap<(String, usize), BashSite> = var_sources
         .iter()
         .flat_map(|(source, items)| {
@@ -612,7 +712,7 @@ fn propagate_bash_var_sources(
                 .map(move |(i, vs)| ((source.clone(), i), bash_site_state(vs)))
         })
         .collect();
-    let needed: std::collections::BTreeSet<String> = var_sources
+    let needed: BTreeSet<String> = var_sources
         .values()
         .flatten()
         .filter_map(|vs| vs["var_name"].as_str().filter(|s| !s.is_empty()))
@@ -624,7 +724,7 @@ fn propagate_bash_var_sources(
     if !needed.is_empty() && any_bases {
         let mut identities: HashMap<String, Option<PathBuf>> = HashMap::new();
         for _ in 0..ids.len().max(1) + 2 {
-            let mut active: BTreeMap<String, Vec<(String, &BashSite)>> = BTreeMap::new();
+            let mut active: BashActive<'_> = BTreeMap::new();
             for (source, target, _, site) in concrete {
                 if source != target {
                     active
@@ -649,68 +749,13 @@ fn propagate_bash_var_sources(
                         .push((key.0.clone(), &var_states[key]));
                 }
             }
-            // Each variable's folders flow from the lines that give or block
-            // it, then from loader to target through lines that do neither,
-            // as a work list over an index of the lines each script holds.
-            // A set stops at two folders: one more cannot make it one again.
-            let mut onward: HashMap<&str, Vec<(&str, &BashSite)>> = HashMap::new();
-            for (target, loaders) in &active {
-                for (loader, site) in loaders {
-                    onward
-                        .entry(loader.as_str())
-                        .or_default()
-                        .push((target.as_str(), *site));
-                }
-            }
-            let mut incoming: BashIncoming = HashMap::new();
-            for var in &needed {
-                let mut sets: HashMap<&str, HashSet<Option<PathBuf>>> = HashMap::new();
-                let mut queue: VecDeque<&str> = VecDeque::new();
-                for (target, loaders) in &active {
-                    for (_, (bases, blocked)) in loaders {
-                        let value = if let Some(base) = bases.get(var) {
-                            identities
-                                .entry(base.clone())
-                                .or_insert_with(|| {
-                                    bash_base_identity(base, safe_roots, resolved_root)
-                                })
-                                .clone()
-                        } else if bash_blocks(blocked, var) {
-                            None
-                        } else {
-                            continue;
-                        };
-                        if add_bash_folder(sets.entry(target.as_str()).or_default(), value) {
-                            queue.push_back(target.as_str());
-                        }
-                    }
-                }
-                while let Some(loader) = queue.pop_front() {
-                    let Some(lines) = onward.get(loader) else {
-                        continue;
-                    };
-                    let from = sets.get(loader).cloned().unwrap_or_default();
-                    for (target, (bases, blocked)) in lines {
-                        if bases.contains_key(var) || bash_blocks(blocked, var) {
-                            continue;
-                        }
-                        let set = sets.entry(*target).or_default();
-                        let mut grew = false;
-                        for value in &from {
-                            grew |= add_bash_folder(set, value.clone());
-                        }
-                        if grew {
-                            queue.push_back(*target);
-                        }
-                    }
-                }
-                for (target, set) in sets {
-                    incoming
-                        .entry(target.to_string())
-                        .or_default()
-                        .insert(var.clone(), set);
-                }
-            }
+            let mut identity = |base: &str| {
+                identities
+                    .entry(base.to_string())
+                    .or_insert_with(|| bash_base_identity(base, safe_roots, resolved_root))
+                    .clone()
+            };
+            let incoming = incoming_for(&active, &needed, &mut identity);
             let mut next: BTreeMap<(String, usize), String> = BTreeMap::new();
             for (source, items) in var_sources {
                 for (i, vs) in items.iter().enumerate() {
@@ -1318,3 +1363,5 @@ pub fn dispatch(request: &Value) -> Result<Value> {
         _ => Err("Unknown symbols operation".into()),
     }
 }
+#[cfg(test)]
+mod bash_propagation_tests;
