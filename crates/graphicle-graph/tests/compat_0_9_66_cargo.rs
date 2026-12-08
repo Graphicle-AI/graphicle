@@ -300,15 +300,16 @@ fn inherited_workspace_dependencies_resolve_from_the_manifest_dir() {
     let result = introspect_cargo(dir.path()).unwrap();
     assert_eq!(
         node_ids(&result),
-        BTreeSet::from(
-            ["crate:app", "crate:core", "crate:internal-storage"].map(String::from)
-        )
+        BTreeSet::from(["crate:app", "crate:core", "crate:internal-storage"].map(String::from))
     );
     assert_eq!(
         edge_pairs(&result).into_iter().collect::<BTreeSet<_>>(),
         BTreeSet::from([
             ("crate:app".to_string(), "crate:core".to_string()),
-            ("crate:app".to_string(), "crate:internal-storage".to_string()),
+            (
+                "crate:app".to_string(),
+                "crate:internal-storage".to_string()
+            ),
         ])
     );
     for edge in result["edges"].as_array().unwrap() {

@@ -3,10 +3,10 @@
 //! Null or empty `file_type` and `relation` attributes in the graph DB
 //! exporters (Graphify 0.9.121, adca4a87). Upstream records Cypher through
 //! fake SDK clients; here the statement plans each push sends are checked.
+use graphicle::cluster::Communities;
 use graphicle::exporters::graphdb::{
     Statement, distinct_node_labels, falkordb_query_plan, query_plan,
 };
-use graphicle::cluster::Communities;
 use graphicle::graph::Graph;
 use serde_json::{Map, Value, json};
 
@@ -20,22 +20,39 @@ fn none() -> Communities {
 
 fn null_attr_graph() -> Graph {
     let mut g = Graph::new(false, false);
-    g.add_node(json!("n1"), attrs(json!({"label": null, "file_type": null})))
-        .unwrap();
-    g.add_node(json!("n2"), attrs(json!({"label": "ok", "file_type": "code"})))
-        .unwrap();
-    g.add_edge(json!("n1"), json!("n2"), None, attrs(json!({"relation": null})))
-        .unwrap();
+    g.add_node(
+        json!("n1"),
+        attrs(json!({"label": null, "file_type": null})),
+    )
+    .unwrap();
+    g.add_node(
+        json!("n2"),
+        attrs(json!({"label": "ok", "file_type": "code"})),
+    )
+    .unwrap();
+    g.add_edge(
+        json!("n1"),
+        json!("n2"),
+        None,
+        attrs(json!({"relation": null})),
+    )
+    .unwrap();
     g
 }
 
 #[test]
 fn distinct_node_labels_handles_none_file_type() {
     let mut g = Graph::new(false, false);
-    g.add_node(json!("n1"), attrs(json!({"label": null, "file_type": null})))
-        .unwrap();
-    g.add_node(json!("n2"), attrs(json!({"label": "foo", "file_type": "code"})))
-        .unwrap();
+    g.add_node(
+        json!("n1"),
+        attrs(json!({"label": null, "file_type": null})),
+    )
+    .unwrap();
+    g.add_node(
+        json!("n2"),
+        attrs(json!({"label": "foo", "file_type": "code"})),
+    )
+    .unwrap();
     assert_eq!(distinct_node_labels(&g).unwrap(), ["Code", "Entity"]);
 }
 
@@ -54,11 +71,15 @@ fn check(plan: &[Statement], index: &str) {
         .unwrap();
     assert_eq!(n1.params["props"], json!({"id": "n1"}));
     assert_eq!(
-        plan.iter().filter(|s| s.query.contains("MERGE (n:")).count(),
+        plan.iter()
+            .filter(|s| s.query.contains("MERGE (n:"))
+            .count(),
         2
     );
     assert_eq!(
-        plan.iter().filter(|s| s.query.contains("MERGE (a)")).count(),
+        plan.iter()
+            .filter(|s| s.query.contains("MERGE (a)"))
+            .count(),
         1
     );
 }

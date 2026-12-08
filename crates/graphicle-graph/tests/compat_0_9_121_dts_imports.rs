@@ -43,7 +43,10 @@ fn importer_edges<'v>(result: &'v Value, source_file: &str) -> Vec<&'v Value> {
 }
 
 fn file_node(result: &Value, source_file: &str) -> String {
-    let name = Path::new(source_file).file_name().unwrap().to_string_lossy();
+    let name = Path::new(source_file)
+        .file_name()
+        .unwrap()
+        .to_string_lossy();
     result["nodes"]
         .as_array()
         .unwrap()
@@ -88,7 +91,7 @@ fn issue_alias_and_relative_imports_reach_affected_cli() {
             .iter()
             .map(|e| e["target"].as_str().unwrap().to_string())
             .collect::<Vec<_>>();
-        assert_eq!(targets, [target.clone()], "{source}");
+        assert_eq!(targets, std::slice::from_ref(&target), "{source}");
     }
     let r = cli(&["extract", root.to_str().unwrap(), "--code-only", "--no-cluster"]);
     assert_eq!(r.exit_code, 0, "{}{}", r.stdout, r.stderr);
@@ -112,7 +115,11 @@ fn existing_implementation_keeps_precedence() {
         let (_dir, root) = tmp();
         let implementation = write(&root.join(format!("api{ext}")), "");
         write(&root.join("api.d.ts"), "");
-        assert_eq!(resolve_js_import_path(&root.join("api")), implementation, "{ext}");
+        assert_eq!(
+            resolve_js_import_path(&root.join("api")),
+            implementation,
+            "{ext}"
+        );
     }
 }
 
@@ -164,7 +171,10 @@ fn explicit_js_specifier_does_not_resolve_to_declaration() {
     let importer = write(&root.join("src/entry.ts"), "import './api.js';\n");
     let declaration = write(&root.join("src/api.d.ts"), "");
     let result = run(&[importer, declaration], &root);
-    assert_eq!(importer_edges(&result, "src/entry.ts")[0]["target"], "ref_api_js");
+    assert_eq!(
+        importer_edges(&result, "src/entry.ts")[0]["target"],
+        "ref_api_js"
+    );
 }
 
 #[test]

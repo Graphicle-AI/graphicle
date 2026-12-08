@@ -116,10 +116,15 @@ fn qualified_static_member_receiver_resolves() {
         ]);
         let run = node(&r, ".Run()", NET);
         let play = node(&r, ".Play()", AUDIO_NS);
-        let edge = calls.get(&key(&run, &play)).unwrap_or_else(|| panic!("{body}"));
+        let edge = calls
+            .get(&key(&run, &play))
+            .unwrap_or_else(|| panic!("{body}"));
         // Typed through the declared type of the static member, like #5376.
         assert_eq!(edge["confidence"], "INFERRED", "{body}");
-        assert!(!calls.contains_key(&key(&run, &node(&r, ".Play()", LEGACY_NS))), "{body}");
+        assert!(
+            !calls.contains_key(&key(&run, &node(&r, ".Play()", LEGACY_NS))),
+            "{body}"
+        );
     }
 }
 
@@ -133,7 +138,9 @@ fn qualified_type_static_call_resolves() {
         ]);
         let run = node(&r, ".Run()", NET);
         let reset = node(&r, ".Reset()", AUDIO_NS);
-        let edge = calls.get(&key(&run, &reset)).unwrap_or_else(|| panic!("{body}"));
+        let edge = calls
+            .get(&key(&run, &reset))
+            .unwrap_or_else(|| panic!("{body}"));
         // The type is named in source, like `Mixer.Reset()`.
         assert_eq!(edge["confidence"], "EXTRACTED", "{body}");
         assert!(!calls.contains_key(&key(&run, &node(&r, ".Reset()", LEGACY_NS))));
@@ -177,7 +184,10 @@ fn alias_qualified_receiver_resolves() {
     ]);
     assert_eq!(
         run_targets(&calls, &r, NET),
-        BTreeSet::from([node(&r, ".Reset()", AUDIO_NS), node(&r, ".Play()", AUDIO_NS)])
+        BTreeSet::from([
+            node(&r, ".Reset()", AUDIO_NS),
+            node(&r, ".Play()", AUDIO_NS)
+        ])
     );
 }
 
@@ -193,7 +203,10 @@ fn same_short_name_binds_the_namespace_written() {
     ]);
     assert_eq!(
         run_targets(&calls, &r, NET),
-        BTreeSet::from([node(&r, ".Reset()", LEGACY_NS), node(&r, ".Play()", LEGACY_NS)])
+        BTreeSet::from([
+            node(&r, ".Reset()", LEGACY_NS),
+            node(&r, ".Play()", LEGACY_NS)
+        ])
     );
 }
 
@@ -205,7 +218,10 @@ fn same_short_name_in_one_file_binds_the_namespace_written() {
     let (calls, r) = run(&[("All.cs", &all)]);
     assert_eq!(
         run_targets(&calls, &r, NET),
-        BTreeSet::from([node(&r, ".Reset()", AUDIO_NS), node(&r, ".Play()", LEGACY_NS)])
+        BTreeSet::from([
+            node(&r, ".Reset()", AUDIO_NS),
+            node(&r, ".Play()", LEGACY_NS)
+        ])
     );
 }
 
@@ -219,7 +235,10 @@ fn file_scoped_namespace_caller_resolves() {
     ]);
     assert_eq!(
         run_targets(&calls, &r, NET),
-        BTreeSet::from([node(&r, ".Reset()", AUDIO_NS), node(&r, ".Play()", AUDIO_NS)])
+        BTreeSet::from([
+            node(&r, ".Reset()", AUDIO_NS),
+            node(&r, ".Play()", AUDIO_NS)
+        ])
     );
 }
 
@@ -302,7 +321,10 @@ fn path_that_is_both_a_nested_type_and_a_static_member_gives_no_edge() {
     let audio = "namespace Acme.Systems.Audio\n{\n    public class MixerBase { public class Instance { public static bool Play() { return true; } } }\n    public class Mixer : MixerBase\n    {\n        public static new Mixer Instance { get; private set; }\n        public bool Play() { return true; }\n    }\n}\n";
     let (calls, r) = run(&[
         ("Audio.cs", audio),
-        ("Caller.cs", &simple("Acme.Systems.Audio.Mixer.Instance.Play();")),
+        (
+            "Caller.cs",
+            &simple("Acme.Systems.Audio.Mixer.Instance.Play();"),
+        ),
     ]);
     assert!(run_targets(&calls, &r, NET).is_empty());
 }
@@ -364,10 +386,19 @@ fn value_named_like_the_head_shadows_the_namespace() {
     let widget = "namespace Acme.Systems.Net\n{\n    public class Widget { }\n}\n";
     for (members, body) in [
         ("private Widget Audio;", "Audio.Mixer.Instance.Play();"),
-        ("public Widget Audio { get; set; }", "Audio.Mixer.Instance.Play();"),
-        ("private Widget Audio;", "var m = Audio.Mixer.Instance; m.Play();"),
+        (
+            "public Widget Audio { get; set; }",
+            "Audio.Mixer.Instance.Play();",
+        ),
+        (
+            "private Widget Audio;",
+            "var m = Audio.Mixer.Instance; m.Play();",
+        ),
         ("private Widget Audio;", "Audio.Mixer.Reset();"),
-        ("private Widget Acme;", "Acme.Systems.Audio.Mixer.Instance.Play();"),
+        (
+            "private Widget Acme;",
+            "Acme.Systems.Audio.Mixer.Instance.Play();",
+        ),
         ("private Widget Acme;", "Acme.Systems.Audio.Mixer.Reset();"),
         ("", "var Audio = Make(); Audio.Mixer.Instance.Play();"),
         (
@@ -468,7 +499,13 @@ fn short_name_nested_type_static_call_resolves() {
         ("Legacy.cs", &mixer(LEGACY_NS)),
         (
             "Caller.cs",
-            &caller("Mixer.Bus.Mute();", NET, "using Acme.Systems.Audio;\n", "", ""),
+            &caller(
+                "Mixer.Bus.Mute();",
+                NET,
+                "using Acme.Systems.Audio;\n",
+                "",
+                "",
+            ),
         ),
     ]);
     let run = node(&r, ".Run()", NET);

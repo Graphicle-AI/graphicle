@@ -14,7 +14,8 @@ fn attrs(value: Value) -> Map<String, Value> {
 #[test]
 fn graph_diff_handles_mixed_int_and_str_node_ids() {
     let mut old = Graph::new(false, false);
-    old.add_node(json!(1), attrs(json!({"label": "One"}))).unwrap();
+    old.add_node(json!(1), attrs(json!({"label": "One"})))
+        .unwrap();
     old.add_node(json!("1"), attrs(json!({"label": "StrOne"})))
         .unwrap();
     old.add_node(json!("target"), attrs(json!({"label": "Target"})))
@@ -44,8 +45,10 @@ fn graph_diff_handles_mixed_int_and_str_node_ids() {
 #[test]
 fn graph_diff_preserves_multigraph_parallel_edges_same_relation() {
     let mut old = Graph::new(false, true);
-    old.add_node(json!("a"), attrs(json!({"label": "A"}))).unwrap();
-    old.add_node(json!("b"), attrs(json!({"label": "B"}))).unwrap();
+    old.add_node(json!("a"), attrs(json!({"label": "A"})))
+        .unwrap();
+    old.add_node(json!("b"), attrs(json!({"label": "B"})))
+        .unwrap();
     let mut new = old.clone();
     for confidence in ["EXTRACTED", "INFERRED"] {
         new.add_edge(

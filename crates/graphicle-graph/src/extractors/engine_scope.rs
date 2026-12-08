@@ -1431,7 +1431,10 @@ pub fn csharp_deferred_member(access: Node<'_>, source: &[u8]) -> Option<CsharpB
         .filter(|n| n.kind_name() == "identifier")?;
     let path = csharp_identifier_path(access.child_by_field_name("expression"), source)
         .filter(|p| !p.is_empty())?;
-    Some(CsharpBinding::Member(path.join("."), read_text(name, source)))
+    Some(CsharpBinding::Member(
+        path.join("."),
+        read_text(name, source),
+    ))
 }
 /// `_csharp_receiver_is_declared` (Graphify 0.9.115): whether `name` is a
 /// local, parameter, field or property at `call_byte`, typed or not.
@@ -3132,12 +3135,9 @@ fn ts_namespace_scope<'t>(
         .parent()
         .filter(|n| matches!(n.kind_name(), "internal_module" | "module"))?;
     let name = namespace.child_by_field_name("name").or_else(|| {
-        named(namespace).into_iter().find(|c| {
-            matches!(
-                c.kind_name(),
-                "identifier" | "nested_identifier" | "string"
-            )
-        })
+        named(namespace)
+            .into_iter()
+            .find(|c| matches!(c.kind_name(), "identifier" | "nested_identifier" | "string"))
     })?;
     let scope = ts_enclosing_scope(namespace)?;
     let parts = if name.kind_name() == "string" {

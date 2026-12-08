@@ -582,40 +582,43 @@ fn declaration_reexport_ids_are_portable_across_checkout_paths() {
             ] {
                 let outer = tempfile::tempdir().unwrap();
                 let outer_root = outer.path().canonicalize().unwrap();
-                let build = |checkout: &str| {
-                    let root = outer_root.join(checkout);
-                    let target_file = root.join(target);
-                    std::fs::create_dir_all(target_file.parent().unwrap()).unwrap();
-                    std::fs::write(&target_file, "export interface Value { id: string }\n")
+                let build =
+                    |checkout: &str| {
+                        let root = outer_root.join(checkout);
+                        let target_file = root.join(target);
+                        std::fs::create_dir_all(target_file.parent().unwrap()).unwrap();
+                        std::fs::write(&target_file, "export interface Value { id: string }\n")
+                            .unwrap();
+                        let barrel = root.join("index.ts");
+                        std::fs::write(&barrel, &statement).unwrap();
+                        let mut paths = vec![barrel];
+                        if extract_target {
+                            paths.push(target_file);
+                        }
+                        let r = extract(
+                            &paths,
+                            &ExtractOptions {
+                                cache_root: Some(root.clone()),
+                                parallel: false,
+                                ..Default::default()
+                            },
+                        )
                         .unwrap();
-                    let barrel = root.join("index.ts");
-                    std::fs::write(&barrel, &statement).unwrap();
-                    let mut paths = vec![barrel];
-                    if extract_target {
-                        paths.push(target_file);
-                    }
-                    let r = extract(
-                        &paths,
-                        &ExtractOptions {
-                            cache_root: Some(root.clone()),
-                            parallel: false,
-                            ..Default::default()
-                        },
-                    )
-                    .unwrap();
-                    let projection = json!({"nodes": r["nodes"], "edges": r["edges"]});
-                    let text = projection.to_string();
-                    assert!(!text.contains(root.to_string_lossy().as_ref()), "{statement}");
-                    assert!(!text.contains(&make_id([root.to_string_lossy().as_ref()])));
-                    let expected = make_id([file_stem(Path::new(target)).as_str()]);
-                    assert!(
-                        edges(&r)
-                            .iter()
-                            .any(|e| e["relation"] == "re_exports" && e["target"] == expected.as_str()),
-                        "{statement}: {projection}"
-                    );
-                    projection
-                };
+                        let projection = json!({"nodes": r["nodes"], "edges": r["edges"]});
+                        let text = projection.to_string();
+                        assert!(
+                            !text.contains(root.to_string_lossy().as_ref()),
+                            "{statement}"
+                        );
+                        assert!(!text.contains(&make_id([root.to_string_lossy().as_ref()])));
+                        let expected = make_id([file_stem(Path::new(target)).as_str()]);
+                        assert!(
+                            edges(&r).iter().any(|e| e["relation"] == "re_exports"
+                                && e["target"] == expected.as_str()),
+                            "{statement}: {projection}"
+                        );
+                        projection
+                    };
                 assert_eq!(
                     build("checkout-a"),
                     build("nested/checkout-b"),

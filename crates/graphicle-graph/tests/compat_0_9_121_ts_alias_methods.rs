@@ -83,7 +83,13 @@ fn unrelated_generic_and_nested_members_are_not_alias_methods() {
     )
     .unwrap();
     let result = extract_language(&path, "JS");
-    assert!(!result["edges"].as_array().unwrap().iter().any(|e| e["relation"] == "method"));
+    assert!(
+        !result["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["relation"] == "method")
+    );
     assert!(
         !result["nodes"]
             .as_array()
@@ -106,7 +112,11 @@ fn shadowed_readonly_does_not_expose_methods_of_its_type_argument() {
                 "{declaration}\ntype WrappedPort = Readonly<{{ wrapped(): number }}>;\ntype DirectPort = {{ direct(): number }};\n"
             ),
         );
-        assert_eq!(methods, set(&[("DirectPort", ".direct()", "L3")]), "{declaration}");
+        assert_eq!(
+            methods,
+            set(&[("DirectPort", ".direct()", "L3")]),
+            "{declaration}"
+        );
     }
 }
 
@@ -296,7 +306,9 @@ fn alias_methods_do_not_supply_a_base_class() {
             .iter()
             .filter(|e| {
                 e["relation"] == "inherits"
-                    && labels.get(e["source"].as_str().unwrap()).map(String::as_str)
+                    && labels
+                        .get(e["source"].as_str().unwrap())
+                        .map(String::as_str)
                         == Some("Derived")
             })
             .filter_map(|e| labels.get(e["target"].as_str().unwrap()).cloned())

@@ -106,7 +106,7 @@ void Run(Worker& w) { w.Tick<int>(); }
     assert_eq!(
         members
             .iter()
-            .map(|n| &n["id"])
+            .map(|n| n["id"].as_str().unwrap())
             .collect::<BTreeSet<_>>()
             .len(),
         3
