@@ -223,6 +223,310 @@ impl RustCrates {
         found
     }
 }
+/// The Rust module-path import rewire (Graphify 0.9.121, #5398). A module
+/// import's final segment is not a declaration label (the file node is
+/// labelled `module.rs`), so the symbol-name rewire cannot reach it; module
+/// paths of plain imports and grouped bindings (`_rust_use_module_path`) are
+/// followed through `name.rs` / `name/mod.rs` files, each step only through
+/// a module its parent file declares (`mod name;`).
+struct RustModulePaths<'a, 'v> {
+    nodes: &'a [&'v Value],
+    crates: &'a RustCrates,
+    root: Option<&'a Path>,
+    declared: std::cell::RefCell<FxHashMap<PathBuf, std::rc::Rc<BTreeSet<String>>>>,
+}
+impl<'v> RustModulePaths<'_, 'v> {
+    /// `_source_path`: a node's file, under the scan root when relative,
+    /// resolved. A path that is refused resolution stays as written.
+    fn source_path(&self, source_file: &str) -> PathBuf {
+        let mut path = PathBuf::from(source_file);
+        if !path.is_absolute()
+            && let Some(root) = self.root
+        {
+            path = root.join(path);
+        }
+        Self::resolve(&path)
+    }
+    fn resolve(path: &Path) -> PathBuf {
+        crate::extractors::resolution_paths::resolve_cached(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+    fn name_of(path: &Path) -> &str {
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+    }
+    fn stem_of(path: &Path) -> &str {
+        path.file_stem().and_then(|n| n.to_str()).unwrap_or("")
+    }
+    /// The directory a module file's own submodules live in.
+    fn submodule_base(file: &Path, roots: &[&str]) -> PathBuf {
+        let parent = file.parent().unwrap_or(Path::new(""));
+        if roots.contains(&Self::name_of(file)) {
+            parent.to_path_buf()
+        } else {
+            parent.join(Self::stem_of(file))
+        }
+    }
+    /// `_module_file_nodes`: the file nodes of `directory/module.rs` and
+    /// `directory/module/mod.rs`.
+    fn module_file_nodes(&self, directory: &Path, module: &str) -> Vec<&'v Value> {
+        let expected = [
+            Self::resolve(&directory.join(format!("{module}.rs"))),
+            Self::resolve(&directory.join(module).join("mod.rs")),
+        ];
+        self.nodes
+            .iter()
+            .copied()
+            .filter(|node| {
+                let source_file = s(node, "source_file");
+                let path = Path::new(source_file);
+                let named = if Self::name_of(path) == "mod.rs" {
+                    path.parent().map(Self::name_of) == Some(module)
+                } else {
+                    Self::stem_of(path) == module
+                };
+                source_file.ends_with(".rs")
+                    && named
+                    && node.get("label").and_then(Value::as_str) == Some(Self::name_of(path))
+                    && expected.contains(&self.source_path(source_file))
+            })
+            .collect()
+    }
+    /// `_declared_external_modules`: the `mod name;` items (no body) at the
+    /// top of a Rust file, read once per file through the source reader.
+    fn declared_external_modules(&self, path: &Path) -> std::rc::Rc<BTreeSet<String>> {
+        let path = Self::resolve(path);
+        if let Some(found) = self.declared.borrow().get(&path) {
+            return found.clone();
+        }
+        let names = (|| {
+            let source = crate::extractors::base::read_source_bytes(&path, false).ok()?;
+            let source: &[u8] = &source;
+            let mut parser = tree_sitter::Parser::new();
+            parser.set_language(&tree_sitter_rust::LANGUAGE.into()).ok()?;
+            let tree = parser.parse(source, None)?;
+            let root = tree.root_node();
+            let mut cursor = root.walk();
+            let names = root
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() == "mod_item" && child.child_by_field_name("body").is_none())
+                .filter_map(|child| child.child_by_field_name("name"))
+                .map(|name| String::from_utf8_lossy(&source[name.byte_range()]).into_owned())
+                .collect::<BTreeSet<_>>();
+            Some(names)
+        })()
+        .unwrap_or_default();
+        let names = std::rc::Rc::new(names);
+        self.declared.borrow_mut().insert(path, names.clone());
+        names
+    }
+    /// `_module_nodes_from`: follow a full module path from `parent_file`.
+    fn module_nodes_from(&self, base: &Path, modules: &[String], parent_file: Option<PathBuf>) -> Vec<&'v Value> {
+        let Some(mut parent_file) = parent_file else {
+            return vec![];
+        };
+        if modules.is_empty() {
+            let parent_file = Self::resolve(&parent_file);
+            let name = Self::name_of(&parent_file);
+            return self
+                .nodes
+                .iter()
+                .copied()
+                .filter(|node| {
+                    self.source_path(s(node, "source_file")) == parent_file
+                        && node.get("label").and_then(Value::as_str) == Some(name)
+                })
+                .collect();
+        }
+        self.walk(base.to_path_buf(), &mut parent_file, modules)
+    }
+    /// Each module in turn must be declared by the current file and found
+    /// in exactly one file.
+    fn walk(&self, mut base: PathBuf, file: &mut PathBuf, modules: &[String]) -> Vec<&'v Value> {
+        let mut found = vec![];
+        for (index, module) in modules.iter().enumerate() {
+            if !self.declared_external_modules(file).contains(module) {
+                return vec![];
+            }
+            found = self.module_file_nodes(&base, module);
+            if found.len() != 1 {
+                return vec![];
+            }
+            if index + 1 < modules.len() {
+                *file = self.source_path(s(found[0], "source_file"));
+                base = Self::submodule_base(file, &["mod.rs"]);
+            }
+        }
+        found
+    }
+    /// `_super_parent_file`: the file of the module that contains `origin`'s.
+    fn super_parent_file(&self, origin: &str, crate_lib: Option<&Path>) -> Option<PathBuf> {
+        let source = self.source_path(origin);
+        let crate_lib = crate_lib?;
+        if source == crate_lib {
+            return None;
+        }
+        let directory = source.parent()?;
+        if Some(directory) == crate_lib.parent() {
+            return Some(crate_lib.to_path_buf());
+        }
+        let containing = Self::name_of(directory);
+        let parents = self.module_file_nodes(directory.parent().unwrap_or(Path::new("")), containing);
+        (parents.len() == 1).then(|| self.source_path(s(parents[0], "source_file")))
+    }
+    /// `_lib_file_for_crate`: the one `lib.rs` of a crate.
+    fn lib_file_for_crate(&self, krate: &str, origin: &str) -> Option<PathBuf> {
+        let libs = self
+            .nodes
+            .iter()
+            .filter(|node| {
+                let source_file = s(node, "source_file");
+                node.get("label").and_then(Value::as_str) == Some("lib.rs")
+                    && source_file.ends_with(".rs")
+                    && self.crates.of(source_file).as_deref() == Some(krate)
+            })
+            .map(|node| self.source_path(s(node, "source_file")))
+            .collect::<Vec<_>>();
+        if libs.len() == 1 {
+            return libs.into_iter().next();
+        }
+        let own = self.source_path(origin);
+        (Self::name_of(&own) == "lib.rs" && self.crates.of(origin).as_deref() == Some(krate)).then_some(own)
+    }
+    /// `_unmanifested_module_nodes`: with no Cargo.toml, resolve only modules
+    /// declared along the module path of the `lib.rs` above `origin`.
+    fn unmanifested_module_nodes(&self, origin: &str, modules: &[String], root_name: &str) -> Vec<&'v Value> {
+        let source = self.source_path(origin);
+        let Some(mut directory) = source.parent().map(Path::to_path_buf) else {
+            return vec![];
+        };
+        let lib_path = loop {
+            let candidate = directory.join("lib.rs");
+            if crate::inputs::is_file(&candidate) {
+                break Some(Self::resolve(&candidate));
+            }
+            if let Some(root) = self.root
+                && Self::resolve(&directory) == Self::resolve(root)
+            {
+                break None;
+            }
+            match directory.parent() {
+                Some(parent) if parent != directory => directory = parent.to_path_buf(),
+                _ => break None,
+            }
+        };
+        let Some(lib_path) = lib_path else {
+            return vec![];
+        };
+        let (mut file, base) = match root_name {
+            "super" => {
+                let Some(file) = self.super_parent_file(origin, Some(&lib_path)) else {
+                    return vec![];
+                };
+                let parent = source.parent().unwrap_or(Path::new(""));
+                let base = if Self::name_of(&source) == "mod.rs" {
+                    parent.parent().unwrap_or(Path::new("")).to_path_buf()
+                } else {
+                    parent.to_path_buf()
+                };
+                (file, base)
+            }
+            "self" => (
+                source.clone(),
+                Self::submodule_base(&source, &["lib.rs", "main.rs", "mod.rs"]),
+            ),
+            _ => (lib_path.clone(), lib_path.parent().unwrap_or(Path::new("")).to_path_buf()),
+        };
+        if modules.is_empty() {
+            return self
+                .nodes
+                .iter()
+                .copied()
+                .filter(|node| self.source_path(s(node, "source_file")) == lib_path)
+                .collect();
+        }
+        self.walk(base, &mut file, modules)
+    }
+    fn rewire(&self, edges: &mut [Value], workspace: &BTreeSet<String>) {
+        for edge in edges.iter_mut() {
+            let Some(info) = edge.get("_rust_use_module_path").and_then(Value::as_object) else {
+                continue;
+            };
+            let root_name = info.get("root").map(string).unwrap_or_default();
+            let Some(segments) = info
+                .get("segments")
+                .and_then(Value::as_array)
+                .filter(|items| !items.is_empty())
+                .and_then(|items| items.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>())
+            else {
+                continue;
+            };
+            if root_name.is_empty() || info.get("absolute").is_some_and(truthy) {
+                continue;
+            }
+            let origin = s(edge, "source_file").to_owned();
+            let own = if origin.ends_with(".rs") { self.crates.of(&origin) } else { None };
+            let normalized_root = root_name.replace('-', "_");
+            let mut modules = segments[1..].to_vec();
+            let mut local_root = false;
+            let target_crate = if matches!(root_name.as_str(), "crate" | "self" | "super") {
+                match &own {
+                    None => {
+                        self.retarget(edge, self.unmanifested_module_nodes(&origin, &modules, &root_name));
+                        continue;
+                    }
+                    Some(own) => own.clone(),
+                }
+            } else if own.as_deref() == Some(normalized_root.as_str()) {
+                normalized_root
+            } else if workspace.contains(&normalized_root) {
+                normalized_root
+            } else if own.is_none() {
+                self.retarget(edge, self.unmanifested_module_nodes(&origin, &modules, &root_name));
+                continue;
+            } else if self.declared_external_modules(&self.source_path(&origin)).contains(&root_name) {
+                // A leading segment declared beside this use is a local
+                // module path.
+                modules = segments.clone();
+                local_root = true;
+                own.clone().unwrap_or_default()
+            } else {
+                // An external crate path must not bind to a local module.
+                continue;
+            };
+            let source = self.source_path(&origin);
+            let (parent_file, base) = if root_name == "super" {
+                let crate_lib = self.lib_file_for_crate(&target_crate, &origin);
+                let Some(parent_file) = self.super_parent_file(&origin, crate_lib.as_deref()) else {
+                    continue;
+                };
+                let parent = source.parent().unwrap_or(Path::new(""));
+                let base = if Self::name_of(&source) == "mod.rs" {
+                    parent.parent().unwrap_or(Path::new("")).to_path_buf()
+                } else {
+                    parent.to_path_buf()
+                };
+                (parent_file, base)
+            } else if root_name == "self" || local_root {
+                let base = Self::submodule_base(&source, &["lib.rs", "main.rs", "mod.rs"]);
+                (source.clone(), base)
+            } else {
+                let Some(lib_file) = self.lib_file_for_crate(&target_crate, &origin) else {
+                    continue;
+                };
+                let base = lib_file.parent().unwrap_or(Path::new("")).to_path_buf();
+                (lib_file, base)
+            };
+            let candidates = self.module_nodes_from(&base, &modules, Some(parent_file));
+            self.retarget(edge, candidates);
+        }
+    }
+    fn retarget(&self, edge: &mut Value, candidates: Vec<&Value>) {
+        if let [only] = candidates.as_slice()
+            && let Some(id) = only.get("id").filter(|id| id.is_string())
+        {
+            edge["target"] = id.clone();
+        }
+    }
+}
 /// The crate scope of the Rust stub rewire (Graphify 0.9.96, #4699).
 struct RustScope {
     crates: RustCrates,
@@ -298,6 +602,16 @@ fn rewire_unique_stub_edges_with(
         .filter(|n| s(n, "source_file").ends_with(".rs"))
         .filter_map(|n| crates.of(s(n, "source_file")))
         .collect::<BTreeSet<_>>();
+    {
+        let all = view().collect::<Vec<_>>();
+        RustModulePaths {
+            nodes: &all,
+            crates: &crates,
+            root,
+            declared: Default::default(),
+        }
+        .rewire(edges, &workspace);
+    }
     // A crate can re-export another crate's item (`pub use core::Thing;`),
     // so an import naming the re-exporting crate reaches the defining one:
     // (re-exporting crate, label) -> the crates it re-exports from, with

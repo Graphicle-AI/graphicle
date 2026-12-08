@@ -272,6 +272,32 @@ fn qualifier_type(path: Option<Node<'_>>, source: &[u8]) -> Option<String> {
 /// `_rust_use_module`: the name a plain `use` imports from, the last path
 /// segment of its argument as written (`a::b` -> `b`, `a::b as c` ->
 /// `b as c`, `a::*` -> `a`).
+/// `_rust_use_path_info` (Graphify 0.9.121, #5398): the path segments of a
+/// plain item or module binding, comments and alias left out; a trailing
+/// `*` is dropped. `None` when no segment is left.
+pub fn use_path_info(written: &str) -> Option<Value> {
+    static COMMENTS: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?s)/\*.*?\*/|//[^\n]*").unwrap());
+    let clean = COMMENTS.replace_all(written, " ");
+    let clean = clean.trim();
+    let path = clean.split_once(" as ").map_or(clean, |(head, _)| head).trim();
+    if path.is_empty() {
+        return None;
+    }
+    let absolute = path.starts_with("::");
+    let mut segments = path
+        .trim_start_matches(':')
+        .split("::")
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    if segments.last() == Some(&"*") {
+        segments.pop();
+    }
+    let root = *segments.first()?;
+    Some(json!({"root": root, "segments": segments, "absolute": absolute, "written": clean}))
+}
+
 pub fn use_module(argument: &str) -> String {
     let clean = argument
         .split('{')
@@ -1009,9 +1035,15 @@ impl<'tree> Extractor<'_, 'tree> {
                     let reexport = children(node)
                         .find(|c| c.kind() == "visibility_modifier")
                         .is_some_and(|v| trim(&read_text(v, self.source)) == "pub");
-                    let written = read_text(argument, self.source);
-                    let name = use_module(&written);
+                    let raw_use = read_text(argument, self.source);
                     let grouped = matches!(argument.kind(), "use_list" | "scoped_use_list");
+                    // A plain use is read with comments and alias left out
+                    // and records its module path (Graphify 0.9.121, #5398).
+                    let path_info = if grouped { None } else { use_path_info(&raw_use) };
+                    let written = path_info
+                        .as_ref()
+                        .map_or(raw_use.clone(), |info| info["written"].as_str().unwrap().to_owned());
+                    let name = use_module(&written);
                     if !name.is_empty() {
                         self.edge(
                             &self.file.clone(),
@@ -1024,13 +1056,19 @@ impl<'tree> Extractor<'_, 'tree> {
                         if grouped {
                             // Call evidence as before; resolution drops it later.
                             self.edges.last_mut().unwrap()["_rust_use_group"] = json!(true);
+                        } else if let Some(info) = path_info {
+                            self.edges.last_mut().unwrap()["_rust_use_module_path"] = info;
                         }
                     }
                     // A group imports what the plain `use` of each binding would
                     // (#4135); these edges are not call evidence.
                     if grouped {
                         for (binding, line) in use_bindings(argument, self.source, "", "") {
-                            let name = use_module(&binding);
+                            let path_info = use_path_info(&binding);
+                            let written = path_info
+                                .as_ref()
+                                .map_or(binding.clone(), |info| info["written"].as_str().unwrap().to_owned());
+                            let name = use_module(&written);
                             if !name.is_empty() {
                                 self.edge(
                                     &self.file.clone(),
@@ -1039,7 +1077,10 @@ impl<'tree> Extractor<'_, 'tree> {
                                     line,
                                     Some("import"),
                                 );
-                                self.name_use(&name, &binding, &scope_mods, reexport);
+                                self.name_use(&name, &written, &scope_mods, reexport);
+                                if let Some(info) = path_info {
+                                    self.edges.last_mut().unwrap()["_rust_use_module_path"] = info;
+                                }
                                 self.edges.last_mut().unwrap()["_rust_use_binding"] = json!(true);
                             }
                         }

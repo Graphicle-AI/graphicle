@@ -2552,6 +2552,7 @@ fn drop_rust_use_groups<E: Rec>(edges: &mut Vec<E>) {
         e.rec_shift_remove("_rust_use_binding");
         e.rec_shift_remove("_rust_use_name");
         e.rec_shift_remove("_rust_pub_use");
+        e.rec_shift_remove("_rust_use_module_path");
         !group.is_some_and(|g| crate::build::truthy(&g))
     });
 }
