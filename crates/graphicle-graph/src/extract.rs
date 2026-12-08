@@ -1768,7 +1768,10 @@ fn language_passes<P: PerFile>(
         // a sourceless node under the same id; the rewire is lent one for each
         // imported name that has none. Neither is kept, so an unresolved
         // import dangles as before.
-        let fresh = nodes.iter().map(|n| s(n, "id")).collect::<FxHashSet<_>>();
+        // A fresh node wins on an id collision, except a sourceless stub:
+        // a full build sees the unchanged file's definition next to it
+        // (`_with_resolution_context`, Graphify 0.9.128, 5c5fbe0b).
+        let fresh = defined_ids(nodes);
         // One stub per importing file, not per name (Graphify 0.9.112,
         // #5240): another file's stub resolves within that file's crate, so
         // it cannot answer for this one.
@@ -1882,7 +1885,7 @@ fn language_passes<P: PerFile>(
     {
         let mut resolution_nodes = nodes.iter().collect::<Vec<_>>();
         if !options.resolution_context_nodes.is_empty() {
-            let fresh = nodes.iter().map(|n| s(n, "id")).collect::<FxHashSet<_>>();
+            let fresh = defined_ids(nodes);
             resolution_nodes.extend(
                 options
                     .resolution_context_nodes
@@ -2300,6 +2303,17 @@ fn assemble_records(
     // The same fold for a Go package's type, which every file declaring a
     // method on it mints again under one id (#3399).
     types::merge_go_package_types(&mut nodes, &mut edges);
+    if !options.resolution_context_nodes.is_empty() {
+        // Graphify 0.9.128 (5c5fbe0b): a re-extracted copy of a Go type
+        // declared in an unchanged file yields to that declaration.
+        types::fold_go_types_into_context(
+            &mut nodes,
+            &mut edges,
+            root,
+            &options.resolution_context_nodes,
+            &options.resolution_context_edges,
+        );
+    }
     drop(profiled);
     let profiled = crate::profile::span("assemble.normalize_ids");
     // The Markdown sidecars of Office documents sit in the output folder:
@@ -2416,7 +2430,9 @@ fn assemble_records(
                 last = std::time::Instant::now();
             }
         };
-        let ids = nodes.iter().map(|n| s(n, "id")).collect::<BTreeSet<_>>();
+        // A fresh sourceless stub does not hide an unchanged file's
+        // definition of its id (Graphify 0.9.128, 5c5fbe0b).
+        let ids = defined_ids(&nodes);
         let mut resolution_nodes = nodes.clone();
         resolution_nodes.extend(
             options
@@ -2574,6 +2590,14 @@ fn assemble_records(
         }
     }
     drop(profiled);
+    // A sourceless stub can share its id with a definition in an unchanged
+    // file (`v1.Node` and `Node` in `v1/types.go` are both `v1_node`). A
+    // full build keeps the definition; a returned stub would replace it
+    // when merged into the graph (Graphify 0.9.128, 5c5fbe0b).
+    if !options.resolution_context_nodes.is_empty() {
+        let defined = defined_ids(&options.resolution_context_nodes);
+        nodes.retain(|n| !s(n, "source_file").is_empty() || !defined.contains(s(n, "id")));
+    }
     let mut result = serde_json::Map::new();
     result.insert("nodes".into(), Value::Array(nodes));
     // The edges stay beside the result ([`Assembled`]); this keeps the key's
@@ -2697,6 +2721,16 @@ impl<'a> JvmScope<'a> {
             })
             .collect()
     }
+}
+/// The ids of the nodes that carry a source file: a fresh one of these hides
+/// the same id in the resolution context; a sourceless stub does not
+/// (`_with_resolution_context`, Graphify 0.9.128, 5c5fbe0b).
+fn defined_ids(nodes: &[Value]) -> FxHashSet<&str> {
+    nodes
+        .iter()
+        .filter(|n| !s(n, "source_file").is_empty())
+        .map(|n| s(n, "id"))
+        .collect()
 }
 /// Drop the Rust `use` group edges and the binding markers (#4135).
 fn drop_rust_use_groups<E: Rec>(edges: &mut Vec<E>, resolved_ids: &FxHashSet<String>) {

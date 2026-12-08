@@ -62,6 +62,88 @@ fn go_package_clause(path: &Path) -> Option<String> {
     let m = PACKAGE.captures(&clean)?;
     Some(String::from_utf8_lossy(&m[1]).into_owned())
 }
+/// `_fold_go_types_into_context` (Graphify 0.9.128, 5c5fbe0b): drop a
+/// re-extracted copy of a Go type declared in an unchanged file. The
+/// incremental twin of [`merge_go_package_types`]: a file that only
+/// declares methods on a type mints the type's id again; a full build keeps
+/// the declaring file's node (salted by its path when another package
+/// declares the same name) and moves the copy's edges onto it. A
+/// `_test.go` copy is left alone.
+pub fn fold_go_types_into_context(
+    nodes: &mut Vec<Value>,
+    edges: &mut [Value],
+    root: &Path,
+    context_nodes: &[Value],
+    context_edges: &[Value],
+) {
+    let directory = |source: &str| {
+        crate::detect_ignore::absolute_lexical(&root.join(source))
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
+    };
+    let declared = context_edges
+        .iter()
+        .filter(|e| s(e, "relation") == "contains")
+        .map(|e| s(e, "target"))
+        .collect::<FxHashSet<_>>();
+    let mut homes: FxHashMap<(String, PathBuf), String> = FxHashMap::default();
+    for n in context_nodes {
+        let (id, source) = (s(n, "id"), s(n, "source_file"));
+        if !declared.contains(id) || !source.ends_with(".go") {
+            continue;
+        }
+        let prefix = format!(
+            "{}_",
+            make_id([source.replace('\\', "/").as_str()])
+        );
+        let bare = id.strip_prefix(&prefix).filter(|b| !b.is_empty()).unwrap_or(id);
+        homes.insert((bare.to_string(), directory(source)), id.to_string());
+    }
+    if homes.is_empty() {
+        return;
+    }
+    let fresh_declared = edges
+        .iter()
+        .filter(|e| s(e, "relation") == "contains")
+        .map(|e| s(e, "target").to_string())
+        .collect::<FxHashSet<_>>();
+    let mut moved: FxHashMap<(String, String), String> = FxHashMap::default();
+    nodes.retain(|n| {
+        let (source, label, id) = (s(n, "source_file"), s(n, "label"), s(n, "id"));
+        let home = if source.ends_with(".go")
+            && !source.ends_with("_test.go")
+            && !label.is_empty()
+            && !label.contains('.')
+            && !label.contains('(')
+            && !fresh_declared.contains(id)
+        {
+            homes.get(&(id.to_string(), directory(source)))
+        } else {
+            None
+        };
+        match home {
+            None => true,
+            Some(home) => {
+                if home != id {
+                    moved.insert((id.to_string(), source.to_string()), home.clone());
+                }
+                false
+            }
+        }
+    });
+    if moved.is_empty() {
+        return;
+    }
+    for e in edges.iter_mut() {
+        let source = s(e, "source_file").to_string();
+        for end in ["source", "target"] {
+            if let Some(home) = moved.get(&(s(e, end).to_string(), source.clone())) {
+                e[end] = json!(home);
+            }
+        }
+    }
+}
 /// `_merge_go_package_types` (#3399): a Go package's type declared in one
 /// file and the copies minted by the other files that declare methods on it
 /// share one id (the extractor keys a type on its package directory), so they

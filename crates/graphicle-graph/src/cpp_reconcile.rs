@@ -248,7 +248,13 @@ fn class_kind(n: &Value) -> &str {
 /// The resolution view: the fresh nodes (`Some(index)`) and the context
 /// nodes no fresh node shares an id with (`None`).
 fn resolution<'v>(nodes: &'v [Value], context: &'v [Value]) -> Vec<(Option<usize>, &'v Value)> {
-    let fresh = nodes.iter().map(|n| s(n, "id")).collect::<FxHashSet<_>>();
+    // A fresh sourceless stub does not hide an unchanged file's definition
+    // (Graphify 0.9.128, 5c5fbe0b).
+    let fresh = nodes
+        .iter()
+        .filter(|n| !s(n, "source_file").is_empty())
+        .map(|n| s(n, "id"))
+        .collect::<FxHashSet<_>>();
     nodes
         .iter()
         .enumerate()

@@ -736,6 +736,16 @@ fn rewire_unique_stub_edges_with(
             stubs.push(n);
         }
     }
+    // A stub whose id a definition already holds is that definition: an
+    // incremental run sees both when the definition sits in an unchanged
+    // file. Rewiring it by label would move the definition's own edges to
+    // a same-named neighbour (Graphify 0.9.128, 5c5fbe0b).
+    let defined_ids = view()
+        .filter(|n| !s(n, "source_file").is_empty())
+        .map(|n| s(n, "id"))
+        .collect::<FxHashSet<_>>();
+    stubs.retain(|n| !defined_ids.contains(s(n, "id")));
+    drop(defined_ids);
     let stub_ids = stubs.iter().map(|n| s(n, "id")).collect::<FxHashSet<_>>();
     let mut fams: FxHashMap<String, BTreeSet<&str>> = FxHashMap::default();
     let mut supers = FxHashSet::default();
