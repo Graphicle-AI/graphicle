@@ -79,7 +79,11 @@ fn call(caller: &str, callee: &str, file: &str) -> Call {
 #[test]
 fn external_import_does_not_call_same_named_local_symbol() {
     for (declaration, callee, definition) in [
-        ("from sqlalchemy import text", "text", "def text(*args): pass\n"),
+        (
+            "from sqlalchemy import text",
+            "text",
+            "def text(*args): pass\n",
+        ),
         (
             "from sqlalchemy import text as render",
             "render",
@@ -147,7 +151,9 @@ fn internal_import_still_resolves_to_its_declared_module() {
         let c = Corpus::new();
         let caller = c.write(
             "app/migrate.py",
-            &format!("from tools.convert import text as {alias}\ndef check():\n    return {alias}()\n"),
+            &format!(
+                "from tools.convert import text as {alias}\ndef check():\n    return {alias}()\n"
+            ),
         );
         let target = c.write("tools/convert.py", "def text(): pass\n");
         let decoy = c.write("other.py", &format!("def {alias}(): pass\n"));
@@ -201,4 +207,3 @@ fn function_local_import_shadows_module_alias() {
         BTreeSet::from([call("check()", "text()", "replacement.py")])
     );
 }
-

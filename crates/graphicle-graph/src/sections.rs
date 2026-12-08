@@ -138,7 +138,10 @@ pub fn section_root(gp: &Path) -> PathBuf {
 }
 
 fn update_hint() -> String {
-    format!("Run `{} update .` to refresh the graph.", crate::cli::program())
+    format!(
+        "Run `{} update .` to refresh the graph.",
+        crate::cli::program()
+    )
 }
 
 /// `read_section`: the section a heading (or page) node opens, or the

@@ -57,9 +57,9 @@ pub fn cpp_is_header_guard(node: Node<'_>, source: &[u8]) -> bool {
     if read_text(name, source) != read_text(define, source) {
         return false;
     }
-    !read_text(node, source).lines().any(|line| {
-        line.replace([' ', '\t'], "").starts_with("#undef")
-    })
+    !read_text(node, source)
+        .lines()
+        .any(|line| line.replace([' ', '\t'], "").starts_with("#undef"))
 }
 
 /// `_cpp_lookup_scope`: the lexical scope of a node. An unnamed namespace is
@@ -135,7 +135,8 @@ pub fn cpp_declared_receiver_type(node: Node<'_>, declarator: Node<'_>, source: 
         return String::new();
     }
     let mut current = Some(declarator);
-    while let Some(d) = current.filter(|d| !matches!(d.kind_name(), "identifier" | "field_identifier"))
+    while let Some(d) =
+        current.filter(|d| !matches!(d.kind_name(), "identifier" | "field_identifier"))
     {
         match d.kind_name() {
             "pointer_declarator" => name.push('*'),
@@ -150,7 +151,11 @@ pub fn cpp_declared_receiver_type(node: Node<'_>, declarator: Node<'_>, source: 
         }
         current = inner;
     }
-    if current.is_some() { name } else { String::new() }
+    if current.is_some() {
+        name
+    } else {
+        String::new()
+    }
 }
 
 /// `_cpp_call_name`: a template argument list picks a specialization, not
@@ -339,7 +344,11 @@ pub fn cpp_resolution_facts(root: Node<'_>, source: &[u8]) -> CppResolutionFacts
             names.push((String::new(), String::new()));
         }
         if kind == "namespace_definition" && name_node.is_some() {
-            let parts = names[0].0.split("::").map(str::to_string).collect::<Vec<_>>();
+            let parts = names[0]
+                .0
+                .split("::")
+                .map(str::to_string)
+                .collect::<Vec<_>>();
             names = (0..parts.len())
                 .map(|i| (parts[..=i].join("::"), String::new()))
                 .collect();
@@ -385,8 +394,8 @@ pub fn cpp_resolution_facts(root: Node<'_>, source: &[u8]) -> CppResolutionFacts
                         }
                         current = c.child_by_field_name("declarator");
                     }
-                    if let Some(name) = cpp_declarator_type_name(declarator, source)
-                        .filter(|n| !n.is_empty())
+                    if let Some(name) =
+                        cpp_declarator_type_name(declarator, source).filter(|n| !n.is_empty())
                     {
                         let original = type_node.and_then(|t| t.child_by_field_name("name"));
                         if original.is_some_and(|o| read_text(o, source) == name) {
@@ -479,7 +488,8 @@ pub fn cpp_class_lookup_facts(node: Node<'_>, source: &[u8]) -> Value {
         .map(|b| named(b).into_iter().map(|c| (c, false)).collect())
         .unwrap_or_default();
     while let Some((member, unsupported)) = pending.pop() {
-        if member.kind_name().starts_with("preproc_") || member.kind_name() == "template_declaration"
+        if member.kind_name().starts_with("preproc_")
+            || member.kind_name() == "template_declaration"
         {
             pending.extend(named(member).into_iter().map(|c| (c, true)));
             continue;
@@ -514,7 +524,9 @@ pub fn cpp_class_lookup_facts(node: Node<'_>, source: &[u8]) -> Value {
             nested_type
         };
         if let Some(body) = union
-            .filter(|u| u.kind_name() == "union_specifier" && u.child_by_field_name("name").is_none())
+            .filter(|u| {
+                u.kind_name() == "union_specifier" && u.child_by_field_name("name").is_none()
+            })
             .and_then(|u| u.child_by_field_name("body"))
         {
             pending.extend(named(body).into_iter().map(|c| (c, true)));
@@ -604,8 +616,9 @@ pub fn cpp_class_fields(
             }
             let mut cursor = field.walk();
             for declarator in field.children_by_field_name("declarator", &mut cursor) {
-                if let Some(name) = super::engine_declarator::cpp_declarator_name(declarator, source)
-                    .filter(|n| !n.is_empty())
+                if let Some(name) =
+                    super::engine_declarator::cpp_declarator_name(declarator, source)
+                        .filter(|n| !n.is_empty())
                 {
                     let value = cpp_declared_receiver_type(field, declarator, source);
                     let kept = match fields.get(&name) {

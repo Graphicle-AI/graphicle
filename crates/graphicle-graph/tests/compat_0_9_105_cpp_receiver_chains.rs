@@ -96,10 +96,18 @@ fn split_header_chains() {
     for reverse in [false, true] {
         for (parameter, expression, owner) in [
             ("app::Direct& x", "x.Execute()", "app::Direct"),
-            ("std::unique_ptr<app::Smart>& x", "x->Execute()", "app::Smart"),
+            (
+                "std::unique_ptr<app::Smart>& x",
+                "x->Execute()",
+                "app::Smart",
+            ),
             ("app::ValueClient& x", "x.actions.Execute()", "app::Direct"),
             ("app::SmartClient& x", "x.actions->Execute()", "app::Smart"),
-            ("app::SharedClient* x", "x->actions->Execute()", "app::Smart"),
+            (
+                "app::SharedClient* x",
+                "x->actions->Execute()",
+                "app::Smart",
+            ),
             ("app::RawClient& x", "(x).actions->Execute()", "app::Smart"),
             ("app::Outer& x", "x.client.actions->Execute()", "app::Smart"),
             (
@@ -185,9 +193,8 @@ fn unsupported_or_shadowed_receivers_do_not_guess() {
 fn namespace_ambiguity_does_not_pick_a_same_named_class() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let header = format!(
-        "{HEADER}\nnamespace other {{ struct SmartClient {{ app::Direct actions; }}; }}"
-    );
+    let header =
+        format!("{HEADER}\nnamespace other {{ struct SmartClient {{ app::Direct actions; }}; }}");
     let (_, result) = run(
         &root,
         "void Run(SmartClient& x) { x.actions->Execute(); }",
@@ -290,7 +297,10 @@ fn forward_declaration_is_not_a_competing_definition() {
     let mut all = vec![forward];
     all.extend(paths);
     let result = extract(&all, &options(&root)).unwrap();
-    assert_eq!(calls(&result, "Run()"), vec![call("app::Smart", ".Execute()")]);
+    assert_eq!(
+        calls(&result, "Run()"),
+        vec![call("app::Smart", ".Execute()")]
+    );
 }
 
 #[test]
@@ -353,7 +363,10 @@ fn incremental_caller_uses_persisted_header_fields() {
         .collect::<Vec<_>>();
     combined_edges.extend(fresh["edges"].as_array().unwrap().iter().cloned());
     let combined = serde_json::json!({"nodes": combined_nodes, "edges": combined_edges});
-    assert_eq!(calls(&combined, "Run()"), vec![call("app::Smart", ".Execute()")]);
+    assert_eq!(
+        calls(&combined, "Run()"),
+        vec![call("app::Smart", ".Execute()")]
+    );
     assert!(
         !fresh["nodes"]
             .as_array()

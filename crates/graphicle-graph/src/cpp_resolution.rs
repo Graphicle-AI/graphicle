@@ -18,8 +18,7 @@ use std::sync::LazyLock;
 
 const IDENTIFIER: &str = r"(?:::)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*";
 
-static QUALIFIERS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(const|volatile)\b").unwrap());
+static QUALIFIERS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(const|volatile)\b").unwrap());
 static TRAILING_REFERENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*&&?\s*$").unwrap());
 static SMART: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:::)?std::(?:unique_ptr|shared_ptr)\s*<\s*(.+)\s*>$").unwrap()
@@ -96,7 +95,11 @@ fn join_beside(path: &str, name: &str) -> String {
         return name.to_string();
     }
     let dir = path.rsplit_once('/').map_or("", |(head, _)| head);
-    let dir = if dir.is_empty() && path.starts_with('/') { "/" } else { dir };
+    let dir = if dir.is_empty() && path.starts_with('/') {
+        "/"
+    } else {
+        dir
+    };
     if dir.is_empty() {
         name.to_string()
     } else if dir.ends_with('/') {
@@ -218,7 +221,12 @@ impl CppTypeLookup {
         }
         let files_by_path = files_by_source
             .iter()
-            .map(|(path, id)| (crate::paths::posix_normpath(&path.replace('\\', "/")), id.clone()))
+            .map(|(path, id)| {
+                (
+                    crate::paths::posix_normpath(&path.replace('\\', "/")),
+                    id.clone(),
+                )
+            })
             .collect::<FxHashMap<_, _>>();
         for edge in edges {
             let field = |k: &str| crate::resolver_registry::rs(edge, k).to_string();
@@ -299,7 +307,9 @@ impl CppTypeLookup {
             }
         }
         let visible = Rc::new(visible);
-        self.reachable_cache.borrow_mut().insert(key, visible.clone());
+        self.reachable_cache
+            .borrow_mut()
+            .insert(key, visible.clone());
         visible
     }
 
@@ -318,7 +328,11 @@ impl CppTypeLookup {
         }
         let absolute = name.starts_with("::");
         let name = name.strip_prefix("::").unwrap_or(name);
-        let mut scopes: Vec<String> = if absolute { vec![String::new()] } else { vec![] };
+        let mut scopes: Vec<String> = if absolute {
+            vec![String::new()]
+        } else {
+            vec![]
+        };
         let mut current = scope;
         while !absolute && !current.is_empty() {
             scopes.push(current.to_string());
@@ -350,9 +364,13 @@ impl CppTypeLookup {
             }
             if candidates.is_empty() && name.contains("::") {
                 let prefix = join(enclosing, name.split("::").next().unwrap_or(""));
-                if self.bindings.get(&prefix).into_iter().flatten().any(|(file, b)| {
-                    visible.contains(file) && b.visible_at(file, source, position)
-                }) {
+                if self
+                    .bindings
+                    .get(&prefix)
+                    .into_iter()
+                    .flatten()
+                    .any(|(file, b)| visible.contains(file) && b.visible_at(file, source, position))
+                {
                     return None;
                 }
             }
@@ -367,7 +385,10 @@ impl CppTypeLookup {
                     {
                         continue;
                     }
-                    let namespace = directive.target.strip_prefix("::").unwrap_or(&directive.target);
+                    let namespace = directive
+                        .target
+                        .strip_prefix("::")
+                        .unwrap_or(&directive.target);
                     let prefixes: Vec<String> = if directive.target.starts_with("::") {
                         vec![String::new()]
                     } else {
@@ -411,7 +432,12 @@ impl CppTypeLookup {
             }
             let mut targets: BTreeSet<&String> = BTreeSet::new();
             for (_, b) in &candidates {
-                targets.extend(self.types.get(&join(&b.scope, &b.name)).into_iter().flatten());
+                targets.extend(
+                    self.types
+                        .get(&join(&b.scope, &b.name))
+                        .into_iter()
+                        .flatten(),
+                );
             }
             let mut complete = BTreeSet::new();
             for nid in targets {
@@ -465,7 +491,15 @@ impl CppTypeLookup {
             if !name.starts_with("::") && self.shadowed_prefix("std", scope, source, position) {
                 return None;
             }
-            let pointee = self.expand(&smart[1], scope, source, position, seen, depth + 1, completion)?;
+            let pointee = self.expand(
+                &smart[1],
+                scope,
+                source,
+                position,
+                seen,
+                depth + 1,
+                completion,
+            )?;
             return pointee
                 .1
                 .is_empty()
@@ -515,7 +549,11 @@ impl CppTypeLookup {
     ) -> Option<String> {
         let completion = match use_site {
             Some((s, p)) => (s.to_string(), p, self.reachable(s, p)),
-            None => (source.to_string(), position, self.reachable(source, position)),
+            None => (
+                source.to_string(),
+                position,
+                self.reachable(source, position),
+            ),
         };
         let target = self.expand(
             name,
@@ -533,7 +571,13 @@ impl CppTypeLookup {
     }
 
     /// Whether an enclosing scope declares `prefix` (a local `std`).
-    pub fn shadowed_prefix(&self, prefix: &str, scope: &str, source: &str, position: usize) -> bool {
+    pub fn shadowed_prefix(
+        &self,
+        prefix: &str,
+        scope: &str,
+        source: &str,
+        position: usize,
+    ) -> bool {
         let visible = self.reachable(source, position);
         let mut scope = scope;
         while !scope.is_empty() {
@@ -566,16 +610,22 @@ impl CppTypeLookup {
         let mut scope = scope;
         loop {
             let identity = join(scope, name);
-            if self.bindings.get(&identity).into_iter().flatten().any(|(file, b)| {
-                b.alias
-                    && visible.contains(file)
-                    && (if file != source {
-                        !b.local
-                    } else {
-                        (b.start <= position && position < b.end)
-                            || (!b.local && self.class_scopes.contains(&b.scope))
-                    })
-            }) {
+            if self
+                .bindings
+                .get(&identity)
+                .into_iter()
+                .flatten()
+                .any(|(file, b)| {
+                    b.alias
+                        && visible.contains(file)
+                        && (if file != source {
+                            !b.local
+                        } else {
+                            (b.start <= position && position < b.end)
+                                || (!b.local && self.class_scopes.contains(&b.scope))
+                        })
+                })
+            {
                 return true;
             }
             if scope.is_empty() {

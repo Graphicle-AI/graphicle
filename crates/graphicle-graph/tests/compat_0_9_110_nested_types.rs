@@ -641,7 +641,7 @@ fn overload_bindings_do_not_become_field_receivers() {
         "void run(int n) { Service Service = new Service(); }",
     ] {
         for reverse_declarations in [false, true] {
-            let mut methods = vec![other, "void run() { Service.setEnabled(true); }"];
+            let mut methods = [other, "void run() { Service.setEnabled(true); }"];
             if reverse_declarations {
                 methods.reverse();
             }
@@ -745,7 +745,7 @@ fn same_named_nested_types_preserve_both_owners() {
     for (suffix, template) in OWNER_CASES {
         for reverse in [false, true] {
             let fx = Fixture::new();
-            let mut owners = vec!["Left", "Right"];
+            let mut owners = ["Left", "Right"];
             if reverse {
                 owners.reverse();
             }

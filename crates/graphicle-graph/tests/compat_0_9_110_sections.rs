@@ -157,7 +157,11 @@ fn path_outside_the_project_is_refused() {
     assert!(reason.contains("outside"), "{reason}");
     let absolute = json!({"label": "s", "node_kind": "heading",
         "source_file": d.root.join("secret.md").to_str().unwrap(), "source_location": "L1"});
-    assert!(read_section(&absolute, &root, MAX).unwrap_err().contains("outside"));
+    assert!(
+        read_section(&absolute, &root, MAX)
+            .unwrap_err()
+            .contains("outside")
+    );
 }
 
 #[cfg(unix)]
@@ -170,7 +174,11 @@ fn link_out_of_the_project_is_refused() {
     std::os::unix::fs::symlink(d.root.join("secret.md"), root.join("link.md")).unwrap();
     let n = json!({"label": "s", "node_kind": "heading", "source_file": "link.md",
         "source_location": "L1"});
-    assert!(read_section(&n, &root, MAX).unwrap_err().contains("outside"));
+    assert!(
+        read_section(&n, &root, MAX)
+            .unwrap_err()
+            .contains("outside")
+    );
 }
 
 #[test]
@@ -178,7 +186,11 @@ fn network_path_is_refused_before_any_read() {
     let d = tmp();
     let n = json!({"label": "s", "node_kind": "heading",
         "source_file": "//host/share/secret.md", "source_location": "L1"});
-    assert!(read_section(&n, &d.root, MAX).unwrap_err().contains("outside"));
+    assert!(
+        read_section(&n, &d.root, MAX)
+            .unwrap_err()
+            .contains("outside")
+    );
 }
 
 #[test]
@@ -201,7 +213,10 @@ fn graph(nodes: Vec<Value>) -> graphicle::graph::Graph {
 fn resolve(g: &graphicle::graph::Graph, query: &str) -> (Option<String>, String) {
     let index = SearchIndex::new(g);
     match resolve_section_query(g, &index, query) {
-        Ok(i) => (Some(g.nodes[i].id.as_str().unwrap().to_string()), String::new()),
+        Ok(i) => (
+            Some(g.nodes()[i].id.as_str().unwrap().to_string()),
+            String::new(),
+        ),
         Err(e) => (None, e),
     }
 }
@@ -220,9 +235,15 @@ fn two_file_nodes() -> Vec<Value> {
 #[test]
 fn path_scoped_query_picks_one_of_several_same_named_headings() {
     let g = graph(two_file_nodes());
-    assert_eq!(resolve(&g, "docs/api.md::Installation").0.as_deref(), Some("n1"));
+    assert_eq!(
+        resolve(&g, "docs/api.md::Installation").0.as_deref(),
+        Some("n1")
+    );
     assert_eq!(resolve(&g, "api.md::Installation").0.as_deref(), Some("n1"));
-    assert_eq!(resolve(&g, "README.md::Installation").0.as_deref(), Some("n0"));
+    assert_eq!(
+        resolve(&g, "README.md::Installation").0.as_deref(),
+        Some("n0")
+    );
 }
 
 #[test]
@@ -379,8 +400,8 @@ fn cli_section_unknown_heading_exits_not_found() {
 fn mcp_get_section_and_get_node_hint() {
     let (_d, root) = project();
     let gp = root.join(".graphicle/graph.json");
-    let ctx = graphicle::serve::GraphContext::new(graphicle::serve::load_graph(&gp).unwrap())
-        .unwrap();
+    let ctx =
+        graphicle::serve::GraphContext::new(graphicle::serve::load_graph(&gp).unwrap()).unwrap();
     let call = |tool: &str, args: Value| {
         graphicle::serve::call_graph_tool(&ctx, tool, &args, Some(&gp)).unwrap()
     };
@@ -418,8 +439,10 @@ fn index_graph() -> Vec<Value> {
             "file_type": "rationale", "source_file": "deploy.sh"}),
     ];
     for i in 0..50 {
-        nodes.push(json!({"id": format!("filler_{i}"), "label": format!("filler {i}"),
-            "file_type": "code", "source_file": format!("f{i}.py")}));
+        nodes.push(
+            json!({"id": format!("filler_{i}"), "label": format!("filler {i}"),
+            "file_type": "code", "source_file": format!("f{i}.py")}),
+        );
     }
     nodes
 }
@@ -438,7 +461,10 @@ fn non_section_query_is_answered_and_heading_still_resolves() {
 fn retry_cannot_override_exact_non_section_id() {
     let mut nodes = index_graph();
     nodes.push(json!({"id": "Intro", "label": "Introduction class", "source_file": "intro.py"}));
-    assert_eq!(resolve(&graph(nodes), "Intro"), (Some("Intro".into()), String::new()));
+    assert_eq!(
+        resolve(&graph(nodes), "Intro"),
+        (Some("Intro".into()), String::new())
+    );
 }
 
 #[test]
@@ -446,8 +472,10 @@ fn retry_reports_ambiguity_among_sections() {
     let mut nodes = index_graph();
     nodes[0]["label"] = json!("Intro to deployment");
     nodes.push(json!({"id": "intro_class", "label": "Intro", "source_file": "intro.py"}));
-    nodes.push(json!({"id": "guide_intro", "label": "Introduction", "node_kind": "heading",
-        "source_file": "guide.md", "source_location": "L1"}));
+    nodes.push(
+        json!({"id": "guide_intro", "label": "Introduction", "node_kind": "heading",
+        "source_file": "guide.md", "source_location": "L1"}),
+    );
     let (id, message) = resolve(&graph(nodes), "Intro");
     assert!(id.is_none(), "{id:?}");
     assert!(message.contains("Ambiguous"), "{message}");

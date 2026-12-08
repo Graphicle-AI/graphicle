@@ -3915,7 +3915,9 @@ pub fn kotlin_imports<P: PerFile>(per: &[P], nodes: &[&Value], edges: &mut [Valu
     for &n in nodes {
         let label = s(n, "label");
         let package = s(&n["metadata"], "namespace");
-        if [".kt", ".kts"].iter().any(|suf| s(n, "source_file").ends_with(suf))
+        if [".kt", ".kts"]
+            .iter()
+            .any(|suf| s(n, "source_file").ends_with(suf))
             && !package.is_empty()
             && !label.is_empty()
             && !label.starts_with('.')
@@ -4799,7 +4801,10 @@ pub fn cpp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
             && contained.contains(s(n, "id"))
             && is_type_like_definition(n)
         {
-            type_defs.entry(cpp_key(s(n, "label"))).or_default().push(s(n, "id"));
+            type_defs
+                .entry(cpp_key(s(n, "label")))
+                .or_default()
+                .push(s(n, "id"));
         }
     }
     // A class owns its members through `method` edges (out-of-line
@@ -5017,14 +5022,22 @@ pub fn cpp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
             type_nid = found;
             exact = receiver == "this" && chain_of(raw).len() == 1;
         } else if scoped {
-            let scope = raw.rec_get("cpp_call_scope").map(text_of).unwrap_or_default();
+            let scope = raw
+                .rec_get("cpp_call_scope")
+                .map(text_of)
+                .unwrap_or_default();
             let at = byte(raw, "cpp_call_byte").unwrap_or(0);
             let Some(found) = lookup.resolve(receiver, &scope, file, at, ".", None) else {
                 if upper(receiver)
                     && !lookup.is_alias(receiver, &scope, file, at)
                     && type_defs.get(&cpp_key(receiver)).is_none_or(Vec::is_empty)
                 {
-                    parked.push((caller.to_string(), callee.to_string(), receiver.to_string(), raw));
+                    parked.push((
+                        caller.to_string(),
+                        callee.to_string(),
+                        receiver.to_string(),
+                        raw,
+                    ));
                 }
                 continue;
             };
@@ -5039,7 +5052,10 @@ pub fn cpp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
             exact = true;
         } else if upper(receiver) {
             fallback_label = Some(format!("{receiver}::{callee}()"));
-            let found = type_defs.get(&cpp_key(receiver)).map(Vec::as_slice).unwrap_or_default();
+            let found = type_defs
+                .get(&cpp_key(receiver))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             if let [one] = found {
                 type_nid = one.to_string();
                 exact = true;
@@ -5052,7 +5068,12 @@ pub fn cpp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
                     .unwrap_or("");
                 if typed.is_empty() {
                     if found.is_empty() {
-                        parked.push((caller.to_string(), callee.to_string(), receiver.to_string(), raw));
+                        parked.push((
+                            caller.to_string(),
+                            callee.to_string(),
+                            receiver.to_string(),
+                            raw,
+                        ));
                     }
                     continue;
                 }
@@ -5071,10 +5092,18 @@ pub fn cpp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
             if typed.is_empty() {
                 continue;
             }
-            let found = type_defs.get(&cpp_key(typed)).map(Vec::as_slice).unwrap_or_default();
+            let found = type_defs
+                .get(&cpp_key(typed))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             match found {
                 [] => {
-                    parked.push((caller.to_string(), callee.to_string(), typed.to_string(), raw));
+                    parked.push((
+                        caller.to_string(),
+                        callee.to_string(),
+                        typed.to_string(),
+                        raw,
+                    ));
                     continue;
                 }
                 [one] => type_nid = one.to_string(),
@@ -5106,7 +5135,11 @@ pub fn cpp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
         {
             method = Some(one.to_string());
         }
-        let relation = if method.is_some() { "calls" } else { "references" };
+        let relation = if method.is_some() {
+            "calls"
+        } else {
+            "references"
+        };
         let target = method.unwrap_or(type_nid);
         if target == caller || !seen.insert(caller, &target) {
             continue;
