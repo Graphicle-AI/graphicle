@@ -1789,11 +1789,13 @@ fn language_passes<P: PerFile>(
             .map(|i| std::mem::take(&mut per[*i]))
             .collect::<Vec<_>>();
         let sp = sh_idx.iter().map(|i| paths[*i].clone()).collect::<Vec<_>>();
-        let added = crate::symbol_resolution::resolve_bash_source_edges(
+        let added = crate::symbol_resolution::resolve_bash_source_edges_with(
             &P::json_slice(&sh),
             &sp,
             root,
             edges,
+            &options.resolution_context_nodes,
+            &options.resolution_context_edges,
         );
         restore(per, sh_idx, sh);
         edges.extend(added?);

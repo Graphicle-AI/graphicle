@@ -490,11 +490,36 @@ pub fn file_node_id_for_path(path: &Path, root: &Path) -> Result<String> {
         Err(_) => Ok(make_id([fsutil::path_string(path).as_str()])),
     }
 }
+/// `_context_file_nid` (Graphify 0.9.123, #5564): the file node id of a
+/// context node's source file, relative paths taken as root-relative.
+fn context_file_nid(source_file: &str, root: &Path) -> Result<String> {
+    let path = Path::new(source_file);
+    if !path.is_absolute() {
+        return Ok(make_id([file_stem(path).as_str()]));
+    }
+    file_node_id_for_path(path, root)
+}
 pub fn resolve_bash_source_edges(
     per_file: &[Value],
     paths: &[PathBuf],
     root: &Path,
     edges: &[Value],
+) -> Result<Vec<Value>> {
+    resolve_bash_source_edges_with(per_file, paths, root, edges, &[], &[])
+}
+/// `resolve_bash_source_edges` with the incremental resolution context
+/// (Graphify 0.9.123, #5564): context Bash functions and `imports_from`
+/// edges join the fresh ones. A call resolves through the files its file
+/// sources directly (EXTRACTED), then the files it reaches transitively
+/// (EXTRACTED), then the pool of an entry script that sources it
+/// (INFERRED, 0.85); more than one match at a tier leaves it unresolved.
+pub fn resolve_bash_source_edges_with(
+    per_file: &[Value],
+    paths: &[PathBuf],
+    root: &Path,
+    edges: &[Value],
+    context_nodes: &[Value],
+    context_edges: &[Value],
 ) -> Result<Vec<Value>> {
     let paths: Vec<PathBuf> = paths
         .iter()
@@ -532,7 +557,51 @@ pub fn resolve_bash_source_edges(
             }
         }
     }
+    let mut bash_file_ids = ids.values().cloned().collect::<HashSet<_>>();
+    for node in context_nodes.iter().filter(|v| v.is_object()) {
+        let Some(metadata) = node.get("metadata").and_then(Value::as_object) else {
+            continue;
+        };
+        if metadata.get("language").and_then(Value::as_str) != Some("bash") {
+            continue;
+        }
+        let kind = metadata.get("kind").and_then(Value::as_str);
+        if kind == Some("file") && truthy(&node["id"]) {
+            bash_file_ids.insert(text(node, "id"));
+            continue;
+        }
+        if kind != Some("bash_function") {
+            continue;
+        }
+        let Some(source_file) = node["source_file"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let label = text(node, "label");
+        let name = strip(label.strip_suffix("()").unwrap_or(&label));
+        if name.is_empty() || !truthy(&node["id"]) {
+            continue;
+        }
+        let file_id = context_file_nid(source_file, root)?;
+        bash_file_ids.insert(file_id.clone());
+        functions
+            .entry(file_id)
+            .or_default()
+            .entry(name.into())
+            .or_insert_with(|| text(node, "id"));
+    }
     let mut sourced: HashMap<String, HashSet<String>> = HashMap::new();
+    for edge in context_edges.iter().filter(|v| v.is_object()) {
+        if edge["relation"].as_str() != Some("imports_from")
+            || !truthy(&edge["source"])
+            || !truthy(&edge["target"])
+        {
+            continue;
+        }
+        let (source, target) = (text(edge, "source"), text(edge, "target"));
+        if bash_file_ids.contains(&source) || bash_file_ids.contains(&target) {
+            sourced.entry(source).or_default().insert(target);
+        }
+    }
     let mut resolved = Vec::new();
     // Only (source, target, relation) triples this resolver may emit are ever
     // looked up: a Bash file sourcing another, or a Bash call. Index just the
@@ -604,10 +673,70 @@ pub fn resolve_bash_source_edges(
                 "source_file":get(source,"source_file",json!(fsutil::path_string(path))),"source_location":get(source,"source_location",json!("")),"weight":1.0}));
         }
     }
+    let transitive_loads = |start: &str| {
+        let mut seen = HashSet::new();
+        let mut stack = sourced
+            .get(start)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        while let Some(file) = stack.pop() {
+            if file == start || !seen.insert(file.clone()) {
+                continue;
+            }
+            stack.extend(sourced.get(&file).into_iter().flatten().cloned());
+        }
+        seen
+    };
+    let all_targets = sourced.values().flatten().cloned().collect::<HashSet<_>>();
+    let mut entry_roots = sourced
+        .iter()
+        .filter(|(file, targets)| !targets.is_empty() && !all_targets.contains(*file))
+        .map(|(file, _)| file.clone())
+        .collect::<Vec<_>>();
+    entry_roots.sort();
+    let mut pools_for_file: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+    for entry in &entry_roots {
+        let mut pool = transitive_loads(entry).into_iter().collect::<Vec<_>>();
+        pool.sort();
+        for member in &pool {
+            pools_for_file
+                .entry(member.clone())
+                .or_default()
+                .push(pool.clone());
+        }
+    }
+    let matches_in = |files: &[String], callee: &str| {
+        files
+            .iter()
+            .filter_map(|file| functions.get(file).and_then(|map| map.get(callee)))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
     for (result, path) in per_file.iter().zip(&paths) {
-        let Some(imported) = sourced.get(&ids[path]) else {
+        let caller_file = &ids[path];
+        let mut direct = sourced
+            .get(caller_file)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        direct.sort();
+        let own_reach = transitive_loads(caller_file);
+        let mut transitive_only = own_reach
+            .iter()
+            .filter(|file| !direct.contains(file))
+            .cloned()
+            .collect::<Vec<_>>();
+        transitive_only.sort();
+        let member_pools = pools_for_file
+            .get(caller_file)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if own_reach.is_empty() && member_pools.is_empty() {
             continue;
-        };
+        }
         for call in result
             .get("raw_calls")
             .and_then(Value::as_array)
@@ -624,19 +753,35 @@ pub fn resolve_bash_source_edges(
             if !truthy(&call["caller_nid"]) {
                 continue;
             }
-            let matches: Vec<_> = imported
-                .iter()
-                .filter_map(|file| functions.get(file).and_then(|map| map.get(callee)))
-                .collect();
-            if matches.len() != 1 {
-                continue;
-            }
             let caller = text(call, "caller_nid");
-            let target = matches[0];
-            if !existing.insert((caller.clone(), target.clone(), "calls".into())) {
+            let mut emit = |target: &String, confidence: &str, score: f64| {
+                if existing.insert((caller.clone(), target.clone(), "calls".into())) {
+                    resolved.push(json!({"source":caller,"target":target,"relation":"calls","context":"call","confidence":confidence,"confidence_score":score,"source_file":get(call,"source_file",json!(fsutil::path_string(path))),"source_location":get(call,"source_location",json!("")),"weight":1.0}));
+                }
+            };
+            let direct_matches = matches_in(&direct, callee);
+            if direct_matches.len() > 1 {
                 continue;
             }
-            resolved.push(json!({"source":caller,"target":target,"relation":"calls","context":"call","confidence":"EXTRACTED","confidence_score":1.0,"source_file":get(call,"source_file",json!(fsutil::path_string(path))),"source_location":get(call,"source_location",json!("")),"weight":1.0}));
+            if let [target] = direct_matches.as_slice() {
+                emit(target, "EXTRACTED", 1.0);
+                continue;
+            }
+            if !transitive_only.is_empty() {
+                let transitive = matches_in(&transitive_only, callee);
+                if transitive.len() > 1 {
+                    continue;
+                }
+                if let [target] = transitive.as_slice() {
+                    emit(target, "EXTRACTED", 1.0);
+                    continue;
+                }
+            }
+            for pool in member_pools {
+                if let [target] = matches_in(pool, callee).as_slice() {
+                    emit(target, "INFERRED", 0.85);
+                }
+            }
         }
     }
     Ok(resolved)
