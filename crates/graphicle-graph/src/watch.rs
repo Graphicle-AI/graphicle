@@ -111,6 +111,89 @@ fn open_marker_to_append(path: &Path) -> std::io::Result<File> {
     options.create(true).append(true);
     crate::fsutil::open_write_no_follow(path, &options)
 }
+/// `_deleted_import_partners` (Graphify 0.9.124, 8642931c, #5638):
+/// unchanged live files that import, re-export or include a deleted file,
+/// directly or through barrels. A full build re-extracts such an importer
+/// and gives it an unresolved placeholder; an incremental run must too.
+/// `deleted` holds identities as `identity` gives them.
+pub fn deleted_import_partners(
+    targets: &[PathBuf],
+    deleted: &BTreeSet<String>,
+    code_files: &[PathBuf],
+    stored_nodes: &[Value],
+    stored_edges: &[Value],
+    identity: &dyn Fn(&str) -> Option<String>,
+    exclude: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    if deleted.is_empty() {
+        return vec![];
+    }
+    let mut corpus: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for path in code_files {
+        let absolute = crate::detect_ignore::absolute_lexical(path);
+        if exclude(&absolute) || !crate::inputs::is_file(&absolute) {
+            continue;
+        }
+        if let Some(key) = identity(&absolute.to_string_lossy()) {
+            corpus.insert(key, absolute);
+        }
+    }
+    let mut node_source: BTreeMap<&str, String> = BTreeMap::new();
+    for node in stored_nodes {
+        if let (Some(id), Some(sf)) = (
+            node.get("id").and_then(Value::as_str),
+            node.get("source_file")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
+        ) && let Some(key) = identity(sf)
+        {
+            node_source.insert(id, key);
+        }
+    }
+    let text = |e: &Value, k: &str| -> String {
+        match e.get(k) {
+            Some(Value::String(s)) => s.clone(),
+            Some(v) if crate::build::truthy(v) => v.to_string(),
+            _ => String::new(),
+        }
+    };
+    let mut affected = deleted.clone();
+    loop {
+        let mut added = BTreeSet::new();
+        for edge in stored_edges {
+            if !["imports", "imports_from", "re_exports", "includes"]
+                .contains(&edge.get("relation").and_then(Value::as_str).unwrap_or(""))
+            {
+                continue;
+            }
+            let Some(edge_file) = identity(&text(edge, "source_file")) else {
+                continue;
+            };
+            if !corpus.contains_key(&edge_file) || affected.contains(&edge_file) {
+                continue;
+            }
+            let src = node_source.get(text(edge, "source").as_str());
+            let tgt = node_source.get(text(edge, "target").as_str());
+            if src.is_some_and(|s| affected.contains(s)) || tgt.is_some_and(|t| affected.contains(t))
+            {
+                added.insert(edge_file);
+            }
+        }
+        if added.is_empty() {
+            break;
+        }
+        affected.extend(added);
+    }
+    let have = targets
+        .iter()
+        .filter_map(|p| identity(&p.to_string_lossy()))
+        .collect::<BTreeSet<_>>();
+    affected
+        .iter()
+        .filter(|k| !deleted.contains(*k) && !have.contains(*k))
+        .filter_map(|k| corpus.get(k).cloned())
+        .collect()
+}
 /// `_id_collision_partners` (Graphify 0.9.121, 5867b1f6): corpus files that
 /// must be re-extracted together with `targets`. Extraction salts a node id
 /// two files both produce into `make_id(<path>, <id>)` only when they are in
@@ -2390,6 +2473,23 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             &|p: &Path| semantic_docs.contains(p),
         );
         targets.extend(partners);
+        // Importers of a deleted file keep their unresolved placeholders
+        // (Graphify 0.9.124, #5638).
+        let edges = if existing.get("links").is_some() {
+            items_ref(&existing, "links")
+        } else {
+            items_ref(&existing, "edges")
+        };
+        let importers = deleted_import_partners(
+            &targets,
+            &deleted_ids.iter().map(|d| d.replace('\\', "/")).collect(),
+            &code,
+            items_ref(&existing, "nodes"),
+            edges,
+            &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
+            &|p: &Path| semantic_docs.contains(p),
+        );
+        targets.extend(importers);
         let live = code
             .iter()
             .map(|p| sp.absolute_identity(&p.to_string_lossy(), &project_root))

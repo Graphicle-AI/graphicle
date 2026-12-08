@@ -750,6 +750,23 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 &|_| false,
             );
             code.extend(partners);
+            // Importers of a deleted file keep their unresolved
+            // placeholders (Graphify 0.9.124, #5638).
+            let links = if existing.get("links").is_some() {
+                ar(&existing["links"])
+            } else {
+                ar(&existing["edges"])
+            };
+            let importers = crate::watch::deleted_import_partners(
+                &code,
+                &gone,
+                &paths_for(&files, "code"),
+                ar(&existing["nodes"]),
+                links,
+                &identity,
+                &|_| false,
+            );
+            code.extend(importers);
         }
         let extracted = (!code.is_empty()).then(|| {
             let (ns, es) = context(&existing, &target, &detection["unchanged_files"], &code);
