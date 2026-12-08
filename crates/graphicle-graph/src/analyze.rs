@@ -861,7 +861,7 @@ pub fn find_import_cycles(graph: &Graph, max_cycle_length: i64, top_n: i64) -> R
         return Ok(vec![]);
     }
     // networkx picks pivots through sets of these paths; upstream's CLI
-    // hashes them with PYTHONHASHSEED=0 (see `directed_cycles`).
+    // hashes them with PYTHONHASHSEED=0 (see `graph_algorithms::directed_cycles_where`).
     let hashes: Vec<i64> = files
         .nodes
         .iter()

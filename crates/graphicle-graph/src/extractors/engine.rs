@@ -121,7 +121,7 @@ pub(crate) struct Engine<'a, 't> {
     /// and per `(block, name)` the alias's end byte, type and whether the
     /// type is imported.
     pub ts_property_receiver_bindings: super::engine_scope::JsReceiverBindings,
-    pub ts_property_receiver_types: BTreeMap<(usize, String), Option<(usize, String, bool)>>,
+    pub ts_property_receiver_types: BTreeMap<(usize, String), Option<PropertyReceiverType>>,
     /// JS/TS: names an import binds to a module outside the corpus
     /// (`_js_external_import_names`), computed on first use.
     pub js_external_imports: Option<BTreeSet<String>>,
@@ -2127,6 +2127,8 @@ pub fn ts_function_property(member: Node<'_>) -> bool {
     annotation.is_some_and(|a| a.kind() == "function_type")
 }
 
+/// The alias end byte, type name and whether the type is imported.
+pub type PropertyReceiverType = (usize, String, bool);
 /// `_js_external_import_names`: names an `import` binds to a module the
 /// corpus cannot hold (unresolved, or resolved under `node_modules`).
 pub fn js_external_import_names(root: Node<'_>, source: &[u8], path: &str) -> BTreeSet<String> {

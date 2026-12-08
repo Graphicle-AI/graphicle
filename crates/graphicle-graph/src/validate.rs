@@ -232,7 +232,16 @@ mod tests {
     #[test]
     fn links_fallback_and_python_scalar_identity_are_preserved() {
         let data = json!({"nodes":[{"id":true,"label":"A","file_type":"code","source_file":"a"}],"links":[{"source":1,"target":1.0,"relation":"calls","confidence":"EXTRACTED","source_file":"a"}]});
-        assert_eq!(validate_extraction(&data).unwrap(), Vec::<String>::new());
+        // Graphify 0.9.122 (d94f0ed4, #5539): non-string ids and endpoints
+        // are reported, each as "must be a string".
+        assert_eq!(
+            validate_extraction(&data).unwrap(),
+            [
+                "Node 0 id must be a string",
+                "Edge 0 source must be a string",
+                "Edge 0 target must be a string"
+            ]
+        );
         assert!(assert_valid(&json!({"nodes":[],"edges":null,"links":[]})).is_err());
     }
 }

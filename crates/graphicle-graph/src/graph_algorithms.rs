@@ -292,15 +292,7 @@ fn bounded(
 /// PYTHONHASHSEED=0 (#3641), so those orders are fixed; `hashes` holds each
 /// node's `hash()` under that seed and the orders are replayed with
 /// `python_compat::set_order`.
-pub fn directed_cycles(
-    adjacency: &[Vec<usize>],
-    hashes: &[i64],
-    bound: usize,
-    cap: usize,
-) -> Vec<Vec<usize>> {
-    directed_cycles_where(adjacency, hashes, bound, cap, &|_| true)
-}
-/// [`directed_cycles`] counting and keeping only the cycles `keep` accepts
+/// `networkx.simple_cycles` as above, counting and keeping only the cycles `keep` accepts
 /// (a lazy `filter` over `simple_cycles`, then `islice`).
 pub fn directed_cycles_where(
     adjacency: &[Vec<usize>],

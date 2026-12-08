@@ -75,9 +75,17 @@ fn dirname_invocation_with_dotdot_not_followed() {
     fs::write(root.join("helpers.sh"), "#!/bin/bash\necho helper\n").unwrap();
     fs::create_dir(root.join("bin")).unwrap();
     let script = root.join("bin/deploy.sh");
-    fs::write(&script, "#!/bin/bash\n\"$(dirname \"$0\")/../helpers.sh\"\n").unwrap();
+    fs::write(
+        &script,
+        "#!/bin/bash\n\"$(dirname \"$0\")/../helpers.sh\"\n",
+    )
+    .unwrap();
     let result = extract_bash(&script).unwrap();
-    assert!(!edges(&result).iter().any(|e| e["context"] == "script_invocation"));
+    assert!(
+        !edges(&result)
+            .iter()
+            .any(|e| e["context"] == "script_invocation")
+    );
 }
 
 #[test]
@@ -179,7 +187,11 @@ fn command_substitution_in_argument_or_test_emits_call() {
 fn nested_function_defined_by_its_file() {
     let (_dir, root) = tmp();
     let script = root.join("outer.sh");
-    fs::write(&script, "outer() {\n  inner() { echo hello; }\n  inner\n}\n").unwrap();
+    fs::write(
+        &script,
+        "outer() {\n  inner() { echo hello; }\n  inner\n}\n",
+    )
+    .unwrap();
     let result = extract_bash(&script).unwrap();
     let ids: BTreeMap<String, String> = labels(&result).into_iter().map(|(k, v)| (v, k)).collect();
     let pairs: Vec<(String, String, String)> = edges(&result)
@@ -192,7 +204,9 @@ fn nested_function_defined_by_its_file() {
             )
         })
         .collect();
-    let has = |a: &str, b: &str, r: &str| pairs.contains(&(ids[a].clone(), ids[b].clone(), r.to_string()));
+    let has = |a: &str, b: &str, r: &str| {
+        pairs.contains(&(ids[a].clone(), ids[b].clone(), r.to_string()))
+    };
     assert!(has("outer.sh", "inner()", "defines"), "{pairs:?}");
     assert!(has("outer()", "inner()", "calls"), "{pairs:?}");
     assert!(!has("outer()", "inner()", "defines"), "{pairs:?}");
@@ -252,7 +266,10 @@ fn var_source_script_dir_idiom_keeps_literal_suffix() {
         &root,
         "LIB=\"$(cd \"$(dirname \"$0\")/..\" && pwd)/lib/x\"\n. \"$LIB/greet.sh\"\nmain() { greet; }\nmain\n",
     );
-    assert!(source_targets(&result).contains(&root.join("lib/x/greet.sh")), "{result}");
+    assert!(
+        source_targets(&result).contains(&root.join("lib/x/greet.sh")),
+        "{result}"
+    );
 }
 
 #[test]
@@ -264,24 +281,33 @@ fn var_source_script_dir_idiom_dotdot_suffix_ignored() {
         &root,
         "LIB=\"$(cd \"$(dirname \"$0\")/..\" && pwd)/../outside\"\n. \"$LIB/lib/y.sh\"\n",
     );
-    assert!(source_targets(&result).contains(&root.join("lib/y.sh")), "{result}");
+    assert!(
+        source_targets(&result).contains(&root.join("lib/y.sh")),
+        "{result}"
+    );
 }
 
 #[test]
 fn source_inline_script_dir_idiom() {
     let (_dir, root) = tmp();
     fs::create_dir_all(root.join("lib")).unwrap();
-    fs::write(root.join("lib/greet.sh"), "greet() { echo \"hello $1\"; }\n").unwrap();
+    fs::write(
+        root.join("lib/greet.sh"),
+        "greet() { echo \"hello $1\"; }\n",
+    )
+    .unwrap();
     let result = tool(
         &root,
         ". \"$(cd \"$(dirname \"$0\")/..\" && pwd)/lib/greet.sh\"\nmain() { greet world; }\nmain\n",
     );
     let greet = root.join("lib/greet.sh");
     assert!(source_targets(&result).contains(&greet), "{result}");
-    assert!(edges(&result).iter().any(|e| e["relation"] == "imports_from"
-        && e["target_file"]
-            .as_str()
-            .is_some_and(|t| fs::canonicalize(t).ok() == Some(greet.clone()))));
+    assert!(edges(&result).iter().any(|e| {
+        e["relation"] == "imports_from"
+            && e["target_file"]
+                .as_str()
+                .is_some_and(|t| fs::canonicalize(t).ok() == Some(greet.clone()))
+    }));
 }
 
 #[test]
@@ -289,6 +315,12 @@ fn source_inline_script_dir_idiom_rejects_traversal() {
     let (_dir, root) = tmp();
     fs::write(root.join("secret.sh"), "s() { :; }\n").unwrap();
     let base = root.join("a");
-    let result = tool(&base, ". \"$(cd \"$(dirname \"$0\")/..\" && pwd)/../secret.sh\"\n");
-    assert!(result["bash_sources"].as_array().unwrap().is_empty(), "{result}");
+    let result = tool(
+        &base,
+        ". \"$(cd \"$(dirname \"$0\")/..\" && pwd)/../secret.sh\"\n",
+    );
+    assert!(
+        result["bash_sources"].as_array().unwrap().is_empty(),
+        "{result}"
+    );
 }

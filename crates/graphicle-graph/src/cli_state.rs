@@ -439,60 +439,6 @@ impl StageTimer {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Graphify 0.9.94 (#4672): the zero-node heal leaves a file declined by
-    // design alone once its manifest row carries `ast_empty`.
-    #[test]
-    fn the_zero_node_heal_leaves_declined_files_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        for (name, text) in [
-            ("a.py", "x = 1\n"),
-            ("b.py", "y = 2\n"),
-            ("strings.yml", "greeting: hello\n"),
-        ] {
-            std::fs::write(root.join(name), text).unwrap();
-        }
-        let out = root.join("graphicle-out");
-        std::fs::create_dir_all(&out).unwrap();
-        let graph = out.join("graph.json");
-        std::fs::write(
-            &graph,
-            r#"{"nodes":[{"id":"a","source_file":"a.py"}],"links":[]}"#,
-        )
-        .unwrap();
-        let unchanged = ["a.py", "b.py", "strings.yml"]
-            .iter()
-            .map(|name| root.join(name).to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        let manifest = out.join("manifest.json");
-        let mut groups = Map::new();
-        groups.insert("code".into(), json!(unchanged));
-        crate::detect::save_manifest(
-            &groups,
-            &manifest,
-            "ast",
-            &crate::detect::ManifestOptions {
-                root: Some(root.clone()),
-                ast_empty: Some(vec![unchanged[2].clone()]),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        // Without the manifest both zero-node files are re-queued.
-        assert_eq!(
-            zero_sources(&graph, &root, &unchanged, false, None),
-            unchanged[1..].to_vec()
-        );
-        assert_eq!(
-            zero_sources(&graph, &root, &unchanged, false, Some(&manifest)),
-            vec![unchanged[1].clone()]
-        );
-    }
-}
 /// `_placeholder_stale_sources` (Graphify 0.9.123, 01cbc526 + fa1cdecf,
 /// refs #4160, #4161): stale graph sources that are placeholders a full
 /// build keeps (an unresolved `import('left-pad')` node whose source_file
@@ -617,4 +563,58 @@ pub fn placeholder_stale_sources(
     }
     keep.retain(|s| !produced.contains(s));
     keep
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Graphify 0.9.94 (#4672): the zero-node heal leaves a file declined by
+    // design alone once its manifest row carries `ast_empty`.
+    #[test]
+    fn the_zero_node_heal_leaves_declined_files_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (name, text) in [
+            ("a.py", "x = 1\n"),
+            ("b.py", "y = 2\n"),
+            ("strings.yml", "greeting: hello\n"),
+        ] {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        let out = root.join("graphicle-out");
+        std::fs::create_dir_all(&out).unwrap();
+        let graph = out.join("graph.json");
+        std::fs::write(
+            &graph,
+            r#"{"nodes":[{"id":"a","source_file":"a.py"}],"links":[]}"#,
+        )
+        .unwrap();
+        let unchanged = ["a.py", "b.py", "strings.yml"]
+            .iter()
+            .map(|name| root.join(name).to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let manifest = out.join("manifest.json");
+        let mut groups = Map::new();
+        groups.insert("code".into(), json!(unchanged));
+        crate::detect::save_manifest(
+            &groups,
+            &manifest,
+            "ast",
+            &crate::detect::ManifestOptions {
+                root: Some(root.clone()),
+                ast_empty: Some(vec![unchanged[2].clone()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Without the manifest both zero-node files are re-queued.
+        assert_eq!(
+            zero_sources(&graph, &root, &unchanged, false, None),
+            unchanged[1..].to_vec()
+        );
+        assert_eq!(
+            zero_sources(&graph, &root, &unchanged, false, Some(&manifest)),
+            vec![unchanged[1].clone()]
+        );
+    }
 }

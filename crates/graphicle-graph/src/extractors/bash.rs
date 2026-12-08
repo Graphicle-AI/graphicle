@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.103 (16218bfc) to 0.9.123, Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.103 (16218bfc), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/bash.py
 //! Complete Graphify Bash extraction, including source-path inference and call provenance.
 
@@ -161,9 +161,7 @@ fn call_allowed(node: Node<'_>) -> bool {
     while let Some(n) = current {
         match n.kind() {
             "process_substitution" => return false,
-            "command_substitution"
-                if n.parent().is_some_and(|p| p.kind() == "command_name") =>
-            {
+            "command_substitution" if n.parent().is_some_and(|p| p.kind() == "command_name") => {
                 return false;
             }
             _ => (),
@@ -428,7 +426,8 @@ impl<'tree> Extractor<'tree, '_> {
                 self.source_command(trim(&raw).trim_matches(['\'', '"']), line)?;
             }
         } else if !is_defined {
-            let runner = command.as_deref().is_some_and(|s| RUNNERS.contains(&s)) && !args.is_empty();
+            let runner =
+                command.as_deref().is_some_and(|s| RUNNERS.contains(&s)) && !args.is_empty();
             let operand = if runner { args[0] } else { name_node };
             if let Some(resolved) = self.invoked_script(operand, runner) {
                 let mut target = resolved.clone();
@@ -557,7 +556,8 @@ impl<'tree> Extractor<'tree, '_> {
         if !raw.ends_with(".sh") {
             // A bare command is looked up on PATH: only an extensionless
             // path operand is inspected.
-            let has_suffix = !crate::path_syntax::suffix(raw.rsplit('/').next().unwrap_or("")).is_empty();
+            let has_suffix =
+                !crate::path_syntax::suffix(raw.rsplit('/').next().unwrap_or("")).is_empty();
             if has_suffix || raw.starts_with('-') || !word.contains('/') {
                 return None;
             }
@@ -760,9 +760,9 @@ pub fn extract_bash(path: &Path) -> Result<Value> {
             let text = read_text(name, &source);
             let name = trim(&text);
             if !name.is_empty() {
-                let base = assignment
-                    .child_by_field_name("value")
-                    .and_then(|value| bash_assignment_base(&read_text(value, &source), &parent(path)));
+                let base = assignment.child_by_field_name("value").and_then(|value| {
+                    bash_assignment_base(&read_text(value, &source), &parent(path))
+                });
                 let repeated = ex.invocation_bases.contains_key(name);
                 ex.invocation_bases.insert(
                     name.into(),

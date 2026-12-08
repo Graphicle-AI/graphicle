@@ -1256,7 +1256,7 @@ pub fn to_cypher(graph: &Graph, output: &Path) -> Result<()> {
             .attributes
             .get("file_type")
             .filter(|v| truth(v))
-            .map(|v| crate::python_compat::string(v))
+            .map(crate::python_compat::string)
             .unwrap_or_else(|| "unknown".into());
         let ftype = cypher_label(&crate::exporters::graphdb::capitalize(&ftype), "Entity");
         // The label is SET, not matched, so a re-import updates a renamed
@@ -1281,7 +1281,7 @@ pub fn to_cypher(graph: &Graph, output: &Path) -> Result<()> {
             .attributes
             .get("relation")
             .filter(|v| truth(v))
-            .map(|v| crate::python_compat::string(v))
+            .map(crate::python_compat::string)
             .unwrap_or_else(|| "RELATES_TO".into());
         let rel = cypher_label(&raw.to_uppercase(), "RELATES_TO");
         let conf = e
