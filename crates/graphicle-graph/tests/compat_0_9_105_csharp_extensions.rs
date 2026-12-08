@@ -62,7 +62,11 @@ fn targets(data: &Value, files: &[(&str, &str)], marker: &str) -> Vec<(String, u
             let n = node(e["target"].as_str()?)?;
             let sf = n["source_file"].as_str()?;
             let name = sf.rsplit(['/', '\\']).next()?.to_string();
-            let line = n["source_location"].as_str()?.trim_start_matches('L').parse().ok()?;
+            let line = n["source_location"]
+                .as_str()?
+                .trim_start_matches('L')
+                .parse()
+                .ok()?;
             Some((name, line))
         })
         .collect()
@@ -141,7 +145,9 @@ fn typed_receiver_binds_the_overload_by_argument_count() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|e| e["relation"] == "calls" && e["source_file"].as_str().unwrap().ends_with("Use.cs"))
+        .filter(|e| {
+            e["relation"] == "calls" && e["source_file"].as_str().unwrap().ends_with("Use.cs")
+        })
         .collect();
     assert_eq!(edges.len(), 2, "{edges:?}");
     for e in edges {
@@ -309,7 +315,10 @@ fn a_concrete_class_named_t_wins_over_an_open_generic() {
             "T.cs",
             "public class T { }\npublic static class TExt {\n  public static void Go(this T t) { } // D1\n}\npublic static class GenExt {\n  public static void Go<T>(this T t) { } // D2\n}\n",
         ),
-        ("U.cs", "public class U {\n  public void A(T t) { t.Go(); } // E1\n}\n"),
+        (
+            "U.cs",
+            "public class U {\n  public void A(T t) { t.Go(); } // E1\n}\n",
+        ),
     ];
     assert!(binds(&files, "// E1", "// D1"));
     assert!(!binds(&files, "// E1", "// D2"));

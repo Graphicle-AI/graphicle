@@ -476,7 +476,8 @@ fn csharp_var_from_a_call_defers_to_its_return_type() {
         serde_json::json!([["Widget", 1]])
     );
     assert_eq!(returns["fields"]["Get"], serde_json::json!([["#0", 1]]));
-    assert_eq!(returns["fields"]["Run"], serde_json::json!([[null, 0]]));
+    // A predefined type is a receiver type name since #4828.
+    assert_eq!(returns["fields"]["Run"], serde_json::json!([["void", 0]]));
 }
 
 #[test]

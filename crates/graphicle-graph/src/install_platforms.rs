@@ -292,9 +292,9 @@ pub fn configure(name: &str, o: &Options, remove: bool) -> Result<Vec<String>> {
                 // left in place (Graphify 0.9.112, 252fdd74).
                 for rel in CLAUDE_AGENTS_MD_FILES {
                     let path = p.join(rel);
-                    if fs::read(&path).is_ok_and(|b| {
-                        String::from_utf8_lossy(&b).contains("## graphicle")
-                    }) {
+                    if fs::read(&path)
+                        .is_ok_and(|b| String::from_utf8_lossy(&b).contains("## graphicle"))
+                    {
                         messages.push(format!(
                             "graphicle section in {} left in place: other agents read it too (`{} codex uninstall` removes it)",
                             path.display(),
@@ -510,7 +510,8 @@ pub fn install(name: &str, o: &Options) -> Result<Vec<String>> {
     {
         // Generic project-only skill installs match the upstream destinations.
         if !(claude_project
-            || o.project && ["copilot", "pi", "kimi", "agents", "kilo", "codebuddy"].contains(&name))
+            || o.project
+                && ["copilot", "pi", "kimi", "agents", "kilo", "codebuddy"].contains(&name))
         {
             messages.extend(configure(name, &actual, false)?);
         }
