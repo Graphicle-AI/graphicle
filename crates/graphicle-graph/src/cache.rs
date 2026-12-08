@@ -963,14 +963,20 @@ impl ExtractionCache {
         let hash = salted_key(&hash, options.salt.as_deref());
         let fp = self.resolve_prompt(options.prompt.as_ref(), options.prompt_file.as_deref());
         let location = options.cache_root.as_deref().unwrap_or(&options.root);
-        let mut entry = self
-            .cache_dir(location, &options.kind, fp.as_deref())?
-            .join(format!("{hash}.json"));
+        let mut entry = entry_path(
+            &self.cache_dir(location, &options.kind, fp.as_deref())?,
+            &options.kind,
+            &hash,
+            false,
+        );
         let mut legacy = false;
         if fp.is_some() && !regular_entry(&entry) && options.allow_legacy {
-            let p = self
-                .cache_dir(location, &options.kind, None)?
-                .join(format!("{hash}.json"));
+            let p = entry_path(
+                &self.cache_dir(location, &options.kind, None)?,
+                &options.kind,
+                &hash,
+                false,
+            );
             if regular_entry(&p) {
                 entry = p;
                 legacy = true;
@@ -1073,10 +1079,17 @@ impl ExtractionCache {
             directories.push(self.cache_dir(location, &options.kind, None)?);
         }
         for directory in directories {
-            match fs::remove_file(directory.join(format!("{hash}.json"))) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+            // A semantic entry may be in its hash shard or, older, flat.
+            let mut entries = vec![directory.join(format!("{hash}.json"))];
+            if options.kind.starts_with("semantic") {
+                entries.push(entry_path(&directory, &options.kind, &hash, true));
+            }
+            for entry in entries {
+                match fs::remove_file(entry) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
         Ok(())
@@ -1134,7 +1147,10 @@ impl ExtractionCache {
             &options.kind,
             fp.as_deref(),
         )?;
-        let entry = dir.join(format!("{hash}.json"));
+        let entry = entry_path(&dir, &options.kind, &hash, true);
+        if let Some(shard) = entry.parent().filter(|_| options.kind.starts_with("semantic")) {
+            fs::create_dir_all(shard).map_err(crate::Error::from)?;
+        }
         atomic_write(&entry, bytes, &format!("{hash}."))?;
         if let Some(syntax) = syntax
             && let Some(dir) = self.syntax_dir(options)
@@ -1299,9 +1315,12 @@ impl ExtractionCache {
             .zip(&salts)
             .map(|(hash, salt)| match (hash, &dir) {
                 (Err(_), _) | (_, None) => Ok(None),
-                (Ok(hash), Some(Ok(dir))) => Ok(Some(
-                    dir.join(format!("{}.json", salted_key(&hash, salt.as_deref()))),
-                )),
+                (Ok(hash), Some(Ok(dir))) => Ok(Some(entry_path(
+                    dir,
+                    &options.kind,
+                    &salted_key(&hash, salt.as_deref()),
+                    false,
+                ))),
                 (Ok(_), Some(Err(e))) => Err(crate::Error::Internal(e.to_string())),
             })
             .collect::<Vec<_>>();
@@ -1746,6 +1765,19 @@ fn atomic_write(path: &Path, bytes: &[u8], prefix: &str) -> Result<()> {
     let temp = f.into_temp_path();
     paths::os_replace_with_fallback(&temp, path).map_err(crate::Error::from)?;
     Ok(())
+}
+/// `_cache_entry_path` (Graphify 0.9.123, c423a05f, #1709): a semantic
+/// entry lives in the shard of its first two hex digits inside its
+/// namespace; an older flat entry there is still read.
+fn entry_path(dir: &Path, kind: &str, hash: &str, for_write: bool) -> PathBuf {
+    let flat = dir.join(format!("{hash}.json"));
+    if kind.starts_with("semantic") && hash.len() >= 2 && hash.is_char_boundary(2) {
+        let shard = dir.join(&hash[..2]).join(format!("{hash}.json"));
+        if for_write || regular_entry(&shard) {
+            return shard;
+        }
+    }
+    flat
 }
 fn json_files(dir: &Path, recursive: bool, files: &mut Vec<PathBuf>) {
     // A cache folder that is a link (one a repository shipped) is not
