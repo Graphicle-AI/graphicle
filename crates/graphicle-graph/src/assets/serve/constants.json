@@ -254,6 +254,32 @@
       }
     },
     {
+      "name": "get_section",
+      "description": "Return the text of a Markdown section (a heading node, with its subsections) or a whole Markdown page, read from the source file. Use it instead of opening the .md file after query_graph or get_node lands on a heading.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string",
+            "description": "Heading label, node ID, or 'path/file.md::Heading' when several files share the heading"
+          },
+          "node_id": {
+            "type": "string",
+            "description": "Alias for label (node id)"
+          },
+          "max_chars": {
+            "type": "integer",
+            "default": 8000,
+            "description": "Cap on returned characters"
+          },
+          "project_path": {
+            "type": "string",
+            "description": "Absolute path to a project directory containing .graphicle/graph.json. Optional — defaults to the graph this server was started with."
+          }
+        }
+      }
+    },
+    {
       "name": "get_neighbors",
       "description": "Get all direct neighbors of a node with edge details.",
       "inputSchema": {

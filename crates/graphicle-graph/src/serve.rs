@@ -588,6 +588,9 @@ pub fn call_graph_tool(
                     sanitize(&get("definition_location"))
                 ));
             }
+            if crate::sections::is_section_node(&crate::sections::node_value(g, i)) {
+                lines.push("  Section: get_section returns this Markdown section's text".into());
+            }
             let community = if crate::build::truthy(field(g, i, "community_name")) {
                 get("community_name")
             } else {
@@ -612,6 +615,47 @@ pub fn call_graph_tool(
                 ));
             }
             Ok(lines.join("\n"))
+        }
+        // The text of a Markdown section (Graphify 0.9.110, 0391b037).
+        "get_section" => {
+            let query = node_query();
+            if query.is_empty() {
+                return Ok(
+                    "Provide a node label or id (accepted keys: label, node_id, id).".into(),
+                );
+            }
+            let i = match crate::sections::resolve_section_query(g, &ctx.index, &query) {
+                Ok(i) => i,
+                Err(e) => return Ok(e),
+            };
+            let max_chars = match &args["max_chars"] {
+                Value::Null => crate::sections::DEFAULT_MAX_CHARS as i64,
+                Value::Number(n) => match n.as_i64() {
+                    Some(n) => n,
+                    None => return Ok("error: max_chars must be an integer".into()),
+                },
+                Value::String(s) => match s.trim().parse::<i64>() {
+                    Ok(n) => n,
+                    Err(_) => return Ok("error: max_chars must be an integer".into()),
+                },
+                _ => return Ok("error: max_chars must be an integer".into()),
+            }
+            .max(1) as usize;
+            let Some(path) = path else {
+                return Ok("No graph file to read sections against.".into());
+            };
+            let node = crate::sections::node_value(g, i);
+            match crate::sections::read_section(
+                &node,
+                &crate::sections::section_root(path),
+                max_chars,
+            ) {
+                Ok(section) => Ok(crate::sections::format_section(
+                    &section,
+                    &sanitize(&label(g, i)),
+                )),
+                Err(reason) => Ok(sanitize(&reason)),
+            }
         }
         "get_neighbors" => {
             let query = node_query();

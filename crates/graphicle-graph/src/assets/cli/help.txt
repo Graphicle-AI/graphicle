@@ -28,11 +28,15 @@ Usage: graphicle-graph <command> [options]
     --undirected         ignore edge direction
   explain "symbol"       node, provenance, and connections
     --all                list every connection (default: the 20 most connected)
+  section "heading"      print the text of a Markdown section (heading and
+                         subsections); "docs/api.md::X" picks X in one file
+                         when several share it
+    --max-chars N        cap on printed characters (default 8000)
   affected "symbol"      reverse impact (--depth N, --relation R)
   god-nodes              architecture hubs (--top N, --json)
-    All navigation commands accept --graph PATH. query, path and explain exit
-    0 with an answer, 3 when a name is ambiguous (the candidates are listed),
-    4 when no node matches.
+    All navigation commands accept --graph PATH. query, path, explain and
+    section exit 0 with an answer, 3 when a name is ambiguous (the
+    candidates are listed), 4 when no node matches.
   diagnose multigraph    edge collapse diagnostics (--json, --max-examples N)
   benchmark [graph.json] whole corpus vs one graph answer (a size ratio,
                          not an agent saving)

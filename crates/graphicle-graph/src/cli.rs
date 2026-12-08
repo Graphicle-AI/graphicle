@@ -434,9 +434,10 @@ pub fn run_as(program: &'static str, args: &[String]) -> Output {
     with_program(program, || run_program(args))
 }
 /// Commands whose free-text arguments may contain a help flag.
-const FREE_TEXT_COMMANDS: [&str; 6] = [
+const FREE_TEXT_COMMANDS: [&str; 7] = [
     "query",
     "explain",
+    "section",
     "path",
     "save-result",
     "install",
@@ -525,6 +526,7 @@ fn run_into(args: &[String], out: &mut Output) -> Result<()> {
         let usage = match command {
             "query" => Some(crate::cli_commands::QUERY_USAGE),
             "explain" => Some(crate::cli_commands::EXPLAIN_USAGE),
+            "section" => Some(crate::cli_commands::SECTION_USAGE),
             _ => None,
         };
         if let Some(usage) = usage {
@@ -533,7 +535,7 @@ fn run_into(args: &[String], out: &mut Output) -> Result<()> {
         }
     }
     let literal = match command {
-        "query" | "explain" | "affected" | "retrieve" => 1,
+        "query" | "explain" | "section" | "affected" | "retrieve" => 1,
         "path" => 2,
         _ => 0,
     };
@@ -584,7 +586,7 @@ fn run_into(args: &[String], out: &mut Output) -> Result<()> {
     match command {
         "extract" => crate::cli_extract::run(&a, out),
         "cluster-only" | "label" => crate::cli_cluster::run(command, &a, out),
-        "query" | "path" | "explain" | "affected" | "god-nodes" | "god_nodes" => {
+        "query" | "path" | "explain" | "section" | "affected" | "god-nodes" | "god_nodes" => {
             crate::cli_commands::query(command, &a, out)
         }
         // Opt-in beyond the upstream port: ranked, cited evidence within a budget.

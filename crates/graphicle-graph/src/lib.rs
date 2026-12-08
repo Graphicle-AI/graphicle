@@ -148,6 +148,8 @@ pub mod resolver_registry;
 pub mod retrieve;
 pub mod ruby_resolution;
 pub mod scip_ingest;
+/// Markdown section text for `section` and `get_section` (Graphify 0.9.110).
+pub mod sections;
 pub mod security;
 pub mod semantic_cleanup;
 pub mod serve;

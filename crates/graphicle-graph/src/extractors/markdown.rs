@@ -75,6 +75,37 @@ fn fence_closes(line: &str, fence: (char, usize)) -> bool {
         c[1].starts_with(fence.0) && c[1].len() >= fence.1 && strip(&c[2]).is_empty()
     })
 }
+/// `(line, level, title)` of every heading the extractor turns into a node:
+/// ATX headings outside fenced blocks (fences are tracked from the first
+/// line, frontmatter included) and below the frontmatter. The section reader
+/// uses it (Graphify 0.9.110, `graphify/sections.py` `_headings`).
+pub fn headings(lines: &[&str]) -> Vec<(usize, usize, String)> {
+    let (_, body_start) = split_frontmatter(lines);
+    let mut out = vec![];
+    let mut fence: Option<(char, usize)> = None;
+    for (i, text) in lines.iter().enumerate() {
+        if let Some(open) = fence {
+            if fence_closes(text, open) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = fence_open(text) {
+            fence = Some(open);
+            continue;
+        }
+        if i < body_start {
+            continue;
+        }
+        if let Some(c) = HEADING.captures(text) {
+            let title = HEADING_CLOSE.replace(strip(&c[2]), "").into_owned();
+            if !title.is_empty() {
+                out.push((i + 1, c[1].len(), title));
+            }
+        }
+    }
+    out
+}
 static PATH_MENTION: LazyLock<Regex> = LazyLock::new(|| {
     regex_compat::compile(
         r"^([A-Za-z0-9_./\-]+\.[A-Za-z0-9]+)::([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)(?:\(\))?$",

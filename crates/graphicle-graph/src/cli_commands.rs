@@ -19,6 +19,9 @@ use std::{
 };
 /// `query` usage, printed for a lone `--help` (Graphify 0.9.97, #4830).
 pub const QUERY_USAGE: &str = "query \"<question>\" [--dfs] [--no-doc-demotion] [--context C] [--seed X] [--budget N] [--depth N] [--graph PATH]";
+/// `section` usage (Graphify 0.9.110, 0391b037).
+pub const SECTION_USAGE: &str =
+    "section \"<heading>\" | \"path/file.md::<heading>\" [--max-chars N] [--graph PATH]";
 /// `explain` usage, printed for a lone `--help` (Graphify 0.9.97).
 pub const EXPLAIN_USAGE: &str = "explain \"<node>\" [--all] [--graph PATH]";
 /// `retrieve <question> [--graph PATH] [--budget N] [--root DIR] [--include-tests] [--json [--explain]]`.
@@ -202,6 +205,52 @@ fn query_loaded(
                 crate::querylog::log_query(
                     &json!({"kind":"path","question":format!("{q} -> {target}"),"corpus":gp,"nodes_returned":hops}),
                 );
+            }
+        }
+        // The text of a Markdown section, read from its file (Graphify
+        // 0.9.110, 0391b037).
+        "section" => {
+            a.require(0, SECTION_USAGE)?;
+            let max_chars = match a.get("max-chars") {
+                None => crate::sections::DEFAULT_MAX_CHARS,
+                Some(raw) => match raw.trim().parse::<i64>() {
+                    Ok(n) => n.max(1) as usize,
+                    Err(_) => {
+                        out.warn(format!("error: --max-chars needs an integer, got '{raw}'"));
+                        out.exit_code = 1;
+                        return Ok(());
+                    }
+                },
+            };
+            let i = match crate::sections::resolve_section_query(&g, index, q) {
+                Ok(i) => i,
+                Err(e) => {
+                    out.line(&e);
+                    out.exit_code = match crate::serve_find::Refusal::of(&e) {
+                        crate::serve_find::Refusal::Ambiguous => crate::cli::EXIT_AMBIGUOUS,
+                        crate::serve_find::Refusal::NotFound => crate::cli::EXIT_NOT_FOUND,
+                    };
+                    return Ok(());
+                }
+            };
+            let node = crate::sections::node_value(&g, i);
+            match crate::sections::read_section(
+                &node,
+                &crate::sections::section_root(&gp),
+                max_chars,
+            ) {
+                Ok(section) => {
+                    let label = search::label(&g, i);
+                    out.line(crate::sections::format_section(&section, &label));
+                    crate::querylog::log_query(
+                        &json!({"kind":"section","question":q,"corpus":gp,"nodes_returned":1}),
+                    );
+                    crate::cli_guard::touch_query(&gp);
+                }
+                Err(reason) => {
+                    out.warn(reason);
+                    out.exit_code = 1;
+                }
             }
         }
         "explain" => {
