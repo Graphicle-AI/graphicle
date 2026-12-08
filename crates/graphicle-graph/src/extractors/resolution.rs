@@ -775,6 +775,65 @@ fn origin(
     }
     *key
 }
+/// `value_local_imports` (Graphify 0.9.124, #5614): the module-level value
+/// imports a local binding reaches, through top-level const aliases.
+fn value_local_imports(
+    key: Key,
+    imports: &FxHashMap<Key, BTreeSet<Key>>,
+    aliases: &FxHashMap<Key, BTreeSet<Key>>,
+) -> BTreeSet<Key> {
+    let mut pending = vec![key];
+    let mut seen = FxHashSet::default();
+    let mut origins = BTreeSet::new();
+    while let Some(binding) = pending.pop() {
+        if !seen.insert(binding) {
+            continue;
+        }
+        origins.extend(imports.get(&binding).into_iter().flatten().copied());
+        pending.extend(aliases.get(&binding).into_iter().flatten().copied());
+    }
+    origins
+}
+/// `exported_candidates(..., values_only=True)` (Graphify 0.9.124, #5614):
+/// the runtime declarations an export can name, through value re-exports
+/// only; a module's own binding is a candidate as it is, and a missing
+/// `default` export is not looked up through star exports.
+fn value_candidates(
+    key: &Key,
+    origins: &FxHashMap<Key, BTreeSet<Key>>,
+    stars: &Stars,
+    default: Option<u32>,
+    seen: &FxHashSet<Key>,
+) -> (BTreeSet<Key>, bool) {
+    if seen.contains(key) {
+        return (BTreeSet::new(), true);
+    }
+    let mut seen = seen.clone();
+    seen.insert(*key);
+    let mut out = BTreeSet::new();
+    let mut cyclic = false;
+    let Some(found) = origins.get(key) else {
+        if Some(key.1) == default {
+            return (out, cyclic);
+        }
+        for p in stars.get(&key.0).into_iter().flatten() {
+            let (branch, c) = value_candidates(&(*p, key.1), origins, stars, default, &seen);
+            out.extend(branch);
+            cyclic |= c;
+        }
+        return (out, cyclic);
+    };
+    for o in found {
+        if o == key || o.0 == key.0 {
+            out.insert(*o);
+        } else {
+            let (branch, c) = value_candidates(o, origins, stars, default, &seen);
+            cyclic |= c;
+            out.extend(branch);
+        }
+    }
+    (out, cyclic)
+}
 fn candidates(
     key: &Key,
     exports: &FxHashMap<Key, BTreeSet<Key>>,
@@ -1149,6 +1208,31 @@ fn apply_pass_facts(
     }
     facts.free_aliases();
     drop(span);
+    // Graphify 0.9.124 (#5614): a call through a scoped const alias of an
+    // imported value resolves only through runtime value exports.
+    let scoped_uses = facts.has_scoped_uses();
+    let mut value_imports: FxHashMap<Key, BTreeSet<Key>> = FxHashMap::default();
+    let mut value_aliases: FxHashMap<Key, BTreeSet<Key>> = FxHashMap::default();
+    let mut value_origins: FxHashMap<Key, BTreeSet<Key>> = FxHashMap::default();
+    let mut value_stars = Stars::default();
+    let mut function_lines: FxHashSet<(P, u32, i64)> = FxHashSet::default();
+    if scoped_uses {
+        for i in facts.imports().filter(|i| i.runtime) {
+            let key = (rs.get(i.file_path), names.id(i.local_name));
+            let origin = (rs.get(i.target_path), names.id(i.imported_name));
+            value_imports.entry(key).or_default().insert(origin);
+        }
+        for (path, alias, target) in facts.value_aliases() {
+            let path = rs.get(path);
+            value_aliases
+                .entry((path, names.id(alias)))
+                .or_default()
+                .insert((path, names.id(target)));
+        }
+        for (path, name, line) in facts.function_lines() {
+            function_lines.insert((rs.get(path), names.id(name), line));
+        }
+    }
     let span = crate::profile::span("assemble.symbol_resolution.exports");
     let mut named = Origins::default();
     let mut exports: FxHashMap<Key, BTreeSet<Key>> = FxHashMap::default();
@@ -1157,6 +1241,9 @@ fn apply_pass_facts(
         let p = rs.get(star.file_path);
         let t = rs.get(star.target_path);
         stars.entry(p).or_default().push(t);
+        if scoped_uses && !star.type_only {
+            value_stars.entry(p).or_default().push(t);
+        }
         if let Some(source) = file_ids.get(&p) {
             let (target_id, target) = reexport_target(t, &mut rs);
             new.add(
@@ -1183,6 +1270,9 @@ fn apply_pass_facts(
         let t = rs.get(n.target_path);
         let key = (p, names.id(n.exported_name));
         named.insert(key, key);
+        if scoped_uses && !n.type_only {
+            value_origins.entry(key).or_default().insert(key);
+        }
         if let Some(source) = file_ids.get(&p) {
             // The namespace symbol only for a file of this batch: an
             // unchanged module read for its exports keeps its own nodes
@@ -1243,6 +1333,23 @@ fn apply_pass_facts(
     for e in facts.exports() {
         let p = rs.get(e.file_path);
         let key = (p, names.id(e.exported_name));
+        if scoped_uses && !(e.type_only || e.type_declaration) {
+            let runtime: BTreeSet<Key> =
+                if let (Some(tp), Some(tn)) = (e.target_path, e.target_name) {
+                    BTreeSet::from([(rs.get(tp), names.id(tn))])
+                } else if let Some(local) = e.local_name {
+                    let local = (p, names.id(local));
+                    let found = value_local_imports(local, &value_imports, &value_aliases);
+                    if found.is_empty() {
+                        BTreeSet::from([local])
+                    } else {
+                        found
+                    }
+                } else {
+                    BTreeSet::new()
+                };
+            value_origins.entry(key).or_default().extend(runtime);
+        }
         let o = if let (Some(tp), Some(tn)) = (e.target_path, e.target_name) {
             Some((rs.get(tp), names.id(tn)))
         } else if let Some(local) = e.local_name {
@@ -1292,6 +1399,48 @@ fn apply_pass_facts(
     };
     let mut owned = all.iter().map(|n| s(n, "id")).collect::<FxHashSet<_>>();
     owned.extend(context_symbol_ids.iter().copied());
+    // `scoped_call_targets` (Graphify 0.9.124, #5614): callable symbols a
+    // scoped import call may name; a callable class marker must be a
+    // top-level function declaration of that line (a same-named type and
+    // function share an id).
+    let mut scoped_call_targets: FxHashSet<Key> = FxHashSet::default();
+    if scoped_uses {
+        let truthy = |n: &Value, k: &str| n.get(k).is_some_and(crate::build::truthy);
+        for n in all.iter().chain(context_nodes.iter()) {
+            if !truthy(n, "_callable") {
+                continue;
+            }
+            let Some(path) = rs.source(s(n, "source_file"), root) else {
+                continue;
+            };
+            let label = s(n, "label")
+                .trim()
+                .trim_matches(['(', ')'])
+                .trim_start_matches('.');
+            let Some(name) = names.get(label) else {
+                continue;
+            };
+            if truthy(n, "_callable_class") {
+                let raw = s(n, "source_location");
+                let raw = raw.strip_prefix('L').unwrap_or(raw);
+                let line = raw
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|_| !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()));
+                if line.is_none_or(|line| !function_lines.contains(&(path, name, line))) {
+                    continue;
+                }
+            }
+            if symbols
+                .get(&(path, name))
+                .is_some_and(|sym| sym_id(*sym, all, context_nodes) == s(n, "id"))
+            {
+                scoped_call_targets.insert((path, name));
+            }
+        }
+    }
+    drop(function_lines);
+    let default_name = names.get("default");
     let salt_siblings = SaltSiblings::new(all);
     drop(span);
     let span = crate::profile::span("assemble.symbol_resolution.retarget");
@@ -1550,6 +1699,53 @@ fn apply_pass_facts(
     drop(span);
     let span = crate::profile::span("assemble.symbol_resolution.uses");
     let mut apply_use = |u: UseRef<'_>| {
+        if let Some((module, imported)) = u.scoped_import {
+            let Some(name) = names.get(imported) else {
+                return;
+            };
+            let key = (rs.get(module), name);
+            let (found, _) = value_candidates(
+                &key,
+                &value_origins,
+                &value_stars,
+                default_name,
+                &FxHashSet::default(),
+            );
+            let (Some(&origin), 1) = (found.iter().next(), found.len()) else {
+                return;
+            };
+            if !owned.contains(u.source_id)
+                || !scoped_call_targets.contains(&origin)
+                || members.contains(&origin)
+            {
+                return;
+            }
+            let Some(sym) = symbols.get(&origin) else {
+                return;
+            };
+            let target = sym_id(*sym, all, context_nodes);
+            let target_file = path_map
+                .get(&origin.0)
+                .map(|&i| paths[i].clone())
+                .unwrap_or_else(|| rs.path(origin.0).to_path_buf());
+            new.add(
+                edges,
+                &mut rs,
+                root,
+                u.source_id,
+                target,
+                u.relation,
+                ImportEvidence {
+                    context: u.context,
+                    line: u.line,
+                    path: u.file_path,
+                    target_file: Some(&target_file),
+                    alias: None,
+                    type_only: false,
+                },
+            );
+            return;
+        }
         let p = rs.get(u.file_path);
         let key = names.get(u.local_name).map(|name| (p, name));
         let target = key

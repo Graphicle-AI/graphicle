@@ -274,6 +274,83 @@ pub fn named_specifiers(n: Node<'_>, s: &[u8], kind: &str) -> Vec<(String, Strin
         })
         .collect()
 }
+/// `_js_named_specifiers(..., type_only=True)` (Graphify 0.9.124, #5614):
+/// the pairs of the specifiers marked `type`.
+fn type_specifiers(n: Node<'_>, s: &[u8], kind: &str) -> FxHashSet<(String, String)> {
+    walk(n)
+        .into_iter()
+        .filter(|c| c.kind_name() == kind && has_type_keyword(*c))
+        .filter_map(|n| {
+            let name = read_text(n.child_by_field_name("name")?, s);
+            let alias = n
+                .child_by_field_name("alias")
+                .map(|n| read_text(n, s))
+                .unwrap_or_else(|| name.clone());
+            (!name.is_empty() && !alias.is_empty()).then_some((name, alias))
+        })
+        .collect()
+}
+/// `_js_has_type_keyword`: a bare `type` keyword child.
+fn has_type_keyword(n: Node<'_>) -> bool {
+    children(n)
+        .iter()
+        .any(|c| c.kind_name() == "type" && !c.is_named())
+}
+/// `_js_export_statement_is_type_only` (Graphify 0.9.124, #5614): `export
+/// type ...`, including `export type * from` that the grammar recovers with
+/// an ERROR at `type`.
+fn export_statement_is_type_only(n: Node<'_>, s: &[u8]) -> bool {
+    has_type_keyword(n)
+        || (children(n).iter().any(|c| c.kind_name() == "*")
+            && named(n)
+                .iter()
+                .any(|c| c.kind_name() == "ERROR" && read_text(*c, s) == "type"))
+}
+/// `_js_in_owned_body`: `n` or an ancestor spans one of `bodies`.
+fn in_owned_body(n: Node<'_>, bodies: &std::collections::BTreeSet<(usize, usize)>) -> bool {
+    let mut node = Some(n);
+    while let Some(c) = node {
+        if bodies.contains(&(c.start_byte(), c.end_byte())) {
+            return true;
+        }
+        node = c.parent();
+    }
+    false
+}
+/// `_collect_js_module_value_bindings` (Graphify 0.9.124, #5614): the
+/// top-level function declarations and `const` aliases of the file.
+fn js_module_value_bindings(root: Node<'_>, s: &[u8], f: &mut JsFileFacts) {
+    for statement in named(root) {
+        let declaration = if statement.kind_name() == "export_statement" {
+            statement.child_by_field_name("declaration")
+        } else {
+            Some(statement)
+        };
+        let Some(declaration) = declaration else {
+            continue;
+        };
+        match declaration.kind_name() {
+            "function_declaration" | "generator_function_declaration" => {
+                if let Some(name) = declaration.child_by_field_name("name") {
+                    f.function_lines.push((
+                        read_text(name, s).into(),
+                        (declaration.start_position().row + 1) as i64,
+                    ));
+                }
+            }
+            "lexical_declaration"
+                if declaration
+                    .child_by_field_name("kind")
+                    .is_some_and(|k| k.kind_name() == "const") =>
+            {
+                for (alias, target) in lexical_aliases(declaration, s) {
+                    f.value_aliases.push((alias.into(), target.into()));
+                }
+            }
+            _ => {}
+        }
+    }
+}
 fn lexical_aliases(n: Node<'_>, s: &[u8]) -> Vec<(String, String)> {
     if n.kind_name() != "lexical_declaration" {
         return vec![];
@@ -570,6 +647,7 @@ fn use_refs(
     for (name, role) in refs {
         let source = f.source(id);
         f.members.push(JsUse {
+scoped: None,
             local_name: name.into(),
             line,
             source,
@@ -610,6 +688,7 @@ fn ts_class_members(n: Node<'_>, s: &[u8], id: &str, f: &mut JsFileFacts) {
             for name in heritage_entries(c, s) {
                 let source = f.source(id);
                 f.members.push(JsUse {
+scoped: None,
                     local_name: name.into(),
                     line: (c.start_position().row + 1) as i64,
                     source,
@@ -683,6 +762,9 @@ struct JsImport {
     imported_name: Box<str>,
     target: u32,
     line: i64,
+    /// A module-level ESM value import (`runtime_module_binding`, Graphify
+    /// 0.9.124, #5614).
+    runtime: bool,
 }
 /// A lexical alias (`const a = b`).
 struct JsAlias {
@@ -711,6 +793,9 @@ struct JsExport {
     target_name: Option<Box<str>>,
     line: i64,
     type_only: bool,
+    /// An exported interface or type alias, never a runtime binding
+    /// (Graphify 0.9.124, #5614).
+    type_declaration: bool,
 }
 /// A use of a name by the body or class `source`, an index into the file's
 /// [`JsFileFacts::sources`].
@@ -720,6 +805,10 @@ struct JsUse {
     source: u32,
     relation: UseRelation,
     context: UseContext,
+    /// A call through a scoped const alias of an imported value: the module
+    /// (an index into the file's targets) and the name it imports
+    /// (`scoped_import`, Graphify 0.9.124, #5614).
+    scoped: Option<(u32, Box<str>)>,
 }
 /// One JS/TS file's facts, bucketed by the pass that produced them, so files
 /// can be processed independently and still be read pass by pass in path
@@ -747,6 +836,12 @@ pub struct JsFileFacts {
     calls: Vec<JsUse>,
     /// Pass 4: class and interface member type references.
     members: Vec<JsUse>,
+    /// Top-level `const alias = target` bindings, exported or not
+    /// (`js_module_value_aliases`, Graphify 0.9.124, #5614).
+    value_aliases: Vec<(Box<str>, Box<str>)>,
+    /// Top-level function declarations, exported or not, with their line
+    /// (`js_module_function_lines`).
+    function_lines: Vec<(Box<str>, i64)>,
 }
 impl JsFileFacts {
     fn new(path: &Path) -> Self {
@@ -777,12 +872,21 @@ impl JsFileFacts {
         self.exports.shrink_to_fit();
         self.calls.shrink_to_fit();
         self.members.shrink_to_fit();
+        self.value_aliases.shrink_to_fit();
+        self.function_lines.shrink_to_fit();
     }
 }
 /// `nodes` is [`walk`] of the file's tree: one pre-order walk serves every
 /// whole-file pass below.
-fn js_declarations_imports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: &mut JsFileFacts) {
+fn js_declarations_imports(
+    path: &Path,
+    parsed: &Parsed,
+    nodes: &[Node<'_>],
+    f: &mut JsFileFacts,
+    owned_bodies: &std::collections::BTreeSet<(usize, usize)>,
+) {
     let s = &parsed.source;
+    js_module_value_bindings(parsed.tree.root_node(), s, f);
     for &n in nodes {
         let line = (n.start_position().row + 1) as i64;
         if n.kind_name() == "export_statement" {
@@ -825,6 +929,7 @@ fn js_declarations_imports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: 
                 // Also a namespace import, for member calls (0.9.106, #5114).
                 for imported in ["*", "default"] {
                     f.imports.push(JsImport {
+runtime: false,
                         local_name: local.as_str().into(),
                         imported_name: imported.into(),
                         target,
@@ -859,8 +964,17 @@ fn js_declarations_imports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: 
                 continue;
             }
             let target = f.target(target);
+            // A module-level value import (Graphify 0.9.124, #5614).
+            let runtime = n.parent().is_some_and(|p| p.kind_name() == "program")
+                && !has_type_keyword(n);
+            let type_imports = if runtime {
+                type_specifiers(n, s, "import_specifier")
+            } else {
+                FxHashSet::default()
+            };
             for (imported, local) in specifiers {
                 f.imports.push(JsImport {
+                    runtime: runtime && !type_imports.contains(&(imported.clone(), local.clone())),
                     local_name: local.into(),
                     imported_name: imported.into(),
                     target,
@@ -869,6 +983,7 @@ fn js_declarations_imports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: 
             }
             if let Some(name) = default {
                 f.imports.push(JsImport {
+                    runtime,
                     local_name: read_text(name, s).into(),
                     imported_name: "default".into(),
                     target,
@@ -877,6 +992,7 @@ fn js_declarations_imports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: 
             }
             if let Some(name) = namespace {
                 f.imports.push(JsImport {
+runtime: false,
                     local_name: name.into(),
                     imported_name: "*".into(),
                     target,
@@ -886,6 +1002,7 @@ fn js_declarations_imports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: 
             for name in required {
                 for imported in ["*", "default"] {
                     f.imports.push(JsImport {
+runtime: false,
                         local_name: name.as_str().into(),
                         imported_name: imported.into(),
                         target,
@@ -896,6 +1013,12 @@ fn js_declarations_imports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: 
         }
     }
     for &n in nodes {
+        // Aliases inside an owned callable are its own (Graphify 0.9.124).
+        if n.kind_name() != "lexical_declaration"
+            || (!owned_bodies.is_empty() && in_owned_body(n, owned_bodies))
+        {
+            continue;
+        }
         for (alias, target) in lexical_aliases(n, s) {
             f.aliases.push(JsAlias {
                 alias: alias.into(),
@@ -992,6 +1115,7 @@ fn cjs_default_export_local(right: Node<'_>, s: &[u8]) -> Option<String> {
 fn cjs_export_facts(n: Node<'_>, s: &[u8], line: i64, f: &mut JsFileFacts) {
     let mut export = |exported: String, local: String| {
         f.exports.push(JsExport {
+type_declaration: false,
             exported_name: exported.into(),
             local_name: Some(local.into()),
             target: None,
@@ -1074,9 +1198,7 @@ fn js_exports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: &mut JsFileFa
     for &n in nodes.iter().filter(|n| n.kind_name() == "export_statement") {
         let line = (n.start_position().row + 1) as i64;
         let clause = first_child(n, &["export_clause"]);
-        let type_only = children(n)
-            .iter()
-            .any(|c| c.kind_name() == "type" && !c.is_named());
+        let type_only = export_statement_is_type_only(n, s);
         if let Some(raw) = module_specifier(n, s) {
             let Some(target) =
                 js::resolve_js_module_path(&raw, path.parent()).map(|p| resolved(&p))
@@ -1101,8 +1223,12 @@ fn js_exports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: &mut JsFileFa
                 });
             }
             if let Some(clause) = clause {
+                let typed = type_specifiers(clause, s, "export_specifier");
                 for (original, exported) in named_specifiers(clause, s, "export_specifier") {
+                    let type_only =
+                        type_only || typed.contains(&(original.clone(), exported.clone()));
                     f.exports.push(JsExport {
+                        type_declaration: false,
                         exported_name: exported.into(),
                         local_name: None,
                         target: Some(target),
@@ -1115,20 +1241,30 @@ fn js_exports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: &mut JsFileFa
             continue;
         }
         if let Some(clause) = clause {
+            let typed = type_specifiers(clause, s, "export_specifier");
             for (local, exported) in named_specifiers(clause, s, "export_specifier") {
+                let type_only = type_only || typed.contains(&(local.clone(), exported.clone()));
                 f.exports.push(JsExport {
+                    type_declaration: false,
                     exported_name: exported.into(),
                     local_name: Some(local.into()),
                     target: None,
                     target_name: None,
                     line,
-                    type_only: false,
+                    type_only,
                 });
             }
             continue;
         }
+        let type_declaration = n.child_by_field_name("declaration").is_some_and(|d| {
+            matches!(
+                d.kind_name(),
+                "interface_declaration" | "type_alias_declaration"
+            )
+        });
         for name in exported_names(n, s) {
             f.exports.push(JsExport {
+                type_declaration,
                 exported_name: name.as_str().into(),
                 local_name: Some(name.into()),
                 target: None,
@@ -1147,6 +1283,7 @@ fn js_exports(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: &mut JsFileFa
                 });
             if let Some(name) = name {
                 f.exports.push(JsExport {
+type_declaration: false,
                     exported_name: "default".into(),
                     local_name: Some(read_text(name, s).into()),
                     target: None,
@@ -1167,6 +1304,9 @@ pub struct TsCallableScope {
     pub bodies: FxHashMap<String, (usize, usize)>,
     pub local_call_offsets: std::collections::BTreeSet<usize>,
     pub calls: Vec<(String, String, i64)>,
+    /// `_ts_import_alias_calls` (Graphify 0.9.124, #5614): (caller,
+    /// imported local name, line).
+    pub import_alias_calls: Vec<(String, String, i64)>,
 }
 impl TsCallableScope {
     /// The scope a file's result records; `None` when it owns no callable
@@ -1174,6 +1314,7 @@ impl TsCallableScope {
     pub fn from_result(
         bodies: Option<&serde_json::Value>,
         offsets: Option<&serde_json::Value>,
+        alias_calls: Option<&serde_json::Value>,
     ) -> Option<Self> {
         let bodies = bodies?.as_object().filter(|b| !b.is_empty())?;
         let span = |v: &serde_json::Value| -> Option<(usize, usize)> {
@@ -1192,6 +1333,19 @@ impl TsCallableScope {
                 .filter_map(|v| v.as_u64().map(|v| v as usize))
                 .collect(),
             calls: vec![],
+            import_alias_calls: alias_calls
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| {
+                    let v = v.as_array()?;
+                    Some((
+                        v.first()?.as_str()?.to_string(),
+                        v.get(1)?.as_str()?.to_string(),
+                        v.get(2)?.as_i64()?,
+                    ))
+                })
+                .collect(),
         })
     }
 }
@@ -1237,6 +1391,7 @@ fn js_calls(path: &Path, parsed: &Parsed, f: &mut JsFileFacts, scope: Option<&Ts
             if let Some(name) = call_identifier(n, s, false) {
                 let source = f.source(&id);
                 f.calls.push(JsUse {
+scoped: None,
                     local_name: name.into(),
                     line: (n.start_position().row + 1) as i64,
                     source,
@@ -1251,10 +1406,35 @@ impl JsFileFacts {
     /// The owned callables' plain calls the extraction left unresolved,
     /// each from its own caller (Graphify 0.9.123, #5593).
     fn push_scope_calls(&mut self, scope: &TsCallableScope) {
+        self.push_owned_calls(scope);
+        // Calls through a scoped const alias of a module-level value import
+        // name that import's module and binding (Graphify 0.9.124, #5614).
+        for (caller, imported, line) in &scope.import_alias_calls {
+            let mut origins = self
+                .imports
+                .iter()
+                .filter(|i| i.runtime && *i.local_name == **imported)
+                .map(|i| (i.target, i.imported_name.clone()));
+            let (Some(origin), None) = (origins.next(), origins.next()) else {
+                continue;
+            };
+            let source = self.source(caller);
+            self.calls.push(JsUse {
+                scoped: Some(origin),
+                local_name: imported.as_str().into(),
+                line: *line,
+                source,
+                relation: UseRelation::Calls,
+                context: UseContext::Call,
+            });
+        }
+    }
+    fn push_owned_calls(&mut self, scope: &TsCallableScope) {
         for (caller, callee, line) in &scope.calls {
             if scope.bodies.contains_key(caller) {
                 let source = self.source(caller);
                 self.calls.push(JsUse {
+scoped: None,
                     local_name: callee.as_str().into(),
                     line: *line,
                     source,
@@ -1295,7 +1475,10 @@ fn js_file_facts_with(
 ) -> JsFileFacts {
     let mut out = JsFileFacts::new(path);
     let nodes = walk(parsed.tree.root_node());
-    js_declarations_imports(path, parsed, &nodes, &mut out);
+    let owned = scope
+        .map(|sc| sc.bodies.values().copied().collect())
+        .unwrap_or_default();
+    js_declarations_imports(path, parsed, &nodes, &mut out, &owned);
     js_exports(path, parsed, &nodes, &mut out);
     js_calls(path, parsed, &mut out, scope);
     js_members(path, parsed, &nodes, &mut out);
@@ -1468,7 +1651,11 @@ fn js_shared_file_facts(
         let Some(parsed) = parse_js_tree(path) else {
             continue;
         };
-        js_declarations_imports(path, &parsed, &walk(parsed.tree.root_node()), facts);
+        let owned = scopes
+            .get(*path)
+            .map(|sc| sc.bodies.values().copied().collect())
+            .unwrap_or_default();
+        js_declarations_imports(path, &parsed, &walk(parsed.tree.root_node()), facts, &owned);
         last = Some(parsed);
     }
     if let Some(parsed) = &last {
@@ -1492,7 +1679,7 @@ fn js_export_facts(path: &Path) -> JsFileFacts {
     let mut f = JsFileFacts::new(path);
     if let Some(parsed) = parse_js_tree(path) {
         let nodes = named(parsed.tree.root_node());
-        js_declarations_imports(path, &parsed, &nodes, &mut f);
+        js_declarations_imports(path, &parsed, &nodes, &mut f, &Default::default());
         js_exports(path, &parsed, &nodes, &mut f);
         f.declarations.clear();
     }
@@ -1578,6 +1765,11 @@ pub fn collect_js_reexport_context(
         return;
     }
     let mut seen: FxHashSet<PathBuf> = paths.iter().map(|p| resolved(p)).collect();
+    // Scoped import calls also follow runtime const aliases (Graphify
+    // 0.9.124, #5614).
+    let collect_runtime = files
+        .iter()
+        .any(|f| f.calls.iter().any(|u| u.scoped.is_some()));
     while let Some(path) = pending.pop_front() {
         if seen.contains(&path) || !live.contains(&path) {
             continue;
@@ -1597,6 +1789,12 @@ pub fn collect_js_reexport_context(
         for a in &exports.aliases {
             aliases.insert(&a.alias, &a.target_name);
         }
+        let mut runtime: FxHashMap<&str, std::collections::BTreeSet<&str>> = FxHashMap::default();
+        if collect_runtime {
+            for (alias, target) in &exports.value_aliases {
+                runtime.entry(alias).or_default().insert(target);
+            }
+        }
         let mut frontier: Vec<Box<str>> = bindings.iter().cloned().collect();
         let mut i = 0;
         while i < frontier.len() {
@@ -1606,9 +1804,16 @@ pub fn collect_js_reexport_context(
                 bindings.insert((*target).into());
                 frontier.push((*target).into());
             }
+            for target in runtime.get(&*frontier[i]).into_iter().flatten() {
+                if !bindings.contains(*target) {
+                    bindings.insert((*target).into());
+                    frontier.push((*target).into());
+                }
+            }
             i += 1;
         }
         drop(aliases);
+        drop(runtime);
         exports.imports.retain(|i| bindings.contains(&i.local_name));
         pending.extend(
             exports
@@ -1676,7 +1881,8 @@ fn append_js_facts(files: Vec<JsFileFacts>, f: &mut SymbolResolutionFacts) {
             e.type_only,
         )
     }));
-    f.uses.extend(facts.js_uses().map(|u| {
+    // A scoped import use has no form among the plain facts.
+    f.uses.extend(facts.js_uses().filter(|u| u.scoped_import.is_none()).map(|u| {
         SymbolUseFact::new(
             u.file_path.into(),
             u.source_id.into(),
@@ -1702,6 +1908,8 @@ pub(crate) struct ImportRef<'a> {
     pub(crate) line: i64,
     /// The function a Python import is local to; `None` at module level.
     pub(crate) scope_id: Option<&'a str>,
+    /// A module-level ESM value import (Graphify 0.9.124, #5614).
+    pub(crate) runtime: bool,
 }
 /// A lexical alias as a resolution pass reads it.
 pub(crate) struct AliasRef<'a> {
@@ -1734,6 +1942,8 @@ pub(crate) struct ExportRef<'a> {
     pub(crate) target_path: Option<&'a Path>,
     pub(crate) target_name: Option<&'a str>,
     pub(crate) type_only: bool,
+    /// An exported interface or type alias (Graphify 0.9.124, #5614).
+    pub(crate) type_declaration: bool,
 }
 /// A use as a resolution pass reads it.
 pub(crate) struct UseRef<'a> {
@@ -1743,6 +1953,9 @@ pub(crate) struct UseRef<'a> {
     pub(crate) relation: &'a str,
     pub(crate) context: &'a str,
     pub(crate) line: i64,
+    /// The module and name of a scoped const alias's import (Graphify
+    /// 0.9.124, #5614).
+    pub(crate) scoped_import: Option<(&'a Path, &'a str)>,
 }
 impl<'a> From<&'a SymbolUseFact> for UseRef<'a> {
     fn from(u: &'a SymbolUseFact) -> Self {
@@ -1753,6 +1966,7 @@ impl<'a> From<&'a SymbolUseFact> for UseRef<'a> {
             relation: &u.relation,
             context: &u.context,
             line: u.line,
+            scoped_import: None,
         }
     }
 }
@@ -1765,6 +1979,10 @@ fn js_use_refs<'a>(f: &'a JsFileFacts, uses: &'a [JsUse]) -> impl Iterator<Item 
         relation: u.relation.as_str(),
         context: u.context.as_str(),
         line: u.line,
+        scoped_import: u
+            .scoped
+            .as_ref()
+            .map(|(t, name)| (f.targets[*t as usize].as_path(), &**name)),
     })
 }
 /// The facts one symbol-resolution pass applies: every JS/TS file's facts in
@@ -1803,6 +2021,7 @@ impl PassFacts {
                 imported_name: &i.imported_name,
                 line: i.line,
                 scope_id: None,
+                runtime: i.runtime,
             })
         });
         js.chain(self.rest.imports.iter().map(|i| ImportRef {
@@ -1812,6 +2031,7 @@ impl PassFacts {
             imported_name: &i.imported_name,
             line: i.line,
             scope_id: i.scope_id.as_deref(),
+            runtime: false,
         }))
     }
     pub(crate) fn aliases(&self) -> impl Iterator<Item = AliasRef<'_>> {
@@ -1879,6 +2099,7 @@ impl PassFacts {
                 target_path: e.target.map(|t| f.targets[t as usize].as_path()),
                 target_name: e.target_name.as_deref(),
                 type_only: e.type_only,
+                type_declaration: e.type_declaration,
             })
         });
         js.chain(self.rest.exports.iter().map(|e| ExportRef {
@@ -1889,7 +2110,31 @@ impl PassFacts {
             target_path: e.target_path.as_deref(),
             target_name: e.target_name.as_deref(),
             type_only: e.type_only,
+            type_declaration: false,
         }))
+    }
+    /// Whether a JS/TS call goes through a scoped const alias of an import
+    /// (`has_scoped_import_calls`, Graphify 0.9.124, #5614).
+    pub(crate) fn has_scoped_uses(&self) -> bool {
+        self.js
+            .iter()
+            .any(|f| f.calls.iter().any(|u| u.scoped.is_some()))
+    }
+    /// `js_module_value_aliases`: (file, alias, target).
+    pub(crate) fn value_aliases(&self) -> impl Iterator<Item = (&Path, &str, &str)> {
+        self.js.iter().flat_map(|f| {
+            f.value_aliases
+                .iter()
+                .map(move |(a, t)| (f.path.as_path(), &**a, &**t))
+        })
+    }
+    /// `js_module_function_lines`: (file, name, line).
+    pub(crate) fn function_lines(&self) -> impl Iterator<Item = (&Path, &str, i64)> {
+        self.js.iter().flat_map(|f| {
+            f.function_lines
+                .iter()
+                .map(move |(n, l)| (f.path.as_path(), &**n, *l))
+        })
     }
     pub(crate) fn module_imports(&self) -> &[(PathBuf, PathBuf, i64, String)] {
         &self.rest.module_imports
@@ -1929,7 +2174,11 @@ impl PassFacts {
     pub(crate) fn free_imports(&mut self) {
         for f in &mut self.js {
             f.imports = Vec::new();
-            if f.star_exports.is_empty() && f.namespace_exports.is_empty() && f.exports.is_empty() {
+            if f.star_exports.is_empty()
+                && f.namespace_exports.is_empty()
+                && f.exports.is_empty()
+                && f.calls.iter().all(|u| u.scoped.is_none())
+            {
                 f.targets = Vec::new();
             }
         }
@@ -2524,7 +2773,13 @@ mod js_unit_tests {
         // a.ts: its first pass from its own (TypeScript) tree, the later ones
         // from c.js's (JavaScript) tree, which was parsed last.
         let mut expected_a = JsFileFacts::new(&a);
-        js_declarations_imports(&a, &ta, &walk(ta.tree.root_node()), &mut expected_a);
+        js_declarations_imports(
+            &a,
+            &ta,
+            &walk(ta.tree.root_node()),
+            &mut expected_a,
+            &Default::default(),
+        );
         let nodes_c = walk(tc.tree.root_node());
         js_exports(&a, &tc, &nodes_c, &mut expected_a);
         js_calls(&a, &tc, &mut expected_a, None);

@@ -27,6 +27,81 @@ pub struct TsCallableScopes<'t> {
     pub local_names: BTreeSet<String>,
     pub local_call_offsets: BTreeSet<usize>,
     pub returned_arrows: BTreeSet<String>,
+    /// Calls of an owned callable through a scoped `const alias = imported`
+    /// binding, as (caller, imported local name, line) (Graphify 0.9.124,
+    /// #5614).
+    pub import_alias_calls: Vec<(String, String, i64)>,
+}
+/// `_ts_import_alias_initializer` (Graphify 0.9.124, #5614): the
+/// initializer of the one direct `const name = identifier` declaration of
+/// `block`, a statement block; `None` for any other shape or when the block
+/// declares `name` more than once.
+fn ts_import_alias_initializer<'t>(block: Node<'t>, name: &str, source: &[u8]) -> Option<Node<'t>> {
+    if block.kind_name() != "statement_block" {
+        return None;
+    }
+    let mut declarations = vec![];
+    for statement in named(block) {
+        if statement.kind_name() != "lexical_declaration" {
+            continue;
+        }
+        for declaration in named(statement) {
+            let Some(target) = declaration.child_by_field_name("name") else {
+                continue;
+            };
+            let mut names = BTreeSet::new();
+            js_collect_pattern_idents(target, source, &mut names);
+            if names.contains(name) {
+                declarations.push((statement, declaration, target));
+            }
+        }
+    }
+    let [(statement, declaration, target)] = declarations[..] else {
+        return None;
+    };
+    let value = declaration.child_by_field_name("value")?;
+    let kind = statement.child_by_field_name("kind")?;
+    (kind.kind_name() == "const"
+        && target.kind_name() == "identifier"
+        && value.kind_name() == "identifier")
+        .then_some(value)
+}
+/// `_ts_rebound_aliases` (Graphify 0.9.124, #5614): every (binding scope,
+/// name) an assignment, update or bare `for ... in/of` target writes, so a
+/// write to a `const` is honoured even when the parser accepts it.
+fn ts_rebound_aliases(
+    root: Node<'_>,
+    source: &[u8],
+    bindings: &mut JsReceiverBindings,
+) -> BTreeSet<(Option<usize>, String)> {
+    let mut rebound = BTreeSet::new();
+    for node in super::resolution_facts::walk(root) {
+        let target = match node.kind_name() {
+            "assignment_expression" | "augmented_assignment_expression" => {
+                node.child_by_field_name("left")
+            }
+            "update_expression" => node.child_by_field_name("argument"),
+            "for_in_statement" if node.child_by_field_name("kind").is_none() => {
+                node.child_by_field_name("left")
+            }
+            _ => continue,
+        };
+        let Some(target) = target.filter(|t| {
+            matches!(
+                t.kind_name(),
+                "identifier" | "object_pattern" | "array_pattern"
+            )
+        }) else {
+            continue;
+        };
+        let mut names = BTreeSet::new();
+        js_collect_pattern_idents(target, source, &mut names);
+        for name in names {
+            let binding = bindings.binding_scope(node, &name, source).map(|b| b.id());
+            rebound.insert((binding, name));
+        }
+    }
+    rebound
 }
 /// `_ts_direct_callables` (Graphify 0.9.123, #5593): the function-valued
 /// `const` bindings of a block, and the inline members of the one object it
@@ -224,6 +299,9 @@ pub(crate) struct Engine<'a, 't> {
     /// TypeScript local callables and returned factory methods (Graphify
     /// 0.9.123, #5593).
     pub ts_scopes: TsCallableScopes<'t>,
+    /// TypeScript: the rebound (scope, name) pairs of the file, computed on
+    /// first use (Graphify 0.9.124, #5614).
+    pub ts_rebound_aliases: Option<BTreeSet<(Option<usize>, String)>>,
     /// JS/TS: names an import binds to a module outside the corpus
     /// (`_js_external_import_names`), computed on first use.
     pub js_external_imports: Option<BTreeSet<String>>,
@@ -320,6 +398,48 @@ pub fn enter_scan_root(root: Option<&Path>) -> ScanRootGuard {
     ScanRootGuard(SCAN_ROOT.with(|old| old.replace(root.map(Path::to_path_buf))))
 }
 impl<'a, 't> Engine<'a, 't> {
+    /// `ts_import_alias_at` (Graphify 0.9.124, #5614): the imported local
+    /// name a call of `name` reaches through the scoped `const name =
+    /// imported` of `binding`, when the alias is declared before the call,
+    /// `imported` is bound by no enclosing scope (a module import), and
+    /// neither is ever rebound.
+    pub fn ts_import_alias_at(
+        &mut self,
+        binding: Node<'t>,
+        name: &str,
+        call: Node<'t>,
+    ) -> Option<String> {
+        let initializer = ts_import_alias_initializer(binding, name, self.source)?;
+        if initializer.end_byte() > call.start_byte() {
+            return None;
+        }
+        let imported = read_text(initializer, self.source);
+        if self
+            .ts_property_receiver_bindings
+            .binding_scope(initializer, &imported, self.source)
+            .is_some()
+        {
+            return None;
+        }
+        if self.ts_rebound_aliases.is_none() {
+            let mut root = call;
+            while let Some(p) = root.parent() {
+                root = p;
+            }
+            self.ts_rebound_aliases = Some(ts_rebound_aliases(
+                root,
+                self.source,
+                &mut self.ts_property_receiver_bindings,
+            ));
+        }
+        let rebound = self.ts_rebound_aliases.as_ref()?;
+        if rebound.contains(&(Some(binding.id()), name.to_string()))
+            || rebound.contains(&(None, imported.clone()))
+        {
+            return None;
+        }
+        Some(imported)
+    }
     pub fn is(&self, lang: &str) -> bool {
         // `ts_module == format!("tree_sitter_{lang}")` without allocating:
         // this runs for every syntax node.
@@ -2348,6 +2468,7 @@ pub fn extract_generic_with(
         ),
         ts_property_receiver_types: BTreeMap::new(),
         ts_scopes: TsCallableScopes::default(),
+        ts_rebound_aliases: None,
         js_external_imports: None,
         field_order: vec![],
         java_static_fields: vec![],
@@ -2463,6 +2584,7 @@ pub fn extract_generic_with(
             super::resolution_facts::TsCallableScope::from_result(
                 result.get("_ts_owned_callable_bodies"),
                 result.get("_ts_local_call_offsets"),
+                result.get("_ts_import_alias_calls"),
             )
             .as_ref(),
         )

@@ -1579,6 +1579,20 @@ impl<'a, 't> Engine<'a, 't> {
                             .get(&binding.id())
                             .and_then(|m| m.get(name))
                             .cloned();
+                        // A scoped `const alias = imported` binding is
+                        // resolved later through the import (Graphify
+                        // 0.9.124, #5614).
+                        if target.is_none()
+                            && self.ts_scopes.body_owners.contains_key(caller)
+                            && n.kind_name() == "call_expression"
+                            && let Some(imported) = self.ts_import_alias_at(binding, name, n)
+                        {
+                            self.ts_scopes.import_alias_calls.push((
+                                caller.to_string(),
+                                imported,
+                                (n.start_position().row + 1) as i64,
+                            ));
+                        }
                     } else if !defer {
                         if (self.is("python") || self.js()) && !call.member && !local_import_shadow
                         {
@@ -2781,6 +2795,7 @@ impl<'a, 't> Engine<'a, 't> {
                     .collect(),
             );
             out["_ts_local_call_offsets"] = json!(self.ts_scopes.local_call_offsets);
+            out["_ts_import_alias_calls"] = json!(self.ts_scopes.import_alias_calls);
         }
         if !fields.is_empty() {
             out["member_field_tables"] = json!(fields);

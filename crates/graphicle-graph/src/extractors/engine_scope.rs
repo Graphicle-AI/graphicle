@@ -918,6 +918,7 @@ fn js_scope_bindings(scope: Node<'_>, source: &[u8], ignore_require: bool) -> BT
                     | "generator_function_declaration"
                     | "class_declaration"
                     | "abstract_class_declaration"
+                    | "enum_declaration"
             ) && let Some(declared) = child.child_by_field_name("name")
             {
                 bound.insert(read_text(declared, source));
