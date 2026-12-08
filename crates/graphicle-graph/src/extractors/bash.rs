@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.103 (16218bfc), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.103 (16218bfc) to 0.9.123, Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/bash.py
 //! Complete Graphify Bash extraction, including source-path inference and call provenance.
 
@@ -26,6 +26,49 @@ static SOURCE_DIRNAME: LazyLock<Regex> =
 static LEADING_VAR: LazyLock<Regex> =
     LazyLock::new(|| compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)[^}]*\}|^\$([A-Za-z_][A-Za-z0-9_]*)"));
 static DIRNAME_IDIOM: LazyLock<Regex> = LazyLock::new(|| compile(r"dirname[^)]*\)((?:/\.\.)*)"));
+/// The literal path after the idiom's closing `&& pwd)` (Graphify 0.9.123,
+/// #5560): `"$(cd "$(dirname "$0")/.." && pwd)/lib/x"` -> `/lib/x`.
+static PWD_SUFFIX: LazyLock<Regex> =
+    LazyLock::new(|| compile(r"&&\s*pwd\s*\)((?:/[A-Za-z0-9._-]+)+)/?$"));
+/// The same, written inline in a `source` argument (#5562).
+static INLINE_PWD_PATH: LazyLock<Regex> =
+    LazyLock::new(|| compile(r"&&\s*pwd\s*\)/((?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+)$"));
+/// A path in the script's own folder, `$(dirname "$0")/x.sh` (#5575).
+static DIRNAME_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    compile(concat!(
+        r#"^\$\(dirname\s+"?\$(?:0|\{0\}|BASH_SOURCE|\{BASH_SOURCE(?:\[0\])?\})"?\s*\)"#,
+        r"/((?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+)$",
+    ))
+});
+/// `$VAR/rest` or `${VAR}/rest` (ffc38121).
+static VAR_PATH: LazyLock<Regex> =
+    LazyLock::new(|| compile(r"^\$(?:\{(\w+)\}|(\w+))/([\w.-]+(?:/[\w.-]+)*)$"));
+/// Keywords that open a branch or loop body; never a callee (#5572).
+const KEYWORDS: &[&str] = &["if", "then", "elif", "else", "do", "while", "until"];
+/// `_bash_inline_script_dir_path` (#5562): the file a `source` argument
+/// names with the script-dir idiom inline, as in
+/// `. "$(cd "$(dirname "$0")/.." && pwd)/lib/x.sh"`; a `..` in the literal
+/// path after it is not followed.
+fn inline_script_dir_path(raw: &str, script_dir: &Path) -> Option<PathBuf> {
+    if !raw.starts_with("$(cd ") || !raw.contains("dirname") {
+        return None;
+    }
+    if !raw.contains("BASH_SOURCE") && !raw.contains("$0") {
+        return None;
+    }
+    let tail = INLINE_PWD_PATH.captures(raw)?;
+    if tail[1].split('/').any(|s| s == "..") {
+        return None;
+    }
+    let hops = DIRNAME_IDIOM
+        .captures(raw)
+        .map_or(0, |c| c[1].matches("..").count());
+    let mut base = script_dir.to_path_buf();
+    for _ in 0..hops {
+        base = parent(&base);
+    }
+    Some(base.join(&tail[1]))
+}
 const SOURCE_COMMANDS: &[&str] = &["source", "."];
 const RUNNERS: &[&str] = &["bash", "sh", "zsh", "ksh", "dash"];
 /// Non-shell interpreters a pipeline orchestrator hands a script path to
@@ -78,6 +121,13 @@ pub fn bash_assignment_base(value: &str, script_dir: &Path) -> Option<PathBuf> {
         for _ in 0..count {
             base = parent(&base);
         }
+        // A literal suffix after `pwd)` names a folder below that base
+        // (#5560); one with `..` leaves the base at the idiom's folder.
+        if let Some(tail) = PWD_SUFFIX.captures(value)
+            && !tail[1].split('/').any(|s| s == "..")
+        {
+            base = base.join(tail[1].trim_start_matches('/'));
+        }
         return Some(base);
     }
     if value.contains(['$', '`']) {
@@ -103,19 +153,24 @@ fn inside_expansion(node: Node<'_>) -> bool {
     }
     false
 }
+/// Whether a command emits call edges (Graphify 0.9.123, #5561): a `$(fn)`
+/// used as a statement's command name and process substitutions do not;
+/// anywhere else (an assignment, an argument, a test) a `$(fn)` runs fn.
 fn call_allowed(node: Node<'_>) -> bool {
     let mut current = node.parent();
-    let mut substitution = false;
     while let Some(n) = current {
         match n.kind() {
             "process_substitution" => return false,
-            "command_substitution" => substitution = true,
-            "variable_assignment" if substitution => return true,
+            "command_substitution"
+                if n.parent().is_some_and(|p| p.kind() == "command_name") =>
+            {
+                return false;
+            }
             _ => (),
         }
         current = n.parent();
     }
-    !substitution
+    true
 }
 struct Extractor<'tree, 'source> {
     source: &'source [u8],
@@ -133,6 +188,10 @@ struct Extractor<'tree, 'source> {
     bodies: Vec<(String, Option<Node<'tree>>)>,
     defined: HashSet<String>,
     bases: HashMap<String, PathBuf>,
+    /// Top-level assignments for script invocations (ffc38121): the end
+    /// byte of the assignment and its folder; None when assigned more than
+    /// once or not a tracked folder.
+    invocation_bases: HashMap<String, (usize, Option<PathBuf>)>,
     /// The scan root ([`super::markdown::active_scan_root`]), absolute, and
     /// where it resolves to: the tree a path this script names must stay in.
     root: Option<PathBuf>,
@@ -260,7 +319,14 @@ impl<'tree> Extractor<'tree, '_> {
             let dirname = SOURCE_DIRNAME
                 .captures(raw)
                 .filter(|c| c.get(0).unwrap().start() == 0);
-            if let Some(captured) = dirname {
+            // The script-dir idiom inline, with no variable (#5562).
+            if let Some(inline) = inline_script_dir_path(raw, &script_dir) {
+                if let Some(resolved) = self.probe(&inline)
+                    && crate::inputs::is_file(&resolved)
+                {
+                    self.import_resolved(&resolved, &fsutil::path_string(&resolved), line, true);
+                }
+            } else if let Some(captured) = dirname {
                 let variable = &captured[1];
                 let base = if let Some(base) = self.bases.get(variable) {
                     parent(base)
@@ -362,26 +428,9 @@ impl<'tree> Extractor<'tree, '_> {
                 self.source_command(trim(&raw).trim_matches(['\'', '"']), line)?;
             }
         } else if !is_defined {
-            let mut raw = command
-                .as_ref()
-                .filter(|s| !s.is_empty() && s.ends_with(".sh"))
-                .cloned();
-            if command.as_deref().is_some_and(|s| RUNNERS.contains(&s))
-                && let Some(arg) = args.first()
-            {
-                raw = self.literal(*arg);
-            }
-            if raw.is_none() {
-                let candidate = read_text(name_node, self.source);
-                let candidate = trim(&candidate).trim_matches(['\'', '"']);
-                if candidate.ends_with(".sh") && candidate.contains('$') {
-                    raw = bash_source_suffix(candidate, false).filter(|s| !s.is_empty());
-                }
-            }
-            if let Some(raw) = raw.filter(|s| !s.is_empty() && s.ends_with(".sh"))
-                && let Some(resolved) = self.probe(&parent(&self.path).join(raw))
-                && crate::inputs::is_file(&resolved)
-            {
+            let runner = command.as_deref().is_some_and(|s| RUNNERS.contains(&s)) && !args.is_empty();
+            let operand = if runner { args[0] } else { name_node };
+            if let Some(resolved) = self.invoked_script(operand, runner) {
                 let mut target = resolved.clone();
                 if !self.path.is_absolute() {
                     let cwd = resolve(&std::env::current_dir().map_err(crate::Error::from)?)?;
@@ -468,14 +517,75 @@ impl<'tree> Extractor<'tree, '_> {
         }
         Ok(())
     }
+    /// `invoked_script` (Graphify 0.9.123: 8b196afa #5575, ffc38121,
+    /// 4c8f0c76): the script a command runs. A literal operand is a path
+    /// beside this script; `$(dirname "$0")/x.sh` is one in its own folder;
+    /// `$VAR/x` uses the folder a single earlier top-level assignment gave
+    /// VAR; a direct `$X/x.sh` keeps the script-dir guess. An extensionless
+    /// operand needs a `/` and a bash or sh shebang. Every candidate passes
+    /// [`Extractor::probe`] and `inputs::is_file`.
+    fn invoked_script(&self, operand: Node<'tree>, runner: bool) -> Option<PathBuf> {
+        let mut raw = self.literal(operand);
+        let full = read_text(operand, self.source);
+        let mut word: &str = &full;
+        let mut base = parent(&self.path);
+        if raw.is_none() {
+            word = word.strip_prefix('"').unwrap_or(word);
+            word = word.strip_suffix('"').unwrap_or(word);
+            if let Some(own) = DIRNAME_PATH
+                .captures(word)
+                .filter(|c| !c[1].split('/').any(|s| s == ".."))
+            {
+                raw = Some(own[1].to_string());
+            } else if let Some(m) = VAR_PATH.captures(word)
+                && let Some(entry) = self
+                    .invocation_bases
+                    .get(m.get(1).or_else(|| m.get(2)).unwrap().as_str())
+            {
+                let (offset, tracked) = entry;
+                let tracked = tracked.as_ref()?;
+                if *offset >= operand.start_byte() || m[3].split('/').any(|s| s == "..") {
+                    return None;
+                }
+                base = tracked.clone();
+                raw = Some(m[3].to_string());
+            } else if !runner && word.starts_with('$') && word.ends_with(".sh") {
+                raw = bash_source_suffix(word, false);
+            }
+        }
+        let raw = raw.filter(|r| !r.is_empty())?;
+        if !raw.ends_with(".sh") {
+            // A bare command is looked up on PATH: only an extensionless
+            // path operand is inspected.
+            let has_suffix = !crate::path_syntax::suffix(raw.rsplit('/').next().unwrap_or("")).is_empty();
+            if has_suffix || raw.starts_with('-') || !word.contains('/') {
+                return None;
+            }
+        }
+        let resolved = self.probe(&base.join(&raw))?;
+        if !crate::inputs::is_file(&resolved) {
+            return None;
+        }
+        if !raw.ends_with(".sh")
+            && !matches!(
+                crate::detect_types::shebang_interpreter(&resolved).as_deref(),
+                Some("bash" | "sh")
+            )
+        {
+            return None;
+        }
+        Some(resolved)
+    }
     fn walk(&mut self, node: Node<'tree>, parent_id: &str) -> Result<()> {
         if node.kind() == "function_definition" {
             if let Some(name) = self.function_name(node).filter(|s| !s.is_empty()) {
                 let id = make_id([self.stem.as_str(), name.as_str()]);
                 let line = node.start_position().row + 1;
                 self.node(&id, &format!("{name}()"), line, "bash_function");
+                // Its file defines it, inside another function's body too,
+                // as bash does (#5573).
                 self.edge(
-                    parent_id,
+                    &self.file.clone(),
                     &id,
                     "defines",
                     EdgeEvidence {
@@ -543,7 +653,21 @@ impl<'tree> Extractor<'tree, '_> {
                 && call_allowed(child)
                 && let Some(name_node) =
                     child.child_by_field_name("name").or_else(|| child.child(0))
-                && let Some(name) = self.literal(name_node).filter(|s| !s.is_empty())
+                && let Some(name) = self
+                    .literal(name_node)
+                    .and_then(|name| {
+                        // A line of assignments read with the next line's
+                        // keyword as one command (#5572): the call is the
+                        // first word after it, a `!` aside.
+                        if KEYWORDS.contains(&name.as_str()) {
+                            children(child)
+                                .find(|w| w.kind() == "word" && read_text(*w, self.source) != "!")
+                                .and_then(|w| self.literal(w))
+                        } else {
+                            Some(name)
+                        }
+                    })
+                    .filter(|s| !s.is_empty())
             {
                 if self.defined.contains(&name) {
                     let target = make_id([self.stem.as_str(), name.as_str()]);
@@ -606,6 +730,7 @@ pub fn extract_bash(path: &Path) -> Result<Value> {
         bodies: vec![],
         defined: HashSet::new(),
         bases: HashMap::new(),
+        invocation_bases: HashMap::new(),
         root: None,
         real_root: None,
     };
@@ -629,6 +754,22 @@ pub fn extract_bash(path: &Path) -> Result<Value> {
     );
     ex.prescan(tree.root_node());
     for assignment in children(tree.root_node()).filter(|n| n.kind() == "variable_assignment") {
+        // Script invocations read each top-level assignment once; a
+        // repeated one makes the folder uncertain (ffc38121).
+        if let Some(name) = assignment.child_by_field_name("name") {
+            let text = read_text(name, &source);
+            let name = trim(&text);
+            if !name.is_empty() {
+                let base = assignment
+                    .child_by_field_name("value")
+                    .and_then(|value| bash_assignment_base(&read_text(value, &source), &parent(path)));
+                let repeated = ex.invocation_bases.contains_key(name);
+                ex.invocation_bases.insert(
+                    name.into(),
+                    (assignment.end_byte(), if repeated { None } else { base }),
+                );
+            }
+        }
         if let (Some(name), Some(value)) = (
             assignment.child_by_field_name("name"),
             assignment.child_by_field_name("value"),
