@@ -204,10 +204,7 @@ pub fn is_file_node(graph: &Graph, node: usize) -> Result<bool> {
         return Ok(false);
     }
     let source = get(attrs, "source_file", "");
-    if source.is_string()
-        && truthy(&source)
-        && build_labels::is_file_node_label(&label, &source)
-    {
+    if source.is_string() && truthy(&source) && build_labels::is_file_node_label(&label, &source) {
         return Ok(true);
     }
     let text = as_text(&label)?;
@@ -251,7 +248,10 @@ pub fn is_contains_only_ast_node(graph: &Graph, node: usize) -> bool {
 pub fn is_json_key_node(graph: &Graph, node: usize) -> Result<bool> {
     let src = source(graph, node);
     // Non-string attributes are no JSON key (Graphify 0.9.124, 1014fe9a).
-    if !src.as_str().is_some_and(|s| s.to_lowercase().ends_with(".json")) {
+    if !src
+        .as_str()
+        .is_some_and(|s| s.to_lowercase().ends_with(".json"))
+    {
         return Ok(false);
     }
     let label = get(&graph.nodes[node].attributes, "label", "");

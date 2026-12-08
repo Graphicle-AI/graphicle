@@ -39,6 +39,9 @@ fn budget_hint_for_document_edges_without_call_context() {
         let text = text.as_str().unwrap();
         assert!(text.contains(notice), "{budget}: {text}");
         assert!(text.contains("get_node"), "{budget}: {text}");
-        assert!(!text.contains("context_filter=['call']"), "{budget}: {text}");
+        assert!(
+            !text.contains("context_filter=['call']"),
+            "{budget}: {text}"
+        );
     }
 }

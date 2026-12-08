@@ -62,7 +62,10 @@ fn update_of_importer_keeps_salted_import_target() {
             vec![
                 ("foo.h", "int foo(void);\n"),
                 ("foo.c", "#include \"foo.h\"\nint foo(void) { return 1; }\n"),
-                ("main.c", "#include \"foo.h\"\nint main(void) { return foo(); }\n"),
+                (
+                    "main.c",
+                    "#include \"foo.h\"\nint main(void) { return foo(); }\n",
+                ),
             ],
             "main.c",
         ),
@@ -78,7 +81,10 @@ fn update_of_importer_keeps_salted_import_target() {
         (
             "ts",
             vec![
-                ("src/index.ts", "export function a(): number { return 1; }\n"),
+                (
+                    "src/index.ts",
+                    "export function a(): number { return 1; }\n",
+                ),
                 ("src/index.js", "export function b() { return 2; }\n"),
                 (
                     "src/use.ts",
@@ -104,13 +110,15 @@ fn update_of_importer_keeps_salted_import_target() {
             let (inc_nodes, inc_edges) = shape(&incremental);
             let (full_nodes, full_edges) = shape(&full);
             assert_eq!(
-                inc_nodes, full_nodes,
+                inc_nodes,
+                full_nodes,
                 "{tree} {command}: only in update {:?}; only in full {:?}",
                 inc_nodes.difference(&full_nodes).collect::<Vec<_>>(),
                 full_nodes.difference(&inc_nodes).collect::<Vec<_>>()
             );
             assert_eq!(
-                inc_edges, full_edges,
+                inc_edges,
+                full_edges,
                 "{tree} {command}: only in update {:?}; only in full {:?}",
                 inc_edges.difference(&full_edges).collect::<Vec<_>>(),
                 full_edges.difference(&inc_edges).collect::<Vec<_>>()

@@ -1525,16 +1525,33 @@ pub fn collect_js_reexport_context(
 ) {
     let mut pending: std::collections::VecDeque<PathBuf> = files
         .iter()
-        .flat_map(|f| f.imports.iter().map(|i| f.targets[i.target as usize].clone()))
+        .flat_map(|f| {
+            f.imports
+                .iter()
+                .map(|i| f.targets[i.target as usize].clone())
+        })
         .collect();
     for f in files.iter() {
-        pending.extend(f.exports.iter().filter_map(|e| e.target).map(|t| f.targets[t as usize].clone()));
+        pending.extend(
+            f.exports
+                .iter()
+                .filter_map(|e| e.target)
+                .map(|t| f.targets[t as usize].clone()),
+        );
     }
     for f in files.iter() {
-        pending.extend(f.star_exports.iter().map(|e| f.targets[e.target as usize].clone()));
+        pending.extend(
+            f.star_exports
+                .iter()
+                .map(|e| f.targets[e.target as usize].clone()),
+        );
     }
     for f in files.iter() {
-        pending.extend(f.namespace_exports.iter().map(|e| f.targets[e.target as usize].clone()));
+        pending.extend(
+            f.namespace_exports
+                .iter()
+                .map(|e| f.targets[e.target as usize].clone()),
+        );
     }
     if pending.is_empty() {
         return;

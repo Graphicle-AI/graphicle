@@ -1454,7 +1454,10 @@ impl ExtractionCache {
         let mut owner_by_id: BTreeMap<String, Option<String>> = BTreeMap::new();
         if edges.iter().any(|e| source_of(e).is_none()) {
             for n in nodes {
-                let Some(id) = n.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                let Some(id) = n
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
                 else {
                     continue;
                 };

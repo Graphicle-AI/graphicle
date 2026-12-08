@@ -511,7 +511,16 @@ pub fn install(name: &str, o: &Options) -> Result<Vec<String>> {
         // Generic project-only skill installs match the upstream destinations.
         if !(claude_project
             || o.project
-                && ["copilot", "pi", "kimi", "minimax", "agents", "kilo", "codebuddy"].contains(&name))
+                && [
+                    "copilot",
+                    "pi",
+                    "kimi",
+                    "minimax",
+                    "agents",
+                    "kilo",
+                    "codebuddy",
+                ]
+                .contains(&name))
         {
             messages.extend(configure(name, &actual, false)?);
         }
