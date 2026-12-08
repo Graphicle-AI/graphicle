@@ -590,6 +590,27 @@ pub fn python_local_class_bindings(
         .collect();
     (bindings, factories)
 }
+/// `_python_is_overload` (Graphify 0.9.128, 124796a4): `@overload`,
+/// `@typing.overload` or `@t.overload`, a stub Python discards.
+pub fn python_is_overload(func: Node<'_>, source: &[u8]) -> bool {
+    let Some(parent) = func
+        .parent()
+        .filter(|p| p.kind_name() == "decorated_definition")
+    else {
+        return false;
+    };
+    children(parent)
+        .into_iter()
+        .filter(|d| d.kind_name() == "decorator")
+        .any(|decorator| {
+            let text = named(decorator)
+                .into_iter()
+                .next()
+                .map(|e| read_text(e, source))
+                .unwrap_or_default();
+            text == "overload" || text.ends_with(".overload")
+        })
+}
 /// `_python_is_property` (0.9.87, #4337): `@property`, `@cached_property` or
 /// `@x.getter`; reading the attribute runs the function.
 pub fn python_is_property(func: Node<'_>, source: &[u8]) -> bool {

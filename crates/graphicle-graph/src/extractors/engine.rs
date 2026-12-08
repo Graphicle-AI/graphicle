@@ -270,6 +270,9 @@ pub(crate) struct Engine<'a, 't> {
     /// C++: the file's `namespace N = outer::net;` aliases, read on the
     /// first qualified type reference (Graphify 0.9.127, #5219).
     pub cpp_namespace_aliases: Option<BTreeMap<String, String>>,
+    /// Python: callable ids an `@overload` stub claimed first; the
+    /// implementation moves them (Graphify 0.9.128, 124796a4).
+    pub python_overload_stubs: BTreeSet<String>,
     /// Python: the labels of the file's non-method definitions; a bare `f()`
     /// in a method body never names a method (Graphify 0.9.101).
     pub python_free_labels: Table,
@@ -1744,6 +1747,20 @@ impl<'a, 't> Engine<'a, 't> {
             overloads.as_array_mut().unwrap().push(info);
         }
         self.callable.insert(id.clone());
+        if self.is("python") {
+            // `@overload` stubs mint the implementation's id, so the first
+            // stub claimed the node and it pointed at a body that never
+            // runs. Python keeps the undecorated `def` that follows: move the
+            // node there. Overloads with no implementation stay (Graphify
+            // 0.9.128, 124796a4).
+            if python_is_overload(n, self.source) {
+                self.python_overload_stubs.insert(id.clone());
+            } else if self.python_overload_stubs.remove(&id)
+                && let Some(node) = self.nodes.iter_mut().find(|v| v["id"] == id.as_str())
+            {
+                node["source_location"] = json!(format!("L{line}"));
+            }
+        }
         if cpp_member && let Some(declarator) = n.child_by_field_name("declarator") {
             let record = super::engine_cpp::cpp_member_record(n, declarator, &name, self.source);
             self.push_cpp_member_record(&id, record);
@@ -2633,6 +2650,7 @@ pub fn extract_generic_with(
         cpp_unknown_fields: BTreeMap::new(),
         cpp_qualified: BTreeMap::new(),
         cpp_namespace_aliases: None,
+        python_overload_stubs: BTreeSet::new(),
         python_free_labels: Table::new(),
         seen_calls: BTreeSet::new(),
         preserve_call_sites,
