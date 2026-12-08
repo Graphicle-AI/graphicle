@@ -878,3 +878,170 @@ pub fn cpp_member_record(node: Node<'_>, declarator: Node<'_>, name: &str, sourc
     });
     record
 }
+
+/// `_cpp_plain_template_parameters`: the names of a template whose
+/// parameters are all plain `class T` / `typename T`, else none.
+fn cpp_plain_template_parameters(node: Option<Node<'_>>, source: &[u8]) -> Vec<String> {
+    let Some(node) = node.filter(|n| n.kind_name() == "template_declaration") else {
+        return vec![];
+    };
+    if named(node)
+        .iter()
+        .filter(|c| c.kind_name() != "comment")
+        .count()
+        != 2
+    {
+        return vec![];
+    }
+    let mut names = vec![];
+    for parameter in node
+        .child_by_field_name("parameters")
+        .map(named)
+        .unwrap_or_default()
+    {
+        let inner = named(parameter);
+        if parameter.kind_name() != "type_parameter_declaration"
+            || inner.len() != 1
+            || inner[0].kind_name() != "type_identifier"
+        {
+            return vec![];
+        }
+        names.push(read_text(inner[0], source));
+    }
+    let unique = names.iter().collect::<BTreeSet<_>>().len() == names.len();
+    if unique { names } else { vec![] }
+}
+
+fn compact(node: Node<'_>, source: &[u8]) -> String {
+    read_text(node, source).split_whitespace().collect()
+}
+
+/// `_cpp_zero_arg_member_signature`: the return type and qualifiers of a
+/// parameterless member returning a primitive type, else `None`.
+fn cpp_zero_arg_member_signature(node: Node<'_>, source: &[u8]) -> Option<(String, Vec<String>)> {
+    let type_node = node
+        .child_by_field_name("type")
+        .filter(|t| t.kind_name() == "primitive_type")?;
+    let declarator = node
+        .child_by_field_name("declarator")
+        .filter(|d| d.kind_name() == "function_declarator")?;
+    if named(node).iter().any(|c| {
+        !matches!(
+            c.kind_name(),
+            "primitive_type" | "function_declarator" | "compound_statement" | "comment"
+        )
+    }) {
+        return None;
+    }
+    let name = declarator.child_by_field_name("declarator")?;
+    let parameters = declarator.child_by_field_name("parameters")?;
+    if parameters.named_child_count() > 0 {
+        return None;
+    }
+    let suffix = named(declarator)
+        .into_iter()
+        .filter(|c| *c != name)
+        .collect::<Vec<_>>();
+    if suffix.iter().any(|c| {
+        !matches!(
+            c.kind_name(),
+            "parameter_list" | "type_qualifier" | "ref_qualifier" | "noexcept"
+        ) || (c.kind_name() == "noexcept" && c.named_child_count() > 0)
+    }) {
+        return None;
+    }
+    Some((
+        read_text(type_node, source),
+        suffix.iter().map(|c| compact(*c, source)).collect(),
+    ))
+}
+
+/// `_cpp_primary_template_function_name` (Graphify 0.9.106, 7d978cdf): an
+/// out-of-line `template<class T> int Box<T>::Get() {}` names `Box::Get`
+/// when `Box` is the one same-scope primary template here, its parameters
+/// are spelled as the definition's arguments, and it declares exactly one
+/// matching parameterless member. Overloads and dependent signatures stay
+/// unmatched.
+pub fn cpp_primary_template_function_name(
+    node: Node<'_>,
+    source: &[u8],
+    classes: &BTreeMap<String, Vec<Node<'_>>>,
+) -> Option<String> {
+    let parameters = cpp_plain_template_parameters(node.parent(), source);
+    let signature = cpp_zero_arg_member_signature(node, source);
+    let (false, Some(signature)) = (parameters.is_empty(), signature) else {
+        return None;
+    };
+    let declarator = node
+        .child_by_field_name("declarator")?
+        .child_by_field_name("declarator")?;
+    if declarator.kind_name() != "qualified_identifier" {
+        return None;
+    }
+    let owner = declarator
+        .child_by_field_name("scope")
+        .filter(|o| o.kind_name() == "template_type")?;
+    let member = declarator
+        .child_by_field_name("name")
+        .filter(|m| m.kind_name() == "identifier")?;
+    let owner_name = owner
+        .child_by_field_name("name")
+        .filter(|n| n.kind_name() == "type_identifier")?;
+    let arguments = owner.child_by_field_name("arguments")?;
+    if named(arguments)
+        .into_iter()
+        .map(|c| compact(c, source))
+        .collect::<Vec<_>>()
+        != parameters
+    {
+        return None;
+    }
+    let name = read_text(owner_name, source);
+    let candidates = classes.get(&crate::ids::normalize_id(&name))?;
+    let [primary] = candidates[..] else {
+        return None;
+    };
+    let template = primary.parent();
+    let scope = node.parent().and_then(|p| p.parent());
+    let scope = scope.filter(|s| matches!(s.kind_name(), "translation_unit" | "declaration_list"))?;
+    let template = template.filter(|t| t.parent() == Some(scope))?;
+    if cpp_plain_template_parameters(Some(template), source).len() != parameters.len()
+        || primary
+            .child_by_field_name("name")
+            .map(|n| read_text(n, source))
+            .as_deref()
+            != Some(name.as_str())
+    {
+        return None;
+    }
+    let body = primary.child_by_field_name("body")?;
+    let method = read_text(member, source);
+    let wanted = crate::ids::normalize_id(&method);
+    let mut declarations = vec![];
+    for child in named(body) {
+        let mut declaration = child;
+        while declaration.kind_name() == "template_declaration" {
+            match named(declaration).last() {
+                Some(last) => declaration = *last,
+                None => break,
+            }
+        }
+        for item in declaration.children_by_field_name("declarator", &mut declaration.walk()) {
+            let found = super::engine_scope::get_cpp_func_name(item, source).unwrap_or_default();
+            if crate::ids::normalize_id(&found) == wanted {
+                declarations.push((child, declaration));
+            }
+        }
+    }
+    let [(child, declaration)] = declarations[..] else {
+        return None;
+    };
+    if child.kind_name() != "field_declaration"
+        || super::engine_scope::get_cpp_func_name(declaration, source).as_deref()
+            != Some(method.as_str())
+        || cpp_zero_arg_member_signature(declaration, source) != Some(signature)
+    {
+        return None;
+    }
+    Some(format!("{name}::{method}"))
+}

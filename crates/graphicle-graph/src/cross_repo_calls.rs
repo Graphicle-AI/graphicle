@@ -357,8 +357,14 @@ pub fn link_cross_repo_member_calls(graph: &mut Graph) -> Result<usize> {
             } else {
                 text(value(&data, "source_file"))
             };
-            let attrs = json!({"relation":"calls","context":"cross_repo","confidence":"INFERRED","confidence_score":0.85,"source_file":source_file,"source_location":entry["line"],"weight":1.0,
+            let mut attrs = json!({"relation":"calls","context":"cross_repo","confidence":"INFERRED","confidence_score":0.85,"source_file":source_file,"source_location":entry["line"],"weight":1.0,
                 "_src":graph.nodes[caller].id,"_tgt":graph.nodes[target].id,CROSS_REPO_CALL_MARKER:true});
+            // A recovered C++ call keeps its conditional guard (Graphify
+            // 0.9.106, 81ade8f8).
+            let conditions = &entry["metadata"]["cpp_conditions"];
+            if lang == "cpp" && conditions.as_array().is_some_and(|c| !c.is_empty()) {
+                attrs["metadata"] = json!({"cpp_conditions": conditions});
+            }
             graph.add_edge(
                 graph.nodes[caller].id.clone(),
                 graph.nodes[target].id.clone(),

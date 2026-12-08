@@ -2501,16 +2501,43 @@ pub fn c_collect_type_refs(
 /// enclosing `template<typename T, class... Us>`; a non-type parameter
 /// (`int N`) is a value and is left alone.
 pub fn cpp_type_parameters_in_scope(node: Node<'_>, source: &[u8]) -> BTreeSet<String> {
-    type_parameters_in_scope(
-        node,
-        source,
-        "template_parameter_list",
-        &[
-            "type_parameter_declaration",
-            "variadic_type_parameter_declaration",
-        ],
-        &["type_identifier"],
-    )
+    // A defaulted parameter (`class T = int`) binds too, and a
+    // template-template parameter binds its own name (Graphify 0.9.106,
+    // c848ea2a, 1e4077fb).
+    const PARAMETERS: [&str; 3] = [
+        "type_parameter_declaration",
+        "optional_type_parameter_declaration",
+        "variadic_type_parameter_declaration",
+    ];
+    let mut names = BTreeSet::new();
+    let mut scope = Some(node);
+    while let Some(n) = scope {
+        for child in children(n)
+            .into_iter()
+            .filter(|c| c.kind_name() == "template_parameter_list")
+        {
+            for param in children(child) {
+                let param = if param.kind_name() == "template_template_parameter_declaration" {
+                    children(param)
+                        .into_iter()
+                        .find(|c| PARAMETERS.contains(&c.kind_name()))
+                } else {
+                    Some(param)
+                };
+                let Some(param) = param.filter(|p| PARAMETERS.contains(&p.kind_name())) else {
+                    continue;
+                };
+                if let Some(sub) = first_child(param, &["type_identifier"]) {
+                    let name = read_text(sub, source);
+                    if !name.is_empty() {
+                        names.insert(name);
+                    }
+                }
+            }
+        }
+        scope = n.parent();
+    }
+    names
 }
 /// `_CPP_DIALECT_TYPE_QUALIFIERS` (Graphify 0.9.93, #4550): GPU C++ dialects
 /// route through the C++ extractor, but their address-space, execution-space

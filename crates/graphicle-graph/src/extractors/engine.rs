@@ -35,6 +35,9 @@ pub(crate) struct Engine<'a, 't> {
     pub scopes: Vec<String>,
     pub bodies: Vec<(String, Node<'t>)>,
     pub initializers: Vec<(String, Node<'t>)>,
+    /// C++ classes by normalized name, for matching an out-of-line template
+    /// member to its primary template (Graphify 0.9.106, 7d978cdf).
+    pub cpp_classes: BTreeMap<String, Vec<Node<'t>>>,
     pub locals: BTreeMap<String, BTreeSet<String>>,
     pub closure_locals: BTreeMap<usize, BTreeSet<String>>,
     pub parents: Table,
@@ -65,6 +68,9 @@ pub(crate) struct Engine<'a, 't> {
     /// in a method body never names a method (Graphify 0.9.101).
     pub python_free_labels: Table,
     pub seen_calls: BTreeSet<(String, String)>,
+    /// Every call site keeps its edge, not one per pair: a C++ conditional
+    /// branch view checks each site's guard (Graphify 0.9.106, 53cc9278).
+    pub preserve_call_sites: bool,
     pub seen_indirect: BTreeSet<(String, String)>,
     pub external: BTreeSet<String>,
     pub seen_dynamic: BTreeSet<(String, String)>,
@@ -714,6 +720,14 @@ impl<'a, 't> Engine<'a, 't> {
             }
             return;
         }
+        // A C++ template wraps its declaration without introducing a class
+        // scope (Graphify 0.9.106, c848ea2a).
+        if self.is("cpp") && t == "template_declaration" {
+            for c in children(n) {
+                self.walk(c, parent);
+            }
+            return;
+        }
         // Ruby `private def x` / `private_class_method def self.x` pass the
         // definition as a call argument: still a member of the class body it
         // sits in (Graphify 0.9.113).
@@ -771,6 +785,25 @@ impl<'a, 't> Engine<'a, 't> {
             }
             None => return,
         };
+        // `Box<T>::Get` defines the member of the primary template `Box`
+        // when that is proven here (Graphify 0.9.106, 7d978cdf).
+        let mut name = name;
+        if self.is("cpp")
+            && name.contains('<')
+            && let Some(primary) = super::engine_cpp::cpp_primary_template_function_name(
+                n,
+                self.source,
+                &self.cpp_classes,
+            )
+        {
+            let qualified = cpp_qualified_name(n, &primary, self.source);
+            if !qualified.is_empty()
+                && self.cpp_qualified.get(&make_id([self.stem.as_str(), primary.as_str()]))
+                    == Some(&qualified)
+            {
+                name = primary;
+            }
+        }
         let sanitized = self
             .config
             .sanitize_symbol_name_fn
@@ -1560,6 +1593,16 @@ fn ts_decorator_target(expr: Node<'_>, s: &[u8]) -> Option<String> {
     }
 }
 pub fn extract_generic(path: &Path, config: &LanguageConfig, source: Option<&[u8]>) -> Value {
+    extract_generic_with(path, config, source, false)
+}
+/// [`extract_generic`], keeping every call site's edge when
+/// `preserve_call_sites` (Graphify 0.9.106, 53cc9278).
+pub fn extract_generic_with(
+    path: &Path,
+    config: &LanguageConfig,
+    source: Option<&[u8]>,
+    preserve_call_sites: bool,
+) -> Value {
     let loaded;
     let from_file = source.is_none();
     let source: &[u8] = match source {
@@ -1628,6 +1671,8 @@ pub fn extract_generic(path: &Path, config: &LanguageConfig, source: Option<&[u8
         cpp_qualified: BTreeMap::new(),
         python_free_labels: Table::new(),
         seen_calls: BTreeSet::new(),
+        preserve_call_sites,
+        cpp_classes: BTreeMap::new(),
         seen_indirect: BTreeSet::new(),
         external: BTreeSet::new(),
         seen_dynamic: BTreeSet::new(),
@@ -1688,6 +1733,20 @@ pub fn extract_generic(path: &Path, config: &LanguageConfig, source: Option<&[u8
             e.csharp_member_groups,
             e.csharp_member_ids,
         ) = csharp_pre_scan_name_collisions(root, source, &stem);
+    }
+    if e.is("cpp") {
+        let mut pending = vec![root];
+        while let Some(current) = pending.pop() {
+            if e.config.class_types.contains(current.kind_name())
+                && let Some(name) = current.child_by_field_name("name")
+            {
+                e.cpp_classes
+                    .entry(crate::ids::normalize_id(&read_text(name, source)))
+                    .or_default()
+                    .push(current);
+            }
+            pending.extend(named(current));
+        }
     }
     if e.is("swift") {
         (e.protocols, e.swift_classes) = swift_pre_scan(root, source);

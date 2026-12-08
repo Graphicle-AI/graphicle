@@ -8,6 +8,7 @@ pub mod blade;
 mod builtins_data;
 pub mod cobol;
 pub mod commonlisp;
+pub mod cpp_conditional;
 pub mod csharp;
 pub mod dart;
 pub mod dm;

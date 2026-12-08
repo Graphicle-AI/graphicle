@@ -2391,6 +2391,16 @@ fn assemble_records(
         EdgeList::Values(values) => norm::finish(&mut nodes, values, root, converted),
         EdgeList::Records(records) => norm::finish(&mut nodes, records, root, converted),
     }
+    // Recovered C++ branch ranges reach the edges resolvers made (Graphify
+    // 0.9.106, 81ade8f8).
+    match &mut edges {
+        EdgeList::Values(values) => {
+            extractors::cpp_conditional::stamp_condition_provenance(&mut nodes, values)
+        }
+        EdgeList::Records(records) => {
+            extractors::cpp_conditional::stamp_condition_provenance(&mut nodes, records)
+        }
+    }
     drop(profiled);
     let mut result = serde_json::Map::new();
     result.insert("nodes".into(), Value::Array(nodes));

@@ -1639,7 +1639,7 @@ impl<'a, 't> Engine<'a, 't> {
                         // build folds repeats into `also_seen` (Graphify
                         // 0.9.115, #5362).
                         let new_pair = self.seen_calls.insert((caller.into(), target.clone()));
-                        if new_pair || self.is("php") {
+                        if new_pair || self.is("php") || self.preserve_call_sites {
                             self.edge(
                                 caller,
                                 target,

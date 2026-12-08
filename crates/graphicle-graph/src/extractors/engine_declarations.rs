@@ -1506,7 +1506,12 @@ impl<'a, 't> Engine<'a, 't> {
             }
             return true;
         }
-        if self.is("cpp") && t == "field_declaration" {
+        // A member template (`template<class T> T Get();`) is a declaration
+        // the template wraps (Graphify 0.9.106, c848ea2a).
+        let template_member = t == "declaration"
+            && n.parent()
+                .is_some_and(|p| p.kind_name() == "template_declaration");
+        if self.is("cpp") && (t == "field_declaration" || template_member) {
             let decls = n
                 .children_by_field_name("declarator", &mut n.walk())
                 .collect::<Vec<_>>();

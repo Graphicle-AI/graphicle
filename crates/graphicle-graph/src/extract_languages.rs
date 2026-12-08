@@ -2132,7 +2132,14 @@ pub fn extract_language(path: &Path, language: &str) -> Value {
             js_rationale(path, &mut r);
             rescue_dynamic(path, &mut r, &type_only_imports);
         }
-        "CPP" => cpp_string_tests(path, &mut r),
+        "CPP" => {
+            // Initializers that conditional directives break (Graphify
+            // 0.9.106, c848ea2a).
+            if let Some(source) = source.as_deref() {
+                r = crate::extractors::cpp_conditional::recover(path, source, std::mem::take(&mut r));
+            }
+            cpp_string_tests(path, &mut r)
+        }
         "GROOVY"
             if read_source_text(path, false).is_ok_and(|s| {
                 static SPOCK: LazyLock<regex::Regex> =
