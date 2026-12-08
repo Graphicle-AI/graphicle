@@ -1037,7 +1037,7 @@ fn shortest_path_with(
     // #4881).
     let (path, routes, capped) = weakest_shortest_path(g, adj, src, tgt);
     let hops = path.len() - 1;
-    let max = args["max_hops"].as_i64().unwrap_or(8);
+    let max = args["max_hops"].as_i64().unwrap_or(8).max(1);
     if hops as i64 > max {
         return Ok(PathAnswer::text(format!(
             "Path exceeds max_hops={max} ({hops} hops found)."

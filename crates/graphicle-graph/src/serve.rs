@@ -445,7 +445,9 @@ pub fn call_graph_tool(
             .as_str()
             .ok_or_else(|| format!("missing required string: {key}"))
     };
-    let budget = args["token_budget"].as_i64().unwrap_or(2000);
+    // `_int_arg` (Graphify 0.9.123, 370dc1b0): null is the default, and
+    // the budget and depth are clamped.
+    let budget = args["token_budget"].as_i64().unwrap_or(2000).max(1);
     let node_query = || {
         ["label", "node_id", "id"]
             .into_iter()
@@ -458,7 +460,7 @@ pub fn call_graph_tool(
         "query_graph" => {
             let q = required("question")?;
             let mode = args["mode"].as_str().unwrap_or("bfs");
-            let depth = args["depth"].as_i64().unwrap_or(3).min(6);
+            let depth = args["depth"].as_i64().unwrap_or(3).clamp(1, 6);
             let filters = args["context_filter"]
                 .as_array()
                 .into_iter()
