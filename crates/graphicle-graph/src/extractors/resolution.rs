@@ -940,6 +940,9 @@ fn apply_pass_facts(
     // Unchanged files handed over by an incremental rebuild still own the
     // symbols that fresh imports bind to (#3812). Fresh nodes and fresh files
     // take precedence, so the context is indexed first and only for other files.
+    // Context symbols are owned by their files: a re-export to one is not
+    // retargeted (Graphify 0.9.123, #5595).
+    let mut context_symbol_ids: FxHashSet<&str> = FxHashSet::default();
     if !context_nodes.is_empty() {
         let fresh_ids = nodes
             .iter()
@@ -979,6 +982,7 @@ fn apply_pass_facts(
                 members.remove(&key);
             }
             symbols.insert(key, Sym::Context(i as u32));
+            context_symbol_ids.insert(id);
         }
     }
     for (i, n) in nodes.iter().enumerate() {
@@ -1094,19 +1098,22 @@ fn apply_pass_facts(
     for n in facts.namespace_exports() {
         let p = rs.get(n.file_path);
         let t = rs.get(n.target_path);
-        let sym = symbol_node(
-            n.file_path,
-            n.exported_name,
-            n.line,
-            &mut symbols,
-            &mut names,
-            nodes,
-            &mut added_nodes,
-            &mut rs,
-        );
         let key = (p, names.id(n.exported_name));
         named.insert(key, key);
         if let Some(source) = file_ids.get(&p) {
+            // The namespace symbol only for a file of this batch: an
+            // unchanged module read for its exports keeps its own nodes
+            // (Graphify 0.9.123, #5595).
+            let sym = symbol_node(
+                n.file_path,
+                n.exported_name,
+                n.line,
+                &mut symbols,
+                &mut names,
+                nodes,
+                &mut added_nodes,
+                &mut rs,
+            );
             new.add(
                 edges,
                 &mut rs,
@@ -1200,7 +1207,8 @@ fn apply_pass_facts(
         base: nodes,
         added: &added_nodes,
     };
-    let owned = all.iter().map(|n| s(n, "id")).collect::<FxHashSet<_>>();
+    let mut owned = all.iter().map(|n| s(n, "id")).collect::<FxHashSet<_>>();
+    owned.extend(context_symbol_ids.iter().copied());
     let salt_siblings = SaltSiblings::new(all);
     drop(span);
     let span = crate::profile::span("assemble.symbol_resolution.retarget");
@@ -1625,7 +1633,10 @@ pub fn augment_symbol_resolution_edges(
     // The JS/TS facts stay in the compact per-file form the files' passes
     // derived them in; only Python's are collected whole.
     let span = crate::profile::span("assemble.symbol_resolution.collect_js");
-    let js = super::resolution_facts::collect_js_files_with(paths, ts_callable_scopes);
+    let mut js = super::resolution_facts::collect_js_files_with(paths, ts_callable_scopes);
+    if !context_nodes.is_empty() {
+        super::resolution_facts::collect_js_reexport_context(paths, root, context_nodes, &mut js);
+    }
     drop(span);
     let span = crate::profile::span("assemble.symbol_resolution.collect_python");
     let mut python = SymbolResolutionFacts::default();

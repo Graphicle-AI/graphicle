@@ -1481,6 +1481,123 @@ fn js_shared_file_facts(
     }
     out
 }
+/// `_collect_js_symbol_resolution_facts(exports_only=True)` (Graphify
+/// 0.9.123, #5595): the imports, lexical aliases and exports of the
+/// top-level statements of `path`, without declarations, calls or members.
+fn js_export_facts(path: &Path) -> JsFileFacts {
+    let mut f = JsFileFacts::new(path);
+    if let Some(parsed) = parse_js_tree(path) {
+        let nodes = named(parsed.tree.root_node());
+        js_declarations_imports(path, &parsed, &nodes, &mut f);
+        js_exports(path, &parsed, &nodes, &mut f);
+        f.declarations.clear();
+    }
+    f
+}
+impl JsFileFacts {
+    /// The modules this file's re-exports name.
+    fn export_targets(&self) -> impl Iterator<Item = &PathBuf> + '_ {
+        self.exports
+            .iter()
+            .filter_map(|e| e.target)
+            .chain(self.star_exports.iter().map(|e| e.target))
+            .chain(self.namespace_exports.iter().map(|e| e.target))
+            .map(|t| &self.targets[t as usize])
+    }
+}
+/// `_collect_js_reexport_context` (Graphify 0.9.123, #5595): an incremental
+/// run reads the export facts of unchanged JS/TS modules the fresh batch
+/// reaches through imports and re-exports, so a changed caller resolves
+/// through a barrel as in a full build. A module is read only when a context
+/// file node names it under `root` (the live inventory); re-export chains
+/// are followed, and of a module's imports only those its re-exported local
+/// bindings (through const aliases) use. Each module read adds one entry to
+/// `files` holding only those facts; its graph records stay its own.
+pub fn collect_js_reexport_context(
+    paths: &[PathBuf],
+    root: &Path,
+    context_nodes: &[serde_json::Value],
+    files: &mut Vec<JsFileFacts>,
+) {
+    let mut pending: std::collections::VecDeque<PathBuf> = files
+        .iter()
+        .flat_map(|f| f.imports.iter().map(|i| f.targets[i.target as usize].clone()))
+        .collect();
+    for f in files.iter() {
+        pending.extend(f.exports.iter().filter_map(|e| e.target).map(|t| f.targets[t as usize].clone()));
+    }
+    for f in files.iter() {
+        pending.extend(f.star_exports.iter().map(|e| f.targets[e.target as usize].clone()));
+    }
+    for f in files.iter() {
+        pending.extend(f.namespace_exports.iter().map(|e| f.targets[e.target as usize].clone()));
+    }
+    if pending.is_empty() {
+        return;
+    }
+    let root = resolved(root);
+    let mut live: FxHashSet<PathBuf> = FxHashSet::default();
+    for n in context_nodes {
+        let source = n["source_file"].as_str().unwrap_or("");
+        // A file node is the live inventory entry, including barrels with no
+        // declarations of their own.
+        if source.is_empty()
+            || n["label"].as_str() != Path::new(source).file_name().and_then(|s| s.to_str())
+        {
+            continue;
+        }
+        if let Some(path) = super::resolution::js_source_path(source, &root)
+            && path.starts_with(&root)
+            && JS_CACHE_BYPASS_SUFFIXES.contains(&effective_suffix(&path).as_str())
+        {
+            live.insert(path);
+        }
+    }
+    if live.is_empty() {
+        return;
+    }
+    let mut seen: FxHashSet<PathBuf> = paths.iter().map(|p| resolved(p)).collect();
+    while let Some(path) = pending.pop_front() {
+        if seen.contains(&path) || !live.contains(&path) {
+            continue;
+        }
+        seen.insert(path.clone());
+        let mut exports = js_export_facts(&path);
+        pending.extend(exports.export_targets().cloned());
+        // A local re-export can name an imported binding, possibly through
+        // const aliases: those imports are followed, not the module's
+        // ordinary implementation dependencies.
+        let mut bindings: FxHashSet<Box<str>> = exports
+            .exports
+            .iter()
+            .filter_map(|e| e.local_name.clone())
+            .collect();
+        let mut aliases: FxHashMap<&str, &str> = FxHashMap::default();
+        for a in &exports.aliases {
+            aliases.insert(&a.alias, &a.target_name);
+        }
+        let mut frontier: Vec<Box<str>> = bindings.iter().cloned().collect();
+        let mut i = 0;
+        while i < frontier.len() {
+            if let Some(target) = aliases.get(&*frontier[i])
+                && !bindings.contains(*target)
+            {
+                bindings.insert((*target).into());
+                frontier.push((*target).into());
+            }
+            i += 1;
+        }
+        drop(aliases);
+        exports.imports.retain(|i| bindings.contains(&i.local_name));
+        pending.extend(
+            exports
+                .imports
+                .iter()
+                .map(|i| exports.targets[i.target as usize].clone()),
+        );
+        files.push(exports);
+    }
+}
 /// Appends every JS/TS file's facts among `paths` to `f`, kind by kind in
 /// path order, the calls of every file before their member uses.
 pub fn collect_js(paths: &[PathBuf], f: &mut SymbolResolutionFacts) {
