@@ -1231,3 +1231,76 @@ mod deduplicate_by_label_tests {
         assert!(edges.iter().all(|edge| edge["target"] == "other"));
     }
 }
+
+/// `_repair_extraction_field_types` (Graphify 0.9.122, d94f0ed4, #5539):
+/// before dedup and assembly, a node whose id is no string and an edge
+/// whose relation or endpoint is no string are dropped; a non-string
+/// label becomes the `name` alias (else the id), a non-string source_file
+/// becomes "". The edges are those in `extraction` and those held beside
+/// it. Returns the warning, if anything was dropped or repaired.
+pub(crate) fn repair_extraction_field_types<E: crate::record::EdgeItem>(
+    extraction: &mut Value,
+    beside: &mut Vec<E>,
+) -> Option<String> {
+    let (mut dropped_nodes, mut dropped_edges, mut repaired) = (0usize, 0usize, 0usize);
+    if let Some(nodes) = extraction.get_mut("nodes").and_then(Value::as_array_mut) {
+        nodes.retain_mut(|node| {
+            let Some(n) = node.as_object_mut() else {
+                return true;
+            };
+            if n.get("id").is_some_and(|id| !id.is_string()) {
+                dropped_nodes += 1;
+                return false;
+            }
+            if n.get("label").is_some_and(|l| !l.is_string()) {
+                let label = match n.get("name") {
+                    Some(Value::String(alias)) if !alias.is_empty() => alias.clone(),
+                    _ => n.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                };
+                n.insert("label".into(), json!(label));
+                repaired += 1;
+            }
+            if n.get("source_file").is_some_and(|s| !s.is_string()) {
+                n.insert("source_file".into(), json!(""));
+                repaired += 1;
+            }
+            true
+        });
+    }
+    fn keep<R: Record>(e: &mut R, dropped: &mut usize, repaired: &mut usize) -> bool {
+        if e.get("relation").is_some_and(|r| !r.is_string()) {
+            fold_edge_record_aliases(e);
+        }
+        let bad_endpoint = [("source", "from"), ("target", "to")]
+            .iter()
+            .any(|(canonical, alias)| {
+                let value = e.get(canonical).or_else(|| e.get(alias));
+                value.is_some_and(|v| !v.is_string())
+            });
+        if e.get("relation").is_some_and(|r| !r.is_string()) || bad_endpoint {
+            *dropped += 1;
+            return false;
+        }
+        if e.get("source_file").is_some_and(|s| !s.is_string()) {
+            e.put("source_file", json!(""));
+            *repaired += 1;
+        }
+        true
+    }
+    if let Some(edges) = extraction.get_mut("edges").and_then(Value::as_array_mut) {
+        edges.retain_mut(|edge| match edge.as_object_mut() {
+            Some(e) => keep(e, &mut dropped_edges, &mut repaired),
+            None => true,
+        });
+    }
+    beside.retain_mut(|edge| match edge.record_mut() {
+        Some(e) => keep(e, &mut dropped_edges, &mut repaired),
+        None => true,
+    });
+    (dropped_nodes + dropped_edges + repaired > 0).then(|| {
+        format!(
+            "[graphicle] WARNING: malformed field types: skipped {dropped_nodes} node(s) \
+             and {dropped_edges} edge(s), repaired {repaired} field(s)."
+        )
+    })
+}

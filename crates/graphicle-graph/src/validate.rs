@@ -63,22 +63,27 @@ pub(crate) fn validate_extraction_beside<R: Record, E: EdgeItem<Record = R>>(
                     }
                 }
                 if let Some(id) = node.get("id") {
-                    let hashable = if dangling {
-                        scalar_key(id).map(|key| node_ids.insert(key)).is_some()
-                    } else {
-                        // A string is always hashable; skip copying it.
-                        match id {
-                            Value::String(_) => true,
-                            other => scalar_key(other).is_some(),
+                    // Only string ids are node ids (Graphify 0.9.122,
+                    // d94f0ed4, #5539).
+                    match id {
+                        Value::String(_) => {
+                            if dangling && let Some(key) = scalar_key(id) {
+                                node_ids.insert(key);
+                            }
+                            any_id = true;
                         }
-                    };
-                    if hashable {
-                        any_id = true;
-                    } else {
-                        errors.push(format!(
+                        other if scalar_key(other).is_some() => {
+                            errors.push(format!("Node {i} id must be a string"));
+                        }
+                        other => errors.push(format!(
                             "Node {i} has non-hashable id {} - id must be a string",
-                            repr(id)
-                        ));
+                            repr(other)
+                        )),
+                    }
+                }
+                for field in ["label", "source_file"] {
+                    if node.get(field).is_some_and(|v| !v.is_string()) {
+                        errors.push(format!("Node {i} {field} must be a string"));
                     }
                 }
                 // A structured value is reported, not hashed (Graphify
@@ -155,39 +160,40 @@ impl EdgeCheck<'_> {
                 repr(&json!(VALID_CONFIDENCES))
             ));
         }
+        for field in ["relation", "source_file"] {
+            if edge.get(field).is_some_and(|v| !v.is_string()) {
+                errors.push(format!("Edge {i} {field} must be a string"));
+            }
+        }
+        // Graphify 0.9.122 (d94f0ed4, #5539): a hashable non-string
+        // endpoint is an error of its own; only a string is looked up.
         for endpoint in ["source", "target"] {
             let Some(value) = edge.get(endpoint) else {
                 continue;
             };
-            // Preserve Python's bool(node_ids) short-circuit: no hash
-            // lookup takes place when the ID set is empty.
-            if !any_id {
-                continue;
-            }
-            if !dangling {
-                // A string is always hashable; skip copying it.
-                let hashable = match value {
-                    Value::String(_) => true,
-                    other => scalar_key(other).is_some(),
-                };
-                if !hashable {
+            if !value.is_string() {
+                if scalar_key(value).is_none() {
                     errors.push(format!(
                         "Edge {i} {endpoint} {} is non-hashable - must be a string",
                         repr(value)
                     ));
+                } else {
+                    errors.push(format!("Edge {i} {endpoint} must be a string"));
                 }
                 continue;
             }
-            match scalar_key(value) {
-                None => errors.push(format!(
-                    "Edge {i} {endpoint} {} is non-hashable - must be a string",
-                    repr(value)
-                )),
-                Some(key) if !node_ids.contains(&key) => errors.push(format!(
+            // Python's `bool(node_ids)` short-circuit; the lookup only when
+            // dangling endpoints are reported.
+            if !any_id || !dangling {
+                continue;
+            }
+            if let Some(key) = scalar_key(value)
+                && !node_ids.contains(&key)
+            {
+                errors.push(format!(
                     "Edge {i} {endpoint} '{}' does not match any node id",
                     string(value)
-                )),
-                _ => {}
+                ));
             }
         }
         Ok(())
