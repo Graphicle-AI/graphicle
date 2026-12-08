@@ -12,8 +12,7 @@ use tree_sitter::{Node, Parser, Tree};
 
 /// `_TS_TYPED_TAG_END_RE`: `>` then optional whitespace then a backtick;
 /// each item is `(match start, backtick position)`.
-static TS_TYPED_TAG_END: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?-u)>\s*(`)").unwrap());
+static TS_TYPED_TAG_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u)>\s*(`)").unwrap());
 const TAG_TYPES: [&str; 2] = ["identifier", "member_expression"];
 
 pub type Ending = (usize, usize);
@@ -48,8 +47,10 @@ fn mask_type_spans(source: &[u8], spans: &[(usize, usize)]) -> Vec<u8> {
 fn template_at(root: Node<'_>, start: usize) -> Option<Node<'_>> {
     let token = root.descendant_for_byte_range(start, start + 1)?;
     let template = (token.kind() == "`").then(|| token.parent()).flatten()?;
-    (template.kind() == "template_string" && template.start_byte() == start && !template.has_error())
-        .then_some(template)
+    (template.kind() == "template_string"
+        && template.start_byte() == start
+        && !template.has_error())
+    .then_some(template)
 }
 
 /// `_repair_template_openings`: a grammar error can consume the opening
@@ -211,7 +212,11 @@ pub fn mask_ts_tag_type_arguments(
             comparison_type_spans(masked, parser, tree.root_node(), endings),
             true,
         ),
-        None => (source, comparison_type_spans(source, parser, root, endings), false),
+        None => (
+            source,
+            comparison_type_spans(source, parser, root, endings),
+            false,
+        ),
     };
     if !spans.is_empty() {
         return Some(mask_type_spans(source, &spans));

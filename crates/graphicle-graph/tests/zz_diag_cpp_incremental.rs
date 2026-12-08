@@ -98,7 +98,11 @@ fn diag() {
             .map(|s| s.to_string())
             .collect::<Vec<_>>(),
     );
-    let _ = writeln!(out, "CLI exit {} stdout {} stderr {}", res.exit_code, res.stdout, res.stderr);
+    let _ = writeln!(
+        out,
+        "CLI exit {} stdout {} stderr {}",
+        res.exit_code, res.stdout, res.stderr
+    );
     let graph: Value = serde_json::from_str(
         &fs::read_to_string(root.join(".graphicle/graph.json")).unwrap_or_default(),
     )

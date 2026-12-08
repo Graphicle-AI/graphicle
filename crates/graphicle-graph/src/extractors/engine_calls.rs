@@ -1354,7 +1354,9 @@ impl<'a, 't> Engine<'a, 't> {
                 && f.child_by_field_name("optional_chain").is_none()
                 && let Some(obj) = f
                     .child_by_field_name(&self.config.call_accessor_object_field)
-                    .filter(|o| matches!(o.kind_name(), "member_expression" | "non_null_expression"))
+                    .filter(|o| {
+                        matches!(o.kind_name(), "member_expression" | "non_null_expression")
+                    })
             {
                 call.ts_property_path = self.ts_direct_property_receiver(obj);
             }

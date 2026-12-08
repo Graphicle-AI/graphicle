@@ -143,11 +143,10 @@ impl<'a, 't> Engine<'a, 't> {
             && let Some(name_node) = n.child_by_field_name("name")
         {
             let class_types = &self.config.class_types;
-            let named_here = super::engine_scope::ts_named_receiver_type(
-                name_node,
-                self.source,
-                &|kind| class_types.contains(kind),
-            );
+            let named_here =
+                super::engine_scope::ts_named_receiver_type(name_node, self.source, &|kind| {
+                    class_types.contains(kind)
+                });
             let value = n.child_by_field_name(if t == "type_alias_declaration" {
                 "value"
             } else {

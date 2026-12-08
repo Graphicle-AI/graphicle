@@ -919,7 +919,7 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                 file = outer_file(owner);
                 shape = snapshot
                     .get(owner)
-                    .map(|n| at(n, "_ts_property_shape").clone())
+                    .map(|n| n["_ts_property_shape"].clone())
                     .unwrap_or(Value::Null);
             }
             let binding = shape.as_object().and_then(|o| o.get(name))?;
@@ -956,7 +956,9 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
         let property_path = (lang == "typescript")
             .then(|| at(raw, "_ts_property_path"))
             .filter(|p| !p.is_null());
-        if (receiver.is_empty() && property_path.is_none()) || callee.is_empty() || caller.is_empty()
+        if (receiver.is_empty() && property_path.is_none())
+            || callee.is_empty()
+            || caller.is_empty()
         {
             continue;
         }

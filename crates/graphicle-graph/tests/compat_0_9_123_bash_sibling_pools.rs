@@ -138,7 +138,10 @@ fn sibling_pool_precedence_multipool_ambiguity_and_isolation() {
         ),
         "{calls:?}"
     );
-    assert!(!calls.iter().any(|c| c.1 == "lib_b1_local_first"), "{calls:?}");
+    assert!(
+        !calls.iter().any(|c| c.1 == "lib_b1_local_first"),
+        "{calls:?}"
+    );
     assert!(
         !calls.iter().any(|c| c.1 == "lib_unrelated_never_cross"),
         "{calls:?}"
@@ -168,17 +171,19 @@ fn sibling_pool_transitive_cycles_and_incremental_context() {
         &root.join("entry.sh"),
         "#!/usr/bin/env bash\nsource ./lib/mid.sh\nsource ./lib/b.sh\n",
     );
-    let mid = write(&root.join("lib/mid.sh"), "#!/usr/bin/env bash\nsource ./a.sh\n");
+    let mid = write(
+        &root.join("lib/mid.sh"),
+        "#!/usr/bin/env bash\nsource ./a.sh\n",
+    );
     let a = write(
         &root.join("lib/a.sh"),
         "#!/usr/bin/env bash\nsource ./mid.sh\ngreet() { shout; }\n",
     );
-    let b = write(&root.join("lib/b.sh"), "#!/usr/bin/env bash\nshout() { :; }\n");
-    let full = extract(
-        &[entry, mid, a.clone(), b],
-        &options(&root, root.clone()),
-    )
-    .unwrap();
+    let b = write(
+        &root.join("lib/b.sh"),
+        "#!/usr/bin/env bash\nshout() { :; }\n",
+    );
+    let full = extract(&[entry, mid, a.clone(), b], &options(&root, root.clone())).unwrap();
     let pairs = |result: &Value| {
         calls(result)
             .into_iter()

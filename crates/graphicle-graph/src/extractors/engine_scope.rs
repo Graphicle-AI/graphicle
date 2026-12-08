@@ -2,7 +2,7 @@
 // Upstream: graphify/extractors/engine.py
 //! Binding and receiver scopes from graphify/extractors/engine.py.
 use super::{base::read_text, engine_types::*, models::LanguageConfig};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
 /// `PYTEST_FIXTURE_UNTYPED` (0.9.92, #4332): a fixture whose returned type is
@@ -3588,8 +3588,7 @@ pub fn ts_receiver_property_path<'t>(
             properties.reverse();
             return Some((r, properties));
         }
-        if r.kind_name() != "member_expression"
-            || r.child_by_field_name("optional_chain").is_some()
+        if r.kind_name() != "member_expression" || r.child_by_field_name("optional_chain").is_some()
         {
             break;
         }
@@ -3628,7 +3627,8 @@ pub fn ts_pick_property<'t>(node: Node<'t>, member: &str, source: &[u8]) -> Opti
             continue;
         }
         let literal = named(key).into_iter().find(|c| !c.is_extra());
-        let literal = literal.filter(|l| key.kind_name() == "literal_type" && l.kind_name() == "string")?;
+        let literal =
+            literal.filter(|l| key.kind_name() == "literal_type" && l.kind_name() == "string")?;
         // Escaped keys need evaluation; keep this syntactic lookup exact.
         if named(literal)
             .iter()

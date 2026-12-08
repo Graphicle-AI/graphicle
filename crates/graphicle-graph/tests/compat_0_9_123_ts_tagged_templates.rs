@@ -72,7 +72,12 @@ fn generic_tagged_templates_resolve_import_alias_and_interpolation() {
             .iter()
             .map(|n| (n["id"].as_str().unwrap().to_string(), n))
             .collect::<BTreeMap<_, _>>();
-        let label = |id: &Value| nodes[id.as_str().unwrap()]["label"].as_str().unwrap().to_string();
+        let label = |id: &Value| {
+            nodes[id.as_str().unwrap()]["label"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
         let calls = result["edges"]
             .as_array()
             .unwrap()
@@ -89,7 +94,13 @@ fn generic_tagged_templates_resolve_import_alias_and_interpolation() {
             })
             .collect::<BTreeSet<_>>();
         let row = |a: &str, b: &str, c: &str, d: &str, e: &str| {
-            (a.to_string(), b.to_string(), c.to_string(), d.to_string(), e.to_string())
+            (
+                a.to_string(),
+                b.to_string(),
+                c.to_string(),
+                d.to_string(),
+                e.to_string(),
+            )
         };
         assert_eq!(
             calls,
@@ -134,7 +145,10 @@ fn generic_tagged_templates_recover_after_misparsed_opening() {
         .iter()
         .map(|n| n["label"].as_str().unwrap_or("").to_string())
         .collect::<BTreeSet<_>>();
-    assert!(labels.contains("load()") && labels.contains("later()"), "{labels:?}");
+    assert!(
+        labels.contains("load()") && labels.contains("later()"),
+        "{labels:?}"
+    );
     let calls = result["raw_calls"]
         .as_array()
         .unwrap()
@@ -146,10 +160,15 @@ fn generic_tagged_templates_recover_after_misparsed_opening() {
             )
         })
         .collect::<BTreeSet<_>>();
-    let expected = [("select", "L2"), ("sql", "L3"), ("sql", "L4"), ("parameter", "L5")]
-        .map(|(a, b)| (a.to_string(), b.to_string()))
-        .into_iter()
-        .collect::<BTreeSet<_>>();
+    let expected = [
+        ("select", "L2"),
+        ("sql", "L3"),
+        ("sql", "L4"),
+        ("parameter", "L5"),
+    ]
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .into_iter()
+    .collect::<BTreeSet<_>>();
     assert_eq!(calls, expected);
 }
 
