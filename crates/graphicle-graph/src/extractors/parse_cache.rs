@@ -14,6 +14,12 @@
 //! rationale pass on the same thread ([`hand_off`]) instead of it parsing again.
 //! Outside a run every call falls through to the filesystem, so nothing can go
 //! stale across `watch` iterations or ad-hoc single-file extraction.
+//! Runs that overlap in one process (parallel callers of the library, a
+//! resident server, a test binary) share the cache, so every run that begins
+//! while another is active starts a new generation: an entry from an earlier
+//! generation is served only after its file's current bytes are compared with
+//! it, and facts from an earlier generation are not served at all. A run thus
+//! never sees a file's contents from before it began.
 use super::engine_parser::Parsed;
 use std::{
     collections::HashMap,
@@ -42,13 +48,16 @@ struct Cache {
     /// Worker threads the cross-file resolvers may use for per-file work
     /// while a run is active; 1 (the default) keeps them sequential.
     workers: usize,
+    /// Bumped when a run begins while another is active; every entry
+    /// records the generation in which its bytes were last read from disk.
+    generation: u64,
     source_bytes: usize,
     tree_bytes: usize,
-    sources: HashMap<PathBuf, Source>,
-    trees: HashMap<&'static str, HashMap<PathBuf, Tree>>,
+    sources: HashMap<PathBuf, (Source, u64)>,
+    trees: HashMap<&'static str, HashMap<PathBuf, (Tree, u64)>>,
     /// Facts one pass derived from a file's tree for a later pass of the
     /// same run (see [`keep_facts`]), by kind and path.
-    facts: HashMap<(&'static str, PathBuf), Facts>,
+    facts: HashMap<(&'static str, PathBuf), (Facts, u64)>,
 }
 /// A later pass's facts about one file (see [`keep_facts`]).
 pub type Facts = Box<dyn std::any::Any + Send>;
@@ -100,6 +109,9 @@ impl RunScope {
         let mut cache = lock();
         if cache.active == 0 {
             *cache = Cache::default();
+        } else {
+            // Files may have changed since the active runs read them.
+            cache.generation += 1;
         }
         cache.active += 1;
         RunScope(())
@@ -142,21 +154,43 @@ pub fn refuse_remote(path: &Path) -> io::Result<()> {
 pub fn read(path: &Path) -> io::Result<Source> {
     refuse_remote(path)?;
     crate::inputs::content(path);
-    {
+    let earlier = {
         let cache = lock();
         if !active(&cache) {
             drop(cache);
             return std::fs::read(path).map(Source::from);
         }
-        if let Some(source) = cache.sources.get(path) {
-            return Ok(source.clone());
+        match cache.sources.get(path) {
+            Some((source, generation)) if *generation == cache.generation => {
+                return Ok(source.clone());
+            }
+            Some((source, _)) => Some(source.clone()),
+            None => None,
         }
-    }
-    let source = Source::from(std::fs::read(path)?);
+    };
+    let bytes = std::fs::read(path)?;
     let mut cache = lock();
+    let generation = cache.generation;
+    if let Some(earlier) = earlier
+        && *earlier == *bytes
+    {
+        // Unchanged since an earlier generation read it: still current.
+        if let Some(entry) = cache.sources.get_mut(path)
+            && Arc::ptr_eq(&entry.0, &earlier)
+        {
+            entry.1 = entry.1.max(generation);
+        }
+        return Ok(earlier);
+    }
+    let source = Source::from(bytes);
+    if let Some((stale, _)) = cache.sources.remove(path) {
+        cache.source_bytes = cache.source_bytes.saturating_sub(stale.len());
+    }
     if active(&cache) && cache.source_bytes + source.len() <= SOURCE_BUDGET {
         cache.source_bytes += source.len();
-        cache.sources.insert(path.to_path_buf(), source.clone());
+        cache
+            .sources
+            .insert(path.to_path_buf(), (source.clone(), generation));
     }
     Ok(source)
 }
@@ -178,16 +212,26 @@ pub fn parse(path: &Path, tag: &'static str, language: Language) -> Option<Tree>
     // of a parallel pass comes through here.
     let (tree, source, retains) = {
         let cache = lock();
+        let current = cache.generation;
         let tree = cache.trees.get(tag).and_then(|m| m.get(path)).cloned();
-        let source = tree
-            .is_none()
-            .then(|| cache.sources.get(path).cloned())
-            .flatten();
-        (tree, source, active(&cache) && cache.workers <= 1)
+        if let Some((tree, generation)) = &tree
+            && *generation == current
+        {
+            return Some(tree.clone());
+        }
+        let source = cache
+            .sources
+            .get(path)
+            .filter(|(_, generation)| *generation == current)
+            .map(|(source, _)| source.clone());
+        (
+            tree.map(|(tree, _)| tree),
+            source,
+            active(&cache) && cache.workers <= 1,
+        )
     };
-    if tree.is_some() {
-        return tree;
-    }
+    // A tree from an earlier generation is checked against the file's
+    // current bytes (`read` compares them with the cached copy, if any).
     let source = match source {
         Some(source) => source,
         None => read(path).ok()?,
@@ -195,18 +239,38 @@ pub fn parse(path: &Path, tag: &'static str, language: Language) -> Option<Tree>
     // Every upstream parse site reads through `_read_source_bytes`, so a tree
     // is built from the decoded source (the same bytes for valid UTF-8).
     let decoded = super::base::decode_source(&source).0.into_owned();
+    let earlier_tree = tree.is_some();
+    if let Some(tree) = tree
+        && tree.source == decoded
+    {
+        let mut cache = lock();
+        let generation = cache.generation;
+        if let Some(entry) = cache.trees.get_mut(tag).and_then(|m| m.get_mut(path))
+            && Arc::ptr_eq(&entry.0, &tree)
+        {
+            entry.1 = entry.1.max(generation);
+        }
+        return Some(tree);
+    }
     let parsed = Tree::new(parse_bytes(language, decoded)?);
-    if !retains {
+    if !retains && !earlier_tree {
         return Some(parsed);
     }
     let mut cache = lock();
+    let generation = cache.generation;
+    if let Some((stale, _)) = cache.trees.get_mut(tag).and_then(|m| m.remove(path)) {
+        cache.tree_bytes = cache.tree_bytes.saturating_sub(stale.source.len());
+    }
+    if !retains {
+        return Some(parsed);
+    }
     if active(&cache) && cache.workers <= 1 && cache.tree_bytes + source.len() <= TREE_BUDGET {
         cache.tree_bytes += source.len();
         cache
             .trees
             .entry(tag)
             .or_default()
-            .insert(path.to_path_buf(), parsed.clone());
+            .insert(path.to_path_buf(), (parsed.clone(), generation));
     }
     Some(parsed)
 }
@@ -217,28 +281,38 @@ pub fn parse(path: &Path, tag: &'static str, language: Language) -> Option<Tree>
 pub fn keep_facts(kind: &'static str, path: &Path, facts: Facts) {
     let mut cache = lock();
     if active(&cache) {
-        cache.facts.insert((kind, path.to_path_buf()), facts);
+        let generation = cache.generation;
+        cache
+            .facts
+            .insert((kind, path.to_path_buf()), (facts, generation));
     }
 }
 
-/// Take the facts [`keep_facts`] kept for `path`, if any.
+/// Take the facts [`keep_facts`] kept for `path`, if any. Facts kept before
+/// another run began may describe bytes the file no longer holds; they are
+/// dropped, and the caller derives them again.
 pub fn take_facts(kind: &'static str, path: &Path) -> Option<Facts> {
     let mut cache = lock();
     if cache.facts.is_empty() {
         return None;
     }
-    cache.facts.remove(&(kind, path.to_path_buf()))
+    let generation = cache.generation;
+    cache
+        .facts
+        .remove(&(kind, path.to_path_buf()))
+        .filter(|(_, kept)| *kept == generation)
+        .map(|(facts, _)| facts)
 }
 
 /// A copy of the facts [`keep_facts`] kept for `path`, which stay kept for a
 /// later pass that takes them.
 pub fn kept_clone<T: Clone + 'static>(kind: &'static str, path: &Path) -> Option<T> {
     let cache = lock();
-    cache
-        .facts
-        .get(&(kind, path.to_path_buf()))?
-        .downcast_ref::<T>()
-        .cloned()
+    let (facts, kept) = cache.facts.get(&(kind, path.to_path_buf()))?;
+    if *kept != cache.generation {
+        return None;
+    }
+    facts.downcast_ref::<T>().cloned()
 }
 
 /// Allow the cross-file resolvers to spread per-file work over `workers`
@@ -393,6 +467,41 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &read(&file).unwrap()));
         drop(outer);
         assert!(!active(&lock()));
+        assert!(lock().sources.is_empty());
+    }
+
+    /// A run that begins while another is active sees the bytes a file holds
+    /// when it reads it, not a copy the active run cached before the file was
+    /// rewritten (same size here, so no size or time check could tell).
+    #[test]
+    fn a_run_that_overlaps_another_never_sees_bytes_from_before_it_began() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.py");
+        std::fs::write(&file, b"x = 1\n").unwrap();
+        let python = || -> Language { tree_sitter_python::LANGUAGE.into() };
+        let outer = RunScope::begin();
+        assert_eq!(&*read(&file).unwrap(), b"x = 1\n");
+        let old_tree = parse(&file, "python", python()).unwrap();
+        keep_facts("test", &file, Box::new(1u8));
+        std::fs::write(&file, b"y = 2\n").unwrap();
+        {
+            let _inner = RunScope::begin();
+            assert!(kept_clone::<u8>("test", &file).is_none());
+            assert!(take_facts("test", &file).is_none());
+            let tree = parse(&file, "python", python()).unwrap();
+            assert!(!Arc::ptr_eq(&old_tree, &tree));
+            assert_eq!(tree.source.as_slice(), b"y = 2\n");
+            let source = read(&file).unwrap();
+            assert_eq!(&*source, b"y = 2\n");
+            // Read again in this generation: the cached copy is served.
+            assert!(Arc::ptr_eq(&source, &read(&file).unwrap()));
+            assert!(Arc::ptr_eq(&tree, &parse(&file, "python", python()).unwrap()));
+            keep_facts("test", &file, Box::new(2u8));
+            assert_eq!(kept_clone::<u8>("test", &file), Some(2));
+        }
+        assert_eq!(&*read(&file).unwrap(), b"y = 2\n");
+        drop(outer);
         assert!(lock().sources.is_empty());
     }
 
