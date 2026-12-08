@@ -14,7 +14,7 @@ use crate::{Result, fsutil, io_compat, path_syntax, paths, regex_compat::compile
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -275,6 +275,16 @@ struct Extractor<'tree, 'source> {
     unsafe_vars: HashSet<String>,
     /// `source` lines inside function bodies, read after the whole file.
     deferred_sources: Vec<(String, usize)>,
+    /// Set while the `source` lines inside function bodies are read: their
+    /// line says nothing about when they run, so the resolver must not
+    /// order by it (Graphify 0.9.127, #5574).
+    in_function_body: bool,
+    /// Set while a top-level `source` that may not run is read: one inside
+    /// an `if`, a loop, a `case` or an `&&`/`||` list (#5574).
+    conditional_site: bool,
+    /// The byte offset of the top-level `source` being read: it orders two
+    /// loads on one line as bash runs them (#5574).
+    source_order: Option<usize>,
     /// Top-level assignments for script invocations (ffc38121): the end
     /// byte of the assignment and its folder; None when assigned more than
     /// once or not a tracked folder.
@@ -418,6 +428,11 @@ impl<'tree> Extractor<'tree, '_> {
             return (serde_json::Map::new(), vec![ALL_BLOCKED.to_string()]);
         }
         self.site_budget -= size;
+        self.var_state()
+    }
+    /// The folders and blocked variables now, with no budget (the state a
+    /// file leaves for a script that sources it, #5574).
+    fn var_state(&self) -> Site {
         let mut bases = serde_json::Map::new();
         let mut blocked = self.blocked_vars.clone();
         let mut names = self.var_bases.keys().collect::<Vec<_>>();
@@ -495,6 +510,15 @@ impl<'tree> Extractor<'tree, '_> {
         }
         if !site.1.is_empty() {
             entry["blocked_vars"] = json!(site.1);
+        }
+        if self.in_function_body {
+            entry["in_function"] = json!(true);
+        }
+        if self.conditional_site {
+            entry["conditional"] = json!(true);
+        }
+        if let Some(order) = self.source_order {
+            entry["source_order"] = json!(order);
         }
         entry
     }
@@ -736,7 +760,18 @@ impl<'tree> Extractor<'tree, '_> {
                 let raw = read_text(*arg, self.source);
                 let raw = trim(&raw).trim_matches(['\'', '"']).to_string();
                 if parent_id == self.file {
-                    self.source_command(&raw, line)?;
+                    let mut stmt = node.parent();
+                    while let Some(s) = stmt.filter(|s| s.kind() == "redirected_statement") {
+                        stmt = s.parent();
+                    }
+                    self.conditional_site = stmt.is_none_or(|s| s.kind() != "program");
+                    // The byte offset orders two sources on one line
+                    // (`source a.sh; source "$X/b.sh"`) as bash runs them.
+                    self.source_order = Some(node.start_byte());
+                    let done = self.source_command(&raw, line);
+                    self.conditional_site = false;
+                    self.source_order = None;
+                    done?;
                 } else {
                     // Inside a function body: read after the whole file.
                     self.deferred_sources.push((raw, line));
@@ -1272,6 +1307,9 @@ pub fn extract_bash_source(source: &[u8], options: BashSource<'_>) -> Result<Val
         blocked_vars: HashSet::new(),
         unsafe_vars: HashSet::new(),
         deferred_sources: vec![],
+        in_function_body: false,
+        conditional_site: false,
+        source_order: None,
         // GITHUB_WORKSPACE is set before the first line (#5565).
         invocation_bases: options
             .initial_var_bases
@@ -1335,18 +1373,76 @@ pub fn extract_bash_source(source: &[u8], options: BashSource<'_>) -> Result<Val
     // `source` line sees the folders set before it; `source` lines inside
     // function bodies see the state at the end of the file.
     ex.walk(tree.root_node(), &file)?;
+    // What this file leaves set for a script that sources it (Graphify
+    // 0.9.127, #5574): the top-level state once the file has run. A
+    // variable assigned or unset anywhere below the top level (a branch, a
+    // loop, a function body) may or may not be set when control returns, so
+    // it is exported as blocked, never as a folder.
+    let (mut exported_bases, exported_blocked) = ex.var_state();
+    let mut nested = BTreeSet::new();
+    for child in children(tree.root_node()) {
+        nested_assignments(child, true, source, &mut nested);
+    }
+    for name in &nested {
+        exported_bases.remove(name);
+    }
+    let exported_blocked = exported_blocked
+        .into_iter()
+        .chain(nested)
+        .collect::<BTreeSet<_>>();
+    ex.in_function_body = true;
     for (raw, line) in std::mem::take(&mut ex.deferred_sources) {
         ex.source_command(&raw, line)?;
     }
+    ex.in_function_body = false;
     ex.walk_calls(tree.root_node(), &entry, &mut HashSet::new());
     for (caller, body) in ex.bodies.clone() {
         if let Some(body) = body {
             ex.walk_calls(body, &caller, &mut HashSet::new());
         }
     }
-    Ok(
-        json!({"nodes":ex.nodes,"edges":ex.edges,"raw_calls":ex.raw_calls,"bash_sources":ex.bash_sources,"bash_var_sources":ex.bash_var_sources}),
-    )
+    let mut result = json!({"nodes":ex.nodes,"edges":ex.edges,"raw_calls":ex.raw_calls,"bash_sources":ex.bash_sources,"bash_var_sources":ex.bash_var_sources});
+    if !exported_bases.is_empty() || !exported_blocked.is_empty() {
+        result["bash_exported_vars"] =
+            json!({"var_bases":exported_bases,"blocked_vars":exported_blocked});
+    }
+    Ok(result)
+}
+/// `_collect_nested_assignments` (Graphify 0.9.127, #5574): the variables
+/// assigned, or unset, below the top level of a file. A top-level
+/// `export`/`declare`/`local` statement still counts as top level.
+fn nested_assignments(node: Node<'_>, top_level: bool, source: &[u8], out: &mut BTreeSet<String>) {
+    if node.kind() == "variable_assignment" && !top_level {
+        if let Some(name) = node.child_by_field_name("name") {
+            let text = read_text(name, source);
+            let name = trim(&text);
+            if !name.is_empty() {
+                out.insert(name.to_string());
+            }
+        }
+    } else if !top_level && matches!(node.kind(), "unset_command" | "command") {
+        // An `unset` that may or may not run leaves the variable unknown.
+        let mut words = children(node)
+            .filter(|c| matches!(c.kind(), "word" | "variable_name" | "command_name"))
+            .map(|c| trim(&read_text(c, source)).to_string())
+            .collect::<Vec<_>>();
+        if words.first().map(String::as_str) == Some("unset") {
+            words.remove(0);
+        } else if node.kind() == "command" {
+            words.clear();
+        }
+        if !words.iter().any(|w| w == "-f") {
+            out.extend(words.into_iter().filter(|w| IDENTIFIER.is_match(w)));
+        }
+    }
+    let child_top = top_level
+        && matches!(
+            node.kind(),
+            "program" | "variable_assignments" | "declaration_command"
+        );
+    for child in children(node) {
+        nested_assignments(child, child_top, source, out);
+    }
 }
 #[cfg(test)]
 mod tests {

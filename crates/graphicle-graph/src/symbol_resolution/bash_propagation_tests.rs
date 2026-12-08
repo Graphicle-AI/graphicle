@@ -198,6 +198,7 @@ fn run(graph: &Graph, tree: &Tree, incoming_for: BashIncomingFn) -> Bindings {
         std::slice::from_ref(&tree.root),
         &tree.root,
         &tree.ids,
+        &BashLoaded::default(),
         incoming_for,
     )
 }

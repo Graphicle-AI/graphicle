@@ -569,6 +569,89 @@ fn bash_site_state(entry: &Value) -> BashSite {
     (bases, blocked)
 }
 type BashSite = (BTreeMap<String, String>, HashSet<String>);
+/// Execution order of a top-level `source` line: (line, byte offset).
+type BashPos = (i64, i64);
+/// What scripts load before their own `source` lines and what each file
+/// leaves set once it has run (Graphify 0.9.127, #5574).
+#[derive(Default)]
+struct BashLoaded {
+    /// Source file id -> (position, target id) of its top-level loads that
+    /// always run.
+    loads: HashMap<String, Vec<(BashPos, String)>>,
+    /// File id -> the folders and blocked variables it leaves set.
+    exported: HashMap<String, BashSite>,
+}
+/// `_bash_site_line`: the line of a source site (`"L12"` -> 12).
+fn bash_site_line(entry: &Value) -> Option<i64> {
+    let loc = entry.get("source_location")?.as_str()?;
+    let digits = loc.strip_prefix('L')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+/// `_bash_site_position`: execution order of a top-level source site. The
+/// offset orders two sources on one line; an entry without one sorts first
+/// on its line, so it is never taken as running before another site there.
+fn bash_site_position(entry: &Value) -> Option<BashPos> {
+    let line = bash_site_line(entry)?;
+    let order = entry
+        .get("source_order")
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    Some((line, order))
+}
+/// Whether a source site is a load that always runs at its position: at
+/// the top level, not in a function body and not conditional.
+fn bash_unconditional(entry: &Value) -> bool {
+    !entry.get("in_function").is_some_and(truthy) && !entry.get("conditional").is_some_and(truthy)
+}
+/// `_bash_loaded_file_base` (Graphify 0.9.127, #5574): the folder a file
+/// sourced earlier in the same script leaves in `var`. The last load that
+/// runs before the site, on an earlier line or earlier on the same line,
+/// and whose target sets or clears the variable decides it, as in bash.
+/// Returns (decided, folder): decided is false when no earlier load touches
+/// the variable; the folder is None when the deciding load clears it,
+/// leaves it unknown, or disagrees with another load at the same position.
+fn bash_loaded_file_base(
+    var: &str,
+    site: &Value,
+    loads: &[(BashPos, String)],
+    exported: &HashMap<String, BashSite>,
+    identity: &mut dyn FnMut(&str) -> Option<PathBuf>,
+) -> (bool, Option<PathBuf>) {
+    let Some(site_pos) = bash_site_position(site) else {
+        return (false, None);
+    };
+    let mut by_pos: BTreeMap<BashPos, Vec<&str>> = BTreeMap::new();
+    for (pos, target) in loads {
+        if *pos < site_pos {
+            by_pos.entry(*pos).or_default().push(target);
+        }
+    }
+    for targets in by_pos.values().rev() {
+        let mut found: HashSet<Option<PathBuf>> = HashSet::new();
+        for target in targets {
+            let Some((bases, blocked)) = exported.get(*target) else {
+                continue;
+            };
+            if let Some(base) = bases.get(var) {
+                found.insert(identity(base));
+            } else if blocked.contains(var) {
+                found.insert(None);
+            }
+        }
+        if !found.is_empty() {
+            let only = if found.len() == 1 {
+                found.into_iter().next().flatten()
+            } else {
+                None
+            };
+            return (true, only);
+        }
+    }
+    (false, None)
+}
 /// Whether a line blocks `var`: it names it, or it records that every
 /// variable is blocked ([`crate::extractors::bash::ALL_BLOCKED`]).
 fn bash_blocks(blocked: &HashSet<String>, var: &str) -> bool {
@@ -674,6 +757,7 @@ fn propagate_bash_var_sources(
     safe_roots: &[PathBuf],
     resolved_root: &Path,
     ids: &HashMap<PathBuf, String>,
+    loaded: &BashLoaded,
 ) -> (
     BTreeMap<(String, usize), String>,
     HashSet<(String, String, String)>,
@@ -685,6 +769,7 @@ fn propagate_bash_var_sources(
         safe_roots,
         resolved_root,
         ids,
+        loaded,
         bash_incoming,
     )
 }
@@ -698,6 +783,7 @@ fn propagate_bash_var_sources_with(
     safe_roots: &[PathBuf],
     resolved_root: &Path,
     ids: &HashMap<PathBuf, String>,
+    loaded: &BashLoaded,
     incoming_for: BashIncomingFn,
 ) -> (
     BTreeMap<(String, usize), String>,
@@ -721,7 +807,10 @@ fn propagate_bash_var_sources_with(
     let mut resolved: BTreeMap<(String, usize), String> = BTreeMap::new();
     let any_bases = concrete.iter().any(|(_, _, _, (b, _))| !b.is_empty())
         || var_states.values().any(|(b, _)| !b.is_empty());
-    if !needed.is_empty() && any_bases {
+    // A variable a site leaves unset can come from the scripts that source
+    // its file (#5563) or, taking precedence since it runs later, from a
+    // file its own script sourced earlier at top level (#5574).
+    if !needed.is_empty() && (!loaded.exported.is_empty() || any_bases) {
         let mut identities: HashMap<String, Option<PathBuf>> = HashMap::new();
         for _ in 0..ids.len().max(1) + 2 {
             let mut active: BashActive<'_> = BTreeMap::new();
@@ -766,9 +855,28 @@ fn propagate_bash_var_sources_with(
                     if bases.contains_key(var) || bash_blocks(blocked, var) {
                         continue;
                     }
-                    let Some(candidates) = incoming.get(source).and_then(|vars| vars.get(var))
-                    else {
-                        continue;
+                    let mut loads = loaded.loads.get(source).cloned().unwrap_or_default();
+                    for ((r_source, r_index), r_target) in &resolved {
+                        let r_vs = var_sources[r_source][*r_index];
+                        if r_source == source
+                            && r_target != source
+                            && bash_unconditional(r_vs)
+                            && let Some(pos) = bash_site_position(r_vs)
+                        {
+                            loads.push((pos, r_target.clone()));
+                        }
+                    }
+                    let (decided, loaded_base) =
+                        bash_loaded_file_base(var, vs, &loads, &loaded.exported, &mut identity);
+                    let decided_set: HashSet<Option<PathBuf>>;
+                    let candidates = if decided {
+                        decided_set = HashSet::from([loaded_base]);
+                        &decided_set
+                    } else {
+                        match incoming.get(source).and_then(|vars| vars.get(var)) {
+                            Some(candidates) => candidates,
+                            None => continue,
+                        }
                     };
                     if candidates.len() == 1
                         && let Some(Some(base)) = candidates.iter().next()
@@ -907,8 +1015,15 @@ pub fn resolve_bash_source_edges_with(
     let mut var_sources: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
     let mut fallback_for_entry: BTreeMap<(String, usize), String> = BTreeMap::new();
     let mut fallback_counts: HashMap<(String, String, String), usize> = HashMap::new();
+    let mut exported: HashMap<String, BashSite> = HashMap::new();
     for (result, path) in per_file.iter().zip(&paths) {
         let file_id = &ids[path];
+        if let Some(state) = result.get("bash_exported_vars").filter(|v| v.is_object()) {
+            let (bases, blocked) = bash_site_state(state);
+            if !bases.is_empty() || !blocked.is_empty() {
+                exported.insert(file_id.clone(), (bases, blocked));
+            }
+        }
         for vs in result
             .get("bash_var_sources")
             .and_then(Value::as_array)
@@ -1086,6 +1201,23 @@ pub fn resolve_bash_source_edges_with(
                 )
             })
             .collect::<Vec<_>>();
+        let mut loaded = BashLoaded {
+            exported,
+            ..Default::default()
+        };
+        for (source, target, entry, _, guess) in &items {
+            if !*guess
+                && source != target
+                && bash_unconditional(entry)
+                && let Some(pos) = bash_site_position(entry)
+            {
+                loaded
+                    .loads
+                    .entry(source.clone())
+                    .or_default()
+                    .push((pos, target.clone()));
+            }
+        }
         (var_targets, superseded) = propagate_bash_var_sources(
             &var_sources,
             &concrete,
@@ -1093,6 +1225,7 @@ pub fn resolve_bash_source_edges_with(
             &safe_roots,
             &resolved_root,
             &ids,
+            &loaded,
         );
     }
     if !superseded.is_empty() {
