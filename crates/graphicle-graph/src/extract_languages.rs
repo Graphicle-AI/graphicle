@@ -2097,6 +2097,119 @@ fn normalize_ts(source: &[u8], tsx: bool) -> Option<Vec<u8>> {
     let star = normalize_ts_export_type_star(source);
     normalize_ts_import_types(star.as_deref().unwrap_or(source), tsx).or(star)
 }
+/// Modifier kinds tree-sitter-swift reads a contextual-modifier identifier
+/// as (`_SWIFT_ERROR_MODIFIER_TYPES`, Graphify 0.9.124).
+const SWIFT_ERROR_MODIFIER_TYPES: &[&str] = &[
+    "function_modifier",
+    "property_modifier",
+    "inheritance_modifier",
+    "ownership_modifier",
+    "member_modifier",
+    "visibility_modifier",
+    "mutation_modifier",
+    "prefix",
+    "postfix",
+    "infix",
+    "open",
+    "final",
+    "public",
+    "private",
+    "internal",
+    "fileprivate",
+    "package",
+    "distributed",
+    "required",
+    "convenience",
+    "weak",
+    "unowned",
+    "mutating",
+    "nonmutating",
+    "override",
+    "optional",
+    "dynamic",
+    "nonisolated",
+    "isolated",
+    "static",
+    "class",
+    "inout",
+    "lazy",
+    "indirect",
+];
+/// `_swift_in_switch_context`: inside a switch, also a broken switch parse
+/// whose `switch` token or `switch_entry` is a direct child of an ancestor.
+fn swift_in_switch_context(node: tree_sitter::Node<'_>) -> bool {
+    let mut current = Some(node);
+    while let Some(n) = current {
+        if matches!(n.kind(), "switch_statement" | "switch_entry") {
+            return true;
+        }
+        let mut cursor = n.walk();
+        if n.children(&mut cursor)
+            .any(|c| matches!(c.kind(), "switch_statement" | "switch_entry" | "switch"))
+        {
+            return true;
+        }
+        current = n.parent();
+    }
+    false
+}
+/// `_normalize_swift_switch_modifier_idents` (Graphify 0.9.124, #5641,
+/// #5006): tree-sitter-swift reads a contextual-modifier identifier used as
+/// a value in a `switch` case (`return prefix + "a"`) as a declaration
+/// modifier, and the switch collapses into ERROR nodes. Each such modifier
+/// under an ERROR in a switch context is wrapped in parentheses; the
+/// rewrite is returned only when the whole file then parses cleanly.
+/// Lines are kept (the parentheses are inserted within the line).
+pub fn normalize_swift_switch_modifier_idents(source: &[u8]) -> Option<Vec<u8>> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_swift::LANGUAGE.into())
+        .ok()?;
+    let original = parser.parse(source, None)?;
+    if !original.root_node().has_error() {
+        return None;
+    }
+    let mut spans = swift_switch_modifier_ranges(original.root_node(), source);
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_by_key(|s| std::cmp::Reverse(s.0));
+    let mut fixed = source.to_vec();
+    for (start, end) in spans {
+        fixed.insert(end, b')');
+        fixed.insert(start, b'(');
+    }
+    let tree = parser.parse(&fixed, None)?;
+    (!tree.root_node().has_error()).then_some(fixed)
+}
+/// `_swift_switch_modifier_ranges`: byte ranges of modifier tokens under
+/// ERROR nodes in a switch context, each once.
+pub fn swift_switch_modifier_ranges(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = vec![];
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.parent().is_some_and(|p| p.kind() == "ERROR")
+            && (n.kind().ends_with("_modifier") || SWIFT_ERROR_MODIFIER_TYPES.contains(&n.kind()))
+            && swift_in_switch_context(n)
+        {
+            let (start, end) = (n.start_byte(), n.end_byte());
+            if start < end
+                && end <= source.len()
+                && !source[start..end].iter().all(u8::is_ascii_whitespace)
+                && !spans.contains(&(start, end))
+            {
+                spans.push((start, end));
+            }
+        }
+        let mut cursor = n.walk();
+        let kids: Vec<_> = n.children(&mut cursor).collect();
+        stack.extend(kids.into_iter().rev());
+    }
+    spans
+}
 pub fn extract_language(path: &Path, language: &str) -> Value {
     let language = language.to_uppercase();
     let mut source = None;
@@ -2226,6 +2339,15 @@ pub fn extract_language(path: &Path, language: &str) -> Value {
                 .unwrap_or_else(|| masked.into_bytes())
         });
         text = Some(src);
+    } else if language == "SWIFT" {
+        // Modifier-named locals in a `switch` case (Graphify 0.9.124, #5641).
+        if let Ok(s) = read_source_bytes(path, true) {
+            let mut padded = s.to_vec();
+            if !padded.is_empty() && !padded.ends_with(b"\n") {
+                padded.push(b'\n');
+            }
+            source = normalize_swift_switch_modifier_idents(&padded);
+        }
     } else if language == "EJS" {
         // An EJS template is HTML with `<% %>` scriptlets and `<script>`
         // blocks; only those JS regions are parsed, with the TS grammar
