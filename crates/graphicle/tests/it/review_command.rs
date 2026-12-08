@@ -341,6 +341,12 @@ async fn a_change_is_reviewed_and_its_comments_checked() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_only_review_answers_without_writing_the_spend_log() {
+    if graphicle_runtime::db::postgres_configured() {
+        eprintln!(
+            "skipped: read-only mode opens SQLite data folders; GRAPHICLE_DATABASE_URL is set"
+        );
+        return;
+    }
     let mock = Mock::default();
     *mock.reply.lock().unwrap() = reply();
     let (url, server) = serve(mock.clone()).await;
@@ -405,6 +411,12 @@ async fn read_only_review_answers_without_writing_the_spend_log() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_only_review_with_a_day_cap_is_refused_before_sending() {
+    if graphicle_runtime::db::postgres_configured() {
+        eprintln!(
+            "skipped: read-only mode opens SQLite data folders; GRAPHICLE_DATABASE_URL is set"
+        );
+        return;
+    }
     let mock = Mock::default();
     *mock.reply.lock().unwrap() = reply();
     let (url, server) = serve(mock.clone()).await;
