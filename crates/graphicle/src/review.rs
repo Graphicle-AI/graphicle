@@ -106,7 +106,7 @@ pub struct Args {
     pub layout: Option<String>,
     /// With the cache layout: the share of the budget the repository part
     /// takes at most, from 0.1 to 1 [default: 0.9].
-    #[arg(long, value_name = "F")]
+    #[arg(long, value_name = "F", value_parser = crate::cli::prefix_share)]
     pub prefix_share: Option<f64>,
 }
 
