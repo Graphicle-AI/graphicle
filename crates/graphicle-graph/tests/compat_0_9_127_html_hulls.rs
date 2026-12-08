@@ -19,11 +19,15 @@ fn graph(hyperedges: Option<Value>) -> Graph {
     let mut links = vec![];
     for cid in 0..3 {
         for i in 0..2 {
-            nodes.push(json!({"id": format!("n{cid}_{i}"), "label": format!("n{cid}_{i}"),
-                              "file_type": "code"}));
+            nodes.push(
+                json!({"id": format!("n{cid}_{i}"), "label": format!("n{cid}_{i}"),
+                              "file_type": "code"}),
+            );
         }
-        links.push(json!({"source": format!("n{cid}_0"), "target": format!("n{cid}_1"),
-                          "relation": "calls", "confidence": "EXTRACTED"}));
+        links.push(
+            json!({"source": format!("n{cid}_0"), "target": format!("n{cid}_1"),
+                          "relation": "calls", "confidence": "EXTRACTED"}),
+        );
     }
     links.push(json!({"source": "n0_0", "target": "n1_0", "relation": "imports", "confidence": "EXTRACTED"}));
     links.push(json!({"source": "n1_0", "target": "n2_0", "relation": "imports", "confidence": "EXTRACTED"}));
@@ -33,14 +37,19 @@ fn graph(hyperedges: Option<Value>) -> Graph {
     )
     .unwrap();
     if let Some(h) = hyperedges {
-        g.attributes["hyperedges"] = h;
+        g.attributes_mut()["hyperedges"] = h;
     }
     g
 }
 
 fn communities() -> Communities {
     (0..3)
-        .map(|cid| (cid, vec![json!(format!("n{cid}_0")), json!(format!("n{cid}_1"))]))
+        .map(|cid| {
+            (
+                cid,
+                vec![json!(format!("n{cid}_0")), json!(format!("n{cid}_1"))],
+            )
+        })
         .collect()
 }
 
@@ -108,11 +117,19 @@ fn rcfile_viz_hulls() {
     let root = dir.path();
     let rc = root.join(graphicle::rcfile::RC_FILENAME);
     fs::write(&rc, "viz_hulls=false\n").unwrap();
-    assert_eq!(graphicle::rcfile::load_rc_file(root).unwrap().viz_hulls, Some(false));
+    assert_eq!(
+        graphicle::rcfile::load_rc_file(root).unwrap().viz_hulls,
+        Some(false)
+    );
     fs::write(&rc, "viz_hulls=true\n").unwrap();
-    assert_eq!(graphicle::rcfile::load_rc_file(root).unwrap().viz_hulls, Some(true));
+    assert_eq!(
+        graphicle::rcfile::load_rc_file(root).unwrap().viz_hulls,
+        Some(true)
+    );
     fs::write(&rc, "viz_hulls=maybe\n").unwrap();
-    let error = graphicle::rcfile::load_rc_file(root).unwrap_err().to_string();
+    let error = graphicle::rcfile::load_rc_file(root)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("Invalid viz_hulls"), "{error}");
 }
 
@@ -122,7 +139,8 @@ fn export_html_no_hulls_and_rcfile_viz_hulls() {
     let root = dir.path().canonicalize().unwrap();
     let out = root.join(".graphicle");
     fs::create_dir_all(&out).unwrap();
-    let node = |id: &str| json!({"id": id, "label": id, "file_type": "code", "source_file": "a.py"});
+    let node =
+        |id: &str| json!({"id": id, "label": id, "file_type": "code", "source_file": "a.py"});
     let data = json!({
         "directed": false, "multigraph": false, "graph": {},
         "nodes": [node("a"), node("b"), node("c")],
@@ -142,7 +160,11 @@ fn export_html_no_hulls_and_rcfile_viz_hulls() {
     let flagged = run(&["--no-hulls"]);
     assert!(flagged.contains("let showHulls = false;"));
     assert!(flagged.contains("id=\"hulls-cb\" onchange="));
-    fs::write(root.join(graphicle::rcfile::RC_FILENAME), "viz_hulls=false\n").unwrap();
+    fs::write(
+        root.join(graphicle::rcfile::RC_FILENAME),
+        "viz_hulls=false\n",
+    )
+    .unwrap();
     let configured = run(&[]);
     assert!(configured.contains("let showHulls = false;"));
     assert!(configured.contains("id=\"hulls-cb\" onchange="));

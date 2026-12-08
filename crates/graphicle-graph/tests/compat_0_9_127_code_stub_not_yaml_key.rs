@@ -9,8 +9,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 
 const APP: &str = "import typer\n\napp = typer.Typer()\n\n\n@app.command()\ndef add(text: str) -> None:\n    print(text)\n";
-const COMPOSE: &str =
-    "services:\n  api:\n    image: example/api\n    command: uvicorn main:app\n";
+const COMPOSE: &str = "services:\n  api:\n    image: example/api\n    command: uvicorn main:app\n";
 
 fn run(files: &[(&str, &str)]) -> Value {
     let dir = tempfile::tempdir().unwrap();
@@ -101,7 +100,10 @@ fn a_real_definition_still_wins_once_the_yaml_key_is_ruled_out() {
     ]);
     let add = node(&r, "add()", "cli/app.py");
     let refs = targets(&r, &add);
-    assert!(refs.contains(&node(&r, "command()", "cli/commands.py")), "{refs:?}");
+    assert!(
+        refs.contains(&node(&r, "command()", "cli/commands.py")),
+        "{refs:?}"
+    );
     assert!(!refs.contains(&node(&r, "command", "server/docker-compose.yaml")));
 }
 

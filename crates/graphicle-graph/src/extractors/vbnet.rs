@@ -1203,11 +1203,7 @@ impl VbCallIndex {
     }
     /// `_edge`: a binding whose caller's base chain leaves the corpus (a
     /// Form, a Page...) may be hidden by that base, so it is INFERRED.
-    fn edge(
-        target: Option<String>,
-        external: bool,
-        context: &str,
-    ) -> Option<Binding> {
+    fn edge(target: Option<String>, external: bool, context: &str) -> Option<Binding> {
         let target = target?;
         Some(if external {
             (

@@ -535,7 +535,11 @@ fn query_loaded(
 /// hides hyperedge hulls; otherwise the project's `viz_hulls` setting, else
 /// None (the page decides by hyperedge count). Unreadable settings are
 /// reported and ignored.
-pub(crate) fn resolve_viz_show_hulls(graph: &Path, no_hulls: bool, out: &mut Output) -> Option<bool> {
+pub(crate) fn resolve_viz_show_hulls(
+    graph: &Path,
+    no_hulls: bool,
+    out: &mut Output,
+) -> Option<bool> {
     if no_hulls {
         return Some(false);
     }

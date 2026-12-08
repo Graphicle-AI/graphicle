@@ -95,8 +95,14 @@ fn to_canvas_and_to_html_ignore_null_or_empty_src_tgt_and_preserve_zero() {
             )
         })
         .collect();
-    assert!(edge_pairs.contains(&("n_a".into(), "n_b".into())), "{edge_pairs:?}");
-    assert!(edge_pairs.contains(&("n_0".into(), "n_b".into())), "{edge_pairs:?}");
+    assert!(
+        edge_pairs.contains(&("n_a".into(), "n_b".into())),
+        "{edge_pairs:?}"
+    );
+    assert!(
+        edge_pairs.contains(&("n_0".into(), "n_b".into())),
+        "{edge_pairs:?}"
+    );
 
     let html_out = dir.path().join("out.html");
     let mut d = Diagnostics::default();

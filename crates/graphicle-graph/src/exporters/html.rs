@@ -470,7 +470,10 @@ pub fn to_html(
             .cloned()
             .unwrap_or(json!(""));
         let extracted = confidence == "EXTRACTED";
-        let marker = |key: &str| d.get(key).filter(|m| !m.is_null() && m.as_str() != Some(""));
+        let marker = |key: &str| {
+            d.get(key)
+                .filter(|m| !m.is_null() && m.as_str() != Some(""))
+        };
         vis_edges.push(json!({"from":marker("_src").unwrap_or(&graph.nodes[u].id),"to":marker("_tgt").unwrap_or(&graph.nodes[v].id),"label":relation,"title":security::sanitize_label(&json!(format!("{} [{}]",string(&relation),string(&confidence)))),"dashes":!extracted,"width":if extracted{2}else{1},"color":{"opacity":if extracted{0.7}else{0.35}},"confidence":confidence}));
     }
     let legend=labels.keys().map(|cid|{
@@ -482,7 +485,11 @@ pub fn to_html(
     let nodes = Value::Array(vis_nodes);
     let edges = Value::Array(vis_edges);
     let legends = Value::Array(legend);
-    let raw_hyperedges = graph.attributes.get("hyperedges").cloned().unwrap_or(json!([]));
+    let raw_hyperedges = graph
+        .attributes
+        .get("hyperedges")
+        .cloned()
+        .unwrap_or(json!([]));
     let hyperedge_count = raw_hyperedges.as_array().map_or(0, Vec::len);
     let hulls_initial = options
         .show_hulls
