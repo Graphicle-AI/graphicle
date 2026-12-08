@@ -2366,6 +2366,36 @@ pub fn js_require_resolves_locally(value: Node<'_>, source: &[u8], path: &str) -
     raw.and_then(|raw| super::resolution_js::resolve_js_import_target(&raw, path))
         .is_some_and(|(_, resolved)| resolved.is_some())
 }
+/// `_js_free_require_call` (Graphify 0.9.127, #5731): a `require(...)` call
+/// that the declaration scan does not see: one that is not the value of a
+/// `const`/`let`/`var` declarator (optionally under `.x` accessors), e.g. an
+/// array element, a call argument, an object value, an assignment's right
+/// side or a bare statement.
+pub fn js_free_require_call(node: Node<'_>, source: &[u8]) -> bool {
+    if node.kind_name() != "call_expression" {
+        return false;
+    }
+    if !node
+        .child_by_field_name("function")
+        .is_some_and(|f| f.kind_name() == "identifier" && read_text(f, source) == "require")
+    {
+        return false;
+    }
+    let mut top = node;
+    while let Some(p) = top.parent().filter(|p| {
+        p.kind_name() == "member_expression" && p.child_by_field_name("object") == Some(top)
+    }) {
+        top = p;
+    }
+    let decl = top.parent();
+    !decl.is_some_and(|d| {
+        d.kind_name() == "variable_declarator"
+            && d.child_by_field_name("value") == Some(top)
+            && d.parent().is_some_and(|p| {
+                matches!(p.kind_name(), "lexical_declaration" | "variable_declaration")
+            })
+    })
+}
 pub fn find_require_call(node: Option<Node<'_>>) -> Option<Node<'_>> {
     let n = node?;
     if n.kind_name() == "call_expression"

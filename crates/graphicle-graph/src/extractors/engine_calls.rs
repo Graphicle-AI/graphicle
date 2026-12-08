@@ -479,36 +479,10 @@ impl<'a, 't> Engine<'a, 't> {
             {
                 continue;
             }
-            let Some(arg) = call
-                .child_by_field_name("arguments")
-                .and_then(|a| first_child(a, &["string"]))
-            else {
-                continue;
-            };
-            let raw = self.text(arg);
-            let raw = raw.trim_matches(['\'', '"', '`', ' ']);
-            let Some((mut target, mut path)) = js::resolve_js_import_target(raw, &self.path) else {
-                continue;
-            };
-            // A relative specifier with no file behind it resolves to the
-            // attempted absolute path; minting an id from that bakes the
-            // checkout location into the graph (0.9.78, #4155).
-            if path.as_ref().is_some_and(|p| !crate::inputs::is_file(p)) {
-                target = make_id(["ref", raw]);
-                path = None;
-            }
             let line = n.start_position().row + 1;
-            self.edge(
-                caller,
-                &target,
-                "imports_from",
-                line,
-                Some("import"),
-                Value::Null,
-            );
-            if let Some(path) = &path {
-                self.edges.last_mut().unwrap()["target_file"] = json!(path);
-            }
+            let Some(path) = self.require_import_edge(call, caller, line) else {
+                continue;
+            };
             found = true;
             let mut names = vec![];
             if let Some(name) = d
@@ -550,6 +524,47 @@ impl<'a, 't> Engine<'a, 't> {
             }
         }
         found
+    }
+    /// `_js_require_import_edge` (Graphify 0.9.127, #5731): the
+    /// `imports_from` edge for a `require('<string>')` call. Returns the
+    /// resolved target path (None when unresolved), or None when the call
+    /// has no string-literal specifier or it cannot be resolved at all (no
+    /// edge then).
+    #[allow(clippy::option_option)]
+    pub(crate) fn require_import_edge(
+        &mut self,
+        call: Node<'t>,
+        caller: &str,
+        line: usize,
+    ) -> Option<Option<std::path::PathBuf>> {
+        let arg = call
+            .child_by_field_name("arguments")
+            .and_then(|a| first_child(a, &["string"]))?;
+        let raw = self.text(arg);
+        let raw = raw.trim_matches(['\'', '"', '`', ' ']);
+        if raw.is_empty() {
+            return None;
+        }
+        let (mut target, mut path) = js::resolve_js_import_target(raw, &self.path)?;
+        // A relative specifier with no file behind it resolves to the
+        // attempted absolute path; minting an id from that bakes the
+        // checkout location into the graph (0.9.78, #4155).
+        if path.as_ref().is_some_and(|p| !crate::inputs::is_file(p)) {
+            target = make_id(["ref", raw]);
+            path = None;
+        }
+        self.edge(
+            caller,
+            &target,
+            "imports_from",
+            line,
+            Some("import"),
+            Value::Null,
+        );
+        if let Some(path) = &path {
+            self.edges.last_mut().unwrap()["target_file"] = json!(path);
+        }
+        Some(path)
     }
     fn dynamic_import(&mut self, n: Node<'t>, caller: &str) -> bool {
         let function = n
@@ -1312,6 +1327,13 @@ impl<'a, 't> Engine<'a, 't> {
             BTreeSet::new()
         };
         if is_call {
+            // A require() inside a body that is not a declaration's value
+            // (`return require('./a')`, `[require('./a')]`) belongs to the
+            // enclosing callable, like the declared form (0.9.127, #5731).
+            if js && js_free_require_call(n, self.source) {
+                let line = n.start_position().row + 1;
+                self.require_import_edge(n, caller, line);
+            }
             if js && self.dynamic_import(n, caller) {
                 for c in children(n) {
                     self.walk_calls(c, caller, receivers, extra);
@@ -2344,15 +2366,22 @@ impl<'a, 't> Engine<'a, 't> {
             if n.kind_name() == "call" {
                 self.getattr(n, caller);
             }
-        } else if self.js()
-            && matches!(n.kind_name(), "call_expression" | "new_expression")
-            && let Some(args) = n.child_by_field_name("arguments")
-        {
-            for a in children(args)
-                .into_iter()
-                .filter(|a| a.kind_name() == "identifier")
-            {
-                self.indirect(Some(a), caller, locals, "argument");
+        } else if self.js() && matches!(n.kind_name(), "call_expression" | "new_expression") {
+            // A module-level require() outside a declaration
+            // (`[require('./a')]`, `use(require('./a'))`, `require('./a');`)
+            // is as much a dependency of the file as `const a =
+            // require(...)` (Graphify 0.9.127, #5731).
+            if js_free_require_call(n, self.source) {
+                let line = n.start_position().row + 1;
+                self.require_import_edge(n, caller, line);
+            }
+            if let Some(args) = n.child_by_field_name("arguments") {
+                for a in children(args)
+                    .into_iter()
+                    .filter(|a| a.kind_name() == "identifier")
+                {
+                    self.indirect(Some(a), caller, locals, "argument");
+                }
             }
         }
         for c in children(n) {
