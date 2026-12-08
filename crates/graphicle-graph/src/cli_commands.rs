@@ -531,6 +531,26 @@ fn query_loaded(
 /// beside it that names a folder wins (shared output); otherwise an exact,
 /// relative output-folder suffix without `..` is stripped
 /// (`<root>/.graphicle/graph.json`), else the file's own folder.
+/// `_resolve_viz_show_hulls` (Graphify 0.9.127, 12de6569): `--no-hulls`
+/// hides hyperedge hulls; otherwise the project's `viz_hulls` setting, else
+/// None (the page decides by hyperedge count). Unreadable settings are
+/// reported and ignored.
+pub(crate) fn resolve_viz_show_hulls(graph: &Path, no_hulls: bool, out: &mut Output) -> Option<bool> {
+    if no_hulls {
+        return Some(false);
+    }
+    let root = graph_root_for(graph);
+    match crate::rcfile::load_rc_file(&root) {
+        Ok(settings) => settings.viz_hulls,
+        Err(e) => {
+            out.warn(format!(
+                "warning: ignoring project settings in {}: {e}",
+                root.join(crate::rcfile::RC_FILENAME).display()
+            ));
+            None
+        }
+    }
+}
 pub(crate) fn graph_root_for(gp: &Path) -> std::path::PathBuf {
     let parent = gp.parent().unwrap_or(Path::new(""));
     if let Ok(bytes) = std::fs::read(parent.join(".graphicle_root"))

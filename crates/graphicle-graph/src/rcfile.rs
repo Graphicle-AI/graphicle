@@ -103,6 +103,9 @@ pub struct RcConfig {
     /// `query` soft-demotes documents; true when unset.
     pub demote_docs: Option<bool>,
     pub query_demote_docs: Option<bool>,
+    /// `viz_hulls` (Graphify 0.9.127): whether graph.html draws hyperedge
+    /// hulls at first; unset lets the page decide by hyperedge count.
+    pub viz_hulls: Option<bool>,
     pub languages: Vec<(String, String)>,
 }
 
@@ -128,6 +131,9 @@ impl RcConfig {
         }
         if let Some(flag) = self.query_demote_docs {
             out.insert("query_demote_docs".into(), json!(flag));
+        }
+        if let Some(flag) = self.viz_hulls {
+            out.insert("viz_hulls".into(), json!(flag));
         }
         if !self.languages.is_empty() {
             let languages: Map<String, Value> = self
@@ -322,7 +328,7 @@ pub fn load_rc_file(root: &Path) -> Result<RcConfig> {
             } else {
                 config.query_budget = Some(parsed);
             }
-        } else if key == "demote_docs" || key == "query_demote_docs" {
+        } else if key == "demote_docs" || key == "query_demote_docs" || key == "viz_hulls" {
             let flag = match val.to_lowercase().as_str() {
                 "true" | "1" | "yes" | "on" => true,
                 "false" | "0" | "no" | "off" => false,
@@ -335,6 +341,8 @@ pub fn load_rc_file(root: &Path) -> Result<RcConfig> {
             };
             if key == "demote_docs" {
                 config.demote_docs = Some(flag);
+            } else if key == "viz_hulls" {
+                config.viz_hulls = Some(flag);
             } else {
                 config.query_demote_docs = Some(flag);
             }

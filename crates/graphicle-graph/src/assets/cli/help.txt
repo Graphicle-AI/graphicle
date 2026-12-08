@@ -13,7 +13,7 @@ Usage: graphicle-graph <command> [options]
   check-update <path>     report pending semantic updates
   cluster-only [path]     cluster an existing graph and generate its report
   label [path]            name communities (--missing-only)
-    --graph PATH --no-viz --no-label --backend NAME --model NAME
+    --graph PATH --no-viz --no-hulls --no-label --backend NAME --model NAME
     --max-concurrency N --batch-size N --resolution N --exclude-hubs N
   query "question"       scoped graph context (--dfs, --context C, --budget N)
     --budget N, --budget=N  cap output at N tokens (default 2000)

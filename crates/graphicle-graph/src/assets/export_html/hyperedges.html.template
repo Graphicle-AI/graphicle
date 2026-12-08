@@ -1,6 +1,13 @@
 <script>
 // Render hyperedges as shaded regions
 const hyperedges = {{HYPEREDGES}};
+let showHulls = {{SHOW_HULLS}};
+function toggleHulls(visible) {
+    showHulls = Boolean(visible);
+    if (typeof network !== 'undefined' && network && typeof network.redraw === 'function') {
+        network.redraw();
+    }
+}
 // afterDrawing passes ctx already transformed to network coordinate space.
 // Draw node positions raw — no manual pan/zoom/DPR math needed.
 
@@ -25,6 +32,8 @@ function convexHull(pts) {
     return hull.length >= 3 ? hull : p;
 }
 network.on('afterDrawing', function(ctx) {
+    if (!showHulls || !hyperedges.length) return;
+    const hullAlpha = Math.max(0.01, Math.min(0.12, 6 / hyperedges.length));
     hyperedges.forEach(h => {
         // Legend toggles only set `hidden` on nodes; getPositions() still
         // returns them, so skip hidden members or their hull lingers.
@@ -34,7 +43,7 @@ network.on('afterDrawing', function(ctx) {
             .filter(p => p !== undefined);
         if (positions.length < 2) return;
         ctx.save();
-        ctx.globalAlpha = 0.12;
+        ctx.globalAlpha = hullAlpha;
         ctx.fillStyle = '#6366f1';
         ctx.strokeStyle = '#6366f1';
         ctx.lineWidth = 2;

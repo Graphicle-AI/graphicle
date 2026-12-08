@@ -167,6 +167,7 @@ impl Args {
                 "force",
                 "no-cluster",
                 "no-viz",
+                "no-hulls",
                 "no-label",
                 "missing-only",
                 "code-only",

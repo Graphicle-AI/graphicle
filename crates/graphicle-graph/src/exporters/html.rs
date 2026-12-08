@@ -72,18 +72,34 @@ fn viz_node_limit_value() -> Value {
 pub fn html_styles() -> &'static str {
     include_str!("../assets/export_html/styles.html")
 }
+/// `_HULL_AUTO_HIDE_THRESHOLD` (Graphify 0.9.127, #5787): from this many
+/// hyperedges on, hulls start hidden unless asked for.
+pub const HULL_AUTO_HIDE_THRESHOLD: usize = 500;
 pub fn hyperedge_script(json: &str) -> String {
-    include_str!("../assets/export_html/hyperedges.html.template").replace("{{HYPEREDGES}}", json)
+    hyperedge_script_with(json, true)
+}
+/// `_hyperedge_script(json, show_hulls=...)`: hulls drawn at first or not;
+/// `toggleHulls` switches them and redraws.
+pub fn hyperedge_script_with(json: &str, show_hulls: bool) -> String {
+    let template = include_str!("../assets/export_html/hyperedges.html.template");
+    render(
+        template,
+        &[
+            ("{{HYPEREDGES}}", json),
+            ("{{SHOW_HULLS}}", if show_hulls { "true" } else { "false" }),
+        ],
+    )
 }
 const SCRIPT_TEMPLATE: &str = include_str!("../assets/export_html/script.html.template");
 const SCRIPT_KEYS: [&str; 3] = ["{{NODES}}", "{{EDGES}}", "{{LEGEND}}"];
 const DOCUMENT_TEMPLATE: &str = include_str!("../assets/export_html/document.html.template");
-const DOCUMENT_KEYS: [&str; 5] = [
+const DOCUMENT_KEYS: [&str; 6] = [
     "{{TITLE}}",
     "{{STATS}}",
     "{{STYLES}}",
     "{{SCRIPT}}",
     "{{HYPEREDGE_SCRIPT}}",
+    "{{HULLS_CONTROL}}",
 ];
 pub fn html_script(nodes: &str, edges: &str, legend: &str) -> String {
     // Single pass keeps placeholder-looking source strings literal.
@@ -206,6 +222,9 @@ pub struct HtmlOptions {
     pub member_counts: BTreeMap<i64, f64>,
     pub node_limit: Option<i64>,
     pub learning_overlay: Option<Value>,
+    /// Whether hyperedge hulls start drawn (Graphify 0.9.127, #5787); None
+    /// shows them below [`HULL_AUTO_HIDE_THRESHOLD`] hyperedges.
+    pub show_hulls: Option<bool>,
 }
 /// The refusal of a graph with `nodes` nodes above the HTML view's `limit`.
 pub fn too_large(nodes: usize, limit: i64) -> String {
@@ -318,6 +337,7 @@ pub fn to_html(
                 .iter()
                 .map(|(c, m)| (*c, m.len() as f64))
                 .collect(),
+            show_hulls: options.show_hulls,
             ..Default::default()
         };
         if !to_html(&meta, &meta_communities, output, &opts, diagnostics)? {
@@ -462,7 +482,21 @@ pub fn to_html(
     let nodes = Value::Array(vis_nodes);
     let edges = Value::Array(vis_edges);
     let legends = Value::Array(legend);
-    let hypers = js_safe(graph.attributes.get("hyperedges").unwrap_or(&json!([])))?;
+    let raw_hyperedges = graph.attributes.get("hyperedges").cloned().unwrap_or(json!([]));
+    let hyperedge_count = raw_hyperedges.as_array().map_or(0, Vec::len);
+    let hulls_initial = options
+        .show_hulls
+        .unwrap_or(hyperedge_count < HULL_AUTO_HIDE_THRESHOLD);
+    // `if raw_hyperedges`: any truthy value gets the control.
+    let hulls_control = if crate::build::truthy(&raw_hyperedges) {
+        format!(
+            "\n      <label><input type=\"checkbox\" id=\"hulls-cb\"{} onchange=\"toggleHulls(this.checked)\">Hulls</label>",
+            if hulls_initial { " checked" } else { "" }
+        )
+    } else {
+        String::new()
+    };
+    let hypers = js_safe(&raw_hyperedges)?;
     let title = escape(&security::sanitize_label(&json!(html_document_title(
         &output.to_string_lossy()
     ))));
@@ -472,7 +506,7 @@ pub fn to_html(
         graph.edge_count(),
         communities.len()
     );
-    let hyper_script = hyperedge_script(&hypers);
+    let hyper_script = hyperedge_script_with(&hypers, hulls_initial);
     // The page `render` assembles from the document and script templates
     // (`html_script`), streamed into the file: neither the node and edge JSON
     // nor the page is held as a string.
@@ -491,7 +525,8 @@ pub fn to_html(
                     3 => render_to(out, SCRIPT_TEMPLATE, &SCRIPT_KEYS, &mut |out, key| {
                         write_js_safe(out, [&nodes, &edges, &legends][key])
                     }),
-                    _ => out.write_all(hyper_script.as_bytes()),
+                    4 => out.write_all(hyper_script.as_bytes()),
+                    _ => out.write_all(hulls_control.as_bytes()),
                 },
             )?;
             std::io::Write::flush(&mut out)
@@ -508,7 +543,10 @@ pub fn dispatch(r: &Value) -> Result<Value> {
         "_viz_node_limit" => viz_node_limit_value(),
         "_html_styles" => json!(html_styles()),
         "_html_document_title" => json!(html_document_title(s("output_path"))),
-        "_hyperedge_script" => json!(hyperedge_script(s("hyperedges_json"))),
+        "_hyperedge_script" => json!(hyperedge_script_with(
+            s("hyperedges_json"),
+            r["show_hulls"].as_bool().unwrap_or(true)
+        )),
         "_html_script" => json!(html_script(
             s("nodes_json"),
             s("edges_json"),
@@ -527,6 +565,7 @@ pub fn dispatch(r: &Value) -> Result<Value> {
                     .filter(|v| !v.is_null())
                     .map(bounded_integer),
                 learning_overlay: r.get("learning_overlay").filter(|v| !v.is_null()).cloned(),
+                show_hulls: r["show_hulls"].as_bool(),
             };
             json!(to_html(
                 &graph,
@@ -583,6 +622,7 @@ mod tests {
                     ("{{STYLES}}", html_styles()),
                     ("{{SCRIPT}}", &rendered_script),
                     ("{{HYPEREDGE_SCRIPT}}", "H"),
+                    ("{{HULLS_CONTROL}}", "C"),
                 ],
             );
             let mut out = Vec::new();
@@ -597,7 +637,8 @@ mod tests {
                     3 => render_to(out, script, &SCRIPT_KEYS, &mut |out, key| {
                         write_js_safe(out, [&nodes, &edges, &legend][key])
                     }),
-                    _ => out.write_all(b"H"),
+                    4 => out.write_all(b"H"),
+                    _ => out.write_all(b"C"),
                 },
             )
             .unwrap();

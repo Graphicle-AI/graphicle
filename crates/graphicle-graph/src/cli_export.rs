@@ -160,6 +160,11 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                     &crate::exporters::html::HtmlOptions {
                         community_labels: map,
                         node_limit: Some(limit),
+                        show_hulls: crate::cli_commands::resolve_viz_show_hulls(
+                            &path,
+                            a.flag("no-hulls"),
+                            out,
+                        ),
                         ..Default::default()
                     },
                     &mut d,
