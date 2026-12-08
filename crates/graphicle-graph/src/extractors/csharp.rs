@@ -322,6 +322,11 @@ pub struct CsharpNameResolver {
     pub declared_namespaces: BTreeSet<String>,
     /// The label of every nested type in the corpus (Graphify 0.9.121).
     pub nested_type_labels: BTreeSet<String>,
+    /// Lexical nesting, for simple-name lookup in enclosing types (C# 7.6.1;
+    /// Graphify 0.9.126, #5249): nested type -> the type that declares it.
+    pub holder_of_type: BTreeMap<String, String>,
+    /// Member (method, constructor, ...) -> its owning type, by `method` edges.
+    pub owner_of_member: BTreeMap<String, String>,
 }
 impl CsharpNameResolver {
     pub fn new(nodes: &[Value], edges: &[Value]) -> Self {
@@ -355,6 +360,8 @@ impl CsharpNameResolver {
             base_types_by_holder: BTreeMap::new(),
             declared_namespaces: BTreeSet::new(),
             nested_type_labels: BTreeSet::new(),
+            holder_of_type: BTreeMap::new(),
+            owner_of_member: BTreeMap::new(),
         };
         for node in nodes {
             if node["type"] == "namespace"
@@ -445,6 +452,17 @@ impl CsharpNameResolver {
             {
                 bases.entry(holder.into()).or_default().push(base.into());
             }
+            if *edge_at(edge, "relation") == "method" {
+                if let (Some(owner), Some(member)) = (
+                    edge_at(edge, "source").as_str(),
+                    edge_at(edge, "target").as_str(),
+                ) {
+                    out.owner_of_member
+                        .entry(member.into())
+                        .or_insert_with(|| owner.into());
+                }
+                continue;
+            }
             if *edge_at(edge, "relation") != "contains" {
                 continue;
             }
@@ -469,6 +487,9 @@ impl CsharpNameResolver {
                 .entry((holder.to_string(), label.to_string()))
                 .or_default()
                 .insert(target.to_string(), node);
+            out.holder_of_type
+                .entry(target.to_string())
+                .or_insert_with(|| holder.to_string());
         }
         let mut by_holder: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         for ((holder, label), nodes) in nested {
@@ -595,6 +616,80 @@ impl CsharpNameResolver {
             );
         }
         (hits.len() == 1).then(|| hits.into_iter().next().unwrap())
+    }
+    /// `_enclosing_type_chain` (Graphify 0.9.126, #5249): the types lexically
+    /// enclosing `node`, innermost first. For a member the chain starts at
+    /// its owning type, for a type at the type itself.
+    fn enclosing_type_chain(&self, node: &Value) -> Vec<String> {
+        let Some(id) = node["id"].as_str() else {
+            return vec![];
+        };
+        let mut current = self
+            .owner_of_member
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| id.to_string());
+        let mut chain = vec![current.clone()];
+        let mut seen = BTreeSet::from([current.clone()]);
+        while let Some(holder) = self.holder_of_type.get(&current) {
+            if !seen.insert(holder.clone()) {
+                break;
+            }
+            chain.push(holder.clone());
+            current = holder.clone();
+        }
+        chain
+    }
+    /// `_nested_type_hits`: nested types called `name` declared on `holder`
+    /// or inherited from its bases. None when the base walk reaches a type
+    /// outside the corpus (the name may be declared there).
+    fn nested_type_hits(&self, holder: &str, name: &str) -> Option<BTreeSet<String>> {
+        let mut hits = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut frontier = vec![holder.to_string()];
+        while let Some(id) = frontier.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let node = self.node_by_id.get(&id)?;
+            if !is_cs_file(&node["source_file"]) {
+                return None;
+            }
+            if let Some(declared) = self
+                .nested_types_by_holder
+                .get(&id)
+                .and_then(|types| types.get(name))
+            {
+                hits.insert(declared.clone());
+                continue;
+            }
+            frontier.extend(
+                self.base_types_by_holder
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+        }
+        Some(hits)
+    }
+    /// `_resolve_in_enclosing_types`: a simple type name looked up in the
+    /// nested types of each enclosing type (and what it inherits), innermost
+    /// first, before any namespace. A level whose base chain leaves the
+    /// corpus is skipped. Same verdict shape as [`Self::resolve_type_name`].
+    fn resolve_in_enclosing_types(&self, label: &str, node: &Value) -> (Option<String>, bool) {
+        for holder in self.enclosing_type_chain(node) {
+            let Some(hits) = self.nested_type_hits(&holder, label) else {
+                continue;
+            };
+            if hits.len() == 1 {
+                return (hits.into_iter().next(), true);
+            }
+            if !hits.is_empty() {
+                return (None, true);
+            }
+        }
+        (None, false)
     }
     /// `_resolve_holder_nid`: the type a `using static` target names, a
     /// top-level type or a type nested (at any depth) in one.
@@ -752,6 +847,12 @@ impl CsharpNameResolver {
                 },
                 true,
             );
+        }
+        // Enclosing types come before anything a namespace declaration
+        // brings in, `using` aliases included (Graphify 0.9.126, #5249).
+        let (enclosing_hit, enclosing_decisive) = self.resolve_in_enclosing_types(label, node);
+        if enclosing_decisive {
+            return (enclosing_hit, true);
         }
         if self.aliases(file, label).is_some() {
             return (self.resolve_alias(label, node, file), true);

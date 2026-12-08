@@ -1195,7 +1195,8 @@ pub(crate) fn merge_csharp_partials_of<P: PerFile>(
 /// resolved the same base differently (one half could not see it) keeps the
 /// real base and drops the bare-name placeholder beside it. A placeholder
 /// written qualified or through a `using` alias may be a different type that
-/// only shares the simple name, so it stays (#4363).
+/// only shares the simple name, so it stays (#4363). When several halves
+/// resolve the same real base, their edges collapse into one (#5249).
 pub fn drop_shadowed_csharp_partial_bases(nodes: &[Value], edges: &mut Vec<Value>) {
     // `str(item.get(key, ""))`.
     let text = |item: &Value, key: &str| {
@@ -1246,24 +1247,41 @@ pub fn drop_shadowed_csharp_partial_bases(nodes: &[Value], edges: &mut Vec<Value
     if real.is_empty() {
         return;
     }
-    edges.retain(|e| {
+    let shadowed = |e: &Value| {
         if !matches!(s(e, "relation"), "inherits" | "implements") {
-            return true;
+            return false;
         }
         let Some(names) = real.get(&text(e, "source")).filter(|n| !n.is_empty()) else {
-            return true;
+            return false;
         };
         let target = node(&text(e, "target"));
         let label = text(target, "label");
         if target.get("source_file").is_some_and(truthy) || !names.contains(&label) {
-            return true;
+            return false;
         }
         if e["metadata"].is_object() && e["metadata"].get("qualified").is_some_and(truthy) {
-            return true;
+            return false;
         }
-        aliases
+        !aliases
             .get(&text(e, "source_file"))
             .is_some_and(|a| a.contains(&label))
+    };
+    // Halves that both resolve the base leave one edge each to the same real
+    // type; after the merge that is one base, so keep one edge (Graphify
+    // 0.9.126, #5249).
+    let mut seen: FxHashSet<(String, String, String)> = FxHashSet::default();
+    edges.retain(|e| {
+        if shadowed(e) {
+            return false;
+        }
+        if !matches!(s(e, "relation"), "inherits" | "implements") {
+            return true;
+        }
+        let source = text(e, "source");
+        if !real.contains_key(&source) {
+            return true;
+        }
+        seen.insert((text(e, "relation"), source, text(e, "target")))
     });
 }
 /// `_C_FAMILY_HEADER_EXTS`.

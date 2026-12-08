@@ -3233,9 +3233,21 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
             if via_stub && !(evidence || stub_scope_hit) {
                 continue;
             }
-            if !existing.insert(pair_ids.pair(caller, &target)) {
+            // A C# `new X()` from a method that also names X in its
+            // signature already has a `references` edge to X; only a
+            // call-like edge makes this one redundant (Graphify 0.9.126,
+            // #5249).
+            let pair = pair_ids.pair(caller, &target);
+            let taken = if csharp_new {
+                call_pairs.contains(&pair)
+            } else {
+                existing.contains(&pair)
+            };
+            if taken {
                 continue;
             }
+            existing.insert(pair);
+            call_pairs.insert(pair);
         }
         let label = id_label.get(target.as_str()).copied().unwrap_or("");
         let constructor =
