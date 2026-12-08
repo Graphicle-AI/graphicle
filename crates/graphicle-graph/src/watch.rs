@@ -194,6 +194,119 @@ pub fn deleted_import_partners(
         .filter_map(|k| corpus.get(k).cloned())
         .collect()
 }
+/// `_JS_REEXPORT_RE` (Graphify 0.9.124, #5636): `export * from`, `export *
+/// as ns from`, `export { a, b as c } from`, `export type { T } from`. A match
+/// inside a comment only widens the re-extraction.
+static JS_REEXPORT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r#"\bexport\s+(?:type\s+)?(?:\*(?:\s*as\s+[\w$]+)?|\{[^}]*\})\s*from\s*['"]"#,
+    )
+    .unwrap()
+});
+fn is_js_source(source: &str) -> bool {
+    let suffix = Path::new(source)
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+        .unwrap_or_default();
+    crate::extractors::models::JS_CACHE_BYPASS_SUFFIXES.contains(&suffix.as_str())
+}
+/// `_js_barrel_importers` (Graphify 0.9.124, 937a7cf7, #5636): unchanged
+/// JS/TS files that resolved an import through a changed or deleted barrel,
+/// and through importers that are barrels themselves. A barrel had a
+/// `re_exports` edge in the stored graph, or is a changed target whose new
+/// source re-exports. Re-extracting them re-resolves the edges they own.
+pub fn js_barrel_importers(
+    targets: &[PathBuf],
+    deleted: &BTreeSet<String>,
+    code_files: &[PathBuf],
+    stored_nodes: &[Value],
+    stored_edges: &[Value],
+    identity: &dyn Fn(&str) -> Option<String>,
+    exclude: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let key = |p: &Path| {
+        crate::detect_ignore::absolute_lexical(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let mut corpus: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for path in code_files {
+        let absolute = crate::detect_ignore::absolute_lexical(path);
+        if !exclude(&absolute) && crate::inputs::is_file(&absolute) {
+            corpus.insert(key(&absolute), absolute);
+        }
+    }
+    let source_of = |v: &Value, k: &str| identity(v.get(k).and_then(Value::as_str).unwrap_or(""));
+    let mut node_source: BTreeMap<&str, String> = BTreeMap::new();
+    for node in stored_nodes {
+        if let (Some(id), Some(source)) = (
+            node.get("id").and_then(Value::as_str),
+            source_of(node, "source_file"),
+        ) {
+            node_source.insert(id, source);
+        }
+    }
+    let mut barrels: BTreeSet<String> = BTreeSet::new();
+    let mut importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for edge in stored_edges {
+        let relation = edge.get("relation").and_then(Value::as_str).unwrap_or("");
+        let Some(owner) = source_of(edge, "source_file") else {
+            continue;
+        };
+        if !is_js_source(&owner) || !["imports", "imports_from", "re_exports"].contains(&relation)
+        {
+            continue;
+        }
+        if relation == "re_exports" {
+            barrels.insert(owner.clone());
+        }
+        if let Some(target) = edge
+            .get("target")
+            .and_then(Value::as_str)
+            .and_then(|t| node_source.get(t))
+            && *target != owner
+            && is_js_source(target)
+        {
+            importers.entry(target.clone()).or_default().insert(owner);
+        }
+    }
+    let have = targets.iter().map(|p| key(p)).collect::<BTreeSet<_>>();
+    // A changed module that re-exports for the first time: its new source
+    // is the only evidence.
+    for source in &have {
+        if !barrels.contains(source)
+            && is_js_source(source)
+            && crate::extractors::base::read_source_text(Path::new(source), false)
+                .is_ok_and(|text| JS_REEXPORT_RE.is_match(&text))
+        {
+            barrels.insert(source.clone());
+        }
+    }
+    let mut pending: Vec<String> = have
+        .iter()
+        .chain(deleted.iter())
+        .filter(|s| barrels.contains(*s))
+        .cloned()
+        .collect();
+    let mut seen: BTreeSet<String> = pending.iter().cloned().collect();
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    while let Some(barrel) = pending.pop() {
+        for importer in importers.get(&barrel).into_iter().flatten() {
+            if !seen.insert(importer.clone()) {
+                continue;
+            }
+            found.insert(importer.clone());
+            if barrels.contains(importer) {
+                pending.push(importer.clone());
+            }
+        }
+    }
+    found
+        .iter()
+        .filter(|k| !have.contains(*k))
+        .filter_map(|k| corpus.get(k).cloned())
+        .collect()
+}
 /// `_id_collision_partners` (Graphify 0.9.121, 5867b1f6): corpus files that
 /// must be re-extracted together with `targets`. Extraction salts a node id
 /// two files both produce into `make_id(<path>, <id>)` only when they are in
@@ -2490,6 +2603,18 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             &|p: &Path| semantic_docs.contains(p),
         );
         targets.extend(importers);
+        // Importers that resolved through a changed or deleted JS/TS barrel
+        // (Graphify 0.9.124, #5636).
+        let barrel_importers = js_barrel_importers(
+            &targets,
+            &deleted_ids.iter().map(|d| d.replace('\\', "/")).collect(),
+            &code,
+            items_ref(&existing, "nodes"),
+            edges,
+            &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
+            &|p: &Path| semantic_docs.contains(p),
+        );
+        targets.extend(barrel_importers);
         let live = code
             .iter()
             .map(|p| sp.absolute_identity(&p.to_string_lossy(), &project_root))

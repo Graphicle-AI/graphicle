@@ -735,9 +735,12 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                         .replace('\\', "/")
                 })
             };
+            // A source only the graph still names is gone too (Graphify
+            // 0.9.124, #5636).
             let gone = strings(&detection["deleted_files"])
                 .into_iter()
                 .chain(strings(&detection["excluded_files"]))
+                .chain(graph_stale.iter().cloned())
                 .filter_map(|p| identity(&p))
                 .collect();
             let partners = crate::watch::id_collision_partners(
@@ -767,6 +770,18 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 &|_| false,
             );
             code.extend(importers);
+            // Importers that resolved through a changed or deleted JS/TS
+            // barrel (Graphify 0.9.124, #5636).
+            let barrel_importers = crate::watch::js_barrel_importers(
+                &code,
+                &gone,
+                &paths_for(&files, "code"),
+                ar(&existing["nodes"]),
+                links,
+                &identity,
+                &|_| false,
+            );
+            code.extend(barrel_importers);
         }
         let extracted = (!code.is_empty()).then(|| {
             let (ns, es) = context(&existing, &target, &detection["unchanged_files"], &code);
