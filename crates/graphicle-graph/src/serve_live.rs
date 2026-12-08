@@ -193,6 +193,11 @@ fn context_where(g: &Graph, keep: impl Fn(&str) -> bool) -> (Vec<Value>, Vec<Val
                 "min_arity",
                 "variadic",
                 "signature",
+                // VB cross-file call resolution (Graphify 0.9.126, #4573): an
+                // unchanged type keeps its owner, full name and overload arities.
+                "owner",
+                "full_name",
+                "accepted_arities",
             ] {
                 if let Some(v) = m.get(k) {
                     meta.insert(k.into(), v.clone());

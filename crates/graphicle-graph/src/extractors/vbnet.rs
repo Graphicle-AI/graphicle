@@ -3,8 +3,9 @@
 //! Port of graphify/extractors/vbnet.py (Graphify 0.9.69, #3717): namespaces,
 //! classes/modules/interfaces/structures/enums, members, `Handles` clauses and
 //! arity-checked calls. VB identifiers are case-insensitive, so keys casefold.
-//! Calls on another file's part of a partial type resolve through
-//! [`resolve_vbnet_partial_calls`].
+//! Calls whose callee another file declares (a partial type's other part,
+//! a base, a Module member, a typed local's type, a C# type) resolve
+//! through [`resolve_vbnet_calls`] (Graphify 0.9.126, #4573).
 use super::base::{file_stem, make_id, read_text};
 use crate::{
     dedup_strings::casefold,
@@ -33,6 +34,7 @@ fn named(node: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor).collect()
 }
+type Body<'t> = (Node<'t>, String, String, String, String, Vec<String>);
 struct Extractor<'t, 's> {
     source: &'s [u8],
     path: String,
@@ -48,7 +50,8 @@ struct Extractor<'t, 's> {
     owners: HashSet<String>,
     methods: HashMap<(String, String, usize), Vec<String>>,
     events: HashMap<(String, String), String>,
-    bodies: Vec<(Node<'t>, String, String, String)>,
+    /// (body, method id, owner key, type name, namespace, nested type names).
+    bodies: Vec<Body<'t>>,
     pending_handles: Vec<(String, String, String, Node<'t>)>,
 }
 impl<'t> Extractor<'t, '_> {
@@ -222,6 +225,21 @@ impl<'t> Extractor<'t, '_> {
                 self.add_edge(&type_id, &target, relation, clause);
             }
         }
+        // Nested type names, for the cross-file resolver: a receiver named
+        // like one is a nested type, not a corpus type (Graphify 0.9.126).
+        let mut nested_types = vec![];
+        for child in named(block) {
+            let inner = if child.kind() == "type_declaration" {
+                named(child).into_iter().next().unwrap_or(child)
+            } else {
+                child
+            };
+            if type_kind(inner.kind()).is_some()
+                && let Some(inner_name) = inner.child_by_field_name("name")
+            {
+                nested_types.push(casefold(&self.text(inner_name)));
+            }
+        }
         for member in named(block) {
             match member.kind() {
                 "enum_member" => {
@@ -348,8 +366,14 @@ impl<'t> Extractor<'t, '_> {
                         .push((method_id.clone(), owner.clone(), written, handled));
                 }
             }
-            self.bodies
-                .push((member, method_id, owner.clone(), name.clone()));
+            self.bodies.push((
+                member,
+                method_id,
+                owner.clone(),
+                name.clone(),
+                namespace.to_string(),
+                nested_types.clone(),
+            ));
         }
     }
     fn scan(&mut self, node: Node<'t>, parent: &str, namespace: &str) {
@@ -399,6 +423,99 @@ impl<'t> Extractor<'t, '_> {
             self.scan(child, parent, namespace);
         }
     }
+}
+/// `_NAME`: a dotted VB name.
+const NAME_PATTERN: &str = r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*";
+static NAME: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(&format!("^{NAME_PATTERN}$")).unwrap());
+static IDENT: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"^[A-Za-z_]\w*$").unwrap());
+static AS_NEW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(&format!(r"(?is)^As\s+New\s+(?:Global\.)?({NAME_PATTERN})\s*(.*)$")).unwrap()
+});
+static AS_TYPE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(&format!(r"(?is)^As\s+(?:Global\.)?({NAME_PATTERN})\s*(.*)$")).unwrap()
+});
+static NEW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(&format!(r"(?is)^New\s+(?:Global\.)?({NAME_PATTERN})\s*(.*)$")).unwrap()
+});
+static GENERIC: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\(\s*Of\b").unwrap());
+/// `_declared_type` (Graphify 0.9.126, #4573): the type a local, parameter
+/// or loop variable is declared with, as written. `As New T()`, `As T` and
+/// (with no `As` clause) `= New T()` name a type; generics, arrays and
+/// anything else give None, so no call through it is guessed.
+fn declared_type(as_clause: Option<&str>, initializer: Option<&str>) -> Option<String> {
+    if let Some(as_clause) = as_clause.filter(|c| !c.is_empty()) {
+        let clause = as_clause.trim();
+        if let Some(m) = AS_NEW.captures(clause) {
+            return (!GENERIC.is_match(&m[2])).then(|| m[1].to_string());
+        }
+        let m = AS_TYPE.captures(clause)?;
+        return m[2].trim().is_empty().then(|| m[1].to_string());
+    }
+    let initializer = initializer.filter(|i| !i.is_empty())?;
+    let m = NEW.captures(initializer.trim())?;
+    (!GENERIC.is_match(&m[2])).then(|| m[1].to_string())
+}
+/// `method_locals`: names declared in a method (parameters, locals, loop
+/// and catch variables), casefolded, each to its declared type as written,
+/// or None when it has none or is declared twice (a rebinding poisons the
+/// name, as in the C# table).
+fn method_locals(body: Node<'_>, source: &[u8]) -> HashMap<String, Option<String>> {
+    let mut table: HashMap<String, Option<String>> = HashMap::new();
+    let mut declare = |identifier: Node<'_>, as_clause: Option<Node<'_>>, initializer: Option<Node<'_>>| {
+        let key = casefold(&read_text(identifier, source));
+        let declared = declared_type(
+            as_clause.map(|n| read_text(n, source)).as_deref(),
+            initializer.map(|n| read_text(n, source)).as_deref(),
+        );
+        let poisoned = table.contains_key(&key);
+        table.insert(key, if poisoned { None } else { declared });
+    };
+    let first = |node: Node<'_>, kind: &str| named(node).into_iter().find(|c| c.kind() == kind);
+    if let Some(parameters) = body.child_by_field_name("parameters") {
+        for parameter in named(parameters) {
+            if parameter.kind() == "parameter"
+                && let Some(name) = first(parameter, "identifier")
+            {
+                declare(name, first(parameter, "as_clause"), None);
+            }
+        }
+    }
+    let mut pending = vec![body];
+    while let Some(node) = pending.pop() {
+        if node.id() != body.id()
+            && matches!(
+                node.kind(),
+                "method_declaration" | "constructor_declaration" | "property_declaration"
+            )
+        {
+            continue;
+        }
+        match node.kind() {
+            "dim_statement" => {
+                let initializer = first(node, "expression");
+                let as_clause = first(node, "as_clause");
+                for identifier in named(node).into_iter().filter(|c| c.kind() == "identifier") {
+                    declare(identifier, as_clause, initializer);
+                }
+            }
+            "for_each_statement" | "for_statement" | "using_statement" => {
+                if let Some(identifier) = first(node, "identifier") {
+                    declare(identifier, first(node, "as_clause"), None);
+                }
+            }
+            "catch_block" => {
+                if let Some(identifier) = first(node, "identifier") {
+                    declare(identifier, None, None);
+                }
+            }
+            _ => {}
+        }
+        pending.extend(named(node));
+    }
+    table
 }
 /// `_flatten_multiline_strings` (Graphify 0.9.114, #5320): VB 14 lets a
 /// string cross line breaks, but the pinned grammar only reads single-line
@@ -523,6 +640,10 @@ pub fn extract_vbnet(path: &Path) -> Value {
         pending_handles: vec![],
     };
     x.add_node(&file_id, &file_name, root, "file", true, false, &[]);
+    // Namespaces this file imports, for the cross-file resolver. An alias
+    // import (`Imports G = System.Collections.Generic`) brings no namespace
+    // into scope.
+    let mut file_imports: Vec<String> = vec![];
     for statement in named(root)
         .into_iter()
         .filter(|n| n.kind() == "imports_statement")
@@ -534,6 +655,9 @@ pub fn extract_vbnet(path: &Path) -> Value {
             continue;
         };
         let namespace = x.text(namespace_node);
+        if statement.child_by_field_name("alias").is_none() && !file_imports.contains(&namespace) {
+            file_imports.push(namespace.clone());
+        }
         let target = x.add_node(
             &make_id(["vbnet", "namespace", casefold(&namespace).as_str()]),
             &namespace,
@@ -562,7 +686,9 @@ pub fn extract_vbnet(path: &Path) -> Value {
         };
         x.add_edge(&method, &target, "handles", handled);
     }
-    for (body, caller, owner, type_name) in std::mem::take(&mut x.bodies) {
+    for (body, caller, owner, type_name, namespace, nested_types) in std::mem::take(&mut x.bodies)
+    {
+        let locals = method_locals(body, x.source);
         let mut stack = vec![body];
         while let Some(node) = stack.pop() {
             if node.id() != body.id()
@@ -581,37 +707,83 @@ pub fn extract_vbnet(path: &Path) -> Value {
             {
                 let written = x.text(target);
                 let parts = written.split('.').collect::<Vec<_>>();
-                let receiver = casefold(&parts[..parts.len() - 1].join("."));
+                let receiver_text = parts[..parts.len() - 1].join(".");
+                let receiver = casefold(&receiver_text);
                 let callee = parts[parts.len() - 1].to_string();
-                let self_receiver = receiver.is_empty()
-                    || receiver == "me"
-                    || receiver == "myclass"
-                    || receiver == casefold(&type_name);
-                // Self/unqualified calls target the caller's own type; a qualified
-                // call (`Helpers.Log()`) targets the named type/module. A value
-                // receiver (a local variable) has no known owner and stays unresolved.
-                let target_owner = if self_receiver {
+                let first_segment = receiver.split('.').next().unwrap_or("").to_string();
+                // `.Save()` inside a With block, and `handler(x)` where
+                // `handler` is a local, call a value: neither names a method
+                // to resolve (Graphify 0.9.126, #4573).
+                let value_call = written.starts_with('.')
+                    || (receiver.is_empty() && locals.contains_key(&casefold(&callee)));
+                let is_local = locals.contains_key(&first_segment);
+                let self_receiver = !value_call
+                    && (receiver.is_empty()
+                        || receiver == "me"
+                        || receiver == "myclass"
+                        || receiver == casefold(&type_name));
+                // Self/unqualified calls target the caller's own type; a
+                // qualified call (`Helpers.Log()`) targets the named
+                // type/module declared in this file. Anything else is left to
+                // the cross-file resolver (`resolve_vbnet_calls`).
+                let target_owner = if value_call {
+                    None
+                } else if self_receiver {
                     Some(owner.clone())
-                } else {
+                } else if !is_local {
                     x.qualified_owner(&receiver, &owner)
+                } else {
+                    None
                 };
-                if let Some(target_owner) = target_owner {
-                    let arity = node
-                        .child_by_field_name("arguments")
-                        .map_or(0, |a| a.named_child_count());
-                    match x
+                let arity = node
+                    .child_by_field_name("arguments")
+                    .map_or(0, |a| a.named_child_count());
+                if let Some(target_owner) = &target_owner
+                    && let Some([target]) = x
                         .methods
                         .get(&(target_owner.clone(), casefold(&callee), arity))
                         .map(Vec::as_slice)
-                    {
-                        Some([target]) => {
-                            let target = target.clone();
-                            x.add_edge(&caller, &target, "calls", node);
-                        }
-                        _ => {
-                            x.raw_calls.push(json!({"caller_nid":caller,"callee":callee,"arity":arity,"owner":target_owner,"is_member_call":true,"language":"vbnet","source_file":x.path,"source_location":format!("L{}",node.start_position().row+1)}));
-                        }
+                {
+                    let target = target.clone();
+                    x.add_edge(&caller, &target, "calls", node);
+                    let mut kids = named(node);
+                    kids.reverse();
+                    stack.extend(kids);
+                    continue;
+                }
+                let resolvable = !value_call
+                    && IDENT.is_match(&callee)
+                    && (receiver_text.is_empty() || NAME.is_match(&receiver_text));
+                let receiver_kind = if !resolvable {
+                    "value"
+                } else if receiver.is_empty() {
+                    "none"
+                } else if self_receiver {
+                    "me"
+                } else if receiver == "mybase" {
+                    "mybase"
+                } else if is_local {
+                    if receiver == first_segment {
+                        "local"
+                    } else {
+                        "value"
                     }
+                } else if first_segment == "me" || first_segment == "mybase" {
+                    "value"
+                } else {
+                    "name"
+                };
+                if receiver_kind != "value" {
+                    let mut raw = json!({"caller_nid":caller,"callee":callee,"arity":arity,"owner":target_owner,"is_member_call":true,"language":"vbnet","source_file":x.path,"source_location":format!("L{}",node.start_position().row+1),"caller_owner":owner,"receiver":receiver_text,"receiver_kind":receiver_kind,"namespace":namespace,"imports":file_imports});
+                    if receiver_kind == "local"
+                        && let Some(Some(declared)) = locals.get(&receiver)
+                    {
+                        raw["receiver_type"] = json!(declared);
+                    }
+                    if !nested_types.is_empty() {
+                        raw["nested_types"] = json!(nested_types);
+                    }
+                    x.raw_calls.push(raw);
                 }
             }
             let mut kids = named(node);
@@ -629,41 +801,533 @@ pub fn extract_vbnet(path: &Path) -> Value {
     json!({"nodes":x.nodes,"edges":edges,"raw_calls":x.raw_calls})
 }
 
-/// Bind calls to the one same-named, arity-compatible method of the same
-/// (possibly partial) owner type anywhere in the corpus.
-pub fn resolve_vbnet_partial_calls(per: &[Value], nodes: &[Value], edges: &mut Vec<Value>) {
-    resolve_vbnet_partial_calls_any(per, nodes, edges);
+/// `_VB_TYPE_KINDS`.
+const VB_TYPE_KINDS: [&str; 3] = ["class", "module", "structure"];
+/// `_INFERRED_SCORE`.
+const INFERRED_SCORE: f64 = 0.85;
+/// A type a VB call can reach: a VB type by owner key, a C# type by node id,
+/// or a base outside the corpus.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum TypeRef {
+    Ext,
+    Vb(String),
+    Cs(String),
 }
-/// [`resolve_vbnet_partial_calls`] over the per-file results and the edges
-/// in either form. New edges are appended after the loop, which reads none
-/// of them.
+/// `str(value or "")`.
+fn text_or_empty(value: &Value) -> String {
+    if crate::build::truthy(value) {
+        python_compat::string(value)
+    } else {
+        String::new()
+    }
+}
+fn base_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+/// `_enclosing_namespaces`: `a.b.c` -> `a.b.c`, `a.b`, `a`.
+fn enclosing_namespaces(namespace: &str) -> Vec<String> {
+    if namespace.is_empty() {
+        return vec![];
+    }
+    let parts = namespace.split('.').collect::<Vec<_>>();
+    (1..=parts.len()).rev().map(|i| parts[..i].join(".")).collect()
+}
+/// `_VbCallIndex` (Graphify 0.9.126, #4573): corpus-wide lookup tables for
+/// VB call resolution. Types are keyed by owner (the namespace-qualified
+/// name, casefolded), so the parts of a partial type share one entry.
+/// Members come from node metadata (`owner`, `name`, `accepted_arities`)
+/// and C# targets from their `method` edges, which is all an unchanged file
+/// contributes on an incremental build.
+struct VbCallIndex {
+    kind: HashMap<String, String>,
+    namespace: HashMap<String, String>,
+    members: HashMap<(String, String), Vec<(String, Vec<i64>)>>,
+    module_owners: HashMap<String, HashSet<String>>,
+    data_members: HashMap<String, HashSet<String>>,
+    bases: HashMap<String, std::collections::BTreeSet<TypeRef>>,
+    cs_full: HashMap<String, Vec<String>>,
+    /// C# type id -> (method id, casefolded name, name as written).
+    cs_methods: HashMap<String, Vec<(String, String, String)>>,
+    chain_external: std::cell::RefCell<HashMap<String, bool>>,
+}
+impl VbCallIndex {
+    fn new<E: Rec>(nodes: &[Value], edges: &[E]) -> Self {
+        let mut node_by_id: HashMap<&str, &Value> = HashMap::new();
+        let mut owner_of: HashMap<String, String> = HashMap::new();
+        let mut kind: HashMap<String, String> = HashMap::new();
+        let mut namespace: HashMap<String, String> = HashMap::new();
+        let mut members: HashMap<(String, String), Vec<(String, Vec<i64>)>> = HashMap::new();
+        let mut module_owners: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut data_node_names: HashMap<String, String> = HashMap::new();
+        let mut cs_candidates: Vec<(&str, &Value)> = vec![];
+        let mut cs_candidate_ids: HashSet<&str> = HashSet::new();
+        for node in nodes {
+            let Some(nid) = node["id"].as_str() else {
+                continue;
+            };
+            node_by_id.insert(nid, node);
+            let metadata = &node["metadata"];
+            let metadata_kind = metadata["kind"].as_str().unwrap_or("");
+            if metadata.is_object() && metadata["language"] == "vbnet" {
+                if VB_TYPE_KINDS.contains(&metadata_kind) || metadata_kind == "interface" {
+                    let mut owner = text_or_empty(&metadata["full_name"]);
+                    if owner.is_empty() {
+                        owner = text_or_empty(&node["label"]);
+                    }
+                    let owner = casefold(&owner);
+                    if !owner.is_empty() {
+                        owner_of.insert(nid.into(), owner.clone());
+                        if VB_TYPE_KINDS.contains(&metadata_kind) {
+                            kind.insert(owner.clone(), metadata_kind.into());
+                            let ns = owner.rsplit_once('.').map_or("", |(ns, _)| ns);
+                            namespace.insert(owner.clone(), ns.into());
+                        }
+                    }
+                } else if matches!(metadata_kind, "method" | "constructor") {
+                    let accepted = match metadata["accepted_arities"].as_array() {
+                        Some(list) => list.iter().filter_map(Value::as_i64).collect(),
+                        None => metadata["arity"].as_i64().into_iter().collect::<Vec<_>>(),
+                    };
+                    if let (Some(owner), Some(name)) =
+                        (metadata["owner"].as_str(), metadata["name"].as_str())
+                    {
+                        members
+                            .entry((casefold(owner), casefold(name)))
+                            .or_default()
+                            .push((nid.into(), accepted));
+                        if metadata_kind == "method" {
+                            module_owners
+                                .entry(casefold(name))
+                                .or_default()
+                                .insert(casefold(owner));
+                        }
+                    }
+                } else if matches!(metadata_kind, "field" | "property" | "event") {
+                    data_node_names.insert(nid.into(), casefold(&text_or_empty(&node["label"])));
+                }
+            } else if let Some(sf) = node["source_file"].as_str()
+                && sf.to_lowercase().ends_with(".cs")
+                && node["file_type"] == "code"
+                && node["type"] != "namespace"
+            {
+                let label = text_or_empty(&node["label"]);
+                if IDENT.is_match(&label) && label != base_name(sf) && cs_candidate_ids.insert(nid)
+                {
+                    cs_candidates.push((nid, node));
+                }
+            }
+        }
+        // A Module's members are reachable unqualified only when the owner
+        // really is a Module.
+        for owners in module_owners.values_mut() {
+            owners.retain(|o| kind.get(o).is_some_and(|k| k == "module"));
+        }
+        let mut cs_top_level: HashSet<String> = HashSet::new();
+        let mut cs_methods: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
+        let mut data_members: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut bases: HashMap<String, std::collections::BTreeSet<TypeRef>> = HashMap::new();
+        let word = regex::Regex::new(r"^\w+").unwrap();
+        for edge in edges {
+            let relation = at(edge, "relation").as_str().unwrap_or("");
+            let source = at(edge, "source").as_str().unwrap_or("");
+            let target = at(edge, "target").as_str().unwrap_or("");
+            if relation == "contains" && cs_candidate_ids.contains(target) {
+                let holder = node_by_id.get(source).copied().unwrap_or(&Value::Null);
+                let holder_file = text_or_empty(&holder["source_file"]);
+                // A C# type is declared in a file or a namespace; a property
+                // or a nested member is contained by a type.
+                if holder["type"] == "namespace"
+                    || (!holder_file.is_empty() && holder["label"] == base_name(&holder_file))
+                {
+                    cs_top_level.insert(target.into());
+                }
+            }
+            if relation == "method" && cs_candidate_ids.contains(source) {
+                let label = node_by_id
+                    .get(target)
+                    .map(|n| text_or_empty(&n["label"]))
+                    .unwrap_or_default();
+                if let Some(name) = word.find(label.trim_start_matches('.')) {
+                    cs_methods.entry(source.into()).or_default().push((
+                        target.into(),
+                        casefold(name.as_str()),
+                        name.as_str().into(),
+                    ));
+                }
+            } else if relation == "contains"
+                && let (Some(owner), Some(name)) = (owner_of.get(source), data_node_names.get(target))
+            {
+                data_members.entry(owner.clone()).or_default().insert(name.clone());
+            } else if relation == "inherits"
+                && let Some(owner) = owner_of.get(source)
+            {
+                let base = node_by_id.get(target);
+                let entry = if base.is_none_or(|b| !crate::build::truthy(&b["source_file"])) {
+                    TypeRef::Ext
+                } else if let Some(vb) = owner_of.get(target) {
+                    TypeRef::Vb(vb.clone())
+                } else {
+                    TypeRef::Cs(target.into())
+                };
+                bases.entry(owner.clone()).or_default().insert(entry);
+            }
+        }
+        let mut cs_full: HashMap<String, Vec<String>> = HashMap::new();
+        for (nid, node) in cs_candidates {
+            if !cs_top_level.contains(nid) {
+                continue;
+            }
+            let ns = casefold(&text_or_empty(&node["metadata"]["namespace"]));
+            let label = casefold(&text_or_empty(&node["label"]));
+            let full = if ns.is_empty() {
+                label
+            } else {
+                format!("{ns}.{label}")
+            };
+            cs_full.entry(full).or_default().push(nid.into());
+        }
+        Self {
+            kind,
+            namespace,
+            members,
+            module_owners,
+            data_members,
+            bases,
+            cs_full,
+            cs_methods,
+            chain_external: Default::default(),
+        }
+    }
+    fn in_scope(namespace: &str, caller_namespace: &str, imports: &[String]) -> bool {
+        namespace.is_empty()
+            || namespace == caller_namespace
+            || caller_namespace.starts_with(&format!("{namespace}."))
+            || imports.iter().any(|i| i == namespace)
+    }
+    /// The types a written name can mean from this namespace, de-duplicated.
+    fn find_types(&self, written: &str, caller_namespace: &str, imports: &[String]) -> Vec<TypeRef> {
+        let mut name = casefold(written);
+        let prefixes = if let Some(rest) = name.strip_prefix("global.") {
+            name = rest.to_string();
+            vec![String::new()]
+        } else {
+            let mut prefixes = vec![String::new()];
+            prefixes.extend(enclosing_namespaces(caller_namespace));
+            prefixes.extend(imports.iter().cloned());
+            prefixes
+        };
+        let mut found: Vec<TypeRef> = vec![];
+        for prefix in prefixes {
+            let full = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}.{name}")
+            };
+            if self
+                .kind
+                .get(&full)
+                .is_some_and(|k| VB_TYPE_KINDS.contains(&k.as_str()))
+            {
+                let entry = TypeRef::Vb(full.clone());
+                if !found.contains(&entry) {
+                    found.push(entry);
+                }
+            }
+            for nid in self.cs_full.get(&full).into_iter().flatten() {
+                let entry = TypeRef::Cs(nid.clone());
+                if !found.contains(&entry) {
+                    found.push(entry);
+                }
+            }
+        }
+        found
+    }
+    /// True when the type's base chain ends in a base outside the corpus.
+    fn chain_external(&self, owner: &str) -> bool {
+        if let Some(known) = self.chain_external.borrow().get(owner) {
+            return *known;
+        }
+        let mut seen = HashSet::new();
+        let mut stack = vec![owner.to_string()];
+        let mut external = false;
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            for base in self.bases.get(&current).into_iter().flatten() {
+                match base {
+                    TypeRef::Ext => external = true,
+                    TypeRef::Vb(vb) => stack.push(vb.clone()),
+                    TypeRef::Cs(_) => {}
+                }
+            }
+        }
+        self.chain_external
+            .borrow_mut()
+            .insert(owner.to_string(), external);
+        external
+    }
+    /// True when the type or a VB base declares a field, property or event
+    /// called `name`.
+    fn hidden_by_member(&self, owner: &str, name: &str) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![owner.to_string()];
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            if self
+                .data_members
+                .get(&current)
+                .is_some_and(|names| names.contains(name))
+            {
+                return true;
+            }
+            for base in self.bases.get(&current).into_iter().flatten() {
+                if let TypeRef::Vb(vb) = base {
+                    stack.push(vb.clone());
+                }
+            }
+        }
+        false
+    }
+    /// Methods called `name` on one type; a C# target carries no arity.
+    fn named(&self, at: &TypeRef, name: &str) -> Vec<(String, Option<Vec<i64>>)> {
+        match at {
+            TypeRef::Vb(owner) => self
+                .members
+                .get(&(owner.clone(), name.to_string()))
+                .into_iter()
+                .flatten()
+                .map(|(nid, accepted)| (nid.clone(), Some(accepted.clone())))
+                .collect(),
+            TypeRef::Cs(nid) => self
+                .cs_methods
+                .get(nid)
+                .into_iter()
+                .flatten()
+                .filter(|(_, folded, _)| folded == name)
+                .map(|(target, _, _)| (target.clone(), None))
+                .collect(),
+            TypeRef::Ext => vec![],
+        }
+    }
+    /// `lookup_member`: (target, found, depth) for the method `name` on the
+    /// type or its nearest base. The nearest type that declares the name
+    /// decides, at any arity (VB hides a base's or a Module's member by
+    /// name). A VB target must accept the arity; a C# target has no arity
+    /// here, so it must be the only method of that name.
+    fn lookup_member(&self, start: &TypeRef, name: &str, arity: i64) -> (Option<String>, bool, usize) {
+        let mut level = vec![start.clone()];
+        let mut seen = HashSet::new();
+        let mut depth = 0;
+        while !level.is_empty() {
+            let mut found = vec![];
+            let mut following = vec![];
+            for at in level {
+                if !seen.insert(at.clone()) {
+                    continue;
+                }
+                found.extend(self.named(&at, name));
+                if let TypeRef::Vb(owner) = &at {
+                    following.extend(
+                        self.bases
+                            .get(owner)
+                            .into_iter()
+                            .flatten()
+                            .filter(|b| **b != TypeRef::Ext)
+                            .cloned(),
+                    );
+                }
+            }
+            if !found.is_empty() {
+                let matches: Vec<String> = if found.iter().any(|(_, accepted)| accepted.is_none()) {
+                    if found.len() == 1 {
+                        vec![found[0].0.clone()]
+                    } else {
+                        vec![]
+                    }
+                } else {
+                    found
+                        .iter()
+                        .filter(|(_, accepted)| {
+                            accepted.as_ref().is_some_and(|a| a.contains(&arity))
+                        })
+                        .map(|(nid, _)| nid.clone())
+                        .collect()
+                };
+                let target = if matches.len() == 1 {
+                    matches.into_iter().next()
+                } else {
+                    None
+                };
+                return (target, true, depth);
+            }
+            level = following;
+            depth += 1;
+        }
+        (None, false, depth)
+    }
+    /// `_edge`: a binding whose caller's base chain leaves the corpus (a
+    /// Form, a Page...) may be hidden by that base, so it is INFERRED.
+    fn edge(target: Option<String>, external: bool, context: &str) -> Option<(String, &'static str, f64, String)> {
+        let target = target?;
+        Some(if external {
+            (target, "INFERRED", INFERRED_SCORE, "external_base_may_hide".into())
+        } else {
+            (target, "EXTRACTED", 1.0, context.into())
+        })
+    }
+    /// `resolve`: (target, confidence, score, context) for a raw call.
+    fn resolve<R: Rec>(&self, call: &R) -> Option<(String, &'static str, f64, String)> {
+        let get = |key: &str| call.rec_get(key).unwrap_or(&Value::Null);
+        let name = casefold(&text_or_empty(get("callee")));
+        let arity = get("arity").as_i64().unwrap_or(-1);
+        let owner = casefold(&text_or_empty(get("caller_owner")));
+        let namespace = casefold(&text_or_empty(get("namespace")));
+        let imports = get("imports")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|i| casefold(&python_compat::string(i)))
+            .collect::<Vec<_>>();
+        let kind = get("receiver_kind").as_str().unwrap_or("");
+        let external = self.chain_external(&owner);
+        match kind {
+            "none" | "me" => {
+                let (target, found, depth) =
+                    self.lookup_member(&TypeRef::Vb(owner.clone()), &name, arity);
+                if found {
+                    let context = if depth == 0 { "partial_type_call" } else { "call" };
+                    return target.map(|t| (t, "EXTRACTED", 1.0, context.into()));
+                }
+                if kind == "me" {
+                    return None;
+                }
+                // A field, property or event of that name is what `Name(...)`
+                // means (a delegate field is invoked); it hides the Module's
+                // Sub like a method does.
+                if self.hidden_by_member(&owner, &name) {
+                    return None;
+                }
+                let modules = self
+                    .module_owners
+                    .get(&name)
+                    .into_iter()
+                    .flatten()
+                    .filter(|m| {
+                        Self::in_scope(
+                            self.namespace.get(*m).map_or("", String::as_str),
+                            &namespace,
+                            &imports,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let [module] = modules.as_slice() else {
+                    return None;
+                };
+                let (target, _, _) =
+                    self.lookup_member(&TypeRef::Vb((*module).clone()), &name, arity);
+                Self::edge(target, external, "call")
+            }
+            "mybase" => {
+                let bases = self
+                    .bases
+                    .get(&owner)
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| **b != TypeRef::Ext)
+                    .collect::<Vec<_>>();
+                let [base] = bases.as_slice() else {
+                    return None;
+                };
+                let (target, _, _) = self.lookup_member(base, &name, arity);
+                target.map(|t| (t, "EXTRACTED", 1.0, "call".into()))
+            }
+            "local" => {
+                let declared = text_or_empty(get("receiver_type"));
+                if declared.is_empty() {
+                    return None;
+                }
+                let types = self.find_types(&declared, &namespace, &imports);
+                let [found] = types.as_slice() else {
+                    return None;
+                };
+                let (target, _, _) = self.lookup_member(found, &name, arity);
+                target.map(|t| (t, "INFERRED", INFERRED_SCORE, "call".into()))
+            }
+            "name" => {
+                let receiver = text_or_empty(get("receiver"));
+                let first = casefold(receiver.split('.').next().unwrap_or(""));
+                if get("nested_types")
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|n| casefold(&python_compat::string(n)) == first)
+                {
+                    return None;
+                }
+                if self.hidden_by_member(&owner, &first) {
+                    return None;
+                }
+                let types = self.find_types(&receiver, &namespace, &imports);
+                let [found] = types.as_slice() else {
+                    return None;
+                };
+                let (target, _, _) = self.lookup_member(found, &name, arity);
+                let target = target?;
+                let exact = match found {
+                    TypeRef::Vb(_) => true,
+                    TypeRef::Cs(nid) => {
+                        let callee = get("callee");
+                        self.cs_methods.get(nid).into_iter().flatten().any(
+                            |(method, _, written)| *method == target && callee.as_str() == Some(written.as_str()),
+                        )
+                    }
+                    TypeRef::Ext => false,
+                };
+                if !exact {
+                    return Some((target, "INFERRED", INFERRED_SCORE, "call".into()));
+                }
+                Self::edge(Some(target), external, "call")
+            }
+            _ => None,
+        }
+    }
+}
+/// `resolve_vbnet_calls` (Graphify 0.9.126, #4573): VB calls whose callee
+/// is declared in another file. Covers a partial type's other parts, a base
+/// class, a Module member called unqualified or by name, a typed local's
+/// methods, and a C# type's methods. VB scoping (the caller's own type and
+/// bases hide a Module's member, two in-scope Modules are ambiguous, a
+/// Module is in scope only through its namespace) is not a name match, so
+/// the shared name pass never sees these calls. Only a unique target makes
+/// an edge, marked `_vbnet_resolved` so the build's cross-language filter
+/// keeps it.
+pub fn resolve_vbnet_calls(per: &[Value], nodes: &[Value], edges: &mut Vec<Value>) {
+    resolve_vbnet_calls_any(per, nodes, edges);
+}
+/// The name the resolver registry knows it by.
+pub fn resolve_vbnet_partial_calls(per: &[Value], nodes: &[Value], edges: &mut Vec<Value>) {
+    resolve_vbnet_calls_any(per, nodes, edges);
+}
+/// [`resolve_vbnet_calls`] under the registry's name, edges in either form.
 pub fn resolve_vbnet_partial_calls_any<P: PerFile, E: Rec>(
     per: &[P],
     nodes: &[Value],
     edges: &mut Vec<E>,
 ) {
-    let mut methods: HashMap<(String, String, i64), Vec<Value>> = HashMap::new();
-    for node in nodes {
-        let metadata = &node["metadata"];
-        if metadata["language"] != "vbnet"
-            || !matches!(metadata["kind"].as_str(), Some("method" | "constructor"))
-        {
-            continue;
-        }
-        let (Some(owner), Some(name), Some(accepted)) = (
-            metadata["owner"].as_str(),
-            metadata["name"].as_str(),
-            metadata["accepted_arities"].as_array(),
-        ) else {
-            continue;
-        };
-        for arity in accepted.iter().filter_map(Value::as_i64) {
-            methods
-                .entry((casefold(owner), casefold(name), arity))
-                .or_default()
-                .push(node["id"].clone());
-        }
-    }
+    resolve_vbnet_calls_any(per, nodes, edges);
+}
+/// [`resolve_vbnet_calls`] over the per-file results and the edges in
+/// either form. New edges are appended after the loop, which reads none of
+/// them.
+pub fn resolve_vbnet_calls_any<P: PerFile, E: Rec>(
+    per: &[P],
+    nodes: &[Value],
+    edges: &mut Vec<E>,
+) {
+    let index = VbCallIndex::new(nodes, edges.as_slice());
     let mut existing = edges
         .iter()
         .filter(|e| at(*e, "relation") == "calls")
@@ -671,27 +1335,18 @@ pub fn resolve_vbnet_partial_calls_any<P: PerFile, E: Rec>(
         .collect::<HashSet<_>>();
     let mut added: Vec<E> = vec![];
     for call in per.iter().flat_map(|r| r.raw_calls().into_iter().flatten()) {
-        if at(call, "language") != "vbnet" || !crate::build::truthy(at(call, "owner")) {
+        if at(call, "language") != "vbnet" || !crate::build::truthy(at(call, "receiver_kind")) {
             continue;
         }
-        let key = (
-            casefold(&python_compat::string(at(call, "owner"))),
-            casefold(
-                &call
-                    .rec_get("callee")
-                    .map(python_compat::string)
-                    .unwrap_or_default(),
-            ),
-            call.rec_get("arity").and_then(Value::as_i64).unwrap_or(-1),
-        );
-        let caller = at(call, "caller_nid").clone();
-        let Some([target]) = methods.get(&key).map(Vec::as_slice) else {
+        let Some((target, confidence, score, context)) = index.resolve(call) else {
             continue;
         };
-        if *target == caller || !existing.insert((caller.clone(), target.clone())) {
+        let caller = at(call, "caller_nid").clone();
+        let target = json!(target);
+        if target == caller || !existing.insert((caller.clone(), target.clone())) {
             continue;
         }
-        added.push(edge_record(json!({"source":caller,"target":target,"relation":"calls","context":"partial_type_call","confidence":"EXTRACTED","confidence_score":1.0,"source_file":call.rec_get("source_file").cloned().unwrap_or(json!("")),"source_location":at(call, "source_location"),"weight":1.0})));
+        added.push(edge_record(json!({"source":caller,"target":target,"relation":"calls","context":context,"confidence":confidence,"confidence_score":score,"source_file":call.rec_get("source_file").cloned().unwrap_or(json!("")),"source_location":at(call, "source_location"),"weight":1.0,"_vbnet_resolved":true})));
     }
     append_edges(edges, added);
 }

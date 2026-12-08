@@ -1901,10 +1901,18 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
             let b = ext(v);
             let (fa, fb) = (family(&a), family(&b));
             if relation == "calls" {
+                // VB shares the "cs" family for imports and references, but a
+                // call between VB and C# is a bare-name guess unless the VB
+                // resolver bound it to one target, so calls give .vb a family
+                // of its own (Graphify 0.9.126, #4573).
+                let call_family = |ext: &str, fam: Option<&'static str>| {
+                    if ext == ".vb" { Some("vb") } else { fam }
+                };
                 if attrs.get("confidence").is_some_and(|v| v == "INFERRED")
                     && !a.is_empty()
                     && !b.is_empty()
-                    && fa != fb
+                    && call_family(&a, fa) != call_family(&b, fb)
+                    && !attrs.get("_vbnet_resolved").is_some_and(truthy)
                 {
                     continue;
                 }
