@@ -712,6 +712,36 @@ pub fn call_graph_tool(
                 "Raise token_budget or use get_node for specific members",
             ))
         }
+        // Graphify 0.9.123 (867fff72, b1233c92): a bool is no integer;
+        // null takes the default.
+        "import_cycles" => {
+            let int = |key: &str, default: i64, min: i64| -> std::result::Result<i64, String> {
+                match &args[key] {
+                    Value::Null => Ok(default),
+                    Value::Number(n) => n
+                        .as_i64()
+                        .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64))
+                        .map(|v| v.max(min))
+                        .ok_or_else(|| format!("error: {key} must be an integer")),
+                    Value::String(s) => s
+                        .trim()
+                        .parse::<i64>()
+                        .map(|v| v.max(min))
+                        .map_err(|_| format!("error: {key} must be an integer")),
+                    _ => Err(format!("error: {key} must be an integer")),
+                }
+            };
+            let max_len = match int("max_cycle_length", 5, 1) {
+                Ok(v) => v,
+                Err(e) => return Ok(e),
+            };
+            let top = match int("top_n", 20, 0) {
+                Ok(v) => v,
+                Err(e) => return Ok(e),
+            };
+            let found = crate::analyze::find_import_cycles(g, max_len, top)?;
+            Ok(crate::analyze::format_import_cycles_text(&found))
+        }
         "god_nodes" => {
             let ns = crate::analyze::god_nodes(
                 g,

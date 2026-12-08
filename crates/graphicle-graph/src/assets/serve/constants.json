@@ -403,6 +403,29 @@
       }
     },
     {
+      "name": "import_cycles",
+      "description": "Detect circular import dependencies at the file level (shortest cycles first).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "max_cycle_length": {
+            "type": "integer",
+            "default": 5,
+            "description": "Maximum cycle length to report"
+          },
+          "top_n": {
+            "type": "integer",
+            "default": 20,
+            "description": "Maximum number of cycles to return"
+          },
+          "project_path": {
+            "type": "string",
+            "description": "Absolute path to a project directory containing .graphicle/graph.json. Optional — defaults to the graph this server was started with."
+          }
+        }
+      }
+    },
+    {
       "name": "list_prs",
       "description": "List open GitHub PRs with CI status, review state, and graph impact (which communities each PR touches, blast radius). Use this before starting work to check if a PR already covers the area you're about to change.",
       "inputSchema": {

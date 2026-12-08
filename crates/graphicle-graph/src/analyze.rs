@@ -887,6 +887,32 @@ pub fn find_import_cycles(graph: &Graph, max_cycle_length: i64, top_n: i64) -> R
     }
     Ok(result)
 }
+/// `format_import_cycles_text` (Graphify 0.9.123, 867fff72): each cycle as
+/// a chain back to its first file, with its length.
+pub fn format_import_cycles_text(cycles: &[Value]) -> String {
+    if cycles.is_empty() {
+        return "No circular import dependencies detected.".into();
+    }
+    let mut lines = vec![format!("Import cycles ({} found):", cycles.len())];
+    for (rank, entry) in cycles.iter().enumerate() {
+        let mut chain: Vec<String> = entry["cycle"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| crate::security::sanitize_label(&json!(python_compat::string(f))))
+            .collect();
+        if let Some(first) = chain.first().cloned() {
+            chain.push(first);
+        }
+        lines.push(format!(
+            "  {}. {} (length {})",
+            rank + 1,
+            chain.join(" -> "),
+            entry["length"]
+        ));
+    }
+    lines.join("\n")
+}
 pub fn dispatch(request: &Value) -> Result<Value> {
     dispatch_with_graph(request, None)
 }

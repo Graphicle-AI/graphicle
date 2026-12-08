@@ -590,6 +590,8 @@ fn run_into(args: &[String], out: &mut Output) -> Result<()> {
         "query" | "path" | "explain" | "section" | "affected" | "god-nodes" | "god_nodes" => {
             crate::cli_commands::query(command, &a, out)
         }
+        // File-level import cycles (Graphify 0.9.123, 867fff72, b1233c92).
+        "cycles" | "import-cycles" | "import_cycles" => crate::cli_commands::cycles(&a, out),
         // Opt-in beyond the upstream port: ranked, cited evidence within a budget.
         "retrieve" => crate::cli_commands::retrieve(&a, out),
         // Where each long-tail grammar comes from in this build.

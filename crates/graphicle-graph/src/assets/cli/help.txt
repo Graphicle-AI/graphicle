@@ -34,6 +34,8 @@ Usage: graphicle-graph <command> [options]
     --max-chars N        cap on printed characters (default 8000)
   affected "symbol"      reverse impact (--depth N, --relation R)
   god-nodes              architecture hubs (--top N, --json)
+  cycles                 circular imports at the file level, shortest first
+                         (--max-length N, default 5; --top N, default 20; --json)
     All navigation commands accept --graph PATH. query, path, explain and
     section exit 0 with an answer, 3 when a name is ambiguous (the
     candidates are listed), 4 when no node matches.
