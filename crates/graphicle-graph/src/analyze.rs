@@ -709,10 +709,20 @@ pub fn graph_diff(old: &Graph, new: &Graph) -> Result<Value> {
         graph
             .iter_edges()
             .map(|(u, v, e)| {
-                let mut pair = vec![graph.nodes[u].id.clone(), graph.nodes[v].id.clone()];
-                if !graph.directed {
-                    pair = cluster::sorted_ids(&pair)?;
-                }
+                let (a, b) = (&graph.nodes[u].id, &graph.nodes[v].id);
+                // An undirected pair is put in a fixed order that never
+                // compares unlike ids: strings by value, anything else by
+                // (type name, text), so mixed int and string ids diff
+                // (Graphify 0.9.121, d4b849df).
+                let swap = !graph.directed
+                    && match (a, b) {
+                        (Value::String(x), Value::String(y)) => x > y,
+                        _ => {
+                            (python_compat::type_name(a), python_compat::string(a))
+                                > (python_compat::type_name(b), python_compat::string(b))
+                        }
+                    };
+                let pair = if swap { [b, a] } else { [a, b] };
                 let relation = get(&e.attributes, "relation", "");
                 if relation.is_array() || relation.is_object() {
                     return Err("TypeError: unhashable edge relation".into());
