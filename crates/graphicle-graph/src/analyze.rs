@@ -198,11 +198,16 @@ fn assignments(graph: &Graph, communities: &Communities) -> Vec<Option<i64>> {
 pub fn is_file_node(graph: &Graph, node: usize) -> Result<bool> {
     let attrs = &graph.nodes[node].attributes;
     let label = get(attrs, "label", "");
-    if !truthy(&label) {
+    // A non-string label or source file is no file hub (Graphify 0.9.124,
+    // 1014fe9a).
+    if !label.is_string() || !truthy(&label) {
         return Ok(false);
     }
     let source = get(attrs, "source_file", "");
-    if truthy(&source) && build_labels::is_file_node_label(&label, &source) {
+    if source.is_string()
+        && truthy(&source)
+        && build_labels::is_file_node_label(&label, &source)
+    {
         return Ok(true);
     }
     let text = as_text(&label)?;
@@ -245,10 +250,14 @@ pub fn is_contains_only_ast_node(graph: &Graph, node: usize) -> bool {
 }
 pub fn is_json_key_node(graph: &Graph, node: usize) -> Result<bool> {
     let src = source(graph, node);
-    if !text_or_empty(&src)?.to_lowercase().ends_with(".json") {
+    // Non-string attributes are no JSON key (Graphify 0.9.124, 1014fe9a).
+    if !src.as_str().is_some_and(|s| s.to_lowercase().ends_with(".json")) {
         return Ok(false);
     }
     let label = get(&graph.nodes[node].attributes, "label", "");
+    if !label.is_string() {
+        return Ok(false);
+    }
     let name = text_or_empty(&label)?
         .trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
         .to_lowercase();
