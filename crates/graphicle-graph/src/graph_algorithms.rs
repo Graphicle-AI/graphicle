@@ -207,6 +207,7 @@ fn bounded(
     start: usize,
     bound: usize,
     remaining: usize,
+    keep: &dyn Fn(&[usize]) -> bool,
 ) -> Vec<Vec<usize>> {
     let mut cache: Vec<Option<std::rc::Rc<Vec<usize>>>> = vec![None; n];
     let mut neighbors = |v: usize| -> std::rc::Rc<Vec<usize>> {
@@ -232,7 +233,9 @@ fn bounded(
             let w = nbrs[*next];
             *next += 1;
             if w == start {
-                cycles.push(path.clone());
+                if keep(&path) {
+                    cycles.push(path.clone());
+                }
                 *blen.last_mut().expect("a length bound") = 1;
                 if cycles.len() >= remaining {
                     return cycles;
@@ -295,12 +298,23 @@ pub fn directed_cycles(
     bound: usize,
     cap: usize,
 ) -> Vec<Vec<usize>> {
+    directed_cycles_where(adjacency, hashes, bound, cap, &|_| true)
+}
+/// [`directed_cycles`] counting and keeping only the cycles `keep` accepts
+/// (a lazy `filter` over `simple_cycles`, then `islice`).
+pub fn directed_cycles_where(
+    adjacency: &[Vec<usize>],
+    hashes: &[i64],
+    bound: usize,
+    cap: usize,
+    keep: &dyn Fn(&[usize]) -> bool,
+) -> Vec<Vec<usize>> {
     let mut cycles = Vec::new();
-    if bound == 0 {
+    if bound == 0 || cap == 0 {
         return cycles;
     }
     for (u, row) in adjacency.iter().enumerate() {
-        if row.contains(&u) {
+        if row.contains(&u) && keep(&[u]) {
             cycles.push(vec![u]);
             if cycles.len() >= cap {
                 return cycles;
@@ -337,7 +351,7 @@ pub fn directed_cycles(
         for &u in &order {
             let seen: Vec<usize> = succ[u].iter().copied().filter(|&v| visited[v]).collect();
             for v in set_order(&seen) {
-                if succ[v].contains(&u) {
+                if succ[v].contains(&u) && keep(&[v, u]) {
                     cycles.push(vec![v, u]);
                     if cycles.len() >= cap {
                         return cycles;
@@ -377,7 +391,7 @@ pub fn directed_cycles(
                 .collect()
         };
         let pivot = c_order[0];
-        cycles.extend(bounded(&view, n, pivot, bound, cap - cycles.len()));
+        cycles.extend(bounded(&view, n, pivot, bound, cap - cycles.len(), keep));
         if cycles.len() >= cap {
             return cycles;
         }
@@ -408,4 +422,113 @@ pub fn directed_cycles(
         components.extend(found.into_iter().filter(|c| c.len() >= 2));
     }
     cycles
+}
+
+/// The import cycles of `find_import_cycles` (Graphify 0.9.123, 34de0c0a)
+/// shortest first, at most `top` of them: self-loops, then reciprocal
+/// pairs `u < v` in edge order, then for each length from 3 up to
+/// `max_len` (or the largest strongly connected component) the cycles of
+/// exactly that length in each component of at least that size, as
+/// `nx.simple_cycles(G.subgraph(component), length_bound=length)` yields
+/// them. `adjacency` holds successors in node order; `less` orders node
+/// names.
+pub fn cycles_by_length(
+    adjacency: &[Vec<usize>],
+    hashes: &[i64],
+    max_len: usize,
+    top: usize,
+    less: &dyn Fn(usize, usize) -> bool,
+) -> Vec<Vec<usize>> {
+    let n = adjacency.len();
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for (u, row) in adjacency.iter().enumerate() {
+        if out.len() >= top {
+            return out;
+        }
+        if row.contains(&u) {
+            out.push(vec![u]);
+        }
+    }
+    if max_len >= 2 {
+        for (u, row) in adjacency.iter().enumerate() {
+            for &v in row {
+                if out.len() >= top {
+                    return out;
+                }
+                if less(u, v) && adjacency[v].contains(&u) {
+                    out.push(vec![u, v]);
+                }
+            }
+        }
+    }
+    if max_len < 3 || out.len() >= top {
+        out.truncate(top);
+        return out;
+    }
+    let order: Vec<usize> = (0..n).collect();
+    let all = |v: usize| adjacency[v].clone();
+    let components: Vec<Vec<usize>> = nx_scc(&order, &all, n)
+        .into_iter()
+        .filter(|c| c.len() >= 3)
+        .collect();
+    let longest = max_len.min(components.iter().map(Vec::len).max().unwrap_or(0));
+    let set_order = |members: &[usize]| {
+        crate::python_compat::set_order(members.iter().map(|&m| (hashes[m], m)))
+    };
+    // Each component's subgraph view, as local successor lists in the
+    // order the view iterates (FilterAdjacency / FilterAtlas).
+    let views: Vec<(Vec<usize>, Vec<Vec<usize>>)> = components
+        .iter()
+        .map(|component| {
+            let filter = set_order(&set_order(component));
+            let mut member = vec![false; n];
+            for &m in &filter {
+                member[m] = true;
+            }
+            let nodes: Vec<usize> = if 2 * filter.len() < n {
+                filter.clone()
+            } else {
+                (0..n).filter(|&m| member[m]).collect()
+            };
+            let local = |g: usize| nodes.iter().position(|&m| m == g).unwrap();
+            let rows = nodes
+                .iter()
+                .map(|&u| {
+                    let row = &adjacency[u];
+                    let kept: Vec<usize> = if 2 * filter.len() < row.len() {
+                        filter.iter().copied().filter(|w| row.contains(w)).collect()
+                    } else {
+                        row.iter().copied().filter(|&w| member[w]).collect()
+                    };
+                    kept.into_iter().map(local).collect()
+                })
+                .collect();
+            (nodes, rows)
+        })
+        .collect();
+    for length in 3..=longest {
+        for (component, (nodes, rows)) in components.iter().zip(&views) {
+            if out.len() >= top {
+                return out;
+            }
+            if component.len() < length {
+                continue;
+            }
+            let local_hashes: Vec<i64> = nodes.iter().map(|&g| hashes[g]).collect();
+            let found = directed_cycles_where(
+                rows,
+                &local_hashes,
+                length,
+                top - out.len(),
+                &|cycle| cycle.len() == length,
+            );
+            out.extend(
+                found
+                    .into_iter()
+                    .map(|c| c.into_iter().map(|l| nodes[l]).collect()),
+            );
+        }
+    }
+    out.truncate(top);
+    out
 }

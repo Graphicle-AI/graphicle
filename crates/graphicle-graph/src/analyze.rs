@@ -799,6 +799,9 @@ pub fn graph_diff(old: &Graph, new: &Graph) -> Result<Value> {
     )
 }
 pub fn find_import_cycles(graph: &Graph, max_cycle_length: i64, top_n: i64) -> Result<Vec<Value>> {
+    if max_cycle_length < 1 || top_n < 1 {
+        return Ok(vec![]);
+    }
     let mut files = Graph::new(true, false);
     for (u, v, edge) in graph.iter_edges() {
         let a = &edge.attributes;
@@ -852,13 +855,11 @@ pub fn find_import_cycles(graph: &Graph, max_cycle_length: i64, top_n: i64) -> R
             }
         }
     }
+    // Shortest first, at most top_n (Graphify 0.9.123, 34de0c0a): no
+    // enumeration cap can fill up with longer cycles first.
     if files.edge_count() == 0 {
         return Ok(vec![]);
     }
-    if max_cycle_length < 0 {
-        return Err("ValueError: length bound must be non-negative".into());
-    }
-    let cap = top_n.saturating_mul(10).max(1) as usize;
     // networkx picks pivots through sets of these paths; upstream's CLI
     // hashes them with PYTHONHASHSEED=0 (see `directed_cycles`).
     let hashes: Vec<i64> = files
@@ -866,47 +867,23 @@ pub fn find_import_cycles(graph: &Graph, max_cycle_length: i64, top_n: i64) -> R
         .iter()
         .map(|node| python_compat::str_hash_seed0(node.id.as_str().unwrap_or_default()))
         .collect();
-    // Two-file cycles first, read straight off reciprocal edges: the capped
-    // enumeration below stops in its own order, not by length, and could
-    // fill the cap before reaching a mutual import, the tightest coupling
-    // (Graphify 0.9.112, #5267).
     let adjacency = graph_algorithms::neighbors(&files);
-    let mut cycles: Vec<Vec<usize>> = vec![];
-    if max_cycle_length >= 2 {
-        let id = |i: usize| files.nodes[i].id.as_str().unwrap_or_default();
-        for (u, v, _) in files.iter_edges() {
-            if cycles.len() >= cap {
-                break;
-            }
-            if id(u) < id(v) && adjacency[v].contains(&u) {
-                cycles.push(vec![u, v]);
-            }
-        }
-    }
-    if cycles.len() < cap {
-        cycles.extend(graph_algorithms::directed_cycles(
-            &adjacency,
-            &hashes,
-            max_cycle_length as usize,
-            cap - cycles.len(),
-        ));
-    }
-    cycles.sort_by_key(Vec::len);
-    let mut seen = BTreeSet::new();
+    let id = |i: usize| files.nodes[i].id.as_str().unwrap_or_default();
+    let cycles = graph_algorithms::cycles_by_length(
+        &adjacency,
+        &hashes,
+        max_cycle_length as usize,
+        top_n as usize,
+        &|u, v| id(u) < id(v),
+    );
     let mut result = Vec::new();
     for cycle in cycles {
-        let mut names: Vec<_> = cycle
-            .iter()
-            .map(|i| files.nodes[*i].id.as_str().unwrap().to_string())
-            .collect();
+        let mut names: Vec<_> = cycle.iter().map(|i| id(*i).to_string()).collect();
+        // networkx emits each cycle once up to rotation; start with the
+        // smallest name for a stable display.
         let start = names.iter().enumerate().min_by_key(|(_, s)| *s).unwrap().0;
         names.rotate_left(start);
-        if seen.insert(names.clone()) {
-            result.push(json!({"cycle":names,"length":names.len(),"why":"circular dependency"}));
-            if result.len() as i64 >= top_n {
-                break;
-            }
-        }
+        result.push(json!({"cycle":names,"length":names.len(),"why":"circular dependency"}));
     }
     Ok(result)
 }
