@@ -164,9 +164,7 @@ fn type_parameters_emit_no_references() {
         .iter()
         .filter(|n| {
             PARAMS.contains(&text(&n["label"]).as_str())
-                && !n
-                    .get("source_file")
-                    .is_some_and(|s| s.as_str().is_some_and(|s| !s.is_empty()))
+                && n["source_file"].as_str().is_none_or(str::is_empty)
         })
         .map(|n| text(&n["label"]))
         .collect();
