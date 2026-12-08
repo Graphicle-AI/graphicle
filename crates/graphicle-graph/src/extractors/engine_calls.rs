@@ -2185,6 +2185,11 @@ impl<'a, 't> Engine<'a, 't> {
             if n["type"] == "namespace" {
                 continue;
             }
+            // Alias signatures are reachable through a typed receiver, not
+            // by bare name (Graphify 0.9.121, f3382739).
+            if n["metadata"]["kind"] == "type_alias_method" {
+                continue;
+            }
             let id = n["id"].as_str().unwrap_or("").to_string();
             if case_of.contains(&id) {
                 continue;

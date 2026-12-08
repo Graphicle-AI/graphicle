@@ -38,6 +38,9 @@ pub(crate) struct Engine<'a, 't> {
     /// C++ classes by normalized name, for matching an out-of-line template
     /// member to its primary template (Graphify 0.9.106, 7d978cdf).
     pub cpp_classes: BTreeMap<String, Vec<Node<'t>>>,
+    /// TypeScript: local `Readonly` bindings, built at the first
+    /// `Readonly<{...}>` alias (Graphify 0.9.121).
+    pub ts_readonly_bindings: Option<super::engine_scope::TsReadonlyBindings>,
     /// C++ class body `(class, start, end)` -> member-function collision
     /// groups, filled lazily (Graphify 0.9.109, 8511aff1).
     #[allow(clippy::type_complexity)]
@@ -1780,6 +1783,7 @@ pub fn extract_generic_with(
         seen_calls: BTreeSet::new(),
         preserve_call_sites,
         cpp_classes: BTreeMap::new(),
+        ts_readonly_bindings: None,
         cpp_member_groups: BTreeMap::new(),
         seen_indirect: BTreeSet::new(),
         external: BTreeSet::new(),

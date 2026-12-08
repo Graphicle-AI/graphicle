@@ -2608,11 +2608,13 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
             id_label.insert(s(n, "id"), s(n, "label"));
         }
         // A C# constructor is named like its type but never called by name
-        // (Graphify 0.9.104, #5054).
+        // (Graphify 0.9.104, #5054); a TypeScript alias signature needs a
+        // typed receiver (Graphify 0.9.121).
         if s(n, "file_type") != "rationale"
             && s(n, "type") != "namespace"
             && !crate::extract_members::is_csharp_constructor_node(n)
             && !crate::extract_members::is_csharp_explicit_interface_node(n)
+            && n["metadata"]["kind"] != "type_alias_method"
         {
             let name = s(n, "label")
                 .trim_matches(['(', ')'])

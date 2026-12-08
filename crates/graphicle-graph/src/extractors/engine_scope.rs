@@ -3064,3 +3064,183 @@ impl PythonLambdaShadow {
         false
     }
 }
+/// `_ts_alias_object_type` (Graphify 0.9.121): the object literal of a
+/// direct alias (`type A = { ... }`) or an unqualified `Readonly<{ ... }>`
+/// alias.
+pub fn ts_alias_object_type<'t>(node: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
+    let value = node.child_by_field_name("value")?;
+    if value.kind_name() != "generic_type" {
+        return (value.kind_name() == "object_type").then_some(value);
+    }
+    let name = value
+        .child_by_field_name("name")
+        .filter(|n| n.kind_name() == "type_identifier" && read_text(*n, source) == "Readonly")?;
+    let _ = name;
+    let arguments = value.child_by_field_name("type_arguments")?;
+    let types = named(arguments)
+        .into_iter()
+        .filter(|c| !c.is_extra())
+        .collect::<Vec<_>>();
+    match types.as_slice() {
+        [only] if only.kind_name() == "object_type" => Some(*only),
+        _ => None,
+    }
+}
+const TS_LEXICAL_SCOPES: [&str; 3] = ["program", "statement_block", "switch_body"];
+fn ts_enclosing_scope(node: Node<'_>) -> Option<Node<'_>> {
+    let mut scope = node.parent();
+    while let Some(s) = scope.filter(|s| !TS_LEXICAL_SCOPES.contains(&s.kind_name())) {
+        scope = s.parent();
+    }
+    scope
+}
+fn ts_namespace_exports(node: Node<'_>, body: Node<'_>, declaration_file: bool) -> bool {
+    let mut parent = node.parent();
+    if let Some(p) = parent.filter(|p| p.kind_name() == "ambient_declaration") {
+        parent = p.parent();
+    }
+    if parent.is_some_and(|p| p.kind_name() == "export_statement") {
+        return true;
+    }
+    if node.kind_name().starts_with("import_") {
+        return false;
+    }
+    // Ambient namespaces export their members implicitly unless the body
+    // holds an export declaration such as `export {}` or `export = name`.
+    let mut context = Some(body);
+    while !declaration_file && let Some(c) = context {
+        if c.kind_name() == "ambient_declaration" {
+            break;
+        }
+        context = c.parent();
+    }
+    if context.is_none() {
+        return false;
+    }
+    !named(body).into_iter().any(|c| {
+        c.kind_name() == "export_statement" && c.child_by_field_name("declaration").is_none()
+    })
+}
+/// `_ts_namespace_scope`: a namespace body that shares exported members
+/// within this file, as `(owning lexical scope, namespace path)`.
+fn ts_namespace_scope<'t>(
+    body: Node<'t>,
+    source: &[u8],
+    declaration_file: bool,
+) -> Option<(Node<'t>, Vec<String>)> {
+    let namespace = body
+        .parent()
+        .filter(|n| matches!(n.kind_name(), "internal_module" | "module"))?;
+    let name = namespace.child_by_field_name("name").or_else(|| {
+        named(namespace).into_iter().find(|c| {
+            matches!(
+                c.kind_name(),
+                "identifier" | "nested_identifier" | "string"
+            )
+        })
+    })?;
+    let scope = ts_enclosing_scope(namespace)?;
+    let parts = if name.kind_name() == "string" {
+        let text = read_text(name, source);
+        let inner = text.get(1..text.len().saturating_sub(1)).unwrap_or("");
+        vec![format!("\"{inner}\"")]
+    } else {
+        let mut parts = vec![];
+        let mut stack = vec![name];
+        while let Some(n) = stack.pop() {
+            if matches!(n.kind_name(), "identifier" | "property_identifier") {
+                parts.push(read_text(n, source));
+            }
+            let mut kids = children(n);
+            kids.reverse();
+            stack.extend(kids);
+        }
+        parts
+    };
+    if ts_namespace_exports(namespace, scope, declaration_file)
+        && let Some((owner, mut outer)) = ts_namespace_scope(scope, source, declaration_file)
+    {
+        outer.extend(parts);
+        return Some((owner, outer));
+    }
+    Some((scope, parts))
+}
+/// Local type bindings named `Readonly` (their lexical scopes) and the
+/// namespace exports of that name (`_ts_readonly_binding_scopes`).
+pub type TsReadonlyBindings = (BTreeSet<usize>, BTreeSet<(usize, Vec<String>)>);
+pub fn ts_readonly_binding_scopes(
+    root: Node<'_>,
+    source: &[u8],
+    class_types: &BTreeSet<String>,
+    declaration_file: bool,
+) -> TsReadonlyBindings {
+    let mut scopes = BTreeSet::new();
+    let mut exports = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let mut kids = children(node);
+        kids.reverse();
+        stack.extend(kids);
+        let kind = node.kind_name();
+        let name = if class_types.contains(kind) || kind == "type_parameter" {
+            node.child_by_field_name("name")
+        } else if kind == "import_specifier" {
+            node.child_by_field_name("alias")
+                .or_else(|| node.child_by_field_name("name"))
+        } else if matches!(
+            kind,
+            "import_clause" | "namespace_import" | "import_require_clause" | "import_alias"
+        ) {
+            named(node)
+                .into_iter()
+                .find(|c| c.kind_name() == "identifier")
+        } else {
+            continue;
+        };
+        let Some(parent) = node.parent() else {
+            continue;
+        };
+        if name.is_none_or(|n| read_text(n, source) != "Readonly") {
+            continue;
+        }
+        let scope = if kind == "type_parameter" {
+            parent.parent()
+        } else {
+            ts_enclosing_scope(node)
+        };
+        let Some(scope) = scope else { continue };
+        scopes.insert(scope.id());
+        if kind != "type_parameter"
+            && ts_namespace_exports(node, scope, declaration_file)
+            && let Some((owner, parts)) = ts_namespace_scope(scope, source, declaration_file)
+        {
+            exports.insert((owner.id(), parts));
+        }
+    }
+    (scopes, exports)
+}
+/// `_ts_has_readonly_binding`: whether `Readonly` names a local binding at
+/// `alias` rather than the global utility type.
+pub fn ts_has_readonly_binding(
+    alias: Node<'_>,
+    source: &[u8],
+    declaration_file: bool,
+    bindings: &TsReadonlyBindings,
+) -> bool {
+    let (scopes, exports) = bindings;
+    let mut scope = Some(alias);
+    while let Some(s) = scope {
+        if scopes.contains(&s.id()) {
+            return true;
+        }
+        if !exports.is_empty()
+            && s.kind_name() == "statement_block"
+            && let Some((owner, parts)) = ts_namespace_scope(s, source, declaration_file)
+            && (1..=parts.len()).any(|n| exports.contains(&(owner.id(), parts[..n].to_vec())))
+        {
+            return true;
+        }
+        scope = s.parent();
+    }
+    false
+}

@@ -663,6 +663,65 @@ impl<'a, 't> Engine<'a, 't> {
                 }
             }
         }
+        // A structural alias's direct method signatures are members, reached
+        // only through a typed receiver (Graphify 0.9.121, f3382739, 23a70ac0).
+        if self.is("typescript") && t == "type_alias_declaration" {
+            let Some(body) = ts_alias_object_type(n, self.source) else {
+                return;
+            };
+            if body
+                .parent()
+                .is_some_and(|p| p.kind_name() == "type_arguments")
+            {
+                let declaration_file = [".d.ts", ".d.mts", ".d.cts"]
+                    .iter()
+                    .any(|s| self.path.ends_with(s));
+                if self.ts_readonly_bindings.is_none() {
+                    let mut root = n;
+                    while let Some(p) = root.parent() {
+                        root = p;
+                    }
+                    self.ts_readonly_bindings = Some(ts_readonly_binding_scopes(
+                        root,
+                        self.source,
+                        &self.config.class_types,
+                        declaration_file,
+                    ));
+                }
+                if ts_has_readonly_binding(
+                    n,
+                    self.source,
+                    declaration_file,
+                    self.ts_readonly_bindings.as_ref().unwrap(),
+                ) {
+                    return;
+                }
+            }
+            // Only direct signatures belong to the alias.
+            for member in named(body) {
+                if member.kind_name() != "method_signature" {
+                    continue;
+                }
+                let name = member
+                    .child_by_field_name("name")
+                    .map(|m| self.text(m))
+                    .unwrap_or_default();
+                if crate::ids::normalize_id(&name).is_empty() {
+                    continue;
+                }
+                let member_id = self.js_member_nid(&id, member, &name);
+                let member_line = member.start_position().row + 1;
+                self.add_node(
+                    &member_id,
+                    &format!(".{name}()"),
+                    member_line,
+                    None,
+                    json!({"kind": "type_alias_method"}),
+                );
+                self.edge(&id, &member_id, "method", member_line, None, Value::Null);
+            }
+            return;
+        }
         if let Some(body) = find_body(n, self.config) {
             let depth = self.singleton_depth;
             if self.is("ruby") {

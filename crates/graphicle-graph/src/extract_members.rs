@@ -1061,6 +1061,16 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                 target = None;
             }
         }
+        // An alias's method signature needs a typed receiver: a receiver
+        // naming the type is no instance (Graphify 0.9.121, f3382739).
+        if lang == "typescript"
+            && upper(receiver)
+            && target
+                .and_then(|t| snapshot.get(t))
+                .is_some_and(|m| m["metadata"]["kind"] == "type_alias_method")
+        {
+            continue;
+        }
         if lang == "typescript"
             && !exact_name
             && let Some(method) = target.and_then(|t| snapshot.get(t))

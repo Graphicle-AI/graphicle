@@ -949,7 +949,12 @@ fn apply_pass_facts(
         let fresh_paths = paths.iter().map(|p| rs.get(p)).collect::<FxHashSet<_>>();
         for (i, n) in context_nodes.iter().enumerate() {
             let id = s(n, "id");
-            if id.is_empty() || fresh_ids.contains(id) {
+            // Structural alias signatures are only members, never module
+            // bindings (Graphify 0.9.121, f3382739).
+            if id.is_empty()
+                || fresh_ids.contains(id)
+                || n["metadata"]["kind"] == "type_alias_method"
+            {
                 continue;
             }
             let Some(path) = rs.source(s(n, "source_file"), root) else {
@@ -976,6 +981,9 @@ fn apply_pass_facts(
         }
     }
     for (i, n) in nodes.iter().enumerate() {
+        if n["metadata"]["kind"] == "type_alias_method" {
+            continue;
+        }
         let Some(path) = rs.source(s(n, "source_file"), root) else {
             continue;
         };
