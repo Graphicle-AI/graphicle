@@ -329,7 +329,11 @@ pub fn csharp_pre_scan_name_collisions(
                 .insert(name.clone());
             proposed.push((decl, plain, name, type_name));
         }
-        types.extend(names_by_id.into_iter().filter(|(_, names)| names.len() >= 2));
+        types.extend(
+            names_by_id
+                .into_iter()
+                .filter(|(_, names)| names.len() >= 2),
+        );
         for (decl, plain, name, type_name) in proposed {
             let mut key = owners.clone();
             key.push(type_name);
@@ -772,7 +776,10 @@ pub fn java_type_chain_leaf(
                 || name.starts_with("this.")
                 || (!bound.contains(name) && !receiver_types.contains_key(name) && !upper)
             {
-                return Some(json!(["field_type", name.strip_prefix("this.").unwrap_or(name)]));
+                return Some(json!([
+                    "field_type",
+                    name.strip_prefix("this.").unwrap_or(name)
+                ]));
             }
             if let Some(declared) = receiver_types.get(name).filter(|s| !s.is_empty()) {
                 return Some(json!(["type", declared]));

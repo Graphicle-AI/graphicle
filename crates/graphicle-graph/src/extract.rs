@@ -1720,10 +1720,6 @@ fn language_passes<P: PerFile>(
     // Java and Kotlin share one namespace (Graphify 0.9.100, #4874): before
     // the Kotlin-only resolver and before call evidence is built.
     members::jvm_references(&*per, paths, nodes, edges);
-    members::kotlin_imports(&*per, nodes, edges);
-    // Quoted C/C++/ObjC includes outside the including file's directory, to
-    // their header file nodes (#4354): after the id remaps, before the
-    // import-evidence index of the bare-name pass reads the edges.
     {
         let mut resolution_nodes = nodes.iter().collect::<Vec<_>>();
         if !options.resolution_context_nodes.is_empty() {
@@ -1735,6 +1731,12 @@ fn language_passes<P: PerFile>(
                     .filter(|n| !s(n, "id").is_empty() && !fresh.contains(s(n, "id"))),
             );
         }
+        // Kotlin import targets read the unchanged corpus's declarations
+        // too, as a full build does (Graphify 0.9.110, #5185).
+        members::kotlin_imports(&*per, &resolution_nodes, edges);
+        // Quoted C/C++/ObjC includes outside the including file's directory,
+        // to their header file nodes (#4354): after the id remaps, before the
+        // import-evidence index of the bare-name pass reads the edges.
         merge::resolve_c_include_edges(edges, &resolution_nodes, Some(root));
     }
     drop(profiled);

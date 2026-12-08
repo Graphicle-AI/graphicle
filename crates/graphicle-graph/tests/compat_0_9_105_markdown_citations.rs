@@ -35,7 +35,10 @@ impl Fixture {
         path
     }
     fn extract(&self, files: &[(&str, &str)]) -> Value {
-        let paths: Vec<PathBuf> = files.iter().map(|(rel, text)| self.write(rel, text)).collect();
+        let paths: Vec<PathBuf> = files
+            .iter()
+            .map(|(rel, text)| self.write(rel, text))
+            .collect();
         extract(
             &paths,
             &ExtractOptions {
@@ -118,7 +121,10 @@ fn source_file_spans_classify_as_file_citations() {
 #[test]
 fn bare_lowercase_word_does_not_link_to_an_unrelated_function() {
     let r = extract_files(&[
-        ("web/charts.js", "export function token(name) {\n  return name;\n}\n"),
+        (
+            "web/charts.js",
+            "export function token(name) {\n  return name;\n}\n",
+        ),
         (
             "docs/feed.md",
             "# Quote feed\n\nThe client sends the API key as the `token` query parameter.\n",
@@ -147,7 +153,11 @@ fn bare_function_with_parentheses_still_resolves() {
         ("deploy.py", "def deploy():\n    pass\n"),
         ("notes.md", "# Notes\n\nRun `deploy()` after the tests.\n"),
     ]);
-    assert!(has(&r, &node(&r, "Notes", ""), &node(&r, "deploy()", "deploy.py")));
+    assert!(has(
+        &r,
+        &node(&r, "Notes", ""),
+        &node(&r, "deploy()", "deploy.py")
+    ));
 }
 
 #[test]
@@ -156,7 +166,11 @@ fn bare_function_survives_when_a_class_in_its_file_is_cited() {
         ("deploy.py", DEPLOY_PY),
         ("notes.md", "# Notes\n\nUse `Deployer` then run `deploy`.\n"),
     ]);
-    assert!(has(&r, &node(&r, "Notes", ""), &node(&r, "deploy()", "deploy.py")));
+    assert!(has(
+        &r,
+        &node(&r, "Notes", ""),
+        &node(&r, "deploy()", "deploy.py")
+    ));
 }
 
 #[test]
@@ -173,8 +187,14 @@ fn function_evidence_cited_in_another_document_does_not_count() {
 fn bare_function_survives_when_file_is_cited() {
     let r = extract_files(&[
         ("web/charts.js", CHARTS_TOKEN),
-        ("docs/span.md", "# Span\n\n- `web/charts.js` uses `token` to read styles.\n"),
-        ("docs/link.md", "# Link\n\nSee [charts](../web/charts.js). Uses `token`.\n"),
+        (
+            "docs/span.md",
+            "# Span\n\n- `web/charts.js` uses `token` to read styles.\n",
+        ),
+        (
+            "docs/link.md",
+            "# Link\n\nSee [charts](../web/charts.js). Uses `token`.\n",
+        ),
     ]);
     let token = node(&r, "token()", "charts.js");
     assert!(has(&r, &node(&r, "Span", ""), &token));
@@ -194,7 +214,10 @@ fn two_bare_functions_from_one_file_with_no_other_citation_yield_no_edge() {
 fn bare_function_resolves_when_class_is_cited_after_it_in_document() {
     let r = extract_files(&[
         ("deploy.py", DEPLOY_PY),
-        ("notes.md", "# Notes\n\nRun `deploy` first. Then use `Deployer`.\n"),
+        (
+            "notes.md",
+            "# Notes\n\nRun `deploy` first. Then use `Deployer`.\n",
+        ),
     ]);
     let notes = node(&r, "Notes", "");
     assert!(has(&r, &notes, &node(&r, "deploy()", "deploy.py")));
@@ -205,9 +228,16 @@ fn bare_function_resolves_when_class_is_cited_after_it_in_document() {
 fn bare_function_survives_with_path_qualified_evidence() {
     let r = extract_files(&[
         ("deploy.py", DEPLOY_PY),
-        ("notes.md", "# Notes\n\nSee `deploy.py::Deployer`. Then run `deploy`.\n"),
+        (
+            "notes.md",
+            "# Notes\n\nSee `deploy.py::Deployer`. Then run `deploy`.\n",
+        ),
     ]);
-    assert!(has(&r, &node(&r, "Notes", ""), &node(&r, "deploy()", "deploy.py")));
+    assert!(has(
+        &r,
+        &node(&r, "Notes", ""),
+        &node(&r, "deploy()", "deploy.py")
+    ));
 }
 
 #[test]
@@ -232,7 +262,11 @@ fn nested_class_resolves_standalone() {
         ("tree.py", "class Outer:\n    class Inner:\n        pass\n"),
         ("notes.md", "# Notes\n\nUse `Inner`.\n"),
     ]);
-    assert!(has(&r, &node(&r, "Notes", ""), &node(&r, "Inner", "tree.py")));
+    assert!(has(
+        &r,
+        &node(&r, "Notes", ""),
+        &node(&r, "Inner", "tree.py")
+    ));
 }
 
 #[test]
@@ -242,17 +276,27 @@ fn snake_case_or_camel_case_function_resolves_without_file_citation() {
             "build.py",
             "def deduplicate_by_label():\n    pass\n\ndef buildFromJson():\n    pass\n",
         ),
-        ("notes.md", "# Notes\n\nCalls `deduplicate_by_label` and `buildFromJson`.\n"),
+        (
+            "notes.md",
+            "# Notes\n\nCalls `deduplicate_by_label` and `buildFromJson`.\n",
+        ),
     ]);
     let notes = node(&r, "Notes", "");
-    assert!(has(&r, &notes, &node(&r, "deduplicate_by_label()", "build.py")));
+    assert!(has(
+        &r,
+        &notes,
+        &node(&r, "deduplicate_by_label()", "build.py")
+    ));
     assert!(has(&r, &notes, &node(&r, "buildFromJson()", "build.py")));
 }
 
 #[test]
 fn parenthesized_citation_under_h1_licenses_a_bare_mention_under_h2() {
     let r = extract_files(&[
-        ("web/charts.js", "export function palette() { return 'dark'; }\n"),
+        (
+            "web/charts.js",
+            "export function palette() { return 'dark'; }\n",
+        ),
         (
             "docs/guide.md",
             "# Overview\n\nCall `palette()` to configure theme.\n\n## Details\n\nReads `palette` for current colors.\n",
@@ -267,9 +311,16 @@ fn parenthesized_citation_under_h1_licenses_a_bare_mention_under_h2() {
 fn link_to_scanned_source_file_is_a_reference_and_licenses_bare_mentions() {
     let r = extract_files(&[
         ("web/charts.js", CHARTS_TOKEN),
-        ("docs/guide.md", "# Guide\n\nSee [charts](../web/charts.js). Sends `token`.\n"),
+        (
+            "docs/guide.md",
+            "# Guide\n\nSee [charts](../web/charts.js). Sends `token`.\n",
+        ),
     ]);
-    assert!(has(&r, &node(&r, "Guide", ""), &node(&r, "token()", "charts.js")));
+    assert!(has(
+        &r,
+        &node(&r, "Guide", ""),
+        &node(&r, "token()", "charts.js")
+    ));
     let key = (node(&r, "guide.md", ""), node(&r, "charts.js", "charts.js"));
     assert_eq!(references(&r)[&key]["confidence"], "EXTRACTED");
 }
@@ -279,9 +330,19 @@ fn extract_markdown_records_a_source_file_link_as_a_citation() {
     let dir = tempfile::tempdir().unwrap();
     let doc = dir.path().join("docs").join("guide.md");
     fs::create_dir_all(doc.parent().unwrap()).unwrap();
-    fs::write(&doc, "# Guide\n\nSee [charts](../web/charts.js) and `token`.\n").unwrap();
+    fs::write(
+        &doc,
+        "# Guide\n\nSee [charts](../web/charts.js) and `token`.\n",
+    )
+    .unwrap();
     let r = extract_markdown(&doc).unwrap();
-    assert!(r["edges"].as_array().unwrap().iter().all(|e| e["relation"] == "contains"));
+    assert!(
+        r["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["relation"] == "contains")
+    );
     let page = r["nodes"]
         .as_array()
         .unwrap()
@@ -312,8 +373,17 @@ fn extract_markdown_records_a_source_file_link_as_a_citation() {
 fn link_to_unscanned_source_file_yields_no_edge_or_phantom() {
     let f = Fixture::new();
     f.write("outside/script.py", "def run():\n    pass\n");
-    let r = f.extract(&[("docs/guide.md", "# Guide\n\nSee [script](../outside/script.py).\n")]);
-    assert!(r["edges"].as_array().unwrap().iter().all(|e| e["relation"] == "contains"));
+    let r = f.extract(&[(
+        "docs/guide.md",
+        "# Guide\n\nSee [script](../outside/script.py).\n",
+    )]);
+    assert!(
+        r["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["relation"] == "contains")
+    );
 }
 
 #[test]
@@ -333,7 +403,11 @@ fn single_word_pascal_case_function_resolves_standalone() {
         ("worker.go", "package worker\n\nfunc Serve() {}\n"),
         ("docs/guide.md", "# Guide\n\n`Serve` starts the server.\n"),
     ]);
-    assert!(has(&r, &node(&r, "Guide", ""), &node(&r, "Serve()", "worker.go")));
+    assert!(has(
+        &r,
+        &node(&r, "Guide", ""),
+        &node(&r, "Serve()", "worker.go")
+    ));
 }
 
 #[test]
@@ -371,7 +445,11 @@ fn file_citation_evidence_survives_a_rebuild() {
     fs::create_dir_all(corpus.join("web")).unwrap();
     fs::write(corpus.join("web/charts.js"), CHARTS_TOKEN).unwrap();
     let doc = corpus.join("docs/guide.md");
-    fs::write(&doc, "# Guide\n\nSee [charts](../web/charts.js). Sends `token`.\n").unwrap();
+    fs::write(
+        &doc,
+        "# Guide\n\nSee [charts](../web/charts.js). Sends `token`.\n",
+    )
+    .unwrap();
     let options = |changed: Option<Vec<PathBuf>>| RebuildOptions {
         changed_paths: changed,
         acquire_lock: false,
@@ -385,13 +463,24 @@ fn file_citation_evidence_survives_a_rebuild() {
 
     let text = fs::read_to_string(&doc).unwrap();
     fs::write(&doc, format!("{text}\nStill `token`.\n")).unwrap();
-    assert!(watch::rebuild(&corpus, &options(Some(vec![doc.clone()]))).unwrap().success);
+    assert!(
+        watch::rebuild(&corpus, &options(Some(vec![doc.clone()])))
+            .unwrap()
+            .success
+    );
     assert_eq!(graph_references(&corpus), expected, "document re-extracted");
 
     let charts = corpus.join("web/charts.js");
-    fs::write(&charts, format!("{CHARTS_TOKEN}export function palette() {{ return 'dark'; }}\n"))
-        .unwrap();
-    assert!(watch::rebuild(&corpus, &options(Some(vec![charts]))).unwrap().success);
+    fs::write(
+        &charts,
+        format!("{CHARTS_TOKEN}export function palette() {{ return 'dark'; }}\n"),
+    )
+    .unwrap();
+    assert!(
+        watch::rebuild(&corpus, &options(Some(vec![charts])))
+            .unwrap()
+            .success
+    );
     assert_eq!(graph_references(&corpus), expected, "code re-extracted");
 }
 
@@ -415,7 +504,11 @@ fn bare_function_mention_in_a_sibling_section_needs_its_own_evidence() {
             "# Charts\n\n`palette()` configures the theme.\n\n## Colors\n\nReads `palette` for the current scheme.\n",
         ),
     ]);
-    assert!(has(&r, &node(&r, "Colors", ""), &node(&r, "palette()", "charts.js")));
+    assert!(has(
+        &r,
+        &node(&r, "Colors", ""),
+        &node(&r, "palette()", "charts.js")
+    ));
 }
 
 #[test]
@@ -427,18 +520,32 @@ fn pascal_case_in_a_lowercase_convention_language_needs_evidence() {
     assert!(cited_by(&r, &node(&r, "Notes", "")).is_empty());
     let r = extract_files(&[
         ("build.py", "def Token():\n    pass\n"),
-        ("notes.md", "# Notes\n\nSee `build.py`. `Token` builds the response.\n"),
+        (
+            "notes.md",
+            "# Notes\n\nSee `build.py`. `Token` builds the response.\n",
+        ),
     ]);
-    assert!(has(&r, &node(&r, "Notes", ""), &node(&r, "Token()", "build.py")));
+    assert!(has(
+        &r,
+        &node(&r, "Notes", ""),
+        &node(&r, "Token()", "build.py")
+    ));
 }
 
 #[test]
 fn file_span_is_evidence_but_not_a_doc_file_edge() {
     let r = extract_files(&[
         ("web/charts.js", CHARTS_TOKEN),
-        ("docs/span.md", "# Span\n\n- `web/charts.js` uses `token` to read styles.\n"),
+        (
+            "docs/span.md",
+            "# Span\n\n- `web/charts.js` uses `token` to read styles.\n",
+        ),
     ]);
-    assert!(has(&r, &node(&r, "Span", ""), &node(&r, "token()", "charts.js")));
+    assert!(has(
+        &r,
+        &node(&r, "Span", ""),
+        &node(&r, "token()", "charts.js")
+    ));
     assert_eq!(references(&r).len(), 1, "a span is evidence, not a link");
 }
 
@@ -446,11 +553,23 @@ fn file_span_is_evidence_but_not_a_doc_file_edge() {
 fn cited_file_fallback_respects_explicit_relative_discipline() {
     let sources = HashSet::from(["web/charts.js".to_owned()]);
     assert_eq!(
-        match_cited_file_any_form("../web/charts.js", "/other/docs/guide.md", &sources, false, None),
+        match_cited_file_any_form(
+            "../web/charts.js",
+            "/other/docs/guide.md",
+            &sources,
+            false,
+            None
+        ),
         None
     );
     assert_eq!(
-        match_cited_file_any_form("../web/charts.js", "/repo/docs/guide.md", &sources, true, None),
+        match_cited_file_any_form(
+            "../web/charts.js",
+            "/repo/docs/guide.md",
+            &sources,
+            true,
+            None
+        ),
         Some("web/charts.js".to_owned())
     );
 }
@@ -479,7 +598,11 @@ fn source_file_link_in_heading_does_not_license_sibling_heading() {
             "# Charts\n\nSee [charts](../web/charts.js).\n\n# Authentication\n\nSends `token` for auth.\n",
         ),
     ]);
-    assert!(!has(&r, &node(&r, "Authentication", ""), &node(&r, "token()", "charts.js")));
+    assert!(!has(
+        &r,
+        &node(&r, "Authentication", ""),
+        &node(&r, "token()", "charts.js")
+    ));
 }
 
 #[test]
@@ -488,7 +611,11 @@ fn missing_source_link_does_not_reference_other_files() {
         ("web/charts.js", CHARTS_TOKEN),
         ("docs/guide.md", "# Guide\n\nSee [charts](web/charts.js).\n"),
     ]);
-    assert!(!has(&r, &node(&r, "guide.md", ""), &node(&r, "charts.js", "charts.js")));
+    assert!(!has(
+        &r,
+        &node(&r, "guide.md", ""),
+        &node(&r, "charts.js", "charts.js")
+    ));
 }
 
 #[test]
@@ -501,8 +628,16 @@ fn reference_style_use_licenses_its_own_section() {
             "# Charts\n\nSee [charts][source]. Uses `token`.\n\n# Authentication\n\n[source]: ../web/charts.js\n",
         ),
     ]);
-    assert!(has(&r, &node(&r, "Charts", ""), &node(&r, "token()", "charts.js")));
-    assert!(has(&r, &node(&r, "guide.md", ""), &node(&r, "charts.js", "charts.js")));
+    assert!(has(
+        &r,
+        &node(&r, "Charts", ""),
+        &node(&r, "token()", "charts.js")
+    ));
+    assert!(has(
+        &r,
+        &node(&r, "guide.md", ""),
+        &node(&r, "charts.js", "charts.js")
+    ));
 }
 
 #[test]
@@ -514,7 +649,11 @@ fn reference_definition_section_does_not_license_bare_mention() {
             "# Charts\n\nUses `token`.\n\n# Authentication\n\nSends `token` for auth.\n\n[source]: ../web/charts.js\n",
         ),
     ]);
-    assert!(!has(&r, &node(&r, "Authentication", ""), &node(&r, "token()", "charts.js")));
+    assert!(!has(
+        &r,
+        &node(&r, "Authentication", ""),
+        &node(&r, "token()", "charts.js")
+    ));
 }
 
 #[test]

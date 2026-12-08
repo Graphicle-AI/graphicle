@@ -40,8 +40,7 @@ static REF: LazyLock<FancyRegex> = LazyLock::new(|| {
 /// `_MD_REF_LINK_RE`: a reference-style link use, `[text][label]` or
 /// `[label][]`. The label resolves to a separate definition, so the use, not
 /// the definition, carries the citation evidence for its section (#4804).
-static REF_LINK: LazyLock<FancyRegex> =
-    LazyLock::new(|| fancy(r"(?<!\!)\[([^\]]*)\]\[([^\]]*)\]"));
+static REF_LINK: LazyLock<FancyRegex> = LazyLock::new(|| fancy(r"(?<!\!)\[([^\]]*)\]\[([^\]]*)\]"));
 /// `_MD_FILE_SPAN_RE`: a code span naming a file path (`graphify/build.py`).
 static FILE_SPAN: LazyLock<Regex> =
     LazyLock::new(|| regex_compat::compile(r"^([A-Za-z0-9_./\-]+\.([A-Za-z0-9]+))$"));
@@ -771,11 +770,13 @@ impl Extraction {
 /// `_is_code_file_link`: `raw` resolves to a source file, not a document or
 /// an asset.
 fn is_code_file_link(raw: &str, dir: &Path) -> crate::Result<bool> {
-    Ok(resolve_link(raw, dir, false, true)?.is_some_and(|resolved| {
-        let file = fsutil::path_string(&resolved);
-        let parts = path_syntax::posix_parts(&file);
-        is_code_suffix(&path_syntax::suffix(path_syntax::posix_name(&parts)).to_lowercase())
-    }))
+    Ok(
+        resolve_link(raw, dir, false, true)?.is_some_and(|resolved| {
+            let file = fsutil::path_string(&resolved);
+            let parts = path_syntax::posix_parts(&file);
+            is_code_suffix(&path_syntax::suffix(path_syntax::posix_name(&parts)).to_lowercase())
+        }),
+    )
 }
 /// The pre-scan of reference definitions, label to destination; a later
 /// definition of a label replaces an earlier one, as upstream's dict does.
@@ -859,7 +860,15 @@ pub fn extract_markdown(path: &Path) -> crate::Result<Value> {
         if offset < body_start {
             // Inside the frontmatter a leading `#` is a YAML comment; links
             // there are still real references, owned by the page.
-            out.scan_links(&file_id, dir, text, line, &file_id, &ref_defs, &mut pending_anchors)?;
+            out.scan_links(
+                &file_id,
+                dir,
+                text,
+                line,
+                &file_id,
+                &ref_defs,
+                &mut pending_anchors,
+            )?;
             out.ref_definition(&file_id, dir, text, line)?;
             continue;
         }
@@ -885,14 +894,30 @@ pub fn extract_markdown(path: &Path) -> crate::Result<Value> {
             headings.push((level, id.clone()));
             // Links in the heading itself belong to this heading (Graphify
             // 0.9.115, #4804).
-            out.scan_links(&file_id, dir, title, line, &id, &ref_defs, &mut pending_anchors)?;
+            out.scan_links(
+                &file_id,
+                dir,
+                title,
+                line,
+                &id,
+                &ref_defs,
+                &mut pending_anchors,
+            )?;
             out.add_mentions(&id, title, line)?;
         } else {
             let owner = headings
                 .last()
                 .map(|(_, id)| id.clone())
                 .unwrap_or_else(|| file_id.clone());
-            out.scan_links(&file_id, dir, text, line, &owner, &ref_defs, &mut pending_anchors)?;
+            out.scan_links(
+                &file_id,
+                dir,
+                text,
+                line,
+                &owner,
+                &ref_defs,
+                &mut pending_anchors,
+            )?;
             out.ref_definition(&file_id, dir, text, line)?;
             out.add_mentions(&owner, text, line)?;
         }

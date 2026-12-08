@@ -238,7 +238,10 @@ fn nested_receiver_uses_package_and_explicit_import() {
         );
         let found = targets(&result, ".run()");
         assert_eq!(found.len(), 1, "{receiver}: {found:?}");
-        assert!(ids(&found)[0].starts_with("alpha_"), "{receiver}: {found:?}");
+        assert!(
+            ids(&found)[0].starts_with("alpha_"),
+            "{receiver}: {found:?}"
+        );
     }
 }
 
@@ -264,7 +267,10 @@ fn top_level_package_receivers_do_not_lose_qualification() {
         );
         let found = targets(&result, ".run()");
         assert_eq!(found.len(), 1, "{receiver}: {found:?}");
-        assert!(ids(&found)[0].starts_with("alpha_"), "{receiver}: {found:?}");
+        assert!(
+            ids(&found)[0].starts_with("alpha_"),
+            "{receiver}: {found:?}"
+        );
     }
 }
 
@@ -523,8 +529,14 @@ fn qualified_nested_type_binds_lexical_prefix() {
 fn inherited_field_type_uses_declaring_import() {
     for (field, expression) in [
         ("protected Builder builder;", "builder.setEnabled(true);"),
-        ("protected Builder builder;", "this.builder.setEnabled(true);"),
-        ("public static Builder BUILDER;", "Child.BUILDER.setEnabled(true);"),
+        (
+            "protected Builder builder;",
+            "this.builder.setEnabled(true);",
+        ),
+        (
+            "public static Builder BUILDER;",
+            "Child.BUILDER.setEnabled(true);",
+        ),
         (
             "public static Builder BUILDER;",
             "Child.BUILDER.size(1).setEnabled(true);",
@@ -565,9 +577,18 @@ fn inherited_field_type_ignores_subclass_type_shadow() {
     for (field, expression) in [
         ("protected Builder value;", "value.setEnabled(true);"),
         ("protected Builder value;", "this.value.setEnabled(true);"),
-        ("protected Builder value;", "value.size(1).setEnabled(true);"),
-        ("protected Builder value;", "this.value.size(1).setEnabled(true);"),
-        ("public static Builder VALUE;", "Child.VALUE.setEnabled(true);"),
+        (
+            "protected Builder value;",
+            "value.size(1).setEnabled(true);",
+        ),
+        (
+            "protected Builder value;",
+            "this.value.size(1).setEnabled(true);",
+        ),
+        (
+            "public static Builder VALUE;",
+            "Child.VALUE.setEnabled(true);",
+        ),
     ] {
         for same_file in [false, true] {
             let fx = Fixture::new();
@@ -580,7 +601,10 @@ fn inherited_field_type_ignores_subclass_type_shadow() {
             let files: Vec<(&str, &str)> = if same_file {
                 vec![("Types.java", joined.as_str())]
             } else {
-                vec![("Parent.java", parent.as_str()), ("Child.java", child.as_str())]
+                vec![
+                    ("Parent.java", parent.as_str()),
+                    ("Child.java", child.as_str()),
+                ]
             };
             for reverse in [false, true] {
                 let result = fx.extract(&files, reverse);
@@ -669,7 +693,8 @@ fn same_named_classes_need_explicit_import_to_disambiguate() {
         let found = edges(&result)
             .iter()
             .filter(|e| {
-                e["relation"] == "calls" && label(nodes.get(e["source"].as_str().unwrap())) == ".go()"
+                e["relation"] == "calls"
+                    && label(nodes.get(e["source"].as_str().unwrap())) == ".go()"
             })
             .map(|e| e["target"].as_str().unwrap().to_string())
             .collect::<BTreeSet<_>>();
@@ -768,7 +793,10 @@ fn same_named_nested_types_preserve_both_owners() {
                     })
                     .collect::<BTreeSet<_>>();
                 assert_eq!(
-                    member_edges.iter().map(|(s, _)| s.clone()).collect::<BTreeSet<_>>(),
+                    member_edges
+                        .iter()
+                        .map(|(s, _)| s.clone())
+                        .collect::<BTreeSet<_>>(),
                     set(&builders, "id"),
                     "{suffix}"
                 );
@@ -796,7 +824,11 @@ fn same_named_nested_types_preserve_both_owners() {
                         .collect::<BTreeSet<_>>();
                     assert_eq!(ownership.len(), 2, "{suffix}");
                     assert_eq!(
-                        ownership.iter().map(|(_, t)| t.clone()).collect::<BTreeSet<_>>().len(),
+                        ownership
+                            .iter()
+                            .map(|(_, t)| t.clone())
+                            .collect::<BTreeSet<_>>()
+                            .len(),
                         2,
                         "{suffix}"
                     );
@@ -981,11 +1013,16 @@ fn competing_type_preserves_explicit_receiver() {
                     assert_eq!(methods.len(), 1 + usize::from(added), "{name}");
                     let selected = methods
                         .iter()
-                        .filter(|n| file_name(n["source_file"].as_str().unwrap()) == format!("Left.{suffix}"))
+                        .filter(|n| {
+                            file_name(n["source_file"].as_str().unwrap())
+                                == format!("Left.{suffix}")
+                        })
                         .map(|n| n["id"].as_str().unwrap().to_string())
                         .collect::<Vec<_>>();
                     assert_eq!(selected.len(), 1, "{name}");
-                    let chosen = selected_id.get_or_insert_with(|| selected[0].clone()).clone();
+                    let chosen = selected_id
+                        .get_or_insert_with(|| selected[0].clone())
+                        .clone();
                     assert_eq!(selected, vec![chosen.clone()], "{name}");
                     let method_ids = methods
                         .iter()
@@ -1112,7 +1149,8 @@ fn csharp_qualified_type_respects_lexical_shadowing() {
         let found = edges(&result)
             .iter()
             .filter(|e| {
-                e["relation"] == "calls" && label(nodes.get(e["source"].as_str().unwrap())) == ".run()"
+                e["relation"] == "calls"
+                    && label(nodes.get(e["source"].as_str().unwrap())) == ".run()"
             })
             .map(|e| owners[e["target"].as_str().unwrap()]["metadata"].clone())
             .collect::<Vec<_>>();
@@ -1127,7 +1165,11 @@ fn kotlin_import_alias_only_binds_its_local_name() {
     for (import, receiver, expected) in [
         ("import external.Builder as OtherBuilder", "Builder", true),
         ("import local.Builder as LocalBuilder", "LocalBuilder", true),
-        ("import external.Builder as ExternalBuilder", "ExternalBuilder", false),
+        (
+            "import external.Builder as ExternalBuilder",
+            "ExternalBuilder",
+            false,
+        ),
     ] {
         let caller = format!(
             "package local\n{import}\nclass Caller {{ fun run() {{ {receiver}.setEnabled(true) }} }}\n"
@@ -1146,7 +1188,8 @@ fn kotlin_import_alias_only_binds_its_local_name() {
         let found = edges(&result)
             .iter()
             .filter(|e| {
-                e["relation"] == "calls" && label(nodes.get(e["source"].as_str().unwrap())) == ".run()"
+                e["relation"] == "calls"
+                    && label(nodes.get(e["source"].as_str().unwrap())) == ".run()"
             })
             .map(|e| {
                 nodes[e["target"].as_str().unwrap()]["source_file"]
@@ -1155,7 +1198,11 @@ fn kotlin_import_alias_only_binds_its_local_name() {
                     .to_string()
             })
             .collect::<Vec<_>>();
-        let want: Vec<String> = if expected { vec!["Left.kt".into()] } else { vec![] };
+        let want: Vec<String> = if expected {
+            vec!["Left.kt".into()]
+        } else {
+            vec![]
+        };
         assert_eq!(found, want, "{import}");
     }
 }
@@ -1265,7 +1312,10 @@ fn overloads_in_struct_record_and_beside_other_members() {
         .filter(|n| n["label"] == ".N()")
         .map(|n| n["id"].as_str().unwrap())
         .collect::<BTreeSet<_>>();
-    assert_eq!(n_ids, BTreeSet::from(["l_r_n", "l_r_n_46f8ab", "l_r_inner_n"]));
+    assert_eq!(
+        n_ids,
+        BTreeSet::from(["l_r_n", "l_r_n_46f8ab", "l_r_inner_n"])
+    );
 }
 
 // test_csharp_extension_keyword_types.py
@@ -1312,8 +1362,10 @@ fn system_type_receiver_binds_keyword_extension() {
         let host = keyword_host(&format!(
             "        public void Use({type_name} c) {{ c.IsWs(); }}\n"
         ));
-        let result =
-            Fixture::new().extract(&[("Ext.cs", KEYWORD_EXT), ("Host.cs", host.as_str())], false);
+        let result = Fixture::new().extract(
+            &[("Ext.cs", KEYWORD_EXT), ("Host.cs", host.as_str())],
+            false,
+        );
         assert_eq!(
             call_targets(&result, ".Use()"),
             BTreeSet::from(["CharExt.IsWs()".to_string()]),
@@ -1328,7 +1380,10 @@ fn system_alias_does_not_bind_a_keyword_extension() {
         "using System = Missing;\n{}",
         keyword_host("        public void Use(System.Char c) { c.IsWs(); }\n")
     );
-    let result = Fixture::new().extract(&[("Ext.cs", KEYWORD_EXT), ("Host.cs", host.as_str())], false);
+    let result = Fixture::new().extract(
+        &[("Ext.cs", KEYWORD_EXT), ("Host.cs", host.as_str())],
+        false,
+    );
     assert!(call_targets(&result, ".Use()").is_empty());
 }
 

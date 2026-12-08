@@ -22,6 +22,8 @@ use std::path::Path;
 use std::rc::Rc;
 type Index = BTreeMap<String, Vec<String>>;
 type Fields = BTreeMap<String, BTreeMap<String, String>>;
+/// A field's (type, declaring class) by (class, field).
+type FieldLookup<'a> = dyn Fn(&str, &str) -> Option<(String, String)> + 'a;
 fn key(s: &str, lang: &str) -> String {
     if lang == "java" {
         java_key(s)
@@ -253,7 +255,11 @@ fn inherited_field_at(
         if c.is_empty() || !seen.insert(c.clone()) {
             continue;
         }
-        if let Some(t) = fields.get(&c).and_then(|t| t.get(field)).filter(|t| !t.is_empty()) {
+        if let Some(t) = fields
+            .get(&c)
+            .and_then(|t| t.get(field))
+            .filter(|t| !t.is_empty())
+        {
             return Some((t.clone(), c));
         }
         q.extend(bases.get(&c).into_iter().flatten().cloned());
@@ -575,7 +581,9 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
             if !seen.insert(current) {
                 break;
             }
-            if let Some(hit) = nested.get(&(current, key(name, "swift"))).filter(|h| !h.is_empty())
+            if let Some(hit) = nested
+                .get(&(current, key(name, "swift")))
+                .filter(|h| !h.is_empty())
             {
                 return hit.iter().copied().collect();
             }
@@ -944,7 +952,14 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
             continue;
         }
         let swift_found = (lang == "swift" && direct.is_none() && !ty.is_empty()).then(|| {
-            scoped(&ty, caller, &swift_parents, &swift_nested, &snapshot, &swift_top)
+            scoped(
+                &ty,
+                caller,
+                &swift_parents,
+                &swift_nested,
+                &snapshot,
+                &swift_top,
+            )
         });
         if direct.is_none() {
             if ty.is_empty() {
@@ -2065,10 +2080,10 @@ struct JavaTables<'a> {
     returned: &'a dyn Fn(&str) -> Option<String>,
     type_named: &'a dyn Fn(&str, &str) -> Option<String>,
     /// A static field's declared type and the class declaring it.
-    static_field: &'a dyn Fn(&str, &str) -> Option<(String, String)>,
+    static_field: &'a FieldLookup<'a>,
     /// An instance field's declared type and the class declaring it, from
     /// the caller's class up its supertypes (Graphify 0.9.110, #5185).
-    field_type: &'a dyn Fn(&str, &str) -> Option<(String, String)>,
+    field_type: &'a FieldLookup<'a>,
 }
 impl JavaTables<'_> {
     /// `_chain_type`: `["type", T]`, `["this"]`, `["super"]` or
@@ -2439,7 +2454,9 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             if !members.is_empty() {
                 return nested_type(&members, rest);
             }
-            path = path.rsplit_once('.').map_or(String::new(), |(head, _)| head.to_string());
+            path = path
+                .rsplit_once('.')
+                .map_or(String::new(), |(head, _)| head.to_string());
         }
         let imports: Vec<String> = context["imports"]
             .as_array()
@@ -2479,7 +2496,14 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
         if dot || !imports.is_empty() {
             return None;
         }
-        unique(&type_defs.get(&name).into_iter().flatten().cloned().collect())
+        unique(
+            &type_defs
+                .get(&name)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
+        )
     };
     let returned = |method: &str| {
         node_by_id
@@ -3861,7 +3885,7 @@ pub fn jvm_references<P: PerFile>(
     }
     edges.extend(added);
 }
-pub fn kotlin_imports<P: PerFile>(per: &[P], nodes: &[Value], edges: &mut [Value]) {
+pub fn kotlin_imports<P: PerFile>(per: &[P], nodes: &[&Value], edges: &mut [Value]) {
     let mut symbols: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     for r in per {
         let pkg = r
@@ -3887,7 +3911,7 @@ pub fn kotlin_imports<P: PerFile>(per: &[P], nodes: &[Value], edges: &mut [Value
     }
     // A Kotlin declaration carries its package and nested type path
     // (Graphify 0.9.110, #5185), so `import p.Outer.Inner` names it.
-    for n in nodes {
+    for &n in nodes {
         let label = s(n, "label");
         let package = s(&n["metadata"], "namespace");
         if [".kt", ".kts"].iter().any(|suf| s(n, "source_file").ends_with(suf))
@@ -3899,7 +3923,10 @@ pub fn kotlin_imports<P: PerFile>(per: &[P], nodes: &[Value], edges: &mut [Value
             let key = n["metadata"]
                 .get("type_path")
                 .and_then(Value::as_str)
-                .map_or_else(|| label.trim_matches(['(', ')']).to_string(), str::to_string);
+                .map_or_else(
+                    || label.trim_matches(['(', ')']).to_string(),
+                    str::to_string,
+                );
             symbols
                 .entry((package.into(), key))
                 .or_default()

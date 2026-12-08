@@ -227,7 +227,8 @@ fn python_nested_classes_are_qualified_by_their_class() {
 fn python_opaque_bases_and_super_arguments() {
     let source = "class A(Base): pass\nclass B(mod.Base, metaclass=M): pass\nclass C(Generic[T]):\n    def m(self):\n        super().m()\n        super(C, self).m()\n";
     let result = run("python", "a.py", source);
-    assert!(node(&result, "A").get("metadata").is_none());
+    // Every type records its type path since Graphify 0.9.110 (#5185).
+    assert!(node(&result, "A")["metadata"]["python_opaque_bases"].is_null());
     assert_eq!(node(&result, "B")["metadata"]["python_opaque_bases"], true);
     // A parameterized base is a plain base since Graphify 0.9.113.
     assert!(node(&result, "C")["metadata"]["python_opaque_bases"].is_null());
@@ -253,7 +254,8 @@ fn unqualified_calls_bind_to_the_nearest_class() {
             .map(|e| e["target"].as_str().unwrap().to_string())
             .collect()
     };
-    assert_eq!(ids(".run()"), ["outer_inner_log"]);
+    // A nested type's id names its owners since Graphify 0.9.110 (#5185).
+    assert_eq!(ids(".run()"), ["outer_outer_inner_log"]);
     assert_eq!(ids(".go()"), ["outer_outer_log"]);
     assert!(calls.contains(&pair(".go()", ".log()")));
 }
@@ -446,10 +448,20 @@ fn csharp_partial_types_carry_their_type_path() {
         node(&result, "Inner")["metadata"]["type_path"],
         "Outer`1.Inner"
     );
-    // Two nested types share one id but not one path: neither keeps one.
-    let same = node(&result, "Same");
-    assert_eq!(same["metadata"]["is_partial"], true);
-    assert!(same["metadata"].get("type_path").is_none());
+    // Two nested types of one name get separate ids, each with its own
+    // path, since Graphify 0.9.110 (#5185).
+    let same = array(&result, "nodes")
+        .iter()
+        .filter(|n| n["label"] == "Same")
+        .collect::<Vec<_>>();
+    assert_eq!(same.len(), 2);
+    assert!(same.iter().all(|n| n["metadata"]["is_partial"] == true));
+    assert_eq!(
+        same.iter()
+            .map(|n| n["metadata"]["type_path"].as_str().unwrap())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["A.Same", "B.Same"])
+    );
 }
 
 #[test]

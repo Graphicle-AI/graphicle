@@ -203,7 +203,11 @@ fn root_string(scan_root: Option<&std::path::Path>) -> Option<String> {
 /// The corpus files a joined path names when the citing document is absolute
 /// and the corpus relative: a unique corpus path the joined path ends with,
 /// inside the document's own directory tree.
-fn mixed_form_suffix(joined: &str, doc_file: &str, source_files: &HashSet<String>) -> Option<String> {
+fn mixed_form_suffix(
+    joined: &str,
+    doc_file: &str,
+    source_files: &HashSet<String>,
+) -> Option<String> {
     let doc = posix(doc_file);
     let mut matches = source_files.iter().filter(|sf| {
         joined == sf.as_str()
@@ -372,10 +376,18 @@ fn add_mention<R: Rec, E: Rec>(
     }
     cited.entry(caller).or_default().insert(target);
 }
-fn reference<R: Rec, E: Rec>(call: &R, caller: &str, target: &str, confidence: &str, score: f64) -> E {
-    edge_record(json!({"source":caller,"target":target,"relation":"references",
+fn reference<R: Rec, E: Rec>(
+    call: &R,
+    caller: &str,
+    target: &str,
+    confidence: &str,
+    score: f64,
+) -> E {
+    edge_record(
+        json!({"source":caller,"target":target,"relation":"references",
         "context":call.rec_get("context").unwrap_or(&json!("")),"confidence":confidence,"confidence_score":score,
-        "source_file":call.rec_get("source_file").unwrap_or(&json!("")),"source_location":call.rec_get("source_location"),"weight":1.0}))
+        "source_file":call.rec_get("source_file").unwrap_or(&json!("")),"source_location":call.rec_get("source_location"),"weight":1.0}),
+    )
 }
 /// [`resolve_markdown_mentions`] over the per-file results and the edges in
 /// either form.
@@ -564,7 +576,7 @@ pub fn resolve_markdown_mentions_any<P: PerFile, E: Rec>(
             continue;
         }
         let strict = truthy(at(*call, "file_link")) && !truthy(at(*call, "wikilink"));
-        if let Some(file) = match_file(*call, strict) {
+        if let Some(file) = match_file(call, strict) {
             cited_files.entry(caller).or_default().insert(file);
         }
     }
@@ -577,7 +589,7 @@ pub fn resolve_markdown_mentions_any<P: PerFile, E: Rec>(
         if caller.is_empty() || !nodes_by_id.contains_key(&caller) || !truthy(at(*call, "path")) {
             continue;
         }
-        let Some(target) = match_file(*call, !truthy(at(*call, "wikilink")))
+        let Some(target) = match_file(call, !truthy(at(*call, "wikilink")))
             .and_then(|file| code_file_nodes.get(&file).cloned())
         else {
             continue;
@@ -700,15 +712,20 @@ pub fn resolve_markdown_mentions_any<P: PerFile, E: Rec>(
             continue;
         }
         let chain = section_chain(&rtext(call, "caller_nid"));
-        let file_cited = chain
-            .iter()
-            .any(|c| cited_files.get(c).is_some_and(|files| files.contains(&target_file)));
+        let file_cited = chain.iter().any(|c| {
+            cited_files
+                .get(c)
+                .is_some_and(|files| files.contains(&target_file))
+        });
         let symbol_cited = || {
-            chain.iter().flat_map(|c| cited.get(c).into_iter().flatten()).any(|t| {
-                nodes_by_id
-                    .get(t)
-                    .is_some_and(|n| posix(n["source_file"].as_str().unwrap_or("")) == target_file)
-            })
+            chain
+                .iter()
+                .flat_map(|c| cited.get(c).into_iter().flatten())
+                .any(|t| {
+                    nodes_by_id.get(t).is_some_and(|n| {
+                        posix(n["source_file"].as_str().unwrap_or("")) == target_file
+                    })
+                })
         };
         if file_cited || symbol_cited() {
             add_mention(

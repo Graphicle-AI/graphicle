@@ -151,21 +151,19 @@ fn csharp_base_list_keeps_a_self_type_argument_and_using_metadata_order() {
 
 #[test]
 fn swift_member_calls_resolve_by_name_and_escaped_cases_keep_backticks() {
-    // Upstream records a Swift call's receiver on the raw call only; unlike
-    // other languages, a capitalized receiver does not defer the call.
     let swift = extract(&[(
         "a.swift",
         "import Foundation\n\nextension NotificationCenter {\n    func postNotification(named name: String) {}\n}\n\nfinal class Notifier {\n    func didResume() {\n        NotificationCenter.default.postNotification(named: \"x\")\n    }\n}\n\nenum ConfigurationType {\n    case `default`, ephemeral\n}\n",
     )]);
+    // A Swift member call off a receiver other than `self` defers to the
+    // receiver-typed resolver since Graphify 0.9.110 (#5185); the static
+    // `NotificationCenter.default` has no declared type here, so the call
+    // binds nothing instead of binding by bare name.
     assert_eq!(
         links(&swift)[0],
-        link(
-            "a_notifier_didresume",
-            "a_notificationcenter_postnotification",
-            "calls",
-            Some("call")
-        )
+        link("a", "foundation", "imports", Some("import"))
     );
+    assert!(!links(&swift).iter().any(|l| l.2 == "calls"));
     assert_eq!(label(&swift, "a_configurationtype_default"), "`default`");
     let kotlin = extract(&[(
         "a.kt",

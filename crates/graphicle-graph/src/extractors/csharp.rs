@@ -416,8 +416,10 @@ impl CsharpNameResolver {
         let mut bases: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for edge in edges {
             if *edge_at(edge, "relation") == "inherits"
-                && let (Some(holder), Some(base)) =
-                    (edge_at(edge, "source").as_str(), edge_at(edge, "target").as_str())
+                && let (Some(holder), Some(base)) = (
+                    edge_at(edge, "source").as_str(),
+                    edge_at(edge, "target").as_str(),
+                )
                 && out
                     .node_by_id
                     .get(holder)
@@ -496,7 +498,13 @@ impl CsharpNameResolver {
                 hits.insert(declared.clone());
                 continue;
             }
-            frontier.extend(self.base_types_by_holder.get(&id).into_iter().flatten().cloned());
+            frontier.extend(
+                self.base_types_by_holder
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
         }
         (hits.len() == 1).then(|| hits.into_iter().next().unwrap())
     }
