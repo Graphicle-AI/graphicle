@@ -217,11 +217,14 @@ fn context_where(g: &Graph, keep: impl Fn(&str) -> bool) -> (Vec<Value>, Vec<Val
         // A `references` edge with context `return_type` comes too
         // (Graphify 0.9.96, #4726): it types a method result for member
         // calls in re-extracted files.
-        let return_type = relation == Some("references")
-            && e.attributes.get("context").and_then(Value::as_str) == Some("return_type");
+        // Go `embeds` edges and `type_constraint` references complete an
+        // unchanged interface's method set (Graphify 0.9.128, c4aa7646).
+        let context = e.attributes.get("context").and_then(Value::as_str);
+        let return_type =
+            relation == Some("references") && matches!(context, Some("return_type" | "type_constraint"));
         if !(return_type
             || relation.is_some_and(|r| {
-                ["contains", "method", "inherits", "imports", "imports_from"].contains(&r)
+                ["contains", "method", "inherits", "imports", "imports_from", "embeds"].contains(&r)
             }))
             || !ast_tier(&e.attributes)
             || !live(e.attributes.get("source_file").unwrap_or(&Value::Null))
@@ -253,8 +256,8 @@ fn context_where(g: &Graph, keep: impl Fn(&str) -> bool) -> (Vec<Value>, Vec<Val
         {
             c["source_location"] = location.clone();
         }
-        if return_type {
-            c["context"] = json!("return_type");
+        if let Some(context) = context.filter(|_| return_type) {
+            c["context"] = json!(context);
         }
         if let Some(m) = e.attributes.get("metadata").and_then(Value::as_object)
             && let Some(sup) = m.get("ruby_superclass_ref").filter(|v| v.is_string())

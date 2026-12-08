@@ -302,9 +302,13 @@ fn context(
         // A `references` edge with context `return_type` comes too
         // (Graphify 0.9.96, #4726): it types a method result for member
         // calls in re-extracted files.
-        let return_type = e["relation"] == "references" && e["context"] == "return_type";
+        // Go `embeds` edges and `type_constraint` references complete an
+        // unchanged interface's method set, which interface dispatch matches
+        // against (Graphify 0.9.128, c4aa7646).
+        let return_type = e["relation"] == "references"
+            && matches!(e["context"].as_str(), Some("return_type" | "type_constraint"));
         if !(return_type
-            || ["contains", "method", "inherits", "imports", "imports_from"]
+            || ["contains", "method", "inherits", "imports", "imports_from", "embeds"]
                 .contains(&e["relation"].as_str().unwrap_or("")))
             || !build::is_ast_tier(e)
             || !e["source_file"]
@@ -330,7 +334,7 @@ fn context(
             c["source_location"] = e["source_location"].clone();
         }
         if return_type {
-            c["context"] = json!("return_type");
+            c["context"] = e["context"].clone();
         }
         if e["metadata"]["ruby_superclass_ref"].is_string() {
             c["metadata"] = json!({"ruby_superclass_ref":e["metadata"]["ruby_superclass_ref"]});
