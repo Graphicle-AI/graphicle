@@ -240,7 +240,10 @@ fn context_where(g: &Graph, keep: impl Fn(&str) -> bool) -> (Vec<Value>, Vec<Val
         // An include's line maps it to its byte position in the C++
         // type lookup (Graphify 0.9.106, 6edd017f).
         if relation == Some("imports")
-            && let Some(location) = e.attributes.get("source_location").filter(|v| v.is_string())
+            && let Some(location) = e
+                .attributes
+                .get("source_location")
+                .filter(|v| v.is_string())
         {
             c["source_location"] = location.clone();
         }
