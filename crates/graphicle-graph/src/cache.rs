@@ -8,7 +8,7 @@ use crate::{Result, paths, python_compat, python_json};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -1442,18 +1442,55 @@ impl ExtractionCache {
     ) -> Result<usize> {
         let matcher = SourceMatcher::new(&options.root)?;
         let mut groups = Map::<String, Value>::new();
-        for (bucket, items) in [("nodes", nodes), ("edges", edges), ("hyperedges", hyper)] {
-            for item in items {
-                let Some(src) = item
-                    .get("source_file")
-                    .filter(|s| truth(s))
-                    .and_then(Value::as_str)
+        let source_of = |item: &Value| {
+            item.get("source_file")
+                .filter(|s| truth(s))
+                .and_then(Value::as_str)
+                .map(|s| s.to_string())
+        };
+        // An edge without a source file is kept with the one file both its
+        // endpoints belong to; conflicting node provenance is ambiguous
+        // (Graphify 0.9.124, 5c8bfeeb).
+        let mut owner_by_id: BTreeMap<String, Option<String>> = BTreeMap::new();
+        if edges.iter().any(|e| source_of(e).is_none()) {
+            for n in nodes {
+                let Some(id) = n.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
                 else {
                     continue;
                 };
+                let owner = source_of(n).map(|s| matcher.normalized(&s));
+                match owner_by_id.get(id) {
+                    None => {
+                        owner_by_id.insert(id.to_string(), owner);
+                    }
+                    Some(previous) if *previous != owner => {
+                        owner_by_id.insert(id.to_string(), None);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        for (bucket, items) in [("nodes", nodes), ("edges", edges), ("hyperedges", hyper)] {
+            for item in items {
+                let src = match source_of(item) {
+                    Some(src) => src,
+                    None if bucket == "edges" => {
+                        let owner = |key: &str| {
+                            item.get(key)
+                                .and_then(Value::as_str)
+                                .and_then(|id| owner_by_id.get(id).cloned().flatten())
+                        };
+                        match (owner("source"), owner("target")) {
+                            (Some(left), Some(right)) if left == right => left,
+                            _ => continue,
+                        }
+                    }
+                    None => continue,
+                };
+                let src = src.as_str();
                 let norm = matcher.normalized(src);
                 let mut item = item.clone();
-                if norm != src {
+                if norm != src || item.get("source_file").and_then(Value::as_str) != Some(src) {
                     item["source_file"] = json!(norm);
                 }
                 groups.entry(norm).or_insert_with(empty_group)[bucket]
