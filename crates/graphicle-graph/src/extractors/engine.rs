@@ -31,6 +31,20 @@ pub struct TsCallableScopes<'t> {
     /// binding, as (caller, imported local name, line) (Graphify 0.9.124,
     /// #5614).
     pub import_alias_calls: Vec<(String, String, i64)>,
+    /// Calls through a scoped `const alias = localFn` binding of a
+    /// module-level function, as (caller, function name, line) (Graphify
+    /// 0.9.125, 3532f01e).
+    pub local_alias_calls: Vec<(String, String, i64)>,
+}
+/// `_ts_module_function_name` (Graphify 0.9.125, 3532f01e): exactly one
+/// module-level function declaration bears `name`.
+fn ts_module_function_name(root: Node<'_>, name: &str, source: &[u8]) -> bool {
+    named(root)
+        .into_iter()
+        .filter(|c| matches!(c.kind_name(), "function_declaration" | "generator_function_declaration"))
+        .filter(|c| c.child_by_field_name("name").is_some_and(|n| read_text(n, source) == name))
+        .count()
+        == 1
 }
 /// `_ts_import_alias_initializer` (Graphify 0.9.124, #5614): the
 /// initializer of the one direct `const name = identifier` declaration of
@@ -446,6 +460,51 @@ impl<'a, 't> Engine<'a, 't> {
             return None;
         }
         Some(imported)
+    }
+    /// `ts_local_alias_at` (Graphify 0.9.125, 3532f01e): the module-level
+    /// function a call of `name` reaches through the scoped `const name =
+    /// localFn` of `binding`, when the alias is declared before the call,
+    /// `localFn` binds in the module scope itself (not a shadow in a nested
+    /// block, nor an import), exactly one module-level function declaration
+    /// bears it, and neither name is ever rebound.
+    pub fn ts_local_alias_at(
+        &mut self,
+        binding: Node<'t>,
+        name: &str,
+        call: Node<'t>,
+    ) -> Option<String> {
+        let initializer = ts_import_alias_initializer(binding, name, self.source)?;
+        if initializer.end_byte() > call.start_byte() {
+            return None;
+        }
+        let target = read_text(initializer, self.source);
+        let scope = self
+            .ts_property_receiver_bindings
+            .binding_scope(initializer, &target, self.source)?;
+        let mut root = call;
+        while let Some(p) = root.parent() {
+            root = p;
+        }
+        if (scope.start_byte(), scope.end_byte()) != (root.start_byte(), root.end_byte())
+            || !ts_module_function_name(root, &target, self.source)
+        {
+            return None;
+        }
+        if self.ts_rebound_aliases.is_none() {
+            self.ts_rebound_aliases = Some(ts_rebound_aliases(
+                root,
+                self.source,
+                &mut self.ts_property_receiver_bindings,
+            ));
+        }
+        let rebound = self.ts_rebound_aliases.as_ref()?;
+        if rebound.contains(&(Some(binding.id()), name.to_string()))
+            || rebound.contains(&(Some(scope.id()), target.clone()))
+            || rebound.contains(&(None, target.clone()))
+        {
+            return None;
+        }
+        Some(target)
     }
     pub fn is(&self, lang: &str) -> bool {
         // `ts_module == format!("tree_sitter_{lang}")` without allocating:
@@ -2654,6 +2713,7 @@ pub fn extract_generic_with(
                 result.get("_ts_owned_callable_bodies"),
                 result.get("_ts_local_call_offsets"),
                 result.get("_ts_import_alias_calls"),
+                result.get("_ts_local_alias_calls"),
             )
             .as_ref(),
         )

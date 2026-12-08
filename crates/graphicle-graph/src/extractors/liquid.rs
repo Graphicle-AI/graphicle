@@ -86,7 +86,13 @@ static BLOCK_TYPE: LazyLock<Regex> =
 /// against [`FILTERS`] (upstream's `(?![\w])` after the name alternation).
 static FILTER: LazyLock<Regex> =
     LazyLock::new(|| compile(r#"(?:'([^'"\n]+)'|"([^'"\n]+)")\s*\|\s*(\w+)"#));
-const FILTERS: [&str; 5] = ["asset_url", "asset_img_url", "inline_asset_content", "t", "translate"];
+const FILTERS: [&str; 5] = [
+    "asset_url",
+    "asset_img_url",
+    "inline_asset_content",
+    "t",
+    "translate",
+];
 const ASSET_FILTERS: [&str; 3] = ["asset_url", "asset_img_url", "inline_asset_content"];
 static JSON_COMMENT: LazyLock<Regex> =
     LazyLock::new(|| compile(r#"(?s)"(?:[^"\\\n]|\\.)*"|//[^\n]*|/\*.*?\*/"#));
@@ -119,10 +125,8 @@ static CE_DEFINE: LazyLock<Regex> = LazyLock::new(|| {
         r#"customElements\s*\.\s*define\s*\(\s*(?:'([a-z][\w.]*(?:-[\w.]*)+)'|"([a-z][\w.]*(?:-[\w.]*)+)")"#,
     )
 });
-static JAVASCRIPT_OPEN: LazyLock<Regex> =
-    LazyLock::new(|| compile(r"\{%-?\s*javascript\s*-?%\}"));
-static STYLESHEET_OPEN: LazyLock<Regex> =
-    LazyLock::new(|| compile(r"\{%-?\s*stylesheet\s*-?%\}"));
+static JAVASCRIPT_OPEN: LazyLock<Regex> = LazyLock::new(|| compile(r"\{%-?\s*javascript\s*-?%\}"));
+static STYLESHEET_OPEN: LazyLock<Regex> = LazyLock::new(|| compile(r"\{%-?\s*stylesheet\s*-?%\}"));
 /// `class="…"` / `class='…'`; the look-behind `(?<![\w-])` (no
 /// `data-class`) is checked by hand.
 static CLASS_ATTR: LazyLock<Regex> =
@@ -130,9 +134,7 @@ static CLASS_ATTR: LazyLock<Regex> =
 static CLASS_NAME: LazyLock<Regex> = LazyLock::new(|| compile(r"^[A-Za-z_-][\w:/.%-]*$"));
 static END_TAG: LazyLock<Regex> = LazyLock::new(|| compile(r"\{%-?\s*(\w+)"));
 static JS_NOISE: LazyLock<Regex> = LazyLock::new(|| {
-    compile(
-        r#"(?s)//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`"#,
-    )
+    compile(r#"(?s)//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`"#)
 });
 
 fn path_str(path: &Path) -> String {
@@ -152,11 +154,18 @@ fn stem_of(path: &Path) -> String {
         .unwrap_or_default()
 }
 fn count_nl(text: &str, start: usize, end: usize) -> usize {
-    text.as_bytes()[start.min(end)..end].iter().filter(|&&b| b == b'\n').count()
+    text.as_bytes()[start.min(end)..end]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
 }
 /// Python's `text[a:b]`: empty when `a >= b`.
 fn py_slice(text: &str, a: usize, b: usize) -> &str {
-    if a >= b { "" } else { &text[a..b.min(text.len())] }
+    if a >= b {
+        ""
+    } else {
+        &text[a..b.min(text.len())]
+    }
 }
 /// The next character boundary after `at`.
 fn next_char(text: &str, at: usize) -> usize {
@@ -210,7 +219,11 @@ pub fn strip_json_comments(text: &str) -> String {
     JSON_COMMENT
         .replace_all(text, |c: &regex::Captures<'_>| {
             let m = &c[0];
-            if m.starts_with('"') { m.to_string() } else { blank(m) }
+            if m.starts_with('"') {
+                m.to_string()
+            } else {
+                blank(m)
+            }
         })
         .into_owned()
 }
@@ -293,8 +306,7 @@ fn cached<T>(
 /// Setting ids with the line of their `"id"`, in upstream's order (as the
 /// scan of the file found them, then any it did not find).
 pub type SettingIds = Vec<(String, usize)>;
-static SETTINGS_CACHE: LazyLock<Mutex<Stamped<SettingIds>>> =
-    LazyLock::new(Mutex::default);
+static SETTINGS_CACHE: LazyLock<Mutex<Stamped<SettingIds>>> = LazyLock::new(Mutex::default);
 static LOCALE_CACHE: LazyLock<Mutex<Stamped<Value>>> = LazyLock::new(Mutex::default);
 static METAFIELD_CACHE: LazyLock<Mutex<Stamped<Metafields>>> = LazyLock::new(Mutex::default);
 
@@ -325,7 +337,10 @@ pub fn settings_schema(root: &Path) -> Option<Arc<SettingIds>> {
         let mut listed = HashSet::new();
         for m in ID_PROP.captures_iter(&text) {
             if found.contains(&m[1]) && listed.insert(m[1].to_string()) {
-                ids.push((m[1].to_string(), count_nl(&text, 0, m.get(0).unwrap().start()) + 1));
+                ids.push((
+                    m[1].to_string(),
+                    count_nl(&text, 0, m.get(0).unwrap().start()) + 1,
+                ));
             }
         }
         for sid in found {
@@ -398,7 +413,12 @@ fn metafield_defs(root: &Path) -> Option<Arc<Metafields>> {
         let text = strip_json_comments(&read_text(&path).unwrap_or_default());
         let lines: Vec<(String, usize)> = KEY_PROP
             .captures_iter(&text)
-            .map(|m| (m[1].to_string(), count_nl(&text, 0, m.get(0).unwrap().start()) + 1))
+            .map(|m| {
+                (
+                    m[1].to_string(),
+                    count_nl(&text, 0, m.get(0).unwrap().start()) + 1,
+                )
+            })
             .collect();
         let mut defs = Metafields::new();
         let mut index = 0;
@@ -508,7 +528,8 @@ fn schema_setting_ids(
                         if !map.contains_key("type") {
                             continue;
                         }
-                        let key_at = |i: usize, k: &str| matches!(path.get(i), Some(Step::Key(x)) if x == k);
+                        let key_at =
+                            |i: usize, k: &str| matches!(path.get(i), Some(Step::Key(x)) if x == k);
                         if path.len() == 2 && key_at(0, "settings") {
                             w.own.entry(value.to_string()).or_insert(at);
                         } else if path.len() == 4
@@ -625,7 +646,11 @@ fn theme_index(root: &Path) -> Arc<ThemeIndex> {
     for area in INDEXED_AREAS {
         let folder = root.join(area);
         if inputs::is_dir(&folder) && inside(root, &folder) {
-            files.extend(glob_suffix(&folder, ".liquid").into_iter().take(MAX_INDEXED_FILES));
+            files.extend(
+                glob_suffix(&folder, ".liquid")
+                    .into_iter()
+                    .take(MAX_INDEXED_FILES),
+            );
         }
     }
     let sig = signature(&files);
@@ -791,7 +816,14 @@ impl Collector {
         }
     }
 
-    fn edge(&self, target: &str, relation: &str, confidence: &str, score: f64, line: usize) -> Value {
+    fn edge(
+        &self,
+        target: &str,
+        relation: &str,
+        confidence: &str,
+        score: f64,
+        line: usize,
+    ) -> Value {
         json!({
             "source": self.file_id, "target": target, "relation": relation,
             "confidence": confidence, "confidence_score": score,
@@ -848,7 +880,12 @@ impl Collector {
     /// Selectors of a `{% stylesheet %}` body; `first_line` is where the body
     /// starts.
     fn stylesheet(&mut self, body: &str, first_line: usize) {
-        let found = selector_nodes_edges(&self.path, &self.file_id, &css_selectors(body), first_line - 1);
+        let found = selector_nodes_edges(
+            &self.path,
+            &self.file_id,
+            &css_selectors(body),
+            first_line - 1,
+        );
         self.add_selectors(found);
     }
 
@@ -901,7 +938,14 @@ impl Collector {
             .get_or_insert_with(|| custom_element_defines(&self.root))
             .clone();
         let Some((js_path, js_line)) = defines.get(name) else {
-            self.unresolved("references", "custom_element", name, &format!("<{name}>"), line, None);
+            self.unresolved(
+                "references",
+                "custom_element",
+                name,
+                &format!("<{name}>"),
+                line,
+                None,
+            );
             return;
         };
         let node_id = make_id(["liquid_ce", path_str(&self.root).as_str(), name]);
@@ -999,7 +1043,14 @@ impl Collector {
     /// `file_edge`: edge to an existing file inside the theme, else an
     /// unresolved reference. Non-Liquid targets get a declared file node so
     /// the edge never dangles.
-    pub(crate) fn file_edge(&mut self, relation: &str, kind: &str, name: &str, target: &Path, line: usize) {
+    pub(crate) fn file_edge(
+        &mut self,
+        relation: &str,
+        kind: &str,
+        name: &str,
+        target: &Path,
+        line: usize,
+    ) {
         let state = match self.probe.get(target) {
             Some(state) => *state,
             None => {
@@ -1046,11 +1097,21 @@ impl Collector {
     /// otherwise; no definition leaves an unresolved node with a `warning`.
     fn metafield_edge(&mut self, var: &str, ns: &str, key: &str, line: usize) {
         let root = self.root.clone();
-        let defs = self.metafields.get_or_insert_with(|| metafield_defs(&root)).clone();
+        let defs = self
+            .metafields
+            .get_or_insert_with(|| metafield_defs(&root))
+            .clone();
         let label = format!("metafields.{ns}.{key}");
         let name = format!("{ns}.{key}");
         let Some(defs) = defs else {
-            self.unresolved("references", "metafield", &name, &label, line, Some("no .shopify/metafields.json"));
+            self.unresolved(
+                "references",
+                "metafield",
+                &name,
+                &label,
+                line,
+                Some("no .shopify/metafields.json"),
+            );
             return;
         };
         let exact = METAFIELD_OWNERS
@@ -1117,7 +1178,15 @@ impl Collector {
     }
 
     /// AMBIGUOUS edge to a declared `unresolved` node for a missing target.
-    fn unresolved(&mut self, relation: &str, kind: &str, name: &str, label: &str, line: usize, warning: Option<&str>) {
+    fn unresolved(
+        &mut self,
+        relation: &str,
+        kind: &str,
+        name: &str,
+        label: &str,
+        line: usize,
+        warning: Option<&str>,
+    ) {
         let target_id = make_id(["ref", "liquid", kind, name]);
         if !self.first(&target_id, relation, line) {
             return;
@@ -1176,7 +1245,14 @@ impl Collector {
             return;
         };
         if !has_key(&data, key) {
-            self.unresolved("references", "schema_t", key, &format!("t:{key}"), line, None);
+            self.unresolved(
+                "references",
+                "schema_t",
+                key,
+                &format!("t:{key}"),
+                line,
+                None,
+            );
             return;
         }
         let target_id = make_id(["liquid_t_schema", key]);
@@ -1229,7 +1305,10 @@ impl Collector {
     /// (or an unresolved one).
     fn setting_edge(&mut self, sid: &str, line: usize) {
         let root = self.root.clone();
-        let ids = self.settings.get_or_insert_with(|| settings_schema(&root)).clone();
+        let ids = self
+            .settings
+            .get_or_insert_with(|| settings_schema(&root))
+            .clone();
         let label = format!("settings.{sid}");
         let Some(at) = ids
             .as_ref()
@@ -1251,7 +1330,16 @@ impl Collector {
     /// Edge to the `<scope>.settings.<sid>` declared at line `at` of the
     /// `{% schema %}` of `file`.
     #[allow(clippy::too_many_arguments)]
-    fn schema_setting_edge(&mut self, scope: &str, file: &Path, parts: &[String], sid: &str, at: usize, line: usize, inferred: bool) {
+    fn schema_setting_edge(
+        &mut self,
+        scope: &str,
+        file: &Path,
+        parts: &[String],
+        sid: &str,
+        at: usize,
+        line: usize,
+        inferred: bool,
+    ) {
         let label = format!("{scope}.settings.{sid}");
         let file_str = path_str(file);
         let mut id_parts: Vec<&str> = vec!["liquid_schema_setting", file_str.as_str()];
@@ -1265,7 +1353,11 @@ impl Collector {
             "id": target_id, "label": label, "file_type": "concept",
             "source_file": file_str, "source_location": format!("L{at}"),
         }));
-        let (confidence, score) = if inferred { ("INFERRED", 0.55) } else { ("EXTRACTED", 1.0) };
+        let (confidence, score) = if inferred {
+            ("INFERRED", 0.55)
+        } else {
+            ("EXTRACTED", 1.0)
+        };
         let edge = self.edge(&target_id, "references", confidence, score, line);
         self.edges.push(edge);
     }
@@ -1317,8 +1409,9 @@ impl Collector {
                         .iter()
                         .enumerate()
                         .filter_map(|(i, d)| {
-                            d.get(&sid)
-                                .map(|at| (self.path.clone(), vec!["block".into(), i.to_string()], *at))
+                            d.get(&sid).map(|at| {
+                                (self.path.clone(), vec!["block".into(), i.to_string()], *at)
+                            })
                         })
                         .collect();
                     let inferred = hits.len() > 1;
@@ -1327,14 +1420,19 @@ impl Collector {
                 ("section", "blocks") => {
                     let hits: Vec<Hit> = parents
                         .iter()
-                        .filter_map(|s| s.own.get(&sid).map(|at| (s.path.clone(), vec!["section".into()], *at)))
+                        .filter_map(|s| {
+                            s.own
+                                .get(&sid)
+                                .map(|at| (s.path.clone(), vec!["section".into()], *at))
+                        })
                         .collect();
                     let inferred = parents.len() > 1 || hits.len() > 1;
                     (hits, inferred)
                 }
-                (_, "snippets") if index.is_some() => {
-                    (snippet_hits(index.as_ref().unwrap(), &callers, &scope, &sid), true)
-                }
+                (_, "snippets") if index.is_some() => (
+                    snippet_hits(index.as_ref().unwrap(), &callers, &scope, &sid),
+                    true,
+                ),
                 _ => (vec![], false),
             };
             if hits.is_empty() {
@@ -1370,7 +1468,10 @@ impl Collector {
                 };
                 let start = m.get(0).unwrap().start();
                 let before = &text[..start];
-                if before.chars().next_back().is_some_and(|c| is_word(c) || c == '.')
+                if before
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| is_word(c) || c == '.')
                     || before.ends_with("t:")
                 {
                     pos = next_char(text, start);
@@ -1413,7 +1514,10 @@ impl Collector {
         let tag = head.get(1).unwrap().as_str();
         let rest = &text[head.get(0).unwrap().end()..];
         let arg = NAME_ARG.captures(rest);
-        let arg_name = arg.as_ref().and_then(|a| first_group(a, &[1, 2])).map(|m| m.as_str());
+        let arg_name = arg
+            .as_ref()
+            .and_then(|a| first_group(a, &[1, 2]))
+            .map(|m| m.as_str());
         match tag {
             "render" | "include" | "section" => {
                 if let Some(name) = arg_name.filter(|n| safe_component(n)) {
@@ -1503,7 +1607,9 @@ impl Collector {
                         ]
                     } else {
                         [
-                            self.root.join("sections").join(format!("{name}-group.json")),
+                            self.root
+                                .join("sections")
+                                .join(format!("{name}-group.json")),
                             self.root.join("sections").join(format!("{name}.json")),
                         ]
                     };
@@ -1527,7 +1633,10 @@ impl Collector {
         let pattern = Regex::new(&format!(r#""type"\s*:\s*"{}""#, regex::escape(block_type)));
         pattern
             .ok()
-            .and_then(|p| p.find_at(body, start).map(|m| line + count_nl(body, 0, m.start())))
+            .and_then(|p| {
+                p.find_at(body, start)
+                    .map(|m| line + count_nl(body, 0, m.start()))
+            })
             .unwrap_or(line)
     }
 
@@ -1556,13 +1665,19 @@ impl Collector {
             let Some(block_type) = map.get("type").and_then(Value::as_str) else {
                 continue;
             };
-            if block_type.starts_with('@') || block_type.starts_with("shopify://") || !seen.insert(block_type) {
+            if block_type.starts_with('@')
+                || block_type.starts_with("shopify://")
+                || !seen.insert(block_type)
+            {
                 continue;
             }
             if !safe_component(block_type) {
                 continue;
             }
-            let target = self.root.join("blocks").join(format!("{block_type}.liquid"));
+            let target = self
+                .root
+                .join("blocks")
+                .join(format!("{block_type}.liquid"));
             if !inputs::is_file(&target) {
                 continue;
             }
@@ -1587,7 +1702,10 @@ impl Collector {
         let Some(Value::Array(blocks)) = data.get("blocks") else {
             return;
         };
-        if blocks.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("@theme")) {
+        if blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some("@theme"))
+        {
             self.accepts_theme = true;
         }
         let search_from = body.find("\"blocks\"");
@@ -1598,12 +1716,19 @@ impl Collector {
             let Some(block_type) = map.get("type").and_then(Value::as_str) else {
                 continue;
             };
-            if map.contains_key("name") || block_type.starts_with('@') || !safe_component(block_type) {
+            if map.contains_key("name")
+                || block_type.starts_with('@')
+                || !safe_component(block_type)
+            {
                 continue;
             }
             self.static_blocks.insert(block_type.to_string());
-            let entry_line = search_from.map_or(line, |from| Self::type_line(body, from, block_type, line));
-            let target = self.root.join("blocks").join(format!("{block_type}.liquid"));
+            let entry_line =
+                search_from.map_or(line, |from| Self::type_line(body, from, block_type, line));
+            let target = self
+                .root
+                .join("blocks")
+                .join(format!("{block_type}.liquid"));
             self.file_edge("imports", "block", block_type, &target, entry_line);
         }
     }
@@ -1632,9 +1757,7 @@ fn reorder_target_file(edge: &mut Value) {
 /// Whitespace-separated tokens of `text` (Python's `\S+`), as `(offset,
 /// token)`.
 fn py_tokens(text: &str) -> Vec<(usize, &str)> {
-    let space = |c: char| {
-        matches!(c, '\t' | '\n' | '\r' | '\x0b' | '\x0c' | '\x1c'..='\x1f' | ' ' | '\u{85}' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}')
-    };
+    let space = |c: char| matches!(c, '\t' | '\n' | '\r' | '\x0b' | '\x0c' | '\x1c'..='\x1f' | ' ' | '\u{85}' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}');
     let mut out = vec![];
     let mut start = None;
     for (i, c) in text.char_indices() {
@@ -1667,7 +1790,11 @@ fn theme_sources(root: &Path, asset_suffixes: &[&str], liquid: bool) -> Vec<Path
         for area in THEME_LIQUID_DIRS {
             let folder = root.join(area);
             if inputs::is_dir(&folder) && inside(root, &folder) {
-                files.extend(glob_suffix(&folder, ".liquid").into_iter().take(MAX_INDEXED_FILES));
+                files.extend(
+                    glob_suffix(&folder, ".liquid")
+                        .into_iter()
+                        .take(MAX_INDEXED_FILES),
+                );
             }
         }
     }
@@ -1727,7 +1854,10 @@ fn custom_element_defines(root: &Path) -> Arc<Defines> {
         if !text.contains("customElements") {
             continue;
         }
-        let in_assets = f.parent().and_then(Path::file_name).is_some_and(|n| n == "assets");
+        let in_assets = f
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "assets");
         let (text, spans) = if f.extension().is_some_and(|e| e == "liquid") && !in_assets {
             let mut spans = vec![];
             for opener in JAVASCRIPT_OPEN.find_iter(&text) {
@@ -1775,7 +1905,10 @@ static CSS_CACHE: LazyLock<RootCache<ClassIndex>> = LazyLock::new(Mutex::default
 fn css_class_index(root: &Path) -> Arc<ClassIndex> {
     let files = theme_sources(root, &[".css", ".css.liquid"], true);
     let sig = signature(&files);
-    if let Some((at, index)) = CSS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(root)
+    if let Some((at, index)) = CSS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(root)
         && *at == sig
     {
         return index.clone();
@@ -1792,14 +1925,20 @@ fn css_class_index(root: &Path) -> Arc<ClassIndex> {
         }
         for (name, line) in first {
             let id = css_selector_id(&path_str(path), &format!(".{name}"));
-            index.entry(name).or_default().push((id, path.to_path_buf(), line));
+            index
+                .entry(name)
+                .or_default()
+                .push((id, path.to_path_buf(), line));
         }
     };
     for f in &files {
         let Some(text) = read_text(f) else {
             continue;
         };
-        if f.parent().and_then(Path::file_name).is_some_and(|n| n == "assets") {
+        if f.parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "assets")
+        {
             let css = if name_of(f).ends_with(".liquid") {
                 strip_liquid(&text, "", false)
             } else {
@@ -1871,7 +2010,12 @@ impl<'s> Tokens<'s> {
             (&mut self.out_close, "}}")
         };
         if cache.is_none_or(|c| c.is_some_and(|c| c < start + 2)) {
-            *cache = Some(self.src.get(start + 2..).and_then(|s| s.find(needle)).map(|p| p + start + 2));
+            *cache = Some(
+                self.src
+                    .get(start + 2..)
+                    .and_then(|s| s.find(needle))
+                    .map(|p| p + start + 2),
+            );
         }
         let close = cache.flatten();
         Some((is_tag, start, close, o.is_none()))
@@ -2045,7 +2189,12 @@ pub fn extract_liquid(path: &Path) -> Value {
         out.inferred_theme_blocks();
         out.resolve_settings();
         if name.ends_with(".css.liquid") {
-            let found = selector_nodes_edges(&path, &out.file_id, &css_selectors(&strip_liquid(&src, "", false)), 0);
+            let found = selector_nodes_edges(
+                &path,
+                &out.file_id,
+                &css_selectors(&strip_liquid(&src, "", false)),
+                0,
+            );
             out.add_selectors(found);
         } else if name.ends_with(".js.liquid") {
             add_js_symbols(&path, &src, &mut out);
@@ -2130,12 +2279,12 @@ pub fn strip_liquid(src: &str, output_fill: &str, drop_schema: bool) -> String {
             depth += i64::from(name == "comment") - i64::from(name == "endcomment");
         } else if name == "comment" {
             depth = 1;
-        } else if name == "raw" || name == "doc" || (drop_schema && name == "schema") {
-            if let Some(span) = find_end_tag(src, end, &format!("end{name}")) {
-                emit(&mut pieces, &mut pos, span.0, name == "raw");
-                emit(&mut pieces, &mut pos, span.1, false);
-                i = span.1;
-            }
+        } else if (name == "raw" || name == "doc" || (drop_schema && name == "schema"))
+            && let Some(span) = find_end_tag(src, end, &format!("end{name}"))
+        {
+            emit(&mut pieces, &mut pos, span.0, name == "raw");
+            emit(&mut pieces, &mut pos, span.1, false);
+            i = span.1;
         }
     }
     emit(&mut pieces, &mut pos, n, depth == 0);
@@ -2150,5 +2299,7 @@ pub(crate) fn collector(path: &Path, root: &Path) -> Collector {
 
 /// Settings of `config/settings_schema.json` in upstream's order.
 pub(crate) fn settings_schema_items(root: &Path) -> SettingIds {
-    settings_schema(root).map(|ids| ids.to_vec()).unwrap_or_default()
+    settings_schema(root)
+        .map(|ids| ids.to_vec())
+        .unwrap_or_default()
 }

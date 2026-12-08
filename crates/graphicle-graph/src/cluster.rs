@@ -137,21 +137,26 @@ fn stable_graph(graph: &Graph) -> Result<Graph> {
     }
     Ok(stable)
 }
-fn weight(attributes: &impl crate::record::Properties, coerce: bool) -> Result<f64> {
-    let Some(value) = attributes.get("weight") else {
-        return Ok(1.0);
+/// `_coerce_weight_with_flag` (Graphify 0.9.125, 3eb6785a, 16b10d99): an
+/// edge weight as a finite non-negative number, and whether the stored value
+/// was invalid. A missing weight is 1.0; null, a boolean, a value that is
+/// not a number or numeric string, a non-finite or a negative number is
+/// invalid and counts 1.0.
+fn safe_edge_weight(value: Option<&Value>) -> (f64, bool) {
+    let parsed = match value {
+        None => return (1.0, false),
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => python_float(s),
+        _ => None,
     };
-    value
-        .as_f64()
-        .or_else(|| value.as_bool().map(|v| f64::from(u8::from(v))))
-        .or_else(|| {
-            if coerce {
-                value.as_str().and_then(|s| s.trim().parse().ok())
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| "TypeError: nonnumeric edge weight".into())
+    match parsed {
+        Some(w) if w.is_finite() && w >= 0.0 => (w, false),
+        _ => (1.0, true),
+    }
+}
+/// The weight a partition reads (`_safe_edge_weight`).
+fn weight(attributes: &impl crate::record::Properties) -> Result<f64> {
+    Ok(safe_edge_weight(attributes.get("weight")).0)
 }
 
 pub fn native_leiden(graph: &Graph, resolution: f64) -> Result<Option<Partition>> {
@@ -176,7 +181,7 @@ pub fn native_leiden(graph: &Graph, resolution: f64) -> Result<Option<Partition>
         edges.push((
             texts[u].clone(),
             texts[v].clone(),
-            weight(&edge.attributes, true)?,
+            weight(&edge.attributes)?,
         ));
     }
     // Binding exceptions fall through in Graphify. Validate before invoking the
@@ -489,7 +494,7 @@ fn louvain(graph: &Graph, resolution: f64) -> Result<Partition> {
     let n = graph.nodes.len();
     let mut network = WeightedGraph::new(n);
     for (u, v, e) in graph.iter_edges() {
-        network.add(u, v, weight(&e.attributes, false)?, false);
+        network.add(u, v, weight(&e.attributes)?, false);
     }
     let mut partition: Vec<_> = (0..n).map(|i| BTreeSet::from([i])).collect();
     if graph.edge_count() > 0 {
@@ -621,7 +626,7 @@ fn leiden_input(graph: &Graph, members: &[usize]) -> Result<Option<LeidenInput>>
     }
     let edges = rows
         .into_iter()
-        .map(|(a, b, attributes)| Ok((a, b, weight(attributes, true)?)))
+        .map(|(a, b, attributes)| Ok((a, b, weight(attributes)?)))
         .collect::<Result<Vec<_>>>()?;
     Ok(Some(LeidenInput { order, edges }))
 }
@@ -811,26 +816,6 @@ fn python_float(text: &str) -> Option<f64> {
     }
     text.replace('_', "").parse::<f64>().ok()
 }
-/// `float(d.get("weight", 1.0))` for an edge being rescaled.
-fn float_weight(value: Option<&Value>) -> Result<f64> {
-    match value {
-        None => Ok(1.0),
-        Some(Value::Number(n)) => n.as_f64().ok_or_else(|| "OverflowError: weight".into()),
-        Some(Value::Bool(b)) => Ok(f64::from(u8::from(*b))),
-        Some(Value::String(s)) => python_float(s).ok_or_else(|| {
-            format!(
-                "ValueError: could not convert string to float: {}",
-                python_compat::repr_string(s)
-            )
-            .into()
-        }),
-        Some(other) => Err(format!(
-            "TypeError: float() argument must be a string or a real number, not '{}'",
-            python_compat::type_name(other)
-        )
-        .into()),
-    }
-}
 /// The graph partitioning sees (#4199): a copy whose `AMBIGUOUS` edges have
 /// their `weight` multiplied by `scale` (`GRAPHICLE_AMBIGUOUS_SCALE`, when it
 /// parses as a float, overrides the argument), or `None` when nothing changes:
@@ -867,7 +852,7 @@ fn ambiguous_scaled(graph: &Graph, scale: f64) -> Result<Option<Graph>> {
     }
     for edge in copy.edges_mut() {
         if ambiguous(&edge.attributes) {
-            let base = float_weight(edge.attributes.get("weight"))?;
+            let base = safe_edge_weight(edge.attributes.get("weight")).0;
             edge.attributes.insert("weight".into(), json!(base * scale));
         }
     }
@@ -1520,7 +1505,7 @@ mod tests {
                         Ok((
                             stable.nodes[u].id.clone(),
                             stable.nodes[v].id.clone(),
-                            weight(&edge.attributes, true)?.to_bits(),
+                            weight(&edge.attributes)?.to_bits(),
                         ))
                     })
                     .collect::<crate::Result<Vec<_>>>()

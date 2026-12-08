@@ -4,7 +4,7 @@
 use super::base::{make_id, read_text};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::LazyLock,
 };
 use tree_sitter::Node;
@@ -112,17 +112,93 @@ fn push(out: &mut TypeRefs, name: String, generic: bool) {
 fn python_noise(name: &str) -> bool {
     set("_PYTHON_TYPE_CONTAINERS").contains(name) || set("_PYTHON_ANNOTATION_NOISE").contains(name)
 }
+/// `_collect_python_type_param_names` (Graphify 0.9.125, c341a42f): the
+/// names a PEP 695 type-parameter list declares (`T`, `T: int`, `T = int`,
+/// `*Ts`, `**P`).
+fn python_type_param_names(list: Option<Node<'_>>, source: &[u8], names: &mut HashSet<String>) {
+    let Some(list) = list else { return };
+    let first_named = |n: Node<'_>| named(n).into_iter().next();
+    for child in children(list) {
+        let node = if child.kind_name() == "type" {
+            match first_named(child) {
+                Some(n) => n,
+                None => continue,
+            }
+        } else {
+            child
+        };
+        let ident = match node.kind_name() {
+            "identifier" => Some(node),
+            "constrained_type" | "default_type" => {
+                let first = first_named(node);
+                let first = match first {
+                    Some(f) if f.kind_name() == "type" => first_named(f),
+                    other => other,
+                };
+                first.filter(|f| f.kind_name() == "identifier")
+            }
+            "splat_type" | "dictionary_splat_type" => first_child(node, &["identifier"]),
+            _ => None,
+        };
+        if let Some(ident) = ident {
+            let name = read_text(ident, source);
+            if !name.is_empty() {
+                names.insert(name);
+            }
+        }
+    }
+}
+/// `_python_type_parameters_in_scope` (Graphify 0.9.125, c341a42f, #5682):
+/// the PEP 695 generic type parameters visible at `node` (its functions,
+/// classes and `type` aliases). A type named by one is the parameter, not a
+/// class of the same name.
+pub fn python_type_parameters_in_scope(node: Node<'_>, source: &[u8]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let mut scope = Some(node);
+    while let Some(n) = scope {
+        match n.kind_name() {
+            "function_definition" | "class_definition" => {
+                let list = n
+                    .child_by_field_name("type_parameters")
+                    .or_else(|| first_child(n, &["type_parameter"]));
+                python_type_param_names(list, source, &mut names);
+            }
+            "type_alias_statement" => {
+                if let Some(left) = n.child_by_field_name("left") {
+                    let inner = first_child(left, &["generic_type"]).unwrap_or(left);
+                    python_type_param_names(first_child(inner, &["type_parameter"]), source, &mut names);
+                }
+            }
+            _ => {}
+        }
+        scope = n.parent();
+    }
+    names
+}
+/// `_python_collect_type_refs`: a type annotation's type names with their
+/// role; a PEP 695 type parameter in scope is none (Graphify 0.9.125).
 pub fn python_collect_type_refs(
     node: Option<Node<'_>>,
     source: &[u8],
     generic: bool,
     out: &mut TypeRefs,
 ) {
+    let Some(n) = node else { return };
+    let skip = python_type_parameters_in_scope(n, source);
+    python_collect_type_refs_with(node, source, generic, out, &skip);
+}
+fn python_collect_type_refs_with(
+    node: Option<Node<'_>>,
+    source: &[u8],
+    generic: bool,
+    out: &mut TypeRefs,
+    skip: &HashSet<String>,
+) {
     let Some(node) = node else { return };
     match node.kind_name() {
         "identifier" => {
             let name = read_text(node, source);
-            if !python_noise(&name) {
+            if !python_noise(&name) && !skip.contains(&name) {
                 push(out, name, generic)
             }
         }
@@ -141,13 +217,13 @@ pub fn python_collect_type_refs(
                 match c.kind_name() {
                     "identifier" => {
                         let name = read_text(c, source);
-                        if !python_noise(&name) {
+                        if !python_noise(&name) && !skip.contains(&name) {
                             push(out, name, generic)
                         }
                     }
                     "type_parameter" => {
                         for sub in named(c) {
-                            python_collect_type_refs(Some(sub), source, true, out)
+                            python_collect_type_refs_with(Some(sub), source, true, out, skip)
                         }
                     }
                     _ => {}
@@ -161,23 +237,23 @@ pub fn python_collect_type_refs(
             // (`mod.MyBox[Foo]` gave MyBox as both type and generic_arg),
             // because py-tree-sitter's `c is value` never matched.
             let value = node.child_by_field_name("value");
-            python_collect_type_refs(value, source, generic, out);
+            python_collect_type_refs_with(value, source, generic, out, skip);
             for c in named(node) {
                 if Some(c) == value {
                     continue;
                 }
-                python_collect_type_refs(Some(c), source, true, out)
+                python_collect_type_refs_with(Some(c), source, true, out, skip)
             }
         }
         "type" => {
             for c in named(node) {
-                python_collect_type_refs(Some(c), source, generic, out)
+                python_collect_type_refs_with(Some(c), source, generic, out, skip)
             }
         }
         _ => {
             if node.is_named() {
                 for c in named(node) {
-                    python_collect_type_refs(Some(c), source, generic, out)
+                    python_collect_type_refs_with(Some(c), source, generic, out, skip)
                 }
             }
         }
@@ -2954,11 +3030,12 @@ pub fn python_class_ref(node: Option<Node<'_>>, source: &[u8]) -> Option<String>
 pub fn python_collect_param_refs(node: Option<Node<'_>>, source: &[u8]) -> TypeRefs {
     let mut out = vec![];
     if let Some(n) = node {
+        let skip = python_type_parameters_in_scope(n, source);
         for child in children(n)
             .into_iter()
             .filter(|c| matches!(c.kind_name(), "typed_parameter" | "typed_default_parameter"))
         {
-            python_collect_type_refs(child.child_by_field_name("type"), source, false, &mut out)
+            python_collect_type_refs_with(child.child_by_field_name("type"), source, false, &mut out, &skip)
         }
     }
     out

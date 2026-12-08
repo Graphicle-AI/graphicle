@@ -1605,6 +1605,18 @@ impl<'a, 't> Engine<'a, 't> {
                     // binds the lexical binding when a non-module scope
                     // holds one; nothing else may name a target for it.
                     let mut ts_local_binding = None;
+                    // Whether the call goes through the indexed nested
+                    // bodies (upstream's first branch, Graphify 0.9.123).
+                    let ts_func = n
+                        .child_by_field_name("function")
+                        .or_else(|| n.child_by_field_name("constructor"))
+                        .filter(|f| f.kind_name() == "identifier");
+                    let ts_indexed = !(!call.member && ts_destructured_scope.is_some())
+                        && self.is("typescript")
+                        && !call.member
+                        && ts_func.is_some()
+                        && (self.ts_scopes.body_owners.contains_key(caller)
+                            || self.ts_scopes.local_names.contains(name));
                     if !call.member && ts_destructured_scope.is_some() {
                         ts_local_binding = ts_destructured_scope;
                     } else if self.is("typescript")
@@ -1625,6 +1637,29 @@ impl<'a, 't> Engine<'a, 't> {
                         ts_local_binding = Some(binding);
                         self.ts_scopes.local_call_offsets.insert(n.start_byte());
                     }
+                    // A `const alias = localFn` call outside the indexed
+                    // nested bodies: the alias binds in a nested scope, the
+                    // target is a module-level function declaration
+                    // (Graphify 0.9.125, 3532f01e).
+                    if !ts_indexed
+                        && self.is("typescript")
+                        && !call.member
+                        && n.kind_name() == "call_expression"
+                        && let Some(func) = ts_func
+                        && let Some(binding) = self.ts_property_receiver_bindings.binding_scope(
+                            func,
+                            name,
+                            self.source,
+                        )
+                        && binding.kind_name() != "program"
+                        && let Some(local) = self.ts_local_alias_at(binding, name, n)
+                    {
+                        self.ts_scopes.local_alias_calls.push((
+                            caller.to_string(),
+                            local,
+                            (n.start_position().row + 1) as i64,
+                        ));
+                    }
                     if let Some(binding) = ts_local_binding {
                         target = self
                             .ts_scopes
@@ -1638,13 +1673,21 @@ impl<'a, 't> Engine<'a, 't> {
                         if target.is_none()
                             && self.ts_scopes.body_owners.contains_key(caller)
                             && n.kind_name() == "call_expression"
-                            && let Some(imported) = self.ts_import_alias_at(binding, name, n)
                         {
-                            self.ts_scopes.import_alias_calls.push((
-                                caller.to_string(),
-                                imported,
-                                (n.start_position().row + 1) as i64,
-                            ));
+                            let line = (n.start_position().row + 1) as i64;
+                            if let Some(imported) = self.ts_import_alias_at(binding, name, n) {
+                                self.ts_scopes.import_alias_calls.push((
+                                    caller.to_string(),
+                                    imported,
+                                    line,
+                                ));
+                            } else if let Some(local) = self.ts_local_alias_at(binding, name, n) {
+                                self.ts_scopes.local_alias_calls.push((
+                                    caller.to_string(),
+                                    local,
+                                    line,
+                                ));
+                            }
                         }
                     } else if !defer {
                         if (self.is("python") || self.js()) && !call.member && !local_import_shadow
@@ -2856,6 +2899,12 @@ impl<'a, 't> Engine<'a, 't> {
         if !self.ts_scopes.local_call_offsets.is_empty() {
             out["_ts_local_call_offsets"] = json!(self.ts_scopes.local_call_offsets);
             out["_ts_import_alias_calls"] = json!(self.ts_scopes.import_alias_calls);
+        }
+        // Graphify 0.9.125 (3532f01e).
+        if !self.ts_scopes.import_alias_calls.is_empty()
+            || !self.ts_scopes.local_alias_calls.is_empty()
+        {
+            out["_ts_local_alias_calls"] = json!(self.ts_scopes.local_alias_calls);
         }
         if !fields.is_empty() {
             out["member_field_tables"] = json!(fields);

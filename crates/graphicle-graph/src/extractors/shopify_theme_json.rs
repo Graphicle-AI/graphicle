@@ -23,7 +23,10 @@
 //! JSON keeps the generic routing. A leading `/* ... */` banner is ignored;
 //! a file that does not parse yields only its file node. Placement edges
 //! follow sorted key order and point at line 1.
-use super::liquid::{Collector, collector, find_theme_root, safe_component, settings_schema_items, setting_node, strip_json_comments};
+use super::liquid::{
+    Collector, collector, find_theme_root, safe_component, setting_node, settings_schema_items,
+    strip_json_comments,
+};
 use crate::{fsutil, inputs};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -61,7 +64,9 @@ pub fn is_shopify_theme_json_path(path: &Path) -> bool {
     match parts.first().map(String::as_str) {
         Some("templates") => (2..=3).contains(&parts.len()),
         Some("sections") => parts.len() == 2,
-        _ => is_settings(&parts, "settings_schema.json") || is_settings(&parts, "settings_data.json"),
+        _ => {
+            is_settings(&parts, "settings_schema.json") || is_settings(&parts, "settings_data.json")
+        }
     }
 }
 
@@ -115,7 +120,10 @@ fn place_sections(data: &Map<String, Value>, out: &mut Collector) {
         // `_blocks` is a section type Shopify provides; it has no
         // `sections/` file.
         if section_type != "_blocks" {
-            let target = out.root.join("sections").join(format!("{section_type}.liquid"));
+            let target = out
+                .root
+                .join("sections")
+                .join(format!("{section_type}.liquid"));
             out.file_edge("imports", "section", section_type, &target, 1);
         }
         walk_blocks(entry.get("blocks"), out, 0);

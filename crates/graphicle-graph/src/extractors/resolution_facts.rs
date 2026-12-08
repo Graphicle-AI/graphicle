@@ -16,7 +16,7 @@ use super::{
 use crate::rcfile::effective_suffix;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -513,11 +513,58 @@ pub fn call_identifier(n: Node<'_>, s: &[u8], python: bool) -> Option<String> {
         None
     }
 }
+/// Declarations whose `type_parameters` name generic parameters in scope
+/// (`_TS_GENERIC_DECL_TYPES`, Graphify 0.9.125, 2360070c).
+const TS_GENERIC_DECL_TYPES: [&str; 12] = [
+    "class_declaration",
+    "abstract_class_declaration",
+    "class",
+    "interface_declaration",
+    "method_definition",
+    "method_signature",
+    "abstract_method_signature",
+    "function_declaration",
+    "function_signature",
+    "function_expression",
+    "arrow_function",
+    "type_alias_declaration",
+];
+/// `_ts_type_parameters_in_scope` (Graphify 0.9.125, 2360070c, #5689): the
+/// generic type parameter names declared by `n` and every declaration
+/// around it. A type named by one of them is the parameter, not an imported
+/// type of the same name.
+pub fn ts_type_parameters_in_scope(n: Node<'_>, s: &[u8]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let mut current = Some(n);
+    while let Some(decl) = current {
+        if TS_GENERIC_DECL_TYPES.contains(&decl.kind_name()) {
+            for params in children(decl).into_iter().filter(|c| c.kind_name() == "type_parameters") {
+                for param in children(params).into_iter().filter(|c| c.kind_name() == "type_parameter") {
+                    let name = param
+                        .child_by_field_name("name")
+                        .or_else(|| first_child(param, &["type_identifier"]));
+                    if let Some(name) = name {
+                        let text = read_text(name, s).trim().to_string();
+                        if !text.is_empty() {
+                            names.insert(text);
+                        }
+                    }
+                }
+            }
+        }
+        current = decl.parent();
+    }
+    names
+}
+/// `_ts_collect_type_refs`: a type annotation's type names with their role;
+/// an unqualified name in `skip` (a generic type parameter in scope) is
+/// none (Graphify 0.9.125, 2360070c).
 pub fn ts_collect_type_refs(
     n: Option<Node<'_>>,
     s: &[u8],
     generic: bool,
     out: &mut Vec<(String, String)>,
+    skip: &HashSet<String>,
 ) {
     let Some(n) = n else { return };
     let primitive = |name: &str| {
@@ -547,10 +594,14 @@ pub fn ts_collect_type_refs(
             ));
         }
     };
-    if matches!(
-        n.kind_name(),
-        "identifier" | "type_identifier" | "nested_type_identifier"
-    ) {
+    if matches!(n.kind_name(), "identifier" | "type_identifier") {
+        let name = read_text(n, s);
+        if !skip.contains(&name) {
+            push(out, name, generic);
+        }
+        return;
+    }
+    if n.kind_name() == "nested_type_identifier" {
         push(out, read_text(n, s), generic);
         return;
     }
@@ -559,18 +610,22 @@ pub fn ts_collect_type_refs(
             .child_by_field_name("name")
             .or_else(|| first_child(n, &["type_identifier", "nested_type_identifier"]))
         {
-            push(out, read_text(name, s), generic);
+            let text = read_text(name, s);
+            let unqualified = name.kind_name() != "nested_type_identifier";
+            if !(unqualified && skip.contains(text.rsplit('.').next().unwrap_or(""))) {
+                push(out, text, generic);
+            }
         }
         if let Some(args) = first_child(n, &["type_arguments"]) {
             for a in named(args) {
-                ts_collect_type_refs(Some(a), s, true, out);
+                ts_collect_type_refs(Some(a), s, true, out, skip);
             }
         }
         return;
     }
     if n.is_named() {
         for c in named(n) {
-            ts_collect_type_refs(Some(c), s, generic, out);
+            ts_collect_type_refs(Some(c), s, generic, out, skip);
         }
     }
 }
@@ -641,13 +696,15 @@ fn use_refs(
     line: i64,
     context: UseContext,
     f: &mut JsFileFacts,
+    skip: &HashSet<String>,
 ) {
     let mut refs = vec![];
-    ts_collect_type_refs(n, s, false, &mut refs);
+    ts_collect_type_refs(n, s, false, &mut refs, skip);
     for (name, role) in refs {
         let source = f.source(id);
         f.members.push(JsUse {
             scoped: None,
+            scoped_local: false,
             local_name: name.into(),
             line,
             source,
@@ -689,6 +746,7 @@ fn ts_class_members(n: Node<'_>, s: &[u8], id: &str, f: &mut JsFileFacts) {
                 let source = f.source(id);
                 f.members.push(JsUse {
                     scoped: None,
+                    scoped_local: false,
                     local_name: name.into(),
                     line: (c.start_position().row + 1) as i64,
                     source,
@@ -699,6 +757,7 @@ fn ts_class_members(n: Node<'_>, s: &[u8], id: &str, f: &mut JsFileFacts) {
         }
     }
     if let Some(body) = n.child_by_field_name("body") {
+        let class_skip = ts_type_parameters_in_scope(n, s);
         for m in children(body) {
             let line = (m.start_position().row + 1) as i64;
             if [
@@ -708,6 +767,7 @@ fn ts_class_members(n: Node<'_>, s: &[u8], id: &str, f: &mut JsFileFacts) {
             ]
             .contains(&m.kind_name())
             {
+                let method_skip = ts_type_parameters_in_scope(m, s);
                 let Some(name) = m.child_by_field_name("name") else {
                     continue;
                 };
@@ -723,6 +783,7 @@ fn ts_class_members(n: Node<'_>, s: &[u8], id: &str, f: &mut JsFileFacts) {
                             line,
                             UseContext::ParameterType,
                             f,
+                            &method_skip,
                         );
                     }
                 }
@@ -733,6 +794,7 @@ fn ts_class_members(n: Node<'_>, s: &[u8], id: &str, f: &mut JsFileFacts) {
                     line,
                     UseContext::ReturnType,
                     f,
+                    &method_skip,
                 );
             } else if matches!(
                 m.kind_name(),
@@ -745,6 +807,7 @@ fn ts_class_members(n: Node<'_>, s: &[u8], id: &str, f: &mut JsFileFacts) {
                     line,
                     UseContext::Field,
                     f,
+                    &class_skip,
                 );
             }
         }
@@ -809,6 +872,10 @@ struct JsUse {
     /// (an index into the file's targets) and the name it imports
     /// (`scoped_import`, Graphify 0.9.124, #5614).
     scoped: Option<(u32, Box<str>)>,
+    /// A same-file call through a scoped `const alias = localFn` binding,
+    /// resolved against the module-level function declarations
+    /// (`scoped_local_function`, Graphify 0.9.125, 3532f01e).
+    scoped_local: bool,
 }
 /// One JS/TS file's facts, bucketed by the pass that produced them, so files
 /// can be processed independently and still be read pass by pass in path
@@ -1307,6 +1374,9 @@ pub struct TsCallableScope {
     /// `_ts_import_alias_calls` (Graphify 0.9.124, #5614): (caller,
     /// imported local name, line).
     pub import_alias_calls: Vec<(String, String, i64)>,
+    /// `_ts_local_alias_calls` (Graphify 0.9.125, 3532f01e): (caller,
+    /// module-level function name, line).
+    pub local_alias_calls: Vec<(String, String, i64)>,
 }
 impl TsCallableScope {
     /// The scope a file's result records; `None` when it owns no callable
@@ -1315,15 +1385,32 @@ impl TsCallableScope {
         bodies: Option<&serde_json::Value>,
         offsets: Option<&serde_json::Value>,
         alias_calls: Option<&serde_json::Value>,
+        local_alias_calls: Option<&serde_json::Value>,
     ) -> Option<Self> {
         let empty = serde_json::Map::new();
         let bodies = bodies
             .and_then(serde_json::Value::as_object)
             .unwrap_or(&empty);
+        let triples = |v: Option<&serde_json::Value>| -> Vec<(String, String, i64)> {
+            v.and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| {
+                    let v = v.as_array()?;
+                    Some((
+                        v.first()?.as_str()?.to_string(),
+                        v.get(1)?.as_str()?.to_string(),
+                        v.get(2)?.as_i64()?,
+                    ))
+                })
+                .collect()
+        };
+        let local_alias_calls = triples(local_alias_calls);
         if bodies.is_empty()
             && offsets
                 .and_then(serde_json::Value::as_array)
                 .is_none_or(Vec::is_empty)
+            && local_alias_calls.is_empty()
         {
             return None;
         }
@@ -1343,19 +1430,8 @@ impl TsCallableScope {
                 .filter_map(|v| v.as_u64().map(|v| v as usize))
                 .collect(),
             calls: vec![],
-            import_alias_calls: alias_calls
-                .and_then(serde_json::Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|v| {
-                    let v = v.as_array()?;
-                    Some((
-                        v.first()?.as_str()?.to_string(),
-                        v.get(1)?.as_str()?.to_string(),
-                        v.get(2)?.as_i64()?,
-                    ))
-                })
-                .collect(),
+            import_alias_calls: triples(alias_calls),
+            local_alias_calls,
         })
     }
 }
@@ -1402,6 +1478,7 @@ fn js_calls(path: &Path, parsed: &Parsed, f: &mut JsFileFacts, scope: Option<&Ts
                 let source = f.source(&id);
                 f.calls.push(JsUse {
                     scoped: None,
+                    scoped_local: false,
                     local_name: name.into(),
                     line: (n.start_position().row + 1) as i64,
                     source,
@@ -1431,7 +1508,22 @@ impl JsFileFacts {
             let source = self.source(caller);
             self.calls.push(JsUse {
                 scoped: Some(origin),
+                scoped_local: false,
                 local_name: imported.as_str().into(),
+                line: *line,
+                source,
+                relation: UseRelation::Calls,
+                context: UseContext::Call,
+            });
+        }
+        // Same-file calls through a scoped `const alias = localFn` binding
+        // (Graphify 0.9.125, 3532f01e).
+        for (caller, target, line) in &scope.local_alias_calls {
+            let source = self.source(caller);
+            self.calls.push(JsUse {
+                scoped: None,
+                scoped_local: true,
+                local_name: target.as_str().into(),
                 line: *line,
                 source,
                 relation: UseRelation::Calls,
@@ -1445,6 +1537,7 @@ impl JsFileFacts {
                 let source = self.source(caller);
                 self.calls.push(JsUse {
                     scoped: None,
+                    scoped_local: false,
                     local_name: callee.as_str().into(),
                     line: *line,
                     source,
@@ -1779,7 +1872,7 @@ pub fn collect_js_reexport_context(
     // 0.9.124, #5614).
     let collect_runtime = files
         .iter()
-        .any(|f| f.calls.iter().any(|u| u.scoped.is_some()));
+        .any(|f| f.calls.iter().any(|u| u.scoped.is_some() || u.scoped_local));
     while let Some(path) = pending.pop_front() {
         if seen.contains(&path) || !live.contains(&path) {
             continue;
@@ -1895,7 +1988,7 @@ fn append_js_facts(files: Vec<JsFileFacts>, f: &mut SymbolResolutionFacts) {
     f.uses.extend(
         facts
             .js_uses()
-            .filter(|u| u.scoped_import.is_none())
+            .filter(|u| u.scoped_import.is_none() && !u.scoped_local)
             .map(|u| {
                 SymbolUseFact::new(
                     u.file_path.into(),
@@ -1971,6 +2064,9 @@ pub(crate) struct UseRef<'a> {
     /// The module and name of a scoped const alias's import (Graphify
     /// 0.9.124, #5614).
     pub(crate) scoped_import: Option<(&'a Path, &'a str)>,
+    /// A same-file `const alias = localFn` call (Graphify 0.9.125,
+    /// 3532f01e).
+    pub(crate) scoped_local: bool,
 }
 impl<'a> From<&'a SymbolUseFact> for UseRef<'a> {
     fn from(u: &'a SymbolUseFact) -> Self {
@@ -1982,6 +2078,7 @@ impl<'a> From<&'a SymbolUseFact> for UseRef<'a> {
             context: &u.context,
             line: u.line,
             scoped_import: None,
+            scoped_local: false,
         }
     }
 }
@@ -1998,6 +2095,7 @@ fn js_use_refs<'a>(f: &'a JsFileFacts, uses: &'a [JsUse]) -> impl Iterator<Item 
             .scoped
             .as_ref()
             .map(|(t, name)| (f.targets[*t as usize].as_path(), &**name)),
+        scoped_local: u.scoped_local,
     })
 }
 /// The facts one symbol-resolution pass applies: every JS/TS file's facts in
@@ -2133,7 +2231,7 @@ impl PassFacts {
     pub(crate) fn has_scoped_uses(&self) -> bool {
         self.js
             .iter()
-            .any(|f| f.calls.iter().any(|u| u.scoped.is_some()))
+            .any(|f| f.calls.iter().any(|u| u.scoped.is_some() || u.scoped_local))
     }
     /// `js_module_value_aliases`: (file, alias, target).
     pub(crate) fn value_aliases(&self) -> impl Iterator<Item = (&Path, &str, &str)> {

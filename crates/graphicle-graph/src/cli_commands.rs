@@ -398,7 +398,11 @@ fn query_loaded(
                     // Every line of a folded edge (Graphify 0.9.122).
                     let lines = build::edge_lines(e);
                     let loc = if lines.len() > 1 {
-                        lines.iter().map(|n| format!("L{n}")).collect::<Vec<_>>().join(",")
+                        lines
+                            .iter()
+                            .map(|n| format!("L{n}"))
+                            .collect::<Vec<_>>()
+                            .join(",")
                     } else {
                         text("source_location")
                     };

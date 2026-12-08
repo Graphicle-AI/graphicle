@@ -1955,6 +1955,7 @@ fn ts_callable_scopes<P: PerFile>(
             result.key("_ts_owned_callable_bodies"),
             result.key("_ts_local_call_offsets"),
             result.key("_ts_import_alias_calls"),
+            result.key("_ts_local_alias_calls"),
         ) {
             scopes.insert(path.clone(), scope);
         }

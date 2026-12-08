@@ -1443,6 +1443,13 @@ fn apply_pass_facts(
             }
         }
     }
+    // How many module-level function declarations bear each (file, name):
+    // a scoped local alias call needs exactly one (Graphify 0.9.125,
+    // 3532f01e).
+    let mut function_line_counts: FxHashMap<(P, u32), usize> = FxHashMap::default();
+    for &(path, name, _) in &function_lines {
+        *function_line_counts.entry((path, name)).or_default() += 1;
+    }
     drop(function_lines);
     let default_name = names.get("default");
     let salt_siblings = SaltSiblings::new(all);
@@ -1702,6 +1709,47 @@ fn apply_pass_facts(
     drop(span);
     let span = crate::profile::span("assemble.symbol_resolution.uses");
     let mut apply_use = |u: UseRef<'_>| {
+        // A `const alias = localFn` call: localFn is exactly one module-level
+        // function declaration of the file, a callable already indexed
+        // (Graphify 0.9.125, 3532f01e).
+        if u.scoped_local {
+            let Some(name) = names.get(u.local_name) else {
+                return;
+            };
+            let origin = (rs.get(u.file_path), name);
+            if function_line_counts.get(&origin) != Some(&1)
+                || !owned.contains(u.source_id)
+                || !scoped_call_targets.contains(&origin)
+                || members.contains(&origin)
+            {
+                return;
+            }
+            let Some(sym) = symbols.get(&origin) else {
+                return;
+            };
+            let target = sym_id(*sym, all, context_nodes);
+            let target_file = path_map
+                .get(&origin.0)
+                .map(|&i| paths[i].clone())
+                .unwrap_or_else(|| rs.path(origin.0).to_path_buf());
+            new.add(
+                edges,
+                &mut rs,
+                root,
+                u.source_id,
+                target,
+                u.relation,
+                ImportEvidence {
+                    context: u.context,
+                    line: u.line,
+                    path: u.file_path,
+                    target_file: Some(&target_file),
+                    alias: None,
+                    type_only: false,
+                },
+            );
+            return;
+        }
         if let Some((module, imported)) = u.scoped_import {
             let Some(name) = names.get(imported) else {
                 return;

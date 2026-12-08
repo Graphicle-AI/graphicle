@@ -1,10 +1,12 @@
 // Adapted from Graphify 0.9.125 (ac6d0810, 2d2deaea, 2090439d, 5f70253a,
-// dbf7da39, c4ba0beb, 18fd7eab, b6865506, 91e8e323, cc337837, 6213d2c1),
+// dbf7da39, c4ba0beb, 18fd7eab, b6865506, 91e8e323, cc337837, 6213d2c1,
+// 3eb6785a, 16b10d99),
 // Apache-2.0; see NOTICE.md.
 // Upstream: tests/test_dedup_malformed_entries.py, tests/test_prs_malformed_graph.py,
 // tests/test_semantic_cleanup_malformed.py, tests/test_callflow_html_malformed.py,
 // tests/test_tree_html_malformed.py, tests/test_export.py, tests/test_serve.py,
-// tests/test_serve_affected_seeds.py, tests/test_report.py
+// tests/test_serve_affected_seeds.py, tests/test_report.py,
+// tests/test_cluster_malformed_weights.py, tests/test_cluster.py
 //! Malformed graph data (entries that are not records, null or non-string
 //! fields, invalid community ids, malformed tool arguments) is passed over or
 //! answered with a structured error instead of aborting the command.
@@ -430,4 +432,101 @@ fn report_handles_null_and_non_string_hyperedge_fields() {
     assert!(out.contains("- **h1** —  [INFERRED]"), "{out}");
     assert!(out.contains("- **0** — 1, b [INFERRED]"), "{out}");
     assert!(out.contains("- **0** — a [INFERRED]"), "{out}");
+}
+
+// -- cluster (3eb6785a, 16b10d99) -------------------------------------------------
+
+fn members(communities: &graphicle::cluster::Communities) -> BTreeSet<String> {
+    communities
+        .iter()
+        .flat_map(|(_, ns)| ns.iter().map(s))
+        .collect()
+}
+
+/// A JSON number cannot be non-finite, so `nan`/`inf` weights are the
+/// strings Python's `float()` reads as such.
+#[test]
+fn cluster_handles_null_bool_string_negative_and_non_finite_weights() {
+    let g = Graph::from_node_link(
+        &json!({
+            "directed": false, "multigraph": false, "graph": {},
+            "nodes": ["a", "b", "c", "d", "e", "f", "g", "h"].iter().map(|n| json!({"id": n, "label": n})).collect::<Vec<_>>(),
+            "links": [
+                {"source": "a", "target": "b", "weight": null, "confidence": "EXTRACTED"},
+                {"source": "b", "target": "c", "weight": "nan_str", "confidence": "AMBIGUOUS"},
+                {"source": "c", "target": "d", "weight": true, "confidence": "EXTRACTED"},
+                {"source": "d", "target": "e", "weight": "nan", "confidence": "INFERRED"},
+                {"source": "e", "target": "f", "weight": "inf", "confidence": "AMBIGUOUS"},
+                {"source": "f", "target": "g", "weight": -2.5, "confidence": "EXTRACTED"},
+                {"source": "g", "target": "h", "weight": 1e300, "confidence": "AMBIGUOUS"},
+                {"source": "a", "target": "h", "weight": "2.5", "confidence": "EXTRACTED"},
+            ],
+        }),
+        "links",
+    )
+    .unwrap();
+    for backend in ["auto", "louvain"] {
+        let communities = graphicle::cluster::cluster(&g, 1.0, None, backend).unwrap();
+        let expected: BTreeSet<String> = "abcdefgh".chars().map(|c| c.to_string()).collect();
+        assert_eq!(members(&communities), expected, "{backend}");
+        assert_eq!(graphicle::cluster::cluster(&g, 1.0, None, backend).unwrap(), communities);
+    }
+}
+
+#[test]
+fn cluster_digraph_and_multigraph_survive_malformed_weights() {
+    let dg = Graph::from_node_link(
+        &json!({
+            "directed": true, "multigraph": false, "graph": {},
+            "nodes": [{"id": "x"}, {"id": "y"}, {"id": "z"}],
+            "links": [
+                {"source": "x", "target": "y", "weight": null, "confidence": "EXTRACTED"},
+                {"source": "y", "target": "x", "weight": "bad", "confidence": "AMBIGUOUS"},
+                {"source": "y", "target": "z", "weight": "nan", "confidence": "EXTRACTED"},
+            ],
+        }),
+        "links",
+    )
+    .unwrap();
+    let found = members(&graphicle::cluster::cluster(&dg, 1.0, None, "auto").unwrap());
+    assert_eq!(found, ["x", "y", "z"].iter().map(|s| s.to_string()).collect());
+    let mg = Graph::from_node_link(
+        &json!({
+            "directed": false, "multigraph": true, "graph": {},
+            "nodes": [{"id": "p"}, {"id": "q"}],
+            "links": [
+                {"source": "p", "target": "q", "key": 0, "weight": "bad"},
+                {"source": "p", "target": "q", "key": 1, "weight": "inf"},
+            ],
+        }),
+        "links",
+    )
+    .unwrap();
+    let found = members(&graphicle::cluster::cluster(&mg, 1.0, None, "auto").unwrap());
+    assert_eq!(found, ["p", "q"].iter().map(|s| s.to_string()).collect());
+}
+
+/// Upstream forces the networkx Louvain fallback; the port's Louvain backend
+/// is named directly.
+#[test]
+fn cluster_string_weight_survives_louvain_fallback() {
+    let g = Graph::from_node_link(
+        &json!({
+            "directed": false, "multigraph": false, "graph": {},
+            "nodes": "abcdef".chars().map(|n| json!({"id": n.to_string(), "label": n.to_string()})).collect::<Vec<_>>(),
+            "links": [
+                {"source": "a", "target": "b", "weight": "2.5", "confidence": "EXTRACTED"},
+                {"source": "b", "target": "c", "weight": 3.0, "confidence": "EXTRACTED"},
+                {"source": "c", "target": "d", "weight": null, "confidence": "EXTRACTED"},
+                {"source": "d", "target": "e", "weight": "bad", "confidence": "EXTRACTED"},
+                {"source": "e", "target": "f", "weight": "nan", "confidence": "EXTRACTED"},
+                {"source": "a", "target": "f", "weight": 2, "confidence": "AMBIGUOUS"},
+            ],
+        }),
+        "links",
+    )
+    .unwrap();
+    let communities = graphicle::cluster::cluster_with(&g, 1.0, None, "louvain", 0.5).unwrap();
+    let expected: BTreeSet<String> = "abcdef".chars().map(|c| c.to_string()).collect();
+    assert_eq!(members(&communities), expected);
 }

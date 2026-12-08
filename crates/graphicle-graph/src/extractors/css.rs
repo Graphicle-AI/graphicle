@@ -59,14 +59,18 @@ fn mask_noise(text: &str) -> String {
     let mut pos = 0;
     loop {
         let found = (pos..n).find(|&i| {
-            bytes[i] == b'"' || bytes[i] == b'\'' || (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*'))
+            bytes[i] == b'"'
+                || bytes[i] == b'\''
+                || (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*'))
         });
         let Some(start) = found else {
             out.push_str(&text[pos..]);
             break;
         };
         let end = if bytes[start] == b'/' {
-            text[start + 2..].find("*/").map_or(n, |c| start + 2 + c + 2)
+            text[start + 2..]
+                .find("*/")
+                .map_or(n, |c| start + 2 + c + 2)
         } else {
             let opener = bytes[start];
             let mut end = start + 1;
