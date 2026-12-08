@@ -142,22 +142,67 @@ impl<'a, 't> Engine<'a, 't> {
             && n.child_by_field_name("type_parameters").is_none()
             && let Some(name_node) = n.child_by_field_name("name")
         {
+            // The first module-scope declaration of the name, emitted under
+            // it: a lone one records its shape and required direct methods;
+            // merged interfaces record their members as their method nodes
+            // are emitted (Graphify 0.9.124, 0da66db2, #5612).
             let class_types = &self.config.class_types;
-            let named_here =
-                super::engine_scope::ts_named_receiver_type(name_node, self.source, &|kind| {
-                    class_types.contains(kind)
-                });
-            let value = n.child_by_field_name(if t == "type_alias_declaration" {
-                "value"
-            } else {
-                "body"
-            });
-            if named_here == Some((name.clone(), false))
-                && let Some(value) = value.filter(|v| v.kind_name() != "type_identifier")
-                && let Some(shape) = self.ts_property_shape(Some(value))
-                && let Some(node) = self.nodes.iter_mut().find(|v| v["id"] == id.as_str())
+            let (scope, declarations) = super::engine_scope::ts_receiver_type_declarations(
+                name_node,
+                &name,
+                self.source,
+                &|kind| class_types.contains(kind),
+            );
+            let labelled = self
+                .nodes
+                .iter()
+                .find(|v| v["id"] == id.as_str())
+                .is_some_and(|v| v["label"] == name.as_str());
+            if scope.is_some_and(|s| s.kind_name() == "program")
+                && declarations.first() == Some(&n)
+                && labelled
             {
-                node["_ts_property_shape"] = shape;
+                if declarations.len() == 1 {
+                    let value = n.child_by_field_name(if t == "type_alias_declaration" {
+                        "value"
+                    } else {
+                        "body"
+                    });
+                    if let Some(value) = value.filter(|v| v.kind_name() != "type_identifier") {
+                        if let Some(shape) = self.ts_property_shape(Some(value))
+                            && let Some(node) =
+                                self.nodes.iter_mut().find(|v| v["id"] == id.as_str())
+                        {
+                            node["_ts_property_shape"] = shape;
+                        }
+                        let body = if t == "interface_declaration" {
+                            Some(value)
+                        } else {
+                            self.ts_object_literal_body(value)
+                        };
+                        let required = body
+                            .map(|b| {
+                                super::engine_scope::ts_required_direct_methods(&[b], self.source)
+                            })
+                            .unwrap_or_default();
+                        if !required.is_empty()
+                            && let Some(node) =
+                                self.nodes.iter_mut().find(|v| v["id"] == id.as_str())
+                        {
+                            node["_ts_required_direct_methods"] =
+                                json!(required.iter().map(|(m, _)| m).collect::<Vec<_>>());
+                        }
+                    }
+                } else {
+                    let bodies =
+                        super::engine_scope::ts_merged_interface_bodies(scope, &declarations);
+                    for (member_name, member) in
+                        super::engine_scope::ts_required_direct_methods(&bodies, self.source)
+                    {
+                        self.ts_merged_methods
+                            .insert(member.id(), (id.clone(), member_name));
+                    }
+                }
             }
         }
         if self.is("cpp") {

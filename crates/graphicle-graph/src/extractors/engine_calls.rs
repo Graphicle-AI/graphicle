@@ -69,6 +69,9 @@ struct Call {
     /// TypeScript `deps.port.inspect()` off an explicitly typed parameter:
     /// `[shape, [[property, asserted], ...]]` (Graphify 0.9.123, #5585).
     ts_property_path: Option<Value>,
+    /// TypeScript `const { m } = param; m()`: a member call through a
+    /// destructured method (Graphify 0.9.124, #5612).
+    ts_destructured_method: bool,
 }
 fn upper(s: &str) -> bool {
     s.chars().next().is_some_and(char::is_uppercase)
@@ -1344,6 +1347,54 @@ impl<'a, 't> Engine<'a, 't> {
                     call.ts_property_receiver = Some(hit);
                 }
             }
+            // A bare call of a name object destructuring binds (Graphify
+            // 0.9.124, 0da66db2, #5612): through `const { m } = param`
+            // directly in a block it is a member call of the parameter's
+            // declared type; any non-module binding is a local binding.
+            let mut ts_destructured_scope = None;
+            if self.is("typescript")
+                && !call.member
+                && let Some(func) = n
+                    .child_by_field_name("function")
+                    .or_else(|| n.child_by_field_name("constructor"))
+                && func.kind_name() == "identifier"
+            {
+                if self.ts_destructuring.is_none() {
+                    let mut root = n;
+                    while let Some(p) = root.parent() {
+                        root = p;
+                    }
+                    self.ts_destructuring = Some(super::engine_scope::ts_destructuring_facts(
+                        root,
+                        self.source,
+                    ));
+                }
+                let name = self.text(func);
+                if self
+                    .ts_destructuring
+                    .as_ref()
+                    .is_some_and(|(names, _)| names.contains(&name))
+                {
+                    let scope =
+                        self.ts_property_receiver_bindings
+                            .binding_scope(func, &name, self.source);
+                    if n.kind_name() == "call_expression"
+                        && let Some(block) = scope.filter(|s| s.kind_name() == "statement_block")
+                        && let Some((end, member, type_name, imported)) =
+                            self.ts_destructured_method_at(block, &name)
+                        && func.start_byte() >= end
+                    {
+                        call.name = Some(member);
+                        call.ts_property_receiver = Some((type_name, imported));
+                        call.ts_destructured_method = true;
+                        call.member = true;
+                    }
+                    if let Some(scope) = scope.filter(|s| s.kind_name() != "program") {
+                        ts_destructured_scope = Some(scope);
+                        self.ts_scopes.local_call_offsets.insert(n.start_byte());
+                    }
+                }
+            }
             // A dotted property path from an explicitly typed parameter
             // (Graphify 0.9.123, 809666e5, #5585).
             if self.is("typescript")
@@ -1554,7 +1605,9 @@ impl<'a, 't> Engine<'a, 't> {
                     // binds the lexical binding when a non-module scope
                     // holds one; nothing else may name a target for it.
                     let mut ts_local_binding = None;
-                    if self.is("typescript")
+                    if !call.member && ts_destructured_scope.is_some() {
+                        ts_local_binding = ts_destructured_scope;
+                    } else if self.is("typescript")
                         && !call.member
                         && let Some(func) = n
                             .child_by_field_name("function")
@@ -1815,6 +1868,9 @@ impl<'a, 't> Engine<'a, 't> {
                             }
                             if let Some(path) = &call.ts_property_path {
                                 raw["_ts_property_path"] = path.clone();
+                            }
+                            if call.ts_destructured_method {
+                                raw["_ts_destructured_method"] = json!(true);
                             }
                         }
                         if self.is("cpp") {
@@ -2794,6 +2850,10 @@ impl<'a, 't> Engine<'a, 't> {
                     .map(|(id, body)| (id.clone(), json!([body.start_byte(), body.end_byte()])))
                     .collect(),
             );
+        }
+        // Calls bound to a local binding, with or without owned callables
+        // (Graphify 0.9.124, #5612: destructured names bind locally).
+        if !self.ts_scopes.local_call_offsets.is_empty() {
             out["_ts_local_call_offsets"] = json!(self.ts_scopes.local_call_offsets);
             out["_ts_import_alias_calls"] = json!(self.ts_scopes.import_alias_calls);
         }

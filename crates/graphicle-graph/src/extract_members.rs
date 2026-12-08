@@ -956,7 +956,10 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
         let property_path = (lang == "typescript")
             .then(|| at(raw, "_ts_property_path"))
             .filter(|p| !p.is_null());
-        if (receiver.is_empty() && property_path.is_none())
+        // A destructured method carries only its type (Graphify 0.9.124,
+        // #5612).
+        let property_receiver = lang == "typescript" && truthy(at(raw, "_ts_property_receiver"));
+        if (receiver.is_empty() && property_path.is_none() && !property_receiver)
             || callee.is_empty()
             || caller.is_empty()
         {
@@ -1185,6 +1188,18 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
             }
             continue;
         };
+        // A destructured method binds only a required, directly declared
+        // method of the type (Graphify 0.9.124, #5612).
+        if lang == "typescript"
+            && truthy(at(raw, "_ts_destructured_method"))
+            && !snapshot.get(owner).is_some_and(|n| {
+                n["_ts_required_direct_methods"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|v| v == callee))
+            })
+        {
+            continue;
+        }
         let mut target = methods.get(&(owner, key(callee, lang))).copied();
         let mut exact_name = false;
         if lang == "typescript" {

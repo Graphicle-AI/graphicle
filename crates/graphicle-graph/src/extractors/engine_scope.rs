@@ -724,7 +724,9 @@ pub fn js_collect_pattern_idents(n: Node<'_>, source: &[u8], bound: &mut BTreeSe
             bound.insert(read_text(n, source));
         }
         "type_annotation" => {}
-        "assignment_pattern" => {
+        // `x = default` (and `{ x = default }`, Graphify 0.9.124, #5612):
+        // only x is bound.
+        "assignment_pattern" | "object_assignment_pattern" => {
             if let Some(left) = n.child_by_field_name("left") {
                 js_collect_pattern_idents(left, source, bound)
             }
@@ -3309,6 +3311,22 @@ pub fn ts_receiver_type_binding<'t>(
     source: &[u8],
     class_types: &dyn Fn(&str) -> bool,
 ) -> Option<Node<'t>> {
+    let (scope, declarations) = ts_receiver_type_declarations(node, name, source, class_types);
+    match declarations.as_slice() {
+        [one] => Some(*one),
+        _ => scope,
+    }
+}
+
+/// `_ts_receiver_type_declarations` (Graphify 0.9.124, 0da66db2, #5612):
+/// the closest lexical scope binding type `name` and the declarations
+/// binding it there (a type parameter list stands for its owner's).
+pub fn ts_receiver_type_declarations<'t>(
+    node: Node<'t>,
+    name: &str,
+    source: &[u8],
+    class_types: &dyn Fn(&str) -> bool,
+) -> (Option<Node<'t>>, Vec<Node<'t>>) {
     let mut scope = node.parent();
     while let Some(s) = scope {
         if let Some(params) = s.child_by_field_name("type_parameters")
@@ -3318,7 +3336,7 @@ pub fn ts_receiver_type_binding<'t>(
                         .is_some_and(|i| read_text(i, source) == name)
             })
         {
-            return Some(params);
+            return (Some(s), vec![params]);
         }
         if TS_LEXICAL_SCOPES.contains(&s.kind_name()) {
             let mut declarations = vec![];
@@ -3357,16 +3375,38 @@ pub fn ts_receiver_type_binding<'t>(
                 }
             }
             if !declarations.is_empty() {
-                return Some(if declarations.len() == 1 {
-                    declarations[0]
-                } else {
-                    s
-                });
+                return (Some(s), declarations);
             }
         }
         scope = s.parent();
     }
-    None
+    (None, vec![])
+}
+
+/// `_ts_merged_interface_bodies` (Graphify 0.9.124, #5612): the bodies of
+/// same-file, module-scope merges of non-generic interfaces; empty for
+/// anything else.
+pub fn ts_merged_interface_bodies<'t>(
+    scope: Option<Node<'t>>,
+    declarations: &[Node<'t>],
+) -> Vec<Node<'t>> {
+    if scope.is_none_or(|s| s.kind_name() != "program") || declarations.len() < 2 {
+        return vec![];
+    }
+    let mut bodies = vec![];
+    for declaration in declarations {
+        let body = declaration.child_by_field_name("body");
+        let Some(body) = body.filter(|b| {
+            declaration.kind_name() == "interface_declaration"
+                && !declaration.has_error()
+                && declaration.child_by_field_name("type_parameters").is_none()
+                && b.kind_name() == "interface_body"
+        }) else {
+            return vec![];
+        };
+        bodies.push(body);
+    }
+    bodies
 }
 
 /// `_ts_property_receiver_type` (Graphify 0.9.122, a6f205d2, #5529): read
@@ -3491,20 +3531,332 @@ pub fn ts_named_receiver_type(
     source: &[u8],
     class_types: &dyn Fn(&str) -> bool,
 ) -> Option<(String, bool)> {
+    ts_named_receiver_type_with(node, source, class_types, false)
+}
+
+/// [`ts_named_receiver_type`]; with `allow_merged_interfaces`, a name
+/// several module-scope non-generic interfaces of this file merge into is
+/// `(name, false)` too (Graphify 0.9.124, 0da66db2, #5612).
+pub fn ts_named_receiver_type_with(
+    node: Node<'_>,
+    source: &[u8],
+    class_types: &dyn Fn(&str) -> bool,
+    allow_merged_interfaces: bool,
+) -> Option<(String, bool)> {
     if node.kind_name() != "type_identifier" {
         return None;
     }
     let name = read_text(node, source);
-    let binding = ts_receiver_type_binding(node, &name, source, class_types)?;
+    let (scope, declarations) = ts_receiver_type_declarations(node, &name, source, class_types);
+    let [binding] = declarations.as_slice() else {
+        if allow_merged_interfaces && !ts_merged_interface_bodies(scope, &declarations).is_empty() {
+            return Some((name, false));
+        }
+        return None;
+    };
     if binding.kind_name() == "import_specifier" {
         return Some((name, true));
     }
-    if class_types(binding.kind_name())
-        && ts_enclosing_scope(binding).is_some_and(|s| s.kind_name() == "program")
-    {
+    if class_types(binding.kind_name()) && scope.is_some_and(|s| s.kind_name() == "program") {
         return Some((name, false));
     }
     None
+}
+
+/// `_ts_destructured_name` (Graphify 0.9.124, #5612): the local name and
+/// property key of a simple object binding (`{ a }`, `{ key: a }`).
+pub fn ts_destructured_name(pattern: Node<'_>, source: &[u8]) -> Option<(String, String)> {
+    match pattern.kind_name() {
+        "shorthand_property_identifier_pattern" => {
+            let name = read_text(pattern, source);
+            Some((name.clone(), name))
+        }
+        "pair_pattern" => {
+            let key = pattern
+                .child_by_field_name("key")
+                .filter(|k| k.kind_name() == "property_identifier")?;
+            let value = pattern
+                .child_by_field_name("value")
+                .filter(|v| v.kind_name() == "identifier")?;
+            Some((read_text(value, source), read_text(key, source)))
+        }
+        _ => None,
+    }
+}
+
+/// `_ts_write_operand`: a write target without parentheses and erased type
+/// syntax (a type name is not written).
+fn ts_write_operand(mut target: Node<'_>) -> Node<'_> {
+    while matches!(
+        target.kind_name(),
+        "parenthesized_expression"
+            | "as_expression"
+            | "type_assertion"
+            | "non_null_expression"
+            | "satisfies_expression"
+    ) {
+        let kids = named(target)
+            .into_iter()
+            .filter(|c| !c.is_extra())
+            .collect::<Vec<_>>();
+        let next = if target.kind_name() == "type_assertion" {
+            kids.last()
+        } else {
+            kids.first()
+        };
+        let Some(next) = next else {
+            break;
+        };
+        target = *next;
+    }
+    target
+}
+
+/// `_ts_written_identifiers`: the identifiers on the left of a write,
+/// destructuring writes and a member write's base included.
+fn ts_written_identifiers<'t>(target: Node<'t>, out: &mut Vec<Node<'t>>) {
+    let target = ts_write_operand(target);
+    match target.kind_name() {
+        "identifier" | "shorthand_property_identifier_pattern" => out.push(target),
+        "pair_pattern" => {
+            if let Some(value) = target.child_by_field_name("value") {
+                ts_written_identifiers(value, out);
+            }
+        }
+        "assignment_pattern" | "object_assignment_pattern" => {
+            if let Some(left) = target.child_by_field_name("left") {
+                ts_written_identifiers(left, out);
+            }
+        }
+        "object_pattern" | "array_pattern" | "rest_pattern" => {
+            for child in named(target) {
+                ts_written_identifiers(child, out);
+            }
+        }
+        "member_expression" | "subscript_expression" => {
+            if let Some(base) = target.child_by_field_name("object") {
+                let base = ts_write_operand(base);
+                if base.kind_name() == "identifier" {
+                    out.push(base);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Potential writes per watched name (see [`ts_destructuring_facts`]).
+pub type TsAliasWrites<'t> = BTreeMap<String, Vec<Node<'t>>>;
+/// `_ts_destructuring_facts` (Graphify 0.9.124, #5612): the names object
+/// destructuring binds anywhere in the file (they need a lexical lookup),
+/// and per watched name the potential writes to it: the written
+/// identifier, or the `for ... in/of` statement for a bare or `var` loop
+/// target (it can assign an enclosing binding).
+pub fn ts_destructuring_facts<'t>(
+    root: Node<'t>,
+    source: &[u8],
+) -> (BTreeSet<String>, TsAliasWrites<'t>) {
+    let mut names = BTreeSet::new();
+    let mut receivers = BTreeSet::new();
+    let mut potential_writes: Vec<(Node<'t>, Option<Node<'t>>)> = vec![];
+    for node in super::resolution_facts::walk(root) {
+        let mut target = None;
+        match node.kind_name() {
+            "variable_declarator" => {
+                let pattern = node.child_by_field_name("name");
+                let value = node.child_by_field_name("value");
+                if let Some(pattern) = pattern.filter(|p| p.kind_name() == "object_pattern")
+                    && !value.is_some_and(|v| js_value_is_require(v, source))
+                {
+                    js_collect_pattern_idents(pattern, source, &mut names);
+                    if let Some(value) = value.filter(|v| v.kind_name() == "identifier") {
+                        receivers.insert(read_text(value, source));
+                    }
+                }
+                if node
+                    .parent()
+                    .is_some_and(|p| p.kind_name() == "variable_declaration")
+                    && value.is_some()
+                {
+                    target = pattern;
+                }
+            }
+            "assignment_expression" | "augmented_assignment_expression" => {
+                target = node.child_by_field_name("left");
+            }
+            "update_expression" => target = node.child_by_field_name("argument"),
+            "for_in_statement" => {
+                let kind = node.child_by_field_name("kind");
+                if kind.is_none_or(|k| k.kind_name() == "var") {
+                    target = node.child_by_field_name("left");
+                }
+            }
+            _ => {}
+        }
+        if let Some(target) = target {
+            let lp = (node.kind_name() == "for_in_statement").then_some(node);
+            potential_writes.push((target, lp));
+        }
+    }
+    let mut writes = TsAliasWrites::new();
+    if !names.is_empty() {
+        for (target, lp) in potential_writes {
+            let mut idents = vec![];
+            ts_written_identifiers(target, &mut idents);
+            for ident in idents {
+                let name = read_text(ident, source);
+                if names.contains(&name) || receivers.contains(&name) {
+                    writes.entry(name).or_default().push(lp.unwrap_or(ident));
+                }
+            }
+        }
+    }
+    (names, writes)
+}
+
+/// `_ts_destructured_call_binding` (Graphify 0.9.124, #5612): for a call of
+/// `name` bound by `const { ..., key: name } = param` directly in `block`
+/// (one such binding, unannotated, the receiver a required parameter
+/// annotated with a named object type of this file or a named import, or
+/// merged interfaces), `(end byte of the declarator, member, type name,
+/// imported)`; `None` when the alias or the receiver may be written in the
+/// scope binding it.
+pub fn ts_destructured_call_binding<'t>(
+    block: Node<'t>,
+    name: &str,
+    source: &[u8],
+    bindings: &mut JsReceiverBindings,
+    writes: &TsAliasWrites<'t>,
+    class_types: &dyn Fn(&str) -> bool,
+) -> Option<(usize, String, String, bool)> {
+    let mut matches = vec![];
+    for declaration in named(block) {
+        let kind = declaration.child_by_field_name("kind");
+        if declaration.kind_name() != "lexical_declaration"
+            || kind.is_none_or(|k| k.kind_name() != "const")
+        {
+            continue;
+        }
+        for declarator in named(declaration) {
+            let pattern = declarator.child_by_field_name("name");
+            let value = declarator.child_by_field_name("value");
+            let (Some(pattern), Some(value)) = (pattern, value) else {
+                continue;
+            };
+            if pattern.kind_name() != "object_pattern"
+                || pattern.has_error()
+                || declarator.child_by_field_name("type").is_some()
+                || value.kind_name() != "identifier"
+            {
+                continue;
+            }
+            for property in named(pattern) {
+                if let Some((local, key)) = ts_destructured_name(property, source)
+                    && local == name
+                {
+                    matches.push((declarator.end_byte(), value, key));
+                }
+            }
+        }
+    }
+    let [(end_byte, receiver, member)] = matches.as_slice() else {
+        return None;
+    };
+    let annotation = ts_parameter_annotation(*receiver, source, bindings)?;
+    let (type_name, imported) = ts_named_receiver_type_with(annotation, source, class_types, true)?;
+    let receiver_name = read_text(*receiver, source);
+    let receiver_scope = bindings.binding_scope(*receiver, &receiver_name, source);
+    for (ident_name, scope) in [
+        (name, Some(block)),
+        (receiver_name.as_str(), receiver_scope),
+    ] {
+        for write in writes.get(ident_name).into_iter().flatten() {
+            let mut write_scope = bindings.binding_scope(*write, ident_name, source);
+            // The lexical index stops at switch bodies: a write enclosed
+            // there may reach the binding.
+            while let Some(s) = write_scope.filter(|s| s.kind_name() == "switch_body") {
+                write_scope = bindings.binding_scope(s, ident_name, source);
+            }
+            if write_scope == scope {
+                return None;
+            }
+        }
+    }
+    Some((*end_byte, member.clone(), type_name, imported))
+}
+
+/// `_ts_required_direct_methods` (Graphify 0.9.124, #5612): the
+/// unambiguous, required callable members with identifier keys of the
+/// given bodies (methods; function-typed properties of an object alias),
+/// in declaration order; empty when a body has errors or, across merged
+/// bodies, a key could overlap another.
+pub fn ts_required_direct_methods<'t>(
+    bodies: &[Node<'t>],
+    source: &[u8],
+) -> Vec<(String, Node<'t>)> {
+    let mut members: Vec<(String, Option<Node<'t>>)> = vec![];
+    let set = |members: &mut Vec<(String, Option<Node<'t>>)>, name: String, v| match members
+        .iter_mut()
+        .find(|(n, _)| *n == name)
+    {
+        Some(slot) => slot.1 = v,
+        None => members.push((name, v)),
+    };
+    for body in bodies {
+        if body.has_error() {
+            return vec![];
+        }
+        for member in named(*body) {
+            let Some(mut ident) = member.child_by_field_name("name") else {
+                continue;
+            };
+            if ident.kind_name() == "computed_property_name" {
+                let key = named(ident).into_iter().find(|c| !c.is_extra());
+                match key.filter(|k| matches!(k.kind_name(), "string" | "number")) {
+                    Some(key) => ident = key,
+                    None => {
+                        // A dynamic key could overlap an identifier in
+                        // another block.
+                        if bodies.len() > 1 {
+                            return vec![];
+                        }
+                        continue;
+                    }
+                }
+            }
+            if ident.kind_name() == "string"
+                && !named(ident)
+                    .iter()
+                    .any(|c| c.kind_name() == "escape_sequence")
+            {
+                // A literal spelling can duplicate an identifier-keyed method.
+                let text = read_text(ident, source);
+                let inner = text
+                    .get(1..text.len().saturating_sub(1))
+                    .unwrap_or_default()
+                    .to_string();
+                set(&mut members, inner, None);
+            } else if ident.kind_name() == "property_identifier" {
+                let name = read_text(ident, source);
+                let required = !members.iter().any(|(n, _)| *n == name)
+                    && !children(member)
+                        .iter()
+                        .any(|c| matches!(c.kind_name(), "?" | "get" | "set"))
+                    && (member.kind_name() == "method_signature"
+                        || (body.kind_name() == "object_type"
+                            && super::engine::ts_function_property(member)));
+                set(&mut members, name, required.then_some(member));
+            } else if bodies.len() > 1 && ident.kind_name() == "string" {
+                // An escaped key could also overlap an identifier in
+                // another block.
+                return vec![];
+            }
+        }
+    }
+    members
+        .into_iter()
+        .filter_map(|(name, member)| Some((name, member?)))
+        .collect()
 }
 
 /// `_ts_property_shape` (Graphify 0.9.123, 809666e5): only the explicitly

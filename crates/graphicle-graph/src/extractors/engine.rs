@@ -302,6 +302,13 @@ pub(crate) struct Engine<'a, 't> {
     /// TypeScript: the rebound (scope, name) pairs of the file, computed on
     /// first use (Graphify 0.9.124, #5614).
     pub ts_rebound_aliases: Option<BTreeSet<(Option<usize>, String)>>,
+    /// TypeScript calls through destructured methods (Graphify 0.9.124,
+    /// #5612): the file's destructured names and the potential writes to
+    /// them (computed on first use), per `(block, name)` the binding read,
+    /// and per merged-interface member node its owner id and member name.
+    pub ts_destructuring: Option<(BTreeSet<String>, super::engine_scope::TsAliasWrites<'t>)>,
+    pub ts_destructured_methods: BTreeMap<(usize, String), Option<(usize, String, String, bool)>>,
+    pub ts_merged_methods: BTreeMap<usize, (String, String)>,
     /// JS/TS: names an import binds to a module outside the corpus
     /// (`_js_external_import_names`), computed on first use.
     pub js_external_imports: Option<BTreeSet<String>>,
@@ -619,6 +626,48 @@ impl<'a, 't> Engine<'a, 't> {
             &|kind| class_types.contains(kind),
             0,
         )
+    }
+    /// The extractor's `ts_object_literal_type`: the object type `value`
+    /// holds, unless it is the argument of a shadowed `Readonly`.
+    pub fn ts_object_literal_body(&mut self, value: Node<'t>) -> Option<Node<'t>> {
+        self.ts_utility_bindings(value, false);
+        let declaration_file = self.ts_declaration_file();
+        let source = self.source;
+        let readonly = self.ts_readonly_bindings.as_ref().unwrap();
+        super::engine_scope::ts_object_literal_type(value, source).filter(|body| {
+            !(body.parent().is_some_and(|p| p.kind() == "type_arguments")
+                && super::engine_scope::ts_has_readonly_binding(
+                    *body,
+                    source,
+                    declaration_file,
+                    readonly,
+                ))
+        })
+    }
+    /// The `(end byte, member, type, imported)` of a call of `name` through
+    /// a `const { name } = param` destructuring in `block` (Graphify
+    /// 0.9.124, #5612).
+    pub fn ts_destructured_method_at(
+        &mut self,
+        block: Node<'t>,
+        name: &str,
+    ) -> Option<(usize, String, String, bool)> {
+        let key = (block.id(), name.to_string());
+        if !self.ts_destructured_methods.contains_key(&key) {
+            let source = self.source;
+            let class_types = &self.config.class_types;
+            let writes = &self.ts_destructuring.as_ref()?.1;
+            let hit = super::engine_scope::ts_destructured_call_binding(
+                block,
+                name,
+                source,
+                &mut self.ts_property_receiver_bindings,
+                writes,
+                &|kind| class_types.contains(kind),
+            );
+            self.ts_destructured_methods.insert(key.clone(), hit);
+        }
+        self.ts_destructured_methods[&key].clone()
     }
     /// `ts_direct_property_receiver` (Graphify 0.9.123, 809666e5, #5585):
     /// `[shape, [[property, asserted], ...]]` for a call receiver
@@ -1506,6 +1555,20 @@ impl<'a, 't> Engine<'a, 't> {
             }
         }
         let fresh = !self.seen.contains(&id);
+        // A merged interface's member owns its emitted node only when no
+        // same-named method claimed the id first (Graphify 0.9.124, #5612).
+        if fresh
+            && let Some((owner, member)) = self.ts_merged_methods.get(&n.id()).cloned()
+            && let Some(node) = self.nodes.iter_mut().find(|v| v["id"] == owner.as_str())
+        {
+            if !node["_ts_required_direct_methods"].is_array() {
+                node["_ts_required_direct_methods"] = json!([]);
+            }
+            node["_ts_required_direct_methods"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(member));
+        }
         self.add_node(
             &id,
             &format!("{}{name}()", if parent.is_some() { "." } else { "" }),
@@ -2472,6 +2535,9 @@ pub fn extract_generic_with(
         ts_property_receiver_types: BTreeMap::new(),
         ts_scopes: TsCallableScopes::default(),
         ts_rebound_aliases: None,
+        ts_destructuring: None,
+        ts_destructured_methods: BTreeMap::new(),
+        ts_merged_methods: BTreeMap::new(),
         js_external_imports: None,
         field_order: vec![],
         java_static_fields: vec![],

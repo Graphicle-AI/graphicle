@@ -2657,6 +2657,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                 "_ts_fields",
                 "_ts_static_fields",
                 "_ts_property_shape",
+                "_ts_required_direct_methods",
                 "_py_fixture",
                 "_cpp_qualified",
                 "_cpp_class_kind",

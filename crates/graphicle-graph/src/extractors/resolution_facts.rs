@@ -1310,13 +1310,23 @@ pub struct TsCallableScope {
 }
 impl TsCallableScope {
     /// The scope a file's result records; `None` when it owns no callable
-    /// body.
+    /// body and binds no call locally (Graphify 0.9.124, #5612).
     pub fn from_result(
         bodies: Option<&serde_json::Value>,
         offsets: Option<&serde_json::Value>,
         alias_calls: Option<&serde_json::Value>,
     ) -> Option<Self> {
-        let bodies = bodies?.as_object().filter(|b| !b.is_empty())?;
+        let empty = serde_json::Map::new();
+        let bodies = bodies
+            .and_then(serde_json::Value::as_object)
+            .unwrap_or(&empty);
+        if bodies.is_empty()
+            && offsets
+                .and_then(serde_json::Value::as_array)
+                .is_none_or(Vec::is_empty)
+        {
+            return None;
+        }
         let span = |v: &serde_json::Value| -> Option<(usize, usize)> {
             let a = v.as_array()?;
             Some((a.first()?.as_u64()? as usize, a.get(1)?.as_u64()? as usize))
