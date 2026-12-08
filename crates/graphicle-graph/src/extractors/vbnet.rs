@@ -458,13 +458,17 @@ fn declared_type(as_clause: Option<&str>, initializer: Option<&str>) -> Option<S
     let m = NEW.captures(initializer.trim())?;
     (!GENERIC.is_match(&m[2])).then(|| m[1].to_string())
 }
+/// The first named child of `node` of `kind`.
+fn first<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+    named(node).into_iter().find(|c| c.kind() == kind)
+}
 /// `method_locals`: names declared in a method (parameters, locals, loop
 /// and catch variables), casefolded, each to its declared type as written,
 /// or None when it has none or is declared twice (a rebinding poisons the
 /// name, as in the C# table).
-fn method_locals(body: Node<'_>, source: &[u8]) -> HashMap<String, Option<String>> {
+fn method_locals<'t>(body: Node<'t>, source: &[u8]) -> HashMap<String, Option<String>> {
     let mut table: HashMap<String, Option<String>> = HashMap::new();
-    let mut declare = |identifier: Node<'_>, as_clause: Option<Node<'_>>, initializer: Option<Node<'_>>| {
+    let mut declare = |identifier: Node<'t>, as_clause: Option<Node<'t>>, initializer: Option<Node<'t>>| {
         let key = casefold(&read_text(identifier, source));
         let declared = declared_type(
             as_clause.map(|n| read_text(n, source)).as_deref(),
@@ -473,7 +477,6 @@ fn method_locals(body: Node<'_>, source: &[u8]) -> HashMap<String, Option<String
         let poisoned = table.contains_key(&key);
         table.insert(key, if poisoned { None } else { declared });
     };
-    let first = |node: Node<'_>, kind: &str| named(node).into_iter().find(|c| c.kind() == kind);
     if let Some(parameters) = body.child_by_field_name("parameters") {
         for parameter in named(parameters) {
             if parameter.kind() == "parameter"
