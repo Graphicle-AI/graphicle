@@ -776,14 +776,26 @@ pub fn resolve_js_module_path(raw: &str, start: Option<&Path>) -> Option<PathBuf
     }
     let aliases = load_tsconfig_aliases(start);
     let base = load_tsconfig_base_url(start);
+    // A matching alias whose targets all miss on disk yields a phantom
+    // candidate. tsc then falls back to normal module resolution, so the
+    // phantom is kept only as a last resort, after package imports and
+    // workspace packages (Graphify 0.9.126, #5714).
+    let mut alias_fallback = None;
     if let Some(p) = resolve_tsconfig_alias(raw, &aliases, base.as_deref()) {
-        return Some(resolve_js_import_path(&p));
+        let alias_path = resolve_js_import_path(&p);
+        if crate::inputs::is_file(&alias_path) {
+            return Some(alias_path);
+        }
+        alias_fallback = Some(alias_path);
     }
     if let Some(p) = resolve_package_import(raw, start) {
         return Some(p);
     }
     if let Some(p) = resolve_workspace_import(raw, start) {
         return Some(p);
+    }
+    if alias_fallback.is_some() {
+        return alias_fallback;
     }
     // Unmapped `@/` project-root convention fallback (#3357). Active only when
     // no tsconfig.json/jsconfig.json exists in the upward tree.
