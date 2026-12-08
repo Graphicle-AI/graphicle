@@ -606,11 +606,11 @@ pub fn normalize_ids<P: PerFile>(
                         .flatten()
                 })
                 .map(|entry| {
-                entry
-                    .iter()
-                    .map(|(old, new)| (format!("{old}_"), format!("{new}_")))
-                    .collect()
-            })
+                    entry
+                        .iter()
+                        .map(|(old, new)| (format!("{old}_"), format!("{new}_")))
+                        .collect()
+                })
         });
         let Some(entry) = entry else {
             continue;

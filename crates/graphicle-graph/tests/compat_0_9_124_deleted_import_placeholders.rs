@@ -62,7 +62,10 @@ fn incremental_update_keeps_unresolved_placeholder_after_delete() {
         (
             vec![
                 ("foo.h", "int foo(void);\n"),
-                ("main.c", "#include \"foo.h\"\nint main(void) { return 0; }\n"),
+                (
+                    "main.c",
+                    "#include \"foo.h\"\nint main(void) { return 0; }\n",
+                ),
             ],
             "foo.h",
         ),

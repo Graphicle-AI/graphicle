@@ -974,7 +974,8 @@ impl<'a, 't> Engine<'a, 't> {
         if self.is("typescript")
             && t == "property_signature"
             && let Some(class) = parent.filter(|p| !p.is_empty())
-            && n.parent().is_some_and(|p| p.kind_name() == "interface_body")
+            && n.parent()
+                .is_some_and(|p| p.kind_name() == "interface_body")
             && self.ts_indexed_callable_property(n)
         {
             let name = n

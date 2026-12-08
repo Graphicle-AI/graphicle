@@ -112,7 +112,11 @@ fn owned_by(methods: &BTreeSet<(String, String)>, owners: &[&str]) -> usize {
         .count()
 }
 
-fn has_call(calls: &BTreeSet<(String, String, String, String)>, caller: &str, target: &str) -> bool {
+fn has_call(
+    calls: &BTreeSet<(String, String, String, String)>,
+    caller: &str,
+    target: &str,
+) -> bool {
     calls.contains(&(
         caller.to_string(),
         target.to_string(),
@@ -262,7 +266,10 @@ export interface BadEscapes {
     assert_eq!(owned_by(&methods, &["BadEscapes"]), 0, "{methods:?}");
     let calls = calls(&result);
     for target in [".run()", ".hexRun()", ".braceRun()", ".midRun()"] {
-        assert!(has_call(&calls, "invokeAll()", target), "{target}: {calls:?}");
+        assert!(
+            has_call(&calls, "invokeAll()", target),
+            "{target}: {calls:?}"
+        );
     }
 }
 
@@ -286,8 +293,15 @@ fn indexed_access_inherited_interface_members_and_shadowing() {
         ),
     ]);
     let methods = methods(&result);
-    assert!(methods.contains(&("Runner".into(), ".execute()".into())), "{methods:?}");
-    assert_eq!(owned_by(&methods, &["BadRunner", "CycHolder"]), 0, "{methods:?}");
+    assert!(
+        methods.contains(&("Runner".into(), ".execute()".into())),
+        "{methods:?}"
+    );
+    assert_eq!(
+        owned_by(&methods, &["BadRunner", "CycHolder"]),
+        0,
+        "{methods:?}"
+    );
     let calls = calls(&result);
     assert!(has_call(&calls, "call()", ".execute()"), "{calls:?}");
 }

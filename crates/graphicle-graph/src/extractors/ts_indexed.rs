@@ -7,7 +7,7 @@
 //! (and their `extends`), object type aliases and generic arguments, up to
 //! 16 nested steps; anything ambiguous is no callable.
 use super::base::read_text;
-use super::engine_scope::{ts_object_literal_type, ts_receiver_type_binding};
+use super::engine_scope::ts_receiver_type_binding;
 use super::engine_types::{KindName, named};
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
@@ -34,7 +34,11 @@ pub fn ts_unwrap_type(node: Option<Node<'_>>) -> Option<Node<'_>> {
         && matches!(n.kind_name(), "type_annotation" | "parenthesized_type")
     {
         let inner: Vec<_> = named(n).into_iter().filter(|c| !c.is_extra()).collect();
-        node = if inner.len() == 1 { Some(inner[0]) } else { None };
+        node = if inner.len() == 1 {
+            Some(inner[0])
+        } else {
+            None
+        };
     }
     node
 }
@@ -185,7 +189,10 @@ fn bind_type_arguments<'t>(
         .into_iter()
         .filter(|p| p.kind_name() == "type_parameter")
         .collect();
-    let args: Vec<_> = named(args_node).into_iter().filter(|a| !a.is_extra()).collect();
+    let args: Vec<_> = named(args_node)
+        .into_iter()
+        .filter(|a| !a.is_extra())
+        .collect();
     if params.is_empty() || args.is_empty() || args.len() > params.len() {
         return None;
     }
@@ -204,7 +211,10 @@ fn bind_type_arguments<'t>(
             let default = param
                 .child_by_field_name("value")
                 .filter(|d| !d.has_error())?;
-            let inner: Vec<_> = named(default).into_iter().filter(|c| !c.is_extra()).collect();
+            let inner: Vec<_> = named(default)
+                .into_iter()
+                .filter(|c| !c.is_extra())
+                .collect();
             let [value] = inner.as_slice() else {
                 return None;
             };
@@ -293,7 +303,10 @@ fn lookup_member<'t>(
             if matches.is_empty() {
                 return (false, None);
             }
-            if matches.iter().any(|m| m.kind_name() == "property_signature") {
+            if matches
+                .iter()
+                .any(|m| m.kind_name() == "property_signature")
+            {
                 if matches.len() != 1 {
                     return (true, None);
                 }

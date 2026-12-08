@@ -21,10 +21,9 @@ fn run(project: &Path, command: &str) {
 type Edge = (String, String, String, String);
 
 fn edges(project: &Path) -> BTreeSet<Edge> {
-    let graph: Value = serde_json::from_str(
-        &fs::read_to_string(project.join(".graphicle/graph.json")).unwrap(),
-    )
-    .unwrap();
+    let graph: Value =
+        serde_json::from_str(&fs::read_to_string(project.join(".graphicle/graph.json")).unwrap())
+            .unwrap();
     let text = |v: &Value| v.as_str().unwrap_or("").to_string();
     graph
         .get("links")
@@ -70,7 +69,8 @@ fn write_nested_tree(root: &Path, barrel_target: &str) {
 }
 
 fn no_app_edge_to_x(got: &BTreeSet<Edge>) -> bool {
-    !got.iter().any(|e| e.1 == "lib_x_x" && e.0.starts_with("app"))
+    !got.iter()
+        .any(|e| e.1 == "lib_x_x" && e.0.starts_with("app"))
 }
 
 fn calls_z(want: &BTreeSet<Edge>) -> bool {

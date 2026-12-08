@@ -174,7 +174,8 @@ pub fn deleted_import_partners(
             }
             let src = node_source.get(text(edge, "source").as_str());
             let tgt = node_source.get(text(edge, "target").as_str());
-            if src.is_some_and(|s| affected.contains(s)) || tgt.is_some_and(|t| affected.contains(t))
+            if src.is_some_and(|s| affected.contains(s))
+                || tgt.is_some_and(|t| affected.contains(t))
             {
                 added.insert(edge_file);
             }
@@ -198,10 +199,8 @@ pub fn deleted_import_partners(
 /// as ns from`, `export { a, b as c } from`, `export type { T } from`. A match
 /// inside a comment only widens the re-extraction.
 static JS_REEXPORT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(
-        r#"\bexport\s+(?:type\s+)?(?:\*(?:\s*as\s+[\w$]+)?|\{[^}]*\})\s*from\s*['"]"#,
-    )
-    .unwrap()
+    regex::Regex::new(r#"\bexport\s+(?:type\s+)?(?:\*(?:\s*as\s+[\w$]+)?|\{[^}]*\})\s*from\s*['"]"#)
+        .unwrap()
 });
 fn is_js_source(source: &str) -> bool {
     let suffix = Path::new(source)
@@ -253,8 +252,7 @@ pub fn js_barrel_importers(
         let Some(owner) = source_of(edge, "source_file") else {
             continue;
         };
-        if !is_js_source(&owner) || !["imports", "imports_from", "re_exports"].contains(&relation)
-        {
+        if !is_js_source(&owner) || !["imports", "imports_from", "re_exports"].contains(&relation) {
             continue;
         }
         if relation == "re_exports" {

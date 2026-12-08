@@ -78,10 +78,17 @@ fn switch_source(ident: &str, case_body: &str) -> String {
 }
 
 fn assert_clean(result: &Value, context: &str) {
-    assert!(no_parse_errors(result), "{context}: {}", result["parse_errors"]);
+    assert!(
+        no_parse_errors(result),
+        "{context}: {}",
+        result["parse_errors"]
+    );
     let labels = labels(result);
     assert!(labels.contains(&"f()".to_string()), "{context}: {labels:?}");
-    assert!(labels.contains(&"later()".to_string()), "{context}: {labels:?}");
+    assert!(
+        labels.contains(&"later()".to_string()),
+        "{context}: {labels:?}"
+    );
     // The broken parse reads `switch kind { ... }` as a call to `kind`.
     assert!(!raw_callees(result).contains("kind"), "{context}");
 }
