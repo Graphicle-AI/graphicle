@@ -2322,6 +2322,80 @@ impl<'a, 't> Engine<'a, 't> {
             }
         }
     }
+    /// Python (Graphify 0.9.127, #5658): the parameters and locals each
+    /// nested function sees from its enclosing functions (LEGB; class
+    /// scopes are skipped, as Python skips them). A captured variable passed
+    /// as an argument is a value, never a same-named corpus function.
+    /// Walking outward, a name a nearer scope imports, defines with `def` or
+    /// declares `global` hides the same name further out; a nested `def` is
+    /// not a variable binding here, so it still resolves through the lexical
+    /// scope map; a comprehension target stays inside its comprehension.
+    fn python_enclosing_locals(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let funcs: BTreeMap<&str, Node<'t>> = self
+            .bodies
+            .iter()
+            .filter_map(|(id, body)| {
+                body.parent()
+                    .filter(|f| f.kind_name() == "function_definition")
+                    .map(|f| (id.as_str(), f))
+            })
+            .collect();
+        let mut claims_cache: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut visible_cache: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut claims = |scope: &str| -> BTreeSet<String> {
+            claims_cache
+                .entry(scope.to_string())
+                .or_insert_with(|| {
+                    let mut out = self
+                        .lexical
+                        .get(scope)
+                        .map(|m| m.keys().cloned().collect::<BTreeSet<_>>())
+                        .unwrap_or_default();
+                    if let Some(func) = funcs.get(scope) {
+                        out.extend(python_local_import_names(*func, self.source));
+                        out.extend(python_global_names(*func, self.source));
+                    }
+                    out
+                })
+                .clone()
+        };
+        let mut visible = |scope: &str| -> BTreeSet<String> {
+            visible_cache
+                .entry(scope.to_string())
+                .or_insert_with(|| match funcs.get(scope) {
+                    None => self.locals.get(scope).cloned().unwrap_or_default(),
+                    Some(func) => {
+                        let globals = python_global_names(*func, self.source);
+                        python_local_bound_names_with(*func, self.source, false)
+                            .into_iter()
+                            .filter(|n| !globals.contains(n))
+                            .collect()
+                    }
+                })
+                .clone()
+        };
+        let mut out = BTreeMap::new();
+        for (caller, _) in &self.bodies {
+            let mut bound = BTreeSet::new();
+            let mut claimed = claims(caller.as_str());
+            let mut seen = BTreeSet::from([caller.clone()]);
+            let mut scope = self.parents.get(caller).filter(|s| !s.is_empty()).cloned();
+            while let Some(s) = scope {
+                if !seen.insert(s.clone()) {
+                    break;
+                }
+                let scope_locals = visible(s.as_str());
+                bound.extend(scope_locals.difference(&claimed).cloned());
+                claimed.extend(scope_locals);
+                claimed.extend(claims(s.as_str()));
+                scope = self.parents.get(&s).filter(|p| !p.is_empty()).cloned();
+            }
+            if !bound.is_empty() {
+                out.insert(caller.clone(), bound);
+            }
+        }
+        out
+    }
     fn module_dispatch(&mut self, n: Node<'t>, caller: &str, locals: &BTreeSet<String>) {
         if (self.is("python")
             && matches!(n.kind_name(), "function_definition" | "class_definition"))
@@ -2780,6 +2854,11 @@ impl<'a, 't> Engine<'a, 't> {
                     .insert(body.id(), js_enclosing_bound_names(closure, self.source));
             }
         }
+        let python_enclosing = if self.is("python") {
+            self.python_enclosing_locals()
+        } else {
+            BTreeMap::new()
+        };
         for (caller, body) in self.bodies.clone() {
             let mut table = receiver_tables.remove(&body.id()).unwrap_or_default();
             if self.is("ruby") {
@@ -2792,6 +2871,7 @@ impl<'a, 't> Engine<'a, 't> {
                 .cloned()
                 .unwrap_or_default();
             extra.extend(java_locals.get(&body.id()).into_iter().flatten().cloned());
+            extra.extend(python_enclosing.get(&caller).into_iter().flatten().cloned());
             self.walk_calls(body, &caller, &table, &extra);
         }
         for (caller, n) in self.initializers.clone() {
@@ -3314,6 +3394,23 @@ fn python_call_shadowed_by_local_import(node: Node<'_>, name: &str, source: &[u8
         n = parent;
     }
     false
+}
+/// `_python_local_import_names`: the names a Python function body's own
+/// import statements bind (nested scopes excluded).
+fn python_local_import_names(func: Node<'_>, source: &[u8]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut stack = func.child_by_field_name("body").map(children).unwrap_or_default();
+    while let Some(child) = stack.pop() {
+        match child.kind_name() {
+            "function_definition" | "class_definition" | "lambda" => {}
+            "import_statement" | "import_from_statement" => {
+                out.extend(python_import_bound_names(child, source));
+                stack.extend(children(child));
+            }
+            _ => stack.extend(children(child)),
+        }
+    }
+    out
 }
 /// `name in _python_local_import_names(parent)`: the body's own import
 /// statements (nested scopes excluded) bind `name`.

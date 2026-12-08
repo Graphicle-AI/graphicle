@@ -206,6 +206,15 @@ pub fn python_collect_assignment_targets(
     }
 }
 fn python_bind_walk(n: Node<'_>, source: &[u8], out: &mut BTreeSet<String>, with_alias: bool) {
+    python_bind_walk_with(n, source, out, with_alias, true)
+}
+fn python_bind_walk_with(
+    n: Node<'_>,
+    source: &[u8],
+    out: &mut BTreeSet<String>,
+    with_alias: bool,
+    comprehension_targets: bool,
+) {
     for child in children(n) {
         if matches!(
             child.kind_name(),
@@ -214,7 +223,10 @@ fn python_bind_walk(n: Node<'_>, source: &[u8], out: &mut BTreeSet<String>, with
             continue;
         }
         match child.kind_name() {
-            "assignment" | "for_statement" | "for_in_clause" => {
+            "assignment" | "for_statement" => {
+                python_collect_assignment_targets(child.child_by_field_name("left"), source, out)
+            }
+            "for_in_clause" if comprehension_targets => {
                 python_collect_assignment_targets(child.child_by_field_name("left"), source, out)
             }
             "named_expression" => {
@@ -239,15 +251,45 @@ fn python_bind_walk(n: Node<'_>, source: &[u8], out: &mut BTreeSet<String>, with
             }
             _ => {}
         }
-        python_bind_walk(child, source, out, with_alias);
+        python_bind_walk_with(child, source, out, with_alias, comprehension_targets);
     }
 }
 pub fn python_local_bound_names(n: Node<'_>, source: &[u8]) -> BTreeSet<String> {
+    python_local_bound_names_with(n, source, true)
+}
+/// `_python_local_bound_names(..., comprehension_targets=...)`: with false,
+/// comprehension `for` targets are left out; Python binds them in the
+/// comprehension's own scope, so a nested function does not see them
+/// (Graphify 0.9.127, #5658).
+pub fn python_local_bound_names_with(
+    n: Node<'_>,
+    source: &[u8],
+    comprehension_targets: bool,
+) -> BTreeSet<String> {
     let mut out = python_param_names(n.child_by_field_name("parameters"), source);
     if let Some(body) = n.child_by_field_name("body") {
-        python_bind_walk(body, source, &mut out, true)
+        python_bind_walk_with(body, source, &mut out, true, comprehension_targets)
     }
     out
+}
+/// `_python_global_names` (Graphify 0.9.127, #5658): the names a Python
+/// function declares `global` (not in nested scopes).
+pub fn python_global_names(func: Node<'_>, source: &[u8]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut stack = func.child_by_field_name("body").map(children).unwrap_or_default();
+    while let Some(child) = stack.pop() {
+        match child.kind_name() {
+            "function_definition" | "class_definition" | "lambda" => {}
+            "global_statement" => names.extend(
+                children(child)
+                    .into_iter()
+                    .filter(|c| c.kind_name() == "identifier")
+                    .map(|c| read_text(c, source)),
+            ),
+            _ => stack.extend(children(child)),
+        }
+    }
+    names
 }
 pub fn python_module_bound_names(root: Node<'_>, source: &[u8]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
