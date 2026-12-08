@@ -214,7 +214,8 @@ pub fn is_file_node(graph: &Graph, node: usize) -> Result<bool> {
 }
 pub fn is_concept_node(graph: &Graph, node: usize) -> Result<bool> {
     let source = source(graph, node);
-    if !truthy(&source) {
+    // A non-string source file is no file (Graphify 0.9.122, cb2c2416).
+    if !source.is_string() || !truthy(&source) {
         return Ok(true);
     }
     Ok(!as_text(&source)?
@@ -258,6 +259,10 @@ pub fn god_nodes(
     top_n: i64,
     exclude_hubs_percentile: Option<f64>,
 ) -> Result<Vec<Value>> {
+    // Graphify 0.9.122 (cb2c2416): no ranking for a non-positive top_n.
+    if top_n <= 0 {
+        return Ok(vec![]);
+    }
     let degrees: Vec<_> = (0..graph.nodes.len()).map(|i| degree(graph, i)).collect();
     let mut threshold = None;
     if let Some(percent) = exclude_hubs_percentile
@@ -450,6 +455,9 @@ pub fn cross_community_surprises(
     communities: &Communities,
     top_n: i64,
 ) -> Result<Vec<Value>> {
+    if top_n <= 0 {
+        return Ok(vec![]);
+    }
     if communities.is_empty() {
         if graph.edge_count() == 0 || graph.nodes.len() > 5000 {
             return Ok(vec![]);
@@ -533,6 +541,9 @@ pub fn surprising_connections(
     communities: &Communities,
     top_n: i64,
 ) -> Result<Vec<Value>> {
+    if top_n <= 0 {
+        return Ok(vec![]);
+    }
     let mut sources = BTreeSet::new();
     for i in 0..graph.nodes.len() {
         let s = source(graph, i);

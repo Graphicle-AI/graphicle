@@ -430,10 +430,16 @@ fn query_loaded(
             )?);
         }
         _ => {
+            let top = a.number("top", 10)?;
+            // Graphify 0.9.122 (cb2c2416): a negative --top is an error;
+            // --top 0 lists nothing.
+            if top < 0 {
+                return Err("--top must be >= 0".into());
+            }
             let g = crate::serve_socket::shared_graph(&gp)?;
             let gods = crate::analyze::god_nodes(
                 &g,
-                a.number("top", 10)?,
+                top,
                 a.get("exclude-hubs")
                     .map(|_| a.float("exclude-hubs", 0.0))
                     .transpose()?,
