@@ -1101,7 +1101,9 @@ fn build_all(files: &[(PathBuf, String)], facts: &Facts) -> Vec<Option<FileIr>> 
 
 fn build_file(path: &Path, key: String, facts: &Facts) -> Option<FileIr> {
     // The builder bounds its own recursion (`MAX_DEPTH`) on big-stack
-    // workers, so a tree refused for its depth is still read here.
+    // workers, so a tree refused for its depth is still read here. In an
+    // extraction run the files the main pass skipped for their depth never
+    // get here: the run leaves them out of the precise pass.
     let tree = resolution_facts::parse_python_tree(path)
         .or_else(|| parse_cache::parse_any_depth(path, tree_sitter_python::LANGUAGE.into()))?;
     let root = tree.tree.root_node();

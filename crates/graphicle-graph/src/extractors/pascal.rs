@@ -916,8 +916,16 @@ pub fn extract(path: &Path) -> Result<Value> {
     parser
         .set_language(&graphicle_tree_sitter_pascal::LANGUAGE.into())
         .map_err(crate::Error::from)?;
-    let Some(mut tree) = crate::extractors::base::parse_within_depth(&mut parser, &source) else {
-        return Ok(extract_regex(path));
+    let mut tree = match crate::extractors::base::parse_checked(&mut parser, &source) {
+        Ok(tree) => tree,
+        // A tree past the depth limit skips the file: the regex fallback is
+        // for a unit the grammar could not parse, not for one refused here.
+        Err(Some(_)) => {
+            return Ok(crate::extract::content_failure(
+                json!({"nodes":[],"edges":[],"error":super::base::TOO_DEEP_ERROR}),
+            ));
+        }
+        Err(None) => return Ok(extract_regex(path)),
     };
     // A leading escaped apostrophe in a string, or a compiler directive
     // between a routine header and its `begin`, makes the grammar drop the
@@ -928,7 +936,7 @@ pub fn extract(path: &Path) -> Result<Value> {
         let masked = normalize_escaped_string_literals(&source);
         let masked = normalize_compiler_directives(masked.as_deref().unwrap_or(&source)).or(masked);
         if let Some(masked) = masked
-            && let Some(retry) = crate::extractors::base::parse_within_depth(&mut parser, &masked)
+            && let Some(retry) = crate::extractors::base::parse_or_decline(&mut parser, &masked)
             && parse_health(retry.root_node()) < parse_health(tree.root_node())
         {
             tree = retry;

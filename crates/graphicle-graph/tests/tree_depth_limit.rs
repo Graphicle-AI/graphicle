@@ -6,7 +6,10 @@
 //! generated file of nested brackets just past the limit; the same run
 //! still extracts an ordinary file next to it.
 use graphicle::api::{ExtractOptions, extract};
-use graphicle::extractors::base::{MAX_TREE_DEPTH, TOO_DEEP_ERROR, tree_depth};
+use graphicle::extractors::base::{
+    MAX_TREE_DEPTH, TOO_DEEP_ERROR, TooDeepScope, note_too_deep, parse_or_decline,
+    parse_within_depth, tree_depth,
+};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -172,5 +175,159 @@ fn files_just_under_the_limit_extract_on_an_eight_mib_stack() {
             "{}: {failed:?}",
             spec.0
         );
+    }
+}
+
+fn python_parser() -> tree_sitter::Parser {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .unwrap();
+    parser
+}
+
+#[test]
+fn only_the_extracted_files_refusals_skip_it() {
+    let file = Path::new("/project/a.py");
+    // Refusals of other files, however many, are not kept, and do not hide
+    // the file's own refusal.
+    let scope = TooDeepScope::begin(file);
+    for i in 0..40 {
+        note_too_deep(Some(PathBuf::from(format!("/project/other{i}.py")).as_path()), 600);
+    }
+    assert_eq!(scope.take(), None);
+    let scope = TooDeepScope::begin(file);
+    for i in 0..40 {
+        note_too_deep(Some(PathBuf::from(format!("/project/other{i}.py")).as_path()), 600);
+    }
+    note_too_deep(Some(file), 700);
+    assert_eq!(scope.take(), Some(700));
+    let scope = TooDeepScope::begin(file);
+    for i in 0..40 {
+        note_too_deep(Some(PathBuf::from(format!("/project/other{i}.py")).as_path()), 600);
+    }
+    note_too_deep(None, 650);
+    assert_eq!(scope.take(), Some(650));
+}
+
+#[test]
+fn a_refusal_outside_an_extraction_is_not_carried_into_the_next() {
+    note_too_deep(None, 600);
+    note_too_deep(Some(Path::new("/project/a.py")), 600);
+    let scope = TooDeepScope::begin(Path::new("/project/a.py"));
+    assert_eq!(scope.take(), None);
+}
+
+#[test]
+fn a_nested_extraction_keeps_the_outer_files_refusals() {
+    let outer = TooDeepScope::begin(Path::new("/project/outer.py"));
+    note_too_deep(None, 600);
+    let inner = TooDeepScope::begin(Path::new("/project/inner.py"));
+    assert_eq!(inner.take(), None);
+    assert_eq!(outer.take(), Some(600));
+    // Dropped without `take`, a scope restores the outer state too.
+    let outer = TooDeepScope::begin(Path::new("/project/outer.py"));
+    {
+        let _inner = TooDeepScope::begin(Path::new("/project/inner.py"));
+        note_too_deep(None, 900);
+    }
+    assert_eq!(outer.take(), None);
+}
+
+#[test]
+fn a_declined_speculative_parse_does_not_skip_the_file() {
+    let deep = nested(&FAMILIES[0], MAX_TREE_DEPTH + 10);
+    let mut parser = python_parser();
+    let scope = TooDeepScope::begin(Path::new("/project/a.py"));
+    assert!(parse_or_decline(&mut parser, &deep).is_none());
+    assert!(parse_or_decline(&mut parser, "x = 1\n").is_some());
+    assert_eq!(scope.take(), None);
+    let scope = TooDeepScope::begin(Path::new("/project/a.py"));
+    assert!(parse_within_depth(&mut parser, &deep).is_none());
+    assert!(scope.take().is_some_and(|d| d > MAX_TREE_DEPTH));
+}
+
+/// A Pascal unit past the limit is skipped, called directly too: the regex
+/// fallback (for a unit the grammar cannot parse) does not stand in for it.
+#[test]
+fn a_pascal_unit_past_the_limit_is_skipped_not_regex_extracted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("Deep.pas");
+    let n = MAX_TREE_DEPTH + 50;
+    std::fs::write(
+        &path,
+        format!(
+            "program Deep;\nvar x: Integer;\nprocedure Fine;\nbegin\nend;\nbegin\n  x := {}1{};\nend.\n",
+            "(".repeat(n),
+            ")".repeat(n)
+        ),
+    )
+    .unwrap();
+    let direct = graphicle::extractors::pascal::extract(&path).unwrap();
+    assert_eq!(direct["error"], TOO_DEEP_ERROR, "{direct}");
+    assert_eq!(direct["nodes"], serde_json::json!([]), "{direct}");
+    let result = graphicle::extract::extract_file(&path, Some(&root));
+    assert_eq!(result["error"], TOO_DEEP_ERROR, "{result}");
+    assert_eq!(result["nodes"], serde_json::json!([]));
+}
+
+/// The precise Python pass leaves out a file the main pass skipped for its
+/// depth: no edge comes from or leads into it.
+#[test]
+fn the_precise_pass_leaves_out_a_file_skipped_for_its_depth() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let deep = root.join("deep.py");
+    std::fs::write(
+        &deep,
+        format!(
+            "def f():\n    pass\n\n\ndef g():\n    f()\n\n\nx = {}\n",
+            nested(&("", "", "(", "1", ")", ""), MAX_TREE_DEPTH + 50)
+        ),
+    )
+    .unwrap();
+    let ok = root.join("ok.py");
+    std::fs::write(
+        &ok,
+        "import deep\nfrom deep import f\n\n\ndef h():\n    deep.f()\n    f()\n",
+    )
+    .unwrap();
+    let out = extract(
+        &[deep.clone(), ok],
+        &ExtractOptions {
+            root: Some(root),
+            parallel: false,
+            use_cache: false,
+            precise: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let deep_text = deep.to_string_lossy().into_owned();
+    assert!(
+        strings(&out["failed_sources"]).contains(&deep_text),
+        "{}",
+        out["failed_sources"]
+    );
+    let ids: std::collections::HashSet<&str> = out["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["id"].as_str())
+        .collect();
+    for e in out["edges"].as_array().unwrap() {
+        // The precise pass's edges (`points_to`, `super_call`).
+        if e["relation"] != "calls"
+            || !matches!(e["resolution"].as_str(), Some("points_to" | "super_call"))
+        {
+            continue;
+        }
+        let sf = e["source_file"].as_str().unwrap_or("");
+        assert!(!sf.ends_with("deep.py"), "edge from the skipped file: {e}");
+        for end in ["source", "target"] {
+            let id = e[end].as_str().unwrap_or("");
+            assert!(ids.contains(id), "edge {end} {id} is no node: {e}");
+        }
     }
 }

@@ -727,7 +727,7 @@ pub fn recover(path: &Path, source: &[u8], original: Value) -> Value {
         if parser.set_language(&cpp_language()).is_err() {
             return original;
         }
-        let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, &view) else {
+        let Some(tree) = crate::extractors::base::parse_or_decline(&mut parser, &view) else {
             decline!("a branch view still has parse errors");
         };
         let root = tree.root_node();

@@ -295,7 +295,7 @@ pub fn extract_file(path: &Path, root: Option<&Path>) -> Value {
     let Some(kind) = get_extractor(path) else {
         return json!({"nodes":[],"edges":[]});
     };
-    extractors::base::clear_too_deep();
+    let too_deep = extractors::base::TooDeepScope::begin(path);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match kind.as_str() {
         "mcp_config" => Ok(crate::mcp_ingest::extract_mcp_config(path)),
         "package_manifest" => crate::manifest_ingest::extract_package_manifest(path),
@@ -317,7 +317,7 @@ pub fn extract_file(path: &Path, root: Option<&Path>) -> Value {
     // A tree nested deeper than the extractors walk was refused: the file is
     // skipped whatever the extractor made of the refusal (upstream's
     // RecursionError skip).
-    if extractors::base::take_too_deep(path).is_some() {
+    if too_deep.take().is_some() {
         log::warn!(
             "skipped {}: its syntax tree nests deeper than {} levels (recursion limit exceeded)",
             path.display(),
@@ -1555,6 +1555,15 @@ struct Failed {
     /// time they are listed.
     content: Vec<String>,
 }
+/// The sources skipped because a syntax tree of theirs nests deeper than
+/// [`extractors::base::MAX_TREE_DEPTH`] ([`extractors::base::TOO_DEEP_ERROR`]).
+fn too_deep_sources<P: PerFile>(per: &[P], paths: &[PathBuf]) -> BTreeSet<PathBuf> {
+    per.iter()
+        .zip(paths)
+        .filter(|(r, _)| r.at("error").as_str() == Some(extractors::base::TOO_DEEP_ERROR))
+        .map(|(_, p)| p.clone())
+        .collect()
+}
 /// The failed sources of a run (and a warning per file with syntax errors).
 /// The sources that failed (an error, or zero nodes from a wired extractor)
 /// and those the extractor declined by design (`skipped`, Graphify 0.9.94,
@@ -2221,6 +2230,9 @@ fn assemble_records(
     .then(|| extractors::resolution_js::source_corpus(corpus_paths));
     let _corpus = extractors::resolution_js::enter_source_corpus(corpus);
     let (failed, skipped) = per_dispatch!(&per, p => failed_sources(&p[..], paths));
+    // The files skipped for nesting past the depth limit: the precise
+    // Python pass leaves them out too, as the main pass did.
+    let too_deep = per_dispatch!(&per, p => too_deep_sources(&p[..], paths));
     per_dispatch!(&per, p => warn_symbolless_files(&p[..], paths, root));
     // A failed producer's partial payload must not overwrite the saved
     // definitions when the successful files are merged (Graphify 0.9.109,
@@ -2533,8 +2545,19 @@ fn assemble_records(
         None
     };
     if options.precise {
+        let precise_paths;
+        let python_paths = if too_deep.is_empty() {
+            paths
+        } else {
+            precise_paths = paths
+                .iter()
+                .filter(|p| !too_deep.contains(*p))
+                .cloned()
+                .collect::<Vec<_>>();
+            &precise_paths[..]
+        };
         extractors::precise_python::resolve(
-            paths,
+            python_paths,
             &nodes,
             edges.values(),
             &options.resolution_context_nodes,

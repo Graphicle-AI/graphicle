@@ -398,13 +398,16 @@ pub const MAX_TREE_DEPTH: usize = 500;
 pub const TOO_DEEP_ERROR: &str = "recursion_limit_exceeded";
 
 thread_local! {
-    /// The trees refused on this thread since [`clear_too_deep`]: the file
-    /// each came from when the parse knew it (`None`: the file being
-    /// extracted) and its depth. A few are kept, so a refused tree of
-    /// another file cannot hide the extracted file's own.
-    static TOO_DEEP: std::cell::RefCell<Vec<(Option<std::path::PathBuf>, usize)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    /// The file being extracted on this thread ([`TooDeepScope`]) and the
+    /// depth of the deepest of its trees refused so far. Only that file's
+    /// refusals are kept: one value per thread, however many trees of other
+    /// files a pass refuses meanwhile.
+    static TOO_DEEP: std::cell::RefCell<TooDeepState> =
+        const { std::cell::RefCell::new((None, None)) };
 }
+
+/// (the file being extracted, the deepest of its trees refused).
+type TooDeepState = (Option<std::path::PathBuf>, Option<usize>);
 
 /// The depth of `tree` (its root is at depth 1), counted without recursion;
 /// the count stops once it passes `stop`, so a deep tree costs no more than
@@ -442,29 +445,67 @@ pub fn too_deep(tree: &tree_sitter::Tree) -> Option<usize> {
 }
 
 /// Record that a tree of `path` (`None`: the file being extracted) was
-/// refused for its depth, for [`take_too_deep`].
+/// refused for its depth, for [`TooDeepScope::take`]. A refusal of another
+/// file, or one outside a [`TooDeepScope`], is not kept.
 pub fn note_too_deep(path: Option<&Path>, depth: usize) {
     TOO_DEEP.with(|slot| {
-        let mut noted = slot.borrow_mut();
-        if noted.len() < 16 {
-            noted.push((path.map(Path::to_path_buf), depth));
+        let mut state = slot.borrow_mut();
+        let Some(current) = state.0.as_deref() else {
+            return;
+        };
+        if path.is_none_or(|p| p == current) {
+            state.1 = Some(state.1.map_or(depth, |d| d.max(depth)));
         }
     });
 }
 
-/// Forget the refusals noted on this thread.
-pub fn clear_too_deep() {
-    TOO_DEEP.with(|slot| slot.borrow_mut().clear());
+/// The extraction of one file on this thread: refusals noted while it is
+/// open ([`note_too_deep`]) count for that file. Dropping it (or
+/// [`Self::take`]) restores what an enclosing scope had noted.
+pub struct TooDeepScope {
+    outer: Option<TooDeepState>,
 }
 
-/// The depth of a tree of `path` refused since [`clear_too_deep`] (a
-/// refusal that named no file counts for `path`); the notes are cleared.
-pub fn take_too_deep(path: &Path) -> Option<usize> {
-    TOO_DEEP
-        .with(|slot| std::mem::take(&mut *slot.borrow_mut()))
-        .into_iter()
-        .find(|(from, _)| from.as_deref().is_none_or(|from| from == path))
-        .map(|(_, depth)| depth)
+impl TooDeepScope {
+    /// Open the scope for `path`, with nothing noted yet.
+    pub fn begin(path: &Path) -> Self {
+        let outer =
+            TOO_DEEP.with(|slot| slot.replace((Some(path.to_path_buf()), None)));
+        Self { outer: Some(outer) }
+    }
+
+    /// The depth of the deepest tree of the file refused since
+    /// [`Self::begin`]; the scope closes.
+    pub fn take(mut self) -> Option<usize> {
+        let outer = self.outer.take().unwrap_or_default();
+        TOO_DEEP.with(|slot| slot.replace(outer)).1
+    }
+}
+
+impl Drop for TooDeepScope {
+    fn drop(&mut self) {
+        if let Some(outer) = self.outer.take() {
+            TOO_DEEP.with(|slot| slot.replace(outer));
+        }
+    }
+}
+
+/// `parser.parse(source, None)`, or why there is no tree: `Err(Some(depth))`
+/// for a tree that nests deeper than [`MAX_TREE_DEPTH`] (refused, and noted
+/// for the file being extracted), `Err(None)` when the parser produced none.
+/// For the tree an extractor walks; a speculative re-parse whose refusal
+/// only means falling back to a tree already checked uses
+/// [`parse_or_decline`].
+pub fn parse_checked(
+    parser: &mut tree_sitter::Parser,
+    source: impl AsRef<[u8]>,
+) -> std::result::Result<tree_sitter::Tree, Option<usize>> {
+    let tree = parser.parse(source, None).ok_or(None)?;
+    if let Some(depth) = too_deep(&tree) {
+        note_too_deep(None, depth);
+        return Err(Some(depth));
+    }
+    Ok(tree)
 }
 
 /// `parser.parse(source, None)`, refusing (`None`, noted for the file being
@@ -474,12 +515,21 @@ pub fn parse_within_depth(
     parser: &mut tree_sitter::Parser,
     source: impl AsRef<[u8]>,
 ) -> Option<tree_sitter::Tree> {
+    parse_checked(parser, source).ok()
+}
+
+/// [`parse_within_depth`] for a speculative parse (a pre-pass over the
+/// file's text, a masked or repaired re-parse, a fragment): a tree past the
+/// limit is refused (`None`) but not noted, because the caller then falls
+/// back to a tree it parses through [`parse_within_depth`] (or another
+/// checked parse), and only a refusal of the tree actually walked skips the
+/// file.
+pub fn parse_or_decline(
+    parser: &mut tree_sitter::Parser,
+    source: impl AsRef<[u8]>,
+) -> Option<tree_sitter::Tree> {
     let tree = parser.parse(source, None)?;
-    if let Some(depth) = too_deep(&tree) {
-        note_too_deep(None, depth);
-        return None;
-    }
-    Some(tree)
+    too_deep(&tree).is_none().then_some(tree)
 }
 
 /// `index` in the integer type a tree-sitter `Node` method takes, which

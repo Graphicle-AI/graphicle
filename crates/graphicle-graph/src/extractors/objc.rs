@@ -216,7 +216,7 @@ fn macro_enum_members(
         let mut fragment = prefix.clone();
         fragment.extend_from_slice(body_bytes);
         fragment.push(b';');
-        let Some(tree) = crate::extractors::base::parse_within_depth(parser, &fragment) else {
+        let Some(tree) = crate::extractors::base::parse_or_decline(parser, &fragment) else {
             continue;
         };
         let fragment_root = tree.root_node();
