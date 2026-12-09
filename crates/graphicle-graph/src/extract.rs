@@ -3526,7 +3526,8 @@ pub fn dispatch(r: &Value) -> Result<Value> {
     Ok(match action {
         "extractor" => json!(get_extractor(path)),
         "header_kind" => json!(header_kind(path, r["objc"] == true)),
-        "file" => extract_file(path, options.root.as_deref()),
+        // On the parse stack, whatever the caller's thread.
+        "file" => crate::par::with_parse_stack(|| extract_file(path, options.root.as_deref())),
         "collect" => json!(collect_files(
             path,
             r["follow_symlinks"] == true,
