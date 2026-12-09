@@ -89,6 +89,12 @@
     "src/cluster.rs": [
       "graphify/cluster.py"
     ],
+    "src/cpp_reconcile.rs": [
+      "graphify/extractors/resolution.py"
+    ],
+    "src/cpp_resolution.rs": [
+      "graphify/cpp_resolution.py"
+    ],
     "src/cross_repo_calls.rs": [
       "graphify/cross_repo_calls.py"
     ],
@@ -159,6 +165,9 @@
     "src/exporters/html.rs": [
       "graphify/exporters/html.py"
     ],
+    "src/exporters/html_large.rs": [
+      "graphify/exporters/html_large.py"
+    ],
     "src/exporters/mod.rs": [
       "graphify/exporters/__init__.py"
     ],
@@ -204,8 +213,14 @@
     "src/extractors/commonlisp.rs": [
       "graphify/extractors/commonlisp.py"
     ],
+    "src/extractors/cpp_conditional.rs": [
+      "graphify/extract.py"
+    ],
     "src/extractors/csharp.rs": [
       "graphify/extractors/csharp.py"
+    ],
+    "src/extractors/css.rs": [
+      "graphify/extractors/css.py"
     ],
     "src/extractors/dart.rs": [
       "graphify/extractors/dart.py"
@@ -223,6 +238,9 @@
       "graphify/extractors/engine.py"
     ],
     "src/extractors/engine_config.rs": [
+      "graphify/extractors/engine.py"
+    ],
+    "src/extractors/engine_cpp.rs": [
       "graphify/extractors/engine.py"
     ],
     "src/extractors/engine_declarations.rs": [
@@ -265,6 +283,9 @@
     ],
     "src/extractors/julia.rs": [
       "graphify/extractors/julia.py"
+    ],
+    "src/extractors/liquid.rs": [
+      "graphify/extractors/liquid.py"
     ],
     "src/extractors/markdown.rs": [
       "graphify/extractors/markdown.py"
@@ -332,6 +353,9 @@
     "src/extractors/rust.rs": [
       "graphify/extractors/rust.py"
     ],
+    "src/extractors/shopify_theme_json.rs": [
+      "graphify/extractors/shopify_theme_json.py"
+    ],
     "src/extractors/sln.rs": [
       "graphify/extractors/sln.py"
     ],
@@ -343,6 +367,12 @@
     ],
     "src/extractors/terraform.rs": [
       "graphify/extractors/terraform.py"
+    ],
+    "src/extractors/ts_indexed.rs": [
+      "graphify/extractors/engine.py"
+    ],
+    "src/extractors/typescript_tags.rs": [
+      "graphify/extractors/typescript_tags.py"
     ],
     "src/extractors/vbnet.rs": [
       "graphify/extractors/vbnet.py"
@@ -422,6 +452,9 @@
     ],
     "src/ip_policy_data.rs": [
       "graphify/security.py"
+    ],
+    "src/java_dispatch.rs": [
+      "graphify/java_dispatch.py"
     ],
     "src/lib.rs": [
       "graphify/__init__.py",
@@ -551,6 +584,9 @@
     ],
     "src/scip_ingest.rs": [
       "graphify/scip_ingest.py"
+    ],
+    "src/sections.rs": [
+      "graphify/sections.py"
     ],
     "src/security.rs": [
       "graphify/paths.py",

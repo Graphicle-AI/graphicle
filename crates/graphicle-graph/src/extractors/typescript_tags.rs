@@ -1,4 +1,5 @@
-// Adapted from Graphify 0.9.123 (732a3aed, #5590), Apache-2.0; see
+// Adapted from Graphify 0.9.103 (16218bfc), Apache-2.0; see NOTICE.md.
+// Upstream: graphify/extractors/typescript_tags.py
 // NOTICE.md.
 // Upstream: graphify/extractors/typescript_tags.py
 //! Typed tagged templates (`` tag<T>`...` ``) with tree-sitter-typescript

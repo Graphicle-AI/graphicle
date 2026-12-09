@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.105 to 0.9.120, Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.103 (16218bfc), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/engine.py
 //! C++ lexical facts the member-call resolver reads back (Graphify 0.9.105,
 //! ae55b5b2; 0.9.106, 988389ce, f724030c, 6edd017f, 8bc5d1a7, 0bea08b2,

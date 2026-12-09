@@ -1,4 +1,5 @@
-// Adapted from Graphify 0.9.122 (87ee523d, #5553 #5554 #5555 #5557),
+// Adapted from Graphify 0.9.103 (16218bfc), Apache-2.0; see NOTICE.md.
+// Upstream: graphify/extractors/css.py
 // Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/css.py
 //! CSS selector extraction for Shopify themes.

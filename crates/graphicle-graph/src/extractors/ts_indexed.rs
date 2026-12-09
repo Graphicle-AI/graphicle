@@ -1,4 +1,5 @@
-// Adapted from Graphify 0.9.124 (a15de948, #5604), Apache-2.0; see
+// Adapted from Graphify 0.9.103 (16218bfc), Apache-2.0; see NOTICE.md.
+// Upstream: graphify/extractors/engine.py
 // NOTICE.md.
 // Upstream: graphify/extractors/engine.py
 //! TypeScript properties typed through same-file indexed access to a

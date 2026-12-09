@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.106 to 0.9.120, Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.103 (16218bfc), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/resolution.py
 //! Include-proven C++ declaration folds (Graphify 0.9.106: dd8a3148,
 //! c7141279, 141e408e, 78f65f6c, db1271ca, cbadcd3f).
