@@ -246,7 +246,7 @@ pub fn build_large_assets(
             label = string(&node.id);
         }
         label_blob.extend_from_slice(label.as_bytes());
-        label_offsets.push(u32_of(label_blob.len(), "Label text of")?);
+        label_offsets.push(u32_of(label_blob.len(), "Label text size")?);
         let (x, y) = positions[i];
         pos_values.extend_from_slice(&(x as f32).to_le_bytes());
         pos_values.extend_from_slice(&(y as f32).to_le_bytes());
@@ -267,12 +267,15 @@ pub fn build_large_assets(
     for (u, v, edge) in graph.iter_edges() {
         let d = &edge.attributes;
         // A marker that names no node of the graph leaves the edge's own end.
-        let end = |key: &str, own: usize| d.get(key).and_then(|m| graph.node_index(m)).unwrap_or(own);
+        let end =
+            |key: &str, own: usize| d.get(key).and_then(|m| graph.node_index(m)).unwrap_or(own);
         edge_src.push(u32_of(end("_src", u), "Node index")?);
         edge_tgt.push(u32_of(end("_tgt", v), "Node index")?);
         let relation = relations.id(optional_text(d.get("relation")));
         edge_relation.push(u16_of(relation, "Relation count")?);
-        let confidence = d.get("confidence").map_or_else(|| "EXTRACTED".into(), string);
+        let confidence = d
+            .get("confidence")
+            .map_or_else(|| "EXTRACTED".into(), string);
         edge_confidence.push(match confidence.to_uppercase().as_str() {
             "EXTRACTED" => 0u8,
             "INFERRED" => 1,

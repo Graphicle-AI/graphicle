@@ -186,7 +186,12 @@ fn large_graph_exposes_edge_relations() {
     let dir = tempfile::tempdir().unwrap();
     let html = canvas_html(dir.path(), 6001);
     let (meta, _) = meta_and_payload(&html);
-    assert!(meta["relations"].as_array().unwrap().contains(&json!("calls")));
+    assert!(
+        meta["relations"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("calls"))
+    );
     assert!(js_function(&html, "showInfo").contains("relations[edgeRelation[e]]"));
     // The inspected node's edge relations are also drawn on the map.
     assert!(js_function(&html, "drawFocusedEdgeLabels").contains("relations[edgeRelation[e]]"));
@@ -230,10 +235,7 @@ fn large_graph_payload_escapes_html_breakout() {
     )
     .unwrap();
     let communities: Communities = vec![(0, vec![json!("a")]), (1, vec![json!("b")])];
-    let labels = BTreeMap::from([
-        (0, json!("Community </script>")),
-        (1, json!("Normal")),
-    ]);
+    let labels = BTreeMap::from([(0, json!("Community </script>")), (1, json!("Normal"))]);
     let out = dir.path().join("graph.html");
     assert!(
         to_large_html(
