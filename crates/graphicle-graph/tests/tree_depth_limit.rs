@@ -193,18 +193,27 @@ fn only_the_extracted_files_refusals_skip_it() {
     // the file's own refusal.
     let scope = TooDeepScope::begin(file);
     for i in 0..40 {
-        note_too_deep(Some(PathBuf::from(format!("/project/other{i}.py")).as_path()), 600);
+        note_too_deep(
+            Some(PathBuf::from(format!("/project/other{i}.py")).as_path()),
+            600,
+        );
     }
     assert_eq!(scope.take(), None);
     let scope = TooDeepScope::begin(file);
     for i in 0..40 {
-        note_too_deep(Some(PathBuf::from(format!("/project/other{i}.py")).as_path()), 600);
+        note_too_deep(
+            Some(PathBuf::from(format!("/project/other{i}.py")).as_path()),
+            600,
+        );
     }
     note_too_deep(Some(file), 700);
     assert_eq!(scope.take(), Some(700));
     let scope = TooDeepScope::begin(file);
     for i in 0..40 {
-        note_too_deep(Some(PathBuf::from(format!("/project/other{i}.py")).as_path()), 600);
+        note_too_deep(
+            Some(PathBuf::from(format!("/project/other{i}.py")).as_path()),
+            600,
+        );
     }
     note_too_deep(None, 650);
     assert_eq!(scope.take(), Some(650));

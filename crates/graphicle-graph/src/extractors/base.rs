@@ -469,8 +469,7 @@ pub struct TooDeepScope {
 impl TooDeepScope {
     /// Open the scope for `path`, with nothing noted yet.
     pub fn begin(path: &Path) -> Self {
-        let outer =
-            TOO_DEEP.with(|slot| slot.replace((Some(path.to_path_buf()), None)));
+        let outer = TOO_DEEP.with(|slot| slot.replace((Some(path.to_path_buf()), None)));
         Self { outer: Some(outer) }
     }
 
