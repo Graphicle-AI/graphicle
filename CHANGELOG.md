@@ -55,11 +55,11 @@ parts of 0.9.104 to 0.9.120).
 
 ### Changed
 
-- A file whose syntax tree nests deeper than 4,000 levels (thousands of
+- A file whose syntax tree nests deeper than 500 levels (hundreds of
   nested brackets, as generated or hostile input has) is skipped with a
   warning and listed as a failed source, instead of being walked by the
   extractors, which could exhaust the stack. Graphify skips such a file
-  when it exceeds Python's recursion limit.
+  when it exceeds Python's recursion limit, which allows deeper files.
 - JavaScript and TypeScript lock files (`package-lock.json`,
   `pnpm-lock.yaml`, `yarn.lock`) are tracked, from Graphify: when one
   changes, the next incremental run re-extracts code with fresh

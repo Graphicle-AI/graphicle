@@ -383,12 +383,16 @@ pub fn read_source_text(path: &Path, warn: bool) -> io::Result<String> {
 
 /// The deepest syntax tree the extractors walk. The tree-sitter walkers
 /// recurse once or more per level of a file's syntax tree, so a file nested
-/// deeper than this (generated or hostile input: thousands of nested
+/// deeper than this (generated or hostile input: hundreds of nested
 /// brackets) is skipped instead of walked, before its depth can exhaust a
-/// thread's stack. Graphicle's own limit, set above any depth the test
-/// corpora reach; upstream raises Python's recursion limit to 10,000 frames
-/// and skips a file that exceeds it (`_safe_extract`), with the same error.
-pub const MAX_TREE_DEPTH: usize = 10_000;
+/// thread's stack. Measured in a debug build: every language family
+/// extracts a file 505 levels deep on an 8 MiB stack (the main thread's),
+/// while Go and Rust overflow it by 750 levels; the existing tests' files
+/// nest at most 37 levels, outside the precise Python builder, which bounds
+/// its own recursion. Graphicle's own limit: upstream raises Python's
+/// recursion limit to 10,000 frames and skips a file that exceeds it
+/// (`_safe_extract`), with the same error.
+pub const MAX_TREE_DEPTH: usize = 500;
 /// The `error` a file skipped for nesting deeper than [`MAX_TREE_DEPTH`]
 /// records: upstream's for a file that exceeds the recursion limit.
 pub const TOO_DEEP_ERROR: &str = "recursion_limit_exceeded";
@@ -431,58 +435,8 @@ pub fn tree_depth(tree: &tree_sitter::Tree, stop: usize) -> usize {
     }
 }
 
-/// TEMPORARY diagnostics (remove before the final run): the deepest tree
-/// each CI test process parses, written to `$O/tree-depth/<pid>.txt`; in a
-/// probe child (`GCI_DIAG_TREE_DEPTH=probe`) nothing is refused.
-#[doc(hidden)]
-pub mod diag_tree_depth {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static DEEPEST: AtomicUsize = AtomicUsize::new(0);
-    static WRITE: Mutex<()> = Mutex::new(());
-    pub fn probe() -> bool {
-        std::env::var("GCI_DIAG_TREE_DEPTH").is_ok_and(|v| v == "probe")
-    }
-    pub fn deepest() -> usize {
-        DEEPEST.load(Ordering::Relaxed)
-    }
-    pub fn observe(tree: &tree_sitter::Tree) -> bool {
-        if probe() {
-            DEEPEST.fetch_max(super::tree_depth(tree, usize::MAX), Ordering::Relaxed);
-            return true;
-        }
-        let (Some(out), Some(_)) = (std::env::var_os("O"), std::env::var_os("GCI_TMP")) else {
-            return false;
-        };
-        let depth = super::tree_depth(tree, usize::MAX);
-        if depth <= DEEPEST.fetch_max(depth, Ordering::Relaxed) {
-            return false;
-        }
-        let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-        if DEEPEST.load(Ordering::Relaxed) != depth {
-            return false;
-        }
-        let dir = std::path::Path::new(&out).join("tree-depth");
-        let _ = std::fs::create_dir_all(&dir);
-        let exe = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_default();
-        let thread = std::thread::current().name().unwrap_or("").to_string();
-        let _ = std::fs::write(
-            dir.join(format!("{}.txt", std::process::id())),
-            format!("{depth}\t{}\t{thread}\t{exe}\n", tree.root_node().kind()),
-        );
-        false
-    }
-}
-
 /// `Some(depth)` when `tree` nests deeper than [`MAX_TREE_DEPTH`].
 pub fn too_deep(tree: &tree_sitter::Tree) -> Option<usize> {
-    // TEMPORARY diagnostics (remove before the final run).
-    if diag_tree_depth::observe(tree) {
-        return None;
-    }
     let depth = tree_depth(tree, MAX_TREE_DEPTH);
     (depth > MAX_TREE_DEPTH).then_some(depth)
 }

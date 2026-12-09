@@ -148,3 +148,29 @@ fn tree_depth_counts_levels_without_recursion() {
     assert_eq!(tree_depth(&deep, 100), 101);
     assert!(tree_depth(&deep, usize::MAX) > 50_000);
 }
+
+#[test]
+fn files_just_under_the_limit_extract_on_an_eight_mib_stack() {
+    // The main thread's stack (8 MiB) runs a sequential extraction; a file
+    // just under the limit must be walked there without exhausting it, in
+    // this debug build too (whose frames are larger than a release build's).
+    for spec in FAMILIES {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join(spec.0);
+        std::fs::write(&path, nested(spec, MAX_TREE_DEPTH - 10)).unwrap();
+        let (r, p) = (root.clone(), path.clone());
+        let out = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(move || run(&r, &[p]))
+            .unwrap()
+            .join()
+            .unwrap();
+        let failed = strings(&out["failed_sources"]);
+        assert!(
+            !failed.contains(&path.to_string_lossy().into_owned()),
+            "{}: {failed:?}",
+            spec.0
+        );
+    }
+}
