@@ -3,10 +3,13 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
-## Unreleased
+## 0.1.25 - 2026-12-10
 
-The engine follows Graphify 0.9.128 (0.1.24 followed 0.9.103, with
-parts of 0.9.104 to 0.9.120).
+Every crate is at 0.1.25, and `graphicle --version` prints
+`graphicle 0.1.25 (core)`. The Python and TypeScript SDKs are at 0.1.25 too.
+The engine follows Graphify 0.9.128 (0.1.24 followed 0.9.103, with parts of
+0.9.104 to 0.9.120) and reports it. Each file is extracted again once: the
+extraction output changed (AST cache schema 14).
 
 ### Added
 
@@ -35,7 +38,8 @@ parts of 0.9.104 to 0.9.120).
   and `label`, or `viz_hulls` in `.graphiclerc`, starts them hidden.
 - `section "<heading>"` and the MCP tool `get_section` print the text a
   Markdown heading opens, read from the current file inside the project
-  root (from Graphify).
+  root (from Graphify). A file over 10 MiB, a named pipe or a link at the
+  file itself is not read.
 - `cycles` and the MCP tool `import_cycles` list file-level import
   cycles, shortest first (from Graphify).
 - `query --no-tests` and `query --exclude REGEX` leave out test files or
@@ -55,11 +59,17 @@ parts of 0.9.104 to 0.9.120).
 
 ### Changed
 
-- A file whose syntax tree nests deeper than 500 levels (hundreds of
+- A file whose syntax tree nests deeper than 2,000 levels (thousands of
   nested brackets, as generated or hostile input has) is skipped with a
   warning and listed as a failed source, instead of being walked by the
-  extractors, which could exhaust the stack. Graphify skips such a file
-  when it exceeds Python's recursion limit, which allows deeper files.
+  extractors, which could exhaust the stack and end the run. The same
+  limit applies to YAML files, XML project files and Maven POMs, and to
+  the `--precise` JavaScript and TypeScript pass. Files nested less
+  deeply are extracted in every kind of run, `serve --watch` included.
+  Graphify skips such a file when it exceeds Python's recursion limit,
+  which allows deeper files.
+- The engine reports Graphify 0.9.128 (`graph.info`, and the version
+  `graph.json` records).
 - JavaScript and TypeScript lock files (`package-lock.json`,
   `pnpm-lock.yaml`, `yarn.lock`) are tracked, from Graphify: when one
   changes, the next incremental run re-extracts code with fresh
