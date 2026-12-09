@@ -38,8 +38,9 @@ static PSEUDO: LazyLock<Regex> = LazyLock::new(|| compile(r"::?([\w-]+)(\()?"));
 /// custom element name. Upstream's look-arounds (`(?<!\\)` before `.`/`#`,
 /// `(?<![\w.#\\-])` before and `(?![\w-])` after a type) are checked by
 /// [`token_ok`].
+/// Anchored: [`tokens`] tries it at each offset where a match could pass.
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    compile(r"[.#](?:[A-Za-z_-]|\\.)(?:[\w-]|\\.)*|[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+")
+    compile(r"^(?:[.#](?:[A-Za-z_-]|\\.)(?:[\w-]|\\.)*|[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+)")
 });
 static ESCAPE: LazyLock<Regex> = LazyLock::new(|| compile(r"\\(.)"));
 
@@ -149,19 +150,36 @@ fn token_ok(view: &str, start: usize, end: usize) -> bool {
 
 /// The [`TOKEN`] matches of `view` that pass [`token_ok`], as `(offset,
 /// text)`; a match that does not is retried one character later, as the
-/// upstream search does.
+/// upstream search does. Only offsets where a match could pass the check
+/// before it are tried (a `.`/`#` not after `\`, a letter after none of
+/// `\w.#\-`): searching again from the next character re-read the rest of a
+/// long rejected match each time, quadratic in its length.
 fn tokens(view: &str) -> Vec<(usize, &str)> {
     let mut out = vec![];
     let mut pos = 0;
-    while pos <= view.len() {
-        let Some(m) = TOKEN.find_at(view, pos) else {
-            break;
+    let mut before: Option<char> = None;
+    for (i, c) in view.char_indices() {
+        let previous = before;
+        before = Some(c);
+        if i < pos {
+            continue;
+        }
+        let candidate = match c {
+            '.' | '#' => previous != Some('\\'),
+            c if c.is_ascii_alphabetic() => !previous
+                .is_some_and(|p| is_word(p) || matches!(p, '.' | '#' | '\\' | '-')),
+            _ => false,
         };
-        if token_ok(view, m.start(), m.end()) {
-            out.push((m.start(), m.as_str()));
-            pos = m.end().max(m.start() + 1);
-        } else {
-            pos = m.start() + view[m.start()..].chars().next().map_or(1, char::len_utf8);
+        if !candidate {
+            continue;
+        }
+        let Some(m) = TOKEN.find(&view[i..]) else {
+            continue;
+        };
+        let (start, end) = (i, i + m.end());
+        if token_ok(view, start, end) {
+            out.push((start, &view[start..end]));
+            pos = end.max(start + 1);
         }
     }
     out

@@ -244,7 +244,7 @@ pub fn may_follow(path: &Path) -> bool {
 
 /// The scan root `path` (absolute, normalised) lies in: the thread's own when
 /// it has one, otherwise a process-wide one.
-fn scan_root_of(path: &Path) -> Option<PathBuf> {
+pub(crate) fn scan_root_of(path: &Path) -> Option<PathBuf> {
     if let Some(root) = crate::extractors::markdown::active_scan_root() {
         let root = crate::detect_ignore::absolute_lexical(&root);
         return lexically_within(&root, path).then_some(root);

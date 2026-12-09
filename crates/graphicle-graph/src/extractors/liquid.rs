@@ -176,14 +176,83 @@ fn first_group<'t>(c: &regex::Captures<'t>, groups: &[usize]) -> Option<regex::M
     groups.iter().find_map(|&g| c.get(g))
 }
 
+/// The newline offsets of a text: the line of many offsets in it without
+/// counting from the start each time (which is quadratic on a large file).
+struct LineIndex(Vec<usize>);
+impl LineIndex {
+    fn new(text: &str) -> Self {
+        Self(text.match_indices('\n').map(|(i, _)| i).collect())
+    }
+    /// `count_nl(text, 0, offset)`.
+    fn before(&self, offset: usize) -> usize {
+        self.0.partition_point(|&n| n < offset)
+    }
+}
+
+/// [`find_end_tag`] over one text, remembering each name's last answer: the
+/// next closing tag of a name from any offset up to it is the same one, and
+/// none from one offset means none from any later one. Without it every
+/// unclosed opener (`{% schema %}`, `{% raw %}`, ...) searched to the end of
+/// the file again, quadratic in the number of openers.
+struct EndTags<'s> {
+    src: &'s str,
+    found: HashMap<String, (usize, Option<(usize, usize)>)>,
+}
+impl<'s> EndTags<'s> {
+    fn new(src: &'s str) -> Self {
+        Self {
+            src,
+            found: HashMap::new(),
+        }
+    }
+    fn find(&mut self, start: usize, name: &str) -> Option<(usize, usize)> {
+        if let Some(&(from, answer)) = self.found.get(name)
+            && start >= from
+            && answer.is_none_or(|(at, _)| start <= at)
+        {
+            return answer;
+        }
+        let answer = find_end_tag(self.src, start, name);
+        self.found.insert(name.to_string(), (start, answer));
+        answer
+    }
+}
+
 /// `_find_theme_root`: the nearest of a file's three parent folders that
-/// holds `layout/theme.liquid`.
+/// holds `layout/theme.liquid`. During a scan of a repository, only folders
+/// inside that repository are probed (upstream also looks above it), so a
+/// theme folder outside the repository is never read. The repository is
+/// the version-control root of the scan root; a scan of a folder that is in
+/// no repository keeps upstream's three levels.
 pub fn find_theme_root(path: &Path) -> Option<PathBuf> {
+    let bound = repository_bound(path);
     path.ancestors()
         .skip(1)
         .take(THEME_ROOT_LEVELS)
+        .take_while(|parent| {
+            bound.as_deref().is_none_or(|bound| {
+                fsutil::resolve_missing(parent).is_ok_and(|real| real.starts_with(bound))
+            })
+        })
         .find(|parent| inputs::is_file(&parent.join("layout").join("theme.liquid")))
         .map(Path::to_path_buf)
+}
+
+/// The repository the scan of `path` lies in ([`fsutil::scan_root_of`],
+/// then its version-control root), cached per scan root.
+fn repository_bound(path: &Path) -> Option<PathBuf> {
+    static BOUNDS: LazyLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> =
+        LazyLock::new(Mutex::default);
+    let scan = fsutil::scan_root_of(&crate::detect_ignore::absolute_lexical(path))?;
+    if let Some(found) = BOUNDS.lock().unwrap_or_else(|e| e.into_inner()).get(&scan) {
+        return found.clone();
+    }
+    let found = crate::detect_ignore::find_vcs_root(&scan);
+    BOUNDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(scan, found.clone());
+    found
 }
 
 /// True for a bare file-name component: no separators, no `..`, not empty.
@@ -229,8 +298,12 @@ pub fn strip_json_comments(text: &str) -> String {
         .into_owned()
 }
 
-/// A theme file's text, noted as read; `None` when it cannot be read.
-fn read_text(path: &Path) -> Option<String> {
+/// A theme file's text, noted as read; `None` when it cannot be read or
+/// its resolved path (a link) leaves the theme root (upstream reads it).
+fn read_text(root: &Path, path: &Path) -> Option<String> {
+    if !inside(root, path) {
+        return None;
+    }
     inputs::content(path);
     super::base::read_source_text(path, false).ok()
 }
@@ -248,11 +321,11 @@ fn stamp(path: &Path) -> Option<(u128, u64)> {
 
 /// `_read_theme_json`: parsed JSON (comments allowed) when the file is small
 /// enough and valid.
-fn read_theme_json(path: &Path) -> Option<Value> {
-    if !inputs::is_file(path) || stamp(path)?.1 > MAX_LOCALE_BYTES {
+fn read_theme_json(root: &Path, path: &Path) -> Option<Value> {
+    if !inside(root, path) || !inputs::is_file(path) || stamp(path)?.1 > MAX_LOCALE_BYTES {
         return None;
     }
-    serde_json::from_str(&strip_json_comments(&read_text(path)?)).ok()
+    serde_json::from_str(&strip_json_comments(&read_text(root, path)?)).ok()
 }
 
 /// `folder/*<suffix>` sorted by name, without links to another machine; a
@@ -285,7 +358,8 @@ fn cached<T>(
     path: &Path,
     build: impl FnOnce() -> Option<T>,
 ) -> Option<Arc<T>> {
-    if !inputs::is_file(path) {
+    // Only a file inside the theme root is probed or read.
+    if !inside(root, path) || !inputs::is_file(path) {
         return None;
     }
     inputs::content(path);
@@ -316,7 +390,7 @@ static METAFIELD_CACHE: LazyLock<Mutex<Stamped<Metafields>>> = LazyLock::new(Mut
 pub fn settings_schema(root: &Path) -> Option<Arc<SettingIds>> {
     let path = root.join("config").join("settings_schema.json");
     cached(&SETTINGS_CACHE, root, &path, || {
-        let data = read_theme_json(&path)?;
+        let data = read_theme_json(root, &path)?;
         let mut found = BTreeSet::new();
         let mut stack = vec![&data];
         while let Some(node) = stack.pop() {
@@ -333,15 +407,13 @@ pub fn settings_schema(root: &Path) -> Option<Arc<SettingIds>> {
                 _ => {}
             }
         }
-        let text = strip_json_comments(&read_text(&path).unwrap_or_default());
+        let text = strip_json_comments(&read_text(root, &path).unwrap_or_default());
+        let lines = LineIndex::new(&text);
         let mut ids: SettingIds = vec![];
         let mut listed = HashSet::new();
         for m in ID_PROP.captures_iter(&text) {
             if found.contains(&m[1]) && listed.insert(m[1].to_string()) {
-                ids.push((
-                    m[1].to_string(),
-                    count_nl(&text, 0, m.get(0).unwrap().start()) + 1,
-                ));
+                ids.push((m[1].to_string(), lines.before(m.get(0).unwrap().start()) + 1));
             }
         }
         for sid in found {
@@ -364,7 +436,7 @@ fn default_locale(root: &Path, suffix: &str) -> Locale {
         return None;
     };
     let data = cached(&LOCALE_CACHE, root, locale, || {
-        let data = read_theme_json(locale)?;
+        let data = read_theme_json(root, locale)?;
         data.is_object().then_some(data)
     })?;
     Some((locale.clone(), data))
@@ -408,16 +480,17 @@ fn py_str(value: &Value) -> String {
 fn metafield_defs(root: &Path) -> Option<Arc<Metafields>> {
     let path = root.join(".shopify").join("metafields.json");
     cached(&METAFIELD_CACHE, root, &path, || {
-        let Value::Object(data) = read_theme_json(&path)? else {
+        let Value::Object(data) = read_theme_json(root, &path)? else {
             return None;
         };
-        let text = strip_json_comments(&read_text(&path).unwrap_or_default());
+        let text = strip_json_comments(&read_text(root, &path).unwrap_or_default());
+        let newlines = LineIndex::new(&text);
         let lines: Vec<(String, usize)> = KEY_PROP
             .captures_iter(&text)
             .map(|m| {
                 (
                     m[1].to_string(),
-                    count_nl(&text, 0, m.get(0).unwrap().start()) + 1,
+                    newlines.before(m.get(0).unwrap().start()) + 1,
                 )
             })
             .collect();
@@ -654,6 +727,8 @@ fn theme_index(root: &Path) -> Arc<ThemeIndex> {
             );
         }
     }
+    // A link to a file outside the theme is neither stamped nor read.
+    files.retain(|f| inside(root, f));
     let sig = signature(&files);
     if let Some((at, index)) = THEME_INDEX
         .lock()
@@ -668,7 +743,7 @@ fn theme_index(root: &Path) -> Arc<ThemeIndex> {
         if !inputs::is_file(f) {
             continue;
         }
-        let Some(text) = read_text(f) else {
+        let Some(text) = read_text(root, f) else {
             continue;
         };
         let mut collector = Collector::new(f, root);
@@ -849,11 +924,14 @@ impl Collector {
             .filter_map(|e| e["target_file"].as_str().filter(|s| !s.is_empty()))
             .map(str::to_string)
             .collect();
-        for block in glob_suffix(&folder, ".liquid") {
+        for block in glob_suffix(&folder, ".liquid")
+            .into_iter()
+            .take(MAX_INDEXED_FILES)
+        {
             if name_of(&block).starts_with('_')
                 || linked.contains(&path_str(&block))
                 || block == self.path
-                || !inputs::is_file(&block)
+                || !self.probe_file(&block)
             {
                 continue;
             }
@@ -1033,7 +1111,14 @@ impl Collector {
         }
     }
 
-    fn declare(&mut self, node: Value) {
+    /// Whether `target` is an existing file inside the theme root: the
+    /// containment is checked first, so nothing outside is probed (upstream
+    /// probes first and checks after).
+    pub(crate) fn probe_file(&self, target: &Path) -> bool {
+        inside(&self.root, target) && inputs::is_file(target)
+    }
+
+    pub(crate) fn declare(&mut self, node: Value) {
         if let Some(id) = node["id"].as_str()
             && self.node_ids.insert(id.to_string())
         {
@@ -1283,16 +1368,44 @@ impl Collector {
                 _ => {}
             }
         }
-        for key in keys {
-            let needle = serde_json::to_string(&format!("t:{key}")).unwrap_or_default();
-            let mut pos = text.find(&needle);
-            if pos.is_none() {
-                self.schema_key_edge(&key, first_line);
+        // Every quoted occurrence of each key, found in one pass over `text`
+        // (a search per key was quadratic in the number of keys): a needle
+        // is the key's JSON string, which runs from a `"` to the next
+        // unescaped `"`.
+        let needles: HashMap<String, &String> = keys
+            .iter()
+            .map(|key| {
+                (
+                    serde_json::to_string(&format!("t:{key}")).unwrap_or_default(),
+                    key,
+                )
+            })
+            .collect();
+        let mut hits: HashMap<&String, Vec<usize>> = HashMap::new();
+        if !needles.is_empty() {
+            let bytes = text.as_bytes();
+            for (at, _) in text.match_indices("\"t:") {
+                let mut end = at + 1;
+                while end < bytes.len() && bytes[end] != b'"' {
+                    end += if bytes[end] == b'\\' { 2 } else { 1 };
+                }
+                if end < bytes.len()
+                    && let Some(raw) = text.get(at..=end)
+                    && let Some(key) = needles.get(raw)
+                {
+                    hits.entry(*key).or_default().push(at);
+                }
             }
-            while let Some(at) = pos {
-                self.schema_key_edge(&key, first_line + count_nl(text, 0, at));
-                let from = next_char(text, at);
-                pos = text[from..].find(&needle).map(|p| p + from);
+        }
+        let lines = LineIndex::new(text);
+        for key in &keys {
+            match hits.get(key) {
+                None => self.schema_key_edge(key, first_line),
+                Some(found) => {
+                    for &at in found {
+                        self.schema_key_edge(key, first_line + lines.before(at));
+                    }
+                }
             }
         }
     }
@@ -1450,9 +1563,12 @@ impl Collector {
     fn statement(&mut self, text: &str, line: usize) {
         // Markup echoed from a tag or an output, e.g. `echo '<x-y>'`.
         self.html(text, line);
+        let lines = (text.contains("metafields") || text.contains("settings"))
+            .then(|| LineIndex::new(text));
         if text.contains("metafields") {
+            let lines = lines.as_ref().unwrap();
             for m in METAFIELD_USE.captures_iter(text) {
-                let at = line + count_nl(text, 0, m.get(0).unwrap().start());
+                let at = line + lines.before(m.get(0).unwrap().start());
                 if m.get(2).is_some() {
                     self.metafield_edge(&m[1], &m[2], &m[3], at);
                 } else {
@@ -1482,7 +1598,7 @@ impl Collector {
                 let scope = &m[1];
                 let sid = first_group(&m, &[2, 3, 4]).unwrap().as_str();
                 // A tag body can span lines.
-                let at = line + count_nl(text, 0, start);
+                let at = line + lines.as_ref().map_or(0, |l| l.before(start));
                 if scope == "settings" {
                     self.setting_edge(sid, at);
                 } else {
@@ -1566,9 +1682,9 @@ impl Collector {
         }
         let direct = self.root.join("assets").join(name);
         let liquid = self.root.join("assets").join(format!("{name}.liquid"));
-        let target = if inputs::is_file(&direct) {
+        let target = if self.probe_file(&direct) {
             direct
-        } else if inputs::is_file(&liquid) {
+        } else if self.probe_file(&liquid) {
             liquid
         } else {
             direct
@@ -1578,12 +1694,14 @@ impl Collector {
 
     /// `references` for `enabled_on` / `disabled_on` templates and section
     /// groups.
-    fn availability(&mut self, data: &Map<String, Value>, body: &str, line: usize) {
+    fn availability(&mut self, data: &Map<String, Value>, text: &SchemaText<'_>, line: usize) {
+        let body = text.body;
         for key in ["enabled_on", "disabled_on"] {
             let Some(Value::Object(spec)) = data.get(key) else {
                 continue;
             };
             let key_at = body.find(&format!("\"{key}\"")).unwrap_or(0);
+            let quoted = text.quoted_from(key_at);
             for (field, kind) in [("templates", "template"), ("groups", "section_group")] {
                 let Some(Value::Array(names)) = spec.get(field) else {
                     continue;
@@ -1616,13 +1734,13 @@ impl Collector {
                     };
                     let target = candidates
                         .iter()
-                        .find(|c| inputs::is_file(c))
+                        .find(|c| self.probe_file(c))
                         .unwrap_or(&candidates[0])
                         .clone();
                     let needle = format!("\"{name}\"");
-                    let entry_line = body[key_at..]
-                        .find(&needle)
-                        .map_or(line, |at| line + count_nl(body, 0, key_at + at));
+                    let entry_line = quoted
+                        .get(needle.as_str())
+                        .map_or(line, |&at| line + text.lines.before(at));
                     self.file_edge("references", kind, name, &target, entry_line);
                 }
             }
@@ -1630,24 +1748,20 @@ impl Collector {
     }
 
     /// The line of the first `"type": "<block_type>"` at or after `start`.
-    fn type_line(body: &str, start: usize, block_type: &str, line: usize) -> usize {
-        let pattern = Regex::new(&format!(r#""type"\s*:\s*"{}""#, regex::escape(block_type)));
-        pattern
-            .ok()
-            .and_then(|p| {
-                p.find_at(body, start)
-                    .map(|m| line + count_nl(body, 0, m.start()))
-            })
-            .unwrap_or(line)
+    fn type_line(text: &SchemaText<'_>, start: usize, block_type: &str, line: usize) -> usize {
+        text.types
+            .get(block_type)
+            .and_then(|at| at.get(at.partition_point(|&p| p < start)))
+            .map_or(line, |&p| line + text.lines.before(p))
     }
 
     /// `imports` for each `presets[].blocks` type (nested too) that has a
     /// `blocks/` file.
-    fn preset_blocks(&mut self, data: &Map<String, Value>, body: &str, line: usize) {
+    fn preset_blocks(&mut self, data: &Map<String, Value>, text: &SchemaText<'_>, line: usize) {
         let Some(Value::Array(presets)) = data.get("presets") else {
             return;
         };
-        let start = body.find("\"presets\"").unwrap_or(0);
+        let start = text.body.find("\"presets\"").unwrap_or(0);
         let mut seen = HashSet::new();
         let mut stack: Vec<(&Value, usize)> = presets.iter().rev().map(|p| (p, 0)).collect();
         while let Some((node, depth)) = stack.pop() {
@@ -1679,10 +1793,10 @@ impl Collector {
                 .root
                 .join("blocks")
                 .join(format!("{block_type}.liquid"));
-            if !inputs::is_file(&target) {
+            if !self.probe_file(&target) {
                 continue;
             }
-            let entry_line = Self::type_line(body, start, block_type, line);
+            let entry_line = Self::type_line(text, start, block_type, line);
             self.file_edge("imports", "block", block_type, &target, entry_line);
         }
     }
@@ -1698,8 +1812,9 @@ impl Collector {
             return;
         };
         (self.own_settings, self.block_settings) = schema_setting_ids(&data, body, line);
-        self.preset_blocks(&data, body, line);
-        self.availability(&data, body, line);
+        let text = SchemaText::new(body);
+        self.preset_blocks(&data, &text, line);
+        self.availability(&data, &text, line);
         let Some(Value::Array(blocks)) = data.get("blocks") else {
             return;
         };
@@ -1725,13 +1840,54 @@ impl Collector {
             }
             self.static_blocks.insert(block_type.to_string());
             let entry_line =
-                search_from.map_or(line, |from| Self::type_line(body, from, block_type, line));
+                search_from.map_or(line, |from| Self::type_line(&text, from, block_type, line));
             let target = self
                 .root
                 .join("blocks")
                 .join(format!("{block_type}.liquid"));
             self.file_edge("imports", "block", block_type, &target, entry_line);
         }
+    }
+}
+
+static TYPE_PROP: LazyLock<Regex> = LazyLock::new(|| compile(r#"^"type"\s*:\s*"([^"\\]*)""#));
+
+/// A schema body with what its line lookups need, built once per schema
+/// (each lookup searched the body from its start, quadratic in the number
+/// of entries).
+struct SchemaText<'b> {
+    body: &'b str,
+    lines: LineIndex,
+    /// Block type -> offsets of its `"type": "<name>"`, in order.
+    types: HashMap<&'b str, Vec<usize>>,
+}
+impl<'b> SchemaText<'b> {
+    fn new(body: &'b str) -> Self {
+        let mut types: HashMap<&'b str, Vec<usize>> = HashMap::new();
+        for (at, _) in body.match_indices("\"type\"") {
+            if let Some(m) = TYPE_PROP.captures(&body[at..]) {
+                types.entry(m.get(1).unwrap().as_str()).or_default().push(at);
+            }
+        }
+        Self {
+            body,
+            lines: LineIndex::new(body),
+            types,
+        }
+    }
+    /// The first offset at or after `from` of every quoted text `"..."`
+    /// (from one `"` to the next), so a `"<name>"` needle is found in one
+    /// lookup.
+    fn quoted_from(&self, from: usize) -> HashMap<&'b str, usize> {
+        let mut out = HashMap::new();
+        let quotes: Vec<usize> = self.body[from..]
+            .match_indices('"')
+            .map(|(i, _)| i + from)
+            .collect();
+        for pair in quotes.windows(2) {
+            out.entry(&self.body[pair[0]..=pair[1]]).or_insert(pair[0]);
+        }
+        out
     }
 }
 
@@ -1784,7 +1940,12 @@ fn theme_sources(root: &Path, asset_suffixes: &[&str], liquid: bool) -> Vec<Path
     let assets = root.join("assets");
     if inputs::is_dir(&assets) && inside(root, &assets) {
         for suffix in asset_suffixes {
-            files.extend(glob_suffix(&assets, suffix));
+            // Capped like the Liquid folders (upstream lists every asset).
+            files.extend(
+                glob_suffix(&assets, suffix)
+                    .into_iter()
+                    .take(MAX_INDEXED_FILES),
+            );
         }
     }
     if liquid {
@@ -1799,7 +1960,8 @@ fn theme_sources(root: &Path, asset_suffixes: &[&str], liquid: bool) -> Vec<Path
             }
         }
     }
-    files.retain(|f| inputs::is_file(f));
+    // A link to a file outside the theme is neither probed nor read.
+    files.retain(|f| inside(root, f) && inputs::is_file(f));
     files
 }
 
@@ -1849,7 +2011,7 @@ fn custom_element_defines(root: &Path) -> Arc<Defines> {
     }
     let mut found = Defines::new();
     for f in &files {
-        let Some(text) = read_text(f) else {
+        let Some(text) = read_text(root, f) else {
             continue;
         };
         if !text.contains("customElements") {
@@ -1860,9 +2022,18 @@ fn custom_element_defines(root: &Path) -> Arc<Defines> {
             .and_then(Path::file_name)
             .is_some_and(|n| n == "assets");
         let (text, spans) = if f.extension().is_some_and(|e| e == "liquid") && !in_assets {
-            let mut spans = vec![];
+            let mut spans: Vec<(usize, usize)> = vec![];
+            let mut ends = EndTags::new(&text);
             for opener in JAVASCRIPT_OPEN.find_iter(&text) {
-                let end = find_end_tag(&text, opener.end(), "endjavascript");
+                // An opener inside the previous body (a second opener before
+                // its closer, or after an unclosed one) adds no span: upstream
+                // slices the text again from there, which shifts the offsets
+                // and, with many unclosed openers, copies the rest of the
+                // file once per opener.
+                if spans.last().is_some_and(|&(_, stop)| opener.start() < stop) {
+                    continue;
+                }
+                let end = ends.find(opener.end(), "endjavascript");
                 spans.push((opener.end(), end.map_or(text.len(), |e| e.0)));
             }
             (blank_spans(&text, &spans), spans)
@@ -1871,6 +2042,7 @@ fn custom_element_defines(root: &Path) -> Arc<Defines> {
             let len = blanked.len();
             (blanked, vec![(0, len)])
         };
+        let lines = LineIndex::new(&text);
         for (begin, stop) in spans {
             // Overlapping spans (a second opener before the first closer)
             // shift the text, as upstream's slicing does; an offset that no
@@ -1882,7 +2054,7 @@ fn custom_element_defines(root: &Path) -> Arc<Defines> {
             for m in CE_DEFINE.captures_iter(&text[begin..stop]) {
                 let start = begin + m.get(0).unwrap().start();
                 let name = first_group(&m, &[1, 2]).unwrap().as_str().to_string();
-                let line = count_nl(&text, 0, start) + 1;
+                let line = lines.before(start) + 1;
                 found.entry(name).or_insert((f.clone(), line));
             }
         }
@@ -1917,9 +2089,10 @@ fn css_class_index(root: &Path) -> Arc<ClassIndex> {
     let mut index = ClassIndex::new();
     let mut add = |path: &Path, selectors: Vec<(String, usize)>, offset: usize| {
         let mut first: Vec<(String, usize)> = vec![];
+        let mut named = HashSet::new();
         for (selector, line) in selectors {
             if let Some(name) = selector.strip_prefix('.')
-                && !first.iter().any(|(n, _)| n == name)
+                && named.insert(name.to_string())
             {
                 first.push((name.to_string(), line + offset));
             }
@@ -1933,7 +2106,7 @@ fn css_class_index(root: &Path) -> Arc<ClassIndex> {
         }
     };
     for f in &files {
-        let Some(text) = read_text(f) else {
+        let Some(text) = read_text(root, f) else {
             continue;
         };
         if f.parent()
@@ -1951,10 +2124,21 @@ fn css_class_index(root: &Path) -> Arc<ClassIndex> {
         if !text.contains("stylesheet") {
             continue;
         }
+        let lines = LineIndex::new(&text);
+        let mut ends = EndTags::new(&text);
+        let mut covered = 0;
         for opener in STYLESHEET_OPEN.find_iter(&text) {
-            let end = find_end_tag(&text, opener.end(), "endstylesheet");
-            let body = py_slice(&text, opener.end(), end.map_or(text.len(), |e| e.0));
-            add(f, css_selectors(body), count_nl(&text, 0, opener.end()));
+            // An opener inside the previous body adds nothing new: its
+            // selectors were indexed with that body (upstream scans the rest
+            // again, once per opener).
+            if opener.start() < covered {
+                continue;
+            }
+            let end = ends.find(opener.end(), "endstylesheet");
+            let stop = end.map_or(text.len(), |e| e.0);
+            covered = stop;
+            let body = py_slice(&text, opener.end(), stop);
+            add(f, css_selectors(body), lines.before(opener.end()));
         }
     }
     let index = Arc::new(index);
@@ -2026,6 +2210,7 @@ impl<'s> Tokens<'s> {
 /// `_scan`: walk `{% %}` / `{{ }}` tokens in order, honouring masked
 /// regions.
 fn scan(src: &str, out: &mut Collector) {
+    let mut ends = EndTags::new(src);
     let mut line_starts = vec![0];
     line_starts.extend(src.match_indices('\n').map(|(i, _)| i + 1));
     let line_of = |offset: usize| line_starts.partition_point(|&s| s <= offset);
@@ -2086,7 +2271,7 @@ fn scan(src: &str, out: &mut Collector) {
             continue;
         }
         let stylesheet_end = (name == "stylesheet")
-            .then(|| find_end_tag(src, i, "endstylesheet"))
+            .then(|| ends.find(i, "endstylesheet"))
             .flatten();
         if name == "comment" {
             comment_depth = 1;
@@ -2097,7 +2282,7 @@ fn scan(src: &str, out: &mut Collector) {
         } else if let Some(until) = skip_until_of(name) {
             skip_until = Some(until);
         } else if name == "schema" {
-            if let Some(end) = find_end_tag(src, i, "endschema") {
+            if let Some(end) = ends.find(i, "endschema") {
                 out.schema(&src[i..end.0], line_of(i));
                 i = end.1;
                 seg = i;
@@ -2223,8 +2408,9 @@ fn add_js_symbols(path: &Path, src: &str, out: &mut Collector) {
 /// `_strip_liquid`: `src` with every Liquid tag, output and `comment`/`doc`
 /// body replaced by spaces, newlines kept. Tokenizes like [`scan`] (nested
 /// `comment`, an opener without closer is text); `raw` bodies stay, since
-/// Liquid emits them verbatim. `output_fill` replaces the first character of
-/// each `{{ }}` (`"0"` keeps JS expressions parseable); `drop_schema`
+/// Liquid emits them verbatim. `output_fill`, one ASCII character, replaces
+/// the first character of each `{{ }}` (`"0"` keeps JS expressions
+/// parseable; any other fill is not used); `drop_schema`
 /// blanks `{% schema %}` bodies too (JSON, never rendered).
 pub fn strip_liquid(src: &str, output_fill: &str, drop_schema: bool) -> String {
     let n = src.len();
@@ -2235,6 +2421,13 @@ pub fn strip_liquid(src: &str, output_fill: &str, drop_schema: bool) -> String {
     // Open {% comment %} blocks.
     let mut depth = 0i64;
     let mut tokens = Tokens::new(src);
+    let mut ends = EndTags::new(src);
+    // Only an ASCII fill keeps the byte length (each `{{` is two ASCII
+    // bytes); any other is not used.
+    let output_fill = output_fill
+        .get(..1)
+        .filter(|f| f.is_ascii() && output_fill.len() == 1)
+        .unwrap_or("");
     let emit = |pieces: &mut String, pos: &mut usize, upto: usize, keep: bool| {
         let chunk = &src[*pos..upto.max(*pos)];
         if keep {
@@ -2281,7 +2474,7 @@ pub fn strip_liquid(src: &str, output_fill: &str, drop_schema: bool) -> String {
         } else if name == "comment" {
             depth = 1;
         } else if (name == "raw" || name == "doc" || (drop_schema && name == "schema"))
-            && let Some(span) = find_end_tag(src, end, &format!("end{name}"))
+            && let Some(span) = ends.find(end, &format!("end{name}"))
         {
             emit(&mut pieces, &mut pos, span.0, name == "raw");
             emit(&mut pieces, &mut pos, span.1, false);
@@ -2303,4 +2496,26 @@ pub(crate) fn settings_schema_items(root: &Path) -> SettingIds {
     settings_schema(root)
         .map(|ids| ids.to_vec())
         .unwrap_or_default()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A theme path that is a link out of the root is not probed as a file
+    /// of the theme; a real file inside is.
+    #[test]
+    fn probe_file_refuses_a_link_out_of_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("theme");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(base.join("target.svg"), "x").unwrap();
+        std::os::unix::fs::symlink(base.join("target.svg"), root.join("assets/target.svg"))
+            .unwrap();
+        std::fs::write(root.join("assets/inside.svg"), "x").unwrap();
+        let collector = Collector::new(&root.join("a.liquid"), &root);
+        assert!(!collector.probe_file(&root.join("assets/target.svg")));
+        assert!(collector.probe_file(&root.join("assets/inside.svg")));
+    }
 }

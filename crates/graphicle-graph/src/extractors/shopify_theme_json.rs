@@ -33,6 +33,10 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
 const MAX_JSON_BYTES: u64 = 1024 * 1024;
+/// `config/settings_schema.json` may be larger than [`MAX_JSON_BYTES`] (as
+/// upstream allows), up to the size the settings index reads (8 MiB); a
+/// larger one yields only its file node (upstream reads any size).
+const MAX_SETTINGS_SCHEMA_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DEPTH: usize = 32;
 
 /// Theme root and the path parts below it, or `None` outside a theme.
@@ -96,7 +100,7 @@ fn walk_blocks(blocks: Option<&Value>, out: &mut Collector, depth: usize) {
             && safe_component(block_type)
         {
             let target = out.root.join("blocks").join(format!("{block_type}.liquid"));
-            if inputs::is_file(&target) {
+            if out.probe_file(&target) {
                 out.file_edge("imports", "block", block_type, &target, 1);
             }
         }
@@ -143,8 +147,12 @@ pub fn extract_shopify_theme_json(path: &Path) -> Value {
         return empty(out);
     };
     let schema = is_settings(&parts, "settings_schema.json");
-    let too_big = fsutil::local_metadata(&path).is_ok_and(|m| m.len() > MAX_JSON_BYTES);
-    if too_big && !schema {
+    let limit = if schema {
+        MAX_SETTINGS_SCHEMA_BYTES
+    } else {
+        MAX_JSON_BYTES
+    };
+    if fsutil::local_metadata(&path).is_ok_and(|m| m.len() > limit) {
         return empty(out);
     }
     inputs::content(&path);
@@ -165,7 +173,9 @@ pub fn extract_shopify_theme_json(path: &Path) -> Value {
                 "source_file": fsutil::path_string(&path), "source_location": format!("L{line}"),
                 "weight": 1.0,
             }));
-            out.nodes.push(node);
+            // Two setting ids can share a node id (`make_id` folds `-` and
+            // `_`): one node (upstream adds it twice).
+            out.declare(node);
         }
     } else if is_settings(&parts, "settings_data.json") {
         if let Value::Object(data) = &data {
