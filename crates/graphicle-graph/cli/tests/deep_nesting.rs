@@ -82,7 +82,10 @@ fn just_under_the_limit_extracts_sequentially() {
         let out = extract(project.path(), 4);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{name}: {:?}\n{stderr}", out.status);
-        assert!(!stderr.contains("AST extraction incomplete"), "{name}: {stderr}");
+        assert!(
+            !stderr.contains("AST extraction incomplete"),
+            "{name}: {stderr}"
+        );
     }
 }
 

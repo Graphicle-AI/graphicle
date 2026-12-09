@@ -40,12 +40,20 @@ pub const FAMILIES: &[Spec] = &[
     ("deep.lua", "local x = ", "(", "1", ")", "\n"),
 ];
 
-/// Compound nesting in Rust, Go and JavaScript: closures, blocks and match
-/// arms (switch cases), whose nodes the extractors walk with more work per
-/// level than a bracket's. Each step adds more than one tree level; each
-/// file declares a symbol, so an extracted file has a node.
+/// Compound nesting in Rust, Go, JavaScript, TypeScript and Python:
+/// closures, lambdas, blocks and match arms (switch cases), whose nodes the
+/// extractors walk with more work per level than a bracket's. Each step
+/// adds one or more tree levels; each file declares a symbol, so an
+/// extracted file has a node.
 pub const COMPOUND: &[Spec] = &[
-    ("closures.rs", "fn deep() { let _c = ", "|| { ", "1", " }", "; }\n"),
+    (
+        "closures.rs",
+        "fn deep() { let _c = ",
+        "|| { ",
+        "1",
+        " }",
+        "; }\n",
+    ),
     ("blocks.rs", "fn deep() -> u8 { ", "{ ", "1", " }", " }\n"),
     (
         "arms.rs",
@@ -87,7 +95,14 @@ pub const COMPOUND: &[Spec] = &[
         "; }",
         ";\n",
     ),
-    ("arrows.js", "const f = ", "() => { return ", "1", "; }", ";\n"),
+    (
+        "arrows.js",
+        "const f = ",
+        "() => { return ",
+        "1",
+        "; }",
+        ";\n",
+    ),
     (
         "blocks.js",
         "function deep(x) {\n",
@@ -96,6 +111,23 @@ pub const COMPOUND: &[Spec] = &[
         "}\n",
         "}\n",
     ),
+    (
+        "closures.ts",
+        "const f = ",
+        "function (): number { return ",
+        "1",
+        "; }",
+        ";\n",
+    ),
+    (
+        "blocks.ts",
+        "function deep(x: number) {\n",
+        "if (x) {\n",
+        "x;\n",
+        "}\n",
+        "}\n",
+    ),
+    ("lambdas.py", "def deep():\n    return ", "lambda: ", "1", "", "\n"),
     (
         "cases.js",
         "function deep(x) {\n",
@@ -117,18 +149,19 @@ pub fn nested(spec: &Spec, n: usize) -> String {
 
 /// The grammar of a compound-nesting file.
 pub fn compound_language(name: &str) -> tree_sitter::Language {
-    let module = match std::path::Path::new(name)
+    let (module, function) = match std::path::Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
     {
-        Some("rs") => "tree_sitter_rust",
-        Some("go") => "tree_sitter_go",
-        _ => "tree_sitter_javascript",
+        Some("rs") => ("tree_sitter_rust", ""),
+        Some("go") => ("tree_sitter_go", ""),
+        Some("py") => ("tree_sitter_python", ""),
+        Some("ts") => ("tree_sitter_typescript", "language_typescript"),
+        _ => ("tree_sitter_javascript", ""),
     };
-    graphicle::extractors::engine_parser::language(
-        &graphicle::extractors::models::LanguageConfig::new(module),
-    )
-    .unwrap()
+    let mut config = graphicle::extractors::models::LanguageConfig::new(module);
+    config.ts_language_fn = function.to_string();
+    graphicle::extractors::engine_parser::language(&config).unwrap()
 }
 
 /// The depth of the syntax tree of the compound `spec` nested `n` times.

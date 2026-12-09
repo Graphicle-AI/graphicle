@@ -71,21 +71,21 @@ fn zz_diag_probe_parent() {
     let started = Instant::now();
     let mut table = String::from("spec target steps | last_ok | first_fail\n");
     let mut all: Vec<(&str, usize, Spec)> = vec![];
-    for (i, s) in FAMILIES.iter().enumerate() {
-        all.push(("f", i, *s));
-    }
-    for (i, s) in EXTRA.iter().enumerate() {
-        all.push(("e", i, *s));
-    }
+    // Measured in run 796941705809335: brackets and Rust/Go compounds pass
+    // 2,000; JavaScript compounds overflow there. Now the compounds the
+    // JavaScript/TypeScript and Python walkers take, finer.
     for (i, s) in COMPOUND.iter().enumerate() {
-        all.push(("c", i, *s));
+        if [".js", ".ts", ".py"].iter().any(|e| s.0.ends_with(e)) {
+            all.push(("c", i, *s));
+        }
     }
+    let _ = (FAMILIES, EXTRA);
     // Compound first: they are the open question.
     all.sort_by_key(|(k, _, _)| *k != "c");
     'specs: for (kind, i, s) in all {
         let mut last_ok = String::from("-");
         let mut fail = String::from("-");
-        for target in [2000usize, 2500, 3000, 4000, 6000] {
+        for target in [600usize, 800, 1000, 1200, 1400, 1600, 1800, 2000] {
             if started.elapsed() > Duration::from_secs(2400) {
                 table.push_str("(time budget reached)\n");
                 break 'specs;
@@ -109,7 +109,7 @@ fn zz_diag_probe_parent() {
                     "--test-threads=1",
                 ])
                 .env("GCI_DIAG_PROBE", format!("{kind}:{i}:{steps}"))
-                .env("GRAPHICLE_DIAG_TREE_DEPTH", "probe")
+                .env("GCI_DIAG_TREE_DEPTH", "probe")
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()

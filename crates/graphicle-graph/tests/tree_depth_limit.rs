@@ -214,12 +214,11 @@ fn files_just_under_the_limit_extract_on_every_path() {
         all_extracted(&out, &deep, path_name);
     }
     let (r, p) = (root.clone(), all.clone());
-    let out = graphicle::par::spawn_parse_thread("live-watch-test", move || {
-        extract_on(&r, &p, false)
-    })
-    .unwrap()
-    .join()
-    .unwrap();
+    let out =
+        graphicle::par::spawn_parse_thread("live-watch-test", move || extract_on(&r, &p, false))
+            .unwrap()
+            .join()
+            .unwrap();
     all_extracted(&out, &deep, "live watch");
 }
 
