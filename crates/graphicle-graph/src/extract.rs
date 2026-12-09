@@ -288,7 +288,14 @@ pub(crate) fn strip_remote_paths(mut value: Value) -> Value {
     }
     value
 }
+/// One file's extraction result, on a thread with the parse stack
+/// ([`crate::par::with_parse_stack`]): here on an extraction worker, on a
+/// thread of its own for any other caller.
 pub fn extract_file(path: &Path, root: Option<&Path>) -> Value {
+    crate::par::with_parse_stack(|| extract_file_here(path, root))
+}
+
+fn extract_file_here(path: &Path, root: Option<&Path>) -> Value {
     let _markdown_root = extractors::markdown::enter_scan_root(root);
     let _python_root = extractors::engine::enter_scan_root(root);
     let _handoff = extractors::parse_cache::HandoffScope::begin();
@@ -3526,8 +3533,7 @@ pub fn dispatch(r: &Value) -> Result<Value> {
     Ok(match action {
         "extractor" => json!(get_extractor(path)),
         "header_kind" => json!(header_kind(path, r["objc"] == true)),
-        // On the parse stack, whatever the caller's thread.
-        "file" => crate::par::with_parse_stack(|| extract_file(path, options.root.as_deref())),
+        "file" => extract_file(path, options.root.as_deref()),
         "collect" => json!(collect_files(
             path,
             r["follow_symlinks"] == true,

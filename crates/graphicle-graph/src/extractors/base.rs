@@ -533,31 +533,67 @@ pub fn parse_or_decline(
     too_deep(&tree).is_none().then_some(tree)
 }
 
-/// `doc` unless its nodes nest deeper than [`MAX_TREE_DEPTH`]: the XML
-/// readers (Office documents, project files, XAML, Maven POMs) walk elements
-/// recursively. A deeper document is refused with [`TOO_DEEP_ERROR`] and
-/// noted for the file being extracted, as [`parse_checked`] does. Counted
-/// without recursion.
-pub fn xml_within_depth(doc: roxmltree::Document<'_>) -> crate::Result<roxmltree::Document<'_>> {
-    // Nodes come in document order, each after its parent: one depth per
-    // node id (the root's is 1).
-    let mut depths: Vec<usize> = Vec::new();
-    for node in doc.root().descendants() {
-        let depth = node
-            .parent()
-            .and_then(|parent| depths.get(parent.id().get() as usize))
-            .map_or(1, |d| d + 1);
-        let id = node.id().get() as usize;
-        if depths.len() <= id {
-            depths.resize(id + 1, 0);
+/// `text` unless its elements nest deeper than [`MAX_TREE_DEPTH`], checked
+/// before it is parsed: the XML parser (roxmltree) recurses once per
+/// element level, with no limit of its own, and the XML readers (Office
+/// documents, project files, XAML, Maven POMs) walk elements recursively
+/// too. A deeper document is refused with [`TOO_DEEP_ERROR`] and noted for
+/// the file being extracted, as [`parse_checked`] does. The nesting is
+/// counted over the tags without recursion, skipping comments, CDATA,
+/// processing instructions, declarations and quoted attribute values.
+pub fn xml_within_depth(text: &str) -> crate::Result<&str> {
+    let bytes = text.as_bytes();
+    let skip_past = |from: usize, end: &str| {
+        text.get(from..)
+            .and_then(|rest| rest.find(end))
+            .map_or(bytes.len(), |p| from + p + end.len())
+    };
+    let (mut i, mut depth, mut deepest) = (0usize, 0usize, 0usize);
+    while let Some(p) = text[i..].find('<') {
+        let at = i + p;
+        let rest = &bytes[at..];
+        if rest.starts_with(b"<!--") {
+            i = skip_past(at + 4, "-->");
+        } else if rest.starts_with(b"<![CDATA[") {
+            i = skip_past(at + 9, "]]>");
+        } else if rest.starts_with(b"<?") {
+            i = skip_past(at + 2, "?>");
+        } else if rest.starts_with(b"<!") {
+            i = skip_past(at + 2, ">");
+        } else if rest.starts_with(b"</") {
+            depth = depth.saturating_sub(1);
+            i = skip_past(at + 2, ">");
+        } else {
+            // An opening tag: to its `>`, past quoted attribute values.
+            let (mut j, mut quote, mut closed) = (at + 1, None, false);
+            while j < bytes.len() {
+                match (quote, bytes[j]) {
+                    (Some(q), b) if b == q => quote = None,
+                    (Some(_), _) => {}
+                    (None, b'"' | b'\'') => quote = Some(bytes[j]),
+                    (None, b'>') => {
+                        closed = true;
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if closed && bytes[j - 1] != b'/' {
+                depth += 1;
+                deepest = deepest.max(depth);
+                if deepest > MAX_TREE_DEPTH {
+                    note_too_deep(None, deepest);
+                    return Err(TOO_DEEP_ERROR.into());
+                }
+            }
+            i = (j + 1).min(bytes.len());
         }
-        depths[id] = depth;
-        if depth > MAX_TREE_DEPTH {
-            note_too_deep(None, depth);
-            return Err(TOO_DEEP_ERROR.into());
+        if i >= bytes.len() {
+            break;
         }
     }
-    Ok(doc)
+    Ok(text)
 }
 
 /// `index` in the integer type a tree-sitter `Node` method takes, which

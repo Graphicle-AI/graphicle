@@ -232,9 +232,9 @@ pub fn docx_to_markdown(path: &Path, limits: DocumentLimits) -> String {
         let mut archive = zip::ZipArchive::new(File::open(path).map_err(crate::Error::from)?)
             .map_err(crate::Error::from)?;
         let styles = xml_member(&mut archive, "word/styles.xml").unwrap_or_default();
-        let style_doc = roxmltree::Document::parse(&styles)
+        let style_doc = crate::extractors::base::xml_within_depth(&styles)
             .ok()
-            .and_then(|doc| crate::extractors::base::xml_within_depth(doc).ok());
+            .and_then(|text| roxmltree::Document::parse(text).ok());
         let mut style_names = HashMap::new();
         let mut default_style = String::new();
         if let Some(doc) = &style_doc {
@@ -256,9 +256,7 @@ pub fn docx_to_markdown(path: &Path, limits: DocumentLimits) -> String {
             }
         }
         let text = xml_member(&mut archive, "word/document.xml")?;
-        let doc = crate::extractors::base::xml_within_depth(
-            roxmltree::Document::parse(&text).map_err(crate::Error::from)?,
-        )?;
+        let doc = roxmltree::Document::parse(crate::extractors::base::xml_within_depth(&text)?).map_err(crate::Error::from)?;
         let body = doc
             .descendants()
             .find(|n| named(*n, "body"))
@@ -355,12 +353,8 @@ fn sheet_dimensions(path: &Path) -> HashMap<String, u32> {
             .map_err(crate::Error::from)?;
         let wb = xml_member(&mut archive, "xl/workbook.xml")?;
         let rel = xml_member(&mut archive, "xl/_rels/workbook.xml.rels")?;
-        let wb = crate::extractors::base::xml_within_depth(
-            roxmltree::Document::parse(&wb).map_err(crate::Error::from)?,
-        )?;
-        let rel = crate::extractors::base::xml_within_depth(
-            roxmltree::Document::parse(&rel).map_err(crate::Error::from)?,
-        )?;
+        let wb = roxmltree::Document::parse(crate::extractors::base::xml_within_depth(&wb)?).map_err(crate::Error::from)?;
+        let rel = roxmltree::Document::parse(crate::extractors::base::xml_within_depth(&rel)?).map_err(crate::Error::from)?;
         let targets: HashMap<_, _> = rel
             .descendants()
             .filter(|n| named(*n, "Relationship"))
@@ -378,9 +372,9 @@ fn sheet_dimensions(path: &Path) -> HashMap<String, u32> {
                     paths::normpath(&format!("xl/{target}"))
                 };
                 if let Ok(xml) = xml_member(&mut archive, &part)
-                    && let Ok(doc) = roxmltree::Document::parse(&xml)
-                        .map_err(crate::Error::from)
-                        .and_then(crate::extractors::base::xml_within_depth)
+                    && let Ok(doc) = crate::extractors::base::xml_within_depth(&xml).and_then(|text| {
+                        roxmltree::Document::parse(text).map_err(crate::Error::from)
+                    })
                     && let Some(reference) = doc
                         .descendants()
                         .find(|n| named(*n, "dimension"))
@@ -543,9 +537,7 @@ fn table_header_ranges(path: &Path) -> HashMap<String, (u32, u32, u32)> {
         let mut ranges = HashMap::new();
         for name in names {
             let xml = xml_member(&mut zip, &name)?;
-            let doc = crate::extractors::base::xml_within_depth(
-                roxmltree::Document::parse(&xml).map_err(crate::Error::from)?,
-            )?;
+            let doc = roxmltree::Document::parse(crate::extractors::base::xml_within_depth(&xml)?).map_err(crate::Error::from)?;
             let table = doc.root_element();
             if let (Some(name), Some(reference)) = (attr(table, "name"), attr(table, "ref")) {
                 let (start, end) = reference.split_once(':').unwrap_or((reference, reference));

@@ -129,9 +129,8 @@ fn project(path: &Path, kind: &str, root: Option<&Path>) -> Result<Value> {
             "project"
         },
     )?;
-    let doc = crate::extractors::base::xml_within_depth(
-        roxmltree::Document::parse(&src).map_err(|e| format!("XML parse error: {e}"))?,
-    )?;
+    let doc = roxmltree::Document::parse(crate::extractors::base::xml_within_depth(&src)?)
+        .map_err(|e| format!("XML parse error: {e}"))?;
     let top = doc.root_element();
     let ns = top.tag_name().namespace();
     let file = make_id([path.to_string_lossy().as_ref()]);
@@ -739,9 +738,8 @@ pub fn toolkit_members(vm: &Value) -> (BTreeMap<String, Value>, Vec<Value>) {
 }
 fn xaml(path: &Path, boundary: Option<&Path>) -> Result<Value> {
     let text = read(path, "xaml")?;
-    let doc = crate::extractors::base::xml_within_depth(
-        roxmltree::Document::parse(&text).map_err(|e| format!("XML parse error: {e}"))?,
-    )?;
+    let doc = roxmltree::Document::parse(crate::extractors::base::xml_within_depth(&text)?)
+        .map_err(|e| format!("XML parse error: {e}"))?;
     let top = doc.root_element();
     let root_type = top.tag_name().name();
     let stem = file_stem(path);

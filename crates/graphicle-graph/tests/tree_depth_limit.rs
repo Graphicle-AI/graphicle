@@ -420,10 +420,15 @@ fn yaml_and_xml(n: usize) -> [(&'static str, String); 3] {
 }
 
 /// The YAML reader and the XML readers keep the limit: a file nested past
-/// it is skipped with the same error, on a parse thread or not.
+/// it is skipped with the same error, called from any thread, and one
+/// nested 100,000 deep is refused before the parser (which recurses per
+/// level) reads it.
 #[test]
 fn yaml_and_xml_nested_past_the_limit_are_skipped() {
-    for (name, text) in yaml_and_xml(MAX_TREE_DEPTH + 50) {
+    let cases = [MAX_TREE_DEPTH + 50, 100_000]
+        .into_iter()
+        .flat_map(yaml_and_xml);
+    for (name, text) in cases {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let path = root.join(name);

@@ -320,6 +320,7 @@ fn text_or(a: Option<String>, b: Option<String>) -> Option<String> {
 static POM_PLACEHOLDER: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\$\{([^}]+)\}").unwrap());
 pub fn parse_pom(text: &str) -> Result<Value> {
+    let text = crate::extractors::base::xml_within_depth(text)?;
     let doc = roxmltree::Document::parse_with_options(
         text,
         roxmltree::ParsingOptions {
@@ -328,7 +329,6 @@ pub fn parse_pom(text: &str) -> Result<Value> {
         },
     )
     .map_err(crate::Error::from)?;
-    let doc = crate::extractors::base::xml_within_depth(doc)?;
     let root = doc.root_element();
     let gid = text_or(
         xml_findtext(root, "groupId"),
