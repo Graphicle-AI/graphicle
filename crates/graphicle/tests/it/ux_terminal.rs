@@ -1228,6 +1228,7 @@ async fn zz_diag_sqlite_wal_ask_real_order() {
             vec![("GRAPHICLE_OUTPUT".to_string(), "text".to_string())],
         ),
         ("what does check do", vec![]),
+        ("who logs in", vec![]),
     ] {
         let out = run(
             vec![
