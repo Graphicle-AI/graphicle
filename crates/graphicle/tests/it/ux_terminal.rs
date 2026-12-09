@@ -17,7 +17,7 @@ use tempfile::TempDir;
 
 const AUTH: &str = "def login(user):\n    \"\"\"Check the password and start a session.\"\"\"\n    return check(user) and start_session(user)\n\ndef check(user):\n    return user.password == \"x\"\n";
 const APP: &str = "from auth import login\n\ndef main():\n    login(None)\n";
-const README: &str = "# Demo\n\nThe app logs users in with `login`.\n";
+const README: &str = "# Demo\n\nThe app logs users in with `login()` in `src/auth.py`.\n";
 /// The system folders only: `git` and `lsof`, and no Ollama or other tool
 /// of the machine running the tests.
 const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
