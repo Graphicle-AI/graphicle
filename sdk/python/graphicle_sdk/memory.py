@@ -232,6 +232,19 @@ def render_messages(messages: Any, timestamp: Any = None) -> str:
     return _render(_turns(messages), _session_time(timestamp)[0])
 
 
+def _json_equal(left: Any, right: Any) -> bool:
+    """Compare JSON values without treating bool as equal to int or float."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left == right
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        if len(left) != len(right):
+            return False
+        return all(key in right and _json_equal(val, right[key]) for key, val in left.items())
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right))
+    return bool(left == right)
+
+
 def _clean_metadata(metadata: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     if metadata is None:
         return {}
@@ -239,11 +252,13 @@ def _clean_metadata(metadata: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
         raise TypeError("metadata must be a dict")
     clean = {}
     for key, value in metadata.items():
-        if key in _IDENTITY:
+        name = str(key)
+        if name in _IDENTITY:
             logger.warning("Ignoring metadata[%r]: identity fields are set by user_id, agent_id and run_id", key)
             continue
-        clean[str(key)] = value
-    return json.loads(json.dumps(clean))  # a JSON copy; raises TypeError for values JSON cannot hold
+        clean[name] = value
+    # Strict JSON copy: rejects non-serializable values and non-finite floats (NaN/Infinity).
+    return json.loads(json.dumps(clean, allow_nan=False))
 
 
 def _digest(scope: Mapping[str, str], text: str) -> str:
@@ -464,7 +479,7 @@ class Memory:
             if expected == "*":
                 if key not in metadata:
                     return False
-            elif metadata.get(key) != expected:
+            elif key not in metadata or not _json_equal(metadata[key], expected):
                 return False
         return True
 
@@ -517,11 +532,11 @@ class Memory:
         if not scope:
             raise ValueError("At least one of 'user_id', 'agent_id', or 'run_id' must be provided.")
         header, source_time = _session_time(timestamp)
+        extra = _clean_metadata(metadata)
         turns = _turns(messages)
         if not turns:
             return {"results": []}
         text = _render(turns, header)
-        extra = _clean_metadata(metadata)
         digest = _digest(scope, text)
         sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -537,7 +552,7 @@ class Memory:
                 record["metadata"] = extra
             result = {"id": memory_id, "memory": text, "metadata": extra or None, **scope}
             if (existing is not None and existing.get("sha256") == sha256
-                    and (previous.get("metadata") or {}) == extra):
+                    and _json_equal(previous.get("metadata") or {}, extra)):
                 return {"results": [dict(result, event="NONE")]}
             document = {"id": memory_id, "title": _clip(f"Conversation {header}" if header else "Conversation", 1000),
                         "content": text, "metadata": record}
@@ -579,10 +594,17 @@ class Memory:
             if project is None or wanted == 0:
                 return {"results": []}
             # Mem0 parity: sessions only, no memory or code graph.
-            options = {**self.context_options, "memory_retrieval": False, "graph_retrieval": False,
-                       "metadata": {"schema": SCHEMA, **scope},
-                       "limit": _MAX_EXCERPTS if narrowed else min(wanted, _MAX_EXCERPTS)}
-            packet = project.context(question, max_tokens=self.max_tokens, **options)
+            options = {
+                "max_tokens": self.max_tokens,
+                **self.context_options,
+                "memory_retrieval": False,
+                "graph_retrieval": False,
+                "metadata": {"schema": SCHEMA, **scope},
+                "limit": _MAX_EXCERPTS if narrowed else min(wanted, _MAX_EXCERPTS),
+            }
+            if options.get("max_tokens") is None:
+                options["max_tokens"] = self.max_tokens
+            packet = project.context(question, **options)
             sources = {source.get("id"): source for source in packet.get("sources") or []}
             results: List[Dict[str, Any]] = []
             for position, excerpt in enumerate(packet.get("evidence") or [], 1):
@@ -685,16 +707,20 @@ class Memory:
             raise ValueError("At least one of text or metadata must be provided.")
         if text is not None and (not isinstance(text, str) or not text.strip()):
             raise ValueError("text must be a non-empty string")
+        clean_metadata = _clean_metadata(metadata) if metadata is not None else None
         located = self._locate(memory_id)
         if located is None:
             raise ValueError(f"Memory with id {memory_id} not found. Please provide a valid 'memory_id'")
         project, source_id = located
         document = project.read_document(source_id)
         record = dict(document.get("metadata") or {})
-        if metadata is not None:
+        if clean_metadata is not None:
             merged = dict(record.get("metadata") or {})
-            merged.update(_clean_metadata(metadata))
-            record["metadata"] = merged
+            merged.update(clean_metadata)
+            if merged:
+                record["metadata"] = merged
+            else:
+                record.pop("metadata", None)
         replacement = {"id": memory_id, "title": document.get("title") or "Conversation",
                        "content": document["content"] if text is None else text, "metadata": record}
         if document.get("recorded_at"):

@@ -21,6 +21,28 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
+fn bytes_per_token(s: &str) -> std::result::Result<f64, String> {
+    let rate = s
+        .parse::<f64>()
+        .map_err(|_| "bytes_per_token must be a number from 1 to 16".to_string())?;
+    if rate.is_finite() && (1.0..=16.0).contains(&rate) {
+        Ok(rate)
+    } else {
+        Err("bytes_per_token must be a number from 1 to 16".to_string())
+    }
+}
+
+pub(crate) fn prefix_share(s: &str) -> std::result::Result<f64, String> {
+    let share = s
+        .parse::<f64>()
+        .map_err(|_| "prefix_share must be a number from 0.1 to 1".to_string())?;
+    if share.is_finite() && (0.1..=1.0).contains(&share) {
+        Ok(share)
+    } else {
+        Err("prefix_share must be a number from 0.1 to 1".to_string())
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "graphicle",
@@ -396,7 +418,7 @@ enum Command {
         /// Estimate tokens as UTF-8 bytes divided by this number, for all
         /// text alike and without a margin (to match another tool's sizing),
         /// instead of the per-language estimate.
-        #[arg(long, value_name = "N", conflicts_with = "tokenizer")]
+        #[arg(long, value_name = "N", conflicts_with = "tokenizer", value_parser = bytes_per_token)]
         bytes_per_token: Option<f64>,
         /// relevant-last puts the most relevant code at the end, next to the
         /// question; relevant-first puts it first.
@@ -419,7 +441,7 @@ enum Command {
         /// With the cache layout: the share of the budget the repository part
         /// takes at most, from 0.1 to 1; 1.0 is a stable pack, where only the
         /// question after it changes [default: 0.9].
-        #[arg(long, value_name = "F")]
+        #[arg(long, value_name = "F", value_parser = prefix_share)]
         prefix_share: Option<f64>,
         /// Write the pack to this file instead of standard output.
         #[arg(long, value_name = "FILE")]
@@ -468,7 +490,7 @@ enum Command {
         layout: Option<String>,
         /// With --pack and the cache layout: the share of the budget the
         /// repository part takes at most, from 0.1 to 1 [default: 0.9].
-        #[arg(long, value_name = "F", requires = "pack")]
+        #[arg(long, value_name = "F", requires = "pack", value_parser = prefix_share)]
         prefix_share: Option<f64>,
         /// Print the job as JSON (the default when the output is not a
         /// terminal).
@@ -498,7 +520,7 @@ enum Command {
         layout: Option<String>,
         /// With the cache layout: the share of the budget the repository part
         /// takes at most, from 0.1 to 1 [default: 0.9].
-        #[arg(long, value_name = "F")]
+        #[arg(long, value_name = "F", value_parser = prefix_share)]
         prefix_share: Option<f64>,
         /// Print the plan as JSON (the default when the output is not a
         /// terminal).
@@ -586,7 +608,7 @@ enum Command {
         layout: Option<String>,
         /// With the cache layout: the share of the budget the repository part
         /// takes at most, from 0.1 to 1 [default: 0.9].
-        #[arg(long, value_name = "F")]
+        #[arg(long, value_name = "F", value_parser = prefix_share)]
         prefix_share: Option<f64>,
         /// A passage the pack takes first, whatever the issue's words rank:
         /// PATH, PATH:LINE (the lines around it) or PATH:START-END, as the
@@ -3198,6 +3220,72 @@ fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
 mod tests {
     use std::net::SocketAddr;
 
+    use clap::Parser;
+
+    #[test]
+    fn pack_rejects_invalid_bytes_per_token_and_accepts_boundaries() {
+        let mut accepted = Vec::new();
+        for value in ["NaN", "inf", "-inf", "0.5", "17"] {
+            if super::Cli::try_parse_from([
+                "graphicle",
+                "pack",
+                &format!("--bytes-per-token={value}"),
+            ])
+            .is_ok()
+            {
+                accepted.push(value);
+            }
+        }
+        for value in ["1", "16"] {
+            assert!(
+                super::Cli::try_parse_from([
+                    "graphicle",
+                    "pack",
+                    &format!("--bytes-per-token={value}")
+                ])
+                .is_ok(),
+                "rejected {value}"
+            );
+        }
+        assert!(accepted.is_empty(), "accepted {accepted:?}");
+    }
+
+    #[test]
+    fn commands_reject_invalid_prefix_share_and_accept_boundaries() {
+        let commands: &[&[&str]] = &[
+            &["pack"],
+            &["ask", "question", "--pack"],
+            &["plan", "request"],
+            &["review"],
+            &["fix", "issue"],
+        ];
+        let mut accepted = Vec::new();
+        for command in commands {
+            for value in ["NaN", "inf", "-inf", "0.05", "1.5"] {
+                let flag = format!("--prefix-share={value}");
+                let args = ["graphicle"]
+                    .into_iter()
+                    .chain(command.iter().copied())
+                    .chain([flag.as_str()]);
+                if super::Cli::try_parse_from(args).is_ok() {
+                    accepted.push(format!("{command:?} {value}"));
+                }
+            }
+            for value in ["0.1", "1"] {
+                let flag = format!("--prefix-share={value}");
+                let args = ["graphicle"]
+                    .into_iter()
+                    .chain(command.iter().copied())
+                    .chain([flag.as_str()]);
+                assert!(
+                    super::Cli::try_parse_from(args).is_ok(),
+                    "{command:?} rejected {value}"
+                );
+            }
+        }
+        assert!(accepted.is_empty(), "accepted {accepted:?}");
+    }
+
     /// Browsers and curl omit the port when it is the default for http, so
     /// `graphicle serve --port 80` must accept Host without `:80`.
     #[test]
@@ -3248,7 +3336,6 @@ mod tests {
     /// after it, options and `--help` included, for the engine.
     #[test]
     fn graph_is_listed_and_passes_its_words_on_unchanged() {
-        use clap::Parser;
         let help = super::interface().render_help().to_string();
         assert!(
             help.lines()
