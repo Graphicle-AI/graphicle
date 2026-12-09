@@ -61,10 +61,11 @@ extraction output changed (AST cache schema 14).
 
 ### Changed
 
-- A file whose syntax tree nests deeper than 2,000 levels (thousands of
-  nested brackets, as generated or hostile input has) is skipped with a
-  warning and listed as a failed source, instead of being walked by the
-  extractors, which could exhaust the stack and end the run. The same
+- A file whose syntax tree nests deeper than 800 levels (hundreds of
+  nested brackets, closures or blocks, as generated or hostile input
+  has) is skipped with a warning and listed as a failed source, instead
+  of being walked by the extractors, which could exhaust the stack and
+  end the run. The same
   limit applies to YAML files, XML project files and Maven POMs, and to
   the `--precise` JavaScript and TypeScript pass. Files nested less
   deeply are extracted in every kind of run, `serve --watch` included.

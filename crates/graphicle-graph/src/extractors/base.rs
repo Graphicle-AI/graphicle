@@ -383,13 +383,18 @@ pub fn read_source_text(path: &Path, warn: bool) -> io::Result<String> {
 
 /// The deepest syntax tree the extractors walk. The tree-sitter walkers
 /// recurse once or more per level of a file's syntax tree, so a file nested
-/// deeper than this (generated or hostile input: thousands of nested
-/// brackets) is skipped instead of walked, before its depth can exhaust a
-/// thread's stack. Every thread that extracts has
-/// [`crate::par::PARSE_STACK`] (32 MiB). Graphicle's own limit: upstream
-/// raises Python's recursion limit to 10,000 frames and skips a file that
-/// exceeds it (`_safe_extract`), with the same error.
-pub const MAX_TREE_DEPTH: usize = 2_000;
+/// deeper than this (generated or hostile input: hundreds of nested
+/// closures or blocks) is skipped instead of walked, before its depth can
+/// exhaust a thread's stack. Every thread that extracts has
+/// [`crate::par::PARSE_STACK`] (32 MiB). Measured on that stack in a debug
+/// build (whose frames are larger than a release build's), 9 Dec 2026:
+/// nested brackets extract to 2,005 levels (Go) and 4,000 or more (the
+/// other families); nested closures, blocks and switch cases in JavaScript
+/// and TypeScript, and nested lambdas in Python, extract at 1,000 levels and
+/// overflow by 1,200. The limit keeps a fifth below 1,000. Graphicle's own
+/// limit: upstream raises Python's recursion limit to 10,000 frames and
+/// skips a file that exceeds it (`_safe_extract`), with the same error.
+pub const MAX_TREE_DEPTH: usize = 800;
 /// The `error` a file skipped for nesting deeper than [`MAX_TREE_DEPTH`]
 /// records: upstream's for a file that exceeds the recursion limit.
 pub const TOO_DEEP_ERROR: &str = "recursion_limit_exceeded";
@@ -435,34 +440,8 @@ pub fn tree_depth(tree: &tree_sitter::Tree, stop: usize) -> usize {
     }
 }
 
-/// TEMPORARY diagnostics (remove before the final run): in a probe child
-/// (`GCI_DIAG_TREE_DEPTH=probe`) nothing is refused and the deepest
-/// tree parsed is recorded.
-#[doc(hidden)]
-pub mod diag_tree_depth {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static DEEPEST: AtomicUsize = AtomicUsize::new(0);
-    pub fn probe() -> bool {
-        std::env::var("GCI_DIAG_TREE_DEPTH").is_ok_and(|v| v == "probe")
-    }
-    pub fn deepest() -> usize {
-        DEEPEST.load(Ordering::Relaxed)
-    }
-    pub fn observe(tree: &tree_sitter::Tree) -> bool {
-        if probe() {
-            DEEPEST.fetch_max(super::tree_depth(tree, usize::MAX), Ordering::Relaxed);
-            return true;
-        }
-        false
-    }
-}
-
 /// `Some(depth)` when `tree` nests deeper than [`MAX_TREE_DEPTH`].
 pub fn too_deep(tree: &tree_sitter::Tree) -> Option<usize> {
-    // TEMPORARY diagnostics (remove before the final run).
-    if diag_tree_depth::observe(tree) {
-        return None;
-    }
     let depth = tree_depth(tree, MAX_TREE_DEPTH);
     (depth > MAX_TREE_DEPTH).then_some(depth)
 }
