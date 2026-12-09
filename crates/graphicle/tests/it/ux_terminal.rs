@@ -1190,3 +1190,62 @@ async fn zz_diag_sqlite_wal_ask_fixture_sources() {
     }
     panic!("diagnostics only");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zz_diag_sqlite_wal_ask_real_order() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route("/v1/responses", post(zz_diag_record)),
+        )
+        .await
+        .unwrap();
+    });
+    let sandbox = std::sync::Arc::new(Sandbox::new());
+    let run = |args: Vec<String>, env: Vec<(String, String)>| {
+        let sandbox = sandbox.clone();
+        tokio::task::spawn_blocking(move || {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let env: Vec<(&str, &str)> =
+                env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            sandbox.run(&sandbox.repo(), &args, &env)
+        })
+    };
+    let sync = run(vec!["sync".to_string()], vec![]).await.unwrap();
+    eprintln!("DIAGB sync rc={:?}", sync.status.code());
+    let models = sandbox.root.join("models.json");
+    std::fs::write(
+        &models,
+        json!({"default_model":"fixture","models":{"fixture":{"protocol":"responses","base_url":format!("http://{address}/v1"),"model":"fixture"}}}).to_string(),
+    )
+    .unwrap();
+    let config = models.to_str().unwrap().to_string();
+    for (question, env) in [
+        (
+            "how does login work",
+            vec![("GRAPHICLE_OUTPUT".to_string(), "text".to_string())],
+        ),
+        ("what does check do", vec![]),
+    ] {
+        let out = run(
+            vec![
+                "--config".to_string(),
+                config.clone(),
+                "ask".to_string(),
+                question.to_string(),
+            ],
+            env,
+        )
+        .await
+        .unwrap();
+        eprintln!(
+            "DIAGB ask {question:?} rc={:?}\nstdout: {}\nstderr: {}",
+            out.status.code(),
+            stdout(&out),
+            stderr(&out)
+        );
+    }
+    panic!("diagnostics only");
+}
