@@ -22,7 +22,14 @@ const FAMILIES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("deep.php", "<?php\n$x = ", "(", "1", ")", ";\n"),
     ("deep.sh", "", "( ", "true", " )", "\n"),
     ("deep.swift", "let x = ", "(", "1", ")", "\n"),
-    ("deep.scala", "object Deep { val x = ", "(", "1", ")", " }\n"),
+    (
+        "deep.scala",
+        "object Deep { val x = ",
+        "(",
+        "1",
+        ")",
+        " }\n",
+    ),
     ("deep.lua", "local x = ", "(", "1", ")", "\n"),
     ("deep.json", "", "[", "1", "]", "\n"),
     ("deep.tf", "x = ", "(", "1", ")", "\n"),
@@ -52,7 +59,7 @@ fn run(root: &Path, paths: &[PathBuf]) -> Value {
 
 #[test]
 fn zz_diag_probe_child() {
-    let Ok(spec) = std::env::var("GRAPHICLE_DIAG_PROBE") else {
+    let Ok(spec) = std::env::var("GCI_DIAG_PROBE") else {
         return;
     };
     let parts: Vec<usize> = spec.split(':').map(|p| p.parse().unwrap()).collect();
@@ -78,7 +85,7 @@ fn zz_diag_probe_child() {
 
 #[test]
 fn zz_diag_probe_parent() {
-    if std::env::var("GRAPHICLE_DIAG_PROBE").is_ok() {
+    if std::env::var("GCI_DIAG_PROBE").is_ok() {
         return;
     }
     let exe = std::env::current_exe().unwrap();
@@ -87,7 +94,7 @@ fn zz_diag_probe_parent() {
     'families: for (i, fam) in FAMILIES.iter().enumerate() {
         for mb in [8usize, 32] {
             let (mut last_ok, mut depth_ok, mut fail) = (0usize, String::new(), String::from("-"));
-            for n in [500usize, 1000, 2000, 3000, 4000, 5000, 6000, 8000, 12000, 16000] {
+            for n in [2000usize, 4000, 6000, 8000, 10000, 12000, 16000, 24000] {
                 if started.elapsed() > Duration::from_secs(1500) {
                     table.push_str("(time budget reached)\n");
                     break 'families;
@@ -100,8 +107,8 @@ fn zz_diag_probe_parent() {
                         "--nocapture",
                         "--test-threads=1",
                     ])
-                    .env("GRAPHICLE_DIAG_PROBE", format!("{i}:{n}:{mb}"))
-                    .env("GRAPHICLE_DIAG_TREE_DEPTH", "probe")
+                    .env("GCI_DIAG_PROBE", format!("{i}:{n}:{mb}"))
+                    .env("GCI_DIAG_TREE_DEPTH", "probe")
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())
                     .spawn()
@@ -133,17 +140,17 @@ fn zz_diag_probe_parent() {
                         .take(2)
                         .collect::<Vec<_>>()
                         .join(" | ");
+                    let head = |t: &str| t.chars().take(300).collect::<String>().replace('\n', " / ");
                     fail = format!(
-                        "n={n} status={:?} timed_out={timed_out} {tail}",
-                        out.status.code()
+                        "n={n} status={:?} timed_out={timed_out} {tail} STDOUT[{}] STDERR[{}]",
+                        out.status.code(),
+                        head(&stdout),
+                        head(&stderr)
                     );
                     break;
                 }
             }
-            table.push_str(&format!(
-                "{} {mb} {last_ok} [{depth_ok}] {fail}\n",
-                fam.0
-            ));
+            table.push_str(&format!("{} {mb} {last_ok} [{depth_ok}] {fail}\n", fam.0));
         }
     }
     panic!(
