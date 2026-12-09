@@ -166,6 +166,45 @@ test("credentials and project authority cannot be redirected by arguments", asyn
   assert.throws(() => c.setBudget(1.5));
 });
 
+test("project helpers reject non-object args before spreading or sending requests", async () => {
+  const sent = [];
+  const c = client("https://example.com", {
+    fetch: async (_url, init) => {
+      sent.push(JSON.parse(init.body));
+      return {ok: true, status: 200, headers: {get: () => "application/json"}, text: async () => "{}"};
+    }
+  });
+  const project = c.project("p");
+  const wrappers = [
+    args => project.command("context", args),
+    args => project.context("Where is auth?", args),
+    args => project.read("file:auth.py", args),
+    args => project.graphSource("ep-1", "auth.py", args),
+    args => project.graph(args),
+    args => project.impact("base", "head", args),
+    args => project.memories(args),
+    args => project.history("mem-1", args),
+    args => project.enqueue("reflect", args),
+    args => project.export(args),
+  ];
+  for (const invoke of wrappers) {
+    for (const bad of [null, [], ["x"], "abc", 42, true, false]) {
+      assert.throws(() => invoke(bad), {name: "TypeError", message: "Arguments must be an object"});
+    }
+    assert.throws(() => invoke({repository_id: "other"}), {name: "TypeError", message: "The project is bound by the client"});
+    assert.throws(() => invoke({workspace_id: "other"}), {name: "TypeError", message: "The project is bound by the client"});
+  }
+  assert.equal(sent.length, 0);
+
+  const nullProto = Object.assign(Object.create(null), {max_tokens: 512});
+  await project.context("Where is auth?", nullProto);
+  await project.context("Where is auth?", undefined, {timeoutMs: 1000});
+  assert.deepEqual(sent, [
+    {operation: "context", arguments: {max_tokens: 512, question: "Where is auth?"}},
+    {operation: "context", arguments: {question: "Where is auth?"}},
+  ]);
+});
+
 test("registration is explicit while project selection performs no I/O", async t => {
   let calls = 0;
   const url = await server(t, (_req, res) => { calls++; res.end('{"id":"registered"}'); });
