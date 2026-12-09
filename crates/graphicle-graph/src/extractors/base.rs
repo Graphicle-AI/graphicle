@@ -429,8 +429,58 @@ pub fn tree_depth(tree: &tree_sitter::Tree, stop: usize) -> usize {
     }
 }
 
+/// TEMPORARY diagnostics (remove before the final run): the deepest tree
+/// each CI test process parses, written to `$O/tree-depth/<pid>.txt`; in a
+/// probe child (`GRAPHICLE_DIAG_TREE_DEPTH=probe`) nothing is refused.
+#[doc(hidden)]
+pub mod diag_tree_depth {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static DEEPEST: AtomicUsize = AtomicUsize::new(0);
+    static WRITE: Mutex<()> = Mutex::new(());
+    pub fn probe() -> bool {
+        std::env::var("GRAPHICLE_DIAG_TREE_DEPTH").is_ok_and(|v| v == "probe")
+    }
+    pub fn deepest() -> usize {
+        DEEPEST.load(Ordering::Relaxed)
+    }
+    pub fn observe(tree: &tree_sitter::Tree) -> bool {
+        if probe() {
+            DEEPEST.fetch_max(super::tree_depth(tree, usize::MAX), Ordering::Relaxed);
+            return true;
+        }
+        let (Some(out), Some(_)) = (std::env::var_os("O"), std::env::var_os("GCI_TMP")) else {
+            return false;
+        };
+        let depth = super::tree_depth(tree, usize::MAX);
+        if depth <= DEEPEST.fetch_max(depth, Ordering::Relaxed) {
+            return false;
+        }
+        let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        if DEEPEST.load(Ordering::Relaxed) != depth {
+            return false;
+        }
+        let dir = std::path::Path::new(&out).join("tree-depth");
+        let _ = std::fs::create_dir_all(&dir);
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let thread = std::thread::current().name().unwrap_or("").to_string();
+        let _ = std::fs::write(
+            dir.join(format!("{}.txt", std::process::id())),
+            format!("{depth}\t{}\t{thread}\t{exe}\n", tree.root_node().kind()),
+        );
+        false
+    }
+}
+
 /// `Some(depth)` when `tree` nests deeper than [`MAX_TREE_DEPTH`].
 pub fn too_deep(tree: &tree_sitter::Tree) -> Option<usize> {
+    // TEMPORARY diagnostics (remove before the final run).
+    if diag_tree_depth::observe(tree) {
+        return None;
+    }
     let depth = tree_depth(tree, MAX_TREE_DEPTH);
     (depth > MAX_TREE_DEPTH).then_some(depth)
 }
