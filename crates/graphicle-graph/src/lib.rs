@@ -153,9 +153,6 @@ pub mod ruby_resolution;
 pub mod scip_ingest;
 /// Markdown section text for `section` and `get_section` (Graphify 0.9.110).
 pub mod sections;
-/// Terse `file:line` lookups: `def`, `callers`, `callees`, `chain`,
-/// `importers`, `tests`, `outline` (Graphify 0.9.127, dcea6295).
-pub mod terse;
 pub mod security;
 pub mod semantic_cleanup;
 pub mod serve;
@@ -165,6 +162,9 @@ pub mod serve_http;
 /// Opt-in `serve --watch`: resident graph updated in memory on file changes.
 pub mod serve_live;
 mod serve_prs;
+/// Terse `file:line` lookups: `def`, `callers`, `callees`, `chain`,
+/// `importers`, `tests`, `outline` (Graphify 0.9.127, dcea6295).
+pub mod terse;
 // Internal search/traversal stages shared with first-party extension crates;
 // not part of the documented API.
 #[doc(hidden)]

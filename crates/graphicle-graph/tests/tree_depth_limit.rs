@@ -26,7 +26,14 @@ const FAMILIES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("deep.php", "<?php\n$x = ", "(", "1", ")", ";\n"),
     ("deep.sh", "", "( ", "true", " )", "\n"),
     ("deep.swift", "let x = ", "(", "1", ")", "\n"),
-    ("deep.scala", "object Deep { val x = ", "(", "1", ")", " }\n"),
+    (
+        "deep.scala",
+        "object Deep { val x = ",
+        "(",
+        "1",
+        ")",
+        " }\n",
+    ),
     ("deep.lua", "local x = ", "(", "1", ")", "\n"),
 ];
 

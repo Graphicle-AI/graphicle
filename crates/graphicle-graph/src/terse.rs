@@ -59,8 +59,15 @@ const CALL_RELATIONS: [&str; 2] = ["calls", "indirect_call"];
 const IMPORT_RELATIONS: [&str; 2] = ["imports", "imports_from"];
 /// `_NON_SYMBOL_FILE_TYPES`: prose or evidence attached to a file, never a
 /// definition or an outline entry.
-const NON_SYMBOL_FILE_TYPES: [&str; 7] =
-    ["rationale", "section", "doc", "paper", "image", "video", "url"];
+const NON_SYMBOL_FILE_TYPES: [&str; 7] = [
+    "rationale",
+    "section",
+    "doc",
+    "paper",
+    "image",
+    "video",
+    "url",
+];
 
 const JS_TS: &[&str] = &[
     "*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs",
@@ -249,7 +256,9 @@ impl TerseGraph {
     }
 
     fn relation_in(e: &Value, relations: &[&str]) -> bool {
-        e["relation"].as_str().is_some_and(|r| relations.contains(&r))
+        e["relation"]
+            .as_str()
+            .is_some_and(|r| relations.contains(&r))
     }
 
     fn label_of(&self, id: &str) -> String {
@@ -273,7 +282,11 @@ impl TerseGraph {
         let lines = cache.entry(source_file.to_string()).or_insert_with(|| {
             crate::sections::resolve_inside(source_file, root)
                 .and_then(|path| read_confined(&path))
-                .map(|text| crate::fsutil::split_lines(&text).map(str::to_string).collect())
+                .map(|text| {
+                    crate::fsutil::split_lines(&text)
+                        .map(str::to_string)
+                        .collect()
+                })
                 .unwrap_or_default()
         });
         usize::try_from(line - 1)
@@ -292,8 +305,8 @@ pub fn load_graph(path: &Path) -> Result<TerseGraph, String> {
     }
     crate::security::check_own_graph_size_cap(path).map_err(|e| format!("error: {e}"))?;
     let bytes = std::fs::read(path).map_err(|e| format!("error: could not load graph: {e}"))?;
-    let mut raw: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("error: could not load graph: {e}"))?;
+    let mut raw: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("error: could not load graph: {e}"))?;
     if !raw.is_object() {
         return Err("error: could not load graph: not a JSON object".into());
     }
@@ -522,9 +535,7 @@ fn site_loc(f: &str, ln: Option<u64>) -> String {
 type Row = (String, Option<u64>, String);
 
 fn sort_rows(rows: &mut [Row]) {
-    rows.sort_by(|a, b| {
-        (&a.0, a.1.unwrap_or(0), &a.2).cmp(&(&b.0, b.1.unwrap_or(0), &b.2))
-    });
+    rows.sort_by(|a, b| (&a.0, a.1.unwrap_or(0), &a.2).cmp(&(&b.0, b.1.unwrap_or(0), &b.2)));
 }
 
 /// `_caller_rows`: (file, line, caller label) of every call site into
@@ -1028,7 +1039,9 @@ pub fn cmd_importers(graph: &TerseGraph, target: &str) -> Answer {
             continue;
         }
         let importer = graph.node(&TerseGraph::edge_src(e));
-        let mut imp_file = importer.map(|n| field(n, "source_file")).unwrap_or_default();
+        let mut imp_file = importer
+            .map(|n| field(n, "source_file"))
+            .unwrap_or_default();
         if imp_file.is_empty() {
             imp_file = field(e, "source_file");
         }

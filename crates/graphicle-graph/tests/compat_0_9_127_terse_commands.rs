@@ -111,12 +111,8 @@ fn nodes() -> Vec<Value> {
 }
 
 fn links() -> Vec<Value> {
-    let call = |s: &str, t: &str, sf: &str, loc: &str| {
-        json!({"source": s, "target": t, "relation": "calls", "source_file": sf, "source_location": loc})
-    };
-    let rel = |s: &str, t: &str, r: &str, sf: &str, loc: &str| {
-        json!({"source": s, "target": t, "relation": r, "source_file": sf, "source_location": loc})
-    };
+    let call = |s: &str, t: &str, sf: &str, loc: &str| json!({"source": s, "target": t, "relation": "calls", "source_file": sf, "source_location": loc});
+    let rel = |s: &str, t: &str, r: &str, sf: &str, loc: &str| json!({"source": s, "target": t, "relation": r, "source_file": sf, "source_location": loc});
     vec![
         call("app_alpha", "app_beta", "app.py", "L6"),
         call("app_beta", "app_gamma", "app.py", "L11"),
@@ -191,7 +187,7 @@ fn run_with(
     cmd: &str,
     args: &[&str],
     graph: &str,
-    scan: &dyn Fn(&str, &Path, Option<&[&str]>) -> Option<Vec<Hit>>,
+    scan: terse::Scanner<'_>,
 ) -> Answer {
     let mut argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     argv.extend(["--graph".to_string(), graph.to_string()]);
@@ -265,7 +261,11 @@ fn callers_lists_graph_sites() {
     assert_eq!(r.code, terse::EXIT_OK, "{}", r.err);
     assert!(r.out.contains("app.py:11  beta()"), "{}", r.out);
     assert!(r.out.contains("app.py:23  .run()"), "{}", r.out);
-    assert!(r.out.contains("tests/test_app.py:6  test_beta()"), "{}", r.out);
+    assert!(
+        r.out.contains("tests/test_app.py:6  test_beta()"),
+        "{}",
+        r.out
+    );
 }
 
 #[test]
@@ -402,7 +402,11 @@ fn tests_command() {
     let f = fixture();
     let r = run("tests", &["beta"], &f.graph);
     assert_eq!(r.code, terse::EXIT_OK);
-    assert!(r.out.contains("tests/test_app.py:7  test_beta()"), "{}", r.out);
+    assert!(
+        r.out.contains("tests/test_app.py:7  test_beta()"),
+        "{}",
+        r.out
+    );
 }
 
 #[test]
@@ -479,11 +483,7 @@ fn scan_keeps_colon_and_newline_file_names_whole() {
         "\n\n\n\n\n\n\n\n\n\n\n    x: int = beta()\n",
     )
     .unwrap();
-    fs::write(
-        root.join("weird\nname.py"),
-        "\n\n\n    return beta()\r\n",
-    )
-    .unwrap();
+    fs::write(root.join("weird\nname.py"), "\n\n\n    return beta()\r\n").unwrap();
     fs::write(root.join("ok.py"), "\n\n\n\n\n\n\n\n    beta()\n").unwrap();
     let globs = terse::ext_to_glob(".py");
     let mut hits = terse::scan_call_lines("beta", &root, globs).unwrap();
@@ -591,7 +591,9 @@ fn callers_scan_covers_the_whole_language_family() {
         let gp = write_graph(
             &top,
             &src,
-            vec![json!({"id": "helper", "label": "helper()", "source_file": def_file, "source_location": "L1", "file_type": "code", "_callable": true})],
+            vec![
+                json!({"id": "helper", "label": "helper()", "source_file": def_file, "source_location": "L1", "file_type": "code", "_callable": true}),
+            ],
             vec![],
         );
         let r = run("callers", &["helper"], &gp);
@@ -689,7 +691,10 @@ fn links_out_of_the_root_are_neither_read_nor_scanned() {
             .all(|(p, _, _)| !p.starts_with("leak") && !p.starts_with("linked")),
         "{hits:?}"
     );
-    assert!(hits.iter().any(|(p, l, _)| p == "helper.py" && *l == 4), "{hits:?}");
+    assert!(
+        hits.iter().any(|(p, l, _)| p == "helper.py" && *l == 4),
+        "{hits:?}"
+    );
 }
 
 #[test]
@@ -747,5 +752,9 @@ fn printed_source_lines_are_redacted() {
     let r = run("def", &["token"], &gp);
     assert_eq!(r.code, terse::EXIT_OK, "{}", r.err);
     assert!(r.out.starts_with("keys.py:2  return"), "{}", r.out);
-    assert!(!r.out.contains("ghp_abcdefghijklmnopqrstuvwxyz"), "{}", r.out);
+    assert!(
+        !r.out.contains("ghp_abcdefghijklmnopqrstuvwxyz"),
+        "{}",
+        r.out
+    );
 }

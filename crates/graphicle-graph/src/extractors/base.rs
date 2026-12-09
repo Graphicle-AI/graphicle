@@ -388,7 +388,7 @@ pub fn read_source_text(path: &Path, warn: bool) -> io::Result<String> {
 /// thread's stack. Graphicle's own limit, set above any depth the test
 /// corpora reach; upstream raises Python's recursion limit to 10,000 frames
 /// and skips a file that exceeds it (`_safe_extract`), with the same error.
-pub const MAX_TREE_DEPTH: usize = 4_000;
+pub const MAX_TREE_DEPTH: usize = 10_000;
 /// The `error` a file skipped for nesting deeper than [`MAX_TREE_DEPTH`]
 /// records: upstream's for a file that exceeds the recursion limit.
 pub const TOO_DEEP_ERROR: &str = "recursion_limit_exceeded";
@@ -433,7 +433,7 @@ pub fn tree_depth(tree: &tree_sitter::Tree, stop: usize) -> usize {
 
 /// TEMPORARY diagnostics (remove before the final run): the deepest tree
 /// each CI test process parses, written to `$O/tree-depth/<pid>.txt`; in a
-/// probe child (`GRAPHICLE_DIAG_TREE_DEPTH=probe`) nothing is refused.
+/// probe child (`GCI_DIAG_TREE_DEPTH=probe`) nothing is refused.
 #[doc(hidden)]
 pub mod diag_tree_depth {
     use std::sync::Mutex;
@@ -441,7 +441,7 @@ pub mod diag_tree_depth {
     static DEEPEST: AtomicUsize = AtomicUsize::new(0);
     static WRITE: Mutex<()> = Mutex::new(());
     pub fn probe() -> bool {
-        std::env::var("GRAPHICLE_DIAG_TREE_DEPTH").is_ok_and(|v| v == "probe")
+        std::env::var("GCI_DIAG_TREE_DEPTH").is_ok_and(|v| v == "probe")
     }
     pub fn deepest() -> usize {
         DEEPEST.load(Ordering::Relaxed)

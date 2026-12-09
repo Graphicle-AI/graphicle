@@ -655,7 +655,8 @@ pub fn extract_terraform(path: &Path) -> Result<Value> {
     parser
         .set_language(&graphicle_tree_sitter_hcl::LANGUAGE.into())
         .map_err(crate::Error::from)?;
-    let tree = crate::extractors::base::parse_within_depth(&mut parser, &source).ok_or("HCL parse cancelled")?;
+    let tree = crate::extractors::base::parse_within_depth(&mut parser, &source)
+        .ok_or("HCL parse cancelled")?;
     let directory = fsutil::resolve_missing(path.parent().unwrap_or(Path::new(".")))
         .map_err(crate::Error::from)?;
     let path_text = fsutil::path_string(path);
