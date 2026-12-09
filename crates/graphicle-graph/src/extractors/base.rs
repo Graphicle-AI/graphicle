@@ -394,10 +394,12 @@ pub const MAX_TREE_DEPTH: usize = 4_000;
 pub const TOO_DEEP_ERROR: &str = "recursion_limit_exceeded";
 
 thread_local! {
-    /// The depth of the last tree refused on this thread, and the file it
-    /// came from when the parse knew it (`None`: the file being extracted).
-    static TOO_DEEP: std::cell::RefCell<Option<(Option<std::path::PathBuf>, usize)>> =
-        const { std::cell::RefCell::new(None) };
+    /// The trees refused on this thread since [`clear_too_deep`]: the file
+    /// each came from when the parse knew it (`None`: the file being
+    /// extracted) and its depth. A few are kept, so a refused tree of
+    /// another file cannot hide the extracted file's own.
+    static TOO_DEEP: std::cell::RefCell<Vec<(Option<std::path::PathBuf>, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The depth of `tree` (its root is at depth 1), counted without recursion;
@@ -488,20 +490,27 @@ pub fn too_deep(tree: &tree_sitter::Tree) -> Option<usize> {
 /// Record that a tree of `path` (`None`: the file being extracted) was
 /// refused for its depth, for [`take_too_deep`].
 pub fn note_too_deep(path: Option<&Path>, depth: usize) {
-    TOO_DEEP.with(|slot| *slot.borrow_mut() = Some((path.map(Path::to_path_buf), depth)));
+    TOO_DEEP.with(|slot| {
+        let mut noted = slot.borrow_mut();
+        if noted.len() < 16 {
+            noted.push((path.map(Path::to_path_buf), depth));
+        }
+    });
 }
 
-/// Forget any refusal noted on this thread.
+/// Forget the refusals noted on this thread.
 pub fn clear_too_deep() {
-    TOO_DEEP.with(|slot| slot.borrow_mut().take());
+    TOO_DEEP.with(|slot| slot.borrow_mut().clear());
 }
 
 /// The depth of a tree of `path` refused since [`clear_too_deep`] (a
-/// refusal that named no file counts for `path`); the note is cleared.
+/// refusal that named no file counts for `path`); the notes are cleared.
 pub fn take_too_deep(path: &Path) -> Option<usize> {
     TOO_DEEP
-        .with(|slot| slot.borrow_mut().take())
-        .and_then(|(from, depth)| from.is_none_or(|from| from == path).then_some(depth))
+        .with(|slot| std::mem::take(&mut *slot.borrow_mut()))
+        .into_iter()
+        .find(|(from, _)| from.as_deref().is_none_or(|from| from == path))
+        .map(|(_, depth)| depth)
 }
 
 /// `parser.parse(source, None)`, refusing (`None`, noted for the file being
