@@ -383,16 +383,13 @@ pub fn read_source_text(path: &Path, warn: bool) -> io::Result<String> {
 
 /// The deepest syntax tree the extractors walk. The tree-sitter walkers
 /// recurse once or more per level of a file's syntax tree, so a file nested
-/// deeper than this (generated or hostile input: hundreds of nested
+/// deeper than this (generated or hostile input: thousands of nested
 /// brackets) is skipped instead of walked, before its depth can exhaust a
-/// thread's stack. Measured in a debug build: every language family
-/// extracts a file 505 levels deep on an 8 MiB stack (the main thread's),
-/// while Go and Rust overflow it by 750 levels; the existing tests' files
-/// nest at most 37 levels, outside the precise Python builder, which bounds
-/// its own recursion. Graphicle's own limit: upstream raises Python's
-/// recursion limit to 10,000 frames and skips a file that exceeds it
-/// (`_safe_extract`), with the same error.
-pub const MAX_TREE_DEPTH: usize = 500;
+/// thread's stack. Every thread that extracts has
+/// [`crate::par::PARSE_STACK`] (32 MiB). Graphicle's own limit: upstream
+/// raises Python's recursion limit to 10,000 frames and skips a file that
+/// exceeds it (`_safe_extract`), with the same error.
+pub const MAX_TREE_DEPTH: usize = 2_000;
 /// The `error` a file skipped for nesting deeper than [`MAX_TREE_DEPTH`]
 /// records: upstream's for a file that exceeds the recursion limit.
 pub const TOO_DEEP_ERROR: &str = "recursion_limit_exceeded";

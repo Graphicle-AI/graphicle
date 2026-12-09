@@ -474,8 +474,8 @@ pub fn set_workers(workers: usize) {
     }
 }
 
-/// Apply `f` to every item, in parallel when the current run allows it, and
-/// return the results in item order. Sequential (and allocation-free beyond
+/// Apply `f` to every item, in parallel when the current run allows it (on
+/// [`crate::par::PARSE_STACK`] workers), and return the results in item order. Sequential (and allocation-free beyond
 /// the output) when no run is active, `workers` is 1 or the input is small.
 pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let workers = lock().workers.clamp(1, items.len().max(1));
@@ -487,7 +487,7 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let (next, slots, f) = (&next, &slots, &f);
-            scope.spawn(move || {
+            crate::par::spawn_scoped_parse(scope, move || {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(item) = items.get(i) else {
@@ -519,7 +519,7 @@ pub fn par_for_each_mut<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Sync) {
     std::thread::scope(|scope| {
         for part in items.chunks_mut(chunk) {
             let f = &f;
-            scope.spawn(move || part.iter_mut().for_each(f));
+            crate::par::spawn_scoped_parse(scope, move || part.iter_mut().for_each(f));
         }
     });
 }

@@ -286,7 +286,7 @@ fn extract_markdown_all(files: &[&PathBuf], root: &Path) -> Vec<Result<Value>> {
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let (next, slots) = (&next, &slots);
-            scope.spawn(move || {
+            crate::par::spawn_scoped_parse(scope, move || {
                 let _scan_root = crate::extractors::markdown::enter_scan_root(Some(root));
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

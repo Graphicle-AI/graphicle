@@ -59,6 +59,13 @@ fn main() -> io::Result<()> {
     graphicle::par::configure_allocator();
     #[cfg(not(any(target_os = "macos", windows)))]
     use_mimalloc_for_tree_sitter();
+    // The command runs on a thread with the parse stack (32 MiB): a
+    // sequential extraction walks syntax trees on it, and a main thread has
+    // 8 MiB on Linux and macOS, 1 MiB on Windows.
+    graphicle::par::with_parse_stack(command)
+}
+
+fn command() -> io::Result<()> {
     struct FlushCaches;
     impl Drop for FlushCaches {
         fn drop(&mut self) {

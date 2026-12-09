@@ -7,6 +7,84 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Stack size of every thread that parses or extracts source files: the
+/// engine program's command thread, the extraction and resolution workers
+/// and the live-watch threads. The tree-sitter walkers recurse once or more
+/// per level of a syntax tree, up to
+/// [`crate::extractors::base::MAX_TREE_DEPTH`] levels; Rust's default for a
+/// spawned thread is 2 MiB and a main thread usually has 8 MiB.
+pub const PARSE_STACK: usize = 32 << 20;
+
+thread_local! {
+    /// Whether this thread was started with [`PARSE_STACK`] by this crate.
+    static ON_PARSE_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread has [`PARSE_STACK`] (it was started by
+/// [`spawn_parse_thread`], [`spawn_scoped_parse`] or [`with_parse_stack`]).
+pub fn on_parse_stack() -> bool {
+    ON_PARSE_STACK.with(std::cell::Cell::get)
+}
+
+/// Record that the calling thread, which its starter gave [`PARSE_STACK`],
+/// has it.
+pub(crate) fn mark_parse_stack() {
+    ON_PARSE_STACK.with(|on| on.set(true));
+}
+
+fn parse_builder() -> std::thread::Builder {
+    std::thread::Builder::new().stack_size(PARSE_STACK)
+}
+
+/// Start a named thread with [`PARSE_STACK`] (a live-watch thread).
+pub fn spawn_parse_thread<T: Send + 'static>(
+    name: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<T>> {
+    parse_builder().name(name.into()).spawn(move || {
+        mark_parse_stack();
+        f()
+    })
+}
+
+/// `scope.spawn(f)` with [`PARSE_STACK`]; like `scope.spawn`, panics when the
+/// system refuses the thread.
+pub fn spawn_scoped_parse<'scope, 'env, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    f: impl FnOnce() -> T + Send + 'scope,
+) -> std::thread::ScopedJoinHandle<'scope, T> {
+    parse_builder()
+        .spawn_scoped(scope, move || {
+            mark_parse_stack();
+            f()
+        })
+        .expect("failed to spawn a worker thread")
+}
+
+/// Run `f` with [`PARSE_STACK`]: here when this thread has it, else on a
+/// thread of its own that sees the caller's language overrides and program
+/// name, as a worker does. A panic in `f` resumes on the caller.
+pub fn with_parse_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    if on_parse_stack() {
+        return f();
+    }
+    let overrides = crate::rcfile::snapshot();
+    let program = crate::cli::program();
+    #[cfg(test)]
+    let json_only = crate::resolver_registry::json_only();
+    std::thread::scope(|scope| {
+        let handle = spawn_scoped_parse(scope, move || {
+            overrides.install();
+            #[cfg(test)]
+            crate::resolver_registry::JSON_ONLY.with(|flag| flag.set(json_only));
+            crate::cli::with_program(program, f)
+        });
+        handle
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
+}
+
 /// Worker threads for per-file work: `requested`, else `GRAPHICLE_MAX_WORKERS`,
 /// else the available parallelism; at least 1.
 pub fn workers(requested: Option<usize>) -> usize {
@@ -72,7 +150,7 @@ pub fn map_with<T: Sync, S, R: Send>(
         let handles = (0..workers)
             .map(|_| {
                 let (next, init, f, overrides) = (&next, &init, &f, &overrides);
-                scope.spawn(move || {
+                spawn_scoped_parse(scope, move || {
                     overrides.install();
                     let mut state = init();
                     let mut out = Vec::new();

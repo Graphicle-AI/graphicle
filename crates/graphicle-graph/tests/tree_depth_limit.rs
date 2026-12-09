@@ -13,32 +13,10 @@ use graphicle::extractors::base::{
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// (file name, text before, opening bracket, innermost, closing bracket,
-/// text after): `before + open*n + inner + close*n + after` nests `n` deep.
-const FAMILIES: &[(&str, &str, &str, &str, &str, &str)] = &[
-    ("deep.py", "x = ", "(", "1", ")", "\n"),
-    ("deep.js", "const x = ", "(", "1", ")", ";\n"),
-    ("deep.ts", "const x: number = ", "(", "1", ")", ";\n"),
-    ("deep.c", "int x = ", "(", "1", ")", ";\n"),
-    ("deep.cpp", "int x = ", "(", "1", ")", ";\n"),
-    ("Deep.java", "class Deep { int x = ", "(", "1", ")", "; }\n"),
-    ("Deep.cs", "class Deep { int x = ", "(", "1", ")", "; }\n"),
-    ("deep.go", "package deep\n\nvar x = ", "(", "1", ")", "\n"),
-    ("deep.rs", "fn deep() { let _x = ", "(", "1", ")", "; }\n"),
-    ("deep.rb", "x = ", "(", "1", ")", "\n"),
-    ("deep.php", "<?php\n$x = ", "(", "1", ")", ";\n"),
-    ("deep.sh", "", "( ", "true", " )", "\n"),
-    ("deep.swift", "let x = ", "(", "1", ")", "\n"),
-    (
-        "deep.scala",
-        "object Deep { val x = ",
-        "(",
-        "1",
-        ")",
-        " }\n",
-    ),
-    ("deep.lua", "local x = ", "(", "1", ")", "\n"),
-];
+#[allow(dead_code)]
+#[path = "support/deep_nesting.rs"]
+mod deep;
+use deep::{COMPOUND, FAMILIES, depth_of, nested, steps_within};
 
 /// An ordinary file per family, to show the run goes on.
 fn ordinary(name: &str) -> (&'static str, &'static str) {
@@ -48,15 +26,6 @@ fn ordinary(name: &str) -> (&'static str, &'static str) {
         Some("go") => ("ok.go", "package deep\n\nfunc Fine() int { return 1 }\n"),
         _ => ("ok.js", "function fine() { return 1; }\n"),
     }
-}
-
-fn nested(spec: &(&str, &str, &str, &str, &str, &str), n: usize) -> String {
-    let (_, before, open, inner, close, after) = *spec;
-    format!(
-        "{before}{}{inner}{}{after}",
-        open.repeat(n),
-        close.repeat(n)
-    )
 }
 
 fn run(root: &Path, paths: &[PathBuf]) -> Value {
@@ -152,26 +121,122 @@ fn tree_depth_counts_levels_without_recursion() {
     assert!(tree_depth(&deep, usize::MAX) > 50_000);
 }
 
-#[test]
-fn files_just_under_the_limit_extract_on_an_eight_mib_stack() {
-    // The main thread's stack (8 MiB) runs a sequential extraction; a file
-    // just under the limit must be walked there without exhausting it, in
-    // this debug build too (whose frames are larger than a release build's).
+/// Every family's file just under the limit (ten levels below it), and
+/// the compound files likewise, beside one ordinary file per extension.
+fn just_under_the_limit(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut deep = vec![];
     for spec in FAMILIES {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
         let path = root.join(spec.0);
         std::fs::write(&path, nested(spec, MAX_TREE_DEPTH - 10)).unwrap();
-        let (r, p) = (root.clone(), path.clone());
+        deep.push(path);
+    }
+    for spec in COMPOUND {
+        let steps = steps_within(spec, MAX_TREE_DEPTH - 10);
+        assert!(
+            depth_of(spec, steps) > MAX_TREE_DEPTH - 40,
+            "{}: {steps} steps",
+            spec.0
+        );
+        let path = root.join(spec.0);
+        std::fs::write(&path, nested(spec, steps)).unwrap();
+        deep.push(path);
+    }
+    let mut ordinary_files = vec![];
+    for k in 0..10 {
+        let path = root.join(format!("ok_{k}.py"));
+        std::fs::write(&path, format!("def fine_{k}():\n    return {k}\n")).unwrap();
+        ordinary_files.push(path);
+    }
+    (deep, ordinary_files)
+}
+
+/// No deep file failed, and every compound file (each declares a symbol)
+/// has a node.
+fn all_extracted(out: &Value, deep: &[PathBuf], path_name: &str) {
+    let failed = strings(&out["failed_sources"]);
+    for path in deep {
+        let text = path.to_string_lossy().into_owned();
+        assert!(!failed.contains(&text), "{path_name}: {text} failed");
+    }
+    let sources: Vec<String> = out["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["source_file"].as_str())
+        .map(str::to_string)
+        .collect();
+    for spec in COMPOUND {
+        assert!(
+            sources.iter().any(|s| s.ends_with(spec.0)),
+            "{path_name}: no node from {}",
+            spec.0
+        );
+    }
+}
+
+fn extract_on(root: &Path, paths: &[PathBuf], parallel: bool) -> Value {
+    extract(
+        paths,
+        &ExtractOptions {
+            root: Some(root.to_path_buf()),
+            cache_root: Some(root.join("graphicle-out")),
+            use_cache: false,
+            parallel,
+            max_workers: Some(4),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+/// A file just under the limit extracts without exhausting the stack on
+/// every path that extracts, in this debug build too (whose frames are
+/// larger than a release build's): sequentially and on the workers of a
+/// parallel run, called from a thread with Rust's default 2 MiB stack (a
+/// library caller's), and on a live-watch thread
+/// (`graphicle::par::spawn_parse_thread`). The program's own command
+/// thread is covered by cli/tests/deep_nesting.rs.
+#[test]
+fn files_just_under_the_limit_extract_on_every_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (deep, ordinary_files) = just_under_the_limit(&root);
+    let all: Vec<PathBuf> = deep.iter().chain(&ordinary_files).cloned().collect();
+    assert!(all.len() >= 20, "a parallel run needs 20 files");
+    for (path_name, parallel) in [("sequential", false), ("parallel", true)] {
+        let (r, p) = (root.clone(), all.clone());
         let out = std::thread::Builder::new()
-            .stack_size(8 << 20)
-            .spawn(move || run(&r, &[p]))
+            .stack_size(2 << 20)
+            .spawn(move || extract_on(&r, &p, parallel))
             .unwrap()
             .join()
             .unwrap();
+        all_extracted(&out, &deep, path_name);
+    }
+    let (r, p) = (root.clone(), all.clone());
+    let out = graphicle::par::spawn_parse_thread("live-watch-test", move || {
+        extract_on(&r, &p, false)
+    })
+    .unwrap()
+    .join()
+    .unwrap();
+    all_extracted(&out, &deep, "live watch");
+}
+
+/// Compound nesting past the limit is skipped like nested brackets.
+#[test]
+fn compound_nesting_past_the_limit_is_skipped() {
+    for spec in COMPOUND {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join(spec.0);
+        let steps = steps_within(spec, MAX_TREE_DEPTH + 50);
+        assert!(depth_of(spec, steps) > MAX_TREE_DEPTH, "{}", spec.0);
+        std::fs::write(&path, nested(spec, steps)).unwrap();
+        let out = run(&root, std::slice::from_ref(&path));
         let failed = strings(&out["failed_sources"]);
         assert!(
-            !failed.contains(&path.to_string_lossy().into_owned()),
+            failed.contains(&path.to_string_lossy().into_owned()),
             "{}: {failed:?}",
             spec.0
         );

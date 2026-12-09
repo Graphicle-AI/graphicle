@@ -855,11 +855,13 @@ pub fn serve(a: &Args, _out: &mut Output) -> Result<()> {
         // Over stdio, SIGINT/SIGTERM keep their default action (exit); the HTTP
         // transport installs its own stop handler below, which also ends this.
         let watcher = live.clone();
-        std::thread::spawn(move || {
+        // It extracts the changed files: the parse stack.
+        crate::par::spawn_parse_thread("graphicle-live-watch", move || {
             if let Err(e) = watcher.run(&STOP) {
                 eprintln!("serve --watch stopped: {e}");
             }
-        });
+        })
+        .map_err(crate::Error::from)?;
         Some(live)
     } else {
         None

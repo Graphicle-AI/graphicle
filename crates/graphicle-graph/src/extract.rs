@@ -1289,8 +1289,9 @@ fn records_in(
                 let (next, results, work, extract_one, overrides) =
                     (&next, &results, &work, &extract_one, &overrides);
                 std::thread::Builder::new()
-                    .stack_size(32 * 1024 * 1024)
+                    .stack_size(crate::par::PARSE_STACK)
                     .spawn_scoped(scope, move || {
+                        crate::par::mark_parse_stack();
                         overrides.install();
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
@@ -1315,11 +1316,24 @@ fn records_in(
             }
         }
     }
-    for (i, path) in &work {
-        if per[*i].is_null() && compacted.get(*i).is_none_or(Option::is_none) {
-            match extract_one(*i, path) {
-                Parsed::Json(value) => per[*i] = value,
-                Parsed::Records(records) => compacted[*i] = Some(records),
+    // The files no worker extracted, in order, on a thread with the parse
+    // stack (the caller's may be smaller: a main thread has 8 MiB, a spawned
+    // one 2 MiB), as the workers run.
+    let left: Vec<(usize, &Path)> = work
+        .iter()
+        .filter(|(i, _)| per[*i].is_null() && compacted.get(*i).is_none_or(Option::is_none))
+        .map(|(i, path)| (*i, path.as_path()))
+        .collect();
+    if !left.is_empty() {
+        let done = crate::par::with_parse_stack(|| {
+            left.iter()
+                .map(|(i, path)| (*i, extract_one(*i, path)))
+                .collect::<Vec<_>>()
+        });
+        for (i, parsed) in done {
+            match parsed {
+                Parsed::Json(value) => per[i] = value,
+                Parsed::Records(records) => compacted[i] = Some(records),
             }
         }
     }

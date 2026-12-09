@@ -865,7 +865,8 @@ impl LiveGraph {
             }
             if let Some(batch) = self.take_batch(true) {
                 let live = self.clone();
-                std::thread::spawn(move || {
+                // The rebuild extracts: the parse stack.
+                let settled = crate::par::spawn_parse_thread("graphicle-live-rebuild", move || {
                     let started = Instant::now();
                     match live.settle_with(batch) {
                         Ok(()) => eprintln!(
@@ -878,6 +879,10 @@ impl LiveGraph {
                         }
                     }
                 });
+                if let Err(e) = settled {
+                    eprintln!("Live rebuild failed: {e}");
+                    self.fail(e);
+                }
             }
         }
         Ok(())
