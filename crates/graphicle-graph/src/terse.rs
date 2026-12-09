@@ -51,7 +51,7 @@ pub const TERSE_COMMANDS: [&str; 7] = [
 /// The largest file these commands read, in bytes (10 MiB, the engine's
 /// text cap [`crate::security::MAX_TEXT_BYTES`]). Graphicle's own limit:
 /// upstream reads any size.
-pub const MAX_READ_BYTES: u64 = crate::security::MAX_TEXT_BYTES as u64;
+pub const MAX_READ_BYTES: u64 = crate::sections::MAX_READ_BYTES;
 
 /// `CALL_RELATIONS`: one symbol calling another (`method` is containment).
 const CALL_RELATIONS: [&str; 2] = ["calls", "indirect_call"];
@@ -187,27 +187,11 @@ fn clean(line: &str) -> String {
 /// or a device, is refused rather than read to its end. Decoded as
 /// [`crate::extractors::base::read_source_text`] decodes.
 fn read_confined(path: &Path) -> Option<String> {
-    use std::io::Read;
     if !crate::inputs::is_file(path) {
         return None;
     }
     crate::inputs::content(path);
-    let file = crate::fsutil::open_local(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut raw = Vec::new();
-    file.take(MAX_READ_BYTES + 1).read_to_end(&mut raw).ok()?;
-    if raw.len() as u64 > MAX_READ_BYTES {
-        return None;
-    }
-    let decoded = crate::extractors::base::decode_source(&raw).0;
-    let text = String::from_utf8_lossy(&decoded);
-    let text = if text.contains('\r') {
-        text.replace("\r\n", "\n").replace('\r', "\n")
-    } else {
-        text.into_owned()
-    };
+    let text = crate::sections::read_bounded(path).ok()?;
     (!text.contains('\0')).then_some(text)
 }
 

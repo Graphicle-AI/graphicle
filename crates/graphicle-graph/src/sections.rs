@@ -101,6 +101,40 @@ pub(crate) fn resolve_inside(source_file: &str, root: &Path) -> Option<PathBuf> 
     (resolved.starts_with(&root) && !crate::fsutil::is_unc_like(&resolved)).then_some(resolved)
 }
 
+/// The most bytes a section read (and a lookup command's) reads from one
+/// file: [`crate::security::MAX_TEXT_BYTES`] (10 MiB).
+pub const MAX_READ_BYTES: u64 = crate::security::MAX_TEXT_BYTES as u64;
+
+/// The text of `path`, decoded as [`crate::extractors::base::read_source_text`]
+/// decodes it, read with the lookup commands' guards. The file is opened as
+/// [`crate::fsutil::open_local`] opens it (a link to another machine refused,
+/// no link followed at the last part, a named pipe not waited on) and must
+/// be a regular file; at most [`MAX_READ_BYTES`] + 1 bytes are read, so a
+/// file past the limit, one that grew past it after it was checked, or a
+/// device is refused rather than read to its end.
+pub(crate) fn read_bounded(path: &Path) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Read};
+    let file = crate::fsutil::open_local(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_READ_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_READ_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("larger than {MAX_READ_BYTES} bytes"),
+        ));
+    }
+    let decoded = crate::extractors::base::decode_source(&raw).0;
+    let text = String::from_utf8_lossy(&decoded);
+    Ok(if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text.into_owned()
+    })
+}
+
 /// `section_root`: the folder section reads are confined to, for the graph
 /// at `gp`. For a graph in `<project>/.graphicle` a root marker may only
 /// narrow the root to a folder inside the project, never widen it, so a
@@ -168,8 +202,7 @@ pub fn read_section(
             "Refusing to read '{source_file}': it is outside the project."
         ));
     };
-    let text = crate::extractors::base::read_source_text(&path, false)
-        .map_err(|e| format!("Could not read {source_file}: {e}"))?;
+    let text = read_bounded(&path).map_err(|e| format!("Could not read {source_file}: {e}"))?;
     let lines: Vec<&str> = crate::fsutil::split_lines(&text).collect();
     let mut moved = false;
     let (start, mut end) = if node["node_kind"] == "page" {
