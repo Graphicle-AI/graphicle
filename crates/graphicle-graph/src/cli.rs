@@ -331,7 +331,7 @@ pub fn load(path: &Path, direction: Option<bool>) -> Result<crate::graph::Graph>
 /// The error for a graph file `path` that does not exist. The default graph
 /// file, the one `extract .` writes in this folder, comes with that command,
 /// so a query run before any extract says what to run.
-fn graph_not_found(path: &Path) -> String {
+pub(crate) fn graph_not_found(path: &Path) -> String {
     let message = format!("graph file not found: {}", path.display());
     let default = crate::cli_state::resolve(Path::new(&paths::default_graph_json()));
     if crate::cli_state::resolve(path) == default {
@@ -535,6 +535,15 @@ fn run_into(args: &[String], out: &mut Output) -> Result<()> {
             out.line(format!("Usage: {} {usage}", program()));
             return Ok(());
         }
+    }
+    // Terse `file:line` lookups (Graphify 0.9.127, dcea6295) take their own
+    // arguments, as upstream's `dispatch_terse`.
+    if crate::terse::TERSE_COMMANDS.contains(&command) {
+        let answer = crate::terse::dispatch(command, &args[1..]);
+        out.stdout.push_str(&answer.out);
+        out.stderr.push_str(&answer.err);
+        out.exit_code = answer.code;
+        return Ok(());
     }
     let literal = match command {
         "query" | "explain" | "section" | "affected" | "retrieve" => 1,

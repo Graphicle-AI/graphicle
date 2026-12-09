@@ -36,6 +36,18 @@ Usage: graphicle-graph <command> [options]
   god-nodes              architecture hubs (--top N, --json)
   cycles                 circular imports at the file level, shortest first
                          (--max-length N, default 5; --top N, default 20; --json)
+  def NAME               where NAME is defined (file:line and its text; every
+                         definition when several match)
+  callers NAME           every call site into NAME, then a scan of the
+                         project's source files for call lines the graph
+                         has no edge for
+    --depth N            also callers of callers, indented per hop (default 1)
+  callees NAME           call sites out of NAME
+  chain FROM TO          shortest call path FROM -> TO, one hop per line
+  importers FILE_OR_MODULE  files that import it
+  tests NAME             test files that exercise NAME
+  outline FILE           the file's symbols with line numbers
+    NAME accepts Class.method or FILE:NAME to pick one definition.
     All navigation commands accept --graph PATH. query, path, explain and
     section exit 0 with an answer, 3 when a name is ambiguous (the
     candidates are listed), 4 when no node matches.

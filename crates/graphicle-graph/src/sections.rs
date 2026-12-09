@@ -83,7 +83,7 @@ pub fn node_value(g: &Graph, i: usize) -> Value {
 
 /// `_resolve_inside`: the file `source_file` names, or `None` when it is on
 /// another machine or resolves outside `root`.
-fn resolve_inside(source_file: &str, root: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_inside(source_file: &str, root: &Path) -> Option<PathBuf> {
     let named = Path::new(source_file);
     if crate::fsutil::is_unc_like(named) || crate::fsutil::is_unc_like(root) {
         return None;
