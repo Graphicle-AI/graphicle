@@ -5,13 +5,19 @@ library (`graphicle-memory`) and the `graphicle` program.
 
 ## Unreleased
 
-The engine follows Graphify up to 0.9.128, except the terse lookup
-commands of Graphify 0.9.127 and 0.9.128, which are not ported yet
-(0.1.24 followed 0.9.103, with parts of 0.9.104 to 0.9.120). The engine
-still reports Graphify 0.9.103, as the port is not complete.
+The engine follows Graphify 0.9.128 (0.1.24 followed 0.9.103, with
+parts of 0.9.104 to 0.9.120).
 
 ### Added
 
+- Lookup commands, from Graphify: `def`, `callers`, `callees`, `chain`,
+  `importers`, `tests` and `outline` answer a structural question with
+  one `file:line` per line, read from the graph. `callers` also scans
+  the project's source files of the target's language family and lists
+  call lines the graph has no edge for. The scan runs inside Graphicle
+  (Graphify runs `rg`), stays inside the project folder, follows no
+  link and skips ignored, hidden, sensitive, binary and very large
+  files; printed source lines have secrets redacted.
 - Shopify themes, from Graphify: `.liquid` files, theme JSON templates
   and section groups, and the theme's `.css` files are extracted inside
   a theme folder (one holding `layout/theme.liquid`). Snippets, sections,
@@ -49,6 +55,11 @@ still reports Graphify 0.9.103, as the port is not complete.
 
 ### Changed
 
+- A file whose syntax tree nests deeper than 4,000 levels (thousands of
+  nested brackets, as generated or hostile input has) is skipped with a
+  warning and listed as a failed source, instead of being walked by the
+  extractors, which could exhaust the stack. Graphify skips such a file
+  when it exceeds Python's recursion limit.
 - JavaScript and TypeScript lock files (`package-lock.json`,
   `pnpm-lock.yaml`, `yarn.lock`) are tracked, from Graphify: when one
   changes, the next incremental run re-extracts code with fresh
