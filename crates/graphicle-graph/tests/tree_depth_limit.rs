@@ -405,3 +405,144 @@ fn the_precise_pass_leaves_out_a_file_skipped_for_its_depth() {
         }
     }
 }
+
+/// A YAML stream of `n` nested block sequences, a project file and a Maven
+/// POM of `n` nested elements.
+fn yaml_and_xml(n: usize) -> [(&'static str, String); 3] {
+    let elements = format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
+    [
+        ("deep.yaml", format!("{}x\n", "- ".repeat(n))),
+        ("Deep.csproj", format!("<Project>{elements}</Project>\n")),
+        (
+            "pom.xml",
+            format!("<project><artifactId>deep</artifactId>{elements}</project>\n"),
+        ),
+    ]
+}
+
+/// The YAML reader and the XML readers keep the limit: a file nested past
+/// it is skipped with the same error, on a parse thread or not.
+#[test]
+fn yaml_and_xml_nested_past_the_limit_are_skipped() {
+    for (name, text) in yaml_and_xml(MAX_TREE_DEPTH + 50) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join(name);
+        std::fs::write(&path, text).unwrap();
+        let result = graphicle::extract::extract_file(&path, Some(&root));
+        assert_eq!(result["error"], TOO_DEEP_ERROR, "{name}: {result}");
+        assert_eq!(result["content_failure"], true, "{name}: {result}");
+        assert_eq!(result["nodes"], serde_json::json!([]), "{name}");
+    }
+}
+
+/// Just under the limit they are read without exhausting a parse thread's
+/// stack: the project file and the POM extract; the YAML stream is refused
+/// as before by the loader's own nesting check (128 levels), not skipped.
+#[test]
+fn yaml_and_xml_just_under_the_limit_are_read() {
+    for (name, text) in yaml_and_xml(MAX_TREE_DEPTH - 10) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join(name);
+        std::fs::write(&path, text).unwrap();
+        let (p, r) = (path.clone(), root.clone());
+        let result =
+            graphicle::par::spawn_parse_thread("reader-test", move || {
+                graphicle::extract::extract_file(&p, Some(&r))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_ne!(result["error"], TOO_DEEP_ERROR, "{name}: {result}");
+        if name == "deep.yaml" {
+            assert_eq!(
+                result["error"], "Recursive or excessively nested YAML",
+                "{result}"
+            );
+        } else {
+            assert!(result["error"].is_null(), "{name}: {result}");
+            assert!(
+                !result["nodes"].as_array().unwrap().is_empty(),
+                "{name}: {result}"
+            );
+        }
+    }
+}
+
+/// Front matter nested past the limit is not loaded; the Markdown file is
+/// still extracted (front matter keeps its flat fallback).
+#[test]
+fn deep_front_matter_does_not_skip_its_markdown_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("notes.md");
+    std::fs::write(
+        &path,
+        format!(
+            "---\ntitle: Notes\ntags: {}x\n---\n\n# Heading\n\nText.\n",
+            "- ".repeat(MAX_TREE_DEPTH + 50)
+        ),
+    )
+    .unwrap();
+    let result = graphicle::extract::extract_file(&path, Some(&root));
+    assert!(result["error"].is_null(), "{result}");
+    assert!(
+        result["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["label"].as_str().is_some_and(|l| l.contains("Heading"))),
+        "{result}"
+    );
+}
+
+/// The precise JavaScript pass (oxc, `--precise`) reads files just under the
+/// limit on its parse-stack workers, and leaves out a file past it, which
+/// the main pass skipped.
+#[cfg(feature = "precise-js")]
+#[test]
+fn the_precise_javascript_pass_keeps_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut paths = vec![];
+    for spec in FAMILIES.iter().filter(|s| s.0.ends_with(".js") || s.0.ends_with(".ts")) {
+        let path = root.join(spec.0);
+        std::fs::write(&path, nested(spec, MAX_TREE_DEPTH - 10)).unwrap();
+        paths.push(path);
+    }
+    for spec in COMPOUND.iter().filter(|s| s.0.ends_with(".js")) {
+        let path = root.join(spec.0);
+        let steps = steps_within(spec, MAX_TREE_DEPTH - 10);
+        std::fs::write(&path, nested(spec, steps)).unwrap();
+        paths.push(path);
+    }
+    let past = root.join("past.js");
+    std::fs::write(&past, nested(&FAMILIES[1], MAX_TREE_DEPTH + 50)).unwrap();
+    let ok = root.join("ok.js");
+    std::fs::write(&ok, "function fine() { return 1; }\nfunction main() { return fine(); }\n")
+        .unwrap();
+    paths.push(past.clone());
+    paths.push(ok);
+    let (r, p) = (root.clone(), paths.clone());
+    let out = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            extract(
+                &p,
+                &ExtractOptions {
+                    root: Some(r),
+                    use_cache: false,
+                    parallel: false,
+                    precise: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    let failed = strings(&out["failed_sources"]);
+    assert_eq!(failed, vec![past.to_string_lossy().into_owned()], "{failed:?}");
+}

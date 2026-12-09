@@ -537,9 +537,59 @@ fn repair_flow_indentation(text: &str, limit: usize) -> Result<std::borrow::Cow<
     }
     Ok(text)
 }
+/// `Some(depth)` when the collections of `text` nest deeper than
+/// [`super::base::MAX_TREE_DEPTH`]: the YAML loader recurses once per level
+/// of a block collection (flow collections stop at 255 levels in the
+/// scanner). Counted over the event stream without recursion, stopping
+/// just past the limit; a scan error ends the count (the load reports it).
+pub fn too_deep(text: &str) -> Option<usize> {
+    let limit = super::base::MAX_TREE_DEPTH;
+    let mut parser = Parser::new_from_str(text);
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    while let Ok((event, _)) = parser.next_token() {
+        match event {
+            Event::SequenceStart(..) | Event::MappingStart(..) => {
+                depth += 1;
+                deepest = deepest.max(depth);
+                if deepest > limit {
+                    return Some(deepest);
+                }
+            }
+            Event::SequenceEnd | Event::MappingEnd => depth = depth.saturating_sub(1),
+            Event::StreamEnd | Event::Nothing => break,
+            _ => {}
+        }
+    }
+    None
+}
+/// [`too_deep`] as an error: `noted` for a file whose whole text is read
+/// (skipped as an extractor's walked tree is, [`super::base::note_too_deep`]),
+/// not for front matter, whose caller keeps a flat fallback.
+fn refuse_too_deep(text: &str, noted: bool) -> Result<()> {
+    match too_deep(text) {
+        Some(depth) => {
+            if noted {
+                super::base::note_too_deep(None, depth);
+            }
+            Err(super::base::TOO_DEEP_ERROR.into())
+        }
+        None => Ok(()),
+    }
+}
+/// The one document of `text` (front matter, a manifest), as
+/// `yaml.safe_load` constructs it.
 pub fn parse(text: &str) -> Result<Value> {
+    parse_one(text, false)
+}
+/// [`parse`] for a file read whole (a package manifest): a text nested past
+/// the depth limit skips the file being extracted.
+pub fn parse_file(text: &str) -> Result<Value> {
+    parse_one(text, true)
+}
+fn parse_one(text: &str, noted: bool) -> Result<Value> {
     let text = repair_flow_indentation(text, FLOW_REPAIR_READ_LIMIT)?;
     let text = text.as_ref();
+    refuse_too_deep(text, noted)?;
     let mut builder = Builder::default();
     Parser::new_from_str(text)
         .load(&mut builder, true)
@@ -789,9 +839,13 @@ impl Tree {
 /// stream, in order, and the stream's composed [`Tree`], document for
 /// document. The loader is `SafeLoader` that also reads an unknown local `!`
 /// tag as its node's plain shape (Graphify 0.9.104, #5071).
+///
+/// A stream nested past the depth limit ([`too_deep`]) is refused with
+/// [`super::base::TOO_DEEP_ERROR`] and skips the file being extracted.
 pub fn parse_all_with_tree(text: &str) -> Result<(Vec<Loaded>, Tree)> {
     let text = repair_flow_indentation(text, FLOW_REPAIR_READ_LIMIT)?;
     let text = text.as_ref();
+    refuse_too_deep(text, true)?;
     let mut builder = Builder {
         nonfinite: true,
         local_tags: true,

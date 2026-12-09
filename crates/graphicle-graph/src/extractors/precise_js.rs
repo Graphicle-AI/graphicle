@@ -571,8 +571,33 @@ impl<'a> Reader<'_, 'a> {
     }
 }
 
+/// `Some(depth)` when `source`'s syntax tree, as the main pass parses it,
+/// nests deeper than [`super::base::MAX_TREE_DEPTH`]: oxc's parser and
+/// semantic builder recurse once or more per level as well.
+fn too_deep(path: &Path, source: &str) -> Option<usize> {
+    let language: tree_sitter::Language = match path.extension().and_then(|e| e.to_str()) {
+        Some("ts" | "mts" | "cts") => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        Some("tsx") => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        _ => tree_sitter_javascript::LANGUAGE.into(),
+    };
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&language).ok()?;
+    let tree = parser.parse(source, None)?;
+    super::base::too_deep(&tree)
+}
+
 fn summarize_file(path: &Path, key: String) -> Option<Summary> {
     let source = std::fs::read_to_string(path).ok()?;
+    // A file nested past the depth limit is skipped here too (the main pass
+    // has skipped it already when it was extracted in this run).
+    if let Some(depth) = too_deep(path, &source) {
+        log::warn!(
+            "skipped {} in the precise pass: its syntax tree nests deeper than {} levels ({depth}; recursion limit exceeded)",
+            path.display(),
+            super::base::MAX_TREE_DEPTH
+        );
+        return None;
+    }
     let mut source_type = SourceType::from_path(path).ok()?;
     // JSX is common in .js sources; it is only ambiguous in TypeScript.
     if source_type.is_javascript() {
@@ -610,14 +635,15 @@ fn summarize_all(files: &[(PathBuf, String)]) -> Vec<Summary> {
     let slots = Mutex::new(Vec::with_capacity(files.len()));
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| {
+            // The parse stack: oxc recurses per syntax level, up to the
+            // depth limit `summarize_file` checks.
+            crate::par::spawn_scoped_parse(scope, || {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some((path, key)) = files.get(i) else {
                         break;
                     };
-                    // Very deep sources can exhaust a worker's stack in the
-                    // parser; a failed file only loses its own edges.
+                    // A panic in the parser only loses the file's own edges.
                     let summary = std::panic::catch_unwind(|| summarize_file(path, key.clone()))
                         .ok()
                         .flatten();

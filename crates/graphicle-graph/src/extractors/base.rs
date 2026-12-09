@@ -554,6 +554,33 @@ pub fn parse_or_decline(
     too_deep(&tree).is_none().then_some(tree)
 }
 
+/// `doc` unless its nodes nest deeper than [`MAX_TREE_DEPTH`]: the XML
+/// readers (Office documents, project files, XAML, Maven POMs) walk elements
+/// recursively. A deeper document is refused with [`TOO_DEEP_ERROR`] and
+/// noted for the file being extracted, as [`parse_checked`] does. Counted
+/// without recursion.
+pub fn xml_within_depth(doc: roxmltree::Document<'_>) -> crate::Result<roxmltree::Document<'_>> {
+    // Nodes come in document order, each after its parent: one depth per
+    // node id (the root's is 1).
+    let mut depths: Vec<usize> = Vec::new();
+    for node in doc.root().descendants() {
+        let depth = node
+            .parent()
+            .and_then(|parent| depths.get(parent.id().get() as usize))
+            .map_or(1, |d| d + 1);
+        let id = node.id().get() as usize;
+        if depths.len() <= id {
+            depths.resize(id + 1, 0);
+        }
+        depths[id] = depth;
+        if depth > MAX_TREE_DEPTH {
+            note_too_deep(None, depth);
+            return Err(TOO_DEEP_ERROR.into());
+        }
+    }
+    Ok(doc)
+}
+
 /// `index` in the integer type a tree-sitter `Node` method takes, which
 /// differs between runtimes (`named_child` takes `usize` in 0.25 and `u32` in
 /// 0.27, `field_name_for_child` the other way round), so the extractors build

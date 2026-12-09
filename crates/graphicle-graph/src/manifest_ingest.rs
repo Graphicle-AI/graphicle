@@ -92,7 +92,7 @@ pub fn coerce_deps(value: &Value) -> Vec<String> {
     }
 }
 pub fn parse_apm(text: &str) -> Result<Value> {
-    let data = yaml_frontmatter::parse(text)?;
+    let data = yaml_frontmatter::parse_file(text)?;
     if !data.is_object() {
         return Ok(Value::Null);
     }
@@ -328,6 +328,7 @@ pub fn parse_pom(text: &str) -> Result<Value> {
         },
     )
     .map_err(crate::Error::from)?;
+    let doc = crate::extractors::base::xml_within_depth(doc)?;
     let root = doc.root_element();
     let gid = text_or(
         xml_findtext(root, "groupId"),

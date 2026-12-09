@@ -2245,7 +2245,7 @@ fn assemble_records(
     let _corpus = extractors::resolution_js::enter_source_corpus(corpus);
     let (failed, skipped) = per_dispatch!(&per, p => failed_sources(&p[..], paths));
     // The files skipped for nesting past the depth limit: the precise
-    // Python pass leaves them out too, as the main pass did.
+    // Python and JavaScript passes leave them out too, as the main pass did.
     let too_deep = per_dispatch!(&per, p => too_deep_sources(&p[..], paths));
     per_dispatch!(&per, p => warn_symbolless_files(&p[..], paths, root));
     // A failed producer's partial payload must not overwrite the saved
@@ -2560,7 +2560,7 @@ fn assemble_records(
     };
     if options.precise {
         let precise_paths;
-        let python_paths = if too_deep.is_empty() {
+        let walked_paths = if too_deep.is_empty() {
             paths
         } else {
             precise_paths = paths
@@ -2571,7 +2571,7 @@ fn assemble_records(
             &precise_paths[..]
         };
         extractors::precise_python::resolve(
-            python_paths,
+            walked_paths,
             &nodes,
             edges.values(),
             &options.resolution_context_nodes,
@@ -2586,7 +2586,7 @@ fn assemble_records(
         );
         #[cfg(feature = "precise-js")]
         extractors::precise_js::resolve(
-            paths,
+            walked_paths,
             &nodes,
             edges.values(),
             &options.resolution_context_nodes,
