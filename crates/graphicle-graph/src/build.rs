@@ -222,7 +222,9 @@ pub fn finalize_raw_graph_endpoints(data: &mut Value) -> usize {
     // (Graphify 0.9.126, 40d48bc1).
     let norm_to_id: FxHashMap<String, String> = declared
         .iter()
-        .filter(|nid| !nid.starts_with(ids::STYLESHEET_REFERENCE_PREFIX) && !stub_ids.contains(*nid))
+        .filter(|nid| {
+            !nid.starts_with(ids::STYLESHEET_REFERENCE_PREFIX) && !stub_ids.contains(*nid)
+        })
         .map(|nid| (ids::normalize_id(nid), nid.clone()))
         .collect();
     // Only fills gaps: never overrides a real node id.
@@ -1819,6 +1821,7 @@ fn indices<K>(keyed: &[(K, usize)]) -> Vec<usize> {
 }
 /// Add `edges` in the build's order ([`edge_order`]) under the endpoint,
 /// provenance and duplicate rules.
+#[allow(clippy::too_many_arguments)]
 fn add_edges<R: Record, E: EdgeItem<Record = R>>(
     graph: &mut Graph,
     mut edges: Vec<E>,

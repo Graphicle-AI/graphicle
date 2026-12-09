@@ -3399,7 +3399,10 @@ fn python_call_shadowed_by_local_import(node: Node<'_>, name: &str, source: &[u8
 /// import statements bind (nested scopes excluded).
 fn python_local_import_names(func: Node<'_>, source: &[u8]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    let mut stack = func.child_by_field_name("body").map(children).unwrap_or_default();
+    let mut stack = func
+        .child_by_field_name("body")
+        .map(children)
+        .unwrap_or_default();
     while let Some(child) = stack.pop() {
         match child.kind_name() {
             "function_definition" | "class_definition" | "lambda" => {}

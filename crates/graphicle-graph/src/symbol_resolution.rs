@@ -776,6 +776,7 @@ fn propagate_bash_var_sources(
 /// [`propagate_bash_var_sources`] with the way [`BashIncoming`] is
 /// computed given (tests compare it with the earlier fixed-point sweep).
 #[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 fn propagate_bash_var_sources_with(
     var_sources: &BTreeMap<String, Vec<&Value>>,
     concrete: &[(String, String, String, BashSite)],

@@ -1078,7 +1078,9 @@ impl<'a, 't> Engine<'a, 't> {
         }
         let expanded = cpp_expand_namespace_alias(
             qualifier,
-            self.cpp_namespace_aliases.as_ref().expect("aliases read above"),
+            self.cpp_namespace_aliases
+                .as_ref()
+                .expect("aliases read above"),
         );
         if expanded == "std" || expanded.starts_with("std::") {
             return self.ensure_cpp_std(name);
@@ -1099,8 +1101,10 @@ impl<'a, 't> Engine<'a, 't> {
             &digest[..8],
         ]);
         if self.seen.insert(id.clone()) {
-            self.nodes.push(json!({"id":id,"label":name,"file_type":"code","source_file":"",
-                "source_location":"","origin_file":self.path,"_cpp_qualifier":expanded}));
+            self.nodes.push(
+                json!({"id":id,"label":name,"file_type":"code","source_file":"",
+                "source_location":"","origin_file":self.path,"_cpp_qualifier":expanded}),
+            );
         }
         id
     }

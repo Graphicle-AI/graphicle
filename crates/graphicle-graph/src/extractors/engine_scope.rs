@@ -276,7 +276,10 @@ pub fn python_local_bound_names_with(
 /// function declares `global` (not in nested scopes).
 pub fn python_global_names(func: Node<'_>, source: &[u8]) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    let mut stack = func.child_by_field_name("body").map(children).unwrap_or_default();
+    let mut stack = func
+        .child_by_field_name("body")
+        .map(children)
+        .unwrap_or_default();
     while let Some(child) = stack.pop() {
         match child.kind_name() {
             "function_definition" | "class_definition" | "lambda" => {}
@@ -2455,7 +2458,10 @@ pub fn js_free_require_call(node: Node<'_>, source: &[u8]) -> bool {
         d.kind_name() == "variable_declarator"
             && d.child_by_field_name("value") == Some(top)
             && d.parent().is_some_and(|p| {
-                matches!(p.kind_name(), "lexical_declaration" | "variable_declaration")
+                matches!(
+                    p.kind_name(),
+                    "lexical_declaration" | "variable_declaration"
+                )
             })
     })
 }

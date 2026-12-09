@@ -62,9 +62,9 @@ fn real(result: &Value, label: &str, source_file: &str) -> String {
         .iter()
         .find(|n| {
             n["label"] == label
-                && n["source_file"].as_str().is_some_and(|s| {
-                    s == source_file || s.ends_with(&format!("/{source_file}"))
-                })
+                && n["source_file"]
+                    .as_str()
+                    .is_some_and(|s| s == source_file || s.ends_with(&format!("/{source_file}")))
         })
         .and_then(|n| n["id"].as_str())
         .unwrap_or_else(|| panic!("no node {label} in {source_file}"))
@@ -85,7 +85,10 @@ fn class_qualified_alias_does_not_bind_to_an_unrelated_field() {
     ]);
     let field = real(&r, "duration", "tests/stub.cc");
     let targets = targets(&r, "W");
-    assert!(!targets.contains(&field), "Clock::duration bound to an unrelated field");
+    assert!(
+        !targets.contains(&field),
+        "Clock::duration bound to an unrelated field"
+    );
     let stubs = nodes(&r)
         .iter()
         .filter(|n| {
@@ -168,7 +171,10 @@ fn qualifiers_that_slug_alike_keep_separate_stubs() {
             "nested.cc",
             "namespace a { namespace b { struct X { int j; }; } }\n",
         ),
-        ("use.cc", "struct U1 { a_b::X x; };\nstruct U2 { a::b::X y; };\n"),
+        (
+            "use.cc",
+            "struct U1 { a_b::X x; };\nstruct U2 { a::b::X y; };\n",
+        ),
     ]);
     let by_qualified = nodes(&r)
         .iter()
@@ -181,8 +187,14 @@ fn qualifiers_that_slug_alike_keep_separate_stubs() {
         })
         .collect::<BTreeMap<_, _>>();
     let (u1, u2) = (targets(&r, "U1"), targets(&r, "U2"));
-    assert!(u1.contains(&by_qualified["a_b::X"]), "{by_qualified:?} {u1:?}");
-    assert!(u2.contains(&by_qualified["a::b::X"]), "{by_qualified:?} {u2:?}");
+    assert!(
+        u1.contains(&by_qualified["a_b::X"]),
+        "{by_qualified:?} {u1:?}"
+    );
+    assert!(
+        u2.contains(&by_qualified["a::b::X"]),
+        "{by_qualified:?} {u2:?}"
+    );
     assert!(!u1.contains(&by_qualified["a::b::X"]));
     assert!(!u2.contains(&by_qualified["a_b::X"]));
 }
@@ -230,7 +242,10 @@ fn namespace_alias_to_another_namespace_stays_unbound() {
 #[test]
 fn namespace_alias_of_std_is_a_std_reference() {
     let r = run(&[
-        ("mine.h", "namespace chrono { struct seconds { long n; }; }\n"),
+        (
+            "mine.h",
+            "namespace chrono { struct seconds { long n; }; }\n",
+        ),
         (
             "use.cc",
             "namespace chr = std::chrono;\nstruct Use { chr::seconds s; };\n",

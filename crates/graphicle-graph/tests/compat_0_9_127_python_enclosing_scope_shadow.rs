@@ -92,7 +92,10 @@ fn captured_variable_does_not_bind_to_a_nested_function_elsewhere() {
     let walk = nid(&r, "walk()", "walker.py");
     let nested_source = nid(&r, "source()", "cli.py");
     let indirect = indirect(&r);
-    assert!(!indirect.contains(&pair(walk.clone(), nested_source)), "{indirect:?}");
+    assert!(
+        !indirect.contains(&pair(walk.clone(), nested_source)),
+        "{indirect:?}"
+    );
     // The real edges stay: walk calls read_text, extract_file returns walk.
     let calls = edges(&r, "calls");
     assert!(calls.contains(&pair(walk.clone(), nid(&r, "read_text()", "walker.py"))));

@@ -2851,7 +2851,10 @@ fn cpp_collect_type_refs_in(
                 };
                 let text = base.map(|b| read_text(b, source)).unwrap_or_default();
                 if !text.is_empty() && !dialect.contains(&text.as_str()) {
-                    out.push((text, format!("{CPP_QUALIFIED_ROLE}{}:{qualifier}", role(generic))));
+                    out.push((
+                        text,
+                        format!("{CPP_QUALIFIED_ROLE}{}:{qualifier}", role(generic)),
+                    ));
                 }
                 if nm.kind_name() == "template_type"
                     && let Some(args) = nm.child_by_field_name("arguments")

@@ -95,8 +95,14 @@ fn var_set_by_a_file_the_script_loads_resolves() {
     );
     assert!(has(&imports, "bin_tool", "lib_env"), "{imports:?}");
     assert!(has(&imports, "bin_tool", "lib_greet"), "{imports:?}");
-    assert!(has(&calls, "bin_tool__entry", "lib_greet_greet"), "{calls:?}");
-    assert!(!imports.iter().any(|(_, t)| t == "other_greet"), "{imports:?}");
+    assert!(
+        has(&calls, "bin_tool__entry", "lib_greet_greet"),
+        "{calls:?}"
+    );
+    assert!(
+        !imports.iter().any(|(_, t)| t == "other_greet"),
+        "{imports:?}"
+    );
 }
 
 #[test]
