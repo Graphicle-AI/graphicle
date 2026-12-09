@@ -1100,7 +1100,11 @@ fn build_all(files: &[(PathBuf, String)], facts: &Facts) -> Vec<Option<FileIr>> 
 }
 
 fn build_file(path: &Path, key: String, facts: &Facts) -> Option<FileIr> {
-    let tree = resolution_facts::parse_python_tree(path)?;
+    // The builder bounds its own recursion (`MAX_DEPTH`) on big-stack
+    // workers, so a tree refused for its depth is still read here.
+    let tree = resolution_facts::parse_python_tree(path).or_else(|| {
+        parse_cache::parse_any_depth(path, tree_sitter_python::LANGUAGE.into())
+    })?;
     let root = tree.tree.root_node();
     let mut b = Builder {
         src: &tree.source,

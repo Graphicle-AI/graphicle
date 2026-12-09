@@ -539,6 +539,21 @@ pub fn workers() -> usize {
     }
 }
 
+/// `path` parsed with `language` whatever its depth, without the cache: for
+/// a walker that bounds its own recursion (the precise Python builder) when
+/// [`parse`] refused the tree for its depth.
+pub fn parse_any_depth(path: &Path, language: Language) -> Option<Tree> {
+    let source = read(path).ok()?;
+    let decoded = super::base::decode_source(&source).0.into_owned();
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&language).ok()?;
+    let tree = parser.parse(&decoded, None)?;
+    Some(Tree::new(Parsed {
+        tree,
+        source: decoded,
+    }))
+}
+
 /// Parse already-loaded bytes without touching the cache; `None` also for
 /// a tree deeper than [`super::base::MAX_TREE_DEPTH`].
 pub fn parse_bytes(language: Language, source: Vec<u8>) -> Option<Parsed> {

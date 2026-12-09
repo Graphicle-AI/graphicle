@@ -183,12 +183,7 @@ fn run(cmd: &str, args: &[&str], graph: &str) -> Answer {
 }
 
 /// A terse command with the `callers` scan replaced.
-fn run_with(
-    cmd: &str,
-    args: &[&str],
-    graph: &str,
-    scan: terse::Scanner<'_>,
-) -> Answer {
+fn run_with(cmd: &str, args: &[&str], graph: &str, scan: terse::Scanner<'_>) -> Answer {
     let mut argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     argv.extend(["--graph".to_string(), graph.to_string()]);
     terse::dispatch_with(cmd, &argv, scan)
