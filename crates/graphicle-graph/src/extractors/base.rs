@@ -435,8 +435,34 @@ pub fn tree_depth(tree: &tree_sitter::Tree, stop: usize) -> usize {
     }
 }
 
+/// TEMPORARY diagnostics (remove before the final run): in a probe child
+/// (`GRAPHICLE_DIAG_TREE_DEPTH=probe`) nothing is refused and the deepest
+/// tree parsed is recorded.
+#[doc(hidden)]
+pub mod diag_tree_depth {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static DEEPEST: AtomicUsize = AtomicUsize::new(0);
+    pub fn probe() -> bool {
+        std::env::var("GRAPHICLE_DIAG_TREE_DEPTH").is_ok_and(|v| v == "probe")
+    }
+    pub fn deepest() -> usize {
+        DEEPEST.load(Ordering::Relaxed)
+    }
+    pub fn observe(tree: &tree_sitter::Tree) -> bool {
+        if probe() {
+            DEEPEST.fetch_max(super::tree_depth(tree, usize::MAX), Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+}
+
 /// `Some(depth)` when `tree` nests deeper than [`MAX_TREE_DEPTH`].
 pub fn too_deep(tree: &tree_sitter::Tree) -> Option<usize> {
+    // TEMPORARY diagnostics (remove before the final run).
+    if diag_tree_depth::observe(tree) {
+        return None;
+    }
     let depth = tree_depth(tree, MAX_TREE_DEPTH);
     (depth > MAX_TREE_DEPTH).then_some(depth)
 }
