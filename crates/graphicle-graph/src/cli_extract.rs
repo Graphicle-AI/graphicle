@@ -306,10 +306,20 @@ fn context(
         // unchanged interface's method set, which interface dispatch matches
         // against (Graphify 0.9.128, c4aa7646).
         let return_type = e["relation"] == "references"
-            && matches!(e["context"].as_str(), Some("return_type" | "type_constraint"));
+            && matches!(
+                e["context"].as_str(),
+                Some("return_type" | "type_constraint")
+            );
         if !(return_type
-            || ["contains", "method", "inherits", "imports", "imports_from", "embeds"]
-                .contains(&e["relation"].as_str().unwrap_or("")))
+            || [
+                "contains",
+                "method",
+                "inherits",
+                "imports",
+                "imports_from",
+                "embeds",
+            ]
+            .contains(&e["relation"].as_str().unwrap_or("")))
             || !build::is_ast_tier(e)
             || !e["source_file"]
                 .as_str()

@@ -50,7 +50,7 @@ fn shape(project: &Path, command: &str) -> Shape {
             .collect::<BTreeSet<_>>();
         for n in graph["nodes"].as_array().unwrap() {
             let id = text(&n["id"]);
-            if !n["source_file"].as_str().is_some_and(|s| !s.is_empty()) && !linked.contains(&id) {
+            if n["source_file"].as_str().is_none_or(|s| s.is_empty()) && !linked.contains(&id) {
                 nodes.remove(&id);
             }
         }
@@ -107,12 +107,20 @@ fn cases() -> Vec<Case> {
         ),
         (
             "swift-edit-drops-the-reference-two-remain",
-            vec![("A.swift", SWIFT_A), ("B.swift", SWIFT_B), ("C.swift", SWIFT_C)],
+            vec![
+                ("A.swift", SWIFT_A),
+                ("B.swift", SWIFT_B),
+                ("C.swift", SWIFT_C),
+            ],
             vec![("A.swift", Some("class A { func a() { } }\n".into()))],
         ),
         (
             "swift-delete-one-of-three",
-            vec![("A.swift", SWIFT_A), ("B.swift", SWIFT_B), ("C.swift", SWIFT_C)],
+            vec![
+                ("A.swift", SWIFT_A),
+                ("B.swift", SWIFT_B),
+                ("C.swift", SWIFT_C),
+            ],
             vec![("C.swift", None)],
         ),
         (
@@ -178,7 +186,10 @@ fn type_stub_ids_match_a_full_build() {
         for (case, before, change) in cases() {
             let dir = tempfile::tempdir().unwrap();
             let base = dir.path().canonicalize().unwrap();
-            let before_files = before.iter().map(|(r, t)| (*r, Some(*t))).collect::<Vec<_>>();
+            let before_files = before
+                .iter()
+                .map(|(r, t)| (*r, Some(*t)))
+                .collect::<Vec<_>>();
             let change_files = change
                 .iter()
                 .map(|(r, t)| (*r, t.as_deref()))
@@ -247,8 +258,10 @@ fn stored(files: &[&str]) -> (Vec<Value>, Vec<Value>) {
         let stub = format!("{id}_int");
         nodes.push(json!({"id": owner, "label": ".fn()", "source_file": rel}));
         nodes.push(json!({"id": stub, "label": "Int", "source_file": ""}));
-        edges.push(json!({"source": owner, "target": stub, "relation": "references",
-                          "source_file": rel}));
+        edges.push(
+            json!({"source": owner, "target": stub, "relation": "references",
+                          "source_file": rel}),
+        );
     }
     (nodes, edges)
 }
@@ -287,14 +300,24 @@ fn salted_stub_holders_reads_the_owner_from_the_stubs_edges() {
 
 #[test]
 fn collision_partners_join_only_the_last_other_stub_holder() {
-    type PartnerCase = (&'static [&'static str], &'static str, &'static [&'static str], &'static [&'static str]);
+    type PartnerCase = (
+        &'static [&'static str],
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
     let cases: [PartnerCase; 4] = [
         // Last other holder.
         (&["A.swift", "B.swift"], "A.swift", &[], &["B.swift"]),
         // Two others remain.
         (&["A.swift", "B.swift", "C.swift"], "A.swift", &[], &[]),
         // Deleted holder.
-        (&["A.swift", "B.swift"], "D.swift", &["B.swift"], &["A.swift"]),
+        (
+            &["A.swift", "B.swift"],
+            "D.swift",
+            &["B.swift"],
+            &["A.swift"],
+        ),
         // The target holds no stub.
         (&["A.swift", "B.swift"], "D.swift", &[], &[]),
     ];
@@ -317,7 +340,10 @@ fn collision_partners_join_only_the_last_other_stub_holder() {
             .iter()
             .map(|rel| root.join(rel).to_string_lossy().replace('\\', "/"))
             .collect::<BTreeSet<_>>();
-        let code = live.iter().map(|rel| root.join(rel)).collect::<Vec<PathBuf>>();
+        let code = live
+            .iter()
+            .map(|rel| root.join(rel))
+            .collect::<Vec<PathBuf>>();
         let partners = graphicle::watch::id_collision_partners(
             &[root.join(target)],
             &deleted_ids,
@@ -330,7 +356,12 @@ fn collision_partners_join_only_the_last_other_stub_holder() {
         );
         let got = partners
             .iter()
-            .map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"))
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
             .collect::<Vec<_>>();
         assert_eq!(got, expected.to_vec(), "{holders:?} {target} {deleted:?}");
     }
@@ -363,7 +394,10 @@ fn context_stub_id_salts_a_lone_batch_stub_but_not_a_real_definition() {
     );
     // `int` is held salted outside the batch; `string` is not; `real` is a
     // source-backed definition, never a stub.
-    let ids = nodes.iter().map(|n| n["id"].as_str().unwrap()).collect::<Vec<_>>();
+    let ids = nodes
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
     assert_eq!(ids, ["a_fn", "a_swift_int", "string", "real"]);
     let targets = edges
         .iter()

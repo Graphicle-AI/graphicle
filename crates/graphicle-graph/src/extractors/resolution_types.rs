@@ -93,11 +93,11 @@ pub fn fold_go_types_into_context(
         if !declared.contains(id) || !source.ends_with(".go") {
             continue;
         }
-        let prefix = format!(
-            "{}_",
-            make_id([source.replace('\\', "/").as_str()])
-        );
-        let bare = id.strip_prefix(&prefix).filter(|b| !b.is_empty()).unwrap_or(id);
+        let prefix = format!("{}_", make_id([source.replace('\\', "/").as_str()]));
+        let bare = id
+            .strip_prefix(&prefix)
+            .filter(|b| !b.is_empty())
+            .unwrap_or(id);
         homes.insert((bare.to_string(), directory(source)), id.to_string());
     }
     if homes.is_empty() {

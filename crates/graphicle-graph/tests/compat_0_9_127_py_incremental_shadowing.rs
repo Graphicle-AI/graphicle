@@ -59,7 +59,10 @@ const CASES: [(&str, Files, Files); 6] = [
         "submodule-in-package",
         &[
             ("pkg/__init__.py", ""),
-            ("b.py", "from pkg import mod\n\ndef g():\n    return mod.f()\n"),
+            (
+                "b.py",
+                "from pkg import mod\n\ndef g():\n    return mod.f()\n",
+            ),
         ],
         &[("pkg/mod.py", "def f():\n    return 1\n")],
     ),
@@ -67,7 +70,10 @@ const CASES: [(&str, Files, Files); 6] = [
         "subpackage-in-package",
         &[
             ("pkg/__init__.py", ""),
-            ("b.py", "from pkg import sub\n\ndef g():\n    return sub.f()\n"),
+            (
+                "b.py",
+                "from pkg import sub\n\ndef g():\n    return sub.f()\n",
+            ),
         ],
         &[("pkg/sub/__init__.py", "def f():\n    return 1\n")],
     ),
@@ -75,7 +81,10 @@ const CASES: [(&str, Files, Files); 6] = [
         "relative-import-in-package",
         &[
             ("pkg/__init__.py", ""),
-            ("pkg/a.py", "from . import mod\n\ndef g():\n    return mod.f()\n"),
+            (
+                "pkg/a.py",
+                "from . import mod\n\ndef g():\n    return mod.f()\n",
+            ),
         ],
         &[("pkg/mod.py", "def f():\n    return 1\n")],
     ),
@@ -203,7 +212,10 @@ fn py_shadowed_importers_selection() {
         let mut rels = files.iter().map(|(rel, _)| *rel).collect::<Vec<_>>();
         rels.sort();
         rels.dedup();
-        let code_files = rels.iter().map(|rel| root.join(rel)).collect::<Vec<PathBuf>>();
+        let code_files = rels
+            .iter()
+            .map(|rel| root.join(rel))
+            .collect::<Vec<PathBuf>>();
         let found = graphicle::watch::py_shadowed_importers(
             &[root.join(added)],
             &code_files,

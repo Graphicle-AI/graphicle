@@ -2271,7 +2271,12 @@ pub fn dispatch(r: &Value) -> Result<Value> {
                 .map(str::to_string)
                 .collect::<Vec<_>>();
             disambiguate_colliding_node_ids(
-                &mut nodes, &mut edges, &mut raw, root, context_nodes, &stub_ids,
+                &mut nodes,
+                &mut edges,
+                &mut raw,
+                root,
+                context_nodes,
+                &stub_ids,
             );
             json!({"nodes":nodes,"edges":edges,"raw_calls":raw})
         }

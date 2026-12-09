@@ -26,7 +26,11 @@ fn ids(result: &Value, label: &str, suffix: &str) -> BTreeSet<String> {
         .iter()
         .filter(|n| {
             n["source_file"].as_str().unwrap_or("").ends_with(suffix)
-                && n["label"].as_str().unwrap_or("").trim_matches(['.', '(', ')']) == label
+                && n["label"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim_matches(['.', '(', ')'])
+                    == label
         })
         .map(|n| n["id"].as_str().unwrap_or("").to_string())
         .collect()
@@ -87,5 +91,8 @@ fn vendored_package_resolves_by_its_import_path() {
         .filter_map(|e| nodes.get(e["target"].as_str().unwrap_or("")))
         .map(|n| n["source_file"].as_str().unwrap_or("").to_string())
         .collect::<BTreeSet<_>>();
-    assert!(imported.iter().any(|sf| sf.ends_with(lib_file)), "{imported:?}");
+    assert!(
+        imported.iter().any(|sf| sf.ends_with(lib_file)),
+        "{imported:?}"
+    );
 }

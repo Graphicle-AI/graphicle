@@ -220,11 +220,19 @@ fn context_where(g: &Graph, keep: impl Fn(&str) -> bool) -> (Vec<Value>, Vec<Val
         // Go `embeds` edges and `type_constraint` references complete an
         // unchanged interface's method set (Graphify 0.9.128, c4aa7646).
         let context = e.attributes.get("context").and_then(Value::as_str);
-        let return_type =
-            relation == Some("references") && matches!(context, Some("return_type" | "type_constraint"));
+        let return_type = relation == Some("references")
+            && matches!(context, Some("return_type" | "type_constraint"));
         if !(return_type
             || relation.is_some_and(|r| {
-                ["contains", "method", "inherits", "imports", "imports_from", "embeds"].contains(&r)
+                [
+                    "contains",
+                    "method",
+                    "inherits",
+                    "imports",
+                    "imports_from",
+                    "embeds",
+                ]
+                .contains(&r)
             }))
             || !ast_tier(&e.attributes)
             || !live(e.attributes.get("source_file").unwrap_or(&Value::Null))

@@ -47,7 +47,7 @@ fn shape(project: &Path, command: &str) -> Shape {
             .collect::<BTreeSet<_>>();
         for n in graph["nodes"].as_array().unwrap() {
             let id = text(&n["id"]);
-            if !n["source_file"].as_str().is_some_and(|s| !s.is_empty()) && !linked.contains(&id) {
+            if n["source_file"].as_str().is_none_or(|s| s.is_empty()) && !linked.contains(&id) {
                 nodes.remove(&id);
             }
         }
@@ -130,7 +130,10 @@ fn go_dispatch_matches_a_full_build() {
             let full = base.join("full/ex");
             apply(
                 &full,
-                &merged.into_iter().map(|(r, t)| (r, Some(t))).collect::<Vec<_>>(),
+                &merged
+                    .into_iter()
+                    .map(|(r, t)| (r, Some(t)))
+                    .collect::<Vec<_>>(),
             );
             cli(&full, command);
             let (inc_nodes, inc_edges) = shape(&incremental, command);

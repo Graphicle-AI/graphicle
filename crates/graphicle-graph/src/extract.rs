@@ -2739,8 +2739,7 @@ fn drop_rust_use_groups<E: Rec>(edges: &mut Vec<E>, resolved_ids: &FxHashSet<Str
         e.rec_shift_remove("_rust_use_binding");
         e.rec_shift_remove("_rust_use_name");
         e.rec_shift_remove("_rust_pub_use");
-        if e
-            .rec_get("target")
+        if e.rec_get("target")
             .and_then(Value::as_str)
             .is_some_and(|t| resolved_ids.contains(t))
         {

@@ -48,7 +48,7 @@ fn shape(project: &Path, command: &str) -> Shape {
             .collect::<BTreeSet<_>>();
         for n in graph["nodes"].as_array().unwrap() {
             let id = text(&n["id"]);
-            if !n["source_file"].as_str().is_some_and(|s| !s.is_empty()) && !linked.contains(&id) {
+            if n["source_file"].as_str().is_none_or(|s| s.is_empty()) && !linked.contains(&id) {
                 nodes.remove(&id);
             }
         }
@@ -75,17 +75,112 @@ type Files = &'static [(&'static str, &'static str)];
 #[test]
 fn definition_survives_a_same_id_stub() {
     let cases: [(&str, Files, Files); 5] = [
-        ("go-edit-referencing-file", &[("go.mod", "module ex\n\ngo 1.21\n"), ("v1/types.go", "package v1\n\ntype Node struct{ Name string }\n"), ("kubelet/kubelet.go", "package kubelet\n\nimport \"ex/v1\"\n\ntype Kubelet struct{ node *v1.Node }\n")], &[("kubelet/kubelet.go", "package kubelet\n\nimport \"ex/v1\"\n\ntype Kubelet struct{ node *v1.Node }\n// edited\n")]),
-        ("go-member-call-through-field", &[("go.mod", "module ex\n\ngo 1.21\n"), ("alloc/types.go", "package alloc\n\ntype Manager interface {\n\tGet() int\n}\n"), ("kubelet/kubelet.go", "package kubelet\n\nimport \"ex/alloc\"\n\ntype Kubelet struct {\n\tmgr alloc.Manager\n}\n\nfunc (kl *Kubelet) Run() int {\n\treturn kl.mgr.Get()\n}\n")], &[("kubelet/kubelet.go", "package kubelet\n\nimport \"ex/alloc\"\n\ntype Kubelet struct {\n\tmgr alloc.Manager\n}\n\nfunc (kl *Kubelet) Run() int {\n\treturn kl.mgr.Get()\n}\n// edited\n")]),
-        ("go-stub-rewire-sees-the-definition", &[("go.mod", "module ex\n\ngo 1.21\n"), ("secret/types.go", "package secret\n\ntype Manager interface{ Get() }\n\ntype secretManager struct{}\n\nfunc (secretManager) Get() {}\n"), ("kubelet/kubelet.go", "package kubelet\n\nimport \"ex/secret\"\n\ntype Kubelet struct{ m secret.Manager }\n")], &[("kubelet/kubelet.go", "package kubelet\n\nimport \"ex/secret\"\n\ntype Kubelet struct{ m secret.Manager }\n// edited\n")]),
-        ("go-method-file-salted-declaration", &[("go.mod", "module ex\n\ngo 1.21\n"), ("x/core/types.go", "package core\n\ntype Event struct{ s int }\n"), ("x/core/gen.go", "package core\n\nfunc (e *Event) Reset() {}\n"), ("y/core/event.go", "package core\n\ntype Event struct{}\n")], &[("x/core/gen.go", "package core\n\nfunc (e *Event) Reset() {}\n// edited\n")]),
-        ("go-method-file-without-declaring-file", &[("go.mod", "module ex\n\ngo 1.21\n"), ("v1/clock.go", "package v1\n\ntype Time struct{ s int }\n"), ("v1/gen.go", "package v1\n\nfunc (m *Time) Reset() {}\n"), ("app/app.go", "package app\n\nimport \"ex/v1\"\n\ntype A struct{ t v1.Time }\n")], &[("v1/gen.go", "package v1\n\nfunc (m *Time) Reset() {}\n// edited\n"), ("app/app.go", "package app\n\nimport \"ex/v1\"\n\ntype A struct{ t v1.Time }\n// edited\n")]),
+        (
+            "go-edit-referencing-file",
+            &[
+                ("go.mod", "module ex\n\ngo 1.21\n"),
+                (
+                    "v1/types.go",
+                    "package v1\n\ntype Node struct{ Name string }\n",
+                ),
+                (
+                    "kubelet/kubelet.go",
+                    "package kubelet\n\nimport \"ex/v1\"\n\ntype Kubelet struct{ node *v1.Node }\n",
+                ),
+            ],
+            &[(
+                "kubelet/kubelet.go",
+                "package kubelet\n\nimport \"ex/v1\"\n\ntype Kubelet struct{ node *v1.Node }\n// edited\n",
+            )],
+        ),
+        (
+            "go-member-call-through-field",
+            &[
+                ("go.mod", "module ex\n\ngo 1.21\n"),
+                (
+                    "alloc/types.go",
+                    "package alloc\n\ntype Manager interface {\n\tGet() int\n}\n",
+                ),
+                (
+                    "kubelet/kubelet.go",
+                    "package kubelet\n\nimport \"ex/alloc\"\n\ntype Kubelet struct {\n\tmgr alloc.Manager\n}\n\nfunc (kl *Kubelet) Run() int {\n\treturn kl.mgr.Get()\n}\n",
+                ),
+            ],
+            &[(
+                "kubelet/kubelet.go",
+                "package kubelet\n\nimport \"ex/alloc\"\n\ntype Kubelet struct {\n\tmgr alloc.Manager\n}\n\nfunc (kl *Kubelet) Run() int {\n\treturn kl.mgr.Get()\n}\n// edited\n",
+            )],
+        ),
+        (
+            "go-stub-rewire-sees-the-definition",
+            &[
+                ("go.mod", "module ex\n\ngo 1.21\n"),
+                (
+                    "secret/types.go",
+                    "package secret\n\ntype Manager interface{ Get() }\n\ntype secretManager struct{}\n\nfunc (secretManager) Get() {}\n",
+                ),
+                (
+                    "kubelet/kubelet.go",
+                    "package kubelet\n\nimport \"ex/secret\"\n\ntype Kubelet struct{ m secret.Manager }\n",
+                ),
+            ],
+            &[(
+                "kubelet/kubelet.go",
+                "package kubelet\n\nimport \"ex/secret\"\n\ntype Kubelet struct{ m secret.Manager }\n// edited\n",
+            )],
+        ),
+        (
+            "go-method-file-salted-declaration",
+            &[
+                ("go.mod", "module ex\n\ngo 1.21\n"),
+                (
+                    "x/core/types.go",
+                    "package core\n\ntype Event struct{ s int }\n",
+                ),
+                (
+                    "x/core/gen.go",
+                    "package core\n\nfunc (e *Event) Reset() {}\n",
+                ),
+                ("y/core/event.go", "package core\n\ntype Event struct{}\n"),
+            ],
+            &[(
+                "x/core/gen.go",
+                "package core\n\nfunc (e *Event) Reset() {}\n// edited\n",
+            )],
+        ),
+        (
+            "go-method-file-without-declaring-file",
+            &[
+                ("go.mod", "module ex\n\ngo 1.21\n"),
+                ("v1/clock.go", "package v1\n\ntype Time struct{ s int }\n"),
+                ("v1/gen.go", "package v1\n\nfunc (m *Time) Reset() {}\n"),
+                (
+                    "app/app.go",
+                    "package app\n\nimport \"ex/v1\"\n\ntype A struct{ t v1.Time }\n",
+                ),
+            ],
+            &[
+                (
+                    "v1/gen.go",
+                    "package v1\n\nfunc (m *Time) Reset() {}\n// edited\n",
+                ),
+                (
+                    "app/app.go",
+                    "package app\n\nimport \"ex/v1\"\n\ntype A struct{ t v1.Time }\n// edited\n",
+                ),
+            ],
+        ),
     ];
     for command in ["extract", "update"] {
         for (case, before, change) in cases {
             let dir = tempfile::tempdir().unwrap();
             let base = dir.path().canonicalize().unwrap();
-            let some = |files: Files| files.iter().map(|(r, t)| (*r, Some(*t))).collect::<Vec<_>>();
+            let some = |files: Files| {
+                files
+                    .iter()
+                    .map(|(r, t)| (*r, Some(*t)))
+                    .collect::<Vec<_>>()
+            };
             let incremental = base.join("incremental/ex");
             apply(&incremental, &some(before));
             cli(&incremental, command);
@@ -96,7 +191,10 @@ fn definition_survives_a_same_id_stub() {
             let full = base.join("full/ex");
             apply(
                 &full,
-                &merged.into_iter().map(|(r, t)| (r, Some(t))).collect::<Vec<_>>(),
+                &merged
+                    .into_iter()
+                    .map(|(r, t)| (r, Some(t)))
+                    .collect::<Vec<_>>(),
             );
             cli(&full, command);
             let (inc_nodes, inc_edges) = shape(&incremental, command);

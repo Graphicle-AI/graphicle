@@ -47,7 +47,7 @@ fn shape(project: &Path, command: &str) -> Shape {
             .collect::<BTreeSet<_>>();
         for n in graph["nodes"].as_array().unwrap() {
             let id = text(&n["id"]);
-            if !n["source_file"].as_str().is_some_and(|s| !s.is_empty()) && !linked.contains(&id) {
+            if n["source_file"].as_str().is_none_or(|s| s.is_empty()) && !linked.contains(&id) {
                 nodes.remove(&id);
             }
         }
@@ -86,7 +86,10 @@ fn widened_partner_keeps_its_salted_ids() {
     for command in ["extract", "update"] {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
-        let before = BEFORE.iter().map(|(r, t)| (*r, Some(*t))).collect::<Vec<_>>();
+        let before = BEFORE
+            .iter()
+            .map(|(r, t)| (*r, Some(*t)))
+            .collect::<Vec<_>>();
         let incremental = base.join("incremental/ex");
         apply(&incremental, &before);
         cli(&incremental, command);

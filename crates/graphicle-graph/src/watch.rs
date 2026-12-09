@@ -316,9 +316,10 @@ pub fn added_import_partners(
                     .filter(|segments| segments.len() > 2)
                     .is_some_and(|segments| {
                         segments[1..segments.len() - 1].iter().any(|segment| {
-                            names.contains(&crate::ids::make_id([
-                                crate::python_compat::string(segment).as_str()
-                            ]))
+                            names.contains(&crate::ids::make_id([crate::python_compat::string(
+                                segment,
+                            )
+                            .as_str()]))
                         })
                     }));
         if !hit {
@@ -715,7 +716,10 @@ pub fn salted_stub_holders(
         .iter()
         .filter(|n| !n.get("source_file").is_some_and(crate::build::truthy))
         .filter_map(|n| {
-            let id = n.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+            let id = n
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
             Some((id, n.get("label").and_then(Value::as_str)))
         })
         .collect::<BTreeMap<_, _>>();
@@ -3327,10 +3331,20 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             // an unchanged interface's method set, which interface dispatch
             // matches against (Graphify 0.9.128, c4aa7646).
             let return_type = text(e, "relation") == "references"
-                && matches!(text(e, "context").as_str(), "return_type" | "type_constraint");
+                && matches!(
+                    text(e, "context").as_str(),
+                    "return_type" | "type_constraint"
+                );
             if !(return_type
-                || ["contains", "method", "inherits", "imports", "imports_from", "embeds"]
-                    .contains(&text(e, "relation").as_str()))
+                || [
+                    "contains",
+                    "method",
+                    "inherits",
+                    "imports",
+                    "imports_from",
+                    "embeds",
+                ]
+                .contains(&text(e, "relation").as_str()))
                 || !build::is_ast_tier(e)
                 || !live.contains(&sp.absolute_identity(&text(e, "source_file"), &project_root))
             {

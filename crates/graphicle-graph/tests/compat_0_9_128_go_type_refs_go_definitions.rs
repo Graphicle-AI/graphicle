@@ -58,8 +58,7 @@ fn imported_type_ignores_same_named_non_go_key() {
         .unwrap()
         .iter()
         .filter(|e| {
-            e["relation"] == "references"
-                && app_ids.contains(e["source"].as_str().unwrap_or(""))
+            e["relation"] == "references" && app_ids.contains(e["source"].as_str().unwrap_or(""))
         })
         .map(|e| e["target"].as_str().unwrap_or("").to_string())
         .collect::<BTreeSet<_>>();
