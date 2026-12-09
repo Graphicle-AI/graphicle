@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.114 (8e90449c), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.128 (b2d70c5c), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/kotlin_dispatch.py
 //! Member-level interface dispatch for Kotlin: `g.greet()` on a `g: Greeter`
 //! resolves to the interface's own `.greet()`, and this pass links that

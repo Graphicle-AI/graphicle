@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.112 (c247c20e), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.128 (b2d70c5c), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/dfm_resolution.py
 //! A Delphi or Lazarus form (`PMain.dfm` / `.lfm`) linked to the unit that
 //! implements it (`PMain.pas` / `.pp`), paired by base name as the compiler

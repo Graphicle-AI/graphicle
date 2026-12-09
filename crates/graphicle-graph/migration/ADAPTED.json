@@ -1,6 +1,6 @@
 {
-  "upstream_version": "0.9.103",
-  "upstream_commit": "16218bfc80d4ca2799734d045039f7ed1a5fa9fb",
+  "upstream_version": "0.9.128",
+  "upstream_commit": "b2d70c5cfb1c125f26d323da933844a23802487d",
   "files": {
     "src/affected.rs": [
       "graphify/affected.py"
@@ -130,6 +130,9 @@
     ],
     "src/detect_types.rs": [
       "graphify/detect.py"
+    ],
+    "src/dfm_resolution.rs": [
+      "graphify/dfm_resolution.py"
     ],
     "src/diagnostics.rs": [
       "graphify/diagnostics.py"
@@ -267,7 +270,8 @@
       "graphify/extractors/julia.py"
     ],
     "src/extractors/engine_types.rs": [
-      "graphify/extractors/engine.py"
+      "graphify/extractors/engine.py",
+      "graphify/extractors/python_scope.py"
     ],
     "src/extractors/erlang.rs": [
       "graphify/extractors/erlang.py"
@@ -399,6 +403,9 @@
     "src/global_graph.rs": [
       "graphify/global_graph.py"
     ],
+    "src/go_dispatch.rs": [
+      "graphify/go_dispatch.py"
+    ],
     "src/google_workspace.rs": [
       "graphify/google_workspace.py"
     ],
@@ -455,6 +462,9 @@
     ],
     "src/java_dispatch.rs": [
       "graphify/java_dispatch.py"
+    ],
+    "src/kotlin_dispatch.rs": [
+      "graphify/kotlin_dispatch.py"
     ],
     "src/lib.rs": [
       "graphify/__init__.py",
@@ -514,8 +524,14 @@
     "src/par.rs": [
       "graphify/rcfile.py"
     ],
+    "src/pascal_class_resolution.rs": [
+      "graphify/pascal_class_resolution.py"
+    ],
     "src/pascal_resolution.rs": [
       "graphify/pascal_resolution.py"
+    ],
+    "src/pascal_singleton_resolution.rs": [
+      "graphify/pascal_singleton_resolution.py"
     ],
     "src/path_syntax.rs": [
       "graphify/extractors/base.py"
@@ -639,6 +655,9 @@
     ],
     "src/symbol_resolution.rs": [
       "graphify/symbol_resolution.py"
+    ],
+    "src/terse.rs": [
+      "graphify/terse.py"
     ],
     "src/transcribe.rs": [
       "graphify/transcribe.py"

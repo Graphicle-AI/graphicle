@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.103 (16218bfc), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.128 (b2d70c5c), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/engine.py
 //! Binding and receiver scopes from graphify/extractors/engine.py.
 use super::{base::read_text, engine_types::*, models::LanguageConfig};

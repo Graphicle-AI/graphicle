@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.103 (16218bfc), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.128 (b2d70c5c), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/detect.py
 //! Anchored ignore rules, tracked-file exemptions and reusable path predicates.
 use crate::{Result, detect_types, fsutil, io_compat, path_syntax, paths, process};

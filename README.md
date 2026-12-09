@@ -107,7 +107,7 @@ In a pre-release comparison with seven memory systems (development sets; one ope
 
 ## Coming from Graphify?
 
-The code-graph engine is a Rust port of Graphify that follows its releases (currently Graphify 0.9.103) and keeps its MCP tool names. `graphicle setup` offers to switch a repository, backs up each file it changes and never deletes `graphify-out/`. [Moving from Graphify](docs/migrate-from-graphify.md).
+The code-graph engine is a Rust port of Graphify that follows its releases (currently Graphify 0.9.128) and keeps its MCP tool names. `graphicle setup` offers to switch a repository, backs up each file it changes and never deletes `graphify-out/`. [Moving from Graphify](docs/migrate-from-graphify.md).
 
 ## FAQ
 

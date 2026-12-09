@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.103 (16218bfc), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.128 (b2d70c5c), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/commonlisp.py
 //! Complete Common Lisp form, package, type and call extraction from the pinned source.
 use super::base::{file_stem, make_id, read_text};

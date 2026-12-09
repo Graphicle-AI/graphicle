@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.103 (16218bfc), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.128 (b2d70c5c), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/querylog.py
 //! Port of graphify/querylog.py: opt-in, append-only, fail-silent logging.
 use crate::{Result, decimal_data, fsutil, regex_compat};

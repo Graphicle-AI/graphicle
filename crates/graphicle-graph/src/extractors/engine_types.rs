@@ -1,5 +1,5 @@
-// Adapted from Graphify 0.9.103 (16218bfc), Apache-2.0; see NOTICE.md.
-// Upstream: graphify/extractors/engine.py
+// Adapted from Graphify 0.9.128 (b2d70c5c), Apache-2.0; see NOTICE.md.
+// Upstream: graphify/extractors/engine.py, graphify/extractors/python_scope.py
 //! Type, annotation and receiver helpers from the pinned generic engine.
 use super::base::{make_id, read_text};
 use serde_json::{Value, json};

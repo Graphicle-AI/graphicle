@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.112 (20b6351c), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.128 (b2d70c5c), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/pascal_singleton_resolution.py
 //! Pascal and Delphi calls through a global object (`DM.Open`, where `DM`
 //! is a unit-level `var` holding a data module or form), resolved once the

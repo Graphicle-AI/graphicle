@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.103 (16218bfc), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.128 (b2d70c5c), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/elixir.py
 //! Complete translation of Graphify's Elixir tree-sitter extractor.
 use super::base::{file_stem, is_language_builtin, make_id, read_text};
