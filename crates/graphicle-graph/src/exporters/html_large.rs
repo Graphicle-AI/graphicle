@@ -243,7 +243,8 @@ pub fn build_large_assets(
     for (i, node) in graph.nodes.iter().enumerate() {
         let mut label = label_text(node.attributes.get("label").unwrap_or(&node.id));
         if label.is_empty() {
-            label = string(&node.id);
+            // The id, sanitized as a label is (upstream writes it raw).
+            label = label_text(&node.id);
         }
         label_blob.extend_from_slice(label.as_bytes());
         label_offsets.push(u32_of(label_blob.len(), "Label text size")?);
@@ -266,11 +267,19 @@ pub fn build_large_assets(
     let mut edge_confidence = vec![];
     for (u, v, edge) in graph.iter_edges() {
         let d = &edge.attributes;
-        // A marker that names no node of the graph leaves the edge's own end.
-        let end =
-            |key: &str, own: usize| d.get(key).and_then(|m| graph.node_index(m)).unwrap_or(own);
-        edge_src.push(u32_of(end("_src", u), "Node index")?);
-        edge_tgt.push(u32_of(end("_tgt", v), "Node index")?);
+        // The true direction from the `_src` / `_tgt` markers. A marker that
+        // names no node of the graph is read from the other one: the edge
+        // keeps both its ends (upstream falls back on each end alone, which
+        // can turn the edge into a loop on one of them).
+        let marker = |key: &str| d.get(key).and_then(|m| graph.node_index(m));
+        let (src, tgt) = match (marker("_src"), marker("_tgt")) {
+            (Some(s), Some(t)) => (s, t),
+            (Some(s), None) if s == v && u != v => (v, u),
+            (None, Some(t)) if t == u && u != v => (v, u),
+            _ => (u, v),
+        };
+        edge_src.push(u32_of(src, "Node index")?);
+        edge_tgt.push(u32_of(tgt, "Node index")?);
         let relation = relations.id(optional_text(d.get("relation")));
         edge_relation.push(u16_of(relation, "Relation count")?);
         let confidence = d

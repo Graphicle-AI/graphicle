@@ -56,17 +56,28 @@
   if (n !== meta.node_count || m !== meta.edge_count) throw new Error('payload count mismatch');
 
   const S = meta.sections;
-  const pos = new Float32Array(buffer, S.positions, n * 2);
-  const community = new Uint32Array(buffer, S.community, n);
-  const degree = new Uint32Array(buffer, S.degree, n);
-  const sourceIds = new Uint32Array(buffer, S.source, n);
-  const fileTypeIds = new Uint16Array(buffer, S.file_type, n);
+  // The payload is little-endian. Typed arrays read in the host's byte
+  // order, so on a big-endian host each section is copied through a
+  // DataView instead.
+  const littleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+  const section = (Type, offset, count, getter) => {
+    if (littleEndian) return new Type(buffer, offset, count);
+    const out = new Type(count);
+    const step = Type.BYTES_PER_ELEMENT;
+    for (let k = 0; k < count; k++) out[k] = head[getter](offset + k * step, true);
+    return out;
+  };
+  const pos = section(Float32Array, S.positions, n * 2, 'getFloat32');
+  const community = section(Uint32Array, S.community, n, 'getUint32');
+  const degree = section(Uint32Array, S.degree, n, 'getUint32');
+  const sourceIds = section(Uint32Array, S.source, n, 'getUint32');
+  const fileTypeIds = section(Uint16Array, S.file_type, n, 'getUint16');
   const learning = new Uint8Array(buffer, S.learning, n);
-  const labelOffsets = new Uint32Array(buffer, S.label_offsets, n + 1);
+  const labelOffsets = section(Uint32Array, S.label_offsets, n + 1, 'getUint32');
   const labelBytes = new Uint8Array(buffer, S.label_blob, meta.label_blob_len);
-  const edgeSrc = new Uint32Array(buffer, S.edge_src, m);
-  const edgeTgt = new Uint32Array(buffer, S.edge_tgt, m);
-  const edgeRelation = new Uint16Array(buffer, S.edge_relation, m);
+  const edgeSrc = section(Uint32Array, S.edge_src, m, 'getUint32');
+  const edgeTgt = section(Uint32Array, S.edge_tgt, m, 'getUint32');
+  const edgeRelation = section(Uint16Array, S.edge_relation, m, 'getUint16');
   const edgeConfidence = new Uint8Array(buffer, S.edge_confidence, m);
 
   const decoder = new TextDecoder();
@@ -440,7 +451,9 @@
 
   function drawHyperedges() {
     if (!meta.hyperedges || !meta.hyperedges.length || camera.scale < 0.4) return;
-    const limit = Math.min(meta.hyperedges.length, 100);
+    // Every hyperedge the page carries is drawn: the export already caps
+    // them (and says so in the stats line when it leaves them out).
+    const limit = meta.hyperedges.length;
     for (let h = 0; h < limit; h++) {
       const he = meta.hyperedges[h];
       const points = [];
@@ -449,19 +462,27 @@
         points.push({ x: pos[i * 2], y: pos[i * 2 + 1] });
       }
       if (points.length < 2) continue;
+      // Two visible members are joined by a band; three or more get a hull.
       const hull = convexHull(points);
-      if (hull.length < 3) continue;
       const cx = points.reduce((s, p) => s + p.x, 0) / points.length;
       const cy = points.reduce((s, p) => s + p.y, 0) / points.length;
       ctx.beginPath();
       ctx.moveTo(screenX(hull[0].x), screenY(hull[0].y));
       for (let i = 1; i < hull.length; i++) ctx.lineTo(screenX(hull[i].x), screenY(hull[i].y));
-      ctx.closePath();
-      ctx.fillStyle = 'rgba(99, 102, 241, 0.10)';
-      ctx.strokeStyle = 'rgba(99, 102, 241, 0.45)';
-      ctx.lineWidth = 1.5;
-      ctx.fill();
-      ctx.stroke();
+      if (hull.length >= 3) {
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(99, 102, 241, 0.10)';
+        ctx.strokeStyle = 'rgba(99, 102, 241, 0.45)';
+        ctx.lineWidth = 1.5;
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.strokeStyle = 'rgba(99, 102, 241, 0.30)';
+        ctx.lineWidth = 6;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+        ctx.lineCap = 'butt';
+      }
       if (he.label) {
         ctx.fillStyle = '#6366f1';
         ctx.font = 'bold 11px sans-serif';

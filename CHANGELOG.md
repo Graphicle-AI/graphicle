@@ -27,12 +27,14 @@ extraction output changed (AST cache schema 14).
   blocks, assets, locale keys, settings, metafields, custom elements and
   CSS classes are linked, so `affected` lists what uses a snippet or
   section. A target outside the theme folder, through a link included,
-  gets no edge.
+  gets no edge, and no file outside the theme folder is read; a folder
+  above the repository is never taken for the theme folder.
 - A Canvas page for large graphs, from Graphify: when the node limit is
   raised (`export html --node-limit` or `GRAPHICLE_VIZ_NODE_LIMIT`) and a
   graph has more than 5,000 nodes, `graph.html` is drawn on a canvas with a
   layout computed ahead of time, instead of the browser-side simulation. The
-  page loads nothing from the network.
+  page loads nothing from the network. Every hyperedge it carries is drawn,
+  one with two members as a band.
 - `graph.html` has a Hulls checkbox, from Graphify. Hulls start hidden
   from 500 hyperedges on; `--no-hulls` on `export html`, `cluster-only`
   and `label`, or `viz_hulls` in `.graphiclerc`, starts them hidden.
