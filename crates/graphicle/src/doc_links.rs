@@ -349,6 +349,11 @@ fn push_code(out: &mut Vec<Mention>, text: &str, a: usize, b: usize, mark: &'sta
     let Some((path, names)) = graphicle::extractors::markdown::code_span_mention(span) else {
         return;
     };
+    // A span naming only a source file (`a.py`) is a file citation for the
+    // engine (Graphify 0.9.105, #4804), not a code symbol: no mention.
+    if names.is_empty() {
+        return;
+    }
     let lead = span.len() - span.trim_start_matches(stripped).len();
     let length = strip(span).len();
     if length == 0 || length > MAX_MENTION_BYTES {
@@ -505,6 +510,9 @@ fn rst_line(out: &mut Vec<Mention>, base: usize, text: &str, module: &dyn Fn(&[S
         else {
             continue;
         };
+        if names.is_empty() {
+            continue;
+        }
         if path.is_none() && !literal.as_str().trim().ends_with("()") && module(&names) {
             continue;
         }
