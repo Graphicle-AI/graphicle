@@ -1249,3 +1249,10 @@ async fn zz_diag_sqlite_wal_ask_real_order() {
     }
     panic!("diagnostics only");
 }
+
+/// TEMPORARY (remove): the two failing tests under a name port-check runs.
+#[test]
+fn zz_diag_sqlite_wal_real_tests() {
+    ask_answers_with_numbered_sources_and_explains_model_errors();
+    crate::doc_links::markdown_mentions_link_where_the_engine_resolves_them();
+}
