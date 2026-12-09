@@ -166,8 +166,9 @@ fn tokens(view: &str) -> Vec<(usize, &str)> {
         }
         let candidate = match c {
             '.' | '#' => previous != Some('\\'),
-            c if c.is_ascii_alphabetic() => !previous
-                .is_some_and(|p| is_word(p) || matches!(p, '.' | '#' | '\\' | '-')),
+            c if c.is_ascii_alphabetic() => {
+                !previous.is_some_and(|p| is_word(p) || matches!(p, '.' | '#' | '\\' | '-'))
+            }
             _ => false,
         };
         if !candidate {

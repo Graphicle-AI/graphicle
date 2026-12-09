@@ -61,7 +61,10 @@ fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static)
 #[test]
 fn a_theme_root_above_the_repository_is_not_used() {
     let (_d, base) = tmp();
-    write(&base.join("layout/theme.liquid"), "{{ content_for_layout }}\n");
+    write(
+        &base.join("layout/theme.liquid"),
+        "{{ content_for_layout }}\n",
+    );
     write(&base.join("snippets/card.liquid"), "<div>card</div>\n");
     let repo = base.join("repo");
     for dir in [".git/objects", ".git/refs"] {
@@ -80,7 +83,10 @@ fn a_theme_root_above_the_repository_is_not_used() {
         },
     )
     .unwrap();
-    let outside = base.join("snippets/card.liquid").to_string_lossy().into_owned();
+    let outside = base
+        .join("snippets/card.liquid")
+        .to_string_lossy()
+        .into_owned();
     for edge in arr(&out["edges"]) {
         assert_ne!(edge["target_file"], outside, "{edge}");
         assert_ne!(edge["relation"], "imports", "{edge}");
@@ -98,7 +104,10 @@ fn theme_files_linked_out_of_the_root_are_not_read() {
         &base.join("outside/settings_schema.json"),
         r#"[{"name": "x", "settings": [{"type": "text", "id": "secret_setting"}]}]"#,
     );
-    write(&base.join("outside/en.default.json"), r#"{"a": {"b": "x"}}"#);
+    write(
+        &base.join("outside/en.default.json"),
+        r#"{"a": {"b": "x"}}"#,
+    );
     let root = theme(
         &base,
         &[(
@@ -208,13 +217,19 @@ fn adversarial_theme_files_take_linear_time() {
         &base,
         &[
             ("sections/schemas.liquid", many("{% schema %}", 80_000)),
-            ("sections/raw.liquid", many("{% raw %}<a class=\"x\">", 50_000)),
+            (
+                "sections/raw.liquid",
+                many("{% raw %}<a class=\"x\">", 50_000),
+            ),
             ("sections/doc.liquid", many("{% doc %}x", 80_000)),
             (
                 "sections/scripts.liquid",
                 many("{% javascript %}customElements ", 50_000),
             ),
-            ("sections/styles.liquid", many("{% stylesheet %}.a{}", 50_000)),
+            (
+                "sections/styles.liquid",
+                many("{% stylesheet %}.a{}", 50_000),
+            ),
             (
                 "sections/page.liquid",
                 "<my-el class=\"a\"></my-el>\n{{ settings.s1 }}\n".into(),

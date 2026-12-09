@@ -43,7 +43,16 @@ fn page(dir: &std::path::Path, hyperedges: Value) -> String {
         node_limit: Some((N + 3) as i64),
         ..Default::default()
     };
-    assert!(to_html(&g, &communities, &out, &options, &mut Diagnostics::default()).unwrap());
+    assert!(
+        to_html(
+            &g,
+            &communities,
+            &out,
+            &options,
+            &mut Diagnostics::default()
+        )
+        .unwrap()
+    );
     std::fs::read_to_string(out).unwrap()
 }
 
@@ -117,7 +126,10 @@ fn every_exported_hyperedge_is_drawn_and_two_members_make_a_band() {
     let start = html.find("function drawHyperedges(").unwrap();
     let end = html[start + 1..].find("\n  function ").unwrap() + start + 1;
     let draw = &html[start..end];
-    assert!(draw.contains("const limit = meta.hyperedges.length;"), "{draw}");
+    assert!(
+        draw.contains("const limit = meta.hyperedges.length;"),
+        "{draw}"
+    );
     assert!(!draw.contains("hull.length < 3) continue"), "{draw}");
     assert!(draw.contains("hull.length >= 3"), "{draw}");
 }
@@ -126,7 +138,9 @@ fn every_exported_hyperedge_is_drawn_and_two_members_make_a_band() {
 fn the_payload_is_read_little_endian_on_any_host() {
     let dir = tempfile::tempdir().unwrap();
     let html = page(dir.path(), json!([]));
-    assert!(html.contains("const littleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;"));
+    assert!(
+        html.contains("const littleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;")
+    );
     for (name, getter) in [
         ("pos", "getFloat32"),
         ("labelOffsets", "getUint32"),

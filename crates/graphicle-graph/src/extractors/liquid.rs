@@ -413,7 +413,10 @@ pub fn settings_schema(root: &Path) -> Option<Arc<SettingIds>> {
         let mut listed = HashSet::new();
         for m in ID_PROP.captures_iter(&text) {
             if found.contains(&m[1]) && listed.insert(m[1].to_string()) {
-                ids.push((m[1].to_string(), lines.before(m.get(0).unwrap().start()) + 1));
+                ids.push((
+                    m[1].to_string(),
+                    lines.before(m.get(0).unwrap().start()) + 1,
+                ));
             }
         }
         for sid in found {
@@ -1866,7 +1869,10 @@ impl<'b> SchemaText<'b> {
         let mut types: HashMap<&'b str, Vec<usize>> = HashMap::new();
         for (at, _) in body.match_indices("\"type\"") {
             if let Some(m) = TYPE_PROP.captures(&body[at..]) {
-                types.entry(m.get(1).unwrap().as_str()).or_default().push(at);
+                types
+                    .entry(m.get(1).unwrap().as_str())
+                    .or_default()
+                    .push(at);
             }
         }
         Self {

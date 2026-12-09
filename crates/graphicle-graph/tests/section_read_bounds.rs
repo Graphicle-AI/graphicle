@@ -32,7 +32,11 @@ fn a_file_past_the_read_limit_is_refused() {
     text.push_str(&"x".repeat(MAX_READ_BYTES as usize - text.len()));
     fs::write(root.join("edge.md"), &text).unwrap();
     let section = read_section(&heading("edge.md"), &root, 8000).unwrap();
-    assert!(section.text.starts_with("# Notes\nkept"), "{}", section.text);
+    assert!(
+        section.text.starts_with("# Notes\nkept"),
+        "{}",
+        section.text
+    );
 }
 
 /// A named pipe in a Markdown file's place is refused at once, not waited

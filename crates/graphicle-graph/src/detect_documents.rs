@@ -256,7 +256,9 @@ pub fn docx_to_markdown(path: &Path, limits: DocumentLimits) -> String {
             }
         }
         let text = xml_member(&mut archive, "word/document.xml")?;
-        let doc = crate::extractors::base::xml_within_depth(roxmltree::Document::parse(&text).map_err(crate::Error::from)?)?;
+        let doc = crate::extractors::base::xml_within_depth(
+            roxmltree::Document::parse(&text).map_err(crate::Error::from)?,
+        )?;
         let body = doc
             .descendants()
             .find(|n| named(*n, "body"))
@@ -353,8 +355,12 @@ fn sheet_dimensions(path: &Path) -> HashMap<String, u32> {
             .map_err(crate::Error::from)?;
         let wb = xml_member(&mut archive, "xl/workbook.xml")?;
         let rel = xml_member(&mut archive, "xl/_rels/workbook.xml.rels")?;
-        let wb = crate::extractors::base::xml_within_depth(roxmltree::Document::parse(&wb).map_err(crate::Error::from)?)?;
-        let rel = crate::extractors::base::xml_within_depth(roxmltree::Document::parse(&rel).map_err(crate::Error::from)?)?;
+        let wb = crate::extractors::base::xml_within_depth(
+            roxmltree::Document::parse(&wb).map_err(crate::Error::from)?,
+        )?;
+        let rel = crate::extractors::base::xml_within_depth(
+            roxmltree::Document::parse(&rel).map_err(crate::Error::from)?,
+        )?;
         let targets: HashMap<_, _> = rel
             .descendants()
             .filter(|n| named(*n, "Relationship"))
@@ -537,7 +543,9 @@ fn table_header_ranges(path: &Path) -> HashMap<String, (u32, u32, u32)> {
         let mut ranges = HashMap::new();
         for name in names {
             let xml = xml_member(&mut zip, &name)?;
-            let doc = crate::extractors::base::xml_within_depth(roxmltree::Document::parse(&xml).map_err(crate::Error::from)?)?;
+            let doc = crate::extractors::base::xml_within_depth(
+                roxmltree::Document::parse(&xml).map_err(crate::Error::from)?,
+            )?;
             let table = doc.root_element();
             if let (Some(name), Some(reference)) = (attr(table, "name"), attr(table, "ref")) {
                 let (start, end) = reference.split_once(':').unwrap_or((reference, reference));

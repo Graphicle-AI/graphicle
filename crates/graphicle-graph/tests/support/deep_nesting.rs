@@ -127,7 +127,14 @@ pub const COMPOUND: &[Spec] = &[
         "}\n",
         "}\n",
     ),
-    ("lambdas.py", "def deep():\n    return ", "lambda: ", "1", "", "\n"),
+    (
+        "lambdas.py",
+        "def deep():\n    return ",
+        "lambda: ",
+        "1",
+        "",
+        "\n",
+    ),
     (
         "cases.js",
         "function deep(x) {\n",

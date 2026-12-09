@@ -446,13 +446,12 @@ fn yaml_and_xml_just_under_the_limit_are_read() {
         let path = root.join(name);
         std::fs::write(&path, text).unwrap();
         let (p, r) = (path.clone(), root.clone());
-        let result =
-            graphicle::par::spawn_parse_thread("reader-test", move || {
-                graphicle::extract::extract_file(&p, Some(&r))
-            })
-            .unwrap()
-            .join()
-            .unwrap();
+        let result = graphicle::par::spawn_parse_thread("reader-test", move || {
+            graphicle::extract::extract_file(&p, Some(&r))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
         assert_ne!(result["error"], TOO_DEEP_ERROR, "{name}: {result}");
         if name == "deep.yaml" {
             assert_eq!(
@@ -505,7 +504,10 @@ fn the_precise_javascript_pass_keeps_the_limit() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let mut paths = vec![];
-    for spec in FAMILIES.iter().filter(|s| s.0.ends_with(".js") || s.0.ends_with(".ts")) {
+    for spec in FAMILIES
+        .iter()
+        .filter(|s| s.0.ends_with(".js") || s.0.ends_with(".ts"))
+    {
         let path = root.join(spec.0);
         std::fs::write(&path, nested(spec, MAX_TREE_DEPTH - 10)).unwrap();
         paths.push(path);
@@ -519,8 +521,11 @@ fn the_precise_javascript_pass_keeps_the_limit() {
     let past = root.join("past.js");
     std::fs::write(&past, nested(&FAMILIES[1], MAX_TREE_DEPTH + 50)).unwrap();
     let ok = root.join("ok.js");
-    std::fs::write(&ok, "function fine() { return 1; }\nfunction main() { return fine(); }\n")
-        .unwrap();
+    std::fs::write(
+        &ok,
+        "function fine() { return 1; }\nfunction main() { return fine(); }\n",
+    )
+    .unwrap();
     paths.push(past.clone());
     paths.push(ok);
     let (r, p) = (root.clone(), paths.clone());
@@ -543,5 +548,9 @@ fn the_precise_javascript_pass_keeps_the_limit() {
         .join()
         .unwrap();
     let failed = strings(&out["failed_sources"]);
-    assert_eq!(failed, vec![past.to_string_lossy().into_owned()], "{failed:?}");
+    assert_eq!(
+        failed,
+        vec![past.to_string_lossy().into_owned()],
+        "{failed:?}"
+    );
 }
