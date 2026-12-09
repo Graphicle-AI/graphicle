@@ -2,7 +2,7 @@
 
 Pinned source: Graphify 0.9.95, `92741d162b2094ffc2fed58cfbd8ee823e9da62c`.
 
-Ledger pinned to Graphify 0.9.128 (`b2d70c5c`): the [file ledger](FILES.json) lists every file of the 0.9.128 archive with its SHA-256, and its 112 application modules stay pending until the comparison checks run against that release. The engine follows Graphify 0.9.104 to 0.9.128 in full; the terse lookup commands (`dcea6295`, `33a7db70`, `89ef1222`) are ported with an in-process `callers` scan instead of `rg`. [ADAPTED.json](ADAPTED.json) and the adapted-file headers name 0.9.128, including the files this port added for modules that are new after 0.9.103. The engine's reported version (`UPSTREAM_VERSION`, `graph.info`) still names 0.9.103 and its 97 application modules.
+Ledger pinned to Graphify 0.9.128 (`b2d70c5c`): the [file ledger](FILES.json) lists every file of the 0.9.128 archive with its SHA-256, and its 112 application modules stay pending until the comparison checks run against that release. The engine follows Graphify 0.9.104 to 0.9.128 in full; the terse lookup commands (`dcea6295`, `33a7db70`, `89ef1222`) are ported with an in-process `callers` scan instead of `rg`. [ADAPTED.json](ADAPTED.json) and the adapted-file headers name 0.9.128, including the files this port added for modules that are new after 0.9.103. The engine's reported version (`UPSTREAM_VERSION`, `graph.info`) names 0.9.128 and its 112 application modules.
 
 **96/96 application files currently verified** (89,145/89,145 source lines). The pinned application port is complete.
 

@@ -210,8 +210,8 @@ pub use wiki::to_wiki;
 /// This package's version: `--version`, the MCP server version and the
 /// stamp beside installed skills.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const UPSTREAM_COMMIT: &str = "16218bfc80d4ca2799734d045039f7ed1a5fa9fb";
-pub const UPSTREAM_VERSION: &str = "0.9.103";
+pub const UPSTREAM_COMMIT: &str = "b2d70c5cfb1c125f26d323da933844a23802487d";
+pub const UPSTREAM_VERSION: &str = "0.9.128";
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub fn dispatch(request: &Value) -> Result<Value> {
@@ -799,7 +799,7 @@ fn dispatch_inner(request: &Value) -> Result<Value> {
                 "upstream_commit": UPSTREAM_COMMIT,
                 "upstream_version": UPSTREAM_VERSION,
                 "complete_port": true,
-                "application_modules": 97
+                "application_modules": 112
             }
         })),
         Some("ids") => {
