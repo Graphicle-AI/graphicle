@@ -92,6 +92,18 @@ pub fn hyperedge_script_with(json: &str, show_hulls: bool) -> String {
 }
 const SCRIPT_TEMPLATE: &str = include_str!("../assets/export_html/script.html.template");
 const SCRIPT_KEYS: [&str; 3] = ["{{NODES}}", "{{EDGES}}", "{{LEGEND}}"];
+/// `_LEGEND_ORDER_JS` (Graphify 0.9.124, ccb36413): the community sidebar
+/// order function both pages carry, taken from the vis-network script so
+/// it is written once.
+pub(super) fn legend_order_js() -> &'static str {
+    let start = SCRIPT_TEMPLATE
+        .find("function enableLegendReordering(")
+        .unwrap_or(0);
+    let end = SCRIPT_TEMPLATE[start..]
+        .find("const RAW_NODES")
+        .map_or(SCRIPT_TEMPLATE.len(), |at| start + at);
+    &SCRIPT_TEMPLATE[start..end]
+}
 const DOCUMENT_TEMPLATE: &str = include_str!("../assets/export_html/document.html.template");
 const DOCUMENT_KEYS: [&str; 6] = [
     "{{TITLE}}",
@@ -115,7 +127,7 @@ pub fn html_script(nodes: &str, edges: &str, legend: &str) -> String {
 /// [`render`] written to `out`: `write(out, i)` writes the value of
 /// `keys[i]` wherever [`render`] would substitute it, so a value is never
 /// held as a string of its own.
-fn render_to<W: std::io::Write>(
+pub(super) fn render_to<W: std::io::Write>(
     out: &mut W,
     template: &str,
     keys: &[&str],
@@ -143,8 +155,9 @@ fn write_js_safe<W: std::io::Write>(out: &mut W, value: &Value) -> std::io::Resu
     crate::python_json::write(&mut ScriptSafe(out), value, None, true)
 }
 /// A writer that escapes every `<` as `\u003c` ([`js_safe`]): the JSON it
-/// receives is ASCII (`ensure_ascii`), so escaping bytes escapes characters.
-struct ScriptSafe<W>(W);
+/// receives is ASCII (`ensure_ascii`) or UTF-8, where a `<` byte is always
+/// the `<` character, so escaping bytes escapes characters.
+pub(super) struct ScriptSafe<W>(pub(super) W);
 impl<W: std::io::Write> std::io::Write for ScriptSafe<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let mut rest = buf;
@@ -231,6 +244,14 @@ pub fn too_large(nodes: usize, limit: i64) -> String {
     format!(
         "Graph has {nodes} nodes - too large for HTML viz (limit: {limit}). Use --no-viz, raise GRAPHICLE_VIZ_NODE_LIMIT, or reduce input size."
     )
+}
+/// `_load_learning_overlay` (Graphify 0.9.121, f6d6924d): the explicit
+/// overlay, else the learning sidecar beside the output, else `{}`.
+fn learning_overlay(options: &HtmlOptions, output: &Path) -> Value {
+    options
+        .learning_overlay
+        .clone()
+        .unwrap_or_else(|| reflect::load_learning_overlay(output).unwrap_or_else(|_| json!({})))
 }
 pub fn to_html(
     graph: &Graph,
@@ -353,6 +374,22 @@ pub fn to_html(
             .push("Tip: run with --obsidian for full node-level detail.".into());
         return Ok(true);
     }
+    // Above the vis-network comfort threshold, but within the limit the
+    // caller allowed (an explicit node limit, or a larger
+    // GRAPHICLE_VIZ_NODE_LIMIT), the Canvas renderer draws the graph instead
+    // of a browser-side force simulation (Graphify 0.9.121, 03340395,
+    // f6d6924d). It reads the learning sidecar as this page does.
+    if graph.nodes.len() as i64 > MAX_NODES_FOR_VIZ {
+        let overlay = learning_overlay(options, output);
+        return super::html_large::to_large_html(
+            graph,
+            communities,
+            output,
+            options,
+            &overlay,
+            None,
+        );
+    }
     let degree = (0..graph.nodes.len())
         .map(|i| analyze::degree(graph, i))
         .collect::<Vec<_>>();
@@ -366,10 +403,7 @@ pub fn to_html(
     if max_mc == 0.0 {
         max_mc = 1.0
     }
-    let overlay = options
-        .learning_overlay
-        .clone()
-        .unwrap_or_else(|| reflect::load_learning_overlay(output).unwrap_or_else(|_| json!({})));
+    let overlay = learning_overlay(options, output);
     let mut vis_nodes = vec![];
     for (i, n) in graph.nodes.iter().enumerate() {
         let cid = assign[i].unwrap_or(0);

@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en" data-graphicle-renderer="canvas-large">
+<head>
+<meta charset="UTF-8">
+<title>Graphicle - {{TITLE}}</title>
+{{STYLES}}
+<style>
+  #graph { position: relative; overflow: hidden; background: var(--bg); }
+  #graph-canvas, #overlay-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #overlay-canvas { pointer-events: none; }
+  #graph canvas { touch-action: none; cursor: grab; }
+  #graph canvas:active { cursor: grabbing; }
+  #graph-toolbar { position: absolute; top: 12px; left: 12px; z-index: 6; display: flex; gap: 6px; }
+  #graph-toolbar button {
+    background: var(--panel); color: var(--text-2); border: 1px solid var(--input-border);
+    border-radius: 5px; padding: 5px 9px; font-size: 12px; cursor: pointer;
+  }
+  #graph-toolbar button:hover { color: var(--text); }
+  #graph-toolbar button[aria-pressed="true"] { background: #4E79A7; border-color: #4E79A7; color: #fff; }
+  #loading {
+    position: absolute; inset: 0; z-index: 9; display: flex; align-items: center; justify-content: center;
+    background: var(--bg); color: var(--text-2); font-size: 13px; letter-spacing: 0.03em;
+  }
+  #loading.hidden { display: none; }
+  #render-note { color: var(--muted); font-size: 10px; }
+</style>
+<script id="graphicle-theme-init">
+(function () {
+  var pref = null;
+  try { pref = localStorage.getItem('graphicle-theme'); } catch (e) {}
+  var t = pref === 'light' ? 'light'
+    : pref === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light'
+    : 'dark';
+  document.documentElement.setAttribute('data-theme', t);
+})();
+</script>
+</head>
+<body>
+<div id="graph">
+  <canvas id="graph-canvas" aria-label="Graph canvas"></canvas>
+  <canvas id="overlay-canvas" aria-hidden="true"></canvas>
+  <div id="graph-toolbar">
+    <button type="button" id="fit-btn">Fit</button>
+    <button type="button" id="edges-btn" aria-pressed="true">Edges</button>
+    <button type="button" id="labels-btn" aria-pressed="true">Labels</button>
+  </div>
+  <div id="loading">Decoding {{NODE_COUNT}} nodes / {{EDGE_COUNT}} edges&hellip;</div>
+</div>
+<div id="sidebar">
+  <div id="theme-wrap" role="group" aria-label="Theme">
+    <button type="button" data-theme-choice="light">Light</button>
+    <button type="button" data-theme-choice="dark">Dark</button>
+    <button type="button" data-theme-choice="system">System</button>
+  </div>
+  <div id="search-wrap">
+    <input id="search" type="text" placeholder="Search nodes..." autocomplete="off">
+    <div id="search-results"></div>
+  </div>
+  <div id="info-panel">
+    <h3>Node Info</h3>
+    <div id="info-content"><span class="empty">Click a node to inspect it</span></div>
+  </div>
+  <div id="legend-wrap">
+    <h3>Communities</h3>
+    <div id="legend-controls">
+      <label><input type="checkbox" id="select-all-cb" checked>Select All</label>
+    </div>
+    <div id="legend"></div>
+  </div>
+  <div id="stats">{{STATS}}</div>
+</div>
+<script id="graphicle-meta" type="application/json">{{META}}</script>
+<script id="graphicle-payload" type="application/octet-stream">{{PAYLOAD}}</script>
+<script>{{LEGEND_ORDER_JS}}
+{{LARGE_SCRIPT}}</script>
+</body>
+</html>
