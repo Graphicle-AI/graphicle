@@ -200,16 +200,6 @@ fn cites(packet: &Value, id: &str) -> bool {
 /// ambiguous or unresolved, never linked.
 #[test]
 fn markdown_mentions_link_where_the_engine_resolves_them() {
-    zz_diag_sqlite_wal_doc_links_body();
-}
-
-/// TEMPORARY split (remove).
-#[test]
-fn zz_diag_sqlite_wal_doc_links() {
-    zz_diag_sqlite_wal_doc_links_body();
-}
-
-fn zz_diag_sqlite_wal_doc_links_body() {
     let f = Fixture::new();
     let repo = f.project("guide");
     f.sync(
