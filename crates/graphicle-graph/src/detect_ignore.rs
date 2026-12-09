@@ -16,12 +16,20 @@ pub type MatchCache = HashMap<PathBuf, bool>;
 pub struct EncodingWarnings {
     pub warned: HashSet<String>,
     pub messages: Vec<String>,
+    /// The largest ignore file [`Self::read`] reads, in bytes; a larger one
+    /// (or one that keeps growing past it, such as a device) is an error.
+    /// `None`: no limit (the scan's own reads).
+    pub max_bytes: Option<u64>,
 }
 impl EncodingWarnings {
     pub fn read(&mut self, path: &Path) -> Result<String> {
         // A link on the way to another machine is refused, not followed
         // (GHSA-g6c9-j4vm-mwq4).
-        let raw = fsutil::read_local(path).map_err(|e| io_compat::read_error(&e, path))?;
+        let raw = match self.max_bytes {
+            None => fsutil::read_local(path),
+            Some(max) => read_local_capped(path, max),
+        }
+        .map_err(|e| io_compat::read_error(&e, path))?;
         self.decode(path, raw)
     }
     /// [`Self::read`] for a file the user chose rather than one a repository
@@ -81,6 +89,21 @@ impl EncodingWarnings {
         }
         Ok(text)
     }
+}
+/// [`fsutil::read_local`], reading at most `max` bytes: a file with more is
+/// an error rather than read to its end.
+fn read_local_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = fsutil::open_local(path)?;
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("larger than {max} bytes"),
+        ));
+    }
+    Ok(bytes)
 }
 pub fn parse_gitignore_line(raw: &str) -> String {
     let line = raw

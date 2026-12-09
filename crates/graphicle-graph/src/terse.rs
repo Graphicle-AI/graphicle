@@ -150,7 +150,9 @@ pub struct TerseGraph {
     nodes: HashMap<String, Value>,
     order: Vec<String>,
     links: Vec<Value>,
-    lines: RefCell<HashMap<String, Vec<String>>>,
+    /// The lines of the file read last (`source_file`, lines): one file at a
+    /// time, so a command that prints lines from many files holds one.
+    lines: RefCell<Option<(String, Vec<String>)>>,
 }
 
 fn text(v: &Value) -> String {
@@ -177,16 +179,35 @@ fn clean(line: &str) -> String {
 
 /// The text of `path`, read with the section command's guards, or `None`
 /// when it is refused, too large, unreadable or binary.
+///
+/// The file is opened as [`crate::fsutil::open_local`] opens it (a link to
+/// another machine refused, no link followed at the last part, a named pipe
+/// not waited on) and must be a regular file; at most [`MAX_READ_BYTES`] + 1
+/// bytes are read, so a file that grew past the limit after it was checked,
+/// or a device, is refused rather than read to its end. Decoded as
+/// [`crate::extractors::base::read_source_text`] decodes.
 fn read_confined(path: &Path) -> Option<String> {
+    use std::io::Read;
     if !crate::inputs::is_file(path) {
         return None;
     }
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > MAX_READ_BYTES {
+    crate::inputs::content(path);
+    let file = crate::fsutil::open_local(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
-    crate::inputs::content(path);
-    let text = crate::extractors::base::read_source_text(path, false).ok()?;
+    let mut raw = Vec::new();
+    file.take(MAX_READ_BYTES + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > MAX_READ_BYTES {
+        return None;
+    }
+    let decoded = crate::extractors::base::decode_source(&raw).0;
+    let text = String::from_utf8_lossy(&decoded);
+    let text = if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text.into_owned()
+    };
     (!text.contains('\0')).then_some(text)
 }
 
@@ -221,7 +242,7 @@ impl TerseGraph {
             nodes,
             order,
             links: links.as_array().cloned().unwrap_or_default(),
-            lines: RefCell::new(HashMap::new()),
+            lines: RefCell::new(None),
         }
     }
 
@@ -269,8 +290,8 @@ impl TerseGraph {
     }
 
     /// `source_line`: the trimmed text of `source_file` at 1-based `line`,
-    /// or `""`. The file is read once, through the section command's
-    /// confinement ([`crate::sections`]).
+    /// or `""`. The file is read through the section command's confinement
+    /// ([`crate::sections`]); the last file read is kept for the next line.
     pub fn source_line(&self, source_file: &str, line: Option<u64>) -> String {
         let (Some(line), Some(root)) = (line.filter(|l| *l > 0), self.root.as_deref()) else {
             return String::new();
@@ -279,16 +300,18 @@ impl TerseGraph {
             return String::new();
         }
         let mut cache = self.lines.borrow_mut();
-        let lines = cache.entry(source_file.to_string()).or_insert_with(|| {
-            crate::sections::resolve_inside(source_file, root)
+        if cache.as_ref().is_none_or(|(file, _)| file != source_file) {
+            let lines = crate::sections::resolve_inside(source_file, root)
                 .and_then(|path| read_confined(&path))
                 .map(|text| {
                     crate::fsutil::split_lines(&text)
                         .map(str::to_string)
                         .collect()
                 })
-                .unwrap_or_default()
-        });
+                .unwrap_or_default();
+            *cache = Some((source_file.to_string(), lines));
+        }
+        let lines = cache.as_ref().map_or(&[][..], |(_, lines)| &lines[..]);
         usize::try_from(line - 1)
             .ok()
             .and_then(|i| lines.get(i))
@@ -805,7 +828,8 @@ fn probe_inside(path: &Path, root: &Path) -> bool {
 /// files; it also skips the folders the extraction scan skips, files the
 /// ignore rules exclude, sensitive files and files above
 /// [`MAX_READ_BYTES`]. Every file is probed (resolved and checked inside
-/// the root) before it is read.
+/// the root) before it is read. An ignore file above [`MAX_READ_BYTES`]
+/// fails the scan (`None`) at the root, and excludes its folder below it.
 pub fn scan_call_lines(symbol: &str, root: &Path, globs: Option<&[&str]>) -> Option<Vec<Hit>> {
     if crate::fsutil::is_unc_like(root) || !crate::inputs::is_dir(root) {
         return None;
@@ -815,9 +839,19 @@ pub fn scan_call_lines(symbol: &str, root: &Path, globs: Option<&[&str]>) -> Opt
         return None;
     }
     let pattern = regex::Regex::new(&format!(r"\b{}\s*\(", regex::escape(symbol))).ok()?;
-    let mut warnings = crate::detect_ignore::EncodingWarnings::default();
+    // Ignore files are read with the scan's size cap: a larger one (or a
+    // link to a device) fails the scan closed instead of being read whole.
+    let mut warnings = crate::detect_ignore::EncodingWarnings {
+        max_bytes: Some(MAX_READ_BYTES),
+        ..Default::default()
+    };
     let mut rules = ignore_rules(&root, &mut warnings)?;
-    let wanted = |name: &str| globs.is_none_or(|gs| gs.iter().any(|g| name.ends_with(&g[1..])));
+    let wanted = |name: &str| {
+        globs.is_none_or(|gs| {
+            gs.iter()
+                .any(|g| name.ends_with(g.strip_prefix('*').unwrap_or(g)))
+        })
+    };
     let mut hits = vec![];
     let mut dirs = vec![root.clone()];
     let mut seen_dirs = BTreeSet::new();

@@ -753,3 +753,121 @@ fn printed_source_lines_are_redacted() {
         r.out
     );
 }
+
+// Review follow-ups (9 Dec): upstream's caller tree at depth 2, the read
+// cache across files, and the scan's limits.
+
+/// Upstream's `walk` prints each row, then, when it may go one hop further,
+/// walks every unvisited caller of the row's target (not only the row's own
+/// caller): the callers of `beta` come under the first row printed, as in
+/// Graphify 0.9.128's `cmd_callers` for the same graph.
+#[test]
+fn callers_depth_two_matches_upstreams_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = dir.path().canonicalize().unwrap();
+    let src = top.join("src");
+    fs::create_dir_all(&src).unwrap();
+    let call = |s: &str, t: &str, sf: &str, loc: &str| json!({"source": s, "target": t, "relation": "calls", "source_file": sf, "source_location": loc});
+    let gp = write_graph(
+        &top,
+        &src,
+        vec![
+            node("alpha", "alpha()", "a.py", "L1", "code", true),
+            node("beta", "beta()", "b.py", "L1", "code", true),
+            node("gamma", "gamma()", "g.py", "L1", "code", true),
+            node("entry", "entry()", "e.py", "L1", "code", true),
+        ],
+        vec![
+            call("alpha", "gamma", "a.py", "L1"),
+            call("beta", "gamma", "b.py", "L2"),
+            call("entry", "beta", "e.py", "L3"),
+        ],
+    );
+    let empty = |_: &str, _: &Path, _: Option<&[&str]>| -> Option<Vec<Hit>> { Some(vec![]) };
+    let r = run_with("callers", &["gamma", "--depth", "2"], &gp, &empty);
+    assert_eq!(r.code, terse::EXIT_OK, "{}", r.err);
+    assert_eq!(
+        r.out.lines().collect::<Vec<_>>(),
+        vec![
+            "a.py:1  alpha()",
+            "  e.py:3  entry()",
+            "b.py:2  beta()",
+            "source scan agrees",
+        ]
+    );
+}
+
+/// The source lines of a path that goes from one file to another and back
+/// are each read from the right file (one file's lines are kept at a time).
+#[test]
+fn chain_lines_alternate_between_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = dir.path().canonicalize().unwrap();
+    let src = top.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("x.py"), "def a():\n    b()\n\ndef c():\n    d()\n").unwrap();
+    fs::write(src.join("y.py"), "def b():\n    c()\n").unwrap();
+    let call = |s: &str, t: &str, sf: &str, loc: &str| json!({"source": s, "target": t, "relation": "calls", "source_file": sf, "source_location": loc});
+    let gp = write_graph(
+        &top,
+        &src,
+        vec![
+            node("a", "a()", "x.py", "L1", "code", true),
+            node("b", "b()", "y.py", "L1", "code", true),
+            node("c", "c()", "x.py", "L4", "code", true),
+            node("d", "d()", "z.py", "L1", "code", true),
+        ],
+        vec![
+            call("a", "b", "x.py", "L2"),
+            call("b", "c", "y.py", "L2"),
+            call("c", "d", "x.py", "L5"),
+        ],
+    );
+    let r = run("chain", &["a", "d"], &gp);
+    assert_eq!(r.code, terse::EXIT_OK, "{}", r.err);
+    assert_eq!(
+        lines(&r.out),
+        vec![
+            "x.py:2  a() -> b()  b()",
+            "y.py:2  b() -> c()  c()",
+            "x.py:5  c() -> d()  d()",
+        ]
+    );
+}
+
+/// A file-name pattern a library caller passes may be empty or start with a
+/// character of more than one byte: the scan matches it, never panics.
+#[test]
+fn scan_takes_any_pattern_without_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("é.py"), "beta()\n").unwrap();
+    let hits = terse::scan_call_lines("beta", &root, Some(&["é.py"][..])).unwrap();
+    assert_eq!(hits, vec![("é.py".to_string(), 1, "beta()".to_string())]);
+    let hits = terse::scan_call_lines("beta", &root, Some(&[""][..])).unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+}
+
+/// An ignore file larger than the read cap is not read whole: at the root
+/// it fails the scan closed (the cross-check is reported as skipped).
+#[test]
+fn scan_fails_closed_on_an_oversized_ignore_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("a.py"), "beta()\n").unwrap();
+    let mut big = String::new();
+    while (big.len() as u64) <= terse::MAX_READ_BYTES {
+        big.push_str("# a comment line in a large ignore file\n");
+    }
+    fs::write(root.join(".gitignore"), &big).unwrap();
+    assert_eq!(
+        terse::scan_call_lines("beta", &root, terse::ext_to_glob(".py")),
+        None
+    );
+    // The same rules within the cap are read.
+    fs::write(root.join(".gitignore"), "ignored.py\n").unwrap();
+    assert_eq!(
+        terse::scan_call_lines("beta", &root, terse::ext_to_glob(".py")),
+        Some(vec![("a.py".to_string(), 1, "beta()".to_string())])
+    );
+}
