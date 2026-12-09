@@ -68,7 +68,21 @@ use std::{
 /// static-member chains and contextual names, VB.NET multi-line strings,
 /// COBOL `GO TO`, Go receiver and package-type fixes, and the Python
 /// syntax facts the import-guided pass keeps.
-pub const AST_CACHE_SCHEMA: i64 = 13;
+///
+/// 14 carries the extraction changes ported from Graphify 0.9.105 to
+/// 0.9.128 in the release after 0.1.24: C++ lookup scopes, member records,
+/// conditional initializers, twins, std stubs and qualified type refs; C#
+/// extension calls and nested type names; nested type ids and type paths in
+/// every language but Ruby; Markdown file citations; Python import-bound
+/// calls, enclosing-scope shadowing, PEP 695 parameters and `@overload`
+/// locations; TypeScript property aliases and paths, tagged templates, local
+/// callables, scoped import aliases, destructured methods, indexed-access
+/// properties and generic parameters; Bash caller variables, load order and
+/// GitHub Actions run steps; Liquid, CSS and Shopify theme JSON; stylesheet
+/// references; Swift switch modifiers; Dart and Rust generic parameters;
+/// VB.NET cross-file calls; Java constructors; and Go vendored imports and
+/// blank functions.
+pub const AST_CACHE_SCHEMA: i64 = 14;
 /// Where an AST entry lists the `target_file` stamps that named an existing
 /// file when it was written; a hit whose target is gone is a miss (#4185).
 pub const CACHED_TARGETS_KEY: &str = "_cached_target_files";
