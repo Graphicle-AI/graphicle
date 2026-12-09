@@ -241,7 +241,7 @@ pub fn extract_zig(path: &Path) -> Value {
     }) {
         return json!({"nodes":[],"edges":[],"error":error.to_string()});
     }
-    let Some(tree) = parser.parse(&source, None) else {
+    let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, &source) else {
         return json!({"nodes":[],"edges":[],"error":"Zig parse cancelled"});
     };
     let path_text = fsutil::path_string(path);

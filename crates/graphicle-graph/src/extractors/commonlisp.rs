@@ -544,7 +544,7 @@ pub fn extract_commonlisp(path: &Path) -> Value {
     }) {
         return json!({"nodes":[],"edges":[],"error":e.to_string()});
     }
-    let Some(tree) = parser.parse(&source, None) else {
+    let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, &source) else {
         return json!({"nodes":[],"edges":[],"error":"Common Lisp parse cancelled"});
     };
     let stem = make_id([file_stem(path).as_str()]);

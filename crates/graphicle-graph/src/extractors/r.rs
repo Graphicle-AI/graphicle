@@ -503,7 +503,7 @@ pub fn extract_r(path: &Path) -> Value {
     if let Err(error) = parser.set_language(&graphicle_tree_sitter_r::LANGUAGE.into()) {
         return json!({"nodes":[],"edges":[],"error":format!("R grammar failed to load: {error}")});
     }
-    let Some(tree) = parser.parse(&source, None) else {
+    let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, &source) else {
         return json!({"nodes":[],"edges":[],"error":"R grammar failed to load: parse cancelled"});
     };
     let path_text = fsutil::path_string(path);

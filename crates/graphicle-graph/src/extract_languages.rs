@@ -477,7 +477,7 @@ pub fn normalize_ts_tag_and_import_annotations(source: &[u8], tsx: bool) -> Opti
             .into(),
         )
         .ok()?;
-    let original = parser.parse(source, None)?;
+    let original = crate::extractors::base::parse_within_depth(&mut parser, source)?;
     let root = original.root_node();
     // Typed tagged templates the grammar confirms (Graphify 0.9.123,
     // 732a3aed, #5590), on every file with such an ending.
@@ -534,7 +534,7 @@ pub fn normalize_ts_tag_and_import_annotations(source: &[u8], tsx: bool) -> Opti
             }
         }
     }
-    let Some(recovered) = parser.parse(&masked, None) else {
+    let Some(recovered) = crate::extractors::base::parse_within_depth(&mut parser, &masked) else {
         return tagged;
     };
     let mut result = base.to_vec();
@@ -633,7 +633,7 @@ fn ts_type_only_import_calls(source: &[u8], tsx: bool) -> Vec<usize> {
     if parser.set_language(&language.into()).is_err() {
         return vec![];
     }
-    let Some(tree) = parser.parse(source, None) else {
+    let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, source) else {
         return vec![];
     };
     let root = tree.root_node();
@@ -662,7 +662,7 @@ pub fn normalize_ts_import_types(source: &[u8], tsx: bool) -> Option<Vec<u8>> {
             .into(),
         )
         .ok()?;
-    let original = parser.parse(source, None)?;
+    let original = crate::extractors::base::parse_within_depth(&mut parser, source)?;
     let orig = original.root_node();
     let ranges = walk(orig)
         .into_iter()
@@ -696,7 +696,7 @@ pub fn normalize_ts_import_types(source: &[u8], tsx: bool) -> Option<Vec<u8>> {
     for m in &matches {
         blank(&mut masked[m.range()]);
     }
-    let tree = parser.parse(&masked, None)?;
+    let tree = crate::extractors::base::parse_within_depth(&mut parser, &masked)?;
     let ranges = walk(tree.root_node())
         .into_iter()
         .filter(|n| {
@@ -1150,7 +1150,7 @@ pub fn php_blank_unparsed_casts(source: &[u8]) -> Option<Vec<u8>> {
     parser
         .set_language(&graphicle_tree_sitter_php::LANGUAGE_PHP.into())
         .ok()?;
-    let tree = parser.parse(source, None)?;
+    let tree = crate::extractors::base::parse_within_depth(&mut parser, source)?;
     let root = tree.root_node();
     const NON_CODE: [&str; 6] = [
         "comment",
@@ -2165,7 +2165,7 @@ pub fn normalize_swift_switch_modifier_idents(source: &[u8]) -> Option<Vec<u8>> 
     parser
         .set_language(&tree_sitter_swift::LANGUAGE.into())
         .ok()?;
-    let original = parser.parse(source, None)?;
+    let original = crate::extractors::base::parse_within_depth(&mut parser, source)?;
     if !original.root_node().has_error() {
         return None;
     }
@@ -2179,7 +2179,7 @@ pub fn normalize_swift_switch_modifier_idents(source: &[u8]) -> Option<Vec<u8>> 
         fixed.insert(end, b')');
         fixed.insert(start, b'(');
     }
-    let tree = parser.parse(&fixed, None)?;
+    let tree = crate::extractors::base::parse_within_depth(&mut parser, &fixed)?;
     (!tree.root_node().has_error()).then_some(fixed)
 }
 /// `_swift_switch_modifier_ranges`: byte ranges of modifier tokens under

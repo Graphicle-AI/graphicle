@@ -335,7 +335,7 @@ pub fn extract_ocaml(path: &Path) -> Value {
     if let Err(error) = parser.set_language(&language) {
         return json!({"nodes":[],"edges":[],"error":error.to_string()});
     }
-    let Some(tree) = parser.parse(&source, None) else {
+    let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, &source) else {
         return json!({"nodes":[],"edges":[],"error":"OCaml parse cancelled"});
     };
     let text = fsutil::path_string(path);

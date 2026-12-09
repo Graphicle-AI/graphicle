@@ -916,7 +916,7 @@ pub fn extract(path: &Path) -> Result<Value> {
     parser
         .set_language(&graphicle_tree_sitter_pascal::LANGUAGE.into())
         .map_err(crate::Error::from)?;
-    let Some(mut tree) = parser.parse(&source, None) else {
+    let Some(mut tree) = crate::extractors::base::parse_within_depth(&mut parser, &source) else {
         return Ok(extract_regex(path));
     };
     // A leading escaped apostrophe in a string, or a compiler directive
@@ -928,7 +928,7 @@ pub fn extract(path: &Path) -> Result<Value> {
         let masked = normalize_escaped_string_literals(&source);
         let masked = normalize_compiler_directives(masked.as_deref().unwrap_or(&source)).or(masked);
         if let Some(masked) = masked
-            && let Some(retry) = parser.parse(&masked, None)
+            && let Some(retry) = crate::extractors::base::parse_within_depth(&mut parser, &masked)
             && parse_health(retry.root_node()) < parse_health(tree.root_node())
         {
             tree = retry;

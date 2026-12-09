@@ -295,6 +295,7 @@ pub fn extract_file(path: &Path, root: Option<&Path>) -> Value {
     let Some(kind) = get_extractor(path) else {
         return json!({"nodes":[],"edges":[]});
     };
+    extractors::base::clear_too_deep();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match kind.as_str() {
         "mcp_config" => Ok(crate::mcp_ingest::extract_mcp_config(path)),
         "package_manifest" => crate::manifest_ingest::extract_package_manifest(path),
@@ -313,6 +314,19 @@ pub fn extract_file(path: &Path, root: Option<&Path>) -> Value {
             }
         }
     }));
+    // A tree nested deeper than the extractors walk was refused: the file is
+    // skipped whatever the extractor made of the refusal (upstream's
+    // RecursionError skip).
+    if extractors::base::take_too_deep(path).is_some() {
+        log::warn!(
+            "skipped {}: its syntax tree nests deeper than {} levels (recursion limit exceeded)",
+            path.display(),
+            extractors::base::MAX_TREE_DEPTH
+        );
+        return content_failure(
+            json!({"nodes":[],"edges":[],"error":extractors::base::TOO_DEEP_ERROR}),
+        );
+    }
     match result {
         Ok(Ok(value)) => strip_remote_paths(redact_rationale_labels(value)),
         Ok(Err(e)) => {

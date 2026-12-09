@@ -1257,7 +1257,7 @@ pub fn extract_sql(path: &Path, content: Option<&[u8]>) -> Result<Value> {
         patched = bytes;
         &patched[..]
     };
-    let Some(tree) = parser.parse(parsed, None) else {
+    let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, parsed) else {
         return Ok(json!({"nodes":[],"edges":[],"error":"SQL parse cancelled"}));
     };
     let root = tree.root_node();

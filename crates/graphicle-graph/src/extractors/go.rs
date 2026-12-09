@@ -1111,7 +1111,7 @@ pub fn extract_go(path: &Path) -> Value {
     if let Err(e) = parser.set_language(&tree_sitter_go::LANGUAGE.into()) {
         return json!({"nodes":[],"edges":[],"error":e.to_string()});
     }
-    let Some(tree) = parser.parse(&source, None) else {
+    let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, &source) else {
         return json!({"nodes":[],"edges":[],"error":"Go parse cancelled"});
     };
     let text = fsutil::path_string(path);

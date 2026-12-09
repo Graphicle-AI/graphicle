@@ -92,7 +92,7 @@ fn repair_template_openings(
     }
     let spans = candidates.iter().map(|c| (c.1, c.2)).collect::<Vec<_>>();
     let masked = mask_type_spans(source, &spans);
-    let recovered = parser.parse(&masked, None)?;
+    let recovered = crate::extractors::base::parse_within_depth(parser, &masked)?;
     for &(opening, type_start, _) in &candidates {
         let template = template_at(recovered.root_node(), opening);
         let call = template.and_then(|t| t.parent());
@@ -149,7 +149,7 @@ fn comparison_type_spans(
         previous = offset;
     }
     probe.extend_from_slice(&source[previous..]);
-    let Some(recovered) = parser.parse(&probe, None) else {
+    let Some(recovered) = crate::extractors::base::parse_within_depth(parser, &probe) else {
         return vec![];
     };
     let recovered = recovered.root_node();

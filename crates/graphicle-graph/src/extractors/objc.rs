@@ -216,7 +216,7 @@ fn macro_enum_members(
         let mut fragment = prefix.clone();
         fragment.extend_from_slice(body_bytes);
         fragment.push(b';');
-        let Some(tree) = parser.parse(&fragment, None) else {
+        let Some(tree) = crate::extractors::base::parse_within_depth(parser, &fragment) else {
             continue;
         };
         let fragment_root = tree.root_node();
@@ -974,7 +974,7 @@ pub fn extract_objc(path: &Path) -> Result<Value> {
     )?) {
         return Ok(json!({"nodes":[],"edges":[],"error":e.to_string()}));
     }
-    let Some(tree) = parser.parse(&source, None) else {
+    let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, &source) else {
         return Ok(json!({"nodes":[],"edges":[],"error":"Objective-C parse cancelled"}));
     };
     let text = fsutil::path_string(path);

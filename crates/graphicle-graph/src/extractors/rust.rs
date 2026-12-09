@@ -1504,7 +1504,7 @@ pub fn extract_rust(path: &Path) -> Value {
     if let Err(e) = parser.set_language(&tree_sitter_rust::LANGUAGE.into()) {
         return json!({"nodes":[],"edges":[],"error":e.to_string()});
     }
-    let Some(tree) = parser.parse(&source, None) else {
+    let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, &source) else {
         return json!({"nodes":[],"edges":[],"error":"Rust parse cancelled"});
     };
     let text = fsutil::path_string(path);

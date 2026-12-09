@@ -515,7 +515,7 @@ pub fn extract_verilog(path: &Path) -> Result<Value> {
     )?) {
         return Ok(json!({"nodes":[],"edges":[],"error":e.to_string()}));
     }
-    let Some(tree) = parser.parse(&source, None) else {
+    let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, &source) else {
         return Ok(json!({"nodes":[],"edges":[],"error":"Verilog parse cancelled"}));
     };
     let text = fsutil::path_string(path);

@@ -359,7 +359,15 @@ pub fn parse(path: &Path, tag: &'static str, language: Language) -> Option<Tree>
         }
         return Some(tree);
     }
-    let parsed = parse_bytes(language, decoded).map(Tree::new);
+    let parsed = match parse_bytes_checked(language, decoded) {
+        Ok(parsed) => Some(Tree::new(parsed)),
+        Err(depth) => {
+            if let Some(depth) = depth {
+                super::base::note_too_deep(Some(path), depth);
+            }
+            None
+        }
+    };
     if !retains && !earlier_tree {
         return parsed;
     }
@@ -531,12 +539,25 @@ pub fn workers() -> usize {
     }
 }
 
-/// Parse already-loaded bytes without touching the cache.
+/// Parse already-loaded bytes without touching the cache; `None` also for
+/// a tree deeper than [`super::base::MAX_TREE_DEPTH`].
 pub fn parse_bytes(language: Language, source: Vec<u8>) -> Option<Parsed> {
+    parse_bytes_checked(language, source).ok()
+}
+
+/// [`parse_bytes`], telling a tree refused for its depth (`Err(Some(depth))`)
+/// from one that did not parse (`Err(None)`).
+fn parse_bytes_checked(
+    language: Language,
+    source: Vec<u8>,
+) -> std::result::Result<Parsed, Option<usize>> {
     let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&language).ok()?;
-    let tree = parser.parse(&source, None)?;
-    Some(Parsed { tree, source })
+    parser.set_language(&language).map_err(|_| None)?;
+    let tree = parser.parse(&source, None).ok_or(None)?;
+    if let Some(depth) = super::base::too_deep(&tree) {
+        return Err(Some(depth));
+    }
+    Ok(Parsed { tree, source })
 }
 
 /// The cache is process-wide, so unit tests that depend on it being inactive

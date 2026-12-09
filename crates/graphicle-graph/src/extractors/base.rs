@@ -381,6 +381,94 @@ pub fn read_source_text(path: &Path, warn: bool) -> io::Result<String> {
     })
 }
 
+/// The deepest syntax tree the extractors walk. The tree-sitter walkers
+/// recurse once or more per level of a file's syntax tree, so a file nested
+/// deeper than this (generated or hostile input: thousands of nested
+/// brackets) is skipped instead of walked, before its depth can exhaust a
+/// thread's stack. Graphicle's own limit, set above any depth the test
+/// corpora reach; upstream raises Python's recursion limit to 10,000 frames
+/// and skips a file that exceeds it (`_safe_extract`), with the same error.
+pub const MAX_TREE_DEPTH: usize = 4_000;
+/// The `error` a file skipped for nesting deeper than [`MAX_TREE_DEPTH`]
+/// records: upstream's for a file that exceeds the recursion limit.
+pub const TOO_DEEP_ERROR: &str = "recursion_limit_exceeded";
+
+thread_local! {
+    /// The depth of the last tree refused on this thread, and the file it
+    /// came from when the parse knew it (`None`: the file being extracted).
+    static TOO_DEEP: std::cell::RefCell<Option<(Option<std::path::PathBuf>, usize)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The depth of `tree` (its root is at depth 1), counted without recursion;
+/// the count stops once it passes `stop`, so a deep tree costs no more than
+/// the walk to its first node below `stop`.
+pub fn tree_depth(tree: &tree_sitter::Tree, stop: usize) -> usize {
+    let mut cursor = tree.walk();
+    let (mut depth, mut deepest) = (1usize, 1usize);
+    loop {
+        if cursor.goto_first_child() {
+            depth += 1;
+            if depth > deepest {
+                deepest = depth;
+                if deepest > stop {
+                    return deepest;
+                }
+            }
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return deepest;
+            }
+            depth -= 1;
+        }
+    }
+}
+
+/// `Some(depth)` when `tree` nests deeper than [`MAX_TREE_DEPTH`].
+pub fn too_deep(tree: &tree_sitter::Tree) -> Option<usize> {
+    let depth = tree_depth(tree, MAX_TREE_DEPTH);
+    (depth > MAX_TREE_DEPTH).then_some(depth)
+}
+
+/// Record that a tree of `path` (`None`: the file being extracted) was
+/// refused for its depth, for [`take_too_deep`].
+pub fn note_too_deep(path: Option<&Path>, depth: usize) {
+    TOO_DEEP.with(|slot| *slot.borrow_mut() = Some((path.map(Path::to_path_buf), depth)));
+}
+
+/// Forget any refusal noted on this thread.
+pub fn clear_too_deep() {
+    TOO_DEEP.with(|slot| slot.borrow_mut().take());
+}
+
+/// The depth of a tree of `path` refused since [`clear_too_deep`] (a
+/// refusal that named no file counts for `path`); the note is cleared.
+pub fn take_too_deep(path: &Path) -> Option<usize> {
+    TOO_DEEP
+        .with(|slot| slot.borrow_mut().take())
+        .and_then(|(from, depth)| from.is_none_or(|from| from == path).then_some(depth))
+}
+
+/// `parser.parse(source, None)`, refusing (`None`, noted for the file being
+/// extracted) a tree that nests deeper than [`MAX_TREE_DEPTH`]: every
+/// extractor that walks a tree recursively parses through this.
+pub fn parse_within_depth(
+    parser: &mut tree_sitter::Parser,
+    source: impl AsRef<[u8]>,
+) -> Option<tree_sitter::Tree> {
+    let tree = parser.parse(source, None)?;
+    if let Some(depth) = too_deep(&tree) {
+        note_too_deep(None, depth);
+        return None;
+    }
+    Some(tree)
+}
+
 /// `index` in the integer type a tree-sitter `Node` method takes, which
 /// differs between runtimes (`named_child` takes `usize` in 0.25 and `u32` in
 /// 0.27, `field_name_for_child` the other way round), so the extractors build

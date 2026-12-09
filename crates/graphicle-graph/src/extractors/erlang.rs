@@ -141,7 +141,7 @@ pub fn extract_erlang(path: &Path) -> Result<Value> {
             json!({"nodes":[],"edges":[],"error":format!("Erlang grammar failed to load: {error}")}),
         );
     }
-    let Some(tree) = parser.parse(&source, None) else {
+    let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, &source) else {
         return Ok(
             json!({"nodes":[],"edges":[],"error":"Erlang grammar failed to load: parse cancelled"}),
         );

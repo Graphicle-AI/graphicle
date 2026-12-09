@@ -258,8 +258,7 @@ pub fn extract_dm(path: &Path) -> Result<Value> {
             tree_sitter_dm::LANGUAGE
         )?)
         .map_err(crate::Error::from)?;
-    let tree = parser
-        .parse(&source, None)
+    let tree = crate::extractors::base::parse_within_depth(&mut parser, &source)
         .ok_or("DreamMaker parse cancelled")?;
     let path_text = fsutil::path_string(path);
     let file_id = make_id([path_text.as_str()]);

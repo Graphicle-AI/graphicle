@@ -125,5 +125,13 @@ pub fn parse(config: &LanguageConfig, source: &[u8]) -> Result<Parsed> {
     let tree = parser
         .parse(&source, None)
         .ok_or("Native parser did not produce a tree")?;
+    if let Some(depth) = super::base::too_deep(&tree) {
+        super::base::note_too_deep(None, depth);
+        return Err(format!(
+            "syntax tree nests deeper than {} levels",
+            super::base::MAX_TREE_DEPTH
+        )
+        .into());
+    }
     Ok(Parsed { tree, source })
 }

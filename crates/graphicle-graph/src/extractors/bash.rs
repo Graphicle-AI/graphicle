@@ -1272,7 +1272,7 @@ pub fn extract_bash_source(source: &[u8], options: BashSource<'_>) -> Result<Val
     if let Err(error) = parser.set_language(&tree_sitter_bash::LANGUAGE.into()) {
         return Ok(json!({"nodes":[],"edges":[],"error":error.to_string()}));
     }
-    let Some(tree) = parser.parse(source, None) else {
+    let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, source) else {
         return Ok(json!({"nodes":[],"edges":[],"error":"Bash parse cancelled"}));
     };
     let text = fsutil::path_string(path);

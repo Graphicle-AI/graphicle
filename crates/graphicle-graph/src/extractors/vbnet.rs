@@ -627,7 +627,7 @@ pub fn extract_vbnet(path: &Path) -> Value {
     } else {
         source
     };
-    let Some(tree) = parser.parse(&source, None) else {
+    let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, &source) else {
         return json!({"nodes":[],"edges":[],"error":"VB.NET grammar failed to load: parse cancelled"});
     };
     let root = tree.root_node();

@@ -1999,7 +1999,7 @@ pub fn extract_solidity(path: &Path) -> Value {
     if let Err(error) = parser.set_language(&graphicle_tree_sitter_solidity::LANGUAGE.into()) {
         return json!({"nodes":[],"edges":[],"error":format!("Solidity grammar failed to load: {error}")});
     }
-    let Some(tree) = parser.parse(&source, None) else {
+    let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, &source) else {
         return json!({"nodes":[],"edges":[],"error":"Solidity grammar failed to load: parse cancelled"});
     };
     let root = tree.root_node();
