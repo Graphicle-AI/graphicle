@@ -83,6 +83,14 @@ fn zz_diag_probe_child() {
     );
 }
 
+fn depths(mb: usize) -> Vec<usize> {
+    if mb == 8 {
+        vec![250, 500, 750, 1000, 1250, 1500, 1750, 2000]
+    } else {
+        vec![2000, 3000, 4000, 6000, 8000, 10000, 12000]
+    }
+}
+
 #[test]
 fn zz_diag_probe_parent() {
     if std::env::var("GCI_DIAG_PROBE").is_ok() {
@@ -94,7 +102,7 @@ fn zz_diag_probe_parent() {
     'families: for (i, fam) in FAMILIES.iter().enumerate() {
         for mb in [8usize, 32] {
             let (mut last_ok, mut depth_ok, mut fail) = (0usize, String::new(), String::from("-"));
-            for n in [2000usize, 4000, 6000, 8000, 10000, 12000, 16000, 24000] {
+            for n in depths(mb) {
                 if started.elapsed() > Duration::from_secs(1500) {
                     table.push_str("(time budget reached)\n");
                     break 'families;
@@ -126,7 +134,7 @@ fn zz_diag_probe_parent() {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let line = stdout
                     .lines()
-                    .find(|l| l.starts_with("PROBE_NODES"))
+                    .find(|l| l.contains("PROBE_NODES"))
                     .unwrap_or("")
                     .to_string();
                 if out.status.success() && !line.is_empty() && !timed_out {
@@ -140,7 +148,8 @@ fn zz_diag_probe_parent() {
                         .take(2)
                         .collect::<Vec<_>>()
                         .join(" | ");
-                    let head = |t: &str| t.chars().take(300).collect::<String>().replace('\n', " / ");
+                    let head =
+                        |t: &str| t.chars().take(300).collect::<String>().replace('\n', " / ");
                     fail = format!(
                         "n={n} status={:?} timed_out={timed_out} {tail} STDOUT[{}] STDERR[{}]",
                         out.status.code(),
