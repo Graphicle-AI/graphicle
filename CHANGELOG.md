@@ -120,6 +120,20 @@ extraction output changed (AST cache schema 14).
 - Malformed graph data (null or non-string ids, labels, source files,
   scores and edge weights) no longer stops reports, exports, analysis,
   the SVG layout or the MCP tools (from Graphify).
+- TypeScript SDK: the project helpers check `args` before sending the
+  request; passing `null` as `args` now throws `TypeError` (`undefined`
+  still works) (#70, by @Pybsama).
+- Python SDK, `Memory`: metadata filters match exactly (a `None` filter
+  matches only a stored null, and `True`/`1` and `False`/`0` no longer
+  match each other), metadata is checked before any request is sent
+  (`NaN` and `Infinity` are rejected), and `context_options` accepts
+  `max_tokens` (#71, by @Pybsama).
+- Python SDK: `Tools.resolve` reads a blank argument string as no
+  arguments and rejects a falsy value that is not an object, instead of
+  reading it as no arguments (#66, by @Pybsama).
+- `--bytes-per-token` outside 1 to 16 and `--prefix-share` outside 0.1
+  to 1 are refused, `NaN` and infinities included (#69, by
+  @leninworld).
 
 ### After upgrading
 
