@@ -3,6 +3,106 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
+## Unreleased
+
+The engine follows Graphify up to 0.9.128, except the terse lookup
+commands of Graphify 0.9.127 and 0.9.128, which are not ported yet
+(0.1.24 followed 0.9.103, with parts of 0.9.104 to 0.9.120). The engine
+still reports Graphify 0.9.103, as the port is not complete.
+
+### Added
+
+- Shopify themes, from Graphify: `.liquid` files, theme JSON templates
+  and section groups, and the theme's `.css` files are extracted inside
+  a theme folder (one holding `layout/theme.liquid`). Snippets, sections,
+  blocks, assets, locale keys, settings, metafields, custom elements and
+  CSS classes are linked, so `affected` lists what uses a snippet or
+  section. A target outside the theme folder, through a link included,
+  gets no edge.
+- A Canvas page for large graphs, from Graphify: when the node limit is
+  raised (`export html --node-limit` or `GRAPHICLE_VIZ_NODE_LIMIT`) and a
+  graph has more than 5,000 nodes, `graph.html` is drawn on a canvas with a
+  layout computed ahead of time, instead of the browser-side simulation. The
+  page loads nothing from the network.
+- `graph.html` has a Hulls checkbox, from Graphify. Hulls start hidden
+  from 500 hyperedges on; `--no-hulls` on `export html`, `cluster-only`
+  and `label`, or `viz_hulls` in `.graphiclerc`, starts them hidden.
+- `section "<heading>"` and the MCP tool `get_section` print the text a
+  Markdown heading opens, read from the current file inside the project
+  root (from Graphify).
+- `cycles` and the MCP tool `import_cycles` list file-level import
+  cycles, shortest first (from Graphify).
+- `query --no-tests` and `query --exclude REGEX` leave out test files or
+  matching paths before the search (from Graphify).
+- Bash, from Graphify: `source "$ROOT/lib.sh"` resolves when a script
+  that loads this one sets `ROOT`, loads are followed in the order they
+  run, calls reach functions of sibling scripts loaded by the same
+  entry script, and common script-folder idioms resolve. The `run`
+  steps of GitHub Actions workflows and composite actions are read as
+  Bash. Every path stays inside the scanned folder.
+- Install: the MiniMax Code platform, from Graphify; the Claude section
+  now goes to the file Claude Code reads (an existing `CLAUDE.md`, else
+  an existing `AGENTS.md`, else a new `CLAUDE.md`).
+- `GRAPHICLE_CLAUDE_CLI_ARGS` passes extra arguments to the Claude CLI
+  for semantic extraction (from Graphify).
+- Smarty `.tpl` files are documents (from Graphify).
+
+### Changed
+
+- JavaScript and TypeScript lock files (`package-lock.json`,
+  `pnpm-lock.yaml`, `yarn.lock`) are tracked, from Graphify: when one
+  changes, the next incremental run re-extracts code with fresh
+  resolution. They are not added to the graph.
+- Nested types carry their enclosing type in their ids in every
+  language but Ruby, so two nested types of the same name no longer
+  share a node (from Graphify). Their ids differ from earlier releases.
+- The SVG legend is ordered by the text of the community id, and a node
+  without a label shows its id (from Graphify). The community sidebar of
+  `graph.html` remembers the order it was sorted into.
+- Cypher export sets each node's and edge's source file and location,
+  and keeps parallel call sites as separate relationships
+  (`graphicle_parallel_index`), from Graphify.
+- MCP tools read a null argument as its default and answer a malformed
+  number with a structured error; integer strings are accepted
+  (from Graphify).
+- Query, path and explain budget notices no longer suggest a call
+  filter, which document graphs have no edges for (from Graphify).
+
+### Fixed
+
+- Language resolution, from Graphify: C++ member calls through typed
+  chains, aliases, inherited members, templates, conditional
+  initializers, forward declarations, `std::` and namespace-alias
+  qualified types; C# extension methods, qualified receivers and nested
+  type names; TypeScript typed and optional property paths, object
+  alias methods, `.d.ts` imports, tagged templates, local callables and
+  factory methods, scoped and local aliases, destructured methods,
+  indexed-access properties and generic parameters; JavaScript
+  `require()` outside a declaration; Python import-bound calls,
+  enclosing-scope shadowing, PEP 695 parameters and `@overload`;
+  Rust module-path imports and generic parameters; Go vendored packages,
+  imported types and `func _()`; Java interface dispatch; VB.NET calls
+  across files; Dart generic parameters; Swift switch cases; COBOL
+  copybook `PERFORM`s; Markdown cited files; stylesheet imports kept
+  apart from same-named code.
+- Incremental runs (`extract` and `update`), from Graphify: importers of
+  deleted, added, shadowing or changed barrel files are re-extracted,
+  `import()` placeholders, salted ids and definitions are kept, C++
+  include lines and Go embeds reach the resolver, and a frontmatter
+  change to a Markdown file is no longer served from the cache.
+- Two extractions running at the same time in one process (library
+  callers, a resident server) no longer serve each other file contents
+  read before an edit. This is a Graphicle fix; Graphify has no such
+  shared cache.
+- Malformed graph data (null or non-string ids, labels, source files,
+  scores and edge weights) no longer stops reports, exports, analysis,
+  the SVG layout or the MCP tools (from Graphify).
+
+### After upgrading
+
+- The first run re-extracts every file once: the extraction output
+  changed (AST cache schema 14).
+
 ## 0.1.24 - 2026-12-08
 
 Every crate is at 0.1.24, and `graphicle --version` prints
