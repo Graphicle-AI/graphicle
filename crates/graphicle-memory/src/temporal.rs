@@ -273,11 +273,8 @@ pub fn window(question: &str, asked: NaiveDate) -> Option<(NaiveDate, NaiveDate,
         let first = NaiveDate::from_ymd_opt(year, month, 1)?;
         Some((first, first.checked_add_months(Months::new(1))?.pred_opt()?))
     };
-    for (name, rule) in rules {
-        let Some(found) = rule.captures(question) else {
-            continue;
-        };
-        let range = match *name {
+    let evaluate = |name: &str, found: &regex::Captures<'_>| -> Option<(NaiveDate, NaiveDate)> {
+        match name {
             "count_ago" => {
                 let (n, unit) = (count(&found[1])?, span(&found[2]));
                 // A tolerance around the named day: people round these.
@@ -307,7 +304,7 @@ pub fn window(question: &str, asked: NaiveDate) -> Option<(NaiveDate, NaiveDate,
             },
             "yesterday" => Some((days(1)?, days(1)?)),
             // "Before today" or "as of today" bounds a span; it names no day.
-            "today" if until_now(&question[..found.get(0)?.start()]) => continue,
+            "today" if until_now(&question[..found.get(0)?.start()]) => None,
             "today" => Some((asked, asked)),
             "last_weekend" => {
                 // Hindsight: on a weekend day, the weekend in progress is not "last".
@@ -359,7 +356,7 @@ pub fn window(question: &str, asked: NaiveDate) -> Option<(NaiveDate, NaiveDate,
                 // "13 July 2023" is a day, not the month (as upstream).
                 let before = question[..found.get(0)?.start()].trim_end();
                 if before.ends_with(|c: char| c.is_ascii_digit()) {
-                    continue;
+                    return None;
                 }
                 month_range(found[2].parse().ok()?, month_number(&found[1])?)
             }
@@ -377,17 +374,21 @@ pub fn window(question: &str, asked: NaiveDate) -> Option<(NaiveDate, NaiveDate,
                 let year: i32 = found[1].parse().ok()?;
                 // Only years near the question are years (Hindsight #3250).
                 if !(asked.year() - 120..=asked.year() + 20).contains(&year) {
-                    continue;
+                    return None;
                 }
                 month_range(year, 1)
                     .and_then(|(first, _)| Some((first, NaiveDate::from_ymd_opt(year, 12, 31)?)))
             }
             _ => None,
-        };
-        if let Some((start, end)) = range
-            && start <= end
-        {
-            return Some((start, end, name));
+        }
+    };
+    for (name, rule) in rules {
+        for found in rule.captures_iter(question) {
+            if let Some((start, end)) = evaluate(name, &found)
+                && start <= end
+            {
+                return Some((start, end, name));
+            }
         }
     }
     None

@@ -360,6 +360,11 @@ pub fn reserve(
             worst: Some(worst),
         });
     };
+    if crate::db::read_only() {
+        return Err(Error::bad(format!(
+            "Refused before sending: in read-only mode (--read-only or GRAPHICLE_READ_ONLY) the spend log cannot record this call, and models.{name}.max_cost_per_day needs it; run without read-only mode"
+        )));
+    }
     let _lock = lock(directory)?;
     let today = now.format("%Y-%m-%d").to_string();
     let log = read(directory)?;
@@ -413,6 +418,9 @@ pub fn reserve(
 /// reservation is released, under one hold of the lock.
 pub fn settle(directory: &Path, reservation: &Reservation, entry: &mut Value) -> Result<()> {
     entry["worst_cost_usd"] = json!(reservation.worst);
+    if crate::db::read_only() {
+        return Ok(());
+    }
     let _lock = lock(directory)?;
     append_locked(directory, entry)?;
     if let Some(id) = &reservation.id {
