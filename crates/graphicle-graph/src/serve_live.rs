@@ -33,6 +33,20 @@ const SETTLE: Duration = Duration::from_millis(1200);
 /// The longest wait before a failed background rebuild is tried again.
 const RETRY_MAX: Duration = Duration::from_secs(60);
 
+/// `f`'s result, a panic in it turned into an error naming `what`: a panic
+/// in the live update or the background rebuild is reported and retried
+/// like a failure, not left holding the batch it was working on.
+fn caught<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "no message".into());
+        Err(crate::Error::from(format!("{what} panicked: {message}")))
+    })
+}
+
 /// The wait before the background rebuild runs again after `failures`
 /// failures in a row: `SETTLE`, doubled for each further failure, at most
 /// `RETRY_MAX`. Without it a rebuild that keeps failing would be retried
@@ -769,34 +783,17 @@ impl LiveGraph {
         Some(std::mem::take(&mut pending.exact))
     }
     fn settle_with(&self, batch: BTreeSet<PathBuf>) -> Result<()> {
-        let result = (|| {
-            watch::rebuild(
-                &self.root,
-                &watch::RebuildOptions {
-                    changed_paths: Some(batch.iter().cloned().collect()),
-                    ..Default::default()
-                },
-            )?;
-            let _publish = self.publish.lock().unwrap_or_else(|e| e.into_inner());
-            let later = std::mem::take(
-                &mut self
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .since_start,
-            );
-            let mut graph = load_graph(&self.graph_path)?;
-            if !later.is_empty()
-                && let Some(patched) = patch(&graph, &self.root, &self.project_root, &later)?
-            {
-                graph = patched.graph;
-            }
-            *self.current.write().unwrap_or_else(|e| e.into_inner()) =
-                Arc::new(GraphContext::new(graph)?);
-            // The served graph is a new one: its context is rebuilt on demand.
-            *self.context_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            Ok::<_, crate::Error>(())
-        })();
+        self.settle_using(batch, |batch| self.rebuild_and_serve(batch))
+    }
+    /// Run `rebuild` over a batch [`Self::take_batch`] claimed, then release
+    /// the claim: a failed rebuild, or one that panicked, puts the batch back
+    /// for a later retry and is reported like any failure.
+    fn settle_using(
+        &self,
+        batch: BTreeSet<PathBuf>,
+        rebuild: impl FnOnce(&BTreeSet<PathBuf>) -> Result<()>,
+    ) -> Result<()> {
+        let result = caught("the rebuild", || rebuild(&batch));
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.running = false;
         if result.is_err() {
@@ -813,6 +810,36 @@ impl LiveGraph {
             .unwrap_or_else(|e| e.into_inner())
             .exact_rebuilds += 1;
         result
+    }
+    /// The incremental rebuild of `.graphicle/` for `batch`, then the rebuilt
+    /// graph served with the changes made meanwhile applied on top.
+    fn rebuild_and_serve(&self, batch: &BTreeSet<PathBuf>) -> Result<()> {
+        watch::rebuild(
+            &self.root,
+            &watch::RebuildOptions {
+                changed_paths: Some(batch.iter().cloned().collect()),
+                ..Default::default()
+            },
+        )?;
+        let _publish = self.publish.lock().unwrap_or_else(|e| e.into_inner());
+        let later = std::mem::take(
+            &mut self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .since_start,
+        );
+        let mut graph = load_graph(&self.graph_path)?;
+        if !later.is_empty()
+            && let Some(patched) = patch(&graph, &self.root, &self.project_root, &later)?
+        {
+            graph = patched.graph;
+        }
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) =
+            Arc::new(GraphContext::new(graph)?);
+        // The served graph is a new one: its context is rebuilt on demand.
+        *self.context_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(())
     }
     /// Watch the repository with OS file events until `stop` is set.
     pub fn run(self: &Arc<Self>, stop: &'static AtomicBool) -> Result<()> {
@@ -848,7 +875,7 @@ impl LiveGraph {
             let batch = self.relevant(batch);
             if !batch.is_empty() {
                 let started = Instant::now();
-                match self.apply(&batch) {
+                match caught("the live update", || self.apply(&batch)) {
                     Ok(true) => eprintln!(
                         "Live update: {} file(s) in {:.0} ms (batched for {:.0} ms)",
                         batch.len(),
@@ -950,6 +977,30 @@ mod tests {
         )
         .unwrap();
         assert!(LiveGraph::new(&graph_path, &root).is_err());
+    }
+
+    /// A background rebuild that panics releases its batch: the batch is
+    /// put back for a retry, the panic is reported as the failure, and the
+    /// next rebuild can claim the batch.
+    #[test]
+    fn a_rebuild_that_panics_puts_its_batch_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        let graph_path = graph_json(&root);
+        let live = LiveGraph::new(&graph_path, &root).unwrap();
+        let changed = BTreeSet::from([root.join("pkg/a.py")]);
+        live.note(&changed);
+        let batch = live.take_batch(false).unwrap();
+        let result = live.settle_using(batch, |_| panic!("rebuild broke"));
+        let error = format!("{:?}", result.unwrap_err());
+        assert!(error.contains("rebuild broke"), "{error}");
+        {
+            let pending = live.pending.lock().unwrap();
+            assert!(!pending.running);
+            assert_eq!(pending.exact, changed);
+            assert_eq!(pending.failures, 1);
+        }
+        assert_eq!(live.take_batch(false), Some(changed));
     }
 
     /// 0.1.21 (O11): a patch runs as a scan of the watched folder, so a
