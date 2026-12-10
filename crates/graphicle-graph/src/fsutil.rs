@@ -136,9 +136,14 @@ thread_local! {
 }
 
 /// An extraction whose root its caller named, for [`named_root`]; dropping
-/// it restores what the thread had before.
+/// it restores what the thread had before. It stays on the thread that
+/// made it (not `Send`): dropped on another, it would restore that
+/// thread's state instead.
 #[must_use = "the root stops counting as named when the scope is dropped"]
-pub struct NamedRoot(Option<Option<NamedPaths>>);
+pub struct NamedRoot(
+    Option<Option<NamedPaths>>,
+    std::marker::PhantomData<*const ()>,
+);
 impl Drop for NamedRoot {
     fn drop(&mut self) {
         if let Some(outer) = self.0.take() {
@@ -159,7 +164,10 @@ pub fn name_root(root: &Path) -> NamedRoot {
 /// Make `named` this thread's named root ([`name_root`]), as the thread
 /// that handed work over had it.
 pub(crate) fn carry_named_root(named: Option<NamedPaths>) -> NamedRoot {
-    NamedRoot(Some(NAMED_ROOT.with(|slot| slot.replace(named))))
+    NamedRoot(
+        Some(NAMED_ROOT.with(|slot| slot.replace(named))),
+        std::marker::PhantomData,
+    )
 }
 
 /// The root the caller of this thread's extraction named, if any.
