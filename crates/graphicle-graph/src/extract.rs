@@ -1298,9 +1298,10 @@ fn records_in(
         // Workers see this run's language overrides (`_worker_init`).
         let overrides = crate::rcfile::snapshot();
         // A worker the system refuses leaves its share to the others; when
-        // it refuses them all, the files are extracted on one thread
-        // (`par::pool`).
-        crate::par::pool(workers, || {
+        // it refuses them all, the files are extracted on this thread if it
+        // has the parse stack, else the run fails (`par::try_pool`): a
+        // library caller's smaller stack does not extract them.
+        crate::par::try_pool(workers, || {
             overrides.install();
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
@@ -1313,7 +1314,8 @@ fn records_in(
                     .unwrap_or_else(|e| e.into_inner())
                     .push((*index, value));
             }
-        });
+        })
+        .map_err(crate::Error::from)?;
         for (i, parsed) in results.into_inner().unwrap_or_else(|e| e.into_inner()) {
             match parsed {
                 Parsed::Json(value) => per[i] = value,
@@ -1323,18 +1325,20 @@ fn records_in(
     }
     // The files no worker extracted, in order, on a thread with the parse
     // stack (the caller's may be smaller: a main thread has 8 MiB, a spawned
-    // one 2 MiB), as the workers run.
+    // one 2 MiB), as the workers run; when the system refuses that thread,
+    // the run fails rather than extract them on a smaller stack.
     let left: Vec<(usize, &Path)> = work
         .iter()
         .filter(|(i, _)| per[*i].is_null() && compacted.get(*i).is_none_or(Option::is_none))
         .map(|(i, path)| (*i, path.as_path()))
         .collect();
     if !left.is_empty() {
-        let done = crate::par::with_parse_stack(|| {
+        let done = crate::par::try_with_parse_stack(|| {
             left.iter()
                 .map(|(i, path)| (*i, extract_one(*i, path)))
                 .collect::<Vec<_>>()
-        });
+        })
+        .map_err(crate::Error::from)?;
         for (i, parsed) in done {
             match parsed {
                 Parsed::Json(value) => per[i] = value,

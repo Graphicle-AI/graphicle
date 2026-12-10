@@ -687,8 +687,10 @@ fn summarize_all(files: &[(PathBuf, String)]) -> Vec<Summary> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let slots = Mutex::new(Vec::with_capacity(files.len()));
     // The parse stack: oxc recurses per syntax level, up to the depth limit
-    // `summarize_file` checks.
-    crate::par::pool(workers, || {
+    // `summarize_file` checks. When no thread with it can be started (and
+    // this one lacks it: a library caller), the pass adds nothing rather
+    // than parse on a smaller stack.
+    let done = crate::par::try_pool(workers, || {
         loop {
             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some((path, key)) = files.get(i) else {
@@ -706,6 +708,10 @@ fn summarize_all(files: &[(PathBuf, String)]) -> Vec<Summary> {
             }
         }
     });
+    if let Err(e) = done {
+        log::warn!("the precise JavaScript pass did not run: no parse thread ({e})");
+        return vec![];
+    }
     let mut slots = slots.into_inner().unwrap_or_else(|e| e.into_inner());
     slots.sort_unstable_by_key(|(i, _)| *i);
     slots.into_iter().map(|(_, s)| s).collect()
@@ -1180,5 +1186,37 @@ mod tests {
                 .any(|(s, t, r)| s == ".describe()" && t == ".area()" && r != "oxc_type"),
             "{calls:?}"
         );
+    }
+
+    /// When every thread is refused, oxc does not parse on the stack of a
+    /// caller without the parse stack (the pass adds nothing); on a thread
+    /// with it, it parses there.
+    #[test]
+    fn the_pass_does_not_parse_on_a_smaller_stack() {
+        struct Allow;
+        impl Drop for Allow {
+            fn drop(&mut self) {
+                crate::par::REFUSE_SPAWNS.with(|refuse| refuse.set(false));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "a.js", "function f() {\n  return 1;\n}\n");
+        let files = vec![(path, "a.js".to_string())];
+        assert!(!crate::par::on_parse_stack());
+        crate::par::REFUSE_SPAWNS.with(|refuse| refuse.set(true));
+        let _allow = Allow;
+        assert!(super::summarize_all(&files).is_empty());
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(crate::par::PARSE_STACK)
+                .spawn_scoped(scope, || {
+                    crate::par::mark_parse_stack();
+                    crate::par::REFUSE_SPAWNS.with(|refuse| refuse.set(true));
+                    assert_eq!(super::summarize_all(&files).len(), 1);
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        });
     }
 }

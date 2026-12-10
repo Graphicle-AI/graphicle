@@ -58,6 +58,13 @@ pub fn spawn_scoped_parse<'scope, 'env, T: Send + 'scope>(
     if REFUSE_SPAWNS.with(std::cell::Cell::get) {
         return Err(std::io::Error::other("thread refused (test)"));
     }
+    #[cfg(test)]
+    if let Some(left) = SPAWNS_LEFT.with(std::cell::Cell::get) {
+        if left == 0 {
+            return Err(std::io::Error::other("thread refused (test)"));
+        }
+        SPAWNS_LEFT.with(|spawns| spawns.set(Some(left - 1)));
+    }
     parse_builder().spawn_scoped(scope, move || {
         mark_parse_stack();
         f()
@@ -69,6 +76,9 @@ thread_local! {
     /// Tests: [`spawn_scoped_parse`] on this thread fails as when the system
     /// refuses a thread.
     pub(crate) static REFUSE_SPAWNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: how many more threads [`spawn_scoped_parse`] on this thread
+    /// starts before the system refuses the rest (`None`: no limit).
+    pub(crate) static SPAWNS_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Run `work` on up to `workers` [`PARSE_STACK`] threads at once and return
@@ -78,18 +88,37 @@ thread_local! {
 /// once on this thread instead ([`with_parse_stack`]). A panic in `work`
 /// resumes on the caller.
 pub fn pool<R: Send>(workers: usize, work: impl Fn() -> R + Sync) -> Vec<R> {
-    let work = &work;
+    started_workers(workers, &work).unwrap_or_else(|| vec![with_parse_stack(&work)])
+}
+
+/// [`pool`], except when the system refuses every thread: then `work` runs
+/// once on a thread with [`PARSE_STACK`] (this one when it has it), or the
+/// refusal comes back ([`try_with_parse_stack`]), so a library caller on a
+/// smaller stack gets the error instead of the work running on its stack.
+/// Threads that do start run the work as in [`pool`].
+pub fn try_pool<R: Send>(workers: usize, work: impl Fn() -> R + Sync) -> std::io::Result<Vec<R>> {
+    match started_workers(workers, &work) {
+        Some(out) => Ok(out),
+        None => try_with_parse_stack(&work).map(|out| vec![out]),
+    }
+}
+
+/// What each of up to `workers` [`PARSE_STACK`] threads running `work`
+/// returned, or `None` when the system refused them all.
+fn started_workers<R: Send>(workers: usize, work: &(impl Fn() -> R + Sync)) -> Option<Vec<R>> {
     std::thread::scope(|scope| {
         let handles = (0..workers.max(1))
             .filter_map(|_| spawn_scoped_parse(scope, work).ok())
             .collect::<Vec<_>>();
         if handles.is_empty() {
-            return vec![with_parse_stack(work)];
+            return None;
         }
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect()
+        Some(
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .collect(),
+        )
     })
 }
 
@@ -483,6 +512,50 @@ mod tests {
         let mut doubled = items.clone();
         crate::extractors::parse_cache::par_for_each_mut(&mut doubled, |n| *n *= 2);
         assert_eq!(doubled, items.iter().map(|n| n * 2).collect::<Vec<_>>());
+    }
+
+    /// `try_pool`: the workers that start run the whole queue; when none
+    /// starts, the work runs here on a parse-stack thread, and off one the
+    /// refusal comes back.
+    #[test]
+    fn try_pool_runs_with_the_threads_it_gets() {
+        struct Unlimited;
+        impl Drop for Unlimited {
+            fn drop(&mut self) {
+                SPAWNS_LEFT.with(|left| left.set(None));
+            }
+        }
+        let _unlimited = Unlimited;
+        let drain = |next: &AtomicUsize| {
+            let mut seen = 0;
+            while next.fetch_add(1, Ordering::Relaxed) < 100 {
+                seen += 1;
+            }
+            seen
+        };
+        for (allowed, started) in [(1, 1), (2, 2), (8, 4)] {
+            SPAWNS_LEFT.with(|left| left.set(Some(allowed)));
+            let next = AtomicUsize::new(0);
+            let counts = try_pool(4, || (on_parse_stack(), drain(&next))).unwrap();
+            assert_eq!(counts.len(), started, "{allowed} threads allowed");
+            assert!(counts.iter().all(|(parse, _)| *parse));
+            assert_eq!(counts.iter().map(|(_, n)| n).sum::<usize>(), 100);
+        }
+        SPAWNS_LEFT.with(|left| left.set(Some(0)));
+        assert!(!on_parse_stack());
+        assert!(try_pool(4, || 1).is_err());
+        assert_eq!(pool(4, || 1), vec![1]);
+        std::thread::scope(|scope| {
+            parse_builder()
+                .spawn_scoped(scope, || {
+                    mark_parse_stack();
+                    SPAWNS_LEFT.with(|left| left.set(Some(0)));
+                    assert_eq!(try_pool(4, on_parse_stack).unwrap(), vec![true]);
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        });
     }
 
     /// Work moved to a parse thread sees the caller's scan roots and
