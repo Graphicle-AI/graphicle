@@ -43,6 +43,17 @@ pub(crate) fn prefix_share(s: &str) -> std::result::Result<f64, String> {
     }
 }
 
+pub(crate) fn positive_cost(s: &str) -> std::result::Result<f64, String> {
+    let cost = s
+        .parse::<f64>()
+        .map_err(|_| "max_cost must be a positive number of US dollars".to_string())?;
+    if cost.is_finite() && cost > 0.0 {
+        Ok(cost)
+    } else {
+        Err("max_cost must be a positive number of US dollars".to_string())
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "graphicle",
@@ -3273,6 +3284,44 @@ mod tests {
             }
             for value in ["0.1", "1"] {
                 let flag = format!("--prefix-share={value}");
+                let args = ["graphicle"]
+                    .into_iter()
+                    .chain(command.iter().copied())
+                    .chain([flag.as_str()]);
+                assert!(
+                    super::Cli::try_parse_from(args).is_ok(),
+                    "{command:?} rejected {value}"
+                );
+            }
+        }
+        assert!(accepted.is_empty(), "accepted {accepted:?}");
+    }
+
+    #[test]
+    fn commands_reject_invalid_max_cost_and_accept_positive_finite_values() {
+        let commands: &[&[&str]] = &[
+            &["see", "task", "--driver", "true"],
+            &["wiki", "build"],
+            &["wiki", "update"],
+            &["wiki", "check"],
+            &["wiki", "hook", "on"],
+        ];
+        let mut accepted = Vec::new();
+        for command in commands {
+            for value in [
+                "NaN", "inf", "-inf", "0", "-0", "-1", "1e309", "abc", "", " 1",
+            ] {
+                let flag = format!("--max-cost={value}");
+                let args = ["graphicle"]
+                    .into_iter()
+                    .chain(command.iter().copied())
+                    .chain([flag.as_str()]);
+                if super::Cli::try_parse_from(args).is_ok() {
+                    accepted.push(format!("{command:?} {value}"));
+                }
+            }
+            for value in ["0.000001", "1"] {
+                let flag = format!("--max-cost={value}");
                 let args = ["graphicle"]
                     .into_iter()
                     .chain(command.iter().copied())

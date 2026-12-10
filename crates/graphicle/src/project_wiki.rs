@@ -167,7 +167,12 @@ pub struct WriteArgs {
     pub model: Option<String>,
     /// The run's cap in US dollars at the profile's price: a call whose
     /// worst case would bring the run over it is not sent.
-    #[arg(long, value_name = "USD", default_value_t = 1.0)]
+    #[arg(
+        long,
+        value_name = "USD",
+        default_value_t = 1.0,
+        value_parser = crate::cli::positive_cost
+    )]
     pub max_cost: f64,
     /// Articles at most, the largest areas first; an area that has an
     /// article keeps it while the area exists [default: the wiki's own,
@@ -205,7 +210,12 @@ pub struct HookArgs {
     #[arg(long)]
     pub project: Option<String>,
     /// Each run's cap in US dollars.
-    #[arg(long, value_name = "USD", default_value_t = 0.5)]
+    #[arg(
+        long,
+        value_name = "USD",
+        default_value_t = 0.5,
+        value_parser = crate::cli::positive_cost
+    )]
     pub max_cost: f64,
     /// The configured model profile [default: the answer model].
     #[arg(long, value_name = "NAME")]
