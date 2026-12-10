@@ -553,6 +553,52 @@ fn question_periods_resolve_against_the_date_asked() {
     );
 }
 
+#[test]
+fn question_periods_skip_rejected_or_out_of_range_matches() {
+    let asked = chrono::NaiveDate::from_ymd_opt(2023, 5, 30).unwrap();
+    let period = |question: &str| {
+        temporal::window(question, asked).map(|(a, b, rule)| (a.to_string(), b.to_string(), rule))
+    };
+    let expect = |a: &str, b: &str, rule: &'static str| Some((a.to_string(), b.to_string(), rule));
+
+    // Out-of-range or zero counts must not abort later matches or later rules.
+    assert_eq!(
+        period("Not 0 days ago, what happened 10 days ago?"),
+        expect("2023-05-19", "2023-05-21", "count_ago")
+    );
+    assert_eq!(
+        period("A backup from 500 days ago, what failed yesterday?"),
+        expect("2023-05-29", "2023-05-29", "yesterday")
+    );
+    assert_eq!(
+        period("Not the past 0 days, what changed in the past 2 weeks?"),
+        expect("2023-05-16", "2023-05-30", "past_count")
+    );
+    assert_eq!(
+        period("Over the past 500 days, what did I buy last month?"),
+        expect("2023-04-01", "2023-04-30", "last_unit")
+    );
+
+    // Rejected first matches within a rule must still inspect later matches.
+    assert_eq!(
+        period("Did the server listening in 8080 fail in 2021?"),
+        expect("2021-01-01", "2021-12-31", "in_year")
+    );
+    assert_eq!(
+        period("On 13 July 2023 we planned a release for March 2023"),
+        expect("2023-03-01", "2023-03-31", "month_year")
+    );
+    assert_eq!(
+        period("Compared to before today, what did I order today?"),
+        expect("2023-05-30", "2023-05-30", "today")
+    );
+
+    // Questions with only rejected or out-of-range matches still return None.
+    assert_eq!(period("What happened 0 days ago?"), None);
+    assert_eq!(period("What happened 500 days ago?"), None);
+    assert_eq!(period("What happened in the past 500 days?"), None);
+}
+
 /// The previous `text::prefix`: every probe tokenizes the whole prefix.
 fn prefix_by_full_counts(value: &str, tokens: usize, characters: usize) -> String {
     if tokens == 0 || characters == 0 {
