@@ -43,10 +43,7 @@ fn markup_inside_the_internal_subset_is_not_counted() {
     );
     let result = extract_pom("pom-internal-subset", text);
     assert_ne!(result["error"], TOO_DEEP_ERROR, "{result}");
-    assert!(
-        !result["nodes"].as_array().unwrap().is_empty(),
-        "{result}"
-    );
+    assert!(!result["nodes"].as_array().unwrap().is_empty(), "{result}");
 }
 
 /// Elements that only an entity's expansion nests past the limit (two
@@ -94,8 +91,5 @@ fn a_pom_with_a_document_type_and_shallow_entities_reads() {
     );
     let result = extract_pom("pom-shallow-entities", text);
     assert!(result["error"].is_null(), "{result}");
-    assert!(
-        !result["nodes"].as_array().unwrap().is_empty(),
-        "{result}"
-    );
+    assert!(!result["nodes"].as_array().unwrap().is_empty(), "{result}");
 }

@@ -360,7 +360,9 @@ fn escaped_key_openers_in_a_schema_take_linear_time() {
     assert!(result.get("error").is_none(), "{}", result["error"]);
     let key = make_id(["liquid_t_schema", "a"]);
     assert!(
-        arr(&result["edges"]).iter().any(|e| e["target"] == key.as_str()),
+        arr(&result["edges"])
+            .iter()
+            .any(|e| e["target"] == key.as_str()),
         "{}",
         result["edges"]
     );

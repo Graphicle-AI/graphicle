@@ -67,7 +67,10 @@ fn unclosed_brackets_do_not_overflow_the_precise_pass() {
             "parens.ts",
             format!("const x: number = {}1\n", "(".repeat(DEPTH)),
         ),
-        ("blocks.ts", format!("function f(): void {}\n", "{".repeat(DEPTH))),
+        (
+            "blocks.ts",
+            format!("function f(): void {}\n", "{".repeat(DEPTH)),
+        ),
     ];
     for (name, text) in cases {
         let out = extract_precise(name, text);
