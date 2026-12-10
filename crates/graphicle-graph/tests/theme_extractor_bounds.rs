@@ -298,6 +298,42 @@ fn a_theme_root_above_a_named_extraction_root_is_not_used() {
     }
 }
 
+/// Inside a repository, extracting a subfolder of a theme finds the theme
+/// folder above it, up to the repository's root: the snippet it renders
+/// is linked.
+#[test]
+fn a_subfolder_extraction_in_a_repository_finds_the_theme_above_it() {
+    let (_d, base) = tmp();
+    let repo = base.join("repo");
+    for dir in [".git/objects", ".git/refs"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    write(&repo.join(".git/HEAD"), "ref: refs/heads/main\n");
+    write(
+        &repo.join("layout/theme.liquid"),
+        "{{ content_for_layout }}\n",
+    );
+    write(&repo.join("snippets/card.liquid"), "<div>card</div>\n");
+    let page = repo.join("sections/page.liquid");
+    write(&page, "{% render 'card' %}\n");
+    let out = extract(
+        std::slice::from_ref(&page),
+        &ExtractOptions {
+            root: Some(repo.join("sections")),
+            use_cache: false,
+            parallel: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        arr(&out["edges"])
+            .iter()
+            .any(|edge| edge["relation"] == "imports"),
+        "{out}"
+    );
+}
+
 /// A file named through a link to its repository is bounded by that
 /// repository like a file named by its own path: the folder above the
 /// repository is not taken for its theme root.

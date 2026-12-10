@@ -27,10 +27,12 @@ extraction output changed (AST cache schema 14).
   blocks, assets, locale keys, settings, metafields, custom elements and
   CSS classes are linked, so `affected` lists what uses a snippet or
   section. A target outside the theme folder, through a link included,
-  gets no edge, and no file outside the theme folder is read; a folder
-  above the folder being extracted, or above its repository, is never
-  taken for the theme folder, whether these folders are named through
-  links or not. Two extractions running at the same time in one
+  gets no edge, and no file outside the theme folder is read. Graphify
+  finds the theme folder above a subfolder being extracted; Graphicle
+  does too inside a repository, up to the repository's root, and outside
+  one stops at the folder being extracted. A folder above the repository
+  is never taken for the theme folder, whether these folders are named
+  through links or not. Two extractions running at the same time in one
   process each keep their own bound. When a folder and a repository
   inside it are scanned at once, files in the repository are bounded by
   the repository, and a file that cannot itself be resolved, such as a

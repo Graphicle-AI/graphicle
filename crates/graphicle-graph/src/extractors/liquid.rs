@@ -331,7 +331,7 @@ pub fn find_theme_root(path: &Path) -> Option<PathBuf> {
 /// named root; `true` lets it climb to the repository's root (a theme
 /// folder above the named subfolder is found), and only outside any
 /// repository does the named root bound it.
-const REPOSITORY_BEFORE_NAMED_ROOT: bool = false;
+const REPOSITORY_BEFORE_NAMED_ROOT: bool = true;
 
 /// The resolved folder a theme root must lie in for `path`: the extraction
 /// root that the caller of this thread's extraction named
