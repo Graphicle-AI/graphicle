@@ -29,7 +29,9 @@ extraction output changed (AST cache schema 14).
   section. A target outside the theme folder, through a link included,
   gets no edge, and no file outside the theme folder is read; a folder
   above the folder being extracted, or above its repository, is never
-  taken for the theme folder.
+  taken for the theme folder, whether these folders are named through
+  links or not. Two extractions running at the same time in one
+  process each keep their own bound.
 - A Canvas page for large graphs, from Graphify: when the node limit is
   raised (`export html --node-limit` or `GRAPHICLE_VIZ_NODE_LIMIT`) and a
   graph has more than 5,000 nodes, `graph.html` is drawn on a canvas with a
@@ -120,7 +122,10 @@ extraction output changed (AST cache schema 14).
   change to a Markdown file is no longer served from the cache.
 - A run on a system that refuses to start more threads goes on with the
   threads it has, or on its own thread, instead of stopping with a
-  panic; the program reports the error if it cannot start its own.
+  panic; the program reports the error if it cannot start its own. A
+  library caller on a smaller stack gets an error from extraction when
+  no thread with the larger stack can be started, instead of the files
+  being extracted on its own stack.
 - `serve --watch`: a live update or background rebuild that fails with
   an internal error is reported and retried like any failed rebuild;
   live rebuilds no longer stop after one.
