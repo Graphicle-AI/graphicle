@@ -364,8 +364,8 @@ fn sheet_dimensions(path: &Path) -> HashMap<String, u32> {
             .map_err(crate::Error::from)?;
         let wb = xml_member(&mut archive, "xl/workbook.xml")?;
         let rel = xml_member(&mut archive, "xl/_rels/workbook.xml.rels")?;
-        let wb = parse_xml(&wb)?;
-        let rel = parse_xml(&rel)?;
+        let wb = parse_xml_part(&wb)?;
+        let rel = parse_xml_part(&rel)?;
         let targets: HashMap<_, _> = rel
             .descendants()
             .filter(|n| named(*n, "Relationship"))
