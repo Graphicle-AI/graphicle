@@ -602,8 +602,9 @@ fn too_deep(path: &Path, source: &str) -> Option<usize> {
 /// On a source without errors this is the tree's depth.
 fn oxc_depth_bound(tree: &tree_sitter::Tree, stop: usize) -> usize {
     let weight = |node: tree_sitter::Node<'_>| {
+        // `child_count` is `usize` or `u32` depending on the runtime.
         1 + if node.is_error() {
-            node.child_count()
+            super::base::ts_index::<usize, _>(node.child_count()).unwrap_or(usize::MAX / 2)
         } else {
             0
         }
