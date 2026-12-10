@@ -155,6 +155,22 @@ extraction output changed (AST cache schema 14).
 - `--bytes-per-token` outside 1 to 16 and `--prefix-share` outside 0.1
   to 1 are refused, `NaN` and infinities included (#69, by
   @leninworld).
+- Read-only mode: model calls no longer write the spend log or the pack
+  calibration, and a profile with `max_cost_per_day` is refused before
+  sending, since its day cap needs the log (#68, by @leninworld).
+- Python SDK: `Client` checks `timeout` before any request is sent (a
+  finite number above zero; `timeout=None`, which used to mean no limit,
+  now raises `ValueError`), and a split `import_documents` checks
+  `deleted_ids` first and sends them once, with the last batch (#72, by
+  @Pybsama).
+- `--max-cost` (`see`, `wiki build`, `wiki update`, `wiki check`,
+  `wiki hook`) refuses `NaN`, infinities, zero and negative values when
+  the command line is read, dry runs included (#73, by @leninworld).
+- Memory: a question's time period no longer stops at the first match it
+  rejects ("500 days ago", "past 0 days", an impossible date); the later
+  phrases are still tried (#74, by @Pybsama).
+- An empty `HOME` counts as unset on macOS and Linux, so user-level paths
+  no longer resolve inside the current folder (#75, by @leninworld).
 
 ### After upgrading
 
