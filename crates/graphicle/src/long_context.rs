@@ -201,7 +201,8 @@ pub fn calibration(store: &Store, name: &str, profile: &model::Profile) -> Optio
 }
 
 /// Record a call's ratio of the provider's prompt tokens to the estimate,
-/// averaged with the earlier one.
+/// averaged with the earlier one. Nothing is recorded in read-only mode
+/// ([`crate::db::read_only`]).
 pub fn record_calibration(
     store: &Store,
     name: &str,
@@ -209,7 +210,7 @@ pub fn record_calibration(
     prompt_tokens: u64,
     estimated: usize,
 ) {
-    if estimated == 0 || prompt_tokens == 0 {
+    if estimated == 0 || prompt_tokens == 0 || crate::db::read_only() {
         return;
     }
     let ratio = (prompt_tokens as f64 / estimated as f64).clamp(0.3, 2.0);
