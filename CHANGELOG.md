@@ -31,7 +31,10 @@ extraction output changed (AST cache schema 14).
   above the folder being extracted, or above its repository, is never
   taken for the theme folder, whether these folders are named through
   links or not. Two extractions running at the same time in one
-  process each keep their own bound.
+  process each keep their own bound. When a folder and a repository
+  inside it are scanned at once, files in the repository are bounded by
+  the repository, and a file that cannot itself be resolved, such as a
+  link loop, is bounded as any other file in its folder.
 - A Canvas page for large graphs, from Graphify: when the node limit is
   raised (`export html --node-limit` or `GRAPHICLE_VIZ_NODE_LIMIT`) and a
   graph has more than 5,000 nodes, `graph.html` is drawn on a canvas with a
