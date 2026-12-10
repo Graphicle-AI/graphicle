@@ -1,6 +1,7 @@
 //! Platform helpers for the few places where Windows differs from macOS and
 //! Linux. On macOS and Linux every function here does exactly what the code
-//! it replaced did; the Windows branches sit behind `cfg(windows)`.
+//! it replaced did, except that `home_dir` treats an empty `HOME` as unset;
+//! the Windows branches sit behind `cfg(windows)`.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -103,18 +104,23 @@ fn reserved_name(name: &str) -> bool {
     stem.len() <= 4 && RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r))
 }
 
-/// The user's home folder: `HOME` on macOS and Linux, as before. On Windows
+/// The user's home folder: non-empty `HOME` on macOS and Linux. On Windows
 /// `std::env::home_dir()` (`USERPROFILE`, then the profile API), as the
 /// engine reads it; `HOME`, which Git Bash sets, is not used.
 pub fn home_dir() -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
-        std::env::var_os("HOME").map(PathBuf::from)
+        home_from_env(std::env::var_os("HOME"))
     }
     #[cfg(windows)]
     {
         std::env::home_dir().filter(|p| p.is_absolute())
     }
+}
+
+#[cfg(not(windows))]
+fn home_from_env(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|value| !value.is_empty()).map(PathBuf::from)
 }
 
 /// `%LOCALAPPDATA%`, else `AppData\Local` in the home folder.
@@ -462,6 +468,17 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn empty_home_is_unset() {
+        assert_eq!(home_from_env(None), None);
+        assert_eq!(home_from_env(Some(std::ffi::OsString::new())), None);
+        assert_eq!(
+            home_from_env(Some(std::ffi::OsString::from("/home/alice"))),
+            Some(PathBuf::from("/home/alice"))
+        );
+    }
 
     #[test]
     fn verbatim_paths_lose_their_prefix_when_safe() {
