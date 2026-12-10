@@ -4,7 +4,7 @@
 //! per id.
 use graphicle::api::{ExtractOptions, extract};
 use graphicle::extractors::css::extract_css;
-use graphicle::extractors::liquid::{extract_liquid, settings_schema, strip_liquid};
+use graphicle::extractors::liquid::{extract_liquid, strip_liquid};
 use graphicle::extractors::shopify_theme_json::extract_shopify_theme_json;
 use graphicle::ids::make_id;
 use serde_json::Value;
@@ -99,6 +99,7 @@ fn a_theme_root_above_the_repository_is_not_used() {
 #[cfg(unix)]
 #[test]
 fn theme_files_linked_out_of_the_root_are_not_read() {
+    use graphicle::extractors::liquid::settings_schema;
     let (_d, base) = tmp();
     write(
         &base.join("outside/settings_schema.json"),

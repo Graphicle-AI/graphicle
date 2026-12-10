@@ -1573,7 +1573,7 @@ fn js_members(path: &Path, parsed: &Parsed, nodes: &[Node<'_>], f: &mut JsFileFa
         }
     }
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn js_file_facts(path: &Path, parsed: &Parsed) -> JsFileFacts {
     js_file_facts_with(path, parsed, None)
 }
