@@ -2847,8 +2847,15 @@ mod tests {
         std::os::unix::fs::symlink(base.join("sections"), base.join("alias")).unwrap();
         let looped = base.join("sections/loop.liquid");
         std::os::unix::fs::symlink("loop.liquid", &looped).unwrap();
-        assert!(fsutil::resolve_missing(&looped).is_err(), "the loop resolves");
-        assert_eq!(find_theme_root(&looped), Some(base.clone()), "no root named");
+        assert!(
+            fsutil::resolve_missing(&looped).is_err(),
+            "the loop resolves"
+        );
+        assert_eq!(
+            find_theme_root(&looped),
+            Some(base.clone()),
+            "no root named"
+        );
         let _named = fsutil::name_root(&base.join("alias"));
         assert_eq!(find_theme_root(&looped), None, "named through a link");
     }
