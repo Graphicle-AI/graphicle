@@ -265,3 +265,103 @@ fn adversarial_theme_files_take_linear_time() {
     });
     assert!(arr(&result["nodes"]).len() > 60_000);
 }
+
+/// A folder above an extraction root the caller named is not taken for a
+/// file's theme root, in a folder that is in no repository either.
+#[test]
+fn a_theme_root_above_a_named_extraction_root_is_not_used() {
+    let (_d, base) = tmp();
+    write(
+        &base.join("layout/theme.liquid"),
+        "{{ content_for_layout }}\n",
+    );
+    write(&base.join("snippets/card.liquid"), "<div>card</div>\n");
+    let page = base.join("sections/page.liquid");
+    write(&page, "{% render 'card' %}\n");
+    let out = extract(
+        std::slice::from_ref(&page),
+        &ExtractOptions {
+            root: Some(base.join("sections")),
+            use_cache: false,
+            parallel: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let outside = base
+        .join("snippets/card.liquid")
+        .to_string_lossy()
+        .into_owned();
+    for edge in arr(&out["edges"]) {
+        assert_ne!(edge["target_file"], outside, "{edge}");
+        assert_ne!(edge["relation"], "imports", "{edge}");
+    }
+}
+
+/// A file named through a link to its repository is bounded by that
+/// repository like a file named by its own path: the folder above the
+/// repository is not taken for its theme root.
+#[cfg(unix)]
+#[test]
+fn a_file_named_through_a_link_keeps_its_repository_bound() {
+    let (_d, base) = tmp();
+    write(
+        &base.join("layout/theme.liquid"),
+        "{{ content_for_layout }}\n",
+    );
+    write(&base.join("snippets/card.liquid"), "<div>card</div>\n");
+    let repo = base.join("repo");
+    for dir in [".git/objects", ".git/refs"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    write(&repo.join(".git/HEAD"), "ref: refs/heads/main\n");
+    write(&repo.join("sections/page.liquid"), "{% render 'card' %}\n");
+    std::os::unix::fs::symlink(&repo, base.join("alias")).unwrap();
+    let page = base.join("alias/sections/page.liquid");
+    let out = extract(
+        std::slice::from_ref(&page),
+        &ExtractOptions {
+            use_cache: false,
+            parallel: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let outside = base
+        .join("snippets/card.liquid")
+        .to_string_lossy()
+        .into_owned();
+    for edge in arr(&out["edges"]) {
+        assert_ne!(edge["target_file"], outside, "{edge}");
+        assert_ne!(edge["relation"], "imports", "{edge}");
+    }
+}
+
+/// A schema whose string holds `\"t:` 300,000 times (each one a place a
+/// key's quoted text could start) is searched for its keys in linear time.
+#[test]
+fn escaped_key_openers_in_a_schema_take_linear_time() {
+    let (_d, base) = tmp();
+    let info = "\\\"t:".repeat(300_000);
+    let root = theme(
+        &base,
+        &[
+            (
+                "sections/keys.liquid",
+                format!(
+                    "{{% schema %}}\n{{\"name\": \"t:a\", \"info\": \"{info}\"}}\n{{% endschema %}}\n"
+                ),
+            ),
+            ("locales/en.default.schema.json", r#"{"a": "A"}"#.into()),
+        ],
+    );
+    let path = root.join("sections/keys.liquid");
+    let result = within("schema keys", move || extract_liquid(&path));
+    assert!(result.get("error").is_none(), "{}", result["error"]);
+    let key = make_id(["liquid_t_schema", "a"]);
+    assert!(
+        arr(&result["edges"]).iter().any(|e| e["target"] == key.as_str()),
+        "{}",
+        result["edges"]
+    );
+}
