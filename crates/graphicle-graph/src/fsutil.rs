@@ -102,47 +102,69 @@ pub fn begin_scan(root: &Path) -> ScanScope {
     ScanScope(Some(root))
 }
 
-/// The roots that extraction runs were given explicitly
-/// (`ExtractOptions::root`), while they run.
-static NAMED_ROOTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+/// An extraction root its caller named (`ExtractOptions::root`): as given
+/// (absolute) and with links resolved.
+#[derive(Clone, Debug)]
+pub(crate) struct NamedPaths {
+    pub(crate) spelled: PathBuf,
+    pub(crate) resolved: PathBuf,
+}
 
-/// An extraction run whose root its caller named, for [`root_is_named`];
-/// dropping it ends that.
+impl NamedPaths {
+    /// `root` as given and resolved.
+    pub(crate) fn of(root: &Path) -> Self {
+        let spelled = crate::detect_ignore::absolute_lexical(root);
+        let resolved = resolve_missing(&spelled).unwrap_or_else(|_| spelled.clone());
+        Self { spelled, resolved }
+    }
+
+    /// Whether `path` (absolute) lies in the root, compared as spelled or,
+    /// with `real` its resolved form, with links resolved.
+    pub(crate) fn holds(&self, path: &Path, real: Option<&Path>) -> bool {
+        lexically_within(&self.spelled, path)
+            || real.is_some_and(|real| {
+                lexically_within(&self.spelled, real) || real.starts_with(&self.resolved)
+            })
+    }
+}
+
+thread_local! {
+    /// The root the caller named for the extraction running on this thread
+    /// ([`name_root`]); work moved to another thread carries it
+    /// ([`crate::par::with_parse_stack`]).
+    static NAMED_ROOT: RefCell<Option<NamedPaths>> = const { RefCell::new(None) };
+}
+
+/// An extraction whose root its caller named, for [`named_root`]; dropping
+/// it restores what the thread had before.
 #[must_use = "the root stops counting as named when the scope is dropped"]
-pub struct NamedRoot(Option<PathBuf>);
+pub struct NamedRoot(Option<Option<NamedPaths>>);
 impl Drop for NamedRoot {
     fn drop(&mut self) {
-        if let Some(root) = self.0.take() {
-            let mut named = NAMED_ROOTS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(index) = named.iter().position(|r| *r == root) {
-                named.swap_remove(index);
-            }
+        if let Some(outer) = self.0.take() {
+            NAMED_ROOT.with(|named| *named.borrow_mut() = outer);
         }
     }
 }
 
-/// Record that the caller named `root` as the extraction root, until the
-/// scope is dropped: a reader that looks beyond a file for its project
-/// (the Shopify theme root) stops at it.
+/// Record, for this thread until the scope is dropped, that the caller of
+/// the extraction running here named `root` as its root: a reader that
+/// looks beyond a file for its project (the Shopify theme root) stops at it.
+/// It belongs to this extraction alone: another extraction of the same
+/// folder, on another thread, is not affected.
 pub fn name_root(root: &Path) -> NamedRoot {
-    let root = crate::detect_ignore::absolute_lexical(root);
-    NAMED_ROOTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(root.clone());
-    NamedRoot(Some(root))
+    carry_named_root(Some(NamedPaths::of(root)))
 }
 
-/// Whether a running extraction was given `root` (a scan root, as
-/// [`scan_root_of`] returns it) as its root by its caller.
-pub(crate) fn root_is_named(root: &Path) -> bool {
-    NAMED_ROOTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .any(|r| r == root)
+/// Make `named` this thread's named root ([`name_root`]), as the thread
+/// that handed work over had it.
+pub(crate) fn carry_named_root(named: Option<NamedPaths>) -> NamedRoot {
+    NamedRoot(Some(NAMED_ROOT.with(|slot| slot.replace(named))))
+}
+
+/// The root the caller of this thread's extraction named, if any.
+pub(crate) fn named_root() -> Option<NamedPaths> {
+    NAMED_ROOT.with(|named| named.borrow().clone())
 }
 
 /// Whether a reader may look at `path` (GHSA-g6c9-j4vm-mwq4). A local path
@@ -304,6 +326,26 @@ pub(crate) fn scan_root_of(path: &Path) -> Option<PathBuf> {
         .iter()
         .find(|root| lexically_within(root, path))
         .cloned()
+}
+
+/// [`scan_root_of`] for `path` (absolute) as spelled or, with `real` its
+/// resolved form, with links resolved on either side: a scan begun through
+/// a link holds the files under the folder it names.
+pub(crate) fn scan_root_holding(path: &Path, real: Option<&Path>) -> Option<PathBuf> {
+    if let Some(root) = scan_root_of(path).or_else(|| real.and_then(scan_root_of)) {
+        return Some(root);
+    }
+    let real = real?;
+    let holds = |root: &PathBuf| resolve_missing(root).is_ok_and(|root| real.starts_with(root));
+    if let Some(root) = crate::extractors::markdown::active_scan_root() {
+        let root = crate::detect_ignore::absolute_lexical(&root);
+        return holds(&root).then_some(root);
+    }
+    let scans = SCANS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    scans.into_iter().find(holds)
 }
 
 /// Read a file whose path, or a link on the way to it, a scanned repository

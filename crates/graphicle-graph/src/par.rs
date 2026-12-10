@@ -124,13 +124,15 @@ fn started_workers<R: Send>(workers: usize, work: &(impl Fn() -> R + Sync)) -> O
 
 /// The calling thread's scoped state that work moved to a parse thread
 /// still needs: `.graphiclerc` language overrides, the program name, the
-/// extractors' scan roots and the JavaScript source corpus.
+/// extractors' scan roots, the JavaScript source corpus and the extraction
+/// root its caller named.
 struct Carried {
     overrides: crate::rcfile::Snapshot,
     program: &'static str,
     markdown_root: Option<std::path::PathBuf>,
     engine_root: Option<std::path::PathBuf>,
     corpus: Option<crate::extractors::resolution_js::SourceCorpus>,
+    named_root: Option<crate::fsutil::NamedPaths>,
     #[cfg(test)]
     json_only: bool,
 }
@@ -143,6 +145,7 @@ impl Carried {
             markdown_root: crate::extractors::markdown::active_scan_root(),
             engine_root: crate::extractors::engine::active_scan_root(),
             corpus: crate::extractors::resolution_js::current_source_corpus(),
+            named_root: crate::fsutil::named_root(),
             #[cfg(test)]
             json_only: crate::resolver_registry::json_only(),
         }
@@ -155,6 +158,7 @@ impl Carried {
         let _markdown = crate::extractors::markdown::carry_scan_root(self.markdown_root);
         let _engine = crate::extractors::engine::enter_scan_root(self.engine_root.as_deref());
         let _corpus = crate::extractors::resolution_js::enter_source_corpus(self.corpus);
+        let _named = crate::fsutil::carry_named_root(self.named_root);
         crate::cli::with_program(self.program, f)
     }
 }

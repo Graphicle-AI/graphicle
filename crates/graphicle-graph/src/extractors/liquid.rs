@@ -305,11 +305,10 @@ fn json_string_hits(text: &str, needles: &[String]) -> Vec<(usize, usize)> {
 
 /// `_find_theme_root`: the nearest of a file's three parent folders that
 /// holds `layout/theme.liquid`. During a scan, only folders inside its
-/// bound are probed (upstream also looks above it), so a theme folder
-/// outside is never read: the extraction root when the caller named one,
-/// else the repository the scan root lies in (its version-control root). A
-/// scan with neither keeps upstream's three levels. A `layout/theme.liquid`
-/// that is a link out of its folder does not count.
+/// bound ([`scan_bound`]) are probed (upstream also looks above it), so a
+/// theme folder outside is never read. A scan with no bound keeps
+/// upstream's three levels. A `layout/theme.liquid` that is a link out of
+/// its folder does not count.
 pub fn find_theme_root(path: &Path) -> Option<PathBuf> {
     let bound = scan_bound(path);
     path.ancestors()
@@ -327,22 +326,42 @@ pub fn find_theme_root(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// The resolved folder a theme root must lie in during the scan of `path`
-/// ([`fsutil::scan_root_of`], for the path as spelled or resolved): the
-/// scan root when the caller named it as the extraction root, else its
-/// version-control root. Cached per scan root until a scan begins or ends.
+/// Which bound comes first when a file lies both in an extraction root its
+/// caller named and in a repository: `false` stops the theme search at the
+/// named root; `true` lets it climb to the repository's root (a theme
+/// folder above the named subfolder is found), and only outside any
+/// repository does the named root bound it.
+const REPOSITORY_BEFORE_NAMED_ROOT: bool = false;
+
+/// The resolved folder a theme root must lie in for `path`: the extraction
+/// root that the caller of this thread's extraction named
+/// ([`fsutil::name_root`]) when `path` lies in it, and the version-control
+/// root of the scan `path` lies in ([`fsutil::scan_root_holding`]), in the
+/// order [`REPOSITORY_BEFORE_NAMED_ROOT`] sets; `None` with neither. Paths
+/// and roots match as spelled or with links resolved. The repository is
+/// cached per scan root until a scan begins or ends.
 fn scan_bound(path: &Path) -> Option<PathBuf> {
+    let lexical = crate::detect_ignore::absolute_lexical(path);
+    let real = fsutil::resolve_missing(&lexical).ok();
+    let named = fsutil::named_root().filter(|named| named.holds(&lexical, real.as_deref()));
+    let repository = || {
+        let scan = fsutil::scan_root_holding(&lexical, real.as_deref())
+            .or_else(|| named.as_ref().map(|named| named.spelled.clone()))?;
+        repository_of(scan)
+    };
+    let named = named.as_ref().map(|named| named.resolved.clone());
+    if REPOSITORY_BEFORE_NAMED_ROOT {
+        repository().or(named)
+    } else {
+        named.or_else(repository)
+    }
+}
+
+/// The version-control root of `scan` (a scan root), cached until a scan
+/// begins or ends.
+fn repository_of(scan: PathBuf) -> Option<PathBuf> {
     type Bounds = HashMap<PathBuf, (u64, Option<PathBuf>)>;
     static BOUNDS: LazyLock<Mutex<Bounds>> = LazyLock::new(Mutex::default);
-    let lexical = crate::detect_ignore::absolute_lexical(path);
-    let scan = fsutil::scan_root_of(&lexical).or_else(|| {
-        fsutil::resolve_missing(&lexical)
-            .ok()
-            .and_then(|real| fsutil::scan_root_of(&real))
-    })?;
-    if fsutil::root_is_named(&scan) {
-        return fsutil::resolve_missing(&scan).ok();
-    }
     let generation = fsutil::scan_generation();
     if let Some((at, found)) = BOUNDS.lock().unwrap_or_else(|e| e.into_inner()).get(&scan)
         && *at == generation

@@ -1038,11 +1038,12 @@ fn records_in(
             .unwrap_or(&default_root(paths)),
     );
     // A root the caller named bounds what the readers look at beyond a file
-    // (the Shopify theme root).
-    let _named = options
+    // (the Shopify theme root): each file's extraction, on whichever thread
+    // runs it, knows it ([`crate::fsutil::name_root`]).
+    let named = options
         .root
         .is_some()
-        .then(|| crate::fsutil::name_root(&root));
+        .then(|| crate::fsutil::NamedPaths::of(&root));
     // Project-level extension -> language declarations (#2961), active for
     // this run (and handed to its workers below).
     let overrides = crate::rcfile::activate_language_overrides(&root);
@@ -1220,6 +1221,7 @@ fn records_in(
     let extract_one = |index: usize, path: &Path| {
         let profiled = crate::profile::enabled().then(std::time::Instant::now);
         let _corpus = extractors::resolution_js::enter_source_corpus(corpus.clone());
+        let _named = crate::fsutil::carry_named_root(named.clone());
         let mut value = extract_file(path, Some(&root));
         // The files the result names as resolved, for the early stop
         // (`inputs`): a cache hit checks them again (`ExtractionCache`).
