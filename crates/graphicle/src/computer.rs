@@ -529,7 +529,12 @@ pub struct Args {
     pub steps: u64,
     /// The run's cap in US dollars at the profile's price: a step whose
     /// worst case would bring the run over it is not sent.
-    #[arg(long, value_name = "USD", default_value_t = 3.0)]
+    #[arg(
+        long,
+        value_name = "USD",
+        default_value_t = 3.0,
+        value_parser = crate::cli::positive_cost
+    )]
     pub max_cost: f64,
     /// Output tokens a step may use at most.
     #[arg(long, value_name = "TOKENS", default_value_t = DEFAULT_OUTPUT_TOKENS, value_parser = clap::value_parser!(u64).range(256..=131_072))]

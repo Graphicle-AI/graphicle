@@ -58,7 +58,12 @@ pub struct Args {
     #[arg(long, value_name = "NAME")]
     pub model: Option<String>,
     /// The model pass's cap in US dollars at the profile's price.
-    #[arg(long, value_name = "USD", default_value_t = 1.0)]
+    #[arg(
+        long,
+        value_name = "USD",
+        default_value_t = 1.0,
+        value_parser = crate::cli::positive_cost
+    )]
     pub max_cost: f64,
     /// Stale doc mentions, and stale memories, the model reads at most.
     #[arg(long, value_name = "N", default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..=200))]
