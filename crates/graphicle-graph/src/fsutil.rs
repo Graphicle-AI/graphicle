@@ -102,6 +102,49 @@ pub fn begin_scan(root: &Path) -> ScanScope {
     ScanScope(Some(root))
 }
 
+/// The roots that extraction runs were given explicitly
+/// (`ExtractOptions::root`), while they run.
+static NAMED_ROOTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// An extraction run whose root its caller named, for [`root_is_named`];
+/// dropping it ends that.
+#[must_use = "the root stops counting as named when the scope is dropped"]
+pub struct NamedRoot(Option<PathBuf>);
+impl Drop for NamedRoot {
+    fn drop(&mut self) {
+        if let Some(root) = self.0.take() {
+            let mut named = NAMED_ROOTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(index) = named.iter().position(|r| *r == root) {
+                named.swap_remove(index);
+            }
+        }
+    }
+}
+
+/// Record that the caller named `root` as the extraction root, until the
+/// scope is dropped: a reader that looks beyond a file for its project
+/// (the Shopify theme root) stops at it.
+pub fn name_root(root: &Path) -> NamedRoot {
+    let root = crate::detect_ignore::absolute_lexical(root);
+    NAMED_ROOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(root.clone());
+    NamedRoot(Some(root))
+}
+
+/// Whether a running extraction was given `root` (a scan root, as
+/// [`scan_root_of`] returns it) as its root by its caller.
+pub(crate) fn root_is_named(root: &Path) -> bool {
+    NAMED_ROOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|r| r == root)
+}
+
 /// Whether a reader may look at `path` (GHSA-g6c9-j4vm-mwq4). A local path
 /// may always be looked at. One on another machine ([`is_unc_like`]) only
 /// while no scan is in progress (the paths the user gives), or when it lies
@@ -191,6 +234,12 @@ pub fn forget_link_checks() {
 /// ends, and by [`forget_link_checks`], so the folders each thread has
 /// found free of links to another machine ([`may_follow`]) are checked again.
 static SCAN_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// [`SCAN_GENERATION`]: answers cached against it hold until a scan begins
+/// or ends or [`forget_link_checks`] runs.
+pub(crate) fn scan_generation() -> u64 {
+    SCAN_GENERATION.load(Ordering::Relaxed)
+}
 thread_local! {
     static LINK_FREE: RefCell<(u64, HashSet<PathBuf>)> = RefCell::new((0, HashSet::new()));
 }

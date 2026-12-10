@@ -1037,6 +1037,9 @@ fn records_in(
             .or(options.cache_root.as_deref())
             .unwrap_or(&default_root(paths)),
     );
+    // A root the caller named bounds what the readers look at beyond a file
+    // (the Shopify theme root).
+    let _named = options.root.is_some().then(|| crate::fsutil::name_root(&root));
     // Project-level extension -> language declarations (#2961), active for
     // this run (and handed to its workers below).
     let overrides = crate::rcfile::activate_language_overrides(&root);
@@ -3537,6 +3540,11 @@ pub fn dispatch(r: &Value) -> Result<Value> {
         };
         crate::fsutil::begin_scan(folder)
     });
+    let _named = options
+        .root
+        .as_deref()
+        .filter(|_| action == "file")
+        .map(crate::fsutil::name_root);
     Ok(match action {
         "extractor" => json!(get_extractor(path)),
         "header_kind" => json!(header_kind(path, r["objc"] == true)),

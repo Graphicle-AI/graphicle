@@ -218,14 +218,103 @@ impl<'s> EndTags<'s> {
     }
 }
 
+/// Every occurrence in `text` of each of `needles`, JSON strings that start
+/// with `"t:` (`(offset, needle index)`, by offset), as a substring search
+/// per needle finds them, in time linear in `text` and the needles.
+///
+/// A needle ends at its first unescaped `"`, so an occurrence starting at
+/// offset `s` ends where a scan from `s + 1` that steps over `\x` pairs
+/// first meets a `"`. Scans from different `"t:` offsets that meet at one
+/// offset go on together, so one pass finds each scan's end; the scans
+/// that end at one `"` all started after the previous scan ended, and the
+/// needles among them are found by walking back from that `"` through a
+/// trie of the reversed needles, never further back than the first of
+/// them.
+fn json_string_hits(text: &str, needles: &[String]) -> Vec<(usize, usize)> {
+    const OPEN: &[u8] = b"\"t:";
+    let bytes = text.as_bytes();
+    let mut out = vec![];
+    if needles.is_empty() {
+        return out;
+    }
+    // The trie of reversed needles: node 0 is the root.
+    let mut edges: HashMap<(usize, u8), usize> = HashMap::new();
+    let mut ends: HashMap<usize, usize> = HashMap::new();
+    let mut nodes = 1;
+    for (index, needle) in needles.iter().enumerate() {
+        let mut node = 0;
+        for &b in needle.as_bytes().iter().rev() {
+            node = *edges.entry((node, b)).or_insert_with(|| {
+                nodes += 1;
+                nodes - 1
+            });
+        }
+        ends.entry(node).or_insert(index);
+    }
+    // Starts of the scans running together, and the offset they are at.
+    let mut group: Vec<usize> = vec![];
+    let mut i = 0;
+    while i < bytes.len() {
+        if group.is_empty() {
+            let Some(p) = text[i..].find("\"t:") else {
+                break;
+            };
+            group.push(i + p);
+            i += p + 1;
+            continue;
+        }
+        match bytes[i] {
+            b'\\' => {
+                // The pair `\x`: a scan from an `x` that opens a needle
+                // continues from the same offset as these.
+                if bytes[i + 1..].starts_with(OPEN) {
+                    group.push(i + 1);
+                }
+                i += 2;
+            }
+            b'"' => {
+                // These scans end here: the needles among them.
+                let (first, mut node) = (group[0], 0);
+                let mut at = i;
+                let mut found = vec![];
+                loop {
+                    let Some(&next) = edges.get(&(node, bytes[at])) else {
+                        break;
+                    };
+                    node = next;
+                    if let Some(&index) = ends.get(&node)
+                        && group.binary_search(&at).is_ok()
+                    {
+                        found.push((at, index));
+                    }
+                    if at == first {
+                        break;
+                    }
+                    at -= 1;
+                }
+                out.extend(found.into_iter().rev());
+                group.clear();
+                // The `"` may open a needle itself.
+                if bytes[i..].starts_with(OPEN) {
+                    group.push(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
 /// `_find_theme_root`: the nearest of a file's three parent folders that
-/// holds `layout/theme.liquid`. During a scan of a repository, only folders
-/// inside that repository are probed (upstream also looks above it), so a
-/// theme folder outside the repository is never read. The repository is
-/// the version-control root of the scan root; a scan of a folder that is in
-/// no repository keeps upstream's three levels.
+/// holds `layout/theme.liquid`. During a scan, only folders inside its
+/// bound are probed (upstream also looks above it), so a theme folder
+/// outside is never read: the extraction root when the caller named one,
+/// else the repository the scan root lies in (its version-control root). A
+/// scan with neither keeps upstream's three levels. A `layout/theme.liquid`
+/// that is a link out of its folder does not count.
 pub fn find_theme_root(path: &Path) -> Option<PathBuf> {
-    let bound = repository_bound(path);
+    let bound = scan_bound(path);
     path.ancestors()
         .skip(1)
         .take(THEME_ROOT_LEVELS)
@@ -234,24 +323,40 @@ pub fn find_theme_root(path: &Path) -> Option<PathBuf> {
                 fsutil::resolve_missing(parent).is_ok_and(|real| real.starts_with(bound))
             })
         })
-        .find(|parent| inputs::is_file(&parent.join("layout").join("theme.liquid")))
+        .find(|parent| {
+            let marker = parent.join("layout").join("theme.liquid");
+            inside(parent, &marker) && inputs::is_file(&marker)
+        })
         .map(Path::to_path_buf)
 }
 
-/// The repository the scan of `path` lies in ([`fsutil::scan_root_of`],
-/// then its version-control root), cached per scan root.
-fn repository_bound(path: &Path) -> Option<PathBuf> {
-    static BOUNDS: LazyLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> =
-        LazyLock::new(Mutex::default);
-    let scan = fsutil::scan_root_of(&crate::detect_ignore::absolute_lexical(path))?;
-    if let Some(found) = BOUNDS.lock().unwrap_or_else(|e| e.into_inner()).get(&scan) {
+/// The resolved folder a theme root must lie in during the scan of `path`
+/// ([`fsutil::scan_root_of`], for the path as spelled or resolved): the
+/// scan root when the caller named it as the extraction root, else its
+/// version-control root. Cached per scan root until a scan begins or ends.
+fn scan_bound(path: &Path) -> Option<PathBuf> {
+    type Bounds = HashMap<PathBuf, (u64, Option<PathBuf>)>;
+    static BOUNDS: LazyLock<Mutex<Bounds>> = LazyLock::new(Mutex::default);
+    let lexical = crate::detect_ignore::absolute_lexical(path);
+    let scan = fsutil::scan_root_of(&lexical).or_else(|| {
+        fsutil::resolve_missing(&lexical)
+            .ok()
+            .and_then(|real| fsutil::scan_root_of(&real))
+    })?;
+    if fsutil::root_is_named(&scan) {
+        return fsutil::resolve_missing(&scan).ok();
+    }
+    let generation = fsutil::scan_generation();
+    if let Some((at, found)) = BOUNDS.lock().unwrap_or_else(|e| e.into_inner()).get(&scan)
+        && *at == generation
+    {
         return found.clone();
     }
     let found = crate::detect_ignore::find_vcs_root(&scan);
     BOUNDS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(scan, found.clone());
+        .insert(scan, (generation, found.clone()));
     found
 }
 
@@ -329,9 +434,10 @@ fn read_theme_json(root: &Path, path: &Path) -> Option<Value> {
 }
 
 /// `folder/*<suffix>` sorted by name, without links to another machine; a
-/// folder that is not a local folder lists nothing.
-fn glob_suffix(folder: &Path, suffix: &str) -> Vec<PathBuf> {
-    if !inputs::is_dir(folder) {
+/// folder that is not a local folder inside `root` (resolved) lists
+/// nothing, and is not looked at.
+fn glob_suffix(root: &Path, folder: &Path, suffix: &str) -> Vec<PathBuf> {
+    if !inside(root, folder) || !inputs::is_dir(folder) {
         return vec![];
     }
     inputs::listing(folder);
@@ -434,7 +540,7 @@ pub fn settings_schema(root: &Path) -> Option<Arc<SettingIds>> {
 type Locale = Option<(PathBuf, Arc<Value>)>;
 
 fn default_locale(root: &Path, suffix: &str) -> Locale {
-    let candidates = glob_suffix(&root.join("locales"), suffix);
+    let candidates = glob_suffix(root, &root.join("locales"), suffix);
     let [locale] = candidates.as_slice() else {
         return None;
     };
@@ -722,9 +828,9 @@ fn theme_index(root: &Path) -> Arc<ThemeIndex> {
     let mut files = vec![];
     for area in INDEXED_AREAS {
         let folder = root.join(area);
-        if inputs::is_dir(&folder) && inside(root, &folder) {
+        if inside(root, &folder) && inputs::is_dir(&folder) {
             files.extend(
-                glob_suffix(&folder, ".liquid")
+                glob_suffix(root, &folder, ".liquid")
                     .into_iter()
                     .take(MAX_INDEXED_FILES),
             );
@@ -918,7 +1024,7 @@ impl Collector {
             return;
         };
         let folder = self.root.join("blocks");
-        if !inputs::is_dir(&folder) || !inside(&self.root, &folder) {
+        if !inside(&self.root, &folder) || !inputs::is_dir(&folder) {
             return;
         }
         let linked: HashSet<String> = self
@@ -927,7 +1033,7 @@ impl Collector {
             .filter_map(|e| e["target_file"].as_str().filter(|s| !s.is_empty()))
             .map(str::to_string)
             .collect();
-        for block in glob_suffix(&folder, ".liquid")
+        for block in glob_suffix(&self.root, &folder, ".liquid")
             .into_iter()
             .take(MAX_INDEXED_FILES)
         {
@@ -1371,34 +1477,17 @@ impl Collector {
                 _ => {}
             }
         }
-        // Every quoted occurrence of each key, found in one pass over `text`
-        // (a search per key was quadratic in the number of keys): a needle
-        // is the key's JSON string, which runs from a `"` to the next
-        // unescaped `"`.
-        let needles: HashMap<String, &String> = keys
+        // Every occurrence of each key's JSON string in `text` (upstream finds
+        // them with a search per key, which is quadratic in the number of
+        // keys), in time linear in `text` ([`json_string_hits`]).
+        let needles: Vec<String> = keys
             .iter()
-            .map(|key| {
-                (
-                    serde_json::to_string(&format!("t:{key}")).unwrap_or_default(),
-                    key,
-                )
-            })
+            .map(|key| serde_json::to_string(&format!("t:{key}")).unwrap_or_default())
             .collect();
+        let keyed: Vec<&String> = keys.iter().collect();
         let mut hits: HashMap<&String, Vec<usize>> = HashMap::new();
-        if !needles.is_empty() {
-            let bytes = text.as_bytes();
-            for (at, _) in text.match_indices("\"t:") {
-                let mut end = at + 1;
-                while end < bytes.len() && bytes[end] != b'"' {
-                    end += if bytes[end] == b'\\' { 2 } else { 1 };
-                }
-                if end < bytes.len()
-                    && let Some(raw) = text.get(at..=end)
-                    && let Some(key) = needles.get(raw)
-                {
-                    hits.entry(*key).or_default().push(at);
-                }
-            }
+        for (at, needle) in json_string_hits(text, &needles) {
+            hits.entry(keyed[needle]).or_default().push(at);
         }
         let lines = LineIndex::new(text);
         for key in &keys {
@@ -1944,11 +2033,11 @@ fn py_tokens(text: &str) -> Vec<(usize, &str)> {
 fn theme_sources(root: &Path, asset_suffixes: &[&str], liquid: bool) -> Vec<PathBuf> {
     let mut files = vec![];
     let assets = root.join("assets");
-    if inputs::is_dir(&assets) && inside(root, &assets) {
+    if inside(root, &assets) && inputs::is_dir(&assets) {
         for suffix in asset_suffixes {
             // Capped like the Liquid folders (upstream lists every asset).
             files.extend(
-                glob_suffix(&assets, suffix)
+                glob_suffix(root, &assets, suffix)
                     .into_iter()
                     .take(MAX_INDEXED_FILES),
             );
@@ -1957,9 +2046,9 @@ fn theme_sources(root: &Path, asset_suffixes: &[&str], liquid: bool) -> Vec<Path
     if liquid {
         for area in THEME_LIQUID_DIRS {
             let folder = root.join(area);
-            if inputs::is_dir(&folder) && inside(root, &folder) {
+            if inside(root, &folder) && inputs::is_dir(&folder) {
                 files.extend(
-                    glob_suffix(&folder, ".liquid")
+                    glob_suffix(root, &folder, ".liquid")
                         .into_iter()
                         .take(MAX_INDEXED_FILES),
                 );
@@ -2523,5 +2612,64 @@ mod tests {
         let collector = Collector::new(&root.join("a.liquid"), &root);
         assert!(!collector.probe_file(&root.join("assets/target.svg")));
         assert!(collector.probe_file(&root.join("assets/inside.svg")));
+    }
+
+    /// Upstream's search: every occurrence of each needle, overlapping
+    /// ones included, by offset.
+    fn searched(text: &str, needles: &[String]) -> Vec<(usize, usize)> {
+        let mut out = vec![];
+        for (index, needle) in needles.iter().enumerate() {
+            let mut from = 0;
+            while let Some(p) = text.get(from..).and_then(|t| t.find(needle.as_str())) {
+                out.push((from + p, index));
+                from += p + 1;
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// The one-pass key search finds exactly what a search per key finds,
+    /// escaped quotes, keys inside other strings and unclosed strings
+    /// included.
+    #[test]
+    fn key_occurrences_match_a_search_per_key() {
+        let needles: Vec<String> = ["a", "a\"", "b\\\"t:a", "\"t:a", "", "x.y"]
+            .iter()
+            .map(|k| serde_json::to_string(&format!("t:{k}")).unwrap())
+            .collect();
+        let texts = [
+            r#"{"label": "t:a", "info": "t:x.y"}"#,
+            r#"{"note": "use \"t:a", "k": "t:a\"", "m": "t:"}"#,
+            r#""t:a""t:a" "\"t:a" "t:b\\\"t:a" \\"t:a" "t:a"#,
+            r#"{"info": "\"t:\"t:\"t:a\"t:\"", "label": "t:a"} "t:x.y""#,
+            r#""t:""t:a"\"t:a\""t:x.y"#,
+            "",
+            "\"t:",
+            "\\\"t:a\"",
+        ];
+        for text in texts {
+            assert_eq!(
+                json_string_hits(text, &needles),
+                searched(text, &needles),
+                "{text}"
+            );
+        }
+        // Every arrangement of a few pieces.
+        let pieces = ["\"t:", "a", "\\", "\"", "x.y", "\\\""];
+        let mut texts = vec![String::new()];
+        for _ in 0..5 {
+            texts = texts
+                .iter()
+                .flat_map(|t| pieces.iter().map(move |p| format!("{t}{p}")))
+                .collect();
+            for text in &texts {
+                assert_eq!(
+                    json_string_hits(text, &needles),
+                    searched(text, &needles),
+                    "{text}"
+                );
+            }
+        }
     }
 }
