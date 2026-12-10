@@ -39,6 +39,8 @@ mod easy_review;
 mod easy_setup;
 mod embedding_batch;
 mod embedding_workflow;
+#[cfg(not(windows))]
+mod empty_home;
 mod evidence_windows;
 mod expansion;
 mod fault_isolation;
