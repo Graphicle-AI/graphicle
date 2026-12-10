@@ -2784,4 +2784,64 @@ mod tests {
         });
         assert!(imports(&beside), "beside a named run: {beside}");
     }
+
+    /// A folder git takes for a repository.
+    fn git_repository(root: &Path) {
+        for folder in [".git/objects", ".git/refs"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
+    /// With an outer folder and a repository inside it scanned at once, the
+    /// repository bounds the theme search for its own files, whichever scan
+    /// began first and whether either was begun through a link: the theme
+    /// folder above it, in the outer folder, is not found.
+    #[cfg(unix)]
+    #[test]
+    fn the_deepest_of_nested_scans_bounds_the_theme_root() {
+        let _serial = crate::extractors::parse_cache::test_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let outer = base.join("outer");
+        let inner = outer.join("inner");
+        git_repository(&outer);
+        git_repository(&inner);
+        let page = theme_with_page(&outer, "inner/sections/page.liquid");
+        std::os::unix::fs::symlink(&outer, base.join("link_outer")).unwrap();
+        std::os::unix::fs::symlink(&inner, base.join("link_inner")).unwrap();
+        {
+            let _outer = fsutil::begin_scan(&outer);
+            assert_eq!(find_theme_root(&page), Some(outer.clone()), "outer alone");
+        }
+        for (first, second) in [
+            (outer.clone(), base.join("link_inner")),
+            (base.join("link_outer"), base.join("link_inner")),
+            (base.join("link_inner"), outer.clone()),
+            (outer.clone(), inner.clone()),
+        ] {
+            let _first = fsutil::begin_scan(&first);
+            let _second = fsutil::begin_scan(&second);
+            assert_eq!(find_theme_root(&page), None, "{first:?} then {second:?}");
+        }
+    }
+
+    /// A file that cannot itself be resolved (a link loop) under an
+    /// extraction root named through a link is still bounded by that root:
+    /// the theme folder above it is not found. With no root named it is.
+    #[cfg(unix)]
+    #[test]
+    fn an_unresolvable_file_under_a_named_root_is_still_bounded() {
+        let _serial = crate::extractors::parse_cache::test_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        theme_with_page(&base, "sections/page.liquid");
+        std::os::unix::fs::symlink(base.join("sections"), base.join("alias")).unwrap();
+        let looped = base.join("sections/loop.liquid");
+        std::os::unix::fs::symlink("loop.liquid", &looped).unwrap();
+        assert!(fsutil::resolve_missing(&looped).is_err(), "the loop resolves");
+        assert_eq!(find_theme_root(&looped), Some(base.clone()), "no root named");
+        let _named = fsutil::name_root(&base.join("alias"));
+        assert_eq!(find_theme_root(&looped), None, "named through a link");
+    }
 }
