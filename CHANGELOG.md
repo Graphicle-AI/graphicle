@@ -28,7 +28,8 @@ extraction output changed (AST cache schema 14).
   CSS classes are linked, so `affected` lists what uses a snippet or
   section. A target outside the theme folder, through a link included,
   gets no edge, and no file outside the theme folder is read; a folder
-  above the repository is never taken for the theme folder.
+  above the folder being extracted, or above its repository, is never
+  taken for the theme folder.
 - A Canvas page for large graphs, from Graphify: when the node limit is
   raised (`export html --node-limit` or `GRAPHICLE_VIZ_NODE_LIMIT`) and a
   graph has more than 5,000 nodes, `graph.html` is drawn on a canvas with a
@@ -66,9 +67,12 @@ extraction output changed (AST cache schema 14).
   has) is skipped with a warning and listed as a failed source, instead
   of being walked by the extractors, which could exhaust the stack and
   end the run. The same
-  limit applies to YAML files, XML project files and Maven POMs, and to
-  the `--precise` JavaScript and TypeScript pass. Files nested less
-  deeply are extracted in every kind of run, `serve --watch` included.
+  limit applies to YAML files, XML project files and Maven POMs
+  (counting the elements a POM's own entities expand to), and to the
+  `--precise` JavaScript and TypeScript pass, which also leaves out a
+  file that leaves that many brackets, tags or operators unfinished.
+  Files nested less deeply are extracted in every kind of run,
+  `serve --watch` included.
   Graphify skips such a file when it exceeds Python's recursion limit,
   which allows deeper files.
 - The engine reports Graphify 0.9.128 (`graph.info`, and the version
@@ -114,6 +118,12 @@ extraction output changed (AST cache schema 14).
   `import()` placeholders, salted ids and definitions are kept, C++
   include lines and Go embeds reach the resolver, and a frontmatter
   change to a Markdown file is no longer served from the cache.
+- A run on a system that refuses to start more threads goes on with the
+  threads it has, or on its own thread, instead of stopping with a
+  panic; the program reports the error if it cannot start its own.
+- `serve --watch`: a live update or background rebuild that fails with
+  an internal error is reported and retried like any failed rebuild;
+  live rebuilds no longer stop after one.
 - Two extractions running at the same time in one process (library
   callers, a resident server) no longer serve each other file contents
   read before an edit. This is a Graphicle fix; Graphify has no such
