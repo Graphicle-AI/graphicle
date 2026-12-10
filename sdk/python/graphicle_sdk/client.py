@@ -62,6 +62,7 @@ forwarded), and ``repr()`` omits it. Only the Python standard library is used.
 """
 from __future__ import annotations
 
+import collections.abc
 import email.utils
 import ipaddress
 import json
@@ -224,6 +225,23 @@ def _time_text(value: Union[str, date]) -> str:
     return value.isoformat() if isinstance(value, date) else str(value)
 
 
+def _validate_positive_timeout(value: Any, name: str = "timeout") -> Union[int, float]:
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value <= 0):
+        raise ValueError(f"{name} must be finite and positive")
+    return value
+
+
+def _normalize_deleted_ids(value: Any) -> List[str]:
+    if (isinstance(value, (str, bytes, bytearray, collections.abc.Mapping))
+            or not isinstance(value, collections.abc.Iterable)):
+        raise TypeError("deleted_ids must be an iterable of document ids")
+    ids = list(value)
+    if any(not isinstance(item, str) for item in ids):
+        raise TypeError("deleted_ids entries must be strings")
+    return ids
+
+
 class Client:
     """A connection to one Graphicle workspace.
 
@@ -251,7 +269,7 @@ class Client:
             raise ValueError("workspace and capability are required")
         self.url = url.rstrip("/")
         self.workspace = workspace
-        self.timeout = timeout
+        self.timeout = _validate_positive_timeout(timeout)
         self._capability = capability
         self._base = f"/api/workspaces/{urllib.parse.quote(workspace, safe='')}"
         handlers: List[urllib.request.BaseHandler] = [_NoRedirect()]
@@ -277,13 +295,14 @@ class Client:
         if (not path.startswith("/") or path.startswith("//") or "#" in path
                 or any(ord(c) <= 32 or ord(c) == 127 for c in path)):
             raise ValueError("path must start with a single / and contain no fragment or whitespace")
+        effective_timeout = _validate_positive_timeout(self.timeout if timeout is None else timeout)
         data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers = {"Accept": "application/json", "X-Workspace-Capability": self._capability}
         if data is not None:
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(self.url + path, data=data, headers=headers, method=method)
         try:
-            with self._opener.open(request, timeout=self.timeout if timeout is None else timeout) as response:
+            with self._opener.open(request, timeout=effective_timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as error:
             try:
@@ -296,8 +315,7 @@ class Client:
         except (urllib.error.URLError, OSError) as error:
             reason = getattr(error, "reason", error)
             if isinstance(reason, TimeoutError):
-                limit = self.timeout if timeout is None else timeout
-                message = f"Graphicle at {self.url} did not answer {path} within {limit} s"
+                message = f"Graphicle at {self.url} did not answer {path} within {effective_timeout} s"
             else:
                 message = f"Cannot reach Graphicle at {self.url}: {reason}"
             raise GraphicleError(None, message) from error
@@ -457,23 +475,32 @@ class Project:
         id replaces that document; a forgotten id is skipped and counted in ``forgotten_skipped``.
         Options: ``mode`` ("delta", default, or "snapshot", which removes documents not listed) and
         ``deleted_ids``. Large delta imports are split to fit the service's request limits; the
-        counts are summed.
+        counts are summed and ``deleted_ids`` is sent once on the final batch.
         """
+        request_options = _present(options)
+        raw_deleted_ids = request_options.pop("deleted_ids", None)
+        deleted_ids = None if raw_deleted_ids is None else _normalize_deleted_ids(raw_deleted_ids)
         prepared = []
         for document in documents:
             item = dict(document)
             item.setdefault("title", item.get("id"))
             prepared.append(item)
-        batches = [prepared] if options.get("mode") == "snapshot" else list(_batches(prepared))
+        batches = [prepared] if request_options.get("mode") == "snapshot" else (list(_batches(prepared)) or [[]])
         imported = skipped = 0
         result: Dict[str, Any] = {}
-        for batch in batches or [[]]:
+        last_batch = len(batches) - 1
+        for index, batch in enumerate(batches):
+            batch_options = (
+                request_options
+                if deleted_ids is None or index != last_batch
+                else {**request_options, "deleted_ids": deleted_ids}
+            )
             result = self.command("connector.import", connector_id=connector_id, documents=batch,
-                                  **_present(options))
+                                  **batch_options)
             imported += result.get("imported", 0)
             skipped += result.get("forgotten_skipped", 0)
         return {**result, "imported": imported, "forgotten_skipped": skipped,
-                "batches": max(1, len(batches))}
+                "batches": len(batches)}
 
     def files(self, **options: Any) -> Dict[str, Any]:
         """One page of authorized sources (``prefix`` matches the path/title, ``offset``, ``limit`` <= 500)."""
@@ -580,10 +607,10 @@ class Project:
         ``state``. Jobs run only while a worker runs (``graphicle serve`` or ``graphicle worker``).
         Each status request uses at most the remaining wait timeout.
         """
-        if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout < 0:
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout) or timeout < 0):
             raise ValueError("timeout must be finite and non-negative")
-        if isinstance(interval, bool) or not math.isfinite(interval) or interval <= 0:
-            raise ValueError("interval must be finite and positive")
+        _validate_positive_timeout(interval, "interval")
         deadline = time.monotonic() + timeout
         delay = min(0.05, interval)
         while True:
