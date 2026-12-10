@@ -4040,4 +4040,83 @@ mod tests {
             "{out}"
         );
     }
+
+    /// A library caller on a smaller stack than the parse stack gets an
+    /// error when the system refuses every parse thread, rather than the
+    /// files being extracted on its own stack, in parallel and sequential
+    /// runs. On a parse-stack thread (the program's command thread) the
+    /// files are extracted there.
+    #[test]
+    fn refused_parse_threads_are_an_error_off_the_parse_stack() {
+        struct Allow;
+        impl Drop for Allow {
+            fn drop(&mut self) {
+                crate::par::REFUSE_SPAWNS.with(|refuse| refuse.set(false));
+            }
+        }
+        let _serial = extractors::parse_cache::test_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let paths = (0..24)
+            .map(|i| {
+                let path = root.join(format!("m{i}.py"));
+                std::fs::write(&path, format!("def f{i}():\n    return {i}\n")).unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        let run = |parallel: bool| {
+            extract(
+                &paths,
+                &ExtractOptions {
+                    root: Some(root.clone()),
+                    cache_root: Some(root.join("graphicle-out")),
+                    use_cache: false,
+                    parallel,
+                    max_workers: Some(4),
+                    ..Default::default()
+                },
+            )
+        };
+        let labels = |out: &Value| {
+            out["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n["label"].as_str())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert!(!crate::par::on_parse_stack());
+        {
+            crate::par::REFUSE_SPAWNS.with(|refuse| refuse.set(true));
+            let _allow = Allow;
+            for parallel in [true, false] {
+                assert!(
+                    run(parallel).is_err(),
+                    "parallel {parallel}: extracted on the caller's stack"
+                );
+            }
+        }
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(crate::par::PARSE_STACK)
+                .spawn_scoped(scope, || {
+                    crate::par::mark_parse_stack();
+                    crate::par::REFUSE_SPAWNS.with(|refuse| refuse.set(true));
+                    for parallel in [true, false] {
+                        let out = run(parallel).unwrap();
+                        let labels = labels(&out);
+                        for i in [0, 23] {
+                            assert!(
+                                labels.iter().any(|l| l.starts_with(&format!("f{i}("))),
+                                "parallel {parallel}: f{i} missing from {labels:?}"
+                            );
+                        }
+                    }
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        });
+    }
 }

@@ -98,3 +98,33 @@ fn unfinished_prefix_runs_and_tags_do_not_overflow_the_precise_pass() {
         );
     }
 }
+
+/// Annex B's HTML-like comments: the main parser may read `<!--` and `-->`
+/// as a comment running to the end of the line, while oxc reads them as
+/// code in a module (`.mjs`, `.mts`: `<!--` in the middle of a line is `<`,
+/// `!`, `--`; `-->` is `--`, `>` in strict code). Nesting on such a line,
+/// closed or not, must not reach oxc unchecked.
+#[test]
+fn html_like_comments_do_not_hide_nesting_from_the_precise_pass() {
+    let parens = format!("{}x{}", "(".repeat(DEPTH), ")".repeat(DEPTH));
+    let nots = format!("{}x", "!".repeat(DEPTH));
+    let lines = [
+        ("x <!-- ", &parens),
+        ("let y = x <!-- ", &parens),
+        ("x = <!-- ", &parens),
+        ("x = --> ", &parens),
+        ("x\n--> ", &parens),
+        ("x <!-- ", &nots),
+        ("x = <!-- ", &nots),
+    ];
+    for ext in ["mjs", "mts", "js", "ts"] {
+        for (i, (head, tail)) in lines.iter().enumerate() {
+            let name = format!("comment{i}.{ext}");
+            let out = extract_precise(&name, format!("export let x = 0;\n{head}{tail}\n"));
+            assert!(
+                labels(&out).iter().any(|l| l.starts_with("fine")),
+                "{name}: the ordinary file is extracted"
+            );
+        }
+    }
+}

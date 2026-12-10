@@ -2669,4 +2669,100 @@ mod tests {
             }
         }
     }
+
+    /// A theme at `base` (`layout/theme.liquid`, `snippets/card.liquid`)
+    /// and `base/<page>` rendering the card.
+    fn theme_with_page(base: &Path, page: &str) -> PathBuf {
+        let write = |rel: &str, text: &str| {
+            let path = base.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        write("layout/theme.liquid", "{{ content_for_layout }}\n");
+        write("snippets/card.liquid", "<div>card</div>\n");
+        write(page, "{% render 'card' %}\n")
+    }
+
+    fn imports(out: &Value) -> bool {
+        out["edges"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| e["relation"] == "imports")
+    }
+
+    /// An extraction root named through a link bounds the theme search for
+    /// a file named by its real path below it, as one named by its own path
+    /// does; with no root named, the theme folder above is found.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_root_spelled_through_a_link_bounds_the_theme_root() {
+        let _serial = crate::extractors::parse_cache::test_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let page = theme_with_page(&base, "sections/page.liquid");
+        std::os::unix::fs::symlink(base.join("sections"), base.join("alias")).unwrap();
+        let file = |path: &Path, root: Option<&Path>| {
+            let mut request = json!({"action": "file", "path": path.to_string_lossy()});
+            if let Some(root) = root {
+                request["root"] = json!(root.to_string_lossy());
+            }
+            crate::extract::dispatch(&request).unwrap()
+        };
+        let unnamed = file(&page, None);
+        assert!(imports(&unnamed), "no root named: {unnamed}");
+        for (path, root) in [
+            (page.clone(), base.join("alias")),
+            (base.join("alias/page.liquid"), base.join("sections")),
+            (base.join("alias/page.liquid"), base.join("alias")),
+        ] {
+            let out = file(&path, Some(&root));
+            assert!(!imports(&out), "{path:?} under {root:?}: {out}");
+        }
+    }
+
+    /// Whether a root is named belongs to the extraction that named it: an
+    /// unnamed extraction of a folder keeps its repository bound while
+    /// another thread's extraction names the same folder.
+    #[test]
+    fn a_root_named_on_another_thread_does_not_bound_an_unnamed_extraction() {
+        let _serial = crate::extractors::parse_cache::test_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let repo = base.join("repo");
+        for folder in [".git/objects", ".git/refs"] {
+            std::fs::create_dir_all(repo.join(folder)).unwrap();
+        }
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let page = theme_with_page(&repo, "sub/sections/page.liquid");
+        let sections = repo.join("sub/sections");
+        let run = || {
+            crate::extract::extract(
+                std::slice::from_ref(&page),
+                &crate::extract::ExtractOptions {
+                    use_cache: false,
+                    parallel: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let alone = run();
+        assert!(imports(&alone), "alone: {alone}");
+        let (held, hold) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let beside = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _named = crate::fsutil::name_root(&sections);
+                held.send(()).unwrap();
+                let _ = released.recv();
+            });
+            hold.recv().unwrap();
+            let out = run();
+            release.send(()).unwrap();
+            out
+        });
+        assert!(imports(&beside), "beside a named run: {beside}");
+    }
 }
