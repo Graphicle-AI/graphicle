@@ -474,15 +474,15 @@ pub fn set_workers(workers: usize) {
     }
 }
 
-/// Apply `f` to every item, in parallel when the current run allows it, and
-/// return the results in item order. Always on [`crate::par::PARSE_STACK`]
-/// threads (a resolver walks syntax trees): the run's workers, or, when no
-/// run is active, `workers` is 1 or the input is small, one such thread
-/// (the caller's own when it has that stack: [`crate::par::with_parse_stack`]).
+/// Apply `f` to every item, in parallel when the current run allows it (on
+/// [`crate::par::PARSE_STACK`] workers), and return the results in item
+/// order. Sequential, on the caller's thread, when no run is active,
+/// `workers` is 1 or the input is small: a caller that walks syntax trees
+/// runs on a parse-stack thread itself (see `extract::assemble_records`).
 pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let workers = lock().workers.clamp(1, items.len().max(1));
     if workers == 1 || items.len() < 8 {
-        return crate::par::with_parse_stack(|| items.iter().map(&f).collect());
+        return items.iter().map(f).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let slots = Mutex::new(Vec::with_capacity(items.len()));
@@ -505,12 +505,12 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec
 }
 
 /// Apply `f` to every item in place, the slice split into parts that the
-/// workers the current run allows take in turn; on one parse-stack thread
-/// under the same conditions as [`par_map`].
+/// workers the current run allows take in turn; sequential on the caller's
+/// thread under the same conditions as [`par_map`].
 pub fn par_for_each_mut<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Sync) {
     let workers = lock().workers.clamp(1, items.len().max(1));
     if workers == 1 || items.len() < 8 {
-        crate::par::with_parse_stack(|| items.iter_mut().for_each(&f));
+        items.iter_mut().for_each(f);
         return;
     }
     let chunk = items.len().div_ceil(workers);

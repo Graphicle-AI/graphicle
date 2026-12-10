@@ -795,10 +795,9 @@ fn skip_declaration(text: &str, from: usize) -> usize {
 /// does); every byte of a multibyte character counts as a name byte.
 fn xml_name_end(bytes: &[u8], from: usize) -> usize {
     let mut i = from;
-    while bytes
-        .get(i)
-        .is_some_and(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'-') || b >= 0x80)
-    {
+    while bytes.get(i).is_some_and(|&b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'-') || b >= 0x80
+    }) {
         i += 1;
     }
     i
@@ -833,7 +832,13 @@ mod tests {
     fn xml_depth_counts_what_the_parser_nests() {
         let deep = |n: usize| format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
         assert_eq!(xml_depth("<r><a/><b><c>x</c></b></r>", 900), 3);
-        assert_eq!(xml_depth("<r a='>' b=\"<\"><!-- <x><x> --><![CDATA[<y>]]><?p <z>?></r>", 900), 1);
+        assert_eq!(
+            xml_depth(
+                "<r a='>' b=\"<\"><!-- <x><x> --><![CDATA[<y>]]><?p <z>?></r>",
+                900
+            ),
+            1
+        );
         let subset = format!(
             "<!DOCTYPE r [<!-- > {0} --><!ENTITY e \"a > {0}\"><!ATTLIST r x CDATA \"<q>\">]><r></r>",
             "<a>".repeat(900)

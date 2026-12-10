@@ -1039,7 +1039,10 @@ fn records_in(
     );
     // A root the caller named bounds what the readers look at beyond a file
     // (the Shopify theme root).
-    let _named = options.root.is_some().then(|| crate::fsutil::name_root(&root));
+    let _named = options
+        .root
+        .is_some()
+        .then(|| crate::fsutil::name_root(&root));
     // Project-level extension -> language declarations (#2961), active for
     // this run (and handed to its workers below).
     let overrides = crate::rcfile::activate_language_overrides(&root);
@@ -2209,21 +2212,15 @@ fn assemble_list(
 /// them converted for its run. The edges come back beside the extraction in
 /// the form the passes left them ([`Assembled`]).
 ///
-/// The resolution passes walk syntax trees, so assembly runs on a thread
-/// with the parse stack ([`crate::par::with_parse_stack`]): here for the
-/// program and the extraction workers, on a thread of its own for a library
-/// caller on a smaller stack.
+/// Assembly runs on the caller's thread (its warnings and thread-local
+/// state stay the caller's), and so do the resolution passes that run
+/// sequentially ([`crate::extractors::parse_cache::par_map`]). They walk
+/// syntax trees of files within the depth limit: the program runs every
+/// command on a thread with [`crate::par::PARSE_STACK`], and a library
+/// caller on a smaller stack (Rust's 2 MiB for a spawned thread) calls
+/// from such a thread ([`crate::par::with_parse_stack`] or
+/// [`crate::par::spawn_parse_thread`]).
 fn assemble_records(
-    paths: &[PathBuf],
-    per: PerList,
-    root: &Path,
-    options: &ExtractOptions,
-    corpus_paths: &[PathBuf],
-) -> Result<Assembled> {
-    crate::par::with_parse_stack(|| assemble_records_here(paths, per, root, options, corpus_paths))
-}
-
-fn assemble_records_here(
     paths: &[PathBuf],
     mut per: PerList,
     root: &Path,

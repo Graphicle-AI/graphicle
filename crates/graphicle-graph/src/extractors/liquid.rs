@@ -277,10 +277,7 @@ fn json_string_hits(text: &str, needles: &[String]) -> Vec<(usize, usize)> {
                 let (first, mut node) = (group[0], 0);
                 let mut at = i;
                 let mut found = vec![];
-                loop {
-                    let Some(&next) = edges.get(&(node, bytes[at])) else {
-                        break;
-                    };
+                while let Some(&next) = edges.get(&(node, bytes[at])) {
                     node = next;
                     if let Some(&index) = ends.get(&node)
                         && group.binary_search(&at).is_ok()
