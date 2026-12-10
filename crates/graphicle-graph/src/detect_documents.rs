@@ -88,6 +88,13 @@ fn parse_xml(text: &str) -> crate::Result<roxmltree::Document<'_>> {
     roxmltree::Document::parse(crate::extractors::base::xml_within_depth(text)?)
         .map_err(crate::Error::from)
 }
+/// [`parse_xml`] for a part whose failure is tolerated (styles, a sheet's
+/// size): refused past the limit the same way, without counting against
+/// the file being extracted.
+fn parse_xml_part(text: &str) -> crate::Result<roxmltree::Document<'_>> {
+    roxmltree::Document::parse(crate::extractors::base::xml_within_depth_unnoted(text)?)
+        .map_err(crate::Error::from)
+}
 fn named(node: Node<'_, '_>, name: &str) -> bool {
     node.is_element() && node.tag_name().name() == name
 }
@@ -238,7 +245,7 @@ pub fn docx_to_markdown(path: &Path, limits: DocumentLimits) -> String {
         let mut archive = zip::ZipArchive::new(File::open(path).map_err(crate::Error::from)?)
             .map_err(crate::Error::from)?;
         let styles = xml_member(&mut archive, "word/styles.xml").unwrap_or_default();
-        let style_doc = parse_xml(&styles).ok();
+        let style_doc = parse_xml_part(&styles).ok();
         let mut style_names = HashMap::new();
         let mut default_style = String::new();
         if let Some(doc) = &style_doc {
@@ -376,7 +383,7 @@ fn sheet_dimensions(path: &Path) -> HashMap<String, u32> {
                     paths::normpath(&format!("xl/{target}"))
                 };
                 if let Ok(xml) = xml_member(&mut archive, &part)
-                    && let Ok(doc) = parse_xml(&xml)
+                    && let Ok(doc) = parse_xml_part(&xml)
                     && let Some(reference) = doc
                         .descendants()
                         .find(|n| named(*n, "dimension"))

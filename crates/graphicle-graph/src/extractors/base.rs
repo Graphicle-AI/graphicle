@@ -6,7 +6,7 @@ use super::parse_cache::Source;
 use crate::path_syntax::{posix_join, posix_name, posix_parts, suffix};
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io,
     path::Path,
     sync::{LazyLock, Mutex},
@@ -539,61 +539,269 @@ pub fn parse_or_decline(
 /// documents, project files, XAML, Maven POMs) walk elements recursively
 /// too. A deeper document is refused with [`TOO_DEEP_ERROR`] and noted for
 /// the file being extracted, as [`parse_checked`] does. The nesting is
-/// counted over the tags without recursion, skipping comments, CDATA,
-/// processing instructions, declarations and quoted attribute values.
+/// counted as [`xml_depth`] counts it.
 pub fn xml_within_depth(text: &str) -> crate::Result<&str> {
-    let bytes = text.as_bytes();
-    let skip_past = |from: usize, end: &str| {
-        text.get(from..)
-            .and_then(|rest| rest.find(end))
-            .map_or(bytes.len(), |p| from + p + end.len())
-    };
-    let (mut i, mut depth, mut deepest) = (0usize, 0usize, 0usize);
-    while let Some(p) = text[i..].find('<') {
-        let at = i + p;
-        let rest = &bytes[at..];
-        if rest.starts_with(b"<!--") {
-            i = skip_past(at + 4, "-->");
-        } else if rest.starts_with(b"<![CDATA[") {
-            i = skip_past(at + 9, "]]>");
-        } else if rest.starts_with(b"<?") {
-            i = skip_past(at + 2, "?>");
-        } else if rest.starts_with(b"<!") {
-            i = skip_past(at + 2, ">");
-        } else if rest.starts_with(b"</") {
-            depth = depth.saturating_sub(1);
-            i = skip_past(at + 2, ">");
-        } else {
-            // An opening tag: to its `>`, past quoted attribute values.
-            let (mut j, mut quote, mut closed) = (at + 1, None, false);
-            while j < bytes.len() {
-                match (quote, bytes[j]) {
-                    (Some(q), b) if b == q => quote = None,
-                    (Some(_), _) => {}
-                    (None, b'"' | b'\'') => quote = Some(bytes[j]),
-                    (None, b'>') => {
-                        closed = true;
-                        break;
-                    }
-                    _ => {}
-                }
-                j += 1;
-            }
-            if closed && bytes[j - 1] != b'/' {
-                depth += 1;
-                deepest = deepest.max(depth);
-                if deepest > MAX_TREE_DEPTH {
-                    note_too_deep(None, deepest);
-                    return Err(TOO_DEEP_ERROR.into());
-                }
-            }
-            i = (j + 1).min(bytes.len());
-        }
-        if i >= bytes.len() {
-            break;
-        }
+    let deepest = xml_depth(text, MAX_TREE_DEPTH);
+    if deepest > MAX_TREE_DEPTH {
+        note_too_deep(None, deepest);
+        return Err(TOO_DEEP_ERROR.into());
     }
     Ok(text)
+}
+
+/// [`xml_within_depth`] for a document whose refusal does not skip the file
+/// being extracted (a part of an Office file read only for names or
+/// styles): refused the same way, but not noted.
+pub fn xml_within_depth_unnoted(text: &str) -> crate::Result<&str> {
+    if xml_depth(text, MAX_TREE_DEPTH) > MAX_TREE_DEPTH {
+        return Err(TOO_DEEP_ERROR.into());
+    }
+    Ok(text)
+}
+
+/// How deep the elements of the XML `text` nest, counted over the tags
+/// without recursion and without parsing; the count stops once it passes
+/// `stop`. Comments, CDATA sections, processing instructions and quoted
+/// attribute values are skipped. The document type declaration is read
+/// with its internal subset (whose comments, literals and declarations may
+/// hold any `<` or `>`), and a reference to an entity it declares counts
+/// the elements the entity's text expands to, at the depth of the
+/// reference: a parser that allows a document type expands them.
+pub fn xml_depth(text: &str, stop: usize) -> usize {
+    XmlDepth {
+        text,
+        entities: HashMap::new(),
+        depths: HashMap::new(),
+        stop,
+    }
+    .content(text, true, XML_ENTITY_NESTING)
+}
+
+/// How many entity references deep [`xml_depth`] follows: above the XML
+/// parser's own limit (roxmltree refuses references nested more than 10
+/// deep, which also ends any entity that refers back to itself), and
+/// bounded so that the count itself recurses only that far.
+const XML_ENTITY_NESTING: usize = 16;
+
+/// The state of [`xml_depth`]: the general entities of the internal subset
+/// (their text as written) and the depth each expands to with a number of
+/// references left to follow, once counted.
+struct XmlDepth<'t> {
+    text: &'t str,
+    entities: HashMap<String, String>,
+    depths: HashMap<(String, usize), usize>,
+    stop: usize,
+}
+
+impl XmlDepth<'_> {
+    /// The deepest nesting in `text` (the document, or an entity's text),
+    /// following entity references `budget` deep.
+    fn content(&mut self, text: &str, document: bool, budget: usize) -> usize {
+        let bytes = text.as_bytes();
+        let (mut i, mut depth, mut deepest) = (0usize, 0usize, 0usize);
+        while i < bytes.len() && deepest <= self.stop {
+            let Some(p) = text[i..].find(['<', '&']) else {
+                break;
+            };
+            let at = i + p;
+            let rest = &bytes[at..];
+            if rest[0] == b'&' {
+                let end = xml_name_end(bytes, at + 1);
+                let name = &text[at + 1..end];
+                if end > at + 1
+                    && bytes.get(end) == Some(&b';')
+                    && !matches!(name, "lt" | "gt" | "amp" | "apos" | "quot")
+                {
+                    deepest = deepest.max(depth + self.entity(name, budget));
+                    i = end + 1;
+                } else {
+                    i = end.max(at + 1);
+                }
+            } else if rest.starts_with(b"<!--") {
+                i = skip_past(text, at + 4, "-->");
+            } else if rest.starts_with(b"<![CDATA[") {
+                i = skip_past(text, at + 9, "]]>");
+            } else if rest.starts_with(b"<?") {
+                i = skip_past(text, at + 2, "?>");
+            } else if document && rest.starts_with(b"<!DOCTYPE") {
+                i = self.doctype(at + 9);
+            } else if rest.starts_with(b"<!") {
+                i = skip_declaration(text, at + 2);
+            } else if rest.starts_with(b"</") {
+                depth = depth.saturating_sub(1);
+                i = skip_past(text, at + 2, ">");
+            } else {
+                // An opening tag: to its `>`, past quoted attribute values.
+                let (mut j, mut quote, mut closed) = (at + 1, None, false);
+                while j < bytes.len() {
+                    match (quote, bytes[j]) {
+                        (Some(q), b) if b == q => quote = None,
+                        (Some(_), _) => {}
+                        (None, b'"' | b'\'') => quote = Some(bytes[j]),
+                        (None, b'>') => {
+                            closed = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if closed && bytes[j - 1] != b'/' {
+                    depth += 1;
+                    deepest = deepest.max(depth);
+                }
+                i = (j + 1).min(bytes.len());
+            }
+        }
+        deepest
+    }
+
+    /// The document type declaration from just after `<!DOCTYPE`: the
+    /// offset past its closing `>`, its internal subset's entities recorded.
+    fn doctype(&mut self, from: usize) -> usize {
+        let text = self.text;
+        let bytes = text.as_bytes();
+        let (mut i, mut quote) = (from, None);
+        while i < bytes.len() {
+            match (quote, bytes[i]) {
+                (Some(q), b) if b == q => quote = None,
+                (Some(_), _) => {}
+                (None, b'"' | b'\'') => quote = Some(bytes[i]),
+                (None, b'[') => {
+                    i = self.internal_subset(i + 1);
+                    continue;
+                }
+                (None, b'>') => return i + 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        bytes.len()
+    }
+
+    /// The internal subset from just after its `[`: the offset past its
+    /// `]`.
+    fn internal_subset(&mut self, from: usize) -> usize {
+        let text = self.text;
+        let bytes = text.as_bytes();
+        let mut i = from;
+        while i < bytes.len() {
+            let rest = &bytes[i..];
+            if rest[0] == b']' {
+                return i + 1;
+            } else if rest.starts_with(b"<!--") {
+                i = skip_past(text, i + 4, "-->");
+            } else if rest.starts_with(b"<?") {
+                i = skip_past(text, i + 2, "?>");
+            } else if rest.starts_with(b"<!ENTITY") {
+                i = self.entity_declaration(i + 8);
+            } else if rest.starts_with(b"<!") {
+                i = skip_declaration(text, i + 2);
+            } else {
+                i += 1;
+            }
+        }
+        bytes.len()
+    }
+
+    /// `<!ENTITY` from just after the keyword: a general entity with a
+    /// literal value is recorded (the first declaration of a name counts,
+    /// as in a parser); the offset past the declaration's `>`.
+    fn entity_declaration(&mut self, from: usize) -> usize {
+        let text = self.text;
+        let bytes = text.as_bytes();
+        let skip_space = |mut i: usize| {
+            while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            i
+        };
+        let mut i = skip_space(from);
+        let parameter = bytes.get(i) == Some(&b'%');
+        if parameter {
+            i = skip_space(i + 1);
+        }
+        let end = xml_name_end(bytes, i);
+        let name = &text[i..end];
+        i = skip_space(end);
+        if let Some(&quote) = bytes.get(i).filter(|b| matches!(**b, b'"' | b'\'')) {
+            let close = text[i + 1..]
+                .find(char::from(quote))
+                .map_or(bytes.len(), |p| i + 1 + p);
+            if !parameter && !name.is_empty() && close < bytes.len() {
+                // Kept as written: the parser reads the text of an entity
+                // where it is referenced, so a character reference in it
+                // stays a character, never markup.
+                let value = text[i + 1..close].to_string();
+                self.entities.entry(name.to_string()).or_insert(value);
+            }
+            i = (close + 1).min(bytes.len());
+        }
+        skip_declaration(text, i)
+    }
+
+    /// How deep the elements of entity `name`'s text nest when `budget`
+    /// references may still be followed (0 for an entity not declared, or
+    /// with no budget left: the parser refuses a document whose references
+    /// nest that deep).
+    fn entity(&mut self, name: &str, budget: usize) -> usize {
+        if budget == 0 {
+            return 0;
+        }
+        let key = (name.to_string(), budget);
+        if let Some(&depth) = self.depths.get(&key) {
+            return depth;
+        }
+        let depth = match self.entities.remove(name) {
+            Some(value) => {
+                let depth = self.content(&value, false, budget - 1);
+                self.entities.insert(name.to_string(), value);
+                depth
+            }
+            None => 0,
+        };
+        self.depths.insert(key, depth);
+        depth
+    }
+}
+
+/// The offset past the first `end` at or after `from` (the end of `text`
+/// without one).
+fn skip_past(text: &str, from: usize, end: &str) -> usize {
+    text.get(from..)
+        .and_then(|rest| rest.find(end))
+        .map_or(text.len(), |p| from + p + end.len())
+}
+
+/// The offset past the `>` that ends a markup declaration, from `from`,
+/// past quoted literals.
+fn skip_declaration(text: &str, from: usize) -> usize {
+    let bytes = text.as_bytes();
+    let (mut i, mut quote) = (from, None);
+    while i < bytes.len() {
+        match (quote, bytes[i]) {
+            (Some(q), b) if b == q => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(bytes[i]),
+            (None, b'>') => return i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// The end of the XML name that starts at `from` (`from` itself when none
+/// does); every byte of a multibyte character counts as a name byte.
+fn xml_name_end(bytes: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while bytes
+        .get(i)
+        .is_some_and(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'-') || b >= 0x80)
+    {
+        i += 1;
+    }
+    i
 }
 
 /// `index` in the integer type a tree-sitter `Node` method takes, which
@@ -616,6 +824,42 @@ mod tests {
         assert_eq!(file_stem(Path::new("src//./x.test.ts")), "src/x.test");
         assert_eq!(file_stem(Path::new(".")), "");
         assert_eq!(file_stem(Path::new("a.")), "a.");
+    }
+
+    /// The XML nesting count before parsing: comments, literals and
+    /// declarations of the internal subset hold no elements; entities count
+    /// where they are referenced, as the parser expands them.
+    #[test]
+    fn xml_depth_counts_what_the_parser_nests() {
+        let deep = |n: usize| format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
+        assert_eq!(xml_depth("<r><a/><b><c>x</c></b></r>", 900), 3);
+        assert_eq!(xml_depth("<r a='>' b=\"<\"><!-- <x><x> --><![CDATA[<y>]]><?p <z>?></r>", 900), 1);
+        let subset = format!(
+            "<!DOCTYPE r [<!-- > {0} --><!ENTITY e \"a > {0}\"><!ATTLIST r x CDATA \"<q>\">]><r></r>",
+            "<a>".repeat(900)
+        );
+        assert_eq!(xml_depth(&subset, 900), 1);
+        let chained = format!(
+            "<!DOCTYPE r [<!ENTITY i \"{}\"><!ENTITY o \"<b>&i;</b>\">]><r><s>&o;</s></r>",
+            deep(10)
+        );
+        assert_eq!(xml_depth(&chained, 900), 2 + 1 + 10);
+        // A comment opened in one entity's text and closed in another's
+        // hides nothing.
+        let hidden = format!(
+            "<!DOCTYPE r [<!ENTITY a \"x><!--\"><!ENTITY d \"{}\"><!ENTITY c \"-->\">]><r>&d;</r>",
+            deep(50)
+        );
+        assert_eq!(xml_depth(&hidden, 900), 51);
+        // Character references stay characters; an entity that refers to
+        // itself, or an undeclared one, adds nothing.
+        let quiet = "<!DOCTYPE r [<!ENTITY t \"&#60;a&#62;&t;\">]><r>&t;&u;&lt;</r>";
+        assert_eq!(xml_depth(quiet, 900), 1);
+        // The count stops once it passes the limit given.
+        assert!(xml_depth(&deep(100_000), 10) <= 12);
+        assert!(xml_within_depth(&deep(MAX_TREE_DEPTH + 1)).is_err());
+        assert!(xml_within_depth_unnoted(&deep(MAX_TREE_DEPTH + 1)).is_err());
+        assert!(xml_within_depth(&deep(MAX_TREE_DEPTH)).is_ok());
     }
 
     fn decoded(raw: &[u8]) -> (String, Option<&'static str>) {
