@@ -474,32 +474,29 @@ pub fn set_workers(workers: usize) {
     }
 }
 
-/// Apply `f` to every item, in parallel when the current run allows it (on
-/// [`crate::par::PARSE_STACK`] workers), and return the results in item order. Sequential (and allocation-free beyond
-/// the output) when no run is active, `workers` is 1 or the input is small.
+/// Apply `f` to every item, in parallel when the current run allows it, and
+/// return the results in item order. Always on [`crate::par::PARSE_STACK`]
+/// threads (a resolver walks syntax trees): the run's workers, or, when no
+/// run is active, `workers` is 1 or the input is small, one such thread
+/// (the caller's own when it has that stack: [`crate::par::with_parse_stack`]).
 pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let workers = lock().workers.clamp(1, items.len().max(1));
     if workers == 1 || items.len() < 8 {
-        return items.iter().map(f).collect();
+        return crate::par::with_parse_stack(|| items.iter().map(&f).collect());
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let slots = Mutex::new(Vec::with_capacity(items.len()));
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let (next, slots, f) = (&next, &slots, &f);
-            crate::par::spawn_scoped_parse(scope, move || {
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(item) = items.get(i) else {
-                        break;
-                    };
-                    let out = f(item);
-                    slots
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((i, out));
-                }
-            });
+    crate::par::pool(workers, || {
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(item) = items.get(i) else {
+                break;
+            };
+            let out = f(item);
+            slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((i, out));
         }
     });
     let mut slots = slots.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -507,19 +504,24 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec
     slots.into_iter().map(|(_, out)| out).collect()
 }
 
-/// Apply `f` to every item in place, splitting the slice across the workers
-/// the current run allows; sequential under the same conditions as [`par_map`].
+/// Apply `f` to every item in place, the slice split into parts that the
+/// workers the current run allows take in turn; on one parse-stack thread
+/// under the same conditions as [`par_map`].
 pub fn par_for_each_mut<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Sync) {
     let workers = lock().workers.clamp(1, items.len().max(1));
     if workers == 1 || items.len() < 8 {
-        items.iter_mut().for_each(f);
+        crate::par::with_parse_stack(|| items.iter_mut().for_each(&f));
         return;
     }
     let chunk = items.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        for part in items.chunks_mut(chunk) {
-            let f = &f;
-            crate::par::spawn_scoped_parse(scope, move || part.iter_mut().for_each(f));
+    let parts = Mutex::new(items.chunks_mut(chunk));
+    crate::par::pool(workers, || {
+        loop {
+            let part = parts.lock().unwrap_or_else(|e| e.into_inner()).next();
+            let Some(part) = part else {
+                break;
+            };
+            part.iter_mut().for_each(&f);
         }
     });
 }

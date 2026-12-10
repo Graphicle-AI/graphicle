@@ -283,23 +283,18 @@ fn extract_markdown_all(files: &[&PathBuf], root: &Path) -> Vec<Result<Value>> {
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let slots = std::sync::Mutex::new(Vec::with_capacity(files.len()));
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let (next, slots) = (&next, &slots);
-            crate::par::spawn_scoped_parse(scope, move || {
-                let _scan_root = crate::extractors::markdown::enter_scan_root(Some(root));
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(p) = files.get(i) else {
-                        break;
-                    };
-                    let result = crate::extractors::markdown::extract_markdown(p);
-                    slots
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((i, result));
-                }
-            });
+    crate::par::pool(workers, || {
+        let _scan_root = crate::extractors::markdown::enter_scan_root(Some(root));
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(p) = files.get(i) else {
+                break;
+            };
+            let result = crate::extractors::markdown::extract_markdown(p);
+            slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((i, result));
         }
     });
     let mut slots = slots.into_inner().unwrap_or_else(|e| e.into_inner());

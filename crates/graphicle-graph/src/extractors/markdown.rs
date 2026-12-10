@@ -196,6 +196,12 @@ pub fn enter_scan_root(root: Option<&Path>) -> ScanRootGuard {
 pub fn active_scan_root() -> Option<PathBuf> {
     ACTIVE_ROOT.with(|root| root.borrow().clone())
 }
+/// Make `root` this thread's scan root, as the thread that handed it over
+/// had it ([`crate::par::with_parse_stack`]): the scan it belongs to is
+/// already registered by that thread.
+pub(crate) fn carry_scan_root(root: Option<PathBuf>) -> ScanRootGuard {
+    ScanRootGuard(ACTIVE_ROOT.with(|old| old.replace(root)), None)
+}
 
 pub type LinkIndex = HashMap<String, Vec<(usize, String, PathBuf)>>;
 /// Built once per vault root and then only read: lookups share the index

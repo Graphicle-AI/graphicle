@@ -47,41 +47,143 @@ pub fn spawn_parse_thread<T: Send + 'static>(
     })
 }
 
-/// `scope.spawn(f)` with [`PARSE_STACK`]; like `scope.spawn`, panics when the
-/// system refuses the thread.
+/// `scope.spawn(f)` with [`PARSE_STACK`], or the system's refusal (out of
+/// memory or threads): a caller runs the work another way instead of
+/// panicking, as [`pool`] and [`with_parse_stack`] do.
 pub fn spawn_scoped_parse<'scope, 'env, T: Send + 'scope>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
     f: impl FnOnce() -> T + Send + 'scope,
-) -> std::thread::ScopedJoinHandle<'scope, T> {
-    parse_builder()
-        .spawn_scoped(scope, move || {
-            mark_parse_stack();
-            f()
-        })
-        .expect("failed to spawn a worker thread")
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, T>> {
+    #[cfg(test)]
+    if REFUSE_SPAWNS.with(std::cell::Cell::get) {
+        return Err(std::io::Error::other("thread refused (test)"));
+    }
+    parse_builder().spawn_scoped(scope, move || {
+        mark_parse_stack();
+        f()
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`spawn_scoped_parse`] on this thread fails as when the system
+    /// refuses a thread.
+    pub(crate) static REFUSE_SPAWNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `work` on up to `workers` [`PARSE_STACK`] threads at once and return
+/// what each returned. Every thread runs the same loop over a shared queue,
+/// so any number of them finishes the work: a thread the system refuses
+/// leaves the work to the others, and when it refuses them all, `work` runs
+/// once on this thread instead ([`with_parse_stack`]). A panic in `work`
+/// resumes on the caller.
+pub fn pool<R: Send>(workers: usize, work: impl Fn() -> R + Sync) -> Vec<R> {
+    let work = &work;
+    std::thread::scope(|scope| {
+        let handles = (0..workers.max(1))
+            .filter_map(|_| spawn_scoped_parse(scope, work).ok())
+            .collect::<Vec<_>>();
+        if handles.is_empty() {
+            return vec![with_parse_stack(work)];
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
+/// The calling thread's scoped state that work moved to a parse thread
+/// still needs: `.graphiclerc` language overrides, the program name, the
+/// extractors' scan roots and the JavaScript source corpus.
+struct Carried {
+    overrides: crate::rcfile::Snapshot,
+    program: &'static str,
+    markdown_root: Option<std::path::PathBuf>,
+    engine_root: Option<std::path::PathBuf>,
+    corpus: Option<crate::extractors::resolution_js::SourceCorpus>,
+    #[cfg(test)]
+    json_only: bool,
+}
+
+impl Carried {
+    fn here() -> Self {
+        Self {
+            overrides: crate::rcfile::snapshot(),
+            program: crate::cli::program(),
+            markdown_root: crate::extractors::markdown::active_scan_root(),
+            engine_root: crate::extractors::engine::active_scan_root(),
+            corpus: crate::extractors::resolution_js::current_source_corpus(),
+            #[cfg(test)]
+            json_only: crate::resolver_registry::json_only(),
+        }
+    }
+
+    fn run<T>(self, f: impl FnOnce() -> T) -> T {
+        self.overrides.install();
+        #[cfg(test)]
+        crate::resolver_registry::JSON_ONLY.with(|flag| flag.set(self.json_only));
+        let _markdown = crate::extractors::markdown::carry_scan_root(self.markdown_root);
+        let _engine = crate::extractors::engine::enter_scan_root(self.engine_root.as_deref());
+        let _corpus = crate::extractors::resolution_js::enter_source_corpus(self.corpus);
+        crate::cli::with_program(self.program, f)
+    }
 }
 
 /// Run `f` with [`PARSE_STACK`]: here when this thread has it, else on a
-/// thread of its own that sees the caller's language overrides and program
-/// name, as a worker does. A panic in `f` resumes on the caller.
+/// thread of its own that sees the caller's language overrides, program
+/// name, scan roots and source corpus, as a worker does. A panic in `f`
+/// resumes on the caller. When the system refuses the thread, `f` runs here
+/// on the caller's stack ([`try_with_parse_stack`] reports the refusal
+/// instead).
 pub fn with_parse_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    if on_parse_stack() {
-        return f();
+    match on_parse_thread(f) {
+        Ok(out) => out,
+        Err((f, e)) => {
+            log::debug!("no parse thread ({e}); running on the caller's stack");
+            f()
+        }
     }
-    let overrides = crate::rcfile::snapshot();
-    let program = crate::cli::program();
-    #[cfg(test)]
-    let json_only = crate::resolver_registry::json_only();
+}
+
+/// [`with_parse_stack`], or the system's refusal of the thread.
+pub fn try_with_parse_stack<T: Send>(f: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    on_parse_thread(f).map_err(|(_, e)| e)
+}
+
+/// `f` on a [`PARSE_STACK`] thread (this one when it has it), or `f` back
+/// with the system's refusal of the thread.
+fn on_parse_thread<T: Send, F: FnOnce() -> T + Send>(f: F) -> Result<T, (F, std::io::Error)> {
+    if on_parse_stack() {
+        return Ok(f());
+    }
+    let carried = Carried::here();
+    // `f` stays here until the thread takes it, so a refused thread hands it
+    // back.
+    let slot = std::sync::Mutex::new(Some((f, carried)));
     std::thread::scope(|scope| {
-        let handle = spawn_scoped_parse(scope, move || {
-            overrides.install();
-            #[cfg(test)]
-            crate::resolver_registry::JSON_ONLY.with(|flag| flag.set(json_only));
-            crate::cli::with_program(program, f)
+        let spawned = spawn_scoped_parse(scope, || {
+            let taken = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            taken.map(|(f, carried)| carried.run(f))
         });
-        handle
-            .join()
-            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+        match spawned {
+            Ok(handle) => match handle.join() {
+                Ok(Some(out)) => Ok(out),
+                Ok(None) => unreachable!("the parse thread takes the work once"),
+                Err(e) => std::panic::resume_unwind(e),
+            },
+            Err(e) => {
+                let (f, _) = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .expect("a refused thread leaves the work");
+                Err((f, e))
+            }
+        }
     })
 }
 
@@ -146,32 +248,21 @@ pub fn map_with<T: Sync, S, R: Send>(
     // Workers see the caller's `.graphiclerc` language overrides, as the
     // reference's pool initializer hands its workers the parent's.
     let overrides = crate::rcfile::snapshot();
-    let parts = std::thread::scope(|scope| {
-        let handles = (0..workers)
-            .map(|_| {
-                let (next, init, f, overrides) = (&next, &init, &f, &overrides);
-                spawn_scoped_parse(scope, move || {
-                    overrides.install();
-                    let mut state = init();
-                    let mut out = Vec::new();
-                    loop {
-                        let start = next.fetch_add(batch, Ordering::Relaxed);
-                        if start >= items.len() {
-                            break;
-                        }
-                        let end = (start + batch).min(items.len());
-                        for (offset, item) in items[start..end].iter().enumerate() {
-                            out.push((start + offset, f(&mut state, item)));
-                        }
-                    }
-                    out
-                })
-            })
-            .collect::<Vec<_>>();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect::<Vec<_>>()
+    let parts = pool(workers, || {
+        overrides.install();
+        let mut state = init();
+        let mut out = Vec::new();
+        loop {
+            let start = next.fetch_add(batch, Ordering::Relaxed);
+            if start >= items.len() {
+                break;
+            }
+            let end = (start + batch).min(items.len());
+            for (offset, item) in items[start..end].iter().enumerate() {
+                out.push((start + offset, f(&mut state, item)));
+            }
+        }
+        out
     });
     let mut slots = (0..items.len()).map(|_| None).collect::<Vec<Option<R>>>();
     for (i, r) in parts.into_iter().flatten() {
@@ -365,6 +456,55 @@ mod tests {
             assert_eq!(out, items.iter().map(|n| n * n).collect::<Vec<_>>());
         }
         assert!(map(&Vec::<u8>::new(), 8, |b| *b).is_empty());
+    }
+
+    /// When the system refuses every thread, the work runs here instead of
+    /// panicking: the pool, the parse-stack hop and the resolvers' map.
+    #[test]
+    fn work_runs_here_when_threads_are_refused() {
+        struct Allow;
+        impl Drop for Allow {
+            fn drop(&mut self) {
+                REFUSE_SPAWNS.with(|refuse| refuse.set(false));
+            }
+        }
+        REFUSE_SPAWNS.with(|refuse| refuse.set(true));
+        let _allow = Allow;
+        let items = (0..1000).collect::<Vec<u64>>();
+        let squares = items.iter().map(|n| n * n).collect::<Vec<_>>();
+        assert_eq!(map(&items, 8, |n| n * n), squares);
+        assert_eq!(pool(4, || 1), vec![1]);
+        assert_eq!(with_parse_stack(|| 7), 7);
+        assert!(try_with_parse_stack(|| 7).is_err());
+        assert_eq!(
+            crate::extractors::parse_cache::par_map(&items, |n| n * n),
+            squares
+        );
+        let mut doubled = items.clone();
+        crate::extractors::parse_cache::par_for_each_mut(&mut doubled, |n| *n *= 2);
+        assert_eq!(doubled, items.iter().map(|n| n * 2).collect::<Vec<_>>());
+    }
+
+    /// Work moved to a parse thread sees the caller's scan roots and
+    /// program name, and its panic resumes on the caller.
+    #[test]
+    fn the_parse_stack_hop_carries_the_callers_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let _markdown = crate::extractors::markdown::enter_scan_root(Some(dir.path()));
+        let _engine = crate::extractors::engine::enter_scan_root(Some(dir.path()));
+        let seen = with_parse_stack(|| {
+            (
+                on_parse_stack(),
+                crate::extractors::markdown::active_scan_root(),
+                crate::extractors::engine::active_scan_root(),
+            )
+        });
+        let here = Some(dir.path().to_path_buf());
+        assert_eq!(seen, (true, here.clone(), here));
+        assert!(!on_parse_stack());
+        let panicked =
+            std::panic::catch_unwind(|| with_parse_stack(|| -> u8 { panic!("in the hop") }));
+        assert!(panicked.is_err());
     }
 
     #[test]

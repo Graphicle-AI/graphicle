@@ -1291,31 +1291,23 @@ fn records_in(
         let results = Mutex::new(vec![]);
         // Workers see this run's language overrides (`_worker_init`).
         let overrides = crate::rcfile::snapshot();
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let (next, results, work, extract_one, overrides) =
-                    (&next, &results, &work, &extract_one, &overrides);
-                std::thread::Builder::new()
-                    .stack_size(crate::par::PARSE_STACK)
-                    .spawn_scoped(scope, move || {
-                        crate::par::mark_parse_stack();
-                        overrides.install();
-                        loop {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some((index, path)) = work.get(i) else {
-                                break;
-                            };
-                            let value = extract_one(*index, path);
-                            results
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push((*index, value));
-                        }
-                    })
-                    .map_err(crate::Error::from)?;
+        // A worker the system refuses leaves its share to the others; when
+        // it refuses them all, the files are extracted on one thread
+        // (`par::pool`).
+        crate::par::pool(workers, || {
+            overrides.install();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some((index, path)) = work.get(i) else {
+                    break;
+                };
+                let value = extract_one(*index, path);
+                results
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((*index, value));
             }
-            Ok::<_, crate::Error>(())
-        })?;
+        });
         for (i, parsed) in results.into_inner().unwrap_or_else(|e| e.into_inner()) {
             match parsed {
                 Parsed::Json(value) => per[i] = value,
@@ -2213,7 +2205,22 @@ fn assemble_list(
 /// passes read them through [`PerFile`], and a pass that reads only JSON gets
 /// them converted for its run. The edges come back beside the extraction in
 /// the form the passes left them ([`Assembled`]).
+///
+/// The resolution passes walk syntax trees, so assembly runs on a thread
+/// with the parse stack ([`crate::par::with_parse_stack`]): here for the
+/// program and the extraction workers, on a thread of its own for a library
+/// caller on a smaller stack.
 fn assemble_records(
+    paths: &[PathBuf],
+    per: PerList,
+    root: &Path,
+    options: &ExtractOptions,
+    corpus_paths: &[PathBuf],
+) -> Result<Assembled> {
+    crate::par::with_parse_stack(|| assemble_records_here(paths, per, root, options, corpus_paths))
+}
+
+fn assemble_records_here(
     paths: &[PathBuf],
     mut per: PerList,
     root: &Path,

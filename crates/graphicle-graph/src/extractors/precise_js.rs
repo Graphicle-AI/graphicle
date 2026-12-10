@@ -633,28 +633,24 @@ fn summarize_all(files: &[(PathBuf, String)]) -> Vec<Summary> {
         .min(files.len().div_ceil(8).max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let slots = Mutex::new(Vec::with_capacity(files.len()));
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            // The parse stack: oxc recurses per syntax level, up to the
-            // depth limit `summarize_file` checks.
-            crate::par::spawn_scoped_parse(scope, || {
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((path, key)) = files.get(i) else {
-                        break;
-                    };
-                    // A panic in the parser only loses the file's own edges.
-                    let summary = std::panic::catch_unwind(|| summarize_file(path, key.clone()))
-                        .ok()
-                        .flatten();
-                    if let Some(summary) = summary {
-                        slots
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push((i, summary));
-                    }
-                }
-            });
+    // The parse stack: oxc recurses per syntax level, up to the depth limit
+    // `summarize_file` checks.
+    crate::par::pool(workers, || {
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some((path, key)) = files.get(i) else {
+                break;
+            };
+            // A panic in the parser only loses the file's own edges.
+            let summary = std::panic::catch_unwind(|| summarize_file(path, key.clone()))
+                .ok()
+                .flatten();
+            if let Some(summary) = summary {
+                slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((i, summary));
+            }
         }
     });
     let mut slots = slots.into_inner().unwrap_or_else(|e| e.into_inner());

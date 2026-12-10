@@ -432,6 +432,10 @@ impl Drop for ScanRootGuard {
 pub fn enter_scan_root(root: Option<&Path>) -> ScanRootGuard {
     ScanRootGuard(SCAN_ROOT.with(|old| old.replace(root.map(Path::to_path_buf))))
 }
+/// This thread's scan root ([`enter_scan_root`]).
+pub(crate) fn active_scan_root() -> Option<PathBuf> {
+    SCAN_ROOT.with(|root| root.borrow().clone())
+}
 impl<'a, 't> Engine<'a, 't> {
     /// `ts_import_alias_at` (Graphify 0.9.124, #5614): the imported local
     /// name a call of `name` reaches through the scoped `const name =
