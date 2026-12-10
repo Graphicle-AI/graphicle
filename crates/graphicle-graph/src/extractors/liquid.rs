@@ -338,11 +338,19 @@ const REPOSITORY_BEFORE_NAMED_ROOT: bool = false;
 /// ([`fsutil::name_root`]) when `path` lies in it, and the version-control
 /// root of the scan `path` lies in ([`fsutil::scan_root_holding`]), in the
 /// order [`REPOSITORY_BEFORE_NAMED_ROOT`] sets; `None` with neither. Paths
-/// and roots match as spelled or with links resolved. The repository is
-/// cached per scan root until a scan begins or ends.
+/// and roots match as spelled or with links resolved. Only the folders
+/// above `path` are searched, so its folder is what is resolved: a file
+/// that cannot itself be resolved (a link loop, a link to another machine)
+/// is bounded as any other file there. The repository is cached per scan
+/// root until a scan begins or ends.
 fn scan_bound(path: &Path) -> Option<PathBuf> {
     let lexical = crate::detect_ignore::absolute_lexical(path);
-    let real = fsutil::resolve_missing(&lexical).ok();
+    let real = match (lexical.parent(), lexical.file_name()) {
+        (Some(folder), Some(name)) => fsutil::resolve_missing(folder)
+            .ok()
+            .map(|folder| folder.join(name)),
+        _ => fsutil::resolve_missing(&lexical).ok(),
+    };
     let named = fsutil::named_root().filter(|named| named.holds(&lexical, real.as_deref()));
     let repository = || {
         let scan = fsutil::scan_root_holding(&lexical, real.as_deref())

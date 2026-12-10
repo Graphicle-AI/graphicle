@@ -330,22 +330,43 @@ pub(crate) fn scan_root_of(path: &Path) -> Option<PathBuf> {
 
 /// [`scan_root_of`] for `path` (absolute) as spelled or, with `real` its
 /// resolved form, with links resolved on either side: a scan begun through
-/// a link holds the files under the folder it names.
+/// a link holds the files under the folder it names. Of several scans that
+/// hold it (a folder and a repository inside it, scanned at once), the
+/// deepest, by its root with links resolved, is the one it lies in.
 pub(crate) fn scan_root_holding(path: &Path, real: Option<&Path>) -> Option<PathBuf> {
-    if let Some(root) = scan_root_of(path).or_else(|| real.and_then(scan_root_of)) {
-        return Some(root);
+    // The thread's own scan root decides alone, as in `scan_root_of`.
+    let roots = match crate::extractors::markdown::active_scan_root() {
+        Some(root) => vec![crate::detect_ignore::absolute_lexical(&root)],
+        None => SCANS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+    };
+    let several = roots.len() > 1;
+    let mut deepest: Option<(usize, PathBuf)> = None;
+    for root in roots {
+        let lexical =
+            lexically_within(&root, path) || real.is_some_and(|real| lexically_within(&root, real));
+        // Resolved only when it decides whether the scan holds `path`, or
+        // which of several scans is the deepest.
+        let resolved = (several || !lexical)
+            .then(|| resolve_missing(&root).ok())
+            .flatten();
+        let holds = lexical
+            || real.is_some_and(|real| {
+                resolved
+                    .as_ref()
+                    .is_some_and(|resolved| real.starts_with(resolved))
+            });
+        if !holds {
+            continue;
+        }
+        let depth = resolved.as_ref().unwrap_or(&root).components().count();
+        if deepest.as_ref().is_none_or(|(most, _)| depth > *most) {
+            deepest = Some((depth, root));
+        }
     }
-    let real = real?;
-    let holds = |root: &PathBuf| resolve_missing(root).is_ok_and(|root| real.starts_with(root));
-    if let Some(root) = crate::extractors::markdown::active_scan_root() {
-        let root = crate::detect_ignore::absolute_lexical(&root);
-        return holds(&root).then_some(root);
-    }
-    let scans = SCANS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    scans.into_iter().find(holds)
+    deepest.map(|(_, root)| root)
 }
 
 /// Read a file whose path, or a link on the way to it, a scanned repository
