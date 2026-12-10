@@ -571,9 +571,12 @@ impl<'a> Reader<'_, 'a> {
     }
 }
 
-/// `Some(depth)` when `source`'s syntax tree, as the main pass parses it,
-/// nests deeper than [`super::base::MAX_TREE_DEPTH`]: oxc's parser and
-/// semantic builder recurse once or more per level as well.
+/// `Some(depth)` when `source` may nest deeper than
+/// [`super::base::MAX_TREE_DEPTH`] for oxc, whose parser and semantic
+/// builder recurse once or more per level: its syntax tree as the main
+/// pass parses it nests that deep, or a stretch the main pass could not
+/// parse is that long ([`oxc_depth_bound`]). A source the main parser
+/// returns no tree for is refused too.
 fn too_deep(path: &Path, source: &str) -> Option<usize> {
     let language: tree_sitter::Language = match path.extension().and_then(|e| e.to_str()) {
         Some("ts" | "mts" | "cts") => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
@@ -582,8 +585,57 @@ fn too_deep(path: &Path, source: &str) -> Option<usize> {
     };
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&language).ok()?;
-    let tree = parser.parse(source, None)?;
-    super::base::too_deep(&tree)
+    let Some(tree) = parser.parse(source, None) else {
+        return Some(0);
+    };
+    let bound = oxc_depth_bound(&tree, super::base::MAX_TREE_DEPTH);
+    (bound > super::base::MAX_TREE_DEPTH).then_some(bound)
+}
+
+/// An upper bound on how deep oxc nests `tree`'s source, counted without
+/// recursion until it passes `stop`: the tree's depth, where an `ERROR`
+/// node counts one level more for each of its children. The main parser
+/// leaves what it could not finish as a flat run of children of an `ERROR`
+/// node (`(((((...` never closed is one node of 50,000 tokens; unclosed
+/// tags, one of 50,000 opening tags), while oxc descends once per opener,
+/// prefix operator or open tag, so a run that long could nest that deep.
+/// On a source without errors this is the tree's depth.
+fn oxc_depth_bound(tree: &tree_sitter::Tree, stop: usize) -> usize {
+    let weight = |node: tree_sitter::Node<'_>| {
+        1 + if node.is_error() {
+            node.child_count()
+        } else {
+            0
+        }
+    };
+    let mut cursor = tree.walk();
+    // The bound at each node on the path from the root to the cursor.
+    let mut path = vec![weight(cursor.node())];
+    let mut deepest = path[0];
+    loop {
+        if deepest > stop {
+            return deepest;
+        }
+        if cursor.goto_first_child() {
+            let here = path.last().copied().unwrap_or(0) + weight(cursor.node());
+            path.push(here);
+            deepest = deepest.max(here);
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                path.pop();
+                let here = path.last().copied().unwrap_or(0) + weight(cursor.node());
+                path.push(here);
+                deepest = deepest.max(here);
+                break;
+            }
+            if !cursor.goto_parent() {
+                return deepest;
+            }
+            path.pop();
+        }
+    }
 }
 
 fn summarize_file(path: &Path, key: String) -> Option<Summary> {
