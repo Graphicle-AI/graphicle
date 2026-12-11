@@ -808,6 +808,38 @@ pub fn plain(path: &Path) -> PathBuf {
     }
 }
 
+/// A root a caller hands the library, in the spelling the scan, the command
+/// line and the watcher use: on Windows without a verbatim prefix
+/// (`\\?\C:\repo` is `C:\repo`, `\\?\UNC\host\share` is `\\host\share`), as
+/// `std::fs::canonicalize` returns it. A verbatim path whose plain spelling
+/// would name another file (a part ending in a dot or a space) keeps its
+/// prefix, as [`resolve_missing`] keeps it. Unchanged elsewhere.
+pub fn plain_root(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        match path.to_str().and_then(plain_root_text) {
+            Some(text) => text.into(),
+            None => path.to_path_buf(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// [`plain_root`] on the text of a path: `None` when it stays as it is.
+#[cfg(any(windows, test))]
+fn plain_root_text(text: &str) -> Option<String> {
+    if verbatim_renames(text) {
+        return None;
+    }
+    match crate::path_syntax::strip_verbatim(text) {
+        std::borrow::Cow::Borrowed(same) if same.len() == text.len() => None,
+        stripped => Some(stripped.into_owned()),
+    }
+}
+
 /// The comparison key for path identity (`os.path.normcase` after dropping
 /// the verbatim prefix, as graphify's cache `_normalize_path` does): on
 /// Windows `\`-separated and lower-cased, on Unix the path itself.
@@ -1393,6 +1425,46 @@ mod resolve_tests {
                     kept.display()
                 );
             }
+        }
+    }
+
+    /// A root a library caller got from `canonicalize` (`\\?\C:\repo`) is
+    /// spelled as the scan spells it; a share keeps its two leading
+    /// separators, and a root whose plain spelling names another file, or
+    /// that has no plain spelling, stays as it is.
+    #[test]
+    fn plain_root_drops_the_verbatim_prefix_of_drive_and_share_roots() {
+        assert_eq!(
+            plain_root_text(r"\\?\C:\Users\me\repo").as_deref(),
+            Some(r"C:\Users\me\repo")
+        );
+        assert_eq!(plain_root_text(r"\\?\C:\").as_deref(), Some(r"C:\"));
+        assert_eq!(
+            plain_root_text("//?/C:/Users/me/repo").as_deref(),
+            Some("C:/Users/me/repo")
+        );
+        assert_eq!(
+            plain_root_text(r"\\?\UNC\host\share\repo").as_deref(),
+            Some(r"\\host\share\repo")
+        );
+        assert_eq!(plain_root_text(r"\\?\C:\repo\link.\src"), None);
+        assert_eq!(plain_root_text(r"\\?\C:\repo\link \src"), None);
+        assert_eq!(plain_root_text(r"\\?\Volume{1234}\repo"), None);
+        assert_eq!(plain_root_text(r"C:\Users\me\repo"), None);
+        assert_eq!(plain_root_text("C:/repo"), None);
+        assert_eq!(plain_root_text(r"\\host\share"), None);
+        assert_eq!(plain_root_text("/home/me/repo"), None);
+        assert_eq!(plain_root_text(""), None);
+        // Off Windows a root is never respelled: `\` is a filename character.
+        #[cfg(not(windows))]
+        {
+            let root = Path::new(r"\\?\C:\repo");
+            assert_eq!(plain_root(root), root);
+        }
+        #[cfg(windows)]
+        {
+            let root = Path::new(r"\\?\C:\repo");
+            assert_eq!(plain_root(root), Path::new(r"C:\repo"));
         }
     }
 

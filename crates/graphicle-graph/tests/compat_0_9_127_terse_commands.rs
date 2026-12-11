@@ -871,3 +871,37 @@ fn scan_fails_closed_on_an_oversized_ignore_file() {
         Some(vec![("a.py".to_string(), 1, "beta()".to_string())])
     );
 }
+
+/// On Windows `canonicalize` spells the root `\\?\C:\...`; the scan still
+/// applies `.gitignore`, `.graphicleignore` and `.git/info/exclude`, whether
+/// the caller names the root that way or in its plain spelling.
+#[cfg(windows)]
+#[test]
+fn scan_applies_ignore_files_to_a_verbatim_or_plain_windows_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let verbatim = root.to_string_lossy().into_owned();
+    let plain = verbatim
+        .strip_prefix(r"\\?\")
+        .expect("canonicalize gives a verbatim path")
+        .to_string();
+    for d in [".git/objects", ".git/refs", ".git/info", "kept"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(root.join(".git/info/exclude"), "excluded.py\n").unwrap();
+    fs::write(root.join(".gitignore"), "ignored.py\n").unwrap();
+    fs::write(root.join(".graphicleignore"), "project.py\n").unwrap();
+    let call = "beta()\n";
+    for f in ["excluded.py", "ignored.py", "project.py", "kept/a.py"] {
+        fs::write(root.join(f), call).unwrap();
+    }
+    for spelled in [verbatim, plain.clone(), plain.replace('\\', "/")] {
+        let hits = terse::scan_call_lines("beta", Path::new(&spelled), terse::ext_to_glob(".py"));
+        assert_eq!(
+            hits,
+            Some(vec![("kept/a.py".to_string(), 1, "beta()".to_string())]),
+            "{spelled}"
+        );
+    }
+}

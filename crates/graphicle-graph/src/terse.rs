@@ -793,13 +793,16 @@ fn ignore_rules(
 }
 
 /// Whether `path`, resolved, is still inside `root` (the probe the
-/// extractors run before following a path a file names).
+/// extractors run before following a path a file names). `root` is in the
+/// scan's spelling ([`crate::fsutil::plain_root`]), and so is the resolved
+/// path compared with it.
 fn probe_inside(path: &Path, root: &Path) -> bool {
     !crate::fsutil::is_unc_like(path)
         && crate::fsutil::may_follow(path)
-        && path
-            .canonicalize()
-            .is_ok_and(|real| real.starts_with(root) && !crate::fsutil::is_unc_like(&real))
+        && path.canonicalize().is_ok_and(|real| {
+            crate::fsutil::plain_root(&real).starts_with(root)
+                && !crate::fsutil::is_unc_like(&real)
+        })
 }
 
 /// The in-process replacement for upstream's `_run_rg`: every line of the
@@ -818,7 +821,9 @@ pub fn scan_call_lines(symbol: &str, root: &Path, globs: Option<&[&str]>) -> Opt
     if crate::fsutil::is_unc_like(root) || !crate::inputs::is_dir(root) {
         return None;
     }
-    let root = root.canonicalize().ok()?;
+    // Without the verbatim prefix `canonicalize` gives on Windows, so the
+    // ignore rules, which compare the scan's spelling, apply to its paths.
+    let root = crate::fsutil::plain_root(&root.canonicalize().ok()?);
     if crate::fsutil::is_unc_like(&root) {
         return None;
     }
