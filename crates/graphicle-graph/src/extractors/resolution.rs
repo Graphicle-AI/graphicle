@@ -174,6 +174,9 @@ pub fn disambiguate_colliding_node_ids<R: crate::resolver_registry::Rec>(
     context_nodes: &[Value],
     context_stub_ids: &[String],
 ) {
+    // A root from `canonicalize` (`\\?\C:\...` on Windows) is compared with
+    // resolved source paths ([`source_key`]), which carry no verbatim prefix.
+    let root = &crate::fsutil::plain_root(root);
     retarget_imports_to_context_file_nodes(nodes, edges, root, context_nodes);
     // Files whose copy of a node the Go fold absorbed into it (Graphify
     // 0.9.119, #5304): transient, always consumed here.

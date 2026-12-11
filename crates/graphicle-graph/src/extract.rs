@@ -1558,7 +1558,10 @@ pub fn assemble(
     root: &Path,
     options: &ExtractOptions,
 ) -> Result<Value> {
-    assemble_with_corpus(paths, per, root, options, paths)
+    // A root from `canonicalize` (`\\?\C:\...` on Windows) is compared with
+    // the resolved paths of the records, which carry no verbatim prefix.
+    let root = crate::fsutil::plain_root(root);
+    assemble_with_corpus(paths, per, &root, options, paths)
 }
 
 pub(crate) fn assemble_with_corpus(

@@ -300,9 +300,23 @@ fn index(paths: Option<&[String]>) -> Option<HashSet<String>> {
     paths.map(|items| {
         items
             .iter()
-            .flat_map(|p| [p.clone(), paths::nfc(p)])
+            .flat_map(|p| listed_spellings(p.as_str()))
             .collect()
     })
+}
+/// The spellings a listed path matches under: as given and NFC-normalised;
+/// on Windows also in the engine's spelling ([`fsutil::path_string`]: no
+/// verbatim prefix, `/`), which [`in_set`] gives a resolved path.
+fn listed_spellings(p: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let plain = fsutil::path_string(Path::new(p));
+        vec![p.to_string(), paths::nfc(p), paths::nfc(&plain), plain]
+    }
+    #[cfg(not(windows))]
+    {
+        vec![p.to_string(), paths::nfc(p)]
+    }
 }
 fn in_set(path: &str, set: Option<&HashSet<String>>) -> bool {
     // An empty set (the usual clear lists) holds nothing any spelling of the
