@@ -800,8 +800,7 @@ fn probe_inside(path: &Path, root: &Path) -> bool {
     !crate::fsutil::is_unc_like(path)
         && crate::fsutil::may_follow(path)
         && path.canonicalize().is_ok_and(|real| {
-            crate::fsutil::plain_root(&real).starts_with(root)
-                && !crate::fsutil::is_unc_like(&real)
+            crate::fsutil::plain_root(&real).starts_with(root) && !crate::fsutil::is_unc_like(&real)
         })
 }
 

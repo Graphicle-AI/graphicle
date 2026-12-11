@@ -46,8 +46,7 @@ pub fn suffix(name: &str) -> &str {
 /// `\\?\C:\x` is `C:\x` and `\\?\UNC\server\share\x` is `\\server\share\x`.
 /// Also takes the forward-slashed `//?/` form that older Windows caches
 /// stored. Other verbatim paths (volume GUIDs, devices) are returned as they
-/// are. Windows only: elsewhere these strings are ordinary names.
-#[cfg(any(windows, test))]
+/// are. For Windows paths only: elsewhere these strings are ordinary names.
 pub fn strip_verbatim(path: &str) -> std::borrow::Cow<'_, str> {
     let Some(rest) = path
         .strip_prefix(r"\\?\")
