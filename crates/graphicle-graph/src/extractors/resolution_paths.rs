@@ -146,12 +146,8 @@ pub fn resolve_c_include_path(raw: &str, source: &str) -> io::Result<Option<Path
     if raw.is_empty() {
         return Ok(None);
     }
-    let mut parts = path_syntax::posix_parts(source);
-    if !path_syntax::posix_name(&parts).is_empty() {
-        parts.pop();
-    }
-    let candidate = match resolve_cached(&PathBuf::from(path_syntax::posix_join(&parts)).join(raw))
-    {
+    let folder = include_folder(source, cfg!(windows));
+    let candidate = match resolve_cached(&PathBuf::from(folder).join(raw)) {
         Ok(candidate) => candidate,
         // An include on another machine is left unresolved, not an error that
         // drops the whole file (GHSA-g6c9-j4vm-mwq4).
@@ -159,6 +155,25 @@ pub fn resolve_c_include_path(raw: &str, source: &str) -> io::Result<Option<Path
         Err(e) => return Err(e),
     };
     Ok(crate::inputs::is_file(&candidate).then_some(candidate))
+}
+/// The folder of the including file `source`, `/`-separated, as
+/// `Path(source).parent` gives it: on Windows (`windows`) `\` separates
+/// folders too and a verbatim prefix is dropped (`C:\repo\src\a.cpp` and
+/// `\\?\C:\repo\src\a.cpp` are in `C:/repo/src`); elsewhere `\` is a
+/// filename character.
+fn include_folder(source: &str, windows: bool) -> String {
+    let spelled;
+    let source = if windows {
+        spelled = path_syntax::windows_posix(source);
+        spelled.as_str()
+    } else {
+        source
+    };
+    let mut parts = path_syntax::posix_parts(source);
+    if !path_syntax::posix_name(&parts).is_empty() {
+        parts.pop();
+    }
+    path_syntax::posix_join(&parts)
 }
 
 #[cfg(test)]
@@ -175,6 +190,58 @@ mod tests {
         assert_eq!(resolve_cached(&file).unwrap(), root.join("pkg/sub/a.py"));
         let missing = root.join("pkg/missing/b.py");
         assert_eq!(resolve_cached(&missing).unwrap(), missing);
+    }
+
+    /// A quoted include is looked up beside the including file however
+    /// Windows spells that file's folder; on Unix a `\` stays part of a name.
+    #[test]
+    fn include_folder_accepts_both_separators_only_on_windows() {
+        for (source, folder) in [
+            (r"C:\repo\src\a.cpp", "C:/repo/src"),
+            ("C:/repo/src/a.cpp", "C:/repo/src"),
+            (r"C:\repo\src/a.cpp", "C:/repo/src"),
+            (r"\\?\C:\repo\src\a.cpp", "C:/repo/src"),
+            (r"\\?\UNC\host\share\repo\a.cpp", "//host/share/repo"),
+            (r"\\host\share\repo\a.cpp", "//host/share/repo"),
+            (r"src\a.cpp", "src"),
+            ("a.cpp", "."),
+        ] {
+            assert_eq!(include_folder(source, true), folder, "{source}");
+        }
+        for (source, folder) in [
+            ("/repo/src/a.cpp", "/repo/src"),
+            (r"/repo/src\a.cpp", "/repo"),
+            (r"/repo/odd\name/a.cpp", r"/repo/odd\name"),
+            ("src/a.cpp", "src"),
+            ("a.cpp", "."),
+        ] {
+            assert_eq!(include_folder(source, false), folder, "{source}");
+        }
+    }
+
+    /// `#include "x.h"` in a file named with `\`, or through `canonicalize`
+    /// (`\\?\C:\...`), resolves on Windows as it does with `/`.
+    #[cfg(windows)]
+    #[test]
+    fn c_includes_resolve_from_backslash_and_verbatim_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(canonical.join("src")).unwrap();
+        std::fs::write(canonical.join(r"src\a.cpp"), "#include \"x.h\"\n").unwrap();
+        std::fs::write(canonical.join(r"src\x.h"), "int x();\n").unwrap();
+        let plain = fsutil::plain_root(&canonical);
+        let slashed = fsutil::path_string(&plain);
+        let expected = resolve_c_include_path("x.h", &format!("{slashed}/src/a.cpp"))
+            .unwrap()
+            .expect("forward-slash source resolves");
+        for source in [canonical.join(r"src\a.cpp"), plain.join(r"src\a.cpp")] {
+            let source = source.to_string_lossy();
+            assert_eq!(
+                resolve_c_include_path("x.h", &source).unwrap().as_ref(),
+                Some(&expected),
+                "{source}"
+            );
+        }
     }
 
     /// UNC, WSL and verbatim roots used to recurse without end (a UNC share

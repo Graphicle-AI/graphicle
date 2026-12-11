@@ -72,7 +72,6 @@ pub fn strip_verbatim(path: &str) -> std::borrow::Cow<'_, str> {
 /// verbatim prefix, the drive or UNC share kept (`C:/repo/src/a.py`,
 /// `//server/share/repo`), empty and `.` components dropped as
 /// `PureWindowsPath(...).as_posix()` does.
-#[cfg(any(windows, test))]
 pub fn windows_posix(path: &str) -> String {
     let path = strip_verbatim(path).replace('/', "\\");
     let (drive, root, rest) = crate::detect_manifest::ntpath_splitroot(&path);
