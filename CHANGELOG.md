@@ -3,7 +3,7 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
-## 0.1.25 - 2026-12-10
+## 0.1.25 - 2026-12-11
 
 Every crate is at 0.1.25, and `graphicle --version` prints
 `graphicle 0.1.25 (core)`. The Python and TypeScript SDKs are at 0.1.25 too.
@@ -171,6 +171,19 @@ extraction output changed (AST cache schema 14).
   phrases are still tried (#74, by @Pybsama).
 - An empty `HOME` counts as unset on macOS and Linux, so user-level paths
   no longer resolve inside the current folder (#75, by @leninworld).
+- Windows: the `callers` source scan applies `.gitignore`,
+  `.git/info/exclude` and `.graphicleignore`; it listed call lines from
+  ignored files.
+- Windows, library callers: a C or C++ `#include "x.h"` (and an
+  Objective-C `#import "x.h"`) resolves when the including file's path is
+  written with `\` or as `\\?\C:\...`, so declarations and their
+  out-of-line definitions are joined as with `/` paths. The `graphicle`
+  program was not affected.
+- Windows, library callers: `extract::assemble` accepts a root spelled
+  as `std::fs::canonicalize` returns it (`\\?\C:\...`), so file ids stay
+  relative to the root, and `detect::save_manifest` matches a file list
+  spelled that way, so rows of scanned files are kept. The `graphicle`
+  program was not affected.
 
 ### After upgrading
 
