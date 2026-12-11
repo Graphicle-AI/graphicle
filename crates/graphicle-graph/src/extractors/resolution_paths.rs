@@ -173,7 +173,17 @@ fn include_folder(source: &str, windows: bool) -> String {
     if !path_syntax::posix_name(&parts).is_empty() {
         parts.pop();
     }
-    path_syntax::posix_join(&parts)
+    let mut folder = path_syntax::posix_join(&parts);
+    // A file at a drive root (`C:\a.cpp`) is in `C:/`; a bare `C:` would name
+    // the current folder on that drive.
+    if windows
+        && folder.len() == 2
+        && folder.ends_with(':')
+        && source.starts_with(&format!("{folder}/"))
+    {
+        folder.push('/');
+    }
+    folder
 }
 
 #[cfg(test)]
@@ -205,6 +215,9 @@ mod tests {
             (r"\\host\share\repo\a.cpp", "//host/share/repo"),
             (r"src\a.cpp", "src"),
             ("a.cpp", "."),
+            (r"C:\a.cpp", "C:/"),
+            (r"\\?\C:\a.cpp", "C:/"),
+            ("C:/a.cpp", "C:/"),
         ] {
             assert_eq!(include_folder(source, true), folder, "{source}");
         }
@@ -214,6 +227,7 @@ mod tests {
             (r"/repo/odd\name/a.cpp", r"/repo/odd\name"),
             ("src/a.cpp", "src"),
             ("a.cpp", "."),
+            ("C:/a.cpp", "C:"),
         ] {
             assert_eq!(include_folder(source, false), folder, "{source}");
         }
