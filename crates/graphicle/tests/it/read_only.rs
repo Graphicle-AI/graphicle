@@ -331,6 +331,60 @@ fn a_read_only_query_leaves_the_data_folder_byte_for_byte() {
     assert!(files(&data) == before, "the refused folder changed");
 }
 
+#[test]
+fn read_only_syncs_take_no_freshness_lock() {
+    if graphicle_runtime::db::postgres_configured() {
+        eprintln!(
+            "skipped: read-only mode opens SQLite data folders; GRAPHICLE_DATABASE_URL is set"
+        );
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let project = dir.path().join("project");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("readme.md"), "# Read-only sync\n").unwrap();
+
+    let mut init = graphicle(&home, &data, &project);
+    init.arg("init");
+    ok(init);
+    let mut sync = graphicle(&home, &data, &project);
+    sync.arg("sync").arg(&project).arg("--no-graph");
+    ok(sync);
+    std::fs::remove_dir_all(data.join("fresh")).unwrap();
+    let before = files(&data);
+    assert!(!before.is_empty(), "the data folder snapshot is empty");
+
+    let mut sync = graphicle(&home, &data, &project);
+    sync.arg("--read-only")
+        .arg("sync")
+        .arg(&project)
+        .arg("--no-graph");
+    let refused = output(sync);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("read-only"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(files(&data) == before, "the data folder changed");
+    assert!(!data.join("fresh").exists());
+
+    let mut quiet = graphicle(&home, &data, &project);
+    quiet
+        .arg("--read-only")
+        .arg("sync")
+        .arg("--quiet")
+        .arg(&project);
+    // Whether the hook's sync then succeeds depends on the folder (git or
+    // scan, changed or not); either way it writes nothing.
+    output(quiet);
+    assert!(files(&data) == before, "the data folder changed");
+    assert!(!data.join("fresh").exists());
+}
+
 /// A data folder on read-only media (here: no write permission anywhere)
 /// still answers.
 #[cfg(unix)]

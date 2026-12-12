@@ -34,10 +34,10 @@ not need `graphicle init`.
 `--read-only` on any command, or `GRAPHICLE_READ_ONLY=1`, opens the data
 folder without changing it: reads such as `graphicle context`,
 `graphicle call context` and `graphicle pack` are answered; the store, its
-query files, the count of tokens served and Muse Code's session map are not
-written; a folder's changes are not synced before an answer, which says so;
-and commands that write, such as `sync`, `login` and `config set`, are
-refused with a message.
+query files and freshness lock files, the count of tokens served and Muse
+Code's session map are not written; a folder's changes are not synced before
+an answer, which says so; and commands that write, such as `sync`, `login` and
+`config set`, are refused with a message.
 In read-only mode model calls are not written to the spend log or the pack
 calibration, and a profile with `max_cost_per_day` is refused because its day
 cap needs the log.

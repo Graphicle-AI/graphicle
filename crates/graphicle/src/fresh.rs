@@ -1805,11 +1805,11 @@ fn lock(store: &Path, folder: &Path, wait: Duration) -> Result<Option<std::fs::F
 /// folder is not a project's (a hook never creates one) or has not changed
 /// since its last sync; otherwise the sync and the code graph `graphicle
 /// sync` runs (`--no-graph` and `--background` as there), printing nothing
-/// and leaving the saved default project as it is. It waits for another
-/// process syncing the same folder (at most two minutes), then checks
-/// again, so two hooks never sync one folder at once. When git alone moved
-/// (a commit, a staged file) and no file changed, it records the new git
-/// state, so the next check is one `git status` again.
+/// and leaving the saved default project as it is. In writing mode it waits
+/// for another process syncing the same folder (at most two minutes), then
+/// checks again, so two hooks never sync one folder at once. When git alone
+/// moved (a commit, a staged file) and no file changed, it records the new
+/// git state, so the next check is one `git status` again.
 pub fn sync_quiet(
     store: &Store,
     session: &Session,
@@ -1828,10 +1828,16 @@ pub fn sync_quiet(
     let Some(project) = folder_project(store, session, &folder, requested)? else {
         return Ok(());
     };
-    let Some(lock) = lock(&store.directory, &folder, QUIET_WAIT)? else {
-        // Another process has been syncing this folder all along; its
-        // sync covers this change too, or the next hook's does.
-        return Ok(());
+    let lock = if crate::db::read_only() {
+        // Read-only mode syncs nothing and takes no lock file.
+        None
+    } else {
+        let Some(lock) = lock(&store.directory, &folder, QUIET_WAIT)? else {
+            // Another process has been syncing this folder all along; its
+            // sync covers this change too, or the next hook's does.
+            return Ok(());
+        };
+        Some(lock)
     };
     let check = check_folder(store, session, &project, &folder)?;
     if check.state == State::Fresh {
@@ -1856,28 +1862,33 @@ pub fn sync_quiet(
 
 /// Run a sync of `folder` (`sync`, `setup`, `doctor --fix`, `open PATH`)
 /// under the folder's lock, the one the Git hooks' `sync --quiet` and the
-/// refresh before an answer take: it waits (at most two minutes) for
-/// another process syncing the folder, then syncs, which replays when that
-/// process left nothing to do. A sync that still finds a newer one finished
-/// first (a sync of the same project from another path) runs once more.
+/// refresh before an answer take. In writing mode it waits (at most two
+/// minutes) for another process syncing the folder, then syncs, which
+/// replays when that process left nothing to do; read-only mode takes no
+/// lock. A sync that still finds a newer one finished first (a sync of the
+/// same project from another path) runs once more.
 pub fn locked<T>(store: &Store, folder: &Path, mut sync: impl FnMut() -> Result<T>) -> Result<T> {
     // Not made canonical through a link to another machine.
     refuse_folder_leading_away(folder)?;
     let folder = folder.canonical()?;
-    let mut held = lock(&store.directory, &folder, Duration::ZERO)
-        .ok()
-        .flatten();
-    if held.is_none() {
-        use std::io::IsTerminal;
-        if std::io::stderr().is_terminal() {
-            eprintln!(
-                "graphicle: another graphicle process is syncing {}; waiting for it...",
-                crate::terminal::tilde(&folder)
-            );
+    // Read-only mode syncs nothing and takes no lock file.
+    let mut held = None;
+    if !crate::db::read_only() {
+        held = lock(&store.directory, &folder, Duration::ZERO)
+            .ok()
+            .flatten();
+        if held.is_none() {
+            use std::io::IsTerminal;
+            if std::io::stderr().is_terminal() {
+                eprintln!(
+                    "graphicle: another graphicle process is syncing {}; waiting for it...",
+                    crate::terminal::tilde(&folder)
+                );
+            }
+            // Past the wait, sync anyway: the store's own check keeps it
+            // correct.
+            held = lock(&store.directory, &folder, QUIET_WAIT).ok().flatten();
         }
-        // Past the wait, sync anyway: the store's own check keeps it
-        // correct.
-        held = lock(&store.directory, &folder, QUIET_WAIT).ok().flatten();
     }
     let _lock = held;
     match sync() {
