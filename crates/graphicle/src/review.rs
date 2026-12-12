@@ -261,7 +261,14 @@ fn side_path(text: &str, side: &str) -> Option<String> {
 /// `---` and `+++` lines (binary files, mode changes).
 fn header_paths(rest: &str) -> Option<(String, String)> {
     if let Some(quoted) = rest.strip_prefix('"') {
-        let close = quoted.find("\" ")?;
+        let mut close = 0;
+        let bytes = quoted.as_bytes();
+        while close < bytes.len() && bytes[close] != b'"' {
+            close += if bytes[close] == b'\\' { 2 } else { 1 };
+        }
+        if bytes.get(close + 1) != Some(&b' ') {
+            return None;
+        }
         let old = unquote(&rest[..close + 2])?;
         let new = plain(&quoted[close + 2..]);
         return Some((
@@ -1289,6 +1296,27 @@ index 9999999..aaaaaaa 100644
             header_paths("\"a/\\303\\251\" \"b/\\303\\251\""),
             Some(("é".into(), "é".into()))
         );
+        assert_eq!(
+            header_paths(r#""a/x\" y.png" "b/x\" y.png""#),
+            Some(("x\" y.png".into(), "x\" y.png".into()))
+        );
+        assert_eq!(
+            header_paths(r#""a/a\\" "b/a\\""#),
+            Some(("a\\".into(), "a\\".into()))
+        );
+        // A header cut short or without the space after the quote has no paths.
+        for header in [r#""a/x\"#, r#""a/x"#, r#""a/x"b/x"#] {
+            assert_eq!(header_paths(header), None, "{header}");
+        }
+        let files = parse_diff(
+            r#"diff --git "a/x\" y.png" "b/x\" y.png"
+index 1234567..89abcde 100644
+Binary files "a/x\" y.png" and "b/x\" y.png" differ
+"#,
+        );
+        assert_eq!(files[0].path.as_deref(), Some("x\" y.png"));
+        assert_eq!(files[0].old_path.as_deref(), Some("x\" y.png"));
+        assert!(files[0].binary);
     }
 
     fn tree_with(files: &[(&str, usize)]) -> (tempfile::TempDir, Tree) {
