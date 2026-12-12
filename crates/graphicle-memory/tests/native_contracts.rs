@@ -1138,6 +1138,109 @@ fn section_anchors_resolve_batch_headings_slugs_and_headings_and_blocks_report_t
     assert_eq!(blocks["changed"], false);
 }
 
+#[test]
+fn document_split_and_delta_preserve_fences_bounds_and_validation() {
+    let delta = |document: &Value, operations: Value| {
+        dispatch(json!({"operation":"document.delta","document":document,"operations":operations}))
+            .unwrap()
+    };
+
+    // 1. Inline triple-backtick code spans must not open a fenced code block
+    //    and swallow later headings, while real fences still shield `#` lines.
+    let inline_md = "# First\n\n```inline```\n\n## Second\n\nBody.\n";
+    let inline_split =
+        dispatch(json!({"operation":"document.split","markdown":inline_md})).unwrap();
+    let inline_sections = inline_split["document"]["sections"].as_array().unwrap();
+    assert_eq!(inline_sections.len(), 2, "{inline_split}");
+    assert_eq!(inline_sections[0]["id"], "first");
+    assert_eq!(inline_sections[1]["id"], "second");
+    assert_eq!(inline_sections[1]["blocks"][0]["text"], "Body.");
+
+    let fenced_md = "# First\n\n```rust\n# Not a heading\n```\n\n## Second\n\nBody.\n";
+    let fenced_split =
+        dispatch(json!({"operation":"document.split","markdown":fenced_md})).unwrap();
+    let fenced_sections = fenced_split["document"]["sections"].as_array().unwrap();
+    assert_eq!(fenced_sections.len(), 2, "{fenced_split}");
+    assert_eq!(
+        fenced_sections[0]["blocks"][0]["text"],
+        "```rust\n# Not a heading\n```"
+    );
+    assert_eq!(fenced_sections[1]["id"], "second");
+
+    // 2. Headings longer than 200 bytes (including duplicates) get bounded,
+    //    unique IDs in both split() and delta(), and resolve as anchors.
+    let long_heading = "a".repeat(220);
+    let long_md = format!("# {long_heading}\n\nOne.\n\n# {long_heading}\n\nTwo.\n");
+    let long_split = dispatch(json!({"operation":"document.split","markdown":long_md})).unwrap();
+    let long_sections = long_split["document"]["sections"].as_array().unwrap();
+    assert_eq!(long_sections.len(), 2);
+    let first_id = long_sections[0]["id"].as_str().unwrap();
+    let second_id = long_sections[1]["id"].as_str().unwrap();
+    assert!(first_id.len() <= 200 && second_id.len() <= 200);
+    assert_ne!(first_id, second_id);
+
+    let after_long = delta(
+        &long_split["document"],
+        json!([
+            {"op":"add_section","heading":long_heading,"blocks":["Three."],"after_section_id":long_heading}
+        ]),
+    );
+    assert_eq!(after_long["skipped"].as_array().unwrap().len(), 0);
+    let third_id = after_long["applied"][0]["assigned_id"].as_str().unwrap();
+    assert!(third_id.len() <= 200 && third_id != first_id && third_id != second_id);
+
+    // 3. Invalid level, new_id, and empty/multiline headings are skipped rather
+    //    than silently coerced or corrupting rendered Markdown.
+    let base = dispatch(json!({
+        "operation": "document.split",
+        "markdown": "## Table\n\n| Name | Value |\n| --- | --- |\n| alpha | 1 |\n"
+    }))
+    .unwrap();
+    let max_id = "x".repeat(200);
+    let over_id = "x".repeat(201);
+    let checked = delta(
+        &base["document"],
+        json!([
+            {"op":"add_section","heading":"BadStrLevel","blocks":[],"level":"2"},
+            {"op":"add_section","heading":"BadNegLevel","blocks":[],"level":-1},
+            {"op":"add_section","heading":"BadFloatLevel","blocks":[],"level":2.5},
+            {"op":"add_section","heading":"BadBoolLevel","blocks":[],"level":true},
+            {"op":"add_section","heading":"BadNewIdType","blocks":[],"new_id":123},
+            {"op":"add_section","heading":"BadNewIdLen","blocks":[],"new_id":over_id},
+            {"op":"add_section","heading":"   ","blocks":[]},
+            {"op":"add_section","heading":"Line1\nLine2","blocks":[]},
+            {"op":"rename_section","section_id":"table","new_heading":"   "},
+            {"op":"rename_section","section_id":"table","new_heading":"Line1\nLine2"},
+            // Valid ops: null level defaults to 2; colliding 200-byte new_id stays <= 200 bytes.
+            {"op":"add_section","heading":"  Max One  ","blocks":[],"level":null,"new_id":max_id},
+            {"op":"add_section","heading":"Max Two","blocks":[],"new_id":max_id},
+            // Table row wrapped in blank lines still merges into the table block.
+            {"op":"append_block","section_id":"table","text":"\n| beta | 2 |\n"}
+        ]),
+    );
+    let skipped = checked["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 10, "{checked}");
+    for (idx, item) in skipped.iter().enumerate() {
+        assert_eq!(item["index"], idx, "{checked}");
+    }
+    let applied = checked["applied"].as_array().unwrap();
+    assert_eq!(applied.len(), 3, "{checked}");
+    assert_eq!(applied[0]["assigned_id"], max_id);
+    let second_max_id = applied[1]["assigned_id"].as_str().unwrap();
+    assert!(second_max_id.len() <= 200 && second_max_id != max_id);
+    assert!(applied[2]["merged_into_block_id"].is_string(), "{checked}");
+    let out_sections = checked["document"]["sections"].as_array().unwrap();
+    assert_eq!(out_sections[0]["blocks"].as_array().unwrap().len(), 1);
+    assert!(
+        out_sections[0]["blocks"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("| beta | 2 |")
+    );
+    assert_eq!(out_sections[1]["heading"], "Max One");
+    assert_eq!(out_sections[1]["level"], 2);
+}
+
 fn passage(identity: &str, origin: &str, text: &str) -> Value {
     json!({"identity":identity,"kind":"source","origin":origin,"title":"","text":text,
         "source":{"id":origin,"byte_start":0,"byte_end":text.len()}})
