@@ -6,6 +6,10 @@ services:
     image: graphicle:0.1.0
     command: ["serve", "--port", "8854", "--public-origin", "https://${GRAPHICLE_DOMAIN:?Set the public domain}"]
     volumes: ["graphicle-data:/var/lib/graphicle"]
+    environment:
+      # Optional PostgreSQL store (see README.md); empty keeps the SQLite file.
+      GRAPHICLE_DATABASE_URL: "${GRAPHICLE_DATABASE_URL:-}"
+      GRAPHICLE_DATABASE_POOL: "${GRAPHICLE_DATABASE_POOL:-32}"
     # Caddy shares this network namespace. The app port stays on loopback.
     ports: ["80:80", "443:443", "443:443/udp"]
     cap_drop: [ALL]
