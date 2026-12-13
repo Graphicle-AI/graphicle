@@ -11,10 +11,9 @@ use tree_sitter::{Language, Node, Parser};
 
 /// The revision stored with every parse a repository sync caches
 /// (`repo_parses`): a new value re-parses cached files once. Bump it whenever
-/// the analysis output changes. 7: the issue text says that
-/// type and overload resolution are not performed instead of pointing at a
-/// configured language server.
-pub const REVISION: &str = "graphicle-static-rust-7";
+/// the analysis output changes. 8: Rust glob `use` strips `::*` and Rust
+/// imports inside inline `mod` blocks record `mod_path`.
+pub const REVISION: &str = "graphicle-static-rust-8";
 
 /// Per-file analysis limits. No limit fails an analysis: a
 /// file past one is analysed as far as the limit allows, its analysis is
@@ -495,9 +494,9 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
             );
         }
         let raw = content.as_bytes();
-        let mut stack = vec![(tree.root_node(), Vec::<String>::new())];
+        let mut stack = vec![(tree.root_node(), Vec::<String>::new(), Vec::<String>::new())];
         let mut visited = 0;
-        while let Some((node, scope)) = stack.pop() {
+        while let Some((node, scope, mod_path)) = stack.pop() {
             visited += 1;
             if visited > limits.nodes {
                 nodes_stopped = true;
@@ -506,6 +505,13 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
             let kind = node.kind();
             let line = node.start_position().row + 1;
             let mut child_scope = scope.clone();
+            let mut child_mod_path = mod_path.clone();
+            if ext == "rs" && kind == "mod_item" && node.child_by_field_name("body").is_some() {
+                let name = field(node, "name", raw);
+                if !name.is_empty() {
+                    child_mod_path.push(name.to_owned());
+                }
+            }
             let definition = match kind {
                 "function_definition"
                 | "function_declaration"
@@ -682,12 +688,11 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
             }
             if ext == "rs" && matches!(kind, "use_declaration" | "mod_item") {
                 if kind == "mod_item" && node.child_by_field_name("body").is_none() {
-                    push_within(
-                        &mut imports,
-                        limits.symbols,
-                        &mut imports_full,
-                        json!({"module":field(node,"name",raw),"level":0,"names":[],"line":line,"namespace":field(node,"name",raw),"scope":scope.join(".")}),
-                    );
+                    let mut imp = json!({"module":field(node,"name",raw),"level":0,"names":[],"line":line,"namespace":field(node,"name",raw),"scope":scope.join(".")});
+                    if !mod_path.is_empty() {
+                        imp["mod_path"] = json!(mod_path);
+                    }
+                    push_within(&mut imports, limits.symbols, &mut imports_full, imp);
                 }
                 if kind == "use_declaration" {
                     let argument = field(node, "argument", raw);
@@ -714,12 +719,11 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                             .unwrap_or(name);
                         bindings.insert(local.to_string(), name.to_string());
                     }
-                    push_within(
-                        &mut imports,
-                        limits.symbols,
-                        &mut imports_full,
-                        json!({"module":module,"level":0,"names":[],"line":line,"bindings":bindings,"scope":scope.join(".")}),
-                    );
+                    let mut imp = json!({"module":module,"level":0,"names":[],"line":line,"bindings":bindings,"scope":scope.join(".")});
+                    if !mod_path.is_empty() {
+                        imp["mod_path"] = json!(mod_path);
+                    }
+                    push_within(&mut imports, limits.symbols, &mut imports_full, imp);
                 }
             }
             if matches!(kind, "call" | "call_expression") {
@@ -753,14 +757,14 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                     }
                 }
             }
-            if child_scope.len() > 100 {
+            if child_scope.len() > 100 || child_mod_path.len() > 100 {
                 issues.push("Declaration nesting limit reached".into());
                 continue;
             }
             let mut cursor = node.walk();
             let children: Vec<_> = node.named_children(&mut cursor).collect();
             for child in children.into_iter().rev() {
-                stack.push((child, child_scope.clone()));
+                stack.push((child, child_scope.clone(), child_mod_path.clone()));
             }
         }
     } else if !matches!(
@@ -891,32 +895,42 @@ fn join_dir(dir: &str, name: &str) -> String {
     }
 }
 
+fn rust_enclosing_src(path: &str) -> Option<&str> {
+    if path.starts_with("src/") {
+        Some("src")
+    } else {
+        path.find("/src/").map(|idx| &path[..idx + 4])
+    }
+}
+
+fn is_rust_build_script(path: &str) -> bool {
+    file_name(path) == "build.rs" && rust_enclosing_src(path).is_none()
+}
+
 fn has_rust_crate_root(dir: &str, paths: &BTreeSet<String>) -> bool {
-    paths.contains(&join_dir(dir, "lib.rs")) || paths.contains(&join_dir(dir, "main.rs"))
+    let build = join_dir(dir, "build.rs");
+    paths.contains(&join_dir(dir, "lib.rs"))
+        || paths.contains(&join_dir(dir, "main.rs"))
+        || (paths.contains(&build) && is_rust_build_script(&build))
 }
 
 fn is_standalone_rust_target(path: &str, paths: &BTreeSet<String>) -> bool {
     let dir = parent_dir(path);
-    let target_dir = matches!(dir, "tests" | "examples" | "benches" | "src/bin")
-        || dir.ends_with("/tests")
-        || dir.ends_with("/examples")
-        || dir.ends_with("/benches")
-        || dir.ends_with("/src/bin");
+    let in_src = rust_enclosing_src(path).is_some();
+    let target_dir = dir == "src/bin"
+        || dir.ends_with("/src/bin")
+        || (!in_src
+            && (matches!(dir, "tests" | "examples" | "benches")
+                || dir.ends_with("/tests")
+                || dir.ends_with("/examples")
+                || dir.ends_with("/benches")));
     target_dir && !paths.contains(&format!("{dir}.rs")) && !paths.contains(&format!("{dir}/mod.rs"))
 }
 
 fn is_rust_crate_root_file(path: &str, paths: &BTreeSet<String>) -> bool {
-    matches!(file_name(path), "lib.rs" | "main.rs") || is_standalone_rust_target(path, paths)
-}
-
-fn rust_enclosing_src(path: &str) -> Option<&str> {
-    if let Some(idx) = path.rfind("/src/") {
-        Some(&path[..idx + 4])
-    } else if path.starts_with("src/") {
-        Some("src")
-    } else {
-        None
-    }
+    matches!(file_name(path), "lib.rs" | "main.rs")
+        || is_rust_build_script(path)
+        || is_standalone_rust_target(path, paths)
 }
 
 fn rust_crate_root_dir(path: &str, paths: &BTreeSet<String>) -> String {
@@ -956,6 +970,10 @@ fn rust_root_declares_mod(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .is_empty()
+                && imp
+                    .get("mod_path")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
                 && imp.get("module").and_then(Value::as_str) == Some(top_mod)
                 && imp.get("namespace").and_then(Value::as_str) == Some(top_mod)
         })
@@ -972,7 +990,8 @@ fn rust_module_files(
     let base = parts.join("/");
     let mut found = BTreeSet::new();
     if base == crate_root {
-        if is_standalone_rust_target(importing_path, paths) {
+        if is_standalone_rust_target(importing_path, paths) || is_rust_build_script(importing_path)
+        {
             found.insert(importing_path.to_owned());
             return found;
         }
@@ -1016,7 +1035,12 @@ fn rust_module_files(
                     }
                 }
             }
-            (false, false) => {}
+            (false, false) => {
+                let build = join_dir(crate_root, "build.rs");
+                if paths.contains(&build) && is_rust_build_script(&build) {
+                    found.insert(build);
+                }
+            }
         }
         return found;
     }
@@ -1034,6 +1058,7 @@ fn rust_module_files(
 fn resolve_rust_imports(
     path: &str,
     module: &str,
+    mod_path: &[&str],
     has_bindings: bool,
     analyses: &serde_json::Map<String, Value>,
     paths: &BTreeSet<String>,
@@ -1055,10 +1080,12 @@ fn resolve_rust_imports(
         }
     }
     let crate_parts = split_parts(&crate_root);
+    let mut mod_parts = split_parts(&mod_dir);
+    mod_parts.extend(mod_path.iter().copied());
     let (mut parts, start_idx) = match segments[0] {
         "crate" => (crate_parts.clone(), 1),
-        "self" => (split_parts(&mod_dir), 1),
-        _ => (split_parts(&mod_dir), 0),
+        "self" => (mod_parts, 1),
+        _ => (mod_parts, 0),
     };
     let min_depth = if parts.starts_with(&crate_parts) {
         crate_parts.len()
@@ -1194,9 +1221,15 @@ pub fn graph(analyses: &Value) -> Result<Value> {
                     }
                 } else if path.ends_with(".rs") && relation == "imports" {
                     let has_bindings = item["bindings"].as_object().is_some_and(|v| !v.is_empty());
+                    let mod_path: Vec<&str> = item
+                        .get("mod_path")
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
                     targets.extend(resolve_rust_imports(
                         path,
                         module,
+                        &mod_path,
                         has_bindings,
                         analyses,
                         &paths,

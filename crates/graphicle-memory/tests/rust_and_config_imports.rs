@@ -1,6 +1,6 @@
 //! Regression coverage for Rust module/import resolution and JSONC/tsconfig
 //! path resolution in `graphicle_memory::structure`.
-use graphicle_memory::structure::{analyze, graph};
+use graphicle_memory::structure::{REVISION, analyze, graph};
 use serde_json::{Map, Value};
 
 fn build(files: &[(&str, &str)]) -> Value {
@@ -344,4 +344,92 @@ fn tsconfig_takes_precedence_over_sibling_jsconfig_and_normalizes_wildcard_paths
         unresolved_import_reason(&raw, "src/app.ts", "@/../../outside").as_deref(),
         Some("external_or_unresolved")
     );
+}
+
+#[test]
+fn inline_mod_tests_super_imports_stay_in_enclosing_module() {
+    let raw = build(&[
+        (
+            "src/lib.rs",
+            "mod a;\nmod b;\nmod other;\npub fn helper() {}\n#[cfg(test)]\nmod root_tests {\n    use super::super::nope;\n}\n",
+        ),
+        ("src/other.rs", "pub fn other_fn() {}\n"),
+        (
+            "src/a.rs",
+            "pub fn helper() {}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use super::helper;\n    use super::super::other::other_fn;\n    #[test]\n    fn t() { helper(); other_fn(); }\n}\n",
+        ),
+        (
+            "src/b/mod.rs",
+            "pub fn helper() {}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use super::helper;\n    #[test]\n    fn t() { helper(); }\n}\n",
+        ),
+    ]);
+    assert!(!imports(&raw, "src/a.rs", "src/lib.rs"));
+    assert!(!imports(&raw, "src/b/mod.rs", "src/lib.rs"));
+    assert!(imports(&raw, "src/a.rs", "src/other.rs"));
+    assert_eq!(
+        unresolved_import_reason(&raw, "src/lib.rs", "super::super::nope").as_deref(),
+        Some("external_or_unresolved")
+    );
+}
+
+#[test]
+fn build_rs_resolves_sibling_mod_while_src_build_remains_submodule() {
+    let raw = build(&[
+        (
+            "crates/x/build.rs",
+            "mod gen;\npub fn helper() {}\nfn main() { gen::emit(); }\n",
+        ),
+        (
+            "crates/x/gen.rs",
+            "use super::helper;\npub fn emit() { helper(); }\n",
+        ),
+        ("crates/x/src/lib.rs", "mod build;\n"),
+        (
+            "crates/x/src/build.rs",
+            "mod sub;\npub fn run() { sub::work(); }\n",
+        ),
+        ("crates/x/src/build/sub.rs", "pub fn work() {}\n"),
+    ]);
+    assert!(imports(&raw, "crates/x/build.rs", "crates/x/gen.rs"));
+    assert!(imports(&raw, "crates/x/gen.rs", "crates/x/build.rs"));
+    assert!(imports(
+        &raw,
+        "crates/x/src/build.rs",
+        "crates/x/src/build/sub.rs"
+    ));
+}
+
+#[test]
+fn file_under_src_tests_inline_module_still_resolves_crate_imports() {
+    let raw = build(&[
+        ("src/lib.rs", "mod util;\nmod tests {\n    mod helper;\n}\n"),
+        ("src/util.rs", "pub fn f() {}\n"),
+        (
+            "src/tests/helper.rs",
+            "use crate::util::f;\npub fn run() { f(); }\n",
+        ),
+    ]);
+    assert!(imports(&raw, "src/lib.rs", "src/tests/helper.rs"));
+    assert!(imports(&raw, "src/tests/helper.rs", "src/util.rs"));
+    assert_eq!(
+        calls(&raw),
+        vec![call("src/tests/helper.rs", "run", "src/util.rs", "f")]
+    );
+}
+
+#[test]
+fn module_named_src_still_finds_outer_crate_root() {
+    let raw = build(&[
+        ("src/lib.rs", "mod src;\nmod types;\n"),
+        ("src/types.rs", "pub struct Span;\n"),
+        ("src/src/lexer.rs", "use crate::types::Span;\n"),
+    ]);
+    assert!(imports(&raw, "src/src/lexer.rs", "src/types.rs"));
+}
+
+#[test]
+fn structure_revision_reflects_updated_rust_analysis_output() {
+    assert_eq!(REVISION, "graphicle-static-rust-8");
+    let analyzed = analyze("src/lib.rs", "use crate::util::*;\n").unwrap();
+    assert_eq!(analyzed["revision"], REVISION);
 }
