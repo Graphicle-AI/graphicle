@@ -46,11 +46,11 @@ pub(crate) fn prefix_share(s: &str) -> std::result::Result<f64, String> {
 pub(crate) fn positive_cost(s: &str) -> std::result::Result<f64, String> {
     let cost = s
         .parse::<f64>()
-        .map_err(|_| "max_cost must be a positive number of US dollars".to_string())?;
+        .map_err(|_| "--max-cost must be a positive number of US dollars".to_string())?;
     if cost.is_finite() && cost > 0.0 {
         Ok(cost)
     } else {
-        Err("max_cost must be a positive number of US dollars".to_string())
+        Err("--max-cost must be a positive number of US dollars".to_string())
     }
 }
 
@@ -3331,6 +3331,27 @@ mod tests {
                     "{command:?} rejected {value}"
                 );
             }
+        }
+        let invalid: &[&[&str]] = &[
+            &[
+                "graphicle",
+                "see",
+                "task",
+                "--driver",
+                "true",
+                "--max-cost=0",
+            ],
+            &["graphicle", "wiki", "build", "--max-cost=abc"],
+        ];
+        for args in invalid {
+            let Err(err) = super::Cli::try_parse_from(*args) else {
+                panic!("accepted {args:?}");
+            };
+            let err = err.to_string();
+            assert!(
+                err.contains("--max-cost must be a positive number of US dollars"),
+                "{err}"
+            );
         }
         assert!(accepted.is_empty(), "accepted {accepted:?}");
     }
