@@ -25,7 +25,9 @@ from :meth:`LocalServer.logs`.
 from __future__ import annotations
 
 import collections
+import collections.abc
 import json
+import math
 import os
 import queue
 import re
@@ -33,9 +35,9 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
-from typing import IO, Any, Deque, Dict, Mapping, Optional, Sequence, Tuple, Union
+from typing import IO, Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from .client import GraphicleError, Client
+from .client import GraphicleError, Client, _validate_positive_timeout
 
 __all__ = ["LocalServer"]
 
@@ -52,6 +54,29 @@ def _lookup_env(env: Mapping[str, str], name: str) -> Tuple[bool, Optional[str]]
             if key.casefold() == target:
                 return True, value
     return False, None
+
+
+def _validate_port(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 65535:
+        raise ValueError("port must be an integer from 0 to 65535")
+    return value
+
+
+def _validate_non_negative_timeout(value: Any, name: str) -> Union[int, float]:
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value < 0):
+        raise ValueError(f"{name} must be finite and non-negative")
+    return value
+
+
+def _normalize_serve_args(value: Any) -> List[str]:
+    if (isinstance(value, (str, bytes, bytearray, collections.abc.Mapping))
+            or not isinstance(value, collections.abc.Iterable)):
+        raise TypeError("serve_args must be a sequence of strings")
+    args = list(value)
+    if any(not isinstance(item, str) for item in args):
+        raise TypeError("serve_args entries must be strings")
+    return args
 
 
 class LocalServer:
@@ -84,12 +109,12 @@ class LocalServer:
         self.data_dir = Path(data_dir).expanduser()
         self.config = Path(config).expanduser() if config is not None else None
         self.name = name
-        self.port = port
+        self.port = _validate_port(port)
         self.env = dict(env) if env is not None else None
-        self.startup_timeout = startup_timeout
-        self.stop_timeout = stop_timeout
-        self.timeout = timeout
-        self.serve_args = list(serve_args)
+        self.startup_timeout = _validate_positive_timeout(startup_timeout, "startup_timeout")
+        self.stop_timeout = _validate_non_negative_timeout(stop_timeout, "stop_timeout")
+        self.timeout = _validate_positive_timeout(timeout)
+        self.serve_args = _normalize_serve_args(serve_args)
         self.process: Optional[subprocess.Popen] = None
         self.url: Optional[str] = None
         self.session: Optional[Dict[str, Any]] = None
@@ -110,8 +135,12 @@ class LocalServer:
         """Initialise the data directory if needed, start the server and return its client."""
         if self.process is not None:
             raise RuntimeError("This LocalServer is already running")
+        _validate_port(self.port)
+        startup_timeout = _validate_positive_timeout(self.startup_timeout, "startup_timeout")
+        _validate_non_negative_timeout(self.stop_timeout, "stop_timeout")
+        timeout = _validate_positive_timeout(self.timeout)
         init = subprocess.run(self._command("init", "--name", self.name), env=self.env,
-                              capture_output=True, text=True, timeout=self.startup_timeout)
+                              capture_output=True, text=True, timeout=startup_timeout)
         if init.returncode != 0:
             raise GraphicleError(None, f"graphicle init failed: {(init.stderr or init.stdout).strip()}")
         self.session = json.loads((self.data_dir / "local-session.json").read_text(encoding="utf-8"))
@@ -120,24 +149,24 @@ class LocalServer:
             self._command("serve", "--port", str(self.port), *self.serve_args), env=self.env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace")
-        announced: "queue.Queue[Optional[str]]" = queue.Queue()
-        # Keep draining stderr for the server's lifetime, so a full pipe never blocks it.
-        self._reader = threading.Thread(target=self._drain, args=(self.process.stderr, announced),
-                                        name="graphicle-serve-stderr", daemon=True)
-        self._reader.start()
         try:
-            url = announced.get(timeout=self.startup_timeout)
-        except queue.Empty:
-            url = None
-        if url is None:
-            code = self.stop()
-            raise GraphicleError(None, f"graphicle serve did not become ready (exit code {code}): "
-                                 f"{self.logs()[-2000:]}")
-        self.url = url
-        try:
+            announced: "queue.Queue[Optional[str]]" = queue.Queue()
+            # Keep draining stderr for the server's lifetime, so a full pipe never blocks it.
+            self._reader = threading.Thread(target=self._drain, args=(self.process.stderr, announced),
+                                            name="graphicle-serve-stderr", daemon=True)
+            self._reader.start()
+            try:
+                url = announced.get(timeout=startup_timeout)
+            except queue.Empty:
+                url = None
+            if url is None:
+                code = self.stop()
+                raise GraphicleError(None, f"graphicle serve did not become ready (exit code {code}): "
+                                     f"{self.logs()[-2000:]}")
+            self.url = url
             self.client = Client(url, self.session["workspace"], self.session["capability"],
-                                 timeout=self.timeout)
-        except Exception:
+                                 timeout=timeout)
+        except BaseException:
             self.stop()
             raise
         return self.client
@@ -157,20 +186,24 @@ class LocalServer:
     def stop(self) -> Optional[int]:
         """Stop the server; returns its exit code (``None`` if it was not running)."""
         process, self.process = self.process, None
+        self.url = None
+        self.client = None
         if process is None:
             return None
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=self.stop_timeout)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-        if self._reader is not None:
-            self._reader.join(timeout=5)
-            self._reader = None
-        if process.stderr is not None:
-            process.stderr.close()
+        try:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=self.stop_timeout)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        finally:
+            if self._reader is not None:
+                self._reader.join(timeout=5)
+                self._reader = None
+            if process.stderr is not None:
+                process.stderr.close()
         return process.returncode
 
     def logs(self) -> str:

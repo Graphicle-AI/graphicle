@@ -1,5 +1,9 @@
+import io
+import json
 import os
+import queue
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -187,6 +191,163 @@ class LocalServerBinaryResolutionTests(unittest.TestCase):
                 server = LocalServer(None, root / "data")
 
             self.assertEqual(server.binary, host_exe.resolve())
+
+
+class _FakeStderr(io.StringIO):
+    def __init__(self, text: str = "") -> None:
+        super().__init__(text)
+        self.closed_calls = 0
+
+    def close(self) -> None:
+        self.closed_calls += 1
+        super().close()
+
+
+class _FakeProcess:
+    def __init__(self, stderr_text: str = "", *, timeout_on_terminate: bool = False) -> None:
+        self.stderr = _FakeStderr(stderr_text)
+        self.returncode = None
+        self.terminated = False
+        self.killed = False
+        self.timeout_on_terminate = timeout_on_terminate
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+        if not self.timeout_on_terminate:
+            self.returncode = -15
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+    def wait(self, timeout=None):
+        if timeout is not None and self.timeout_on_terminate and not self.killed:
+            raise subprocess.TimeoutExpired(cmd=["graphicle", "serve"], timeout=timeout)
+        return self.returncode
+
+
+class LocalServerValidationAndLifecycleTests(unittest.TestCase):
+    def _make_server(self, root: Path, **kwargs) -> LocalServer:
+        bin_dir = root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        exe = _make_executable(bin_dir, "graphicle")
+        data_dir = root / "data"
+        data_dir.mkdir(exist_ok=True)
+        (data_dir / "local-session.json").write_text(
+            json.dumps({"workspace": "ws_1", "capability": "cap_secret"}),
+            encoding="utf-8",
+        )
+        return LocalServer(exe, data_dir, **kwargs)
+
+    def test_init_rejects_invalid_port_timeouts_and_serve_args(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            exe = _make_executable(bin_dir, "graphicle")
+            data_dir = root / "data"
+
+            for bad_port in (-1, 65536, True, False, 1.5, "8080"):
+                with self.subTest(port=bad_port), self.assertRaises(ValueError):
+                    LocalServer(exe, data_dir, port=bad_port)  # type: ignore[arg-type]
+
+            for bad_timeout in (0, -1, -0.5, float("nan"), float("inf"), float("-inf"), True, False, "5"):
+                with self.subTest(startup_timeout=bad_timeout), self.assertRaises(ValueError):
+                    LocalServer(exe, data_dir, startup_timeout=bad_timeout)  # type: ignore[arg-type]
+                with self.subTest(timeout=bad_timeout), self.assertRaises(ValueError):
+                    LocalServer(exe, data_dir, timeout=bad_timeout)  # type: ignore[arg-type]
+
+            for bad_stop in (-1, -0.1, float("nan"), float("inf"), float("-inf"), True, False, "5"):
+                with self.subTest(stop_timeout=bad_stop), self.assertRaises(ValueError):
+                    LocalServer(exe, data_dir, stop_timeout=bad_stop)  # type: ignore[arg-type]
+
+            for bad_args in ("--mcp-learning", b"--flag", {"a": "b"}, [123], ["--ok", None]):
+                with self.subTest(serve_args=bad_args), self.assertRaises(TypeError):
+                    LocalServer(exe, data_dir, serve_args=bad_args)  # type: ignore[arg-type]
+
+            # Boundary valid values succeed.
+            srv = LocalServer(exe, data_dir, port=65535, startup_timeout=0.5, stop_timeout=0,
+                              timeout=1.5, serve_args=("--mcp-learning",))
+            self.assertEqual(srv.port, 65535)
+            self.assertEqual(srv.stop_timeout, 0)
+            self.assertEqual(srv.serve_args, ["--mcp-learning"])
+
+    def test_start_rejects_mutated_invalid_options_before_spawning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            server = self._make_server(Path(tmp))
+            with mock.patch("graphicle_sdk.server.subprocess.run") as run_mock, \
+                 mock.patch("graphicle_sdk.server.subprocess.Popen") as popen_mock:
+                for attr, bad_val in (("port", -1), ("startup_timeout", 0), ("stop_timeout", -1), ("timeout", float("nan"))):
+                    original = getattr(server, attr)
+                    setattr(server, attr, bad_val)
+                    try:
+                        with self.subTest(attr=attr), self.assertRaises(ValueError):
+                            server.start()
+                    finally:
+                        setattr(server, attr, original)
+                run_mock.assert_not_called()
+                popen_mock.assert_not_called()
+
+    def test_start_stops_process_and_clears_state_when_wait_is_interrupted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            server = self._make_server(Path(tmp))
+            proc = _FakeProcess("")
+            init_ok = subprocess.CompletedProcess(args=["graphicle", "init"], returncode=0, stdout="", stderr="")
+
+            with mock.patch("graphicle_sdk.server.subprocess.run", return_value=init_ok), \
+                 mock.patch("graphicle_sdk.server.subprocess.Popen", return_value=proc), \
+                 mock.patch.object(queue.Queue, "get", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    server.start()
+
+            self.assertTrue(proc.terminated)
+            self.assertEqual(proc.stderr.closed_calls, 1)
+            self.assertIsNone(server.process)
+            self.assertIsNone(server.url)
+            self.assertIsNone(server.client)
+
+    def test_start_stops_process_and_clears_url_when_client_construction_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            server = self._make_server(Path(tmp))
+            # Plain http to a non-loopback host causes Client(...) to raise ValueError.
+            proc = _FakeProcess("Graphicle is ready at http://example.invalid:8854\n")
+            init_ok = subprocess.CompletedProcess(args=["graphicle", "init"], returncode=0, stdout="", stderr="")
+
+            with mock.patch("graphicle_sdk.server.subprocess.run", return_value=init_ok), \
+                 mock.patch("graphicle_sdk.server.subprocess.Popen", return_value=proc):
+                with self.assertRaises(ValueError):
+                    server.start()
+
+            self.assertTrue(proc.terminated)
+            self.assertEqual(proc.stderr.closed_calls, 1)
+            self.assertIsNone(server.process)
+            self.assertIsNone(server.url)
+            self.assertIsNone(server.client)
+
+    def test_stop_clears_url_and_client_and_kills_after_stop_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            server = self._make_server(Path(tmp), stop_timeout=0.05)
+            proc = _FakeProcess("Graphicle is ready at http://127.0.0.1:18854\n", timeout_on_terminate=True)
+            init_ok = subprocess.CompletedProcess(args=["graphicle", "init"], returncode=0, stdout="", stderr="")
+
+            with mock.patch("graphicle_sdk.server.subprocess.run", return_value=init_ok), \
+                 mock.patch("graphicle_sdk.server.subprocess.Popen", return_value=proc):
+                client = server.start()
+
+            self.assertEqual(server.url, "http://127.0.0.1:18854")
+            self.assertIs(server.client, client)
+            code = server.stop()
+            self.assertEqual(code, -9)
+            self.assertTrue(proc.terminated)
+            self.assertTrue(proc.killed)
+            self.assertEqual(proc.stderr.closed_calls, 1)
+            self.assertIsNone(server.process)
+            self.assertIsNone(server.url)
+            self.assertIsNone(server.client)
+            self.assertIsNone(server.stop())
 
 
 if __name__ == "__main__":
