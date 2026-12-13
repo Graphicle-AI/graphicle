@@ -34,15 +34,44 @@ pub struct Document {
     pub sections: Vec<Section>,
 }
 
+const MAX_ID_BYTES: usize = 200;
+
+fn truncate_id(base: &str, max_bytes: usize) -> &str {
+    if base.len() <= max_bytes {
+        return base;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !base.is_char_boundary(end) {
+        end -= 1;
+    }
+    let clipped = base[..end].trim_end_matches('-');
+    if clipped.is_empty() {
+        &base[..end]
+    } else {
+        clipped
+    }
+}
+
 fn unique(base: &str, used: &BTreeSet<String>) -> String {
+    let base = truncate_id(base, MAX_ID_BYTES);
+    let base = if base.is_empty() { "section" } else { base };
     if !used.contains(base) {
         return base.into();
     }
-    let mut suffix = 2;
-    while used.contains(&format!("{base}-{suffix}")) {
+    let mut suffix = 2usize;
+    loop {
+        let tail = format!("-{suffix}");
+        let head = truncate_id(base, MAX_ID_BYTES.saturating_sub(tail.len()));
+        let candidate = if head.is_empty() {
+            format!("s{tail}")
+        } else {
+            format!("{head}{tail}")
+        };
+        if !used.contains(&candidate) {
+            return candidate;
+        }
         suffix += 1;
     }
-    format!("{base}-{suffix}")
 }
 fn slug(heading: &str) -> String {
     static RX: OnceLock<Regex> = OnceLock::new();
@@ -51,11 +80,19 @@ fn slug(heading: &str) -> String {
         .replace_all(&heading.trim().to_lowercase(), "-")
         .trim_matches('-')
         .to_owned();
+    let value = truncate_id(&value, MAX_ID_BYTES);
     if value.is_empty() {
         "section".into()
     } else {
-        value
+        value.to_owned()
     }
+}
+fn validate_heading(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
+        return Err("Invalid section heading".into());
+    }
+    Ok(trimmed)
 }
 fn normalized(value: &str) -> String {
     let lines: Vec<_> = value.split('\n').collect();
@@ -84,7 +121,16 @@ fn fence(line: &str) -> Option<(char, usize, bool)> {
         return None;
     }
     let count = text.chars().take_while(|x| *x == ch).count();
-    (count >= 3).then(|| (ch, count, text[count..].trim().is_empty()))
+    if count < 3 {
+        return None;
+    }
+    let tail = &text[count..];
+    // CommonMark §4.5: backtick code fences cannot have backticks in their
+    // info string, so inline code spans like ```inline``` stay inline.
+    if ch == '`' && tail.contains('`') {
+        return None;
+    }
+    Some((ch, count, tail.trim().is_empty()))
 }
 pub fn split(markdown: &str) -> Result<Document> {
     if markdown.len() > 1024 * 1024 {
@@ -194,7 +240,7 @@ fn validate(doc: &Document) -> Result<()> {
     let mut bytes = 0;
     for section in &doc.sections {
         if section.id.is_empty()
-            || section.id.len() > 200
+            || section.id.len() > MAX_ID_BYTES
             || !sections.insert(&section.id)
             || !(1..=6).contains(&section.level)
         {
@@ -202,7 +248,7 @@ fn validate(doc: &Document) -> Result<()> {
         }
         bytes += section.heading.len();
         for block in &section.blocks {
-            if block.id.is_empty() || block.id.len() > 200 || !blocks.insert(&block.id) {
+            if block.id.is_empty() || block.id.len() > MAX_ID_BYTES || !blocks.insert(&block.id) {
                 return Err("Block IDs must be unique".into());
             }
             bytes += block.text.len();
@@ -362,21 +408,27 @@ pub fn delta(request: &Value) -> Result<Value> {
                             + 1
                     }
                 };
-                let heading = string(operation, "heading")?;
-                let level = operation.get("level").and_then(Value::as_u64).unwrap_or(2);
-                if !(1..=6).contains(&level) {
-                    return Err("Invalid section level".into());
-                }
+                let heading = validate_heading(string(operation, "heading")?)?;
+                let level = match operation.get("level") {
+                    None | Some(Value::Null) => 2,
+                    Some(value) => value
+                        .as_u64()
+                        .filter(|n| (1..=6).contains(n))
+                        .ok_or("Invalid section level")?,
+                };
+                let requested_id = match operation.get("new_id") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => {
+                        let s = value.as_str().ok_or("Invalid new_id")?;
+                        if s.len() > MAX_ID_BYTES {
+                            return Err("Invalid new_id".into());
+                        }
+                        (!s.is_empty()).then_some(s)
+                    }
+                };
                 let values = texts(operation.get("blocks").unwrap_or(&json!([])))?;
                 let ids = doc.sections.iter().map(|s| s.id.clone()).collect();
-                let id = unique(
-                    operation
-                        .get("new_id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&slug(heading)),
-                    &ids,
-                );
+                let id = unique(requested_id.unwrap_or(&slug(heading)), &ids);
                 let blocks = values
                     .iter()
                     .filter(|x| !x.trim().is_empty())
@@ -392,7 +444,7 @@ pub fn delta(request: &Value) -> Result<Value> {
                     },
                 );
                 added.insert(heading.to_owned(), id.clone());
-                if let Some(requested) = operation.get("new_id").and_then(Value::as_str) {
+                if let Some(requested) = requested_id {
                     added.insert(requested.to_owned(), id.clone());
                 }
                 return Ok(json!({"index":index,"op":op,"assigned_id":id}));
@@ -443,8 +495,9 @@ pub fn delta(request: &Value) -> Result<Value> {
                     if value.trim().is_empty() {
                         return Err("block text is empty".into());
                     }
+                    let clean = normalized(value);
                     if op == "replace_block" {
-                        section.blocks[block_position.unwrap()].text = normalized(value);
+                        section.blocks[block_position.unwrap()].text = clean;
                     } else {
                         let at = if op == "append_block" {
                             section.blocks.len()
@@ -452,18 +505,18 @@ pub fn delta(request: &Value) -> Result<Value> {
                             block_position.map_or(0, |x| x + 1)
                         };
                         if at > 0
-                            && table_rows(value)
-                            && !separator(value)
+                            && table_rows(&clean)
+                            && !separator(&clean)
                             && table_rows(&section.blocks[at - 1].text)
                             && separator(&section.blocks[at - 1].text)
                         {
                             section.blocks[at - 1].text.push('\n');
-                            section.blocks[at - 1].text.push_str(&normalized(value));
+                            section.blocks[at - 1].text.push_str(&clean);
                             return Ok(
                                 json!({"index":index,"op":op,"merged_into_block_id":section.blocks[at-1].id}),
                             );
                         }
-                        section.blocks.insert(at, block(value, &mut reserved));
+                        section.blocks.insert(at, block(&clean, &mut reserved));
                     }
                 }
                 "remove_block" => {
@@ -480,7 +533,7 @@ pub fn delta(request: &Value) -> Result<Value> {
                         .collect();
                 }
                 "rename_section" => {
-                    section.heading = string(operation, "new_heading")?.into();
+                    section.heading = validate_heading(string(operation, "new_heading")?)?.into();
                 }
                 _ => unreachable!(),
             }
