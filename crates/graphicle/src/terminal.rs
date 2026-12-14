@@ -2251,25 +2251,10 @@ fn graphicle_hooks(folder: Option<&Path>, home: Option<&Path>, guard: bool) -> V
 /// ([`crate::git_hooks`]) or a line of their own running `graphicle ...
 /// sync`. `None` outside a Git repository.
 pub fn git_hooks(folder: &Path) -> Option<Vec<String>> {
-    // Not in a checkout whose git files lead git to another machine
-    // (GHSA-g6c9-j4vm-mwq4).
-    if !graphicle::path_guard::git_dir_is_local(folder) {
-        return None;
-    }
-    // Git refuses Windows' verbatim `\\?\` paths.
-    let output = crate::platform::program("git")
-        .args(graphicle::path_guard::GIT_SAFE_ARGS)
-        .arg("-C")
-        .arg(crate::platform::simplified(folder.to_path_buf()))
-        .args(["rev-parse", "--git-path", "hooks"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let hooks = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let hooks = PathBuf::from(crate::git_hooks::git(
+        folder,
+        &["rev-parse", "--git-path", "hooks"],
+    )?);
     let hooks = if hooks.is_absolute() {
         hooks
     } else {
@@ -5620,6 +5605,45 @@ pub fn doctor_text(report: &Value, style: Style) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A leading space in core.hooksPath is part of the path, not output
+    /// padding: status finds Graphicle's hook in that exact folder.
+    #[cfg(unix)]
+    #[test]
+    fn git_hooks_preserves_leading_space_in_core_hooks_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q", repo.to_str().unwrap()]);
+        git(&[
+            "-C",
+            repo.to_str().unwrap(),
+            "config",
+            "core.hooksPath",
+            " hooks",
+        ]);
+        let hooks = repo.join(" hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(
+            hooks.join("post-commit"),
+            "#!/bin/sh\ngraphicle sync . --quiet\n",
+        )
+        .unwrap();
+
+        assert_eq!(git_hooks(&repo), Some(vec!["post-commit".to_string()]));
+    }
 
     /// 0.1.21 review (s2): capture hooks that name no data folder import
     /// into the default one, so `doctor --fix` repairs them for that store
