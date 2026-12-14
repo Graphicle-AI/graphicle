@@ -47,14 +47,17 @@ impl Table {
 enum Line {
     /// `[a.b]` or `[[a.b]]`: the dotted key's parts.
     Header(Vec<String>),
-    /// A key/value line, or a line continuing a multi-line value.
+    /// A line starting a key/value outside any multi-line string, array or
+    /// inline table.
     Content,
+    /// A line continuing an open multi-line string, array or inline table.
+    Continuation,
     /// A blank or comment line outside any value.
     Blank,
 }
 
 /// Classify every line of `text`, following multi-line strings and arrays
-/// so that a line inside a value is never taken for a header.
+/// so that a line inside a value is never taken for a header or new key.
 fn classify(text: &str) -> Vec<Line> {
     let mut lines = Vec::new();
     // Open multi-line string delimiter, and the depth of open arrays and
@@ -62,19 +65,21 @@ fn classify(text: &str) -> Vec<Line> {
     let mut open: Option<&'static str> = None;
     let mut depth = 0usize;
     for line in text.split('\n') {
+        if open.is_some() || depth > 0 {
+            lines.push(Line::Continuation);
+            scan(line, &mut open, &mut depth);
+            continue;
+        }
         let trimmed = line.trim();
-        if open.is_none() && depth == 0 {
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                lines.push(Line::Blank);
-                continue;
-            }
-            if trimmed.starts_with('[') {
-                lines.push(match header(trimmed) {
-                    Some(parts) => Line::Header(parts),
-                    None => Line::Content,
-                });
-                continue;
-            }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            lines.push(Line::Blank);
+            continue;
+        }
+        if trimmed.starts_with('[')
+            && let Some(parts) = header(trimmed)
+        {
+            lines.push(Line::Header(parts));
+            continue;
         }
         lines.push(Line::Content);
         scan(line, &mut open, &mut depth);
@@ -91,8 +96,15 @@ fn scan(line: &str, open: &mut Option<&'static str>, depth: &mut usize) {
             // Bytes, not `line[i..]`: inside a string `i` steps one byte at
             // a time and can stop inside a multi-byte character.
             if bytes[i..].starts_with(delimiter.as_bytes()) {
+                // TOML allows one or two extra quotes immediately before the
+                // closing triple delimiter (4 or 5 consecutive quotes total).
+                let quote = delimiter.as_bytes()[0];
+                let mut run = 3;
+                while run < 5 && bytes.get(i + run) == Some(&quote) {
+                    run += 1;
+                }
                 *open = None;
-                i += 3;
+                i += run;
             } else {
                 if delimiter == "\"\"\"" && bytes[i] == b'\\' {
                     i += 1;
@@ -103,11 +115,11 @@ fn scan(line: &str, open: &mut Option<&'static str>, depth: &mut usize) {
         }
         match bytes[i] {
             b'#' => return,
-            b'"' if line[i..].starts_with("\"\"\"") => {
+            b'"' if bytes[i..].starts_with(b"\"\"\"") => {
                 *open = Some("\"\"\"");
                 i += 3;
             }
-            b'\'' if line[i..].starts_with("'''") => {
+            b'\'' if bytes[i..].starts_with(b"'''") => {
                 *open = Some("'''");
                 i += 3;
             }
@@ -143,30 +155,27 @@ fn scan(line: &str, open: &mut Option<&'static str>, depth: &mut usize) {
 
 /// The dotted key of a table header line, `None` when it is not one.
 fn header(trimmed: &str) -> Option<Vec<String>> {
-    let (inner, rest) = if let Some(rest) = trimmed.strip_prefix("[[") {
-        let end = rest.find("]]")?;
-        (&rest[..end], &rest[end + 2..])
-    } else {
-        let rest = trimmed.strip_prefix('[')?;
-        let end = rest.find(']')?;
-        (&rest[..end], &rest[end + 1..])
+    let (array, mut remaining) = match trimmed.strip_prefix("[[") {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, trimmed.strip_prefix('[')?.trim_start()),
     };
-    let rest = rest.trim();
-    if !(rest.is_empty() || rest.starts_with('#')) {
-        return None;
-    }
     let mut parts = Vec::new();
-    let mut remaining = inner.trim();
     loop {
         let (part, after) = key(remaining)?;
         parts.push(part);
         let after = after.trim_start();
-        if after.is_empty() {
-            break;
+        if let Some(rest) = after.strip_prefix('.') {
+            remaining = rest.trim_start();
+        } else {
+            let rest = if array {
+                after.strip_prefix("]]")?
+            } else {
+                after.strip_prefix(']')?
+            };
+            let rest = rest.trim();
+            return (rest.is_empty() || rest.starts_with('#')).then_some(parts);
         }
-        remaining = after.strip_prefix('.')?.trim_start();
     }
-    Some(parts)
 }
 
 /// One key (bare, "basic" or 'literal') at the start of `text`, and the rest.
@@ -301,42 +310,40 @@ fn server(lines: &[&str], kinds: &[Line]) -> (Option<String>, Option<Vec<String>
     let (mut command, mut args) = (None, None);
     let mut i = 0;
     while i < lines.len() {
-        if matches!(kinds[i], Line::Header(_)) {
-            break;
+        match kinds[i] {
+            Line::Header(_) => break,
+            Line::Blank | Line::Continuation => {
+                i += 1;
+                continue;
+            }
+            Line::Content => {}
         }
-        let Some((name, value)) = lines[i].split_once('=') else {
-            i += 1;
-            continue;
-        };
-        let name = key(name.trim()).map(|(name, _)| name);
-        // A value that goes on over the next lines, up to the next key,
-        // header or the table's end.
-        let mut text = value.to_string();
+        // A value that goes on over the next lines, while still inside an open
+        // multi-line string, array or inline table.
         let mut next = i + 1;
-        while next < lines.len() && matches!(kinds[next], Line::Content) && !starts_key(lines[next])
-        {
-            text.push('\n');
-            text.push_str(lines[next]);
+        while next < lines.len() && matches!(kinds[next], Line::Continuation) {
             next += 1;
         }
-        match name.as_deref() {
-            Some("command") => {
-                command = string(text.trim())
-                    .and_then(|(value, rest)| skip_space(rest).is_empty().then_some(value));
+        if let Some((name, rest)) = key(lines[i].trim_start())
+            && let Some(value) = rest.trim_start().strip_prefix('=')
+        {
+            let mut text = value.to_string();
+            for line in &lines[i + 1..next] {
+                text.push('\n');
+                text.push_str(line);
             }
-            Some("args") => args = string_array(&text),
-            _ => {}
+            match name.as_str() {
+                "command" => {
+                    command = string(text.trim())
+                        .and_then(|(value, rest)| skip_space(rest).is_empty().then_some(value));
+                }
+                "args" => args = string_array(&text),
+                _ => {}
+            }
         }
         i = next;
     }
     (command, args)
-}
-
-/// Whether `line` starts a new `key = value` (rather than continuing a
-/// multi-line value).
-fn starts_key(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    key(trimmed).is_some_and(|(_, rest)| rest.trim_start().starts_with('='))
 }
 
 /// Whether `text` defines `mcp_servers` otherwise than as `[mcp_servers.x]`
@@ -354,7 +361,10 @@ pub fn inline_servers(text: &str) -> bool {
                 }
             }
             Line::Content
-                if top && key(line.trim_start()).is_some_and(|(name, _)| name == "mcp_servers") =>
+                if top
+                    && key(line.trim_start()).is_some_and(|(name, rest)| {
+                        name == "mcp_servers" && rest.trim_start().starts_with(['=', '.'])
+                    }) =>
             {
                 return true;
             }
@@ -563,5 +573,103 @@ model = "o4-mini"
         let (back, removed, at) = remove(text, "graphify").unwrap();
         assert_eq!(back, "\n# Mine.\n[mcp_servers.mine]\ncommand = \"m\"\n");
         assert_eq!(reinsert(&back, &removed, at), text);
+    }
+
+    #[test]
+    fn quoted_table_headers_with_brackets_round_trip() {
+        let args = vec!["mcp".to_string()];
+        let written = append(CONFIG, "app[1]", "/opt/bin/graphicle", &args);
+        let found = tables(&written);
+        let entry = found
+            .iter()
+            .find(|table| table.name == "app[1]")
+            .expect("quoted header containing ']' must be parsed");
+        assert_eq!(entry.command.as_deref(), Some("/opt/bin/graphicle"));
+        assert_eq!(entry.args.as_deref(), Some(&args[..]));
+        let (back, removed, at) = remove(&written, "app[1]").unwrap();
+        assert_eq!(back, CONFIG);
+        assert_eq!(reinsert(&back, &removed, at), written);
+
+        let with_subtable = r#"[mcp_servers."app[1]"]
+command = "npx"
+args = ["docs-mcp"]
+
+[mcp_servers."app[1]".env]
+KEY = "val"
+
+[[profiles."a]]b"]]
+model = "o4"
+"#;
+        let found = tables(with_subtable);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "app[1]");
+        let (back, removed, at) = remove(with_subtable, "app[1]").unwrap();
+        assert_eq!(back, "\n[[profiles.\"a]]b\"]]\nmodel = \"o4\"\n");
+        assert_eq!(reinsert(&back, &removed, at), with_subtable);
+
+        assert_eq!(
+            header("[mcp_servers.'a.b]c'] # ok"),
+            Some(vec!["mcp_servers".to_string(), "a.b]c".to_string()])
+        );
+        assert_eq!(header(r#"[mcp_servers."bad]"#), None);
+        assert_eq!(header("[mcp_servers.docs]]"), None);
+        assert_eq!(header("[[mcp_servers.docs]"), None);
+    }
+
+    #[test]
+    fn multiline_strings_and_dotted_keys_do_not_spoof_servers_or_fields() {
+        let text = r#"developer_instructions = """
+mcp_servers = { fake = { command = "x" } }
+mcp_servers are configured per project
+"""
+
+[mcp_servers.docs]
+command = "npx"
+args = [
+  "-y",
+
+  # comment inside multi-line array
+  "docs-mcp",
+]
+notes = """
+command = "from-multiline"
+args = ["from-multiline"]
+"""
+command.extra = "wrong"
+args.extra = ["wrong"]
+"a=b" = "ignored"
+"#;
+        assert!(!inline_servers(text));
+        assert!(inline_servers("mcp_servers.a.command = \"x\"\n"));
+        let found = tables(text);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "docs");
+        assert_eq!(found[0].command.as_deref(), Some("npx"));
+        assert_eq!(
+            found[0].args.as_deref(),
+            Some(&["-y".to_string(), "docs-mcp".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn multiline_strings_ending_with_quotes_keep_later_tables_visible() {
+        let text = concat!(
+            "notes = [\"\"\"say \"hi\"\"\"\"]\n",
+            "raw = ['''say 'hi'''']\n",
+            "empty = [\"\"\"\"\"\"]\n",
+            "two = [\"\"\"two quotes\"\"\"\"\"]\n\n",
+            "[mcp_servers.docs]\n",
+            "command = \"npx\"\n",
+            "args = [\"docs-mcp\"]\n",
+        );
+        assert!(!inline_servers(text));
+        let found = tables(text);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "docs");
+        assert_eq!(found[0].command.as_deref(), Some("npx"));
+        assert_eq!(
+            found[0].args.as_deref(),
+            Some(&["docs-mcp".to_string()][..])
+        );
     }
 }
