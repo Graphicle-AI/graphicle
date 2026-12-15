@@ -3,6 +3,66 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
+## 0.1.26 - 2026-12-16
+
+Every crate is at 0.1.26, and `graphicle --version` prints
+`graphicle 0.1.26 (core)`. The Python and TypeScript SDKs are at 0.1.26 too.
+This release collects fixes from contributors. The memory library's analysis of
+repository files changed, so each repository's files are analysed again once
+(see After upgrading).
+
+### Changed
+
+- The deployment recipe's `compose.yaml` passes `GRAPHICLE_DATABASE_URL`
+  and `GRAPHICLE_DATABASE_POOL` into the container (empty, the SQLite store
+  stays), and `deploy/README.md` describes a managed PostgreSQL service as
+  the store (#77, by @pdonohoe02).
+
+### Fixed
+
+- Python SDK: `LocalServer` checks `port`, `startup_timeout`, `stop_timeout`,
+  `timeout` and `serve_args` when it is created and again before it starts,
+  and a start that fails or is interrupted stops the server process;
+  `stop()` clears `url` and `client`. `None` timeouts, which meant no
+  limit, now raise `ValueError` (#76, by @Pybsama).
+- Memory: in structured documents an inline span written with three
+  backticks on its own line no longer opens a code fence, section IDs stay
+  within 200 bytes for long headings, and a delta operation with an invalid
+  `level`, `new_id` or heading is skipped on its own instead of being
+  coerced or failing the whole batch (#78, by @Pybsama).
+- A read-only `sync` or `sync --quiet` no longer creates a freshness lock
+  file in the data folder before it is refused (#80, by @leninworld).
+- `review` keeps the path of a binary or mode-only change whose quoted
+  file name has an escaped quote (#82, by @leninworld).
+- An invalid `--max-cost` says `--max-cost must be a positive number of US
+  dollars` when the command line is read, as at run time (#84, by
+  @leninworld).
+- Memory: Rust imports resolve against the crate they belong to: workspace
+  members, `self` and `super` paths (inside inline modules such as
+  `mod tests` too), Rust 2018 submodule files, build scripts, and crates
+  with both `lib.rs` and `main.rs`; a path starting with `::` stays
+  external. `tsconfig.json` and `jsconfig.json` accept a byte order mark,
+  `tsconfig.json` wins over a `jsconfig.json` in the same folder, `paths`
+  targets are normalised, and an unterminated `/*` comment is refused
+  (#83, by @Pybsama).
+- `sessions import --limit` outside 1 to 100000 is refused when the command
+  line is read; before, 0 was read as 1 and larger values as 100000 without
+  a message (#86, by @leninworld).
+- `fix` reports the files it changed by their real names; a name with
+  non-ASCII characters, a tab, a newline or a quote was listed in git's
+  quoted form (#88, by @leninworld).
+- `connect codex` and `disconnect` read Codex's `config.toml` more exactly:
+  a quoted server name holding `]` (as `connect` itself writes one), lines
+  inside a multi-line string or array that look like `mcp_servers` or
+  `command =`, dotted keys such as `command.extra`, and a multi-line string
+  ending in one or two quotes no longer hide a server, change its command
+  or arguments, or block `connect` (#89, by @Pybsama).
+
+### After upgrading
+
+- The next sync of each repository analyses its files again once: the
+  memory library's analysis output changed (Rust imports, #83).
+
 ## 0.1.25 - 2026-12-11
 
 Every crate is at 0.1.25, and `graphicle --version` prints
