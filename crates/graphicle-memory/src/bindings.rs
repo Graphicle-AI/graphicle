@@ -20,6 +20,7 @@ fn visible(scope: &str, caller: &str) -> bool {
 
 /// Strip JSONC comments/trailing commas without touching quoted content.
 pub(crate) fn configuration(content: &str) -> Option<Value> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let chars: Vec<_> = content.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -48,7 +49,7 @@ pub(crate) fn configuration(content: &str) -> Option<Value> {
             while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
                 i += 1;
             }
-            if i + 1 == chars.len() {
+            if i + 1 >= chars.len() {
                 return None;
             }
             i += 1;
@@ -179,7 +180,12 @@ pub(crate) fn configured_targets(
             ) && (parent(path).is_empty() || source.starts_with(&format!("{}/", parent(path))))
         })
         .collect();
-    configs.sort_by_key(|path| std::cmp::Reverse(parent(path).len()));
+    configs.sort_by_key(|path| {
+        (
+            std::cmp::Reverse(parent(path).len()),
+            Path::new(path).file_name().and_then(|s| s.to_str()) != Some("tsconfig.json"),
+        )
+    });
     let Some(config) = configs
         .first()
         .and_then(|p| load_paths(p, analyses, &mut BTreeSet::new()))
@@ -206,7 +212,10 @@ pub(crate) fn configured_targets(
     if let Some((_, middle, bases)) = matches.first() {
         // Configured fallback targets are ordered, just as in TypeScript.
         for base in *bases {
-            let targets = javascript_targets(&base.replace('*', middle), paths);
+            let Some(expanded) = crate::structure::normalize(&base.replace('*', middle)) else {
+                continue;
+            };
+            let targets = javascript_targets(&expanded, paths);
             if !targets.is_empty() {
                 return targets;
             }
