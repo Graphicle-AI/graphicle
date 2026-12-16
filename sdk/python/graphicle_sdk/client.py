@@ -68,6 +68,7 @@ import ipaddress
 import json
 import math
 import os
+import socket
 import sys
 import time
 import urllib.error
@@ -102,7 +103,13 @@ def _is_loopback(hostname: str) -> bool:
     try:
         address = ipaddress.ip_address(hostname)
     except ValueError:
-        return False
+        # The HTTP stack also accepts the legacy numeric IPv4 forms handled by
+        # inet_aton (for example 127.1 and 2130706433). Judge their canonical
+        # address instead of rejecting a loopback spelling that requests can use.
+        try:
+            address = ipaddress.ip_address(socket.inet_aton(hostname))
+        except OSError:
+            return False
     # An IPv4-mapped address is judged by its IPv4 address: the is_loopback of some
     # Python releases (3.12.3, for one) is False for ::ffff:127.0.0.1.
     mapped = getattr(address, "ipv4_mapped", None)
