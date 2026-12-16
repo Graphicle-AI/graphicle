@@ -188,6 +188,8 @@ class Tools:
         published = self.names()
         if name not in published:
             raise ValueError(f"Unknown tool {name!r}; this project publishes {', '.join(published)}")
+        if arguments is not None and not isinstance(arguments, Mapping):
+            raise TypeError("arguments must be a dict")
         given = dict(arguments or {})
         fixed = [key for key in _FIXED if key in given]
         if fixed:
