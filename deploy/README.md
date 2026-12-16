@@ -69,17 +69,32 @@ type = "postgres"
 ```
 
 Then hand the prod connection string to this recipe before initializing
-the state volume:
-The command substitution keeps the password out of your shell history; do not
-commit the value or put it in a file in this repository:
+the state volume. Check that the lookup returned a value before exporting
+it: if `floo env get` fails, an empty URL would make `init` create a SQLite
+store instead. The command substitution keeps the password out of your shell
+history; do not commit the value or put it in a file in this repository:
 
 ```sh
-export GRAPHICLE_DATABASE_URL="$(floo env get DATABASE_URL --app YOUR_APP --env prod --reveal-secrets)"
+url="$(floo env get DATABASE_URL --app YOUR_APP --env prod --reveal-secrets)" &&
+  test -n "$url" && export GRAPHICLE_DATABASE_URL="$url"
 ```
 
+This connection string holds the database password. Compose stores it in
+the container's environment, where `docker inspect` shows it, and
+`docker compose config` prints it while the variable is set. To keep the
+password out of the address, use an address without the password and a
+password file, as
+[configuration.md](../docs/configuration.md#postgresql-optional) describes.
+This recipe sets up neither: you would mount the file into the container
+and set `PGPASSFILE` in `compose.yaml` yourself.
+
 Compose passes `GRAPHICLE_DATABASE_URL` and `GRAPHICLE_DATABASE_POOL` through
-to the container; leaving the URL unset keeps the default SQLite store. The
-Floo URL is a `postgresql://` string ending in `sslmode=require`, and
+to the container. Leaving the URL unset keeps the default SQLite store only
+for a data folder that has never used PostgreSQL. Once `init` or
+`import-sqlite` has run with the URL, the folder holds `postgres.json`, and
+the service does not start without the URL, so commands that create the
+container, such as `docker compose up` and `docker compose run`, need the
+variable set. The Floo URL is a `postgresql://` string ending in `sslmode=require`, and
 Graphicle checks a remote server's certificate against its host name, as
 [configuration.md](../docs/configuration.md#postgresql-optional) describes.
 The database role must be able to create schemas in its database, because
