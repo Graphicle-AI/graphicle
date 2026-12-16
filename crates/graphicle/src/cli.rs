@@ -893,8 +893,12 @@ enum SessionsAction {
         since_hours: Option<u64>,
         #[arg(long)]
         project: Option<String>,
-        /// Newest transcripts first, at most this many.
-        #[arg(long, default_value_t = 2000)]
+        /// Newest transcripts first, at most this many (1 to 100000).
+        #[arg(
+            long,
+            default_value_t = 2000,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=100_000)
+        )]
         limit: usize,
     },
     /// Forget every captured turn of a session with a hash-chained deletion
@@ -2726,12 +2730,7 @@ fn import_sessions(
     let files = if root.is_file() {
         vec![root]
     } else if root.is_dir() {
-        capture::transcripts(
-            &root,
-            since,
-            limit.clamp(1, 100_000),
-            capture::skipped_folders(client),
-        )
+        capture::transcripts(&root, since, limit, capture::skipped_folders(client))
     } else {
         return Err(Error::bad("Transcript path not found"));
     };
@@ -3259,6 +3258,53 @@ mod tests {
             );
         }
         assert!(accepted.is_empty(), "accepted {accepted:?}");
+    }
+
+    #[test]
+    fn sessions_import_rejects_out_of_range_limits_and_accepts_boundaries() {
+        for value in ["0", "100001"] {
+            let Err(err) = super::Cli::try_parse_from([
+                "graphicle",
+                "sessions",
+                "import",
+                "--client",
+                "codex",
+                "--limit",
+                value,
+            ]) else {
+                panic!("accepted {value}");
+            };
+            assert!(err.to_string().contains("1..=100000"), "{err}");
+        }
+
+        let parsed_limit = |args: &[&str]| {
+            let cli = super::Cli::try_parse_from(args).unwrap();
+            let Some(super::Command::Sessions {
+                action: super::SessionsAction::Import { limit, .. },
+            }) = cli.command
+            else {
+                panic!("did not parse sessions import");
+            };
+            limit
+        };
+        for value in ["1", "100000"] {
+            assert_eq!(
+                parsed_limit(&[
+                    "graphicle",
+                    "sessions",
+                    "import",
+                    "--client",
+                    "codex",
+                    "--limit",
+                    value,
+                ]),
+                value.parse::<usize>().unwrap()
+            );
+        }
+        assert_eq!(
+            parsed_limit(&["graphicle", "sessions", "import", "--client", "codex"]),
+            2000
+        );
     }
 
     #[test]
