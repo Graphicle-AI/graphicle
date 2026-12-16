@@ -1360,9 +1360,9 @@ fn diff(git: &Git, worktree: &Worktree) -> Result<(String, Vec<String>)> {
     let names = git
         .run(
             &worktree.root,
-            &["diff", "--name-only", "--no-ext-diff", &worktree.base],
+            &["diff", "--name-only", "-z", "--no-ext-diff", &worktree.base],
         )?
-        .lines()
+        .split_terminator('\0')
         .map(str::to_string)
         .collect();
     Ok((text, names))
@@ -2599,6 +2599,41 @@ fn report_text(report: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_returns_unquoted_file_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let git = Git::new(&dir.path().join("data")).unwrap();
+        git.run(&root, &["init", "-q"]).unwrap();
+        git.run(&root, &["config", "user.name", "Fixture"]).unwrap();
+        git.run(&root, &["config", "user.email", "fixture@example.invalid"])
+            .unwrap();
+        git.run(&root, &["config", "core.quotePath", "true"])
+            .unwrap();
+        git.run(&root, &["config", "commit.gpgsign", "false"])
+            .unwrap();
+        std::fs::write(root.join("base.rs"), "fn base() {}\n").unwrap();
+        git.run(&root, &["add", "base.rs"]).unwrap();
+        git.run(&root, &["commit", "-q", "-m", "base"]).unwrap();
+        let base = git.run(&root, &["rev-parse", "HEAD"]).unwrap();
+        let worktree = Worktree {
+            branch: "fixture".into(),
+            root: root.clone(),
+            project: root.clone(),
+            base: base.trim().into(),
+        };
+
+        std::fs::write(root.join("café.rs"), "fn café() {}\n").unwrap();
+        assert_eq!(diff(&git, &worktree).unwrap().1, ["café.rs"]);
+
+        #[cfg(unix)]
+        {
+            std::fs::write(root.join("one\ntwo.rs"), "fn two() {}\n").unwrap();
+            assert_eq!(diff(&git, &worktree).unwrap().1, ["café.rs", "one\ntwo.rs"]);
+        }
+    }
 
     #[test]
     fn focus_names_a_file_a_line_or_a_range() {
