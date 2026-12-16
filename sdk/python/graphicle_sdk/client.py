@@ -657,6 +657,9 @@ class Project:
         note finds the turn the note came from. Evidence is still the original excerpt. A failed job raises
         :class:`GraphicleError` with the job record.
         """
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout) or timeout < 0):
+            raise ValueError("timeout must be finite and non-negative")
         arguments = dict(options, question=question)
         if question_time is not None:
             arguments["question_time"] = _time_text(question_time)
