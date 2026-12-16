@@ -895,28 +895,59 @@ fn join_dir(dir: &str, name: &str) -> String {
     }
 }
 
-fn rust_enclosing_src(path: &str) -> Option<&str> {
-    if path.starts_with("src/") {
-        Some("src")
-    } else {
-        path.find("/src/").map(|idx| &path[..idx + 4])
+fn is_src_dir(dir: &str) -> bool {
+    dir == "src" || dir.ends_with("/src")
+}
+
+fn path_in_dir(path: &str, dir: &str) -> bool {
+    dir.is_empty() || (path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
+}
+
+fn dir_is_not_rust_submodule(dir: &str, paths: &BTreeSet<String>) -> bool {
+    dir.is_empty()
+        || (!paths.contains(&format!("{dir}.rs")) && !paths.contains(&format!("{dir}/mod.rs")))
+}
+
+fn is_rust_package_dir_with_build(dir: &str, paths: &BTreeSet<String>) -> bool {
+    !is_src_dir(dir)
+        && paths.contains(&join_dir(dir, "build.rs"))
+        && dir_is_not_rust_submodule(dir, paths)
+}
+
+fn rust_enclosing_src(path: &str, paths: &BTreeSet<String>) -> Option<String> {
+    let mut dir = parent_dir(path);
+    loop {
+        let src_dir = join_dir(dir, "src");
+        if paths.contains(&join_dir(&src_dir, "lib.rs"))
+            || paths.contains(&join_dir(&src_dir, "main.rs"))
+        {
+            return path_in_dir(path, &src_dir).then_some(src_dir);
+        }
+        if (!is_src_dir(dir)
+            && (paths.contains(&join_dir(dir, "lib.rs"))
+                || paths.contains(&join_dir(dir, "main.rs"))))
+            || is_rust_package_dir_with_build(dir, paths)
+        {
+            return None;
+        }
+        if dir.is_empty() {
+            break;
+        }
+        dir = parent_dir(dir);
     }
+    let parent = parent_dir(path);
+    is_src_dir(parent).then(|| parent.to_owned())
 }
 
-fn is_rust_build_script(path: &str) -> bool {
-    file_name(path) == "build.rs" && rust_enclosing_src(path).is_none()
-}
-
-fn has_rust_crate_root(dir: &str, paths: &BTreeSet<String>) -> bool {
-    let build = join_dir(dir, "build.rs");
-    paths.contains(&join_dir(dir, "lib.rs"))
-        || paths.contains(&join_dir(dir, "main.rs"))
-        || (paths.contains(&build) && is_rust_build_script(&build))
+fn is_rust_build_script(path: &str, paths: &BTreeSet<String>) -> bool {
+    file_name(path) == "build.rs"
+        && rust_enclosing_src(path, paths).is_none()
+        && dir_is_not_rust_submodule(parent_dir(path), paths)
 }
 
 fn is_standalone_rust_target(path: &str, paths: &BTreeSet<String>) -> bool {
     let dir = parent_dir(path);
-    let in_src = rust_enclosing_src(path).is_some();
+    let in_src = rust_enclosing_src(path, paths).is_some();
     let target_dir = dir == "src/bin"
         || dir.ends_with("/src/bin")
         || (!in_src
@@ -929,26 +960,119 @@ fn is_standalone_rust_target(path: &str, paths: &BTreeSet<String>) -> bool {
 
 fn is_rust_crate_root_file(path: &str, paths: &BTreeSet<String>) -> bool {
     matches!(file_name(path), "lib.rs" | "main.rs")
-        || is_rust_build_script(path)
+        || is_rust_build_script(path, paths)
         || is_standalone_rust_target(path, paths)
 }
 
-fn rust_crate_root_dir(path: &str, paths: &BTreeSet<String>) -> String {
-    if is_rust_crate_root_file(path, paths) {
-        return parent_dir(path).to_owned();
+fn rust_mod_declarations(analysis: &Value) -> Vec<(Vec<&str>, &str)> {
+    let mut out = Vec::new();
+    for imp in get_items(analysis, "imports") {
+        if !imp
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty()
+        {
+            continue;
+        }
+        let Some(name) = imp.get("module").and_then(Value::as_str) else {
+            continue;
+        };
+        if name.is_empty() || imp.get("namespace").and_then(Value::as_str) != Some(name) {
+            continue;
+        }
+        let mod_path = imp
+            .get("mod_path")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        out.push((mod_path, name));
     }
-    let stop_at = rust_enclosing_src(path);
+    out
+}
+
+fn rust_root_reached_files(
+    root_file: &str,
+    analyses: &serde_json::Map<String, Value>,
+    paths: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut reached = BTreeSet::new();
+    let mut stack = vec![root_file.to_owned()];
+    while let Some(curr) = stack.pop() {
+        let Some(analysis) = analyses.get(&curr) else {
+            continue;
+        };
+        let base_dir = if curr == root_file || file_name(&curr) == "mod.rs" {
+            parent_dir(&curr).to_owned()
+        } else {
+            curr.strip_suffix(".rs").unwrap_or(&curr).to_owned()
+        };
+        for (mod_path, name) in rust_mod_declarations(analysis) {
+            let mut dir = base_dir.clone();
+            for seg in mod_path {
+                dir = join_dir(&dir, seg);
+            }
+            let mod_base = join_dir(&dir, name);
+            for candidate in [format!("{mod_base}.rs"), format!("{mod_base}/mod.rs")] {
+                if paths.contains(&candidate)
+                    && candidate != root_file
+                    && reached.insert(candidate.clone())
+                {
+                    stack.push(candidate);
+                }
+            }
+        }
+    }
+    reached
+}
+
+fn rust_target_declares_module_prefix(
+    analyses: &serde_json::Map<String, Value>,
+    root_file: &str,
+    rel_parts: &[&str],
+) -> bool {
+    let Some(analysis) = analyses.get(root_file) else {
+        return false;
+    };
+    rust_mod_declarations(analysis)
+        .into_iter()
+        .any(|(mod_path, name)| {
+            mod_path.len() < rel_parts.len()
+                && mod_path.iter().zip(rel_parts.iter()).all(|(a, b)| a == b)
+                && rel_parts[mod_path.len()] == name
+        })
+}
+
+fn rust_crate_root_dir(
+    path: &str,
+    paths: &BTreeSet<String>,
+    build_reached: &BTreeMap<String, BTreeSet<String>>,
+) -> Option<String> {
+    if is_rust_crate_root_file(path, paths) {
+        return Some(parent_dir(path).to_owned());
+    }
+    let stop_at = rust_enclosing_src(path, paths);
     let mut dir = parent_dir(path);
     loop {
-        if has_rust_crate_root(dir, paths) {
-            return dir.to_owned();
+        let has_lib_or_main =
+            paths.contains(&join_dir(dir, "lib.rs")) || paths.contains(&join_dir(dir, "main.rs"));
+        let build = join_dir(dir, "build.rs");
+        let reached_by_build = build_reached
+            .get(&build)
+            .is_some_and(|files| files.contains(path));
+        if has_lib_or_main || reached_by_build {
+            return Some(dir.to_owned());
         }
-        if stop_at == Some(dir) || dir.is_empty() {
+        let src_dir = join_dir(dir, "src");
+        let is_pkg_boundary = paths.contains(&join_dir(&src_dir, "lib.rs"))
+            || paths.contains(&join_dir(&src_dir, "main.rs"))
+            || is_rust_package_dir_with_build(dir, paths);
+        if stop_at.as_deref() == Some(dir) || is_pkg_boundary || dir.is_empty() {
             break;
         }
         dir = parent_dir(dir);
     }
-    stop_at.unwrap_or("src").to_owned()
+    stop_at
 }
 
 fn rust_mod_dir(path: &str, paths: &BTreeSet<String>) -> String {
@@ -965,39 +1089,59 @@ fn rust_root_declares_mod(
     top_mod: &str,
 ) -> bool {
     analyses.get(root_file).is_some_and(|analysis| {
-        get_items(analysis, "imports").iter().any(|imp| {
-            imp.get("scope")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .is_empty()
-                && imp
-                    .get("mod_path")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty)
-                && imp.get("module").and_then(Value::as_str) == Some(top_mod)
-                && imp.get("namespace").and_then(Value::as_str) == Some(top_mod)
-        })
+        rust_mod_declarations(analysis)
+            .into_iter()
+            .any(|(mod_path, name)| mod_path.is_empty() && name == top_mod)
     })
+}
+
+fn split_dir_parts(dir: &str) -> Vec<&str> {
+    if dir.is_empty() {
+        Vec::new()
+    } else {
+        dir.split('/').collect()
+    }
 }
 
 fn rust_module_files(
     parts: &[&str],
-    crate_root: &str,
+    crate_root: Option<&str>,
     importing_path: &str,
     analyses: &serde_json::Map<String, Value>,
     paths: &BTreeSet<String>,
+    build_reached: &BTreeMap<String, BTreeSet<String>>,
 ) -> BTreeSet<String> {
     let base = parts.join("/");
     let mut found = BTreeSet::new();
-    if base == crate_root {
-        if is_standalone_rust_target(importing_path, paths) || is_rust_build_script(importing_path)
+    if let Some(root) = crate_root
+        && base == root
+    {
+        if is_standalone_rust_target(importing_path, paths)
+            || is_rust_build_script(importing_path, paths)
         {
             found.insert(importing_path.to_owned());
             return found;
         }
-        let lib = join_dir(crate_root, "lib.rs");
-        let main = join_dir(crate_root, "main.rs");
-        match (paths.contains(&lib), paths.contains(&main)) {
+        let lib = join_dir(root, "lib.rs");
+        let main = join_dir(root, "main.rs");
+        let build = join_dir(root, "build.rs");
+        let has_lib = paths.contains(&lib);
+        let has_main = paths.contains(&main);
+        let in_build = build_reached
+            .get(&build)
+            .is_some_and(|files| files.contains(importing_path));
+        if in_build {
+            found.insert(build);
+            if has_lib && rust_root_reached_files(&lib, analyses, paths).contains(importing_path) {
+                found.insert(lib);
+            }
+            if has_main && rust_root_reached_files(&main, analyses, paths).contains(importing_path)
+            {
+                found.insert(main);
+            }
+            return found;
+        }
+        match (has_lib, has_main) {
             (true, false) => {
                 found.insert(lib);
             }
@@ -1008,11 +1152,11 @@ fn rust_module_files(
                 if importing_path == lib || importing_path == main {
                     found.insert(importing_path.to_owned());
                 } else {
-                    let rel = if crate_root.is_empty() {
+                    let rel = if root.is_empty() {
                         importing_path
                     } else {
                         importing_path
-                            .strip_prefix(&format!("{crate_root}/"))
+                            .strip_prefix(&format!("{root}/"))
                             .unwrap_or("")
                     };
                     let first = rel.split('/').next().unwrap_or("");
@@ -1035,22 +1179,59 @@ fn rust_module_files(
                     }
                 }
             }
-            (false, false) => {
-                let build = join_dir(crate_root, "build.rs");
-                if paths.contains(&build) && is_rust_build_script(&build) {
-                    found.insert(build);
-                }
-            }
+            (false, false) => {}
         }
         return found;
     }
     if base.is_empty() {
         return found;
     }
-    for p in [format!("{base}.rs"), format!("{base}/mod.rs")] {
-        if paths.contains(&p) {
-            found.insert(p);
+    let mut build_only_scope: Option<&BTreeSet<String>> = None;
+    if let Some(root) = crate_root {
+        if is_standalone_rust_target(importing_path, paths)
+            || is_rust_build_script(importing_path, paths)
+        {
+            let crate_parts = split_dir_parts(root);
+            if parts.len() > crate_parts.len()
+                && parts.starts_with(&crate_parts)
+                && !rust_target_declares_module_prefix(
+                    analyses,
+                    importing_path,
+                    &parts[crate_parts.len()..],
+                )
+            {
+                return found;
+            }
+        } else {
+            let build = join_dir(root, "build.rs");
+            if let Some(files) = build_reached.get(&build)
+                && files.contains(importing_path)
+            {
+                let lib = join_dir(root, "lib.rs");
+                let main = join_dir(root, "main.rs");
+                let in_lib = paths.contains(&lib)
+                    && rust_root_reached_files(&lib, analyses, paths).contains(importing_path);
+                let in_main = paths.contains(&main)
+                    && rust_root_reached_files(&main, analyses, paths).contains(importing_path);
+                if !in_lib && !in_main {
+                    build_only_scope = Some(files);
+                }
+            }
         }
+    }
+    for p in [format!("{base}.rs"), format!("{base}/mod.rs")] {
+        if !paths.contains(&p) {
+            continue;
+        }
+        if let Some(scope) = build_only_scope
+            && !scope.contains(&p)
+        {
+            continue;
+        }
+        if crate_root.is_none() && is_standalone_rust_target(&p, paths) {
+            continue;
+        }
+        found.insert(p);
     }
     found
 }
@@ -1062,6 +1243,7 @@ fn resolve_rust_imports(
     has_bindings: bool,
     analyses: &serde_json::Map<String, Value>,
     paths: &BTreeSet<String>,
+    build_reached: &BTreeMap<String, BTreeSet<String>>,
 ) -> BTreeSet<String> {
     if module.is_empty() || module.starts_with("::") {
         return BTreeSet::new();
@@ -1070,28 +1252,25 @@ fn resolve_rust_imports(
     if segments.iter().any(|seg| seg.is_empty()) {
         return BTreeSet::new();
     }
-    let crate_root = rust_crate_root_dir(path, paths);
+    let crate_root = rust_crate_root_dir(path, paths, build_reached);
     let mod_dir = rust_mod_dir(path, paths);
-    fn split_parts(dir: &str) -> Vec<&str> {
-        if dir.is_empty() {
-            Vec::new()
-        } else {
-            dir.split('/').collect()
-        }
-    }
-    let crate_parts = split_parts(&crate_root);
-    let mut mod_parts = split_parts(&mod_dir);
+    let crate_parts = crate_root.as_deref().map(split_dir_parts);
+    let mut mod_parts = split_dir_parts(&mod_dir);
     mod_parts.extend(mod_path.iter().copied());
     let (mut parts, start_idx) = match segments[0] {
-        "crate" => (crate_parts.clone(), 1),
+        "crate" => {
+            let Some(cp) = crate_parts.clone() else {
+                return BTreeSet::new();
+            };
+            (cp, 1)
+        }
         "self" => (mod_parts, 1),
         _ => (mod_parts, 0),
     };
-    let min_depth = if parts.starts_with(&crate_parts) {
-        crate_parts.len()
-    } else {
-        0
-    };
+    let min_depth = crate_parts
+        .as_ref()
+        .filter(|cp| parts.starts_with(cp))
+        .map_or(0, Vec::len);
     let mut seen_ident = false;
     for &seg in &segments[start_idx..] {
         match seg {
@@ -1112,14 +1291,22 @@ fn resolve_rust_imports(
             }
         }
     }
-    let mut targets = rust_module_files(&parts, &crate_root, path, analyses, paths);
+    let mut targets = rust_module_files(
+        &parts,
+        crate_root.as_deref(),
+        path,
+        analyses,
+        paths,
+        build_reached,
+    );
     if targets.is_empty() && has_bindings && seen_ident && parts.len() > min_depth {
         targets = rust_module_files(
             &parts[..parts.len() - 1],
-            &crate_root,
+            crate_root.as_deref(),
             path,
             analyses,
             paths,
+            build_reached,
         );
     }
     targets
@@ -1134,6 +1321,15 @@ pub fn graph(analyses: &Value) -> Result<Value> {
         return Err("Graph file limit exceeded".into());
     }
     let paths: BTreeSet<_> = analyses.keys().cloned().collect();
+    let mut build_reached: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for path in &paths {
+        if is_rust_build_script(path, &paths) {
+            build_reached.insert(
+                path.clone(),
+                rust_root_reached_files(path, analyses, &paths),
+            );
+        }
+    }
     let mut modules: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for path in &paths {
         if let Some(name) = path.strip_suffix(".py") {
@@ -1233,6 +1429,7 @@ pub fn graph(analyses: &Value) -> Result<Value> {
                         has_bindings,
                         analyses,
                         &paths,
+                        &build_reached,
                     ));
                 } else {
                     let local = module.split(['#', '?']).next().unwrap_or("");
