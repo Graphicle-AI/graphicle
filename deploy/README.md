@@ -55,6 +55,48 @@ The archive contains `bin/graphicle` and attribution files under
 binary cannot run on Linux. OCR through Apple Vision and legacy DOC conversion
 are Mac-only; the Linux app supports the native PDF/Office/text decoders.
 
+## PostgreSQL on Floo (optional)
+
+Instead of running PostgreSQL yourself with
+[postgresql.graphicle.conf](postgresql.graphicle.conf), the store can live in
+[Floo managed Postgres](https://getfloo.com/docs/guides/postgres). Declare it
+in a Floo app's `floo.app.toml` and deploy that app once, which provisions
+separate dev and prod databases:
+
+```toml
+[managed.default]
+type = "postgres"
+```
+
+Then hand the prod connection string to this recipe before initializing
+the state volume:
+The command substitution keeps the password out of your shell history; do not
+commit the value or put it in a file in this repository:
+
+```sh
+export GRAPHICLE_DATABASE_URL="$(floo env get DATABASE_URL --app YOUR_APP --env prod --reveal-secrets)"
+```
+
+Compose passes `GRAPHICLE_DATABASE_URL` and `GRAPHICLE_DATABASE_POOL` through
+to the container; leaving the URL unset keeps the default SQLite store. The
+Floo URL is a `postgresql://` string ending in `sslmode=require`, and
+Graphicle checks a remote server's certificate against its host name, as
+[configuration.md](../docs/configuration.md#postgresql-optional) describes.
+The database role must be able to create schemas in its database, because
+each data folder owns one schema; it needs no superuser, `CREATEDB` or
+`CREATEROLE`. The first command that needs the store creates that schema and
+records its name in the folder's `postgres.json`, so set the URL before
+`init` for a fresh store, or copy an existing SQLite store in with
+`import-sqlite` as configuration.md describes. A managed database does not
+get the `C` collation of the self-hosted recipe, so name and path ordering
+can differ from SQLite.
+
+The pool defaults to 32 connections for this one process
+(`GRAPHICLE_DATABASE_POOL` overrides it). If more Graphicle processes share
+the database, their pools add up: size them against the database's
+connection limit, as the self-hosted settings size `max_connections` for two
+instances and an indexer.
+
 ## Sign in and share sources
 
 Open the HTTPS domain with the owner key. Hosted mode rejects public workspace
