@@ -909,6 +909,9 @@ fn path_in_dir(path: &str, dir: &str) -> bool {
 struct RustPaths<'a> {
     files: &'a BTreeSet<String>,
     root_reached: BTreeMap<String, BTreeSet<String>>,
+    /// Every file some `lib.rs` or `main.rs` reaches: a module of that
+    /// crate, whatever its name.
+    modules: BTreeSet<String>,
 }
 
 impl<'a> RustPaths<'a> {
@@ -917,10 +920,12 @@ impl<'a> RustPaths<'a> {
             .iter()
             .filter(|path| matches!(file_name(path), "lib.rs" | "main.rs"))
             .map(|root| (root.clone(), rust_root_reached_files(root, analyses, files)))
-            .collect();
+            .collect::<BTreeMap<_, _>>();
+        let modules = root_reached.values().flatten().cloned().collect();
         Self {
             files,
             root_reached,
+            modules,
         }
     }
 
@@ -935,6 +940,12 @@ impl<'a> RustPaths<'a> {
             .get(root)
             .is_some_and(|files| files.contains(path))
     }
+
+    /// Whether a `lib.rs` or `main.rs` declares `path` as a module, also
+    /// through an inline `mod name { .. }` block that has no file of its own.
+    fn is_crate_module(&self, path: &str) -> bool {
+        self.modules.contains(path)
+    }
 }
 
 fn dir_is_not_rust_submodule(dir: &str, paths: &RustPaths<'_>) -> bool {
@@ -943,8 +954,10 @@ fn dir_is_not_rust_submodule(dir: &str, paths: &RustPaths<'_>) -> bool {
 }
 
 fn is_rust_package_dir_with_build(dir: &str, paths: &RustPaths<'_>) -> bool {
+    let build = join_dir(dir, "build.rs");
     !is_src_dir(dir)
-        && paths.contains(&join_dir(dir, "build.rs"))
+        && paths.contains(&build)
+        && !paths.is_crate_module(&build)
         && dir_is_not_rust_submodule(dir, paths)
 }
 
@@ -975,6 +988,7 @@ fn rust_enclosing_src(path: &str, paths: &RustPaths<'_>) -> Option<String> {
 
 fn is_rust_build_script(path: &str, paths: &RustPaths<'_>) -> bool {
     file_name(path) == "build.rs"
+        && !paths.is_crate_module(path)
         && rust_enclosing_src(path, paths).is_none()
         && dir_is_not_rust_submodule(parent_dir(path), paths)
 }

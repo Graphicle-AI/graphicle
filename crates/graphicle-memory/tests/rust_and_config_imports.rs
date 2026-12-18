@@ -745,3 +745,40 @@ fn submodule_named_build_inside_src_subdir_is_not_treated_as_package_root() {
         "crates/x/src/lib.rs"
     ));
 }
+
+#[test]
+fn inline_declared_module_folder_holding_build_rs_is_not_a_package() {
+    let raw = build(&[
+        (
+            "crates/x/src/lib.rs",
+            "pub mod gen {\n    pub mod build;\n    pub mod other;\n}\npub fn api() {}\n",
+        ),
+        (
+            "crates/x/src/gen/build.rs",
+            "use crate::api;\npub fn b() {}\n",
+        ),
+        (
+            "crates/x/src/gen/other.rs",
+            "use crate::api;\npub fn o() {}\n",
+        ),
+    ]);
+    assert!(imports(
+        &raw,
+        "crates/x/src/lib.rs",
+        "crates/x/src/gen/build.rs"
+    ));
+    assert!(imports(
+        &raw,
+        "crates/x/src/gen/build.rs",
+        "crates/x/src/lib.rs"
+    ));
+    assert!(imports(
+        &raw,
+        "crates/x/src/gen/other.rs",
+        "crates/x/src/lib.rs"
+    ));
+    assert_eq!(
+        unresolved_import_reason(&raw, "crates/x/src/gen/other.rs", "crate::api").as_deref(),
+        None
+    );
+}
