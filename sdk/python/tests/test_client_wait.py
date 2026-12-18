@@ -87,6 +87,16 @@ class ProjectWaitTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.project.wait("job-6", interval=bad_interval)
 
+    def test_answer_rejects_invalid_timeout_before_enqueuing(self):
+        with patch.object(self.project, "enqueue") as enqueue_mock:
+            for bad_timeout in (True, -1.0, float("nan"), float("inf"), "5"):
+                with self.subTest(timeout=bad_timeout), self.assertRaisesRegex(
+                    ValueError, "timeout must be finite and non-negative"
+                ):
+                    self.project.answer("question", timeout=bad_timeout)
+
+        enqueue_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
