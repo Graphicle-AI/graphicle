@@ -3,6 +3,53 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
+## 0.1.27 - 2026-12-19
+
+Every crate is at 0.1.27, and `graphicle --version` prints
+`graphicle 0.1.27 (core)`. The Python and TypeScript SDKs are at 0.1.27 too.
+This release collects fixes from contributors.
+
+### Fixed
+
+- Memory: Rust imports resolve in more crate layouts: a crate below a
+  top-level `src/` folder (as `src/tools/<crate>`) finds its build script's
+  and integration tests' modules, a build script is the crate root only of
+  the files its own `mod` items reach (no more edges from `tests/` or
+  `examples/` helpers to `build.rs`, and in a crate with `lib.rs` and
+  `build.rs` in one folder each file resolves against its own root), and a
+  test, example or bench target reaches only modules it declares (#90, by
+  @Pybsama).
+- Python SDK: the numeric spellings of a loopback address, such as `127.1`,
+  `0x7f.0.0.1`, `0177.0.0.1` or `2130706433`, are accepted as plain-http
+  origins and skip the proxy, as `127.0.0.1` does; spellings that point
+  elsewhere are still refused (#92, by @leninworld).
+- Python SDK: `Tools.call` raises `TypeError` for `arguments` that are not a
+  mapping, such as `[]`, `""`, `0` or a list of pairs; before, a falsy value
+  ran the tool with no arguments and a list of pairs was turned into an
+  object (#94, by @leninworld).
+- `connect`, `setup` and `disconnect` refuse a JSON config with an unclosed
+  `/*` comment and say where it starts, edit a file that begins with a byte
+  order mark and keep the mark, and no longer drop comments when they add
+  an entry to an empty object or remove Graphicle's entry; where removing
+  the entry would take a comment with it, the file is left for editing by
+  hand (#95, by @Pybsama).
+- `install.sh` refuses a malformed `--version`, such as `1.2x.3` or
+  `1.2.3/extra`, before it downloads anything; release and pre-release
+  versions such as `0.1.26` and `0.1.0-rc.1` install as before (#97, by
+  @leninworld).
+- Python SDK: `Project.answer` checks `timeout` before it starts the answer
+  job, so an invalid value no longer leaves a job running (#99, by
+  @leninworld).
+- Python SDK: `Project.observe` checks `timeout` before it starts its first
+  `observer_notes` job too.
+- `doctor` finds Graphicle's Git hooks when `core.hooksPath` starts or ends
+  with a space; it looked in the folder without the space and reported no
+  hooks (#101, by @leninworld).
+- TypeScript SDK: `register(key)` without a name sends the key cut to 150
+  UTF-8 bytes as the name, as the Python client does; a key longer than 150
+  bytes was refused with HTTP 400, also for a project that exists (#102,
+  reported by @Pybsama).
+
 ## 0.1.26 - 2026-12-16
 
 Every crate is at 0.1.26, and `graphicle --version` prints
