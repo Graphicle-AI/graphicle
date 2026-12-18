@@ -57,6 +57,11 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_TOOLCHAIN"
+      # install.sh is for macOS and Linux, so it is checked here, under each
+      # system's /bin/sh, rather than in the Windows job's packaging checks.
+      - name: Installer checks
+        if: matrix.crate == 'graphicle-graph'
+        run: python3 packaging/test_install_sh.py
       # The memory library (and the graphicle program through it) compiles its
       # grammars from the checksum-pinned parser sources in .tslp-root; see
       # crates/graphicle/.cargo/config.toml. The engine does not use them.
