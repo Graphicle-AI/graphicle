@@ -240,6 +240,14 @@ def _validate_positive_timeout(value: Any, name: str = "timeout") -> Union[int, 
     return value
 
 
+def _validate_wait_timeout(value: Any) -> Union[int, float]:
+    # A wait's total timeout: zero is allowed (one check, no polling).
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value < 0):
+        raise ValueError("timeout must be finite and non-negative")
+    return value
+
+
 def _normalize_deleted_ids(value: Any) -> List[str]:
     if (isinstance(value, (str, bytes, bytearray, collections.abc.Mapping))
             or not isinstance(value, collections.abc.Iterable)):
@@ -615,9 +623,7 @@ class Project:
         ``state``. Jobs run only while a worker runs (``graphicle serve`` or ``graphicle worker``).
         Each status request uses at most the remaining wait timeout.
         """
-        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
-                or not math.isfinite(timeout) or timeout < 0):
-            raise ValueError("timeout must be finite and non-negative")
+        _validate_wait_timeout(timeout)
         _validate_positive_timeout(interval, "interval")
         deadline = time.monotonic() + timeout
         delay = min(0.05, interval)
@@ -665,9 +671,7 @@ class Project:
         note finds the turn the note came from. Evidence is still the original excerpt. A failed job raises
         :class:`GraphicleError` with the job record.
         """
-        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
-                or not math.isfinite(timeout) or timeout < 0):
-            raise ValueError("timeout must be finite and non-negative")
+        _validate_wait_timeout(timeout)
         arguments = dict(options, question=question)
         if question_time is not None:
             arguments["question_time"] = _time_text(question_time)
@@ -693,6 +697,7 @@ class Project:
         and not citable; :meth:`answer` can read them with ``observer_notes=True``. Returns the
         last round's result (``complete``, ``units``, ``notes``).
         """
+        _validate_wait_timeout(timeout)
         arguments = dict(limits, include=[f"connector:{connector_id}:"])
         previous = None
         job: Dict[str, Any] = {}

@@ -97,6 +97,16 @@ class ProjectWaitTests(unittest.TestCase):
 
         enqueue_mock.assert_not_called()
 
+    def test_observe_rejects_invalid_timeout_before_enqueuing(self):
+        with patch.object(self.project, "enqueue") as enqueue_mock:
+            for bad_timeout in (True, -1.0, float("nan"), float("inf"), "5", None):
+                with self.subTest(timeout=bad_timeout), self.assertRaisesRegex(
+                    ValueError, "timeout must be finite and non-negative"
+                ):
+                    self.project.observe("connector-1", timeout=bad_timeout)
+
+        enqueue_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
