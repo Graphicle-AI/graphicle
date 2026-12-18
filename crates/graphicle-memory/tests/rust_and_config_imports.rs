@@ -782,3 +782,46 @@ fn inline_declared_module_folder_holding_build_rs_is_not_a_package() {
         None
     );
 }
+
+#[test]
+fn module_folder_holding_main_rs_is_not_a_crate_boundary() {
+    let declared_by_file = build(&[
+        ("src/lib.rs", "pub mod cli;\n"),
+        (
+            "src/cli/mod.rs",
+            "pub mod main;\nmod tests {\n    mod a;\n    mod b;\n}\n",
+        ),
+        ("src/cli/main.rs", "pub fn run() {}\n"),
+        ("src/cli/tests/a.rs", "use super::b::check;\n"),
+        ("src/cli/tests/b.rs", "pub fn check() {}\n"),
+    ]);
+    assert!(imports(
+        &declared_by_file,
+        "src/cli/mod.rs",
+        "src/cli/tests/a.rs"
+    ));
+    assert!(imports(
+        &declared_by_file,
+        "src/cli/tests/a.rs",
+        "src/cli/tests/b.rs"
+    ));
+    let declared_inline = build(&[
+        (
+            "src/lib.rs",
+            "pub mod cli {\n    pub mod main;\n    mod tests {\n        mod a;\n        mod b;\n    }\n}\n",
+        ),
+        ("src/cli/main.rs", "pub fn run() {}\n"),
+        ("src/cli/tests/a.rs", "use super::b::check;\n"),
+        ("src/cli/tests/b.rs", "pub fn check() {}\n"),
+    ]);
+    assert!(imports(
+        &declared_inline,
+        "src/lib.rs",
+        "src/cli/tests/a.rs"
+    ));
+    assert!(imports(
+        &declared_inline,
+        "src/cli/tests/a.rs",
+        "src/cli/tests/b.rs"
+    ));
+}

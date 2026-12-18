@@ -961,6 +961,15 @@ fn is_rust_package_dir_with_build(dir: &str, paths: &RustPaths<'_>) -> bool {
         && dir_is_not_rust_submodule(dir, paths)
 }
 
+/// Whether `dir` holds a `lib.rs` or `main.rs` that is a crate root, not a
+/// module of that name (`pub mod main;` in src/cli/mod.rs).
+fn rust_dir_has_crate_root_file(dir: &str, paths: &RustPaths<'_>) -> bool {
+    ["lib.rs", "main.rs"]
+        .into_iter()
+        .map(|name| join_dir(dir, name))
+        .any(|file| paths.contains(&file) && !paths.is_crate_module(&file))
+}
+
 fn rust_enclosing_src(path: &str, paths: &RustPaths<'_>) -> Option<String> {
     let mut dir = parent_dir(path);
     loop {
@@ -971,8 +980,8 @@ fn rust_enclosing_src(path: &str, paths: &RustPaths<'_>) -> Option<String> {
             return path_in_dir(path, &src_dir).then_some(src_dir);
         }
         if (!is_src_dir(dir)
-            && (paths.contains(&join_dir(dir, "lib.rs"))
-                || paths.contains(&join_dir(dir, "main.rs"))))
+            && rust_dir_has_crate_root_file(dir, paths)
+            && dir_is_not_rust_submodule(dir, paths))
             || is_rust_package_dir_with_build(dir, paths)
         {
             return None;
