@@ -163,9 +163,11 @@ main() {
         version=$(latest_version)
     fi
     case "$version" in
-        [0-9]*.[0-9]*.[0-9]*) ;;
-        *) die "'$version' is not a release version such as 0.1.0" ;;
+        *[!0-9A-Za-z.-]*) die "'$version' is not a release version such as 0.1.0" ;;
     esac
+    if ! printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+        die "'$version' is not a release version such as 0.1.0"
+    fi
     if [ -z "$bin_dir" ]; then
         if [ -z "$prefix" ]; then
             [ -n "${HOME:-}" ] || die "HOME is not set; pass --bin-dir"
