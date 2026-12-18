@@ -37,8 +37,9 @@ pub struct Repository {
     pub hooks: std::result::Result<PathBuf, String>,
 }
 
-/// `git -C folder <args>`'s output, trimmed, when it succeeds with one line.
-fn git(folder: &Path, args: &[&str]) -> Option<String> {
+/// `git -C folder <args>`'s output with its record terminator removed, when
+/// it succeeds with one nonempty line.
+pub(crate) fn git(folder: &Path, args: &[&str]) -> Option<String> {
     // Not in a checkout whose git files lead git to another machine
     // (GHSA-g6c9-j4vm-mwq4).
     if !graphicle::path_guard::git_dir_is_local(folder) {
