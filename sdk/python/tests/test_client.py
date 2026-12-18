@@ -7,6 +7,18 @@ from unittest.mock import Mock, patch
 from graphicle_sdk import Client, Project
 
 
+class ClientOriginValidationTests(unittest.TestCase):
+    def test_accepts_numeric_ipv4_spellings_that_resolve_to_loopback(self) -> None:
+        for host in ("127.1", "0x7f.0.0.1", "0177.0.0.1", "2130706433"):
+            with self.subTest(host=host):
+                client = Client(f"http://{host}:8854", "workspace-1", "capability")
+                self.assertEqual(client.url, f"http://{host}:8854")
+
+        for host in ("192.0.2.1", "0xc0000201", "3221225985"):
+            with self.subTest(host=host), self.assertRaisesRegex(ValueError, "loopback"):
+                Client(f"http://{host}:8854", "workspace-1", "capability")
+
+
 class ClientTimeoutValidationTests(unittest.TestCase):
     INVALID_TIMEOUTS = (
         True,
