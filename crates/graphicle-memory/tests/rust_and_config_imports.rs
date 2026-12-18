@@ -825,3 +825,39 @@ fn module_folder_holding_main_rs_is_not_a_crate_boundary() {
         "src/cli/tests/b.rs"
     ));
 }
+
+#[test]
+fn build_rs_beside_a_lib_rs_that_declares_mod_build_stays_a_build_script() {
+    let raw = build(&[
+        ("crates/x/lib.rs", "mod build;\npub fn api() {}\n"),
+        ("crates/x/build.rs", "mod codegen;\nfn main() {}\n"),
+        ("crates/x/codegen.rs", "pub fn g() {}\n"),
+    ]);
+    assert!(imports(&raw, "crates/x/build.rs", "crates/x/codegen.rs"));
+}
+
+#[test]
+fn module_named_main_rs_does_not_make_files_beside_it_modules() {
+    let raw = build(&[
+        ("src/lib.rs", "pub mod cli;\n"),
+        ("src/cli/mod.rs", "pub mod main;\n"),
+        ("src/cli/main.rs", "mod sub {\n    mod build;\n}\n"),
+        ("src/cli/sub/build.rs", "mod gen;\nfn main() {}\n"),
+        ("src/cli/sub/gen.rs", "pub fn g() {}\n"),
+    ]);
+    assert!(imports(&raw, "src/cli/sub/build.rs", "src/cli/sub/gen.rs"));
+}
+
+#[test]
+fn lib_rs_declared_by_main_rs_beside_it_keeps_its_own_module_tree() {
+    let raw = build(&[
+        ("src/main.rs", "mod lib;\nfn main() {}\n"),
+        (
+            "src/lib.rs",
+            "pub mod gen {\n    pub mod build;\n    pub mod other;\n}\n",
+        ),
+        ("src/gen/build.rs", "use super::other::f;\n"),
+        ("src/gen/other.rs", "pub fn f() {}\n"),
+    ]);
+    assert!(imports(&raw, "src/gen/build.rs", "src/gen/other.rs"));
+}

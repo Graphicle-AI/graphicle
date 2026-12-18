@@ -912,8 +912,8 @@ struct RustPaths<'a> {
     /// The module paths each Rust file declares (see
     /// [`rust_declared_module_paths`]).
     declared: BTreeMap<String, BTreeSet<String>>,
-    /// Every file some `lib.rs` or `main.rs` reaches: a module of that
-    /// crate, whatever its name.
+    /// Every file a crate's `lib.rs` or `main.rs` reaches: a module of that
+    /// crate, whatever its name (see [`RustPaths::new`]).
     modules: BTreeSet<String>,
 }
 
@@ -924,7 +924,31 @@ impl<'a> RustPaths<'a> {
             .filter(|path| matches!(file_name(path), "lib.rs" | "main.rs"))
             .map(|root| (root.clone(), rust_root_reached_files(root, analyses, files)))
             .collect::<BTreeMap<_, _>>();
-        let modules = root_reached.values().flatten().cloned().collect();
+        // A lib.rs or main.rs that a root in another folder reaches is a
+        // module (`pub mod main;` in src/cli/mod.rs): its own walk starts
+        // from the wrong folder, so only the trees of the other roots count.
+        // A lib.rs, main.rs or build.rs beside a root is the root of a target
+        // of its own (`mod lib;` in main.rs, `mod build;` in lib.rs) and
+        // never counts as a module.
+        let mut declared_roots = BTreeSet::new();
+        for (root, reached) in &root_reached {
+            for file in reached {
+                if !is_rust_root_sibling(root, file) {
+                    declared_roots.insert(file.as_str());
+                }
+            }
+        }
+        let mut modules = BTreeSet::new();
+        for (root, reached) in &root_reached {
+            if declared_roots.contains(root.as_str()) {
+                continue;
+            }
+            for file in reached {
+                if !is_rust_root_sibling(root, file) {
+                    modules.insert(file.clone());
+                }
+            }
+        }
         let declared = analyses
             .iter()
             .filter(|(path, _)| path.ends_with(".rs"))
@@ -964,6 +988,13 @@ impl<'a> RustPaths<'a> {
         };
         (1..=rel_parts.len()).any(|len| declared.contains(&rel_parts[..len].join("/")))
     }
+}
+
+/// Whether `file` is a `lib.rs`, `main.rs` or `build.rs` in the folder of
+/// the crate root `root`: the root of a target of its own.
+fn is_rust_root_sibling(root: &str, file: &str) -> bool {
+    parent_dir(file) == parent_dir(root)
+        && matches!(file_name(file), "lib.rs" | "main.rs" | "build.rs")
 }
 
 fn dir_is_not_rust_submodule(dir: &str, paths: &RustPaths<'_>) -> bool {
