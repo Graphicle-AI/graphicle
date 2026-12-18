@@ -433,3 +433,278 @@ fn structure_revision_reflects_updated_rust_analysis_output() {
     let analyzed = analyze("src/lib.rs", "use crate::util::*;\n").unwrap();
     assert_eq!(analyzed["revision"], REVISION);
 }
+
+#[test]
+fn nested_crate_under_top_level_src_resolves_build_script_and_integration_tests() {
+    let raw = build(&[
+        ("src/lib.rs", "pub fn outer_api() {}\n"),
+        (
+            "src/tools/foo/build.rs",
+            "mod gen;\npub fn build_helper() {}\nfn main() { gen::emit(); }\n",
+        ),
+        (
+            "src/tools/foo/gen.rs",
+            "use super::build_helper;\npub fn emit() { build_helper(); }\n",
+        ),
+        (
+            "src/tools/foo/src/lib.rs",
+            "mod build;\npub fn foo_api() {}\nmod tests {\n    mod helper;\n}\n",
+        ),
+        (
+            "src/tools/foo/src/build.rs",
+            "mod sub;\npub fn run() { sub::work(); }\n",
+        ),
+        ("src/tools/foo/src/build/sub.rs", "pub fn work() {}\n"),
+        (
+            "src/tools/foo/src/tests/helper.rs",
+            "use crate::foo_api;\npub fn check() { foo_api(); }\n",
+        ),
+        (
+            "src/tools/foo/tests/it.rs",
+            "mod common;\nfn run() { common::setup(); }\n",
+        ),
+        (
+            "src/tools/foo/tests/common/mod.rs",
+            "use crate::outer_api;\npub fn setup() {}\n",
+        ),
+        (
+            "src/tools/bar/build.rs",
+            "mod gen;\npub fn bar_helper() {}\nfn main() { gen::emit(); }\n",
+        ),
+        (
+            "src/tools/bar/gen.rs",
+            "use super::bar_helper;\npub fn emit() {}\n",
+        ),
+        ("src/tools/bar/tests/it.rs", "mod common;\n"),
+        ("src/tools/bar/tests/common/mod.rs", "pub fn setup() {}\n"),
+    ]);
+    assert!(imports(
+        &raw,
+        "src/tools/foo/build.rs",
+        "src/tools/foo/gen.rs"
+    ));
+    assert!(imports(
+        &raw,
+        "src/tools/foo/gen.rs",
+        "src/tools/foo/build.rs"
+    ));
+    assert!(imports(
+        &raw,
+        "src/tools/foo/src/build.rs",
+        "src/tools/foo/src/build/sub.rs"
+    ));
+    assert!(imports(
+        &raw,
+        "src/tools/foo/src/tests/helper.rs",
+        "src/tools/foo/src/lib.rs"
+    ));
+    assert!(imports(
+        &raw,
+        "src/tools/foo/tests/it.rs",
+        "src/tools/foo/tests/common/mod.rs"
+    ));
+    assert!(!imports(
+        &raw,
+        "src/tools/foo/tests/common/mod.rs",
+        "src/tools/foo/build.rs"
+    ));
+    assert!(!imports(
+        &raw,
+        "src/tools/foo/tests/common/mod.rs",
+        "src/lib.rs"
+    ));
+    assert_eq!(
+        unresolved_import_reason(
+            &raw,
+            "src/tools/foo/tests/common/mod.rs",
+            "crate::outer_api"
+        )
+        .as_deref(),
+        Some("external_or_unresolved")
+    );
+    assert!(imports(
+        &raw,
+        "src/tools/bar/build.rs",
+        "src/tools/bar/gen.rs"
+    ));
+    assert!(imports(
+        &raw,
+        "src/tools/bar/gen.rs",
+        "src/tools/bar/build.rs"
+    ));
+    assert!(imports(
+        &raw,
+        "src/tools/bar/tests/it.rs",
+        "src/tools/bar/tests/common/mod.rs"
+    ));
+}
+
+#[test]
+fn build_script_is_not_crate_root_for_files_outside_its_mod_tree() {
+    let raw = build(&[
+        ("src/lib.rs", "pub fn root_api() {}\n"),
+        ("crates/x/build.rs", "fn main() {}\n"),
+        ("crates/x/src/lib.rs", "pub fn api() {}\n"),
+        ("crates/x/tests/other.rs", "pub fn other() {}\n"),
+        (
+            "crates/x/tests/it.rs",
+            "mod common;\nfn helper() {}\nfn t() { common::setup(); }\n",
+        ),
+        (
+            "crates/x/tests/common/mod.rs",
+            "mod sub;\nuse crate::helper;\nuse super::other;\npub fn setup() { sub::step(); }\n",
+        ),
+        (
+            "crates/x/tests/common/sub.rs",
+            "use super::setup;\npub fn step() {}\n",
+        ),
+    ]);
+    assert!(!imports(
+        &raw,
+        "crates/x/tests/common/mod.rs",
+        "crates/x/build.rs"
+    ));
+    assert!(!imports(
+        &raw,
+        "crates/x/tests/common/mod.rs",
+        "crates/x/tests/other.rs"
+    ));
+    assert!(!imports(&raw, "crates/x/tests/common/mod.rs", "src/lib.rs"));
+    assert_eq!(
+        unresolved_import_reason(&raw, "crates/x/tests/common/mod.rs", "crate::helper").as_deref(),
+        Some("external_or_unresolved")
+    );
+    assert!(imports(
+        &raw,
+        "crates/x/tests/common/mod.rs",
+        "crates/x/tests/common/sub.rs"
+    ));
+    assert!(imports(
+        &raw,
+        "crates/x/tests/common/sub.rs",
+        "crates/x/tests/common/mod.rs"
+    ));
+}
+
+#[test]
+fn flat_crate_with_lib_and_build_rs_routes_build_modules_only_to_build_rs() {
+    let raw = build(&[
+        (
+            "crates/flat/lib.rs",
+            "mod app;\nmod shared;\npub fn h() {}\n",
+        ),
+        (
+            "crates/flat/app.rs",
+            "use super::h;\nuse crate::h as root_h;\npub fn run() { h(); root_h(); }\n",
+        ),
+        (
+            "crates/flat/build.rs",
+            "mod gen;\nmod shared;\npub fn h() {}\npub fn app() {}\nfn main() { gen::emit(); }\nmod tests {\n    use super::app;\n    fn check() { app(); }\n}\n",
+        ),
+        (
+            "crates/flat/gen.rs",
+            "mod nested;\nuse super::h;\nuse super::app;\nuse crate::h as build_h;\npub fn emit() { h(); app(); build_h(); nested::leaf(); }\n",
+        ),
+        (
+            "crates/flat/gen/nested.rs",
+            "use crate::h;\nuse super::super::h as top_h;\npub fn leaf() { h(); top_h(); }\n",
+        ),
+        ("crates/flat/shared.rs", "use crate::h;\n"),
+    ]);
+    assert!(imports(&raw, "crates/flat/app.rs", "crates/flat/lib.rs"));
+    assert!(!imports(&raw, "crates/flat/app.rs", "crates/flat/build.rs"));
+    assert!(imports(&raw, "crates/flat/gen.rs", "crates/flat/build.rs"));
+    assert!(!imports(&raw, "crates/flat/gen.rs", "crates/flat/lib.rs"));
+    assert!(!imports(&raw, "crates/flat/gen.rs", "crates/flat/app.rs"));
+    assert!(!imports(&raw, "crates/flat/build.rs", "crates/flat/app.rs"));
+    assert!(imports(
+        &raw,
+        "crates/flat/gen/nested.rs",
+        "crates/flat/build.rs"
+    ));
+    assert!(!imports(
+        &raw,
+        "crates/flat/gen/nested.rs",
+        "crates/flat/lib.rs"
+    ));
+    assert!(!imports(
+        &raw,
+        "crates/flat/shared.rs",
+        "crates/flat/lib.rs"
+    ));
+    assert!(!imports(
+        &raw,
+        "crates/flat/shared.rs",
+        "crates/flat/build.rs"
+    ));
+    assert_eq!(
+        unresolved_import_reason(&raw, "crates/flat/shared.rs", "crate::h").as_deref(),
+        Some("ambiguous")
+    );
+}
+
+#[test]
+fn standalone_integration_test_inline_mod_does_not_link_to_sibling_test_target() {
+    let raw = build(&[
+        ("src/lib.rs", "pub fn app() {}\n"),
+        ("tests/helper.rs", "pub fn helper() {}\n"),
+        ("tests/common/mod.rs", "pub fn setup() {}\n"),
+        ("tests/inner/child.rs", "pub fn child_fn() {}\n"),
+        (
+            "tests/integration.rs",
+            "mod common;\nmod inner {\n    mod child;\n}\nfn helper() {}\nmod tests {\n    use super::helper;\n    use super::common::setup;\n    fn t() { helper(); setup(); }\n}\n",
+        ),
+        ("examples/other.rs", "pub fn other() {}\n"),
+        (
+            "examples/demo.rs",
+            "fn other() {}\nmod tests {\n    use super::other;\n    fn t() { other(); }\n}\n",
+        ),
+    ]);
+    assert!(!imports(&raw, "tests/integration.rs", "tests/helper.rs"));
+    assert!(imports(&raw, "tests/integration.rs", "tests/common/mod.rs"));
+    assert!(imports(
+        &raw,
+        "tests/integration.rs",
+        "tests/inner/child.rs"
+    ));
+    assert!(!imports(&raw, "examples/demo.rs", "examples/other.rs"));
+    assert_eq!(
+        calls(&raw),
+        vec![
+            call("examples/demo.rs", "t", "examples/demo.rs", "other"),
+            call("tests/integration.rs", "t", "tests/common/mod.rs", "setup"),
+            call(
+                "tests/integration.rs",
+                "t",
+                "tests/integration.rs",
+                "helper"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn submodule_named_build_inside_src_subdir_is_not_treated_as_package_root() {
+    let raw = build(&[
+        ("crates/x/src/lib.rs", "mod sub;\npub fn api() {}\n"),
+        ("crates/x/src/sub.rs", "mod build;\n"),
+        (
+            "crates/x/src/sub/build.rs",
+            "mod leaf;\npub fn run() { leaf::work(); }\n",
+        ),
+        (
+            "crates/x/src/sub/build/leaf.rs",
+            "use crate::api;\npub fn work() { api(); }\n",
+        ),
+    ]);
+    assert!(imports(
+        &raw,
+        "crates/x/src/sub/build.rs",
+        "crates/x/src/sub/build/leaf.rs"
+    ));
+    assert!(imports(
+        &raw,
+        "crates/x/src/sub/build/leaf.rs",
+        "crates/x/src/lib.rs"
+    ));
+}
