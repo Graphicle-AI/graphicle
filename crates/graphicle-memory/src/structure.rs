@@ -903,18 +903,52 @@ fn path_in_dir(path: &str, dir: &str) -> bool {
     dir.is_empty() || (path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
 }
 
-fn dir_is_not_rust_submodule(dir: &str, paths: &BTreeSet<String>) -> bool {
+/// The manifest's paths for Rust resolution, with the files each `lib.rs`
+/// and `main.rs` reaches through its `mod` items, walked once per [`graph`]
+/// call instead of once per import.
+struct RustPaths<'a> {
+    files: &'a BTreeSet<String>,
+    root_reached: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl<'a> RustPaths<'a> {
+    fn new(files: &'a BTreeSet<String>, analyses: &serde_json::Map<String, Value>) -> Self {
+        let root_reached = files
+            .iter()
+            .filter(|path| matches!(file_name(path), "lib.rs" | "main.rs"))
+            .map(|root| (root.clone(), rust_root_reached_files(root, analyses, files)))
+            .collect();
+        Self {
+            files,
+            root_reached,
+        }
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        self.files.contains(path)
+    }
+
+    /// Whether the `mod` tree of `root` (a `lib.rs` or `main.rs`) reaches
+    /// `path`.
+    fn root_reaches(&self, root: &str, path: &str) -> bool {
+        self.root_reached
+            .get(root)
+            .is_some_and(|files| files.contains(path))
+    }
+}
+
+fn dir_is_not_rust_submodule(dir: &str, paths: &RustPaths<'_>) -> bool {
     dir.is_empty()
         || (!paths.contains(&format!("{dir}.rs")) && !paths.contains(&format!("{dir}/mod.rs")))
 }
 
-fn is_rust_package_dir_with_build(dir: &str, paths: &BTreeSet<String>) -> bool {
+fn is_rust_package_dir_with_build(dir: &str, paths: &RustPaths<'_>) -> bool {
     !is_src_dir(dir)
         && paths.contains(&join_dir(dir, "build.rs"))
         && dir_is_not_rust_submodule(dir, paths)
 }
 
-fn rust_enclosing_src(path: &str, paths: &BTreeSet<String>) -> Option<String> {
+fn rust_enclosing_src(path: &str, paths: &RustPaths<'_>) -> Option<String> {
     let mut dir = parent_dir(path);
     loop {
         let src_dir = join_dir(dir, "src");
@@ -939,13 +973,13 @@ fn rust_enclosing_src(path: &str, paths: &BTreeSet<String>) -> Option<String> {
     is_src_dir(parent).then(|| parent.to_owned())
 }
 
-fn is_rust_build_script(path: &str, paths: &BTreeSet<String>) -> bool {
+fn is_rust_build_script(path: &str, paths: &RustPaths<'_>) -> bool {
     file_name(path) == "build.rs"
         && rust_enclosing_src(path, paths).is_none()
         && dir_is_not_rust_submodule(parent_dir(path), paths)
 }
 
-fn is_standalone_rust_target(path: &str, paths: &BTreeSet<String>) -> bool {
+fn is_standalone_rust_target(path: &str, paths: &RustPaths<'_>) -> bool {
     let dir = parent_dir(path);
     let in_src = rust_enclosing_src(path, paths).is_some();
     let target_dir = dir == "src/bin"
@@ -958,7 +992,7 @@ fn is_standalone_rust_target(path: &str, paths: &BTreeSet<String>) -> bool {
     target_dir && !paths.contains(&format!("{dir}.rs")) && !paths.contains(&format!("{dir}/mod.rs"))
 }
 
-fn is_rust_crate_root_file(path: &str, paths: &BTreeSet<String>) -> bool {
+fn is_rust_crate_root_file(path: &str, paths: &RustPaths<'_>) -> bool {
     matches!(file_name(path), "lib.rs" | "main.rs")
         || is_rust_build_script(path, paths)
         || is_standalone_rust_target(path, paths)
@@ -1045,7 +1079,7 @@ fn rust_target_declares_module_prefix(
 
 fn rust_crate_root_dir(
     path: &str,
-    paths: &BTreeSet<String>,
+    paths: &RustPaths<'_>,
     build_reached: &BTreeMap<String, BTreeSet<String>>,
 ) -> Option<String> {
     if is_rust_crate_root_file(path, paths) {
@@ -1075,7 +1109,7 @@ fn rust_crate_root_dir(
     stop_at
 }
 
-fn rust_mod_dir(path: &str, paths: &BTreeSet<String>) -> String {
+fn rust_mod_dir(path: &str, paths: &RustPaths<'_>) -> String {
     if is_rust_crate_root_file(path, paths) || file_name(path) == "mod.rs" {
         parent_dir(path).to_owned()
     } else {
@@ -1108,7 +1142,7 @@ fn rust_module_files(
     crate_root: Option<&str>,
     importing_path: &str,
     analyses: &serde_json::Map<String, Value>,
-    paths: &BTreeSet<String>,
+    paths: &RustPaths<'_>,
     build_reached: &BTreeMap<String, BTreeSet<String>>,
 ) -> BTreeSet<String> {
     let base = parts.join("/");
@@ -1132,11 +1166,10 @@ fn rust_module_files(
             .is_some_and(|files| files.contains(importing_path));
         if in_build {
             found.insert(build);
-            if has_lib && rust_root_reached_files(&lib, analyses, paths).contains(importing_path) {
+            if has_lib && paths.root_reaches(&lib, importing_path) {
                 found.insert(lib);
             }
-            if has_main && rust_root_reached_files(&main, analyses, paths).contains(importing_path)
-            {
+            if has_main && paths.root_reaches(&main, importing_path) {
                 found.insert(main);
             }
             return found;
@@ -1209,10 +1242,8 @@ fn rust_module_files(
             {
                 let lib = join_dir(root, "lib.rs");
                 let main = join_dir(root, "main.rs");
-                let in_lib = paths.contains(&lib)
-                    && rust_root_reached_files(&lib, analyses, paths).contains(importing_path);
-                let in_main = paths.contains(&main)
-                    && rust_root_reached_files(&main, analyses, paths).contains(importing_path);
+                let in_lib = paths.contains(&lib) && paths.root_reaches(&lib, importing_path);
+                let in_main = paths.contains(&main) && paths.root_reaches(&main, importing_path);
                 if !in_lib && !in_main {
                     build_only_scope = Some(files);
                 }
@@ -1242,7 +1273,7 @@ fn resolve_rust_imports(
     mod_path: &[&str],
     has_bindings: bool,
     analyses: &serde_json::Map<String, Value>,
-    paths: &BTreeSet<String>,
+    paths: &RustPaths<'_>,
     build_reached: &BTreeMap<String, BTreeSet<String>>,
 ) -> BTreeSet<String> {
     if module.is_empty() || module.starts_with("::") {
@@ -1321,9 +1352,10 @@ pub fn graph(analyses: &Value) -> Result<Value> {
         return Err("Graph file limit exceeded".into());
     }
     let paths: BTreeSet<_> = analyses.keys().cloned().collect();
+    let rust_paths = RustPaths::new(&paths, analyses);
     let mut build_reached: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for path in &paths {
-        if is_rust_build_script(path, &paths) {
+        if is_rust_build_script(path, &rust_paths) {
             build_reached.insert(
                 path.clone(),
                 rust_root_reached_files(path, analyses, &paths),
@@ -1428,7 +1460,7 @@ pub fn graph(analyses: &Value) -> Result<Value> {
                         &mod_path,
                         has_bindings,
                         analyses,
-                        &paths,
+                        &rust_paths,
                         &build_reached,
                     ));
                 } else {

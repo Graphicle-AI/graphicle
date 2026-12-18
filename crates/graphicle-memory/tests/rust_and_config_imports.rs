@@ -644,6 +644,43 @@ fn flat_crate_with_lib_and_build_rs_routes_build_modules_only_to_build_rs() {
 }
 
 #[test]
+fn flat_crate_modules_shared_by_lib_and_build_rs_are_ambiguous() {
+    let raw = build(&[
+        (
+            "crates/flat/lib.rs",
+            "mod a;\nmod b;\nmod app;\npub fn h() {}\n",
+        ),
+        (
+            "crates/flat/build.rs",
+            "mod a;\nmod b;\nmod gen;\npub fn h() {}\nfn main() {}\n",
+        ),
+        ("crates/flat/a.rs", "mod inner;\nuse super::h;\n"),
+        ("crates/flat/a/inner.rs", "use crate::h;\n"),
+        ("crates/flat/b.rs", "use crate::h;\n"),
+        ("crates/flat/app.rs", "use super::h;\n"),
+        ("crates/flat/gen.rs", "use super::h;\n"),
+    ]);
+    assert!(imports(&raw, "crates/flat/lib.rs", "crates/flat/a.rs"));
+    assert!(imports(&raw, "crates/flat/build.rs", "crates/flat/a.rs"));
+    assert!(imports(&raw, "crates/flat/a.rs", "crates/flat/a/inner.rs"));
+    for (source, module) in [
+        ("crates/flat/a.rs", "super::h"),
+        ("crates/flat/a/inner.rs", "crate::h"),
+        ("crates/flat/b.rs", "crate::h"),
+    ] {
+        assert_eq!(
+            unresolved_import_reason(&raw, source, module).as_deref(),
+            Some("ambiguous"),
+            "{source} {module}"
+        );
+    }
+    assert!(imports(&raw, "crates/flat/app.rs", "crates/flat/lib.rs"));
+    assert!(!imports(&raw, "crates/flat/app.rs", "crates/flat/build.rs"));
+    assert!(imports(&raw, "crates/flat/gen.rs", "crates/flat/build.rs"));
+    assert!(!imports(&raw, "crates/flat/gen.rs", "crates/flat/lib.rs"));
+}
+
+#[test]
 fn standalone_integration_test_inline_mod_does_not_link_to_sibling_test_target() {
     let raw = build(&[
         ("src/lib.rs", "pub fn app() {}\n"),
