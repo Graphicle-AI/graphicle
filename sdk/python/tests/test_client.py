@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from graphicle_sdk import Client, Project
+from graphicle_sdk.client import _is_loopback
 
 
 class ClientOriginValidationTests(unittest.TestCase):
@@ -17,6 +18,14 @@ class ClientOriginValidationTests(unittest.TestCase):
         for host in ("192.0.2.1", "0xc0000201", "3221225985"):
             with self.subTest(host=host), self.assertRaisesRegex(ValueError, "loopback"):
                 Client(f"http://{host}:8854", "workspace-1", "capability")
+
+    def test_host_that_cannot_be_encoded_is_not_loopback(self) -> None:
+        host = "\udc80"
+        self.assertFalse(_is_loopback(host))
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            Client(f"http://{host}:8854", "workspace-1", "capability")
+        client = Client(f"https://{host}:8854", "workspace-1", "capability")
+        self.assertEqual(client.url, f"https://{host}:8854")
 
 
 class ClientTimeoutValidationTests(unittest.TestCase):

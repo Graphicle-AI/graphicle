@@ -108,7 +108,8 @@ def _is_loopback(hostname: str) -> bool:
         # address instead of rejecting a loopback spelling that requests can use.
         try:
             address = ipaddress.ip_address(socket.inet_aton(hostname))
-        except OSError:
+        except (OSError, UnicodeError):
+            # UnicodeError: a host that cannot be encoded (a lone surrogate) is no address.
             return False
     # An IPv4-mapped address is judged by its IPv4 address: the is_loopback of some
     # Python releases (3.12.3, for one) is False for ::ffff:127.0.0.1.
