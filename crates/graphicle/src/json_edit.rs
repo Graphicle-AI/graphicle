@@ -141,8 +141,13 @@ fn strip_inner(text: &str, fail_unterminated: bool) -> Result<String, usize> {
     Ok(String::from_utf8(out).unwrap_or_else(|_| text.to_string()))
 }
 
+/// [`strip`], or the offset of an unterminated `/*` in `text`. A leading
+/// BOM is not removed here: [`parse`] and [`error_place`] pass the text
+/// without its one BOM, so that the offset is one in the text they hold and
+/// a second BOM stays and is refused as JSON, as [`set`] and [`remove`]
+/// refuse it.
 fn strip_checked(text: &str) -> Result<String, usize> {
-    strip_inner(text.strip_prefix('\u{feff}').unwrap_or(text), true)
+    strip_inner(text, true)
 }
 
 /// `text` with its comments and trailing commas replaced by spaces, so that
@@ -874,6 +879,25 @@ mod tests {
         assert_eq!(parse(&added).unwrap()["servers"]["graphicle"], entry());
         assert_eq!(remove(&added, "servers", "graphicle").unwrap(), original);
         assert_eq!(error_place("\u{feff}{\"a\": }"), "line 1, column 7");
+    }
+
+    #[test]
+    fn only_one_utf8_bom_is_skipped() {
+        // The second BOM is a character of the text: no panic, and the
+        // column of an unterminated `/*` counts it.
+        assert_eq!(error_place("\u{feff}\u{feff} /*"), "line 1, column 3");
+        assert_eq!(error_place("\u{feff}\u{feff}   /*"), "line 1, column 5");
+        assert_eq!(error_place("\u{feff}\u{feff}{} /*"), "line 1, column 5");
+        assert_eq!(error_place("\u{feff}\u{feff}{}"), "line 1, column 1");
+        let twice = "\u{feff}\u{feff}{}";
+        assert!(parse(twice).is_none());
+        assert!(set(twice, "servers", "graphicle", &entry()).is_none());
+        let twice_member = "\u{feff}\u{feff}{\"servers\": {\"graphicle\": 1}}";
+        assert!(remove(twice_member, "servers", "graphicle").is_none());
+        // One BOM, as before.
+        assert_eq!(parse("\u{feff}{}").unwrap(), json!({}));
+        assert_eq!(error_place("\u{feff} /*"), "line 1, column 2");
+        assert_eq!(error_place("\u{feff}{\"a\": 1} /*"), "line 1, column 10");
     }
 
     #[test]
