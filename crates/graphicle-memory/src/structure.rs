@@ -909,6 +909,9 @@ fn path_in_dir(path: &str, dir: &str) -> bool {
 struct RustPaths<'a> {
     files: &'a BTreeSet<String>,
     root_reached: BTreeMap<String, BTreeSet<String>>,
+    /// The module paths each Rust file declares (see
+    /// [`rust_declared_module_paths`]).
+    declared: BTreeMap<String, BTreeSet<String>>,
     /// Every file some `lib.rs` or `main.rs` reaches: a module of that
     /// crate, whatever its name.
     modules: BTreeSet<String>,
@@ -922,9 +925,15 @@ impl<'a> RustPaths<'a> {
             .map(|root| (root.clone(), rust_root_reached_files(root, analyses, files)))
             .collect::<BTreeMap<_, _>>();
         let modules = root_reached.values().flatten().cloned().collect();
+        let declared = analyses
+            .iter()
+            .filter(|(path, _)| path.ends_with(".rs"))
+            .map(|(path, analysis)| (path.clone(), rust_declared_module_paths(analysis)))
+            .collect();
         Self {
             files,
             root_reached,
+            declared,
             modules,
         }
     }
@@ -945,6 +954,15 @@ impl<'a> RustPaths<'a> {
     /// through an inline `mod name { .. }` block that has no file of its own.
     fn is_crate_module(&self, path: &str) -> bool {
         self.modules.contains(path)
+    }
+
+    /// Whether `root` declares a module whose path from `root` begins
+    /// `rel_parts` (`mod a { mod b; }` covers `a`, `a/b` and `a/b/c`).
+    fn declares_module_prefix(&self, root: &str, rel_parts: &[&str]) -> bool {
+        let Some(declared) = self.declared.get(root) else {
+            return false;
+        };
+        (1..=rel_parts.len()).any(|len| declared.contains(&rel_parts[..len].join("/")))
     }
 }
 
@@ -1083,21 +1101,16 @@ fn rust_root_reached_files(
     reached
 }
 
-fn rust_target_declares_module_prefix(
-    analyses: &serde_json::Map<String, Value>,
-    root_file: &str,
-    rel_parts: &[&str],
-) -> bool {
-    let Some(analysis) = analyses.get(root_file) else {
-        return false;
-    };
+/// The module paths a file declares with `mod` items, as `a/b` for
+/// `mod a { mod b; }`.
+fn rust_declared_module_paths(analysis: &Value) -> BTreeSet<String> {
     rust_mod_declarations(analysis)
         .into_iter()
-        .any(|(mod_path, name)| {
-            mod_path.len() < rel_parts.len()
-                && mod_path.iter().zip(rel_parts.iter()).all(|(a, b)| a == b)
-                && rel_parts[mod_path.len()] == name
+        .map(|(mut mod_path, name)| {
+            mod_path.push(name);
+            mod_path.join("/")
         })
+        .collect()
 }
 
 fn rust_crate_root_dir(
@@ -1250,11 +1263,7 @@ fn rust_module_files(
             let crate_parts = split_dir_parts(root);
             if parts.len() > crate_parts.len()
                 && parts.starts_with(&crate_parts)
-                && !rust_target_declares_module_prefix(
-                    analyses,
-                    importing_path,
-                    &parts[crate_parts.len()..],
-                )
+                && !paths.declares_module_prefix(importing_path, &parts[crate_parts.len()..])
             {
                 return found;
             }
