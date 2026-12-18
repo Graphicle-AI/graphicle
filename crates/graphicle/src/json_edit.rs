@@ -14,20 +14,40 @@
 //! comments (so a file with comments is never rewritten that way).
 use serde_json::Value;
 
+fn bom_len(text: &str) -> usize {
+    if text.starts_with('\u{feff}') { 3 } else { 0 }
+}
+
+fn line_col(text: &str, offset: usize) -> (usize, usize) {
+    let prefix = &text[..offset.min(text.len())];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let after_nl = prefix.rfind('\n').map_or(0, |i| i + 1);
+    let column = prefix[after_nl..].chars().count() + 1;
+    (line, column)
+}
+
 /// The value of a JSON or JSONC text: comments (`//`, `/* */`) and trailing
 /// commas are allowed. `None` when it is neither.
 pub fn parse(text: &str) -> Option<Value> {
-    serde_json::from_str(text)
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    serde_json::from_str(body)
         .ok()
-        .or_else(|| serde_json::from_str(&strip(text)).ok())
+        .or_else(|| serde_json::from_str(&strip_checked(body).ok()?).ok())
 }
 
 /// Where a JSON or JSONC text stops being valid, for an error message:
 /// `line L, column C`.
 pub fn error_place(text: &str) -> String {
-    match serde_json::from_str::<Value>(&strip(text)) {
-        Err(error) => format!("line {}, column {}", error.line(), error.column()),
-        Ok(_) => "unknown place".into(),
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    match strip_checked(body) {
+        Err(at) => {
+            let (line, column) = line_col(body, at);
+            format!("line {line}, column {column}")
+        }
+        Ok(stripped) => match serde_json::from_str::<Value>(&stripped) {
+            Err(error) => format!("line {}, column {}", error.line(), error.column()),
+            Ok(_) => "unknown place".into(),
+        },
     }
 }
 
@@ -79,9 +99,7 @@ pub fn comments(text: &str) -> Vec<&str> {
     found
 }
 
-/// `text` with its comments and trailing commas replaced by spaces, so that
-/// every other byte keeps its offset (line breaks inside comments stay).
-pub fn strip(text: &str) -> String {
+fn strip_inner(text: &str, fail_unterminated: bool) -> Result<String, usize> {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
     let mut at = 0;
@@ -95,9 +113,11 @@ pub fn strip(text: &str) -> String {
                 }
             }
             b'/' if bytes.get(at + 1) == Some(&b'*') => {
-                let end = text[at + 2..]
-                    .find("*/")
-                    .map_or(bytes.len(), |end| at + 2 + end + 2);
+                let end = match text[at + 2..].find("*/") {
+                    Some(rel) => at + 2 + rel + 2,
+                    None if fail_unterminated => return Err(at),
+                    None => bytes.len(),
+                };
                 for byte in &mut out[at..end] {
                     if *byte != b'\n' {
                         *byte = b' ';
@@ -116,8 +136,19 @@ pub fn strip(text: &str) -> String {
             _ => at += 1,
         }
     }
-    // Only ASCII bytes were replaced, by ASCII spaces.
-    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+    // Comment bytes (including any UTF-8 characters inside comments) and
+    // trailing commas were replaced by ASCII spaces, preserving valid UTF-8.
+    Ok(String::from_utf8(out).unwrap_or_else(|_| text.to_string()))
+}
+
+fn strip_checked(text: &str) -> Result<String, usize> {
+    strip_inner(text.strip_prefix('\u{feff}').unwrap_or(text), true)
+}
+
+/// `text` with its comments and trailing commas replaced by spaces, so that
+/// every other byte keeps its offset (line breaks inside comments stay).
+pub fn strip(text: &str) -> String {
+    strip_inner(text, false).unwrap_or_else(|_| text.to_string())
 }
 
 /// The offset after the string that starts at `at` (a `"`).
@@ -298,7 +329,7 @@ fn object(text: &str, open: usize) -> Option<Object> {
 
 /// The root object of a text.
 fn root(text: &str) -> Option<Object> {
-    object(text, skip(text.as_bytes(), 0))
+    object(text, skip(text.as_bytes(), bom_len(text)))
 }
 
 /// The blanks that start the line of `at`, when only blanks and comments
@@ -396,6 +427,22 @@ fn insert(text: &str, object: &Object, name: &str, value: &Value, parent_indent:
         }
         None => {
             let inner = format!("{parent_indent}{unit}");
+            if has_comments(&text[object.open + 1..object.close]) {
+                let close_line = line_start(text, object.close);
+                if close_line > object.open
+                    && line_indent(text, object.close).is_some()
+                    && !has_comments(&text[close_line..object.close])
+                {
+                    let entry = format!("{inner}{key}: {}\n", written(value, &unit, &inner, false));
+                    return format!("{}{entry}{}", &text[..close_line], &text[close_line..]);
+                }
+                return format!(
+                    "{}\n{inner}{key}: {}\n{parent_indent}{}",
+                    &text[..object.close],
+                    written(value, &unit, &inner, false),
+                    &text[object.close..]
+                );
+            }
             // An empty object is filled on one line only in a file whose
             // root object, with members, is on one line.
             let compact = root(text).is_some_and(|root| {
@@ -460,6 +507,7 @@ pub fn group_object<'a>(
 /// `group` ([`path`]) is added when missing. `None` when the text cannot be
 /// edited in place.
 pub fn set(text: &str, group: &str, name: &str, value: &Value) -> Option<String> {
+    strip_checked(text).ok()?;
     let keys = path(group);
     let mut servers = root(text)?;
     let unit = unit(text);
@@ -495,46 +543,78 @@ pub fn set(text: &str, group: &str, name: &str, value: &Value) -> Option<String>
     }
 }
 
-/// The text without member `index` of `object`.
-fn without(text: &str, object: &Object, index: usize) -> String {
+/// The text without member `index` of `object`. `None` when removing the
+/// member would drop comments outside it.
+fn without(text: &str, object: &Object, index: usize) -> Option<String> {
     let members = &object.members;
+    let bytes = text.as_bytes();
+    let member = &members[index];
     if members.len() == 1 {
-        return format!("{}{}", &text[..object.open + 1], &text[object.close..]);
+        let has_other_comments = has_comments(&text[object.open + 1..member.start])
+            || has_comments(&text[member.value.1..object.close]);
+        if !has_other_comments {
+            return Some(format!(
+                "{}{}",
+                &text[..object.open + 1],
+                &text[object.close..]
+            ));
+        }
+        if line_indent(text, member.start).is_some()
+            && let Some((_, end)) = rest_of_line(bytes, member.value.1)
+            && end < text.len()
+        {
+            let start = line_start(text, member.start);
+            if start > object.open
+                && end < object.close
+                && !has_comments(&text[start..member.start])
+            {
+                return Some(format!("{}{}", &text[..start], &text[end + 1..]));
+            }
+        }
+        return None;
     }
     // A member on lines of its own goes with its lines (a comment at the
     // end of its last line too); comments on other lines stay. The last
     // member without a trailing comma also takes the comma after the
     // member before it.
-    let bytes = text.as_bytes();
-    let member = &members[index];
     if line_indent(text, member.start).is_some()
         && let Some((comma, end)) = rest_of_line(bytes, member.value.1)
         && end < text.len()
     {
         let start = line_start(text, member.start);
         if comma.is_some() {
-            return format!("{}{}", &text[..start], &text[end + 1..]);
+            return Some(format!("{}{}", &text[..start], &text[end + 1..]));
         }
         if index + 1 == members.len()
             && let Some((Some(before), _)) = rest_of_line(bytes, members[index - 1].value.1)
             && before < start
         {
-            return format!(
+            return Some(format!(
                 "{}{}{}",
                 &text[..before],
                 &text[before + 1..start],
                 &text[end + 1..]
-            );
+            ));
         }
     }
     if index == 0 {
-        return format!("{}{}", &text[..members[0].start], &text[members[1].start..]);
+        if has_comments(&text[members[0].value.1..members[1].start]) {
+            return None;
+        }
+        return Some(format!(
+            "{}{}",
+            &text[..members[0].start],
+            &text[members[1].start..]
+        ));
     }
-    format!(
+    if has_comments(&text[members[index - 1].value.1..members[index].start]) {
+        return None;
+    }
+    Some(format!(
         "{}{}",
         &text[..members[index - 1].value.1],
         &text[members[index].value.1..]
-    )
+    ))
 }
 
 /// `text` without `text[group][name]`, every other byte kept; `group` goes
@@ -542,6 +622,7 @@ fn without(text: &str, object: &Object, index: usize) -> String {
 /// `None` when the member is not there or the text cannot be edited in
 /// place.
 pub fn remove(text: &str, group: &str, name: &str) -> Option<String> {
+    strip_checked(text).ok()?;
     // Each object on the way, with the index of the member followed.
     let mut chain: Vec<(Object, usize)> = Vec::new();
     let mut servers = root(text)?;
@@ -556,14 +637,23 @@ pub fn remove(text: &str, group: &str, name: &str) -> Option<String> {
     }
     let index = servers.members.iter().position(|entry| entry.key == name)?;
     if servers.members.len() > 1 {
-        return Some(without(text, &servers, index));
+        return without(text, &servers, index);
     }
+    let mut emptied = servers;
     // The member was its object's only one: the member holding that object
-    // goes instead, and so on up to the root.
+    // goes instead, and so on up to the root, unless dropping a container
+    // would discard comments inside it.
     while let Some((holder, at)) = chain.pop() {
-        if holder.members.len() > 1 || chain.is_empty() {
-            return Some(without(text, &holder, at));
+        let sole = &emptied.members[0];
+        if has_comments(&text[emptied.open + 1..sole.start])
+            || has_comments(&text[sole.value.1..emptied.close])
+        {
+            return None;
         }
+        if holder.members.len() > 1 || chain.is_empty() {
+            return without(text, &holder, at);
+        }
+        emptied = holder;
     }
     None
 }
@@ -752,5 +842,75 @@ mod tests {
             render(&value, Some("{\n\t\"x\": 1\n}")),
             "{\n\t\"a\": {\n\t\t\"b\": [\n\t\t\t1\n\t\t]\n\t}\n}"
         );
+    }
+
+    #[test]
+    fn unterminated_block_comment_is_rejected_and_located() {
+        assert!(parse("{\"servers\": {}} /*").is_none());
+        assert!(set("{\"servers\": {}} /*", "servers", "graphicle", &entry()).is_none());
+        assert!(
+            remove(
+                "{\"servers\": {\"graphicle\": 1}} /*",
+                "servers",
+                "graphicle"
+            )
+            .is_none()
+        );
+        let broken = "{\n  \"servers\": {}\n} /* unclosed";
+        assert!(parse(broken).is_none());
+        assert_eq!(error_place(broken), "line 3, column 3");
+    }
+
+    #[test]
+    fn utf8_bom_is_accepted_by_parse_and_preserved_by_in_place_edits() {
+        let original =
+            "\u{feff}{\n  \"servers\": {\n    \"docs\": {\"command\": \"node\"}\n  }\n}\n";
+        assert_eq!(
+            parse(original).unwrap()["servers"]["docs"]["command"],
+            "node"
+        );
+        let added = set(original, "servers", "graphicle", &entry()).unwrap();
+        assert!(added.starts_with('\u{feff}'), "{added:?}");
+        assert_eq!(parse(&added).unwrap()["servers"]["graphicle"], entry());
+        assert_eq!(remove(&added, "servers", "graphicle").unwrap(), original);
+        assert_eq!(error_place("\u{feff}{\"a\": }"), "line 1, column 7");
+    }
+
+    #[test]
+    fn inserting_into_empty_object_with_comments_keeps_the_comments() {
+        let original = "{\n  \"servers\": {\n    // \"old\": {\"command\": \"old-mcp\"}\n  }\n}\n";
+        let added = set(original, "servers", "graphicle", &entry()).unwrap();
+        assert_eq!(parse(&added).unwrap()["servers"]["graphicle"], entry());
+        assert_eq!(comments(&added), comments(original));
+
+        let inline = "{\"servers\": {/* keep */ }}";
+        let added_inline = set(inline, "servers", "graphicle", &entry()).unwrap();
+        assert_eq!(
+            parse(&added_inline).unwrap()["servers"]["graphicle"],
+            entry()
+        );
+        assert_eq!(comments(&added_inline), ["/* keep */"]);
+    }
+
+    #[test]
+    fn removing_entries_never_silently_drops_comments() {
+        let root_comment = "{\n  // user note\n  \"servers\": {\n    \"graphicle\": {\"command\": \"graphicle\"}\n  }\n}\n";
+        let removed_root = remove(root_comment, "servers", "graphicle").unwrap();
+        assert_eq!(removed_root, "{\n  // user note\n}\n");
+        assert_eq!(parse(&removed_root).unwrap(), json!({}));
+        assert_eq!(comments(&removed_root), ["// user note"]);
+
+        let inner_comment = "{\n  \"servers\": {\n    // \"old\": {\"command\": \"old-mcp\"}\n    \"graphicle\": {\"command\": \"graphicle\"}\n  }\n}\n";
+        assert!(remove(inner_comment, "servers", "graphicle").is_none());
+
+        let nested_inner = "{\n  \"mcp\": {\n    // keep mcp\n    \"servers\": {\n      \"graphicle\": {\"command\": \"g\"}\n    }\n  }\n}\n";
+        assert!(remove(nested_inner, "mcp.servers", "graphicle").is_none());
+
+        let same_line_close =
+            "{\"servers\": {\n  \"a\": 1, // keep a\n  \"graphicle\": {\"command\": \"g\"} }}\n";
+        assert!(remove(same_line_close, "servers", "graphicle").is_none());
+
+        let first_inline = "{\"servers\": {\"graphicle\": 1, /* keep */ \"b\": 2}}";
+        assert!(remove(first_inline, "servers", "graphicle").is_none());
     }
 }
