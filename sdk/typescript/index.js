@@ -19,6 +19,16 @@ function plainObject(value) {
   return value;
 }
 
+// At most `limit` UTF-8 bytes of `text`, cut on a character boundary (the
+// Python client's _clip). A project's name is at most 150 bytes, its key 200.
+function clipUtf8(text, limit) {
+  const bytes = new TextEncoder().encode(text);
+  if (bytes.length <= limit) return text;
+  let end = limit;
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+  return new TextDecoder().decode(bytes.subarray(0, end));
+}
+
 function parseRetryAfter(header) {
   const retry = header?.trim();
   if (!retry) return undefined;
@@ -108,7 +118,7 @@ export class Graphicle {
   project(id) { return new Project(this, id); }
   health(options) { return this.request("GET", "/health", undefined, options); }
   projects(options) { return this.request("GET", "/api/workspaces/" + identifier(this.workspace) + "/repositories", undefined, options); }
-  async register(key, name = key, options) {
+  async register(key, name = typeof key === "string" ? clipUtf8(key, 150) : key, options) {
     const row = await this.request("POST", "/api/workspaces/" + identifier(this.workspace) + "/repositories/command",
       {operation: "register", arguments: {project_key: key, name}}, options);
     return this.project(row.id);

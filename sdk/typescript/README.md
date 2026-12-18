@@ -20,7 +20,8 @@ const packet = await project.context("Where is authentication checked?", {max_to
 console.log(packet.evidence);
 ~~~
 
-register(key, name) explicitly creates/reuses a project. project(id) never creates
+register(key, name) explicitly creates/reuses a project; without a name, the
+name is the key cut to 150 UTF-8 bytes. project(id) never creates
 one. The Python client's project(key) registers; use find_project for read-only
 discovery.
 

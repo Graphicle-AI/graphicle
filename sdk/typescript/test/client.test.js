@@ -212,3 +212,22 @@ test("registration is explicit while project selection performs no I/O", async t
   assert.equal(c.project("existing").id, "existing"); assert.equal(calls, 0);
   assert.equal((await c.register("my-project", "My project")).id, "registered"); assert.equal(calls, 1);
 });
+
+test("register without a name sends the whole key and a name of at most 150 bytes", async t => {
+  const sent = [];
+  const url = await server(t, async (req, res) => {
+    req.setEncoding("utf8");
+    let body = ""; for await (const chunk of req) body += chunk;
+    sent.push(JSON.parse(body).arguments); res.end('{"id":"registered"}');
+  });
+  const c = client(url);
+  const bytes = text => Buffer.byteLength(text, "utf8");
+  const wide = "\u9879".repeat(51), ascii = "k".repeat(200), short = "my-project";
+  for (const key of [wide, ascii, short]) await c.register(key);
+  await c.register(wide, "Short");
+  assert.deepEqual(sent.map(args => args.project_key), [wide, ascii, short, wide]);
+  assert.deepEqual(sent.map(args => args.name), ["\u9879".repeat(50), "k".repeat(150), short, "Short"]);
+  assert.ok(sent.every(args => bytes(args.name) <= 150));
+  await c.register("\u{1F600}".repeat(38) + "ab");
+  assert.equal(sent.at(-1).name, "\u{1F600}".repeat(37));
+});
