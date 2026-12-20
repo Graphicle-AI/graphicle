@@ -165,7 +165,11 @@ fn unterminated_block_comment_in_header_sample() {
     let (_dir, root) = tmp();
     let comment = b"/* ".repeat(4096);
     let typedef = b"typedef NS_ENUM(int, State) { Open };";
-    let header = write(&root, "Api.h", &[comment.as_slice(), typedef.as_slice()].concat());
+    let header = write(
+        &root,
+        "Api.h",
+        &[comment.as_slice(), typedef.as_slice()].concat(),
+    );
     assert_eq!(get_extractor(&header).as_deref(), Some("c"));
     let header = write(
         &root,

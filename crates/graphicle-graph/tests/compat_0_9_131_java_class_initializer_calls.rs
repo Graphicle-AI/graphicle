@@ -271,7 +271,11 @@ fn a_nested_methods_parameter_does_not_hide_an_inherited_field() {
         let a = format!(
             "package p;\npublic class A extends Base {{\n  static int use(Sink s, int v) {{ return v; }}\n{scope}}}\n"
         );
-        let calls = calls(&[("Base.java", BASE), ("Sink.java", SINK), ("A.java", a.as_str())]);
+        let calls = calls(&[
+            ("Base.java", BASE),
+            ("Sink.java", SINK),
+            ("A.java", a.as_str()),
+        ]);
         assert!(
             targets(&calls).contains("Helper.java:.make()"),
             "{scope}: {calls:?}"
@@ -288,7 +292,11 @@ fn a_nested_methods_own_parameter_is_never_the_inherited_field() {
         "  static { new Sink() { public void on(Other inh) { inh.run(); } }; }\n",
     ] {
         let a = format!("package p;\npublic class A extends Base {{\n{scope}}}\n");
-        let calls = calls(&[("Base.java", BASE), ("Sink.java", SINK), ("A.java", a.as_str())]);
+        let calls = calls(&[
+            ("Base.java", BASE),
+            ("Sink.java", SINK),
+            ("A.java", a.as_str()),
+        ]);
         assert!(
             !targets(&calls).contains("Helper.java:.run()"),
             "{scope}: {calls:?}"

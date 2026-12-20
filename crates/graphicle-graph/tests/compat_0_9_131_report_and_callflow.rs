@@ -12,10 +12,11 @@ use std::fs;
 fn suggest_questions_bridge_ignores_unclustered_neighbors_and_is_deterministic() {
     let node = |id: &str| json!({"id": id, "label": id, "source_file": "src/example.py", "file_type": "code"});
     let edge = |s: &str, t: &str| json!({"source": s, "target": t, "relation": "calls"});
+    let nodes: Vec<Value> = ["a", "b", "c", "d", "e", "f", "u"].map(node).to_vec();
     let g = Graph::from_node_link(
         &json!({
             "directed": false, "multigraph": false, "graph": {},
-            "nodes": ["a", "b", "c", "d", "e", "f", "u"].map(node),
+            "nodes": nodes,
             "links": [edge("a", "b"), edge("b", "c"), edge("c", "d"), edge("b", "e"), edge("e", "f"), edge("b", "u")],
         }),
         "links",
