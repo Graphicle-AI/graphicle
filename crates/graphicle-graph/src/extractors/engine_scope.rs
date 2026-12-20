@@ -2374,37 +2374,38 @@ pub fn ts_static_factory_returns(
         (names.len() == 1 && names[0].kind_name() == "type_identifier")
             .then(|| read_text(names[0], source))
     };
+    // A worklist, not recursion: a generated `a || b || ...` chain is as
+    // deep as it is long.
     fn unwrap_candidates(value: Option<Node<'_>>, source: &[u8], out: &mut BTreeSet<String>) {
-        let Some(value) = value else { return };
-        match value.kind_name() {
-            "parenthesized_expression" => {
-                unwrap_candidates(named(value).into_iter().next(), source, out)
-            }
-            "assignment_expression" => {
-                unwrap_candidates(value.child_by_field_name("right"), source, out)
-            }
-            "binary_expression" => {
-                let op = value
-                    .child_by_field_name("operator")
-                    .map(|o| read_text(o, source));
-                if matches!(op.as_deref(), Some("||" | "??")) {
-                    unwrap_candidates(value.child_by_field_name("left"), source, out);
-                    unwrap_candidates(value.child_by_field_name("right"), source, out);
+        let mut pending = vec![value];
+        while let Some(value) = pending.pop() {
+            let Some(value) = value else { continue };
+            match value.kind_name() {
+                "parenthesized_expression" => pending.push(named(value).into_iter().next()),
+                "assignment_expression" => pending.push(value.child_by_field_name("right")),
+                "binary_expression" => {
+                    let op = value
+                        .child_by_field_name("operator")
+                        .map(|o| read_text(o, source));
+                    if matches!(op.as_deref(), Some("||" | "??")) {
+                        pending.push(value.child_by_field_name("right"));
+                        pending.push(value.child_by_field_name("left"));
+                    }
                 }
-            }
-            "ternary_expression" => {
-                unwrap_candidates(value.child_by_field_name("consequence"), source, out);
-                unwrap_candidates(value.child_by_field_name("alternative"), source, out);
-            }
-            "new_expression" => {
-                if let Some(ctor) = value
-                    .child_by_field_name("constructor")
-                    .filter(|c| matches!(c.kind_name(), "identifier" | "type_identifier"))
-                {
-                    out.insert(read_text(ctor, source));
+                "ternary_expression" => {
+                    pending.push(value.child_by_field_name("alternative"));
+                    pending.push(value.child_by_field_name("consequence"));
                 }
+                "new_expression" => {
+                    if let Some(ctor) = value
+                        .child_by_field_name("constructor")
+                        .filter(|c| matches!(c.kind_name(), "identifier" | "type_identifier"))
+                    {
+                        out.insert(read_text(ctor, source));
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     let return_targets = |body: Node<'_>| {
