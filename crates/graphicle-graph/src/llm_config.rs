@@ -129,9 +129,26 @@ pub fn requires_default_temperature(model: &str) -> bool {
     let low = model.to_lowercase();
     let base = low.rsplit('/').next().unwrap_or("");
     base.starts_with("gpt-5")
+        || base.starts_with("gpt-6")
         || ["o1", "o3", "o4"]
             .iter()
             .any(|s| base == *s || base.starts_with(&format!("{s}-")))
+}
+/// `gpt-6-luna`, bare, dated or behind a gateway prefix.
+pub(crate) fn is_luna(model: &str) -> bool {
+    let low = model.to_lowercase();
+    let base = low.rsplit('/').next().unwrap_or("");
+    base == "gpt-6-luna" || base.starts_with("gpt-6-luna-")
+}
+/// Whether a request turns Luna's reasoning off. It is on by default and
+/// counts against the output limit, so the small label and triage budgets
+/// could come back empty. Only OpenAI itself and gateways (which name models
+/// `openai/gpt-6-luna`) get the setting: a local server that ignores the
+/// model name may reject it.
+pub(crate) fn luna_reasoning_off(base_url: &str, model: &str) -> bool {
+    let host = url_parts(base_url).map(|(_, h)| h).unwrap_or_default();
+    is_luna(model)
+        && (host == "api.openai.com" || host.ends_with(".api.openai.com") || model.contains('/'))
 }
 pub fn temperature(
     env: &Environment,
@@ -686,5 +703,60 @@ mod windows_path_tests {
         .collect();
         let found = executable("cmd", &env).unwrap();
         assert!(found.starts_with(&system), "{}", found.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_openai_defaults_to_luna_at_documented_prices() {
+        let config = Configuration::builtins(Environment::new());
+        let openai = config.backend("openai").unwrap();
+        assert_eq!(openai["default_model"], json!("gpt-6-luna"));
+        assert_eq!(openai["pricing"]["input"], json!(0.1));
+        assert_eq!(openai["pricing"]["output"], json!(0.5));
+        assert_eq!(config.backends["azure"]["default_model"], json!("gpt-4o"));
+    }
+
+    #[test]
+    fn gpt_6_models_use_provider_default_temperature() {
+        for model in [
+            "gpt-6-luna",
+            "openai/gpt-6-luna",
+            "gpt-6.2-sol",
+            "gateway/openai/GPT-6.2-ASTRA",
+            "gpt-6.1-sol",
+        ] {
+            assert!(requires_default_temperature(model), "{model}");
+        }
+        let mut diagnostics = Diagnostics::default();
+        let env = [("GRAPHICLE_LLM_TEMPERATURE".into(), "0".into())]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            temperature(&env, Some(0.7), "gpt-6-luna", &mut diagnostics),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn luna_reasoning_is_off_only_where_the_setting_is_known() {
+        let openai = "https://api.openai.com/v1";
+        let local = "http://localhost:8080/v1";
+        for (base, model, off) in [
+            (openai, "gpt-6-luna", true),
+            (openai, "GPT-6-Luna-2026-11-01", true),
+            ("https://eu.api.openai.com/v1", "gpt-6-luna", true),
+            ("https://gateway.example/v1", "openai/gpt-6-luna", true),
+            (local, "gpt-6-luna", false),
+            ("https://api.openai.com.example/v1", "gpt-6-luna", false),
+            (openai, "gpt-6-lunar", false),
+            (openai, "gpt-6.2-sol", false),
+            (openai, "gpt-4o", false),
+        ] {
+            assert_eq!(luna_reasoning_off(base, model), off, "{base} {model}");
+        }
     }
 }

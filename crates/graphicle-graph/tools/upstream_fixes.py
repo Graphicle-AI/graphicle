@@ -13,6 +13,25 @@ label-retry salvage of partial labels landed as 18d834f (0.9.73), and the Rust
 """
 from parity import SOURCE
 
+
+def adapt_llm_oracle(module):
+    """Give an imported pinned llm.py the reviewed gpt-6-luna default.
+
+    Covers the provider table and the temperature rule. check_llm_execution.py
+    adds the reasoning effort the native request carries for this default.
+    """
+    openai = module.BACKENDS['openai']
+    openai['default_model'] = 'gpt-6-luna'
+    openai['pricing'] = {'input': 0.1, 'output': 0.5}
+    original = module._model_requires_default_temperature
+
+    def requires_default_temperature(model):
+        base = str(model).lower().rsplit('/', 1)[-1]
+        return base.startswith('gpt-6') or original(model)
+
+    module._model_requires_default_temperature = requires_default_temperature
+    return module
+
 # Upstream merged the fixes these modules were once adapted for; the oracle is
 # the pinned source unchanged. build.py: #3707/#3711 (0.9.66). dedup.py: the
 # #3775 provenance tiebreak landed as #3786 and #3825 self-loops (0.9.69).

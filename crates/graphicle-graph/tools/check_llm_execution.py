@@ -79,7 +79,10 @@ def check_providers(root):
                 if variant==3:
                     backends[backend]['extra_body']={'chat_template_kwargs':{'enable_thinking':False}}
                     env.update({'GRAPHIFY_CLAUDE_CLI_MODEL':'haiku','GRAPHIFY_OLLAMA_VISION':'1','GRAPHIFY_OLLAMA_NUM_CTX':'4444'})
-                expected,usage,captured,resp=python_provider(backend,env,backends,answer if not plain else 'Concise result',plain=plain,model=model,root=root,files=[document,image],prompt='Name this cluster',null_usage=variant==5)
+                reviewed=copy.deepcopy(backends)
+                # The gpt-6-luna default runs with reasoning off (adapt_llm_oracle).
+                if backend=='openai' and model is None:reviewed[backend]['reasoning_effort']='none'
+                expected,usage,captured,resp=python_provider(backend,env,reviewed,answer if not plain else 'Concise result',plain=plain,model=model,root=root,files=[document,image],prompt='Name this cluster',null_usage=variant==5)
                 if plain:
                     actual=raw('_call_llm',prompt='Name this cluster',backend=backend,model=model,max_tokens=777,env=env,backends=backends,responses=[resp])
                 else:

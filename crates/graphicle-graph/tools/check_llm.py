@@ -6,7 +6,7 @@ from unittest.mock import patch,MagicMock
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 from parity import Native,SOURCE
 from naming import to_native,to_upstream
-from upstream_fixes import oracle_source
+from upstream_fixes import adapt_llm_oracle,oracle_source
 import pytest,networkx as nx
 import graphify.llm as reference
 from graphify.file_slice import FileSlice
@@ -14,6 +14,8 @@ from graphify.file_slice import FileSlice
 oracle=types.ModuleType('reference_llm');oracle.__package__='graphify';sys.modules[oracle.__name__]=oracle
 with patch.dict(os.environ,{},clear=True):
     exec(compile(oracle_source('graphify/llm.py'),'<pinned llm.py with reviewed fixes>','exec'),oracle.__dict__)
+adapt_llm_oracle(reference)
+adapt_llm_oracle(oracle)
 native=Native('llm');rng=random.Random(72001);counts={};saved={}
 BASE=copy.deepcopy(oracle.BACKENDS)
 KEYS={key:'offline-fixture-key' for conf in BASE.values() for key in conf.get('env_keys',[conf.get('env_key')]) if key}
@@ -108,7 +110,7 @@ def check_configuration():
         for value in values:
             with patch.dict(os.environ,{key:value},clear=True):expected=getattr(oracle,name)(default)
             compare(name,expected,default=default,env={key:value})
-    for model in ['o1','o1x','o3-mini','o4','GATEWAY/OPENAI/GPT-5-mini','gpt-5','gpt4','claude','gpt-5.2','foo/o4-mini','gpt-50']:
+    for model in ['o1','o1x','o3-mini','o4','GATEWAY/OPENAI/GPT-5-mini','gpt-5','gpt4','claude','gpt-5.2','foo/o4-mini','gpt-50','gpt-6-luna','gateway/GPT-6.2-SOL']:
         compare('_model_requires_default_temperature',oracle._model_requires_default_temperature(model),model=model)
         for value in ['','0','.2','none','omit','DEFAULT','bad',' 1.5 ','١.٢','1_000']:
             with patch.dict(os.environ,{'GRAPHIFY_LLM_TEMPERATURE':value},clear=True):expected=quiet(oracle._resolve_temperature,0,model)
