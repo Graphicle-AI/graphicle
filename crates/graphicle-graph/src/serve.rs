@@ -468,11 +468,6 @@ pub fn call_graph_tool(
     path: Option<&Path>,
 ) -> Result<String> {
     let g = &ctx.graph;
-    let required = |key: &str| {
-        args[key]
-            .as_str()
-            .ok_or_else(|| format!("missing required string: {key}"))
-    };
     // `_int_arg` (Graphify 0.9.123, 370dc1b0): null is the default, and
     // the budget and depth are clamped; a malformed or boolean value is a
     // structured error where upstream checks it (`_safe_int_arg`, Graphify
@@ -488,7 +483,11 @@ pub fn call_graph_tool(
     };
     match name {
         "query_graph" => {
-            let q = required("question")?;
+            // A missing or non-string question is a structured error
+            // (Graphify 0.9.131, #6041).
+            let Some(q) = args["question"].as_str() else {
+                return Ok("error: question must be a string".into());
+            };
             let mode = args["mode"].as_str().unwrap_or("bfs");
             let depth = match int_arg(args, "depth", 3, Some(1), Some(6)) {
                 Ok(depth) => depth,
@@ -562,19 +561,12 @@ pub fn call_graph_tool(
             let Some(target) = args["target"].as_str().filter(|t| !t.trim().is_empty()) else {
                 return Ok("Provide a target (node id, label or file path).".into());
             };
-            let depth = match &args["depth"] {
-                Value::Null => 2,
-                Value::Number(n) => match n.as_i64() {
-                    Some(d) => d,
-                    None => return Ok("error: depth must be an integer".into()),
-                },
-                Value::String(s) => match s.trim().parse::<i64>() {
-                    Ok(d) => d,
-                    Err(_) => return Ok("error: depth must be an integer".into()),
-                },
-                _ => return Ok("error: depth must be an integer".into()),
-            }
-            .clamp(1, 6);
+            // The shared integer rule (`_safe_int_arg`, Graphify 0.9.131,
+            // #6042): a boolean is no depth.
+            let depth = match int_arg(args, "depth", 2, Some(1), Some(6)) {
+                Ok(depth) => depth,
+                Err(e) => return Ok(e),
+            };
             let relations = match &args["relations"] {
                 Value::Null => None,
                 Value::String(s) => Some(vec![s.clone()]),
@@ -809,6 +801,10 @@ pub fn call_graph_tool(
             if percentile.is_some_and(|p| !p.is_finite()) {
                 return Ok("error: exclude_hubs_percentile must be a finite number".into());
             }
+            // Graphify 0.9.131 (#6037).
+            if percentile.is_some_and(|p| !(0.0..=100.0).contains(&p)) {
+                return Ok("error: exclude_hubs_percentile must be between 0 and 100".into());
+            }
             let top_n = match int_arg(args, "top_n", 10, Some(0), None) {
                 Ok(n) => n,
                 Err(e) => return Ok(e),
@@ -889,7 +885,34 @@ impl Server {
         call_graph_tool(&ctx, name, args, Some(&path))
     }
     pub fn resource(&self, uri: &str) -> Result<String> {
-        let (path, ctx) = self.select(None)?;
+        // The report is a file beside the server's own default graph: it is
+        // read without a graph loaded. Every other resource needs the graph,
+        // and a missing or unreadable one is a message, not a protocol
+        // error (Graphify 0.9.131, #6101).
+        if uri == "graphicle-graph://report" {
+            return Ok(crate::fsutil::read_local(
+                &self
+                    .default_graph
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join("GRAPH_REPORT.md"),
+            )
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_else(|| {
+                format!(
+                    "GRAPH_REPORT.md not found. Run {} extract first.",
+                    crate::cli::program()
+                )
+            }));
+        }
+        let Ok((path, ctx)) = self.select(None) else {
+            return Ok(format!(
+                "No graph loaded. Run {} extract to generate {}/graph.json first.",
+                crate::cli::program(),
+                paths::OUT_DIR_NAME.as_str()
+            ));
+        };
         let g = &ctx.graph;
         let comms = ctx
             .communities

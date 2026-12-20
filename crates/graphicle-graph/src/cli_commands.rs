@@ -55,7 +55,27 @@ pub fn retrieve(a: &Args, out: &mut Output) -> Result<()> {
     }
     Ok(())
 }
+/// An empty `--graph` (or, for `affected`, `--relation`) value, and a
+/// non-positive `affected --depth`, are refused before anything is read
+/// (Graphify 0.9.131, #6048, #6049, #6050).
+fn check_flag_values(command: &str, a: &Args) -> Result<()> {
+    if a.get("graph") == Some("") {
+        return Err("--graph requires a path".into());
+    }
+    if command == "affected" {
+        if a.all("relation").iter().any(String::is_empty) {
+            return Err("--relation requires a value".into());
+        }
+        if a.number("depth", 2)? < 1 {
+            return Err("--depth must be >= 1".into());
+        }
+    }
+    Ok(())
+}
 pub fn query(command: &str, a: &Args, out: &mut Output) -> Result<()> {
+    if matches!(command, "affected" | "god-nodes" | "god_nodes") {
+        check_flag_values(command, a)?;
+    }
     let gp = crate::cli_state::resolve(&a.graph());
     let (g, index) = crate::serve_socket::shared_indexed(
         &gp,
@@ -1325,33 +1345,39 @@ fn clone_repo(
     output: Option<PathBuf>,
     out: &mut Output,
 ) -> Result<PathBuf> {
-    let url = url.trim_end_matches('/');
-    let git_url = if url.ends_with(".git") {
-        url.into()
-    } else {
-        format!("{url}.git")
-    };
-    let clean = url.strip_suffix(".git").unwrap_or(url);
-    let re = regex::Regex::new(r"github\.com[:/]([^/]+)/([^/]+)$").unwrap();
-    let cap = re
-        .captures(clean)
-        .ok_or_else(|| format!("not a recognised GitHub URL: {clean}"))?;
+    let (git_url, owner, repo) =
+        github_clone_target(url).ok_or("not a recognised GitHub URL")?;
     if branch.is_some_and(|s| s.starts_with('-')) {
         return Err("invalid branch name".into());
     }
-    if [&cap[1], &cap[2]]
+    if [&owner, &repo]
         .iter()
         .any(|s| *s == "." || *s == ".." || s.contains(['\\', '\0']))
     {
         return Err("invalid repository name".into());
     }
-    let dest = output.unwrap_or_else(|| {
-        crate::install::Options::default()
-            .home
-            .join(".graphicle-graph/repos")
-            .join(&cap[1])
-            .join(&cap[2])
-    });
+    let dest = match output {
+        Some(dest) => dest,
+        None => {
+            let repos_root = crate::install::Options::default()
+                .home
+                .join(".graphicle-graph/repos");
+            let dest = repos_root.join(&owner).join(&repo);
+            // The destination stays below the cache folder (Graphify
+            // 0.9.131, #6047).
+            if !dest.starts_with(&repos_root)
+                || dest
+                    .strip_prefix(&repos_root)
+                    .is_ok_and(|rel| {
+                        rel.components()
+                            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                    })
+            {
+                return Err(format!("invalid clone destination: {}", dest.display()).into());
+            }
+            dest
+        }
+    };
     let exists = dest.exists();
     let mut cmd = std::process::Command::new("git");
     if exists {
@@ -1382,6 +1408,72 @@ fn clone_repo(
     Ok(dest)
 }
 
+/// `_clone_repo`'s URL check (Graphify 0.9.131, #6047): an anchored GitHub
+/// HTTP(S), SSH or SCP-form URL with safe owner and repository parts, as
+/// `(git URL, owner, repository)`. Anything else (another host, a `file:`
+/// or `ext::` remote, `.` or `..` as the repository) is refused; the
+/// refusal does not echo the URL, which may hold a token.
+pub(crate) fn github_clone_target(url: &str) -> Option<(String, String, String)> {
+    static GITHUB: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^(?:https?://(?:[^/@\s]+@)?(?:www\.)?github\.com/|(?:git@)?github\.com:|ssh://(?:git@)?github\.com/)([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)$",
+        )
+        .expect("GitHub URL pattern")
+    });
+    let url = url.trim_end_matches('/');
+    let (git_url, clean) = match url.strip_suffix(".git") {
+        Some(stripped) => (url.to_string(), stripped),
+        None => (format!("{url}.git"), url),
+    };
+    let cap = GITHUB.captures(clean)?;
+    if matches!(&cap[2], "." | "..") {
+        return None;
+    }
+    Some((git_url, cap[1].to_string(), cap[2].to_string()))
+}
+
+#[cfg(test)]
+mod clone_url_tests {
+    use super::github_clone_target;
+
+    /// Graphify 0.9.131 (#6047): traversal and non-GitHub URLs are refused.
+    #[test]
+    fn clone_rejects_traversal_and_non_github_urls() {
+        for bad in [
+            "https://github.com/../escape",
+            "https://github.com/owner/..",
+            "https://github.com/owner/.",
+            "file:///tmp/github.com/owner/repo",
+            "https://evil.example/github.com/owner/repo",
+            "ssh://untrusted.example/github.com/owner/repo",
+            "ext::sh -c touch% /tmp/pwned github.com/owner/repo",
+        ] {
+            assert_eq!(github_clone_target(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn clone_accepts_valid_github_urls() {
+        for (url, git_url, owner, repo) in [
+            ("https://github.com/Graphify-Labs/graphify", "https://github.com/Graphify-Labs/graphify.git", "Graphify-Labs", "graphify"),
+            ("https://www.github.com/Graphify-Labs/graphify", "https://www.github.com/Graphify-Labs/graphify.git", "Graphify-Labs", "graphify"),
+            ("http://github.com/Graphify-Labs/graphify", "http://github.com/Graphify-Labs/graphify.git", "Graphify-Labs", "graphify"),
+            ("https://github.com/vercel/next.js.git", "https://github.com/vercel/next.js.git", "vercel", "next.js"),
+            ("git@github.com:Graphify-Labs/graphify.git", "git@github.com:Graphify-Labs/graphify.git", "Graphify-Labs", "graphify"),
+            ("ssh://git@github.com/a/b", "ssh://git@github.com/a/b.git", "a", "b"),
+            ("ssh://github.com/a/b", "ssh://github.com/a/b.git", "a", "b"),
+            ("github.com:a/b", "github.com:a/b.git", "a", "b"),
+            ("https://TOKEN@github.com/a/b", "https://TOKEN@github.com/a/b.git", "a", "b"),
+        ] {
+            assert_eq!(
+                github_clone_target(url),
+                Some((git_url.to_string(), owner.to_string(), repo.to_string())),
+                "{url}"
+            );
+        }
+    }
+}
+
 #[cfg(all(test, windows))]
 mod windows_stop_tests {
     use super::{STOP, console_stop};
@@ -1402,6 +1494,7 @@ mod windows_stop_tests {
 /// `graphicle cycles` (Graphify 0.9.123, 867fff72, b1233c92): circular
 /// import dependencies at the file level, shortest first.
 pub fn cycles(a: &Args, out: &mut Output) -> Result<()> {
+    check_flag_values("cycles", a)?;
     let max_length = a
         .number("max-length", 5)
         .map_err(|_| "--max-length must be an integer".to_string())?;

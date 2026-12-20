@@ -93,11 +93,15 @@ pub fn neutralise_sentinels(text: &str) -> String {
     })
     .into_owned()
 }
+///
+/// Credential-shaped text is redacted from what reaches the backend; the
+/// hash still covers the original bytes, so it matches the file on disk
+/// (Graphify 0.9.131, #6087).
 pub fn wrap_untrusted(rel: &str, content: &str) -> String {
     format!(
         "<untrusted_source path=\"{rel}\" sha256=\"{:x}\">\n{}\n</untrusted_source>",
         Sha256::digest(content.as_bytes()),
-        neutralise_sentinels(content)
+        neutralise_sentinels(&crate::security::redact_secrets(content))
     )
 }
 /// Upstream keeps the warn-once flag (#3773) in a module global; here it lives in

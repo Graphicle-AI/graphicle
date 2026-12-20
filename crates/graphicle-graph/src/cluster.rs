@@ -822,9 +822,12 @@ fn python_float(text: &str) -> Option<f64> {
 /// a scale of exactly 1.0 or no `AMBIGUOUS` edge. The caller's graph is never
 /// modified, so path and explain output keep the raw weight.
 fn ambiguous_scaled(graph: &Graph, scale: f64) -> Result<Option<Graph>> {
+    // Only a finite, non-negative override counts (Graphify 0.9.131,
+    // #6102).
     let scale = std::env::var("GRAPHICLE_AMBIGUOUS_SCALE")
         .ok()
         .and_then(|raw| python_float(&raw))
+        .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(scale);
     let ambiguous = |attributes: &crate::record::Attributes| {
         attributes.get("confidence").and_then(Value::as_str) == Some("AMBIGUOUS")
@@ -942,12 +945,13 @@ fn cluster_core(
     let degrees: Vec<_> = (0..graph.nodes.len()).map(|i| degree(graph, i)).collect();
     let mut hubs = HashSet::new();
     if let Some(percent) = exclude_hubs_percentile {
-        if !percent.is_finite() {
-            return Err("ValueError: cannot convert nonfinite percentile to integer".into());
-        }
+        // Validated to [0, 100], and the index clamped too (Graphify
+        // 0.9.131, #6037, #6102).
+        crate::analyze::check_hub_percentile(percent)?;
         let mut ordered = degrees.clone();
         ordered.sort();
-        let index = ((ordered.len() as f64 * percent / 100.0).trunc() - 1.0).max(0.0) as usize;
+        let index = (((ordered.len() as f64 * percent / 100.0).trunc() - 1.0).max(0.0) as usize)
+            .min(ordered.len().saturating_sub(1));
         let threshold = *ordered
             .get(index)
             .ok_or("IndexError: list index out of range")?;

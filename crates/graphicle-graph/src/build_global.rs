@@ -147,7 +147,24 @@ pub fn prune_repo_from_graph(graph: &mut Graph, tag: &str) -> Result<usize> {
         .filter(|n| n.attributes.get("repo").and_then(Value::as_str) == Some(tag))
         .map(|n| n.id.clone())
         .collect::<Vec<_>>();
-    graph.remove_nodes_from(&ids)
+    let removed = graph.remove_nodes_from(&ids)?;
+    // The surviving hyperedges lose the removed members, and one left with
+    // none goes, so no member id dangles (Graphify 0.9.131, #6093).
+    if !ids.is_empty()
+        && let Some(hyperedges) = graph
+            .attributes
+            .get_mut("hyperedges")
+            .and_then(Value::as_array_mut)
+    {
+        hyperedges.retain_mut(|he| {
+            let Some(members) = he.get_mut("nodes").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            members.retain(|m| !m.as_str().is_some_and(|m| ids.iter().any(|id| id == m)));
+            !members.is_empty()
+        });
+    }
+    Ok(removed)
 }
 pub fn distinct_repo_tags(paths: &[String]) -> Vec<String> {
     let dirs = paths

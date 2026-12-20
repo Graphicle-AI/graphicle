@@ -1162,11 +1162,13 @@ impl ExtractionCache {
             fp.as_deref(),
         )?;
         let entry = entry_path(&dir, &options.kind, &hash, true);
-        if let Some(shard) = entry
-            .parent()
-            .filter(|_| options.kind.starts_with("semantic"))
-        {
-            fs::create_dir_all(shard).map_err(crate::Error::from)?;
+        // The entry's folder is made for every kind, not only the semantic
+        // shards (Graphify 0.9.131, #6097). The write itself is whole
+        // (`write_all`) and the temporary file is closed once by its owner,
+        // so upstream's short-write and double-close faults have no
+        // counterpart here.
+        if let Some(parent) = entry.parent() {
+            fs::create_dir_all(parent).map_err(crate::Error::from)?;
         }
         atomic_write(&entry, bytes, &format!("{hash}."))?;
         if let Some(syntax) = syntax

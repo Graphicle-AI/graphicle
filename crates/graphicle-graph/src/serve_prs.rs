@@ -7,7 +7,26 @@ pub fn call(g: &Graph, name: &str, args: &Value, commands: &dyn prs::Commands) -
     let repo = args["repo"].as_str().filter(|s| !s.is_empty());
     let now = chrono::Utc::now().timestamp_micros();
     if name == "get_pr_impact" {
-        let number = args["pr_number"].as_i64().ok_or("pr_number is required")?;
+        // Anything but a positive integer is refused before gh runs
+        // (Graphify 0.9.131, #6038).
+        let refused = || Ok("error: pr_number must be a positive integer".to_string());
+        let number = match &args["pr_number"] {
+            Value::Number(n) => match n
+                .as_i64()
+                .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64))
+            {
+                Some(n) => n,
+                None => return refused(),
+            },
+            Value::String(s) => match crate::llm_config::parse_integer(s) {
+                Some(n) => n,
+                None => return refused(),
+            },
+            _ => return refused(),
+        };
+        if number < 1 {
+            return refused();
+        }
         let mut view=vec!["pr".into(),"view".into(),number.to_string(),"--json".into(),"title,headRefName,baseRefName,author,isDraft,reviewDecision,statusCheckRollup,updatedAt".into()];
         if let Some(repo) = repo {
             view.extend(["--repo".into(), repo.into()]);

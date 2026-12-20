@@ -30,6 +30,12 @@ fn text(v: &Value) -> Result<&str> {
 fn display(v: &Value) -> String {
     python_compat::string(v)
 }
+/// A label that may be null or not text, as a string: null is empty (the
+/// file name and the link then read "unnamed"), anything else its text
+/// (Graphify 0.9.131, #6149).
+fn label_text(v: &Value) -> String {
+    if v.is_null() { String::new() } else { display(v) }
+}
 fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
@@ -50,18 +56,23 @@ fn optional_object(v: Option<&Value>) -> Result<Map<String, Value>> {
         .transpose()
         .map(|m| m.unwrap_or_default())
 }
+/// A node's label as article text: a null or empty label reads "unnamed",
+/// as its file name does (Graphify 0.9.131, #6149); no label at all is the
+/// node's id.
 fn label(g: &Graph, n: usize) -> String {
-    g.nodes[n]
-        .attributes
-        .get("label")
-        .map(display)
-        .unwrap_or_else(|| display(&g.nodes[n].id))
+    match g.nodes[n].attributes.get("label") {
+        None => display(&g.nodes[n].id),
+        Some(v) if v.is_null() || display(v).is_empty() => "unnamed".into(),
+        Some(v) => display(v),
+    }
 }
+/// A community's label: a missing, null or empty one is `Community <cid>`;
+/// a number (even 0) is kept as text (Graphify 0.9.131, #6149).
 fn community_label(labels: &Map<String, Value>, cid: &str) -> Result<String> {
-    labels
-        .get(cid)
-        .map(|v| text(v).map(str::to_string))
-        .unwrap_or_else(|| Ok(format!("Community {cid}")))
+    Ok(match labels.get(cid) {
+        Some(v) if !v.is_null() && !display(v).is_empty() => display(v),
+        _ => format!("Community {cid}"),
+    })
 }
 pub fn safe_filename(name: &str, limit: i64) -> String {
     let s = name
@@ -113,6 +124,9 @@ pub fn md_link(label: &str, resolver: &Map<String, Value>) -> Result<String> {
 /// under, not by a label lookup that collapses same-labelled articles onto
 /// the first one registered (#3032/#3033, Graphify 0.9.88).
 pub fn md_link_to(label: &str, slug: Option<&str>) -> String {
+    // An unlabelled article links with the same fallback text as its file
+    // name (Graphify 0.9.131, #6149).
+    let label = if label.is_empty() { "unnamed" } else { label };
     let shown = label.replace('[', "\\[").replace(']', "\\]");
     match slug {
         Some(slug) => format!("[{shown}]({slug}.md)"),
@@ -335,15 +349,13 @@ pub fn god_node_article(g: &Graph, n: usize, context: ArticleContext<'_>) -> Res
     ];
     if let Some(cid) = &mapping[n] {
         let name = community_label(labels, cid)?;
-        if !name.is_empty() {
-            lines.extend([
-                format!(
-                    "**Community:** {}",
-                    md_link_to(&name, slug_of(community_slugs, cid).as_deref())
-                ),
-                "".into(),
-            ]);
-        }
+        lines.extend([
+            format!(
+                "**Community:** {}",
+                md_link_to(&name, slug_of(community_slugs, cid).as_deref())
+            ),
+            "".into(),
+        ]);
     }
     let mut by_relation: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // Every incident edge, parallel and (on a directed graph) incoming ones
@@ -440,7 +452,7 @@ pub fn index_md(
             lines.push(format!(
                 "- {} — {} connections",
                 md_link_to(
-                    text(n.get("label").ok_or("KeyError: label")?)?,
+                    &label_text(n.get("label").ok_or("KeyError: label")?),
                     god_slug(n.get("id"))
                 ),
                 display(n.get("degree").ok_or("KeyError: degree")?)
@@ -531,8 +543,8 @@ pub fn to_wiki(
         if truthy(&data["id"])
             && let Some(n) = g.node_index(&data["id"])
         {
-            let name = text(data.get("label").ok_or("KeyError: label")?)?;
-            let slug = unique(safe_filename(name, limit));
+            let name = label_text(data.get("label").ok_or("KeyError: label")?);
+            let slug = unique(safe_filename(&name, limit));
             god_slug_map.insert(python_compat::string(&g.nodes[n].id), json!(&slug));
             god_articles.push((n, slug));
         }

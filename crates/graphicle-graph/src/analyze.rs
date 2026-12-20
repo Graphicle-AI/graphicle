@@ -270,6 +270,22 @@ pub fn is_json_key_node(graph: &Graph, node: usize) -> Result<bool> {
         .to_lowercase();
     Ok(JSON_NOISE_LABELS.contains(&name.as_str()))
 }
+/// `exclude_hubs_percentile` must be a finite number from 0 to 100
+/// (Graphify 0.9.131, #6037): anything else fails closed with a clear error
+/// instead of an index error or a silent wrong result.
+pub fn check_hub_percentile(percent: f64) -> Result<()> {
+    if percent.is_finite() && (0.0..=100.0).contains(&percent) {
+        return Ok(());
+    }
+    let shown = if percent.is_nan() {
+        "nan".to_string()
+    } else if percent.is_infinite() {
+        if percent > 0.0 { "inf" } else { "-inf" }.to_string()
+    } else {
+        crate::python_compat::repr(&json!(percent))
+    };
+    Err(format!("ValueError: exclude_hubs_percentile must be between 0 and 100, got {shown}").into())
+}
 pub fn god_nodes(
     graph: &Graph,
     top_n: i64,
@@ -279,18 +295,19 @@ pub fn god_nodes(
     if top_n <= 0 {
         return Ok(vec![]);
     }
+    if let Some(percent) = exclude_hubs_percentile {
+        check_hub_percentile(percent)?;
+    }
     let degrees: Vec<_> = (0..graph.nodes.len()).map(|i| degree(graph, i)).collect();
     let mut threshold = None;
     if let Some(percent) = exclude_hubs_percentile
         && !degrees.is_empty()
     {
-        if !percent.is_finite() {
-            return Err("ValueError: cannot convert nonfinite percentile to integer".into());
-        }
         let mut sorted = degrees.clone();
         sorted.sort();
-        let i = ((sorted.len() as f64 * percent / 100.0).trunc() - 1.0).max(0.0) as usize;
-        threshold = Some(*sorted.get(i).ok_or("IndexError: list index out of range")?);
+        let i = (((sorted.len() as f64 * percent / 100.0).trunc() - 1.0).max(0.0) as usize)
+            .min(sorted.len() - 1);
+        threshold = Some(sorted[i]);
     }
     let mut nodes: Vec<_> = (0..graph.nodes.len()).collect();
     nodes.sort_by_key(|i| std::cmp::Reverse(degrees[*i]));
@@ -619,15 +636,17 @@ pub fn suggest_questions(
             } else {
                 json!("unknown")
             };
-            // Upstream lists the neighbouring communities in the order of the
-            // `set` it collects them in (ints and None, so a fixed order).
-            let other = python_compat::int_set_order(
-                graph
-                    .out_edges(node)
-                    .into_iter()
-                    .map(|(_, neighbor, _)| assignment[neighbor])
-                    .filter(|c| *c != cid),
-            );
+            // The neighbouring communities, sorted; an unclustered neighbour
+            // is none of them (Graphify 0.9.131, #6010).
+            let other: Vec<Option<i64>> = graph
+                .out_edges(node)
+                .into_iter()
+                .filter_map(|(_, neighbor, _)| assignment[neighbor])
+                .filter(|c| Some(*c) != cid)
+                .collect::<BTreeSet<i64>>()
+                .into_iter()
+                .map(Some)
+                .collect();
             if !other.is_empty() {
                 questions.push(json!({"type":"bridge_node","question":format!("Why does `{}` connect `{}` to {}?",display(&label(graph,node)),display(&own),quoted_names(other.into_iter().map(|c|community_label(labels,c)))),"why":format!("High betweenness centrality ({score:.3}) - this node is a cross-community bridge.")}));
             }

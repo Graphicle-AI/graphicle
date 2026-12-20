@@ -227,6 +227,9 @@ impl Args {
             let v = args.get(i).ok_or_else(|| {
                 if arg == "--seed" {
                     SEED_NEEDS_VALUE.to_string()
+                } else if raw == "graph" {
+                    // Graphify 0.9.131 (#6048-#6050).
+                    "--graph requires a path".to_string()
                 } else {
                     format!("--{raw} requires a value")
                 }

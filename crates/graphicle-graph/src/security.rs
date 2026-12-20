@@ -152,26 +152,25 @@ fn parsed_url(url: &str) -> Result<Url> {
         .split_once(':')
         .map(|(s, rest)| (s.to_ascii_lowercase(), rest))
         .unwrap_or_default();
+    // No refusal echoes the URL: the scheme check runs before the
+    // credential check, so `ftp://user:pw@host` would leak its secret
+    // (Graphify 0.9.131, #6100).
     if scheme != "http" && scheme != "https" {
         return Err(format!(
-            "ValueError: Blocked URL scheme '{scheme}' - only http and https are allowed. Got: {}",
-            repr_string(url)
+            "ValueError: Blocked URL scheme '{scheme}' - only http and https are allowed."
         )
         .into());
     }
     check_netloc(url, rest)?;
-    Ok(Url::parse(url)
-        .map_err(|error| format!("ValueError: Invalid URL {}: {error}", repr_string(url)))?)
+    Ok(Url::parse(url).map_err(|error| format!("ValueError: Invalid URL: {error}"))?)
 }
 /// Graphify 0.9.94 (#4643, #4644, #4645): embedded `user:pass@` credentials,
 /// a non-numeric, out-of-range or zero port, and a missing hostname are
 /// refused before any request, and again on every redirect. The netloc is
 /// split the way Python's `urllib.parse.urlparse` splits it: the text after
 /// `//` up to the first `/`, `?` or `#`, with tabs and line breaks removed.
-fn check_netloc(url: &str, rest: &str) -> Result<()> {
-    let refuse = |what: &str| -> crate::Error {
-        format!("ValueError: Blocked URL {what}. Got: {}", repr_string(url)).into()
-    };
+fn check_netloc(_url: &str, rest: &str) -> Result<()> {
+    let refuse = |what: &str| -> crate::Error { format!("ValueError: Blocked URL {what}").into() };
     let rest = rest.replace(['\t', '\r', '\n'], "");
     let netloc = match rest.strip_prefix("//") {
         Some(after) => &after[..after.find(['/', '?', '#']).unwrap_or(after.len())],
@@ -179,7 +178,9 @@ fn check_netloc(url: &str, rest: &str) -> Result<()> {
     };
     // Any `@` gives Python a (possibly empty) username.
     if netloc.contains('@') {
-        return Err(refuse("containing embedded credentials"));
+        return Err(refuse(
+            "containing embedded credentials (credentials redacted from error)",
+        ));
     }
     let (host, port) = match netloc.split_once('[') {
         Some((_, bracketed)) => {
@@ -241,27 +242,28 @@ fn urljoin_text(current: &Url, location: &str, joined: &Url) -> String {
 pub fn validate_url_with(url: &str, resolver: &impl Resolver) -> Result<String> {
     let parsed = parsed_url(url)?;
     if let Some(host) = parsed.host_str() {
-        if matches!(host, "metadata.google.internal" | "metadata.google.com") {
-            return Err(format!(
-                "ValueError: Blocked cloud metadata endpoint '{host}'. Got: {}",
-                repr_string(url)
-            )
-            .into());
+        // A trailing dot (`metadata.google.internal.`) names the same host
+        // and must not slip past the block list (Graphify 0.9.131, #6100).
+        let host = host.trim_end_matches('.');
+        if host.is_empty() {
+            return Err("ValueError: Blocked URL with empty hostname after normalization".into());
         }
+        if matches!(
+            host.to_ascii_lowercase().as_str(),
+            "metadata.google.internal" | "metadata.google.com"
+        ) {
+            return Err(format!("ValueError: Blocked cloud metadata endpoint '{host}'").into());
+        }
+        // A resolved address is a typed IP, so upstream's unparseable
+        // address case cannot arise here.
         let addresses = resolver
             .resolve(host, parsed.port_or_known_default().unwrap_or(80))
-            .map_err(|error| {
-                format!(
-                    "ValueError: DNS resolution failed for '{host}': {error}. Got: {}",
-                    repr_string(url)
-                )
-            })?;
+            .map_err(|error| format!("ValueError: DNS resolution failed for '{host}': {error}"))?;
         for address in addresses {
             if ip_is_blocked(address.ip()) {
                 return Err(format!(
-                    "ValueError: Blocked private/internal IP {} (resolved from '{host}'). Got: {}",
-                    address.ip(),
-                    repr_string(url)
+                    "ValueError: Blocked private/internal IP {} (resolved from '{host}')",
+                    address.ip()
                 )
                 .into());
             }
@@ -967,6 +969,53 @@ mod tests {
             .to_string()
             .starts_with("HTTPError:")
         );
+    }
+    /// Graphify 0.9.131 (#6100): no refusal echoes the URL's credentials,
+    /// the scheme refusal included.
+    #[test]
+    fn url_refusals_do_not_leak_credentials() {
+        let public = FixedDns(vec!["93.184.215.14:443".parse().unwrap()]);
+        for url in [
+            "https://alice:super_secret_pw@example.com/path",
+            "https://alice@example.com/path",
+        ] {
+            let error = validate_url_with(url, &public).unwrap_err().to_string();
+            assert!(!error.contains("alice") && !error.contains("super_secret_pw"), "{error}");
+            assert!(error.to_lowercase().contains("credentials"), "{error}");
+        }
+        for url in ["ftp://user:topsecret@host/x", "gopher://alice:pw123@host/x"] {
+            let error = validate_url_with(url, &public).unwrap_err().to_string();
+            assert!(!error.contains("topsecret") && !error.contains("pw123"), "{error}");
+        }
+    }
+    /// A resolver that must not be asked, and one that records the host.
+    struct NoDns;
+    impl Resolver for NoDns {
+        fn resolve(&self, host: &str, _: u16) -> Result<Vec<SocketAddr>> {
+            panic!("DNS must not be called for a blocked host: {host}")
+        }
+    }
+    struct RecordingDns(std::cell::RefCell<Vec<String>>);
+    impl Resolver for RecordingDns {
+        fn resolve(&self, host: &str, _: u16) -> Result<Vec<SocketAddr>> {
+            self.0.borrow_mut().push(host.to_string());
+            Ok(vec!["93.184.216.34:80".parse().unwrap()])
+        }
+    }
+    /// Graphify 0.9.131 (#6100): a trailing-dot metadata host is blocked
+    /// before any lookup, and a trailing dot is dropped before resolving.
+    #[test]
+    fn trailing_dot_hosts_are_normalised() {
+        for url in ["http://metadata.google.internal./", "http://metadata.google.com./"] {
+            let error = validate_url_with(url, &NoDns).unwrap_err().to_string().to_lowercase();
+            assert!(error.contains("blocked") || error.contains("metadata"), "{error}");
+        }
+        let dns = RecordingDns(Default::default());
+        assert_eq!(
+            validate_url_with("http://example.com./path", &dns).unwrap(),
+            "http://example.com./path"
+        );
+        assert_eq!(*dns.0.borrow(), vec!["example.com".to_string()]);
     }
     /// Graphify 0.9.94-0.9.95 (#4643-#4645, #4708): credentials, bad ports
     /// and hostless URLs are refused before resolving, on the first fetch and

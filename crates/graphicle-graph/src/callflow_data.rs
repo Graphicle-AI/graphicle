@@ -791,7 +791,8 @@ pub fn edge_score(e: &Value) -> f64 {
 }
 pub fn mermaid_init(scale: f64, direction: &str) -> String {
     let scale = if scale == 0.0 { 1.0 } else { scale }.clamp(0.65, 1.8);
-    let config = json!({"theme":"dark","themeVariables":{"fontSize":format!("{:.1}px",15.0*scale),"fontFamily":"Segoe UI, system-ui, sans-serif","primaryColor":"#1e293b","primaryTextColor":"#e2e8f0","primaryBorderColor":"#38bdf8","secondaryColor":"#0f172a","tertiaryColor":"#334155","lineColor":"#64748b","textColor":"#e2e8f0"},"flowchart":{"htmlLabels":true,"curve":"basis","nodeSpacing":(48.0*scale).round_ties_even() as i64,"rankSpacing":(64.0*scale).round_ties_even() as i64,"padding":(14.0*scale).round_ties_even() as i64,"diagramPadding":(10.0*scale).round_ties_even() as i64,"useMaxWidth":true}});
+    // `maxTextSize` lets a large diagram render (Graphify 0.9.131, #6096).
+    let config = json!({"theme":"dark","maxTextSize":250_000,"themeVariables":{"fontSize":format!("{:.1}px",15.0*scale),"fontFamily":"Segoe UI, system-ui, sans-serif","primaryColor":"#1e293b","primaryTextColor":"#e2e8f0","primaryBorderColor":"#38bdf8","secondaryColor":"#0f172a","tertiaryColor":"#334155","lineColor":"#64748b","textColor":"#e2e8f0"},"flowchart":{"htmlLabels":true,"curve":"basis","nodeSpacing":(48.0*scale).round_ties_even() as i64,"rankSpacing":(64.0*scale).round_ties_even() as i64,"padding":(14.0*scale).round_ties_even() as i64,"diagramPadding":(10.0*scale).round_ties_even() as i64,"useMaxWidth":true}});
     let mut v = vec![];
     crate::python_json::write(&mut v, &config, None, false).unwrap();
     render(
