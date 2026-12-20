@@ -1035,9 +1035,9 @@ pub fn js_module_value_names(root: Node<'_>, source: &[u8]) -> BTreeSet<String> 
                 "identifier" | "import" => return modules.contains(&read_text(v, source)),
                 "member_expression" => value = v.child_by_field_name("object"),
                 "call_expression" => {
-                    return v
-                        .child_by_field_name("function")
-                        .is_some_and(|f| matches!(read_text(f, source).as_str(), "require" | "import"));
+                    return v.child_by_field_name("function").is_some_and(|f| {
+                        matches!(read_text(f, source).as_str(), "require" | "import")
+                    });
                 }
                 "await_expression" | "parenthesized_expression" | "as_expression" => {
                     value = v.named_child(0)

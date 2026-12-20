@@ -971,7 +971,9 @@ pub fn rescued_specifier(
         // (Graphify 0.9.129, #5907).
         let specifier = raw.split('#').next().unwrap_or("");
         let specifier = specifier.split('?').next().unwrap_or("");
-        Some(js::resolve_js_import_path(&js::norm(&parent.join(specifier))))
+        Some(js::resolve_js_import_path(&js::norm(
+            &parent.join(specifier),
+        )))
     } else {
         js::resolve_tsconfig_alias(
             raw,

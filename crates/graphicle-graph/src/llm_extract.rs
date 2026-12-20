@@ -492,6 +492,7 @@ impl Runtime {
         }
         reconcile_failed(&mut merged, &chunks, &o.extract.root, &failed, d);
         llm::stamp_semantic_origin(&mut merged);
+        llm::downgrade_non_ast_extracted_confidence(&mut merged);
         Ok(merged)
     }
 }
@@ -648,6 +649,33 @@ pub fn reconcile_failed(
         };
         d.stderr.push(format!("[graphicle] WARNING: dropped {dropped} out-of-scope node(s) attributed to file(s) not dispatched for extraction: {shown}{more}. The model mis-attributed them to another corpus file; they were excluded from the graph (#1895)."));
     }
+    // Rationale-stub filter (Graphify 0.9.130, #5884): a chunk's
+    // `file_type: "rationale"` node whose id is the model's counter fallback
+    // (`<stem>_rationale_<n>`) is prose serialized as a node, which the
+    // extraction prompt forbids; it goes with its edges and hyperedges. Only
+    // the chunked semantic merge is filtered, never the AST graph, whose
+    // rationale nodes share that id shape.
+    let stub_ids: BTreeSet<_> = merged["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| llm::is_rationale_stub(n) && !n["id"].is_null())
+        .filter_map(|n| scalar_key(&n["id"]))
+        .collect();
+    merged["rationale_stubs_dropped"] = json!(stub_ids.len());
+    if !stub_ids.is_empty() {
+        let stub = |v: &Value| scalar_key(v).is_some_and(|id| stub_ids.contains(&id));
+        if let Some(nodes) = merged["nodes"].as_array_mut() {
+            nodes.retain(|n| !stub(&n["id"]));
+        }
+        if let Some(edges) = merged["edges"].as_array_mut() {
+            edges.retain(|e| !stub(&e["source"]) && !stub(&e["target"]));
+        }
+        if let Some(hs) = merged["hyperedges"].as_array_mut() {
+            hs.retain(|h| !h["nodes"].as_array().into_iter().flatten().any(stub));
+        }
+        d.stderr.push(format!("[graphicle] WARNING: dropped {} rationale-stub node(s) prose serialized as its own node instead of a `rationale` attribute on the relevant concept node, per the extraction prompt (#751).", stub_ids.len()));
+    }
     let covered: HashSet<_> = merged["nodes"]
         .as_array()
         .into_iter()
@@ -775,5 +803,127 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    /// One corpus pass over `ADR.md` (chunk size 2, one worker) whose every
+    /// chunk returns `response`; the merged result and the warnings.
+    fn corpus_with(response: Value) -> (Value, String) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ADR.md"), "# adr\n").unwrap();
+        let files = vec![Unit::Path(dir.path().join("ADR.md"))];
+        let rt = Runtime::new(crate::llm::Configuration::builtins(
+            [("GRAPHICLE_NO_INCREMENTAL_CACHE".into(), "1".into())].into(),
+        ));
+        let o = CorpusOptions {
+            extract: ExtractOptions {
+                backend: Some("kimi".into()),
+                root: dir.path().to_path_buf(),
+                ..Default::default()
+            },
+            token_budget: None,
+            chunk_size: 2,
+            max_concurrency: 1,
+            ..Default::default()
+        };
+        let call =
+            |_: &[Unit], _: &ExtractOptions, _: &mut Diagnostics| -> Result<Value> { Ok(response.clone()) };
+        let mut d = Diagnostics::default();
+        let result = rt
+            .corpus_using(&files, &o, &mut ExtractionCache::default(), &mut d, &mut |_| {}, &call)
+            .unwrap();
+        (result, d.stderr.join("\n"))
+    }
+
+    fn ids(result: &Value) -> BTreeSet<String> {
+        result["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Graphify 0.9.130 (#5884): counter-id rationale stubs go, with their
+    /// edges and hyperedges; a concept-shaped rationale node stays.
+    #[test]
+    fn rationale_stub_nodes_are_dropped_from_merged_result() {
+        let (result, err) = corpus_with(json!({
+            "nodes": [
+                {"id": "adr_offline_first", "source_file": "ADR.md", "file_type": "concept"},
+                {"id": "adr_rationale_14", "label": "Offline first was chosen because mobile", "source_file": "ADR.md", "file_type": "rationale"},
+                {"id": "adr_rationale_27", "label": "connectivity in target markets is unreliable", "source_file": "ADR.md", "file_type": "rationale"},
+                {"id": "adr_eventual_consistency", "label": "Eventual Consistency", "source_file": "ADR.md", "file_type": "rationale"},
+            ],
+            "edges": [
+                {"source": "adr_rationale_14", "target": "adr_offline_first", "source_file": "ADR.md"},
+                {"source": "adr_eventual_consistency", "target": "adr_offline_first", "source_file": "ADR.md"},
+            ],
+            "hyperedges": [
+                {"id": "h_bad", "nodes": ["adr_offline_first", "adr_rationale_14", "adr_rationale_27"], "source_file": "ADR.md"},
+                {"id": "h_ok", "nodes": ["adr_offline_first", "adr_eventual_consistency"], "source_file": "ADR.md"},
+            ],
+            "input_tokens": 1, "output_tokens": 1,
+        }));
+        let ids = ids(&result);
+        assert!(!ids.contains("adr_rationale_14") && !ids.contains("adr_rationale_27"), "{ids:?}");
+        assert!(ids.contains("adr_offline_first") && ids.contains("adr_eventual_consistency"), "{ids:?}");
+        assert_eq!(result["rationale_stubs_dropped"], 2);
+        let edges = result["edges"].as_array().unwrap();
+        assert!(edges.iter().all(|e| {
+            !["adr_rationale_14", "adr_rationale_27"]
+                .iter()
+                .any(|stub| e["source"] == *stub || e["target"] == *stub)
+        }));
+        assert!(edges.iter().any(|e| e["source"] == "adr_eventual_consistency" && e["target"] == "adr_offline_first"));
+        let hyper: Vec<&str> = result["hyperedges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["id"].as_str())
+            .collect();
+        assert_eq!(hyper, vec!["h_ok"]);
+        assert!(err.contains("rationale-stub") && err.contains('2'), "{err}");
+    }
+
+    #[test]
+    fn rationale_stub_drop_count_is_zero_when_no_stub_shaped_ids() {
+        let (result, err) = corpus_with(json!({
+            "nodes": [
+                {"id": "adr_offline_first", "source_file": "ADR.md", "file_type": "concept"},
+                {"id": "adr_eventual_consistency", "label": "Eventual Consistency", "source_file": "ADR.md", "file_type": "rationale"},
+            ],
+            "edges": [], "hyperedges": [],
+            "input_tokens": 1, "output_tokens": 1,
+        }));
+        assert_eq!(result["rationale_stubs_dropped"], 0);
+        assert_eq!(
+            ids(&result),
+            BTreeSet::from(["adr_offline_first".to_string(), "adr_eventual_consistency".to_string()])
+        );
+        assert!(!err.contains("rationale-stub"), "{err}");
+    }
+
+    /// Graphify 0.9.130 (#6045): an edge touching a non-AST node is not
+    /// `EXTRACTED`; one between two AST-origin nodes keeps it.
+    #[test]
+    fn extracted_confidence_follows_the_endpoints_origin() {
+        let (result, _) = corpus_with(json!({
+            "nodes": [
+                {"id": "svc_class", "source_file": "src/svc.ts", "file_type": "code"},
+                {"id": "ghost_method", "source_file": "src/svc.ts", "file_type": "code"},
+            ],
+            "edges": [{"source": "svc_class", "target": "ghost_method", "relation": "method", "confidence": "EXTRACTED", "source_file": "ADR.md"}],
+            "hyperedges": [], "input_tokens": 1, "output_tokens": 1,
+        }));
+        assert_eq!(result["edges"][0]["confidence"], "INFERRED");
+        let (result, _) = corpus_with(json!({
+            "nodes": [
+                {"id": "real_a", "source_file": "src/a.ts", "file_type": "code", "_origin": "ast"},
+                {"id": "real_b", "source_file": "src/a.ts", "file_type": "code", "_origin": "ast"},
+            ],
+            "edges": [{"source": "real_a", "target": "real_b", "relation": "calls", "confidence": "EXTRACTED", "source_file": "src/a.ts"}],
+            "hyperedges": [], "input_tokens": 1, "output_tokens": 1,
+        }));
+        assert_eq!(result["edges"][0]["confidence"], "EXTRACTED");
     }
 }

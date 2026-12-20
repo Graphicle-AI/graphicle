@@ -62,7 +62,11 @@ fn section_reads_the_selected_graph() {
         args.extend(graph_arg(form, &gp));
         let r = run(&args);
         assert_eq!(r.exit_code, 0, "{form}: {}", r.stderr);
-        assert!(r.stdout.contains("SelectedGraphBody"), "{form}: {}", r.stdout);
+        assert!(
+            r.stdout.contains("SelectedGraphBody"),
+            "{form}: {}",
+            r.stdout
+        );
     }
 }
 
@@ -90,7 +94,10 @@ fn tree_renders_the_selected_graph() {
         args.extend(graph_arg(form, &gp));
         let r = run(&args);
         assert_eq!(r.exit_code, 0, "{form}: {}", r.stderr);
-        assert!(fs::read_to_string(&out).unwrap().contains("AlphaFn"), "{form}");
+        assert!(
+            fs::read_to_string(&out).unwrap().contains("AlphaFn"),
+            "{form}"
+        );
     }
 }
 
@@ -113,11 +120,18 @@ fn cluster_only_reads_the_selected_graph() {
     for form in FORMS {
         let (_d, top) = top();
         let gp = write_graph(&top);
-        let mut args = argv(&["cluster-only", top.to_str().unwrap(), "--no-viz", "--no-label"]);
+        let mut args = argv(&[
+            "cluster-only",
+            top.to_str().unwrap(),
+            "--no-viz",
+            "--no-label",
+        ]);
         args.extend(graph_arg(form, &gp));
         let r = run(&args);
         assert_eq!(r.exit_code, 0, "{form}: {}", r.stderr);
-        let written = top.join(graphicle::paths::OUT_DIR.as_str()).join("graph.json");
+        let written = top
+            .join(graphicle::paths::OUT_DIR.as_str())
+            .join("graph.json");
         let v: Value = serde_json::from_str(&fs::read_to_string(written).unwrap()).unwrap();
         let labels: Vec<&str> = v["nodes"]
             .as_array()

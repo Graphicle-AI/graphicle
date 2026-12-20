@@ -2185,7 +2185,14 @@ impl<'a, 't> Engine<'a, 't> {
         {
             let (receiver, this_field, chain) = java_member_receiver(target, self.source);
             let mut raw = json!({"caller_nid":caller,"callee":method,"is_member_call":true,"indirect":true,"context":"method_reference","source_file":self.path,"source_location":format!("L{}",n.start_position().row+1),"receiver":receiver,"lang":"java"});
-            self.java_stamp_receiver(&mut raw, caller, this_field, chain.as_ref(), receivers, extra);
+            self.java_stamp_receiver(
+                &mut raw,
+                caller,
+                this_field,
+                chain.as_ref(),
+                receivers,
+                extra,
+            );
             // `demo.Svc::stat` parses like a field read. It can name a type
             // unless a local, parameter or field has its first name.
             if let Some(dotted) = java_dotted_name(target, self.source) {
@@ -2425,9 +2432,7 @@ impl<'a, 't> Engine<'a, 't> {
             let names: BTreeSet<String> = self
                 .up_chain(&owner)
                 .iter()
-                .flat_map(|class| {
-                    self.java_field_names.get(class).into_iter().flatten()
-                })
+                .flat_map(|class| self.java_field_names.get(class).into_iter().flatten())
                 .cloned()
                 .collect();
             self.java_owner_fields.insert(owner.clone(), names);
@@ -2437,14 +2442,10 @@ impl<'a, 't> Engine<'a, 't> {
             .filter(|name| !extra.contains(*name))
             .cloned()
             .collect();
-        if !receiver.is_empty()
-            && (is_this_field || field_names.contains(receiver))
-        {
-            raw["receiver_field"] =
-                json!(receiver.strip_prefix("this.").unwrap_or(receiver));
+        if !receiver.is_empty() && (is_this_field || field_names.contains(receiver)) {
+            raw["receiver_field"] = json!(receiver.strip_prefix("this.").unwrap_or(receiver));
         }
-        if let Some(ty) = receivers.java.get(receiver).filter(|t| !t.is_empty())
-        {
+        if let Some(ty) = receivers.java.get(receiver).filter(|t| !t.is_empty()) {
             raw["receiver_type"] = json!(ty);
         } else if raw["is_member_call"] == true
             && !receiver.is_empty()
@@ -3381,13 +3382,16 @@ fn java_member_receiver(r: Node<'_>, source: &[u8]) -> (Option<String>, bool, Op
             (Some(read_text(r, source)), false, None)
         }
         "field_access"
-            if r
-                .child_by_field_name("object")
+            if r.child_by_field_name("object")
                 .is_some_and(|o| o.kind_name() == "this")
                 && r.child_by_field_name("field").is_some() =>
         {
             let field = r.child_by_field_name("field").map(|f| read_text(f, source));
-            (Some(format!("this.{}", field.unwrap_or_default())), true, None)
+            (
+                Some(format!("this.{}", field.unwrap_or_default())),
+                true,
+                None,
+            )
         }
         // `Service.INSTANCE.get()`: typed from the static field, not a bare
         // `get()` (0.9.108, #5149); a call, `new` or cast receiver is typed
@@ -3751,11 +3755,7 @@ fn python_ctor_local_import(node: Node<'_>, name: &str, source: &[u8]) -> Option
                         let text = read_text(item, source);
                         text == name || text == aliased
                     });
-                origins.insert(
-                    module
-                        .filter(|_| plain)
-                        .map(|m| read_text(m, source)),
-                );
+                origins.insert(module.filter(|_| plain).map(|m| read_text(m, source)));
             }
             continue;
         }

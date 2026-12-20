@@ -10,7 +10,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
-const LOCAL_REPO: &str = "export class Repo {\n  save(): void {}\n  static staticSave(): void {}\n}\n";
+const LOCAL_REPO: &str =
+    "export class Repo {\n  save(): void {}\n  static staticSave(): void {}\n}\n";
 
 type Calls = BTreeSet<(String, String)>;
 
@@ -44,7 +45,12 @@ fn calls(files: &[(&str, &str)]) -> (Calls, Value) {
             )
         })
         .collect();
-    let label = |id: &Value| labels.get(id.as_str().unwrap_or("")).cloned().unwrap_or_default();
+    let label = |id: &Value| {
+        labels
+            .get(id.as_str().unwrap_or(""))
+            .cloned()
+            .unwrap_or_default()
+    };
     let out = r["edges"]
         .as_array()
         .unwrap()
@@ -78,7 +84,10 @@ fn source_qualified_static_call_needs_no_type_annotation() {
 #[test]
 fn source_qualified_static_call_resolves_in_plain_js() {
     let (c, _) = calls(&[
-        ("repo.js", "export class Repo {\n  static staticSave() {}\n}\n"),
+        (
+            "repo.js",
+            "export class Repo {\n  static staticSave() {}\n}\n",
+        ),
         (
             "app.js",
             "import { Repo } from \"./repo.js\";\nexport function run() { Repo.staticSave(); }\n",
@@ -91,7 +100,10 @@ fn source_qualified_static_call_resolves_in_plain_js() {
 fn source_qualified_static_call_of_an_unimported_class_emits_no_edge() {
     let (c, _) = calls(&[
         ("fileb.ts", LOCAL_REPO),
-        ("filea.ts", "export function run(): void { Repo.staticSave(); }\n"),
+        (
+            "filea.ts",
+            "export function run(): void { Repo.staticSave(); }\n",
+        ),
     ]);
     assert!(none_to(&c, "staticSave"), "{c:?}");
 }
@@ -115,7 +127,11 @@ fn a_local_binding_hides_the_imported_class() {
 
 #[test]
 fn a_module_value_hides_the_imported_class() {
-    for value in ["var Repo = pick();", "export var Repo = pick();", "function Repo() {}"] {
+    for value in [
+        "var Repo = pick();",
+        "export var Repo = pick();",
+        "function Repo() {}",
+    ] {
         let body = format!(
             "import {{ Repo }} from \"./fileb\";\n{value}\nexport function run() {{ Repo.staticSave(); }}\n"
         );
@@ -163,7 +179,8 @@ fn the_class_itself_is_not_a_shadow() {
     ] {
         let (c, _) = calls(&[("a.ts", source)]);
         assert!(
-            c.iter().any(|(s, t)| s.contains("run") && t == ".staticSave()"),
+            c.iter()
+                .any(|(s, t)| s.contains("run") && t == ".staticSave()"),
             "{source}: {c:?}"
         );
     }
@@ -178,7 +195,8 @@ const USE_CREATE: &str = "import { Svc } from \"./svc\";\nconst s = Svc.create()
 fn static_factory_with_return_annotation_resolves_cross_file() {
     let (c, _) = calls(&[("svc.ts", SVC_CREATE), ("use.ts", USE_CREATE)]);
     assert!(
-        c.iter().any(|(s, t)| s.contains("usesFactory") && t.contains("doThing")),
+        c.iter()
+            .any(|(s, t)| s.contains("usesFactory") && t.contains("doThing")),
         "{c:?}"
     );
 }
@@ -196,7 +214,8 @@ fn static_factory_inferred_from_body_resolves_cross_file() {
         ),
     ]);
     assert!(
-        c.iter().any(|(s, t)| s.contains("doSearch") && t.contains("searchHybrid")),
+        c.iter()
+            .any(|(s, t)| s.contains("doSearch") && t.contains("searchHybrid")),
         "{c:?}"
     );
 }
@@ -214,7 +233,8 @@ fn static_factory_with_ambiguous_return_emits_no_edge() {
         ),
     ]);
     assert!(
-        !c.iter().any(|(s, t)| s.contains("usesAmbiguous") && t.contains("doThing")),
+        !c.iter()
+            .any(|(s, t)| s.contains("usesAmbiguous") && t.contains("doThing")),
         "{c:?}"
     );
 }
@@ -226,7 +246,12 @@ fn static_factory_confidence_is_inferred() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|n| (n["id"].as_str().unwrap_or(""), n["label"].as_str().unwrap_or("")))
+        .map(|n| {
+            (
+                n["id"].as_str().unwrap_or(""),
+                n["label"].as_str().unwrap_or(""),
+            )
+        })
         .collect();
     let label = |v: &Value| labels.get(v.as_str().unwrap_or("")).copied().unwrap_or("");
     let hits: Vec<&Value> = r["edges"]
@@ -240,20 +265,27 @@ fn static_factory_confidence_is_inferred() {
         })
         .collect();
     assert!(!hits.is_empty());
-    assert!(hits.iter().all(|e| e["confidence"] == "INFERRED"), "{hits:?}");
+    assert!(
+        hits.iter().all(|e| e["confidence"] == "INFERRED"),
+        "{hits:?}"
+    );
 }
 
 #[test]
 fn static_factory_receiver_lowercase_object_is_not_a_factory() {
     let (c, _) = calls(&[
-        ("svc.ts", "export class Svc {\n  doThing(): number { return 1; }\n}\n"),
+        (
+            "svc.ts",
+            "export class Svc {\n  doThing(): number { return 1; }\n}\n",
+        ),
         (
             "use.ts",
             "import { Svc } from \"./svc\";\nconst factory = { make(): Svc { return new Svc(); } };\nconst s = factory.make();\nexport function usesLowercase(): number { return s.doThing(); }\n",
         ),
     ]);
     assert!(
-        !c.iter().any(|(s, t)| s.contains("usesLowercase") && t.contains("doThing")),
+        !c.iter()
+            .any(|(s, t)| s.contains("usesLowercase") && t.contains("doThing")),
         "{c:?}"
     );
 }

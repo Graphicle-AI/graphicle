@@ -116,7 +116,10 @@ fn flat_function_local_still_has_no_edge() {
 }
 
 fn relations(edges: &[Value]) -> Vec<&str> {
-    edges.iter().filter_map(|e| e["relation"].as_str()).collect()
+    edges
+        .iter()
+        .filter_map(|e| e["relation"].as_str())
+        .collect()
 }
 
 #[test]

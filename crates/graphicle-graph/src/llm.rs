@@ -425,6 +425,71 @@ pub fn stamp_semantic_origin(result: &mut Value) {
         }
     }
 }
+/// `_is_rationale_stub` (Graphify 0.9.130, #5884): a chunked semantic
+/// node of `file_type` `rationale` whose id still carries the model's
+/// counter fallback (`_rationale_<n>` at its end) rather than a label.
+pub fn is_rationale_stub(item: &Value) -> bool {
+    static STUB_ID: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"_rationale_\d+\n?$").expect("stub id"));
+    item["file_type"] == "rationale" && {
+        let id = &item["id"];
+        let id = if crate::build::truthy(id) {
+            crate::python_compat::string(id)
+        } else {
+            String::new()
+        };
+        STUB_ID.is_match(&id)
+    }
+}
+/// `_downgrade_non_ast_extracted_confidence` (Graphify 0.9.130, #6045): a
+/// model's `EXTRACTED` means the relationship it read is literal text, not
+/// that the node it names was parsed from code, while downstream readers
+/// take `EXTRACTED` as AST derived. An edge or hyperedge touching anything
+/// but an AST-origin node of this result (an id it does not define
+/// included) is `INFERRED`. Runs after [`stamp_semantic_origin`].
+pub fn downgrade_non_ast_extracted_confidence(result: &mut Value) {
+    let mut origins: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    for n in result["nodes"].as_array().into_iter().flatten() {
+        if let Some(id) = n.get("id").filter(|id| !id.is_null()) {
+            origins.insert(
+                crate::python_compat::string(id),
+                n.get("_origin").cloned().unwrap_or(Value::Null),
+            );
+        }
+    }
+    let ast = |id: &Value| {
+        !id.is_null()
+            && origins
+                .get(&crate::python_compat::string(id))
+                .is_some_and(|o| o == "ast")
+    };
+    for e in result
+        .get_mut("edges")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if e.is_object()
+            && e["confidence"] == "EXTRACTED"
+            && !(ast(&e["source"]) && ast(&e["target"]))
+        {
+            e["confidence"] = json!("INFERRED");
+        }
+    }
+    for h in result
+        .get_mut("hyperedges")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if h.is_object()
+            && h["confidence"] == "EXTRACTED"
+            && !h["nodes"].as_array().into_iter().flatten().all(|id| ast(id))
+        {
+            h["confidence"] = json!("INFERRED");
+        }
+    }
+}
 pub fn context_exceeded(text: &str) -> bool {
     let text = text.to_lowercase();
     [

@@ -2071,6 +2071,7 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
             continue;
         }
         let mut stamp_reverse_import = false;
+        let mut stamp_reverse_call = None;
         if let Some(existing) = graph.edges_between(&src, &tgt).first() {
             let old = &existing.attributes;
             let reverse = old.get("_src") == Some(&tgt) && old.get("_tgt") == Some(&src);
@@ -2083,13 +2084,57 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
                     && !attrs.get("type_only").is_some_and(truthy)
                     && !attrs.get("deferred").is_some_and(truthy);
                 if !stamp_reverse_import {
-                    continue;
+                    // A dropped mutual-call leg is the other direction of a
+                    // real call pair: the kept edge carries the dropped leg's
+                    // call sites, so callers, callees, chain and path still
+                    // see that direction (Graphify 0.9.130, #5966).
+                    if matches!(relation, "calls" | "indirect_call") {
+                        stamp_reverse_call = Some(json!({
+                            "source_file": attrs.get("source_file").cloned().unwrap_or(Value::Null),
+                            "source_location": attrs.get("source_location").cloned().unwrap_or(Value::Null),
+                        }));
+                    } else {
+                        continue;
+                    }
                 }
             }
         }
         if stamp_reverse_import {
             if let Some(old) = graph.edge_attributes_mut(&src, &tgt, None) {
                 old.put("reverse_import", json!(true));
+            }
+            continue;
+        }
+        if let Some(site) = stamp_reverse_call {
+            if let Some(old) = graph.edge_attributes_mut(&src, &tgt, None) {
+                match old.get("reverse_call").cloned() {
+                    Some(mut stamp) if stamp.is_object() => {
+                        // Several dropped call sites accumulate under
+                        // `also_seen` instead of keeping only the last one.
+                        let pair = |v: &Value| (v["source_file"].clone(), v["source_location"].clone());
+                        let key = pair(&site);
+                        let known = std::iter::once(pair(&stamp))
+                            .chain(
+                                stamp["also_seen"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter(|v| v.is_object())
+                                    .map(pair),
+                            )
+                            .any(|k| k == key);
+                        if !known {
+                            if !stamp["also_seen"].is_array() {
+                                stamp["also_seen"] = json!([]);
+                            }
+                            stamp["also_seen"].as_array_mut().unwrap().push(site);
+                            old.put("reverse_call", stamp);
+                        }
+                    }
+                    _ => {
+                        old.put("reverse_call", site);
+                    }
+                }
             }
             continue;
         }

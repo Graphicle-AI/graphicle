@@ -71,7 +71,10 @@ fn importers_ignores_a_symbol_named_like_the_file() {
 fn importers_bare_target_with_a_dotted_stem() {
     // `foo.test` is the stem of foo.test.ts, not a file name with an extension.
     let g = graph(
-        json!([node("ft", "foo.test.ts", "foo.test.ts"), node("x", "x.ts", "x.ts")]),
+        json!([
+            node("ft", "foo.test.ts", "foo.test.ts"),
+            node("x", "x.ts", "x.ts")
+        ]),
         json!([{"source": "x", "target": "ft", "relation": "imports_from", "source_file": "x.ts", "source_location": "L1"}]),
     );
     for target in ["foo.test", "foo.test.ts"] {
@@ -87,7 +90,12 @@ fn importers_exact_file_name_wins_over_a_longer_name_with_that_stem() {
     let n = |id: &str, sf: &str| node(id, sf, sf);
     let imp = |s: &str, t: &str, sf: &str| json!({"source": s, "target": t, "relation": "imports_from", "source_file": sf, "source_location": "L1"});
     let g = graph(
-        json!([n("c", "config.py"), n("cj", "config.py.json"), n("a", "a.py"), n("b", "b.ts")]),
+        json!([
+            n("c", "config.py"),
+            n("cj", "config.py.json"),
+            n("a", "a.py"),
+            n("b", "b.ts")
+        ]),
         json!([imp("a", "c", "a.py"), imp("b", "cj", "b.ts")]),
     );
     let r = terse::cmd_importers(&g, "config.py");
@@ -275,7 +283,12 @@ fn recursive_graph() -> TerseGraph {
     let call = |s: &str, t: &str, line: u32| json!({"_src": s, "_tgt": t, "source": s, "target": t, "relation": "calls", "source_file": "m.py", "source_location": format!("L{line}")});
     graph(
         json!([f("fact", 1), f("f", 5), f("g", 9), f("h", 13)]),
-        json!([call("fact", "fact", 2), call("f", "g", 6), call("g", "f", 10), call("h", "f", 14)]),
+        json!([
+            call("fact", "fact", 2),
+            call("f", "g", 6),
+            call("g", "f", 10),
+            call("h", "f", 14)
+        ]),
     )
 }
 
@@ -307,7 +320,10 @@ fn tests_ambiguous_fails_closed() {
     // alpha is defined twice (app.py:5 and other.py:3).
     let f = |id: &str, label: &str, sf: &str, loc: &str| json!({"id": id, "label": label, "source_file": sf, "source_location": loc, "file_type": "code", "_callable": true});
     let g = graph(
-        json!([f("app_alpha", "alpha()", "app.py", "L5"), f("other_alpha", "alpha()", "other.py", "L3")]),
+        json!([
+            f("app_alpha", "alpha()", "app.py", "L5"),
+            f("other_alpha", "alpha()", "other.py", "L3")
+        ]),
         json!([]),
     );
     let r = terse::cmd_tests(&g, "alpha");
@@ -362,7 +378,11 @@ fn terse_ignores_null_and_empty_src_tgt_markers() {
     assert!(r.out.contains("a.py:1  caller()"), "{}", r.out);
     let r = terse::cmd_callees(&g, "caller");
     assert_eq!(r.code, terse::EXIT_OK);
-    assert!(r.out.contains("b.py:2") || r.out.contains("callee()"), "{}", r.out);
+    assert!(
+        r.out.contains("b.py:2") || r.out.contains("callee()"),
+        "{}",
+        r.out
+    );
     assert_eq!(
         TerseGraph::edge_src(&json!({"_src": 0, "source": "fallback"})),
         "0"

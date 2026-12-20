@@ -2818,7 +2818,12 @@ impl KotlinReferenceIndex {
         same_file: &FxHashSet<String>,
     ) -> Vec<String> {
         let mut seen: FxHashSet<&str> = FxHashSet::default();
-        let mut level: Vec<&str> = self.owner_of.get(caller).map(String::as_str).into_iter().collect();
+        let mut level: Vec<&str> = self
+            .owner_of
+            .get(caller)
+            .map(String::as_str)
+            .into_iter()
+            .collect();
         while !level.is_empty() {
             seen.extend(level.iter().copied());
             let hits: Vec<String> = candidates
@@ -3320,7 +3325,9 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
                 let mut index = KotlinReferenceIndex::default();
                 let mut add = |relation: &str, source: &str, target: &str| match relation {
                     "method" => {
-                        index.owner_of.insert(target.to_string(), source.to_string());
+                        index
+                            .owner_of
+                            .insert(target.to_string(), source.to_string());
                     }
                     "inherits" | "implements" => index
                         .supertypes
@@ -3345,7 +3352,13 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
                 })
                 .cloned()
                 .collect();
-            cs = index.candidates(cs, caller, callee, |id| syms.is_some_and(|s| s.contains(id)), &same_file);
+            cs = index.candidates(
+                cs,
+                caller,
+                callee,
+                |id| syms.is_some_and(|s| s.contains(id)),
+                &same_file,
+            );
             if cs.is_empty() {
                 continue;
             }

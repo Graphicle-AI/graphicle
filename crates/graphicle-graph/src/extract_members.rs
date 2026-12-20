@@ -813,7 +813,9 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                     .get(path)
                     .is_some_and(|t| t.contains_key(receiver.as_str()));
                 if !typed {
-                    factory_types.entry((path, receiver.as_str())).or_insert(ret);
+                    factory_types
+                        .entry((path, receiver.as_str()))
+                        .or_insert(ret);
                 }
             }
         }
@@ -1032,8 +1034,7 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
         if property.is_none() && receiver.is_empty() {
             continue;
         }
-        if lang == "typescript" && property.is_none() && !legacy_receivers && !names_its_type(raw)
-        {
+        if lang == "typescript" && property.is_none() && !legacy_receivers && !names_its_type(raw) {
             continue;
         }
         let mut exact = upper(receiver) && property.is_none();
@@ -3812,14 +3813,17 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
     // `receiver_type` that the caller's file defines, imports by name, or
     // reaches through a module it imports (#2553); with `exact_label`, only
     // a class spelled exactly so.
-    let typed_receiver_class = |caller: &str, receiver_type: &str, exact_label: bool| {
+    let typed_receiver_class = |caller: &'a str, receiver_type: &str, exact_label: bool| {
         let typed = classes
             .get(pkey(receiver_type).as_str())
             .map(|c| {
                 c.iter()
                     .copied()
                     .filter(|id| {
-                        !exact_label || by_id.get(id).is_some_and(|n| s(n, "label") == receiver_type)
+                        !exact_label
+                            || by_id
+                                .get(id)
+                                .is_some_and(|n| s(n, "label") == receiver_type)
                     })
                     .collect::<Vec<_>>()
             })

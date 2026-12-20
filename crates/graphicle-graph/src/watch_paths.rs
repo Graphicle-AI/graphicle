@@ -327,6 +327,19 @@ impl StoredSourcePaths {
         ids.contains(&self.identity(&text(item, "source_file")))
     }
     pub fn rebase_preserved(&self, item: &mut Value) {
+        self.rebase_own(item);
+        // A `reverse_call` stamp carries its own call-site paths: they move
+        // with the edge (Graphify 0.9.130, #5966).
+        if let Some(stamp) = item.get_mut("reverse_call").filter(|s| s.is_object()) {
+            self.rebase_own(stamp);
+            if let Some(sites) = stamp.get_mut("also_seen").and_then(Value::as_array_mut) {
+                for site in sites.iter_mut().filter(|s| s.is_object()) {
+                    self.rebase_own(site);
+                }
+            }
+        }
+    }
+    fn rebase_own(&self, item: &mut Value) {
         let sf = text(item, "source_file");
         let id = self.identity(&sf);
         if id.is_empty() {

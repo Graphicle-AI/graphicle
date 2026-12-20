@@ -71,19 +71,9 @@ pub fn reconstruct_ddl(c: &Catalog) -> Result<String> {
             ));
         }
     }
-    for r in &c.views {
-        let r = row(r, 3)?;
-        let body = if nonempty(&r[2]) {
-            text(&r[2])?
-        } else {
-            "SELECT 1"
-        };
-        ddl.push(format!(
-            "CREATE VIEW {}.{} AS {body};",
-            quote_ident(text(&r[0])?),
-            quote_ident(text(&r[1])?)
-        ));
-    }
+    // Foreign keys right after the tables, before any view or routine body:
+    // a body the grammar cannot parse sends error recovery through every
+    // later statement (#1854; views too since Graphify 0.9.130, #6040).
     for r in &c.fks {
         let r = row(r, 7)?;
         let cols = |v: &Value| -> Result<String> {
@@ -103,6 +93,19 @@ pub fn reconstruct_ddl(c: &Catalog) -> Result<String> {
             quote_ident(text(&r[4])?),
             quote_ident(text(&r[5])?),
             cols(&r[6])?
+        ));
+    }
+    for r in &c.views {
+        let r = row(r, 3)?;
+        let body = if nonempty(&r[2]) {
+            text(&r[2])?
+        } else {
+            "SELECT 1"
+        };
+        ddl.push(format!(
+            "CREATE VIEW {}.{} AS {body};",
+            quote_ident(text(&r[0])?),
+            quote_ident(text(&r[1])?)
         ));
     }
     for r in &c.routines {

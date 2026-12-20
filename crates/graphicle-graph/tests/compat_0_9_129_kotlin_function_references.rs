@@ -32,17 +32,32 @@ fn links(files: &[(&str, &str)]) -> Vec<Link> {
     let nodes = r["nodes"].as_array().unwrap();
     let label: BTreeMap<&str, &str> = nodes
         .iter()
-        .map(|n| (n["id"].as_str().unwrap_or(""), n["label"].as_str().unwrap_or("")))
+        .map(|n| {
+            (
+                n["id"].as_str().unwrap_or(""),
+                n["label"].as_str().unwrap_or(""),
+            )
+        })
         .collect();
     let file: BTreeMap<&str, &str> = nodes
         .iter()
-        .map(|n| (n["id"].as_str().unwrap_or(""), n["source_file"].as_str().unwrap_or("")))
+        .map(|n| {
+            (
+                n["id"].as_str().unwrap_or(""),
+                n["source_file"].as_str().unwrap_or(""),
+            )
+        })
         .collect();
     let edges = r["edges"].as_array().unwrap();
     let owner: BTreeMap<&str, &str> = edges
         .iter()
         .filter(|e| e["relation"] == "method")
-        .map(|e| (e["target"].as_str().unwrap(), label[e["source"].as_str().unwrap()]))
+        .map(|e| {
+            (
+                e["target"].as_str().unwrap(),
+                label[e["source"].as_str().unwrap()],
+            )
+        })
         .collect();
     edges
         .iter()
@@ -80,7 +95,11 @@ fn a_reference_to_a_function_in_the_file() {
     ] {
         let source = format!("{IS_OK}{body}\n");
         let got = links(&[("A.kt", &source)]);
-        assert_eq!(triples(&got), vec![("go()", "indirect_call", "isOk()")], "{body}");
+        assert_eq!(
+            triples(&got),
+            vec![("go()", "indirect_call", "isOk()")],
+            "{body}"
+        );
         let edge = &got[0].3;
         assert_eq!(edge["confidence"], "INFERRED");
         assert_eq!(edge["confidence_score"], 0.85);
@@ -146,7 +165,8 @@ fn a_reference_to_an_inherited_method() {
         "interface Base {{\n  fun ping() {{}}\n}}\n{}",
         CHILD.replace("Base()", "Base")
     );
-    let member_first = format!("fun ping() {{}}\nclass D {{ fun ping() {{}} }}\n{OPEN_BASE}{CHILD}");
+    let member_first =
+        format!("fun ping() {{}}\nclass D {{ fun ping() {{}} }}\n{OPEN_BASE}{CHILD}");
     let cases: Vec<(Vec<(&str, &str)>, &str)> = vec![
         (vec![("A.kt", &a_then_b)], "Base"),
         // The base is declared below, in another file, or further up.
@@ -176,7 +196,8 @@ fn a_reference_to_an_inherited_method() {
 
 #[test]
 fn a_class_with_a_base_still_reaches_a_top_level_function() {
-    let a = format!("{IS_OK}open class Base\nclass C : Base() {{\n  fun go() {{ exec(::isOk) }}\n}}\n");
+    let a =
+        format!("{IS_OK}open class Base\nclass C : Base() {{\n  fun go() {{ exec(::isOk) }}\n}}\n");
     let got: Vec<Link> = links(&[("A.kt", &a), ("B.kt", IS_OK)])
         .into_iter()
         .filter(|l| l.1 == "indirect_call")

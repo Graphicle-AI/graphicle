@@ -346,6 +346,19 @@ fn resolve_chain(labels: &Labels, names: &[String], parents: &Parents) -> Option
             !chain.is_disjoint(&owners)
         });
     }
+    if candidates.len() > 1 {
+        // A class and its constructor (C# `Widget` and `.Widget()`) share a
+        // folded label in one file: a candidate directly owned by another
+        // candidate drops out, so `File.cs::Class` is the class while
+        // `File.cs::Class::Class` still narrows to the constructor (Graphify
+        // 0.9.130, #5883).
+        let all: HashSet<String> = candidates.iter().cloned().collect();
+        candidates.retain(|candidate| {
+            parents
+                .get(candidate)
+                .is_none_or(|owners| owners.iter().all(|owner| !all.contains(owner)))
+        });
+    }
     (candidates.len() == 1).then(|| candidates.remove(0))
 }
 pub fn resolve_markdown_mentions(
@@ -549,7 +562,27 @@ pub fn resolve_markdown_mentions_any<P: PerFile, E: Rec>(
         })
         .map(|node| (posix(&text(node, "source_file")), text(node, "id")))
         .collect();
-    let citable: HashSet<String> = code_file_nodes.keys().cloned().collect();
+    // An embedded image is cited the same deferred way, but its nodes come
+    // from the semantic or vision pass (content-derived ids, often several
+    // per image): every image-type node of the cited file is a target
+    // (Graphify 0.9.130, #5887).
+    let mut image_file_nodes: HashMap<String, Vec<String>> = HashMap::new();
+    for node in all_nodes.iter() {
+        if truthy(&node["id"])
+            && node["file_type"].as_str() == Some("image")
+            && truthy(&node["source_file"])
+        {
+            image_file_nodes
+                .entry(posix(&text(node, "source_file")))
+                .or_default()
+                .push(text(node, "id"));
+        }
+    }
+    let citable: HashSet<String> = code_file_nodes
+        .keys()
+        .chain(image_file_nodes.keys())
+        .cloned()
+        .collect();
     // A partial rebuild may mix an absolute document with a relative corpus.
     let corpus_relative = citable.iter().any(|file| !is_abs(file));
     let root = crate::extractors::markdown::active_scan_root();
@@ -589,15 +622,17 @@ pub fn resolve_markdown_mentions_any<P: PerFile, E: Rec>(
         if caller.is_empty() || !nodes_by_id.contains_key(&caller) || !truthy(at(*call, "path")) {
             continue;
         }
-        let Some(target) = match_file(call, !truthy(at(*call, "wikilink")))
-            .and_then(|file| code_file_nodes.get(&file).cloned())
-        else {
-            continue;
-        };
-        if target == caller || !existing.insert((caller.clone(), target.clone())) {
-            continue;
+        let mut targets = vec![];
+        if let Some(file) = match_file(call, !truthy(at(*call, "wikilink"))) {
+            targets.extend(code_file_nodes.get(&file).cloned());
+            targets.extend(image_file_nodes.get(&file).into_iter().flatten().cloned());
         }
-        added.push(reference(*call, &caller, &target, "EXTRACTED", 1.0));
+        for target in targets {
+            if target == caller || !existing.insert((caller.clone(), target.clone())) {
+                continue;
+            }
+            added.push(reference(*call, &caller, &target, "EXTRACTED", 1.0));
+        }
     }
     // Pass 1: explicit evidence resolves on its own (a cited path, a dotted
     // qualifier chain, or a trailing `()`). Pass 2 takes the bare,

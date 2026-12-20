@@ -396,7 +396,9 @@ pub struct SearchIndex {
     texts: Vec<NodeText>,
     traversal: Mutex<Option<std::sync::Arc<Graph>>>,
     /// `shortest_path` adjacency, directed and undirected, built on first use.
-    paths: Mutex<[Option<std::sync::Arc<PathAdjacency>>; 2]>,
+    /// Directed, undirected, and directed with the command line's
+    /// mutual-call hops (Graphify 0.9.130, #5966).
+    paths: Mutex<[Option<std::sync::Arc<PathAdjacency>>; 3]>,
     pub size: usize,
     idf: Mutex<BTreeMap<String, f64>>,
 }
@@ -444,7 +446,7 @@ impl SearchIndex {
             short,
             texts,
             traversal: Mutex::new(None),
-            paths: Mutex::new([None, None]),
+            paths: Mutex::new([None, None, None]),
             size: n,
             idf: Mutex::new(BTreeMap::new()),
         }
@@ -506,7 +508,7 @@ impl SearchIndex {
             short,
             texts,
             traversal: Mutex::new(None),
-            paths: Mutex::new([None, None]),
+            paths: Mutex::new([None, None, None]),
             size: g.nodes.len(),
             idf: Mutex::new(BTreeMap::new()),
         }
@@ -529,8 +531,17 @@ impl SearchIndex {
         undirected: bool,
         build: impl FnOnce() -> PathAdjacency,
     ) -> std::sync::Arc<PathAdjacency> {
+        self.path_adjacency_in(usize::from(undirected), build)
+    }
+    /// [`Self::path_adjacency`] in slot `slot` (0 directed, 1 undirected, 2
+    /// directed with mutual-call hops).
+    pub fn path_adjacency_in(
+        &self,
+        slot: usize,
+        build: impl FnOnce() -> PathAdjacency,
+    ) -> std::sync::Arc<PathAdjacency> {
         let mut slots = self.paths.lock().unwrap_or_else(|e| e.into_inner());
-        slots[usize::from(undirected)]
+        slots[slot]
             .get_or_insert_with(|| std::sync::Arc::new(build()))
             .clone()
     }
@@ -636,7 +647,7 @@ impl SearchIndex {
             short,
             texts: texts.into_iter().flatten().collect(),
             traversal: Mutex::new(None),
-            paths: Mutex::new([None, None]),
+            paths: Mutex::new([None, None, None]),
             size,
             idf: Mutex::new(BTreeMap::new()),
         })

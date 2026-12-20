@@ -266,6 +266,32 @@ pub fn no_member_match_message(g: &Graph, index: &SearchIndex, label: &str) -> O
     }
     Some(message)
 }
+/// `_split_own_constructors` (Graphify 0.9.130, #5971): `(tier without
+/// them, constructors)`, the constructors in `tier` whose own type is in it
+/// too. A Java or C# constructor carries its type's name, so `Impl` (or
+/// `Impl.java::Impl`) tied the class with its constructor and every lookup
+/// was refused; the name means the type, and its constructors move one tier
+/// down, reachable by `Impl.Impl` or their id. A query written as a call or
+/// member (`.Impl()`) is left as it was.
+fn split_own_constructors(g: &Graph, symbol: &str, tier: Vec<usize>) -> (Vec<usize>, Vec<usize>) {
+    if tier.len() < 2 || symbol.trim().starts_with('.') || symbol.contains('(') {
+        return (tier, vec![]);
+    }
+    let ctors: Vec<usize> = tier
+        .iter()
+        .copied()
+        .filter(|&i| {
+            field(g, i, "metadata")["kind"] == "constructor"
+                && membership_neighbors(g, i, false)
+                    .iter()
+                    .any(|owner| tier.contains(owner))
+        })
+        .collect();
+    if ctors.is_empty() {
+        return (tier, vec![]);
+    }
+    (tier.into_iter().filter(|i| !ctors.contains(i)).collect(), ctors)
+}
 pub fn tiers(g: &Graph, index: &SearchIndex, query: &str) -> [Vec<usize>; 4] {
     let term = tokens(query).join(" ");
     let nq = fold(query).to_lowercase().trim().to_string();
@@ -276,7 +302,8 @@ pub fn tiers(g: &Graph, index: &SearchIndex, query: &str) -> [Vec<usize>; 4] {
     {
         let scoped = scoped(g, index, path.trim(), sym.trim());
         if !scoped.is_empty() {
-            return [scoped, vec![], vec![], vec![]];
+            let (scoped, ctors) = split_own_constructors(g, sym.trim(), scoped);
+            return [scoped, vec![], ctors, vec![]];
         }
     }
     // A dotted Python symbol (`pkg.mod.func`, or the `pkg.mod:func` entry-point
@@ -363,6 +390,14 @@ pub fn tiers(g: &Graph, index: &SearchIndex, query: &str) -> [Vec<usize>; 4] {
             out[2] = demoted;
             out[1] = same_case;
         }
+    }
+    // `Impl` names the class, not also the constructor sharing its name
+    // (Graphify 0.9.130, #5971).
+    let (exact_tier, mut ctors) = split_own_constructors(g, query, std::mem::take(&mut out[1]));
+    out[1] = exact_tier;
+    if !ctors.is_empty() {
+        ctors.append(&mut out[2]);
+        out[2] = ctors;
     }
     if !out[0].is_empty() {
         let base = fold(
@@ -824,7 +859,12 @@ impl PathAnswer {
 /// The sorted, materialized adjacency `shortest_path` searches (#2074): in
 /// stored edge direction (`_src`/`_tgt`, #2309) plus the implied reverse hop of
 /// each `contains` edge (#3878), or undirected.
-fn path_adjacency(g: &Graph, undirected: bool) -> PathAdjacency {
+///
+/// With `reverse_calls` (the command line's `path`, Graphify 0.9.130,
+/// #5966), a call edge stamped `reverse_call` (a mutual call whose other
+/// direction the undirected build dropped) also gets its implied reverse
+/// hop.
+fn path_adjacency(g: &Graph, undirected: bool, reverse_calls: bool) -> PathAdjacency {
     let key = path_sort_keys(g);
     // Neighbour lists in NetworkX insertion order: the search below visits
     // them as stored, which decides between equally short routes.
@@ -859,7 +899,12 @@ fn path_adjacency(g: &Graph, undirected: bool) -> PathAdjacency {
             // A `contains` edge only runs file -> symbol, so a route reaching
             // a symbol could never continue to its file (#3878). The implied
             // reverse hop is for traversal only; segments print the real edge.
-            if e.attributes.get("relation").and_then(Value::as_str) == Some("contains") {
+            if e.attributes.get("relation").and_then(Value::as_str) == Some("contains")
+                || (reverse_calls
+                    && e.attributes
+                        .get("reverse_call")
+                        .is_some_and(crate::build::truthy))
+            {
                 implied.push((b, a));
             }
         }
@@ -965,7 +1010,9 @@ fn shortest_path_with(
         }
     }
     let undirected = args["undirected"].as_bool().unwrap_or(false);
-    let adjacency = index.path_adjacency(undirected, || path_adjacency(g, undirected));
+    let slot = if undirected { 1 } else if cli { 2 } else { 0 };
+    let adjacency =
+        index.path_adjacency_in(slot, || path_adjacency(g, undirected, cli && !undirected));
     let (adj, reverse) = &*adjacency;
     let mut parents = BTreeMap::from([(src, src)]);
     let mut successors = BTreeMap::from([(tgt, tgt)]);
@@ -1056,7 +1103,7 @@ fn shortest_path_with(
     let mut segments = vec![hop_label(src)];
     let mut hop_datas: Vec<Vec<&crate::record::Attributes>> = Vec::new();
     for pair in path.windows(2) {
-        let (v, (forward, data)) = (pair[1], hop_edges(g, pair[0], pair[1]));
+        let (v, (forward, data)) = (pair[1], hop_edges_as(g, pair[0], pair[1], cli));
         hop_datas.push(data.iter().map(|e| &e.attributes).collect());
         let terms = |k| {
             data.iter()
@@ -1195,10 +1242,26 @@ fn path_confidence_key(hop_datas: &[Vec<&crate::record::Attributes>]) -> Option<
 /// `_src`-marked direction (#2309) as the path renderer reads it, else the
 /// reverse edges (`_path_hop_datas`).
 fn hop_edges(g: &Graph, u: usize, v: usize) -> (bool, Vec<&crate::graph::Edge>) {
+    hop_edges_as(g, u, v, false)
+}
+/// [`hop_edges`]; with `reverse_calls` (the command line's `path`), an edge
+/// stamped `reverse_call` renders forward: the dropped mutual-call leg runs
+/// along the traversed hop (Graphify 0.9.130, #5966).
+fn hop_edges_as(
+    g: &Graph,
+    u: usize,
+    v: usize,
+    reverse_calls: bool,
+) -> (bool, Vec<&crate::graph::Edge>) {
     let (mut fwd, mut bwd) = (vec![], vec![]);
     for (a, b) in [(u, v), (v, u)] {
         for e in g.edges_between(&g.nodes[a].id, &g.nodes[b].id) {
-            if e.attributes.get("_src").unwrap_or(&g.nodes[a].id) == &g.nodes[u].id {
+            if e.attributes.get("_src").unwrap_or(&g.nodes[a].id) == &g.nodes[u].id
+                || (reverse_calls
+                    && e.attributes
+                        .get("reverse_call")
+                        .is_some_and(crate::build::truthy))
+            {
                 fwd.push(e);
             } else {
                 bwd.push(e);

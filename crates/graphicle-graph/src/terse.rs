@@ -155,6 +155,10 @@ pub struct TerseGraph {
     lines: RefCell<Option<(String, Vec<String>)>>,
 }
 
+fn truthy(v: &Value) -> bool {
+    crate::build::truthy(v)
+}
+
 fn text(v: &Value) -> String {
     if crate::build::truthy(v) {
         crate::python_compat::string(v)
@@ -261,6 +265,29 @@ impl TerseGraph {
             Some(v) if !v.is_null() && v.as_str() != Some("") => crate::python_compat::string(v),
             _ => crate::python_compat::string(e.get(key).unwrap_or(&Value::Null)),
         }
+    }
+
+    /// The call sites of a dropped mutual-call leg: its `reverse_call`
+    /// stamp's sites that name a file, else (an older stamp) the definition
+    /// of `fallback`, never the kept edge's site (Graphify 0.9.130, #5966).
+    fn reverse_call_sites(&self, e: &Value, fallback: &str) -> Vec<Site> {
+        let stamp = &e["reverse_call"];
+        let sites: Vec<Site> = if stamp.is_object() {
+            edge_sites(stamp)
+                .into_iter()
+                .filter(|(f, _)| !f.is_empty())
+                .collect()
+        } else {
+            vec![]
+        };
+        if !sites.is_empty() {
+            return sites;
+        }
+        let node = self.node(fallback).unwrap_or(&Value::Null);
+        vec![(
+            field(node, "source_file"),
+            loc_to_int(&node["source_location"]),
+        )]
     }
 
     fn relation_in(e: &Value, relations: &[&str]) -> bool {
@@ -557,12 +584,22 @@ fn caller_rows(graph: &TerseGraph, target: &str) -> Vec<CallerRow> {
     let mut rows: Vec<CallerRow> = vec![];
     let mut seen = HashSet::new();
     for e in &graph.links {
-        if !TerseGraph::relation_in(e, &CALL_RELATIONS) || TerseGraph::edge_tgt(e) != target {
+        if !TerseGraph::relation_in(e, &CALL_RELATIONS) {
             continue;
         }
-        let caller_id = TerseGraph::edge_src(e);
+        let (caller_id, sites) = if TerseGraph::edge_tgt(e) == target {
+            (TerseGraph::edge_src(e), edge_sites(e))
+        } else if truthy(&e["reverse_call"]) && TerseGraph::edge_src(e) == target {
+            // The target is called through the reverse-direction leg the
+            // undirected build dropped (Graphify 0.9.130, #5966).
+            let caller_id = TerseGraph::edge_tgt(e);
+            let sites = graph.reverse_call_sites(e, &caller_id);
+            (caller_id, sites)
+        } else {
+            continue;
+        };
         let caller = graph.label_of(&caller_id);
-        for (f, ln) in edge_sites(e) {
+        for (f, ln) in sites {
             let key = (f, ln, caller.clone(), caller_id.clone());
             if seen.insert(key.clone()) {
                 rows.push(key);
@@ -898,11 +935,23 @@ pub fn cmd_callees(graph: &TerseGraph, name: &str) -> Answer {
     let mut rows = vec![];
     let mut seen = HashSet::new();
     for e in &graph.links {
-        if !TerseGraph::relation_in(e, &CALL_RELATIONS) || TerseGraph::edge_src(e) != source {
+        if !TerseGraph::relation_in(e, &CALL_RELATIONS) {
             continue;
         }
-        let callee = graph.label_of(&TerseGraph::edge_tgt(e));
-        for (f, ln) in edge_sites(e) {
+        let (callee_id, sites) = if TerseGraph::edge_src(e) == source {
+            (TerseGraph::edge_tgt(e), edge_sites(e))
+        } else if truthy(&e["reverse_call"]) && TerseGraph::edge_tgt(e) == source {
+            // The source's own call into the kept edge's source was the
+            // reverse-direction leg the undirected build dropped (Graphify
+            // 0.9.130, #5966).
+            let callee_id = TerseGraph::edge_src(e);
+            let sites = graph.reverse_call_sites(e, &callee_id);
+            (callee_id, sites)
+        } else {
+            continue;
+        };
+        let callee = graph.label_of(&callee_id);
+        for (f, ln) in sites {
             let key = (f, ln, callee.clone());
             if seen.insert(key.clone()) {
                 rows.push(key);
@@ -942,6 +991,13 @@ pub fn cmd_chain(graph: &TerseGraph, from: &str, to: &str) -> Answer {
             adj.entry(TerseGraph::edge_src(e))
                 .or_default()
                 .push((TerseGraph::edge_tgt(e), i));
+            if truthy(&e["reverse_call"]) {
+                // A mutual call keeps one stored edge; the dropped leg runs
+                // the other way (Graphify 0.9.130, #5966).
+                adj.entry(TerseGraph::edge_tgt(e))
+                    .or_default()
+                    .push((TerseGraph::edge_src(e), i));
+            }
         }
     }
     for list in adj.values_mut() {
@@ -986,23 +1042,36 @@ pub fn cmd_chain(graph: &TerseGraph, from: &str, to: &str) -> Answer {
         a.out(format!("no call path from '{from}' to '{to}'"));
         return a.done(EXIT_OK);
     };
-    let mut path = vec![];
-    let mut cur = found;
+    // The traversed hops, keeping direction: a hop across a mutual-call
+    // stamp runs opposite to the stored edge (Graphify 0.9.130, #5966).
+    let mut hops: Vec<(String, String, usize)> = vec![];
+    let mut cur = found.clone();
     if let Some((from_node, edge)) = closing {
-        path.push(edge);
+        hops.push((from_node.clone(), found, edge));
         cur = from_node;
     }
     while let Some((parent, edge)) = prev.get(&cur) {
-        path.push(*edge);
+        hops.push((parent.clone(), cur.clone(), *edge));
         cur = parent.clone();
     }
-    path.reverse();
-    for i in path {
+    hops.reverse();
+    for (from_id, to_id, i) in hops {
         let e = &graph.links[i];
-        let src = graph.label_of(&TerseGraph::edge_src(e));
-        let tgt = graph.label_of(&TerseGraph::edge_tgt(e));
-        let f = field(e, "source_file");
-        let ln = loc_to_int(&e["source_location"]);
+        let src = graph.label_of(&from_id);
+        let tgt = graph.label_of(&to_id);
+        let mut f = field(e, "source_file");
+        let mut ln = loc_to_int(&e["source_location"]);
+        let stamp = &e["reverse_call"];
+        if truthy(stamp)
+            && from_id == TerseGraph::edge_tgt(e)
+            && to_id == TerseGraph::edge_src(e)
+            && let Some(stamp_file) = stamp["source_file"].as_str()
+        {
+            // A reverse hop shows the dropped leg's call site, not the kept
+            // edge's (which describes the opposite call).
+            f = stamp_file.to_string();
+            ln = loc_to_int(&stamp["source_location"]);
+        }
         let loc = match ln {
             Some(l) if l > 0 => format!("{f}:{l}"),
             _ if f.is_empty() => "?".to_string(),

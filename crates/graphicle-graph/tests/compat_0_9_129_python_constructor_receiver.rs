@@ -19,7 +19,11 @@ fn calls(caller_body: &str) -> Vec<(String, String, String)> {
     fs::write(pkg.join("__init__.py"), "").unwrap();
     fs::write(pkg.join("mod.py"), MOD).unwrap();
     fs::write(root.join("caller.py"), caller_body).unwrap();
-    let files = vec![root.join("caller.py"), pkg.join("__init__.py"), pkg.join("mod.py")];
+    let files = vec![
+        root.join("caller.py"),
+        pkg.join("__init__.py"),
+        pkg.join("mod.py"),
+    ];
     let r = extract(
         &files,
         &ExtractOptions {
@@ -34,7 +38,12 @@ fn calls(caller_body: &str) -> Vec<(String, String, String)> {
         .as_array()
         .unwrap()
         .iter()
-        .map(|n| (n["id"].as_str().unwrap_or(""), n["label"].as_str().unwrap_or("")))
+        .map(|n| {
+            (
+                n["id"].as_str().unwrap_or(""),
+                n["label"].as_str().unwrap_or(""),
+            )
+        })
         .collect();
     let mut out: Vec<(String, String, String)> = r["edges"]
         .as_array()
@@ -116,15 +125,21 @@ fn a_shadowed_constructor_name_is_not_the_imported_class() {
 
 #[test]
 fn a_constructor_name_rebound_by_the_module() {
-    for rebind in ["Cls = pick()\n", "if FLAG:\n    Cls = pick()\n", "for Cls in xs:\n    pass\n"] {
-        let body = format!("from pkg.mod import Cls\n{rebind}\n\ndef run():\n    return Cls().m()\n");
+    for rebind in [
+        "Cls = pick()\n",
+        "if FLAG:\n    Cls = pick()\n",
+        "for Cls in xs:\n    pass\n",
+    ] {
+        let body =
+            format!("from pkg.mod import Cls\n{rebind}\n\ndef run():\n    return Cls().m()\n");
         assert_eq!(calls(&body), vec![], "{rebind}");
     }
 }
 
 #[test]
 fn a_module_comprehension_target_does_not_rebind_the_class() {
-    let body = "from pkg.mod import Cls\nys = [Cls for Cls in xs]\n\n\ndef run():\n    return Cls().m()\n";
+    let body =
+        "from pkg.mod import Cls\nys = [Cls for Cls in xs]\n\n\ndef run():\n    return Cls().m()\n";
     assert_eq!(calls(body), one(".m()"));
 }
 
@@ -138,7 +153,9 @@ fn a_function_local_import_of_another_class() {
     ] {
         for nested in [false, true] {
             let func = if nested {
-                format!("def outer():\n    {local}\n    def run():\n        return Cls().m()\n    return run\n")
+                format!(
+                    "def outer():\n    {local}\n    def run():\n        return Cls().m()\n    return run\n"
+                )
             } else {
                 format!("def run():\n    {local}\n    return Cls().m()\n")
             };
@@ -156,14 +173,17 @@ fn a_function_local_import_hides_a_same_file_class() {
 
 #[test]
 fn a_function_local_import_of_a_module_hides_the_module_import() {
-    let body = "from pkg import mod\n\n\ndef run():\n    import ext as mod\n    return mod.Cls().m()\n";
+    let body =
+        "from pkg import mod\n\n\ndef run():\n    import ext as mod\n    return mod.Cls().m()\n";
     assert_eq!(calls(body), vec![]);
 }
 
 #[test]
 fn a_function_local_import_of_the_class_itself() {
     for module_import in ["", "from pkg.mod import Cls\n\n\n"] {
-        let body = format!("{module_import}def run():\n    from pkg.mod import Cls\n    return Cls().m()\n");
+        let body = format!(
+            "{module_import}def run():\n    from pkg.mod import Cls\n    return Cls().m()\n"
+        );
         assert_eq!(calls(&body), one(".m()"), "{module_import:?}");
     }
 }
@@ -171,7 +191,9 @@ fn a_function_local_import_of_the_class_itself() {
 #[test]
 fn a_constructor_name_captured_from_the_outer_function() {
     for outer in ["def outer(Cls):\n", "def outer():\n    Cls = pick()\n"] {
-        let body = format!("from pkg.mod import Cls\n\n\n{outer}    def run():\n        return Cls().m()\n    return run\n");
+        let body = format!(
+            "from pkg.mod import Cls\n\n\n{outer}    def run():\n        return Cls().m()\n    return run\n"
+        );
         assert_eq!(calls(&body), vec![], "{outer}");
     }
 }

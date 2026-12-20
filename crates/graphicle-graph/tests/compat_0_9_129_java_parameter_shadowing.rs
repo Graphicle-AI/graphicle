@@ -36,7 +36,12 @@ fn targets(members: &str, caller: &str) -> BTreeSet<String> {
         .as_array()
         .unwrap()
         .iter()
-        .map(|n| (n["id"].as_str().unwrap_or(""), n["label"].as_str().unwrap_or("")))
+        .map(|n| {
+            (
+                n["id"].as_str().unwrap_or(""),
+                n["label"].as_str().unwrap_or(""),
+            )
+        })
         .collect();
     assert!(label.values().any(|l| *l == caller), "{caller}: {label:?}");
     r["edges"]

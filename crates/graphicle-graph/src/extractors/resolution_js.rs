@@ -555,7 +555,7 @@ fn with_source_twins(dir: &Path, mut candidates: Vec<PathBuf>, root_entry: bool)
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        if parts.len() < 2 || !BUILD_OUTPUT_DIRS.contains(&parts[0].as_str()) {
+        if parts.len() < 2 || !is_build_output_dir(&parts[0]) {
             continue;
         }
         let mut name = parts[parts.len() - 1].as_str();
@@ -565,8 +565,15 @@ fn with_source_twins(dir: &Path, mut candidates: Vec<PathBuf>, root_entry: bool)
                 break;
             }
         }
+        let mut inner = &parts[1..parts.len() - 1];
+        // tsc without `rootDir` keeps the `src/` level (`dist/src/sub.js`):
+        // dropping only the build folder gave `src/src/sub` (Graphify
+        // 0.9.130, #5957).
+        if inner.first().is_some_and(|p| p == "src") {
+            inner = &inner[1..];
+        }
         let mut twin = dir.join("src");
-        for part in &parts[1..parts.len() - 1] {
+        for part in inner {
             twin.push(part);
         }
         twin.push(name);
@@ -676,13 +683,22 @@ pub fn resolve_workspace_import(raw: &str, start: &Path) -> Option<PathBuf> {
     None
 }
 const BUILD_OUTPUT_DIRS: &[&str] = &["build", "dist", "dist-protected", "out", "target"];
+/// `_is_build_output_dir` (Graphify 0.9.130, #5957): a build-output folder
+/// name, a dot-prefixed one included (`.build/`, `.dist/`, `.out/`), so a
+/// file built next to the source does not count as source and beat `src/`.
+fn is_build_output_dir(name: &str) -> bool {
+    BUILD_OUTPUT_DIRS.contains(&name)
+        || name
+            .strip_prefix('.')
+            .is_some_and(|rest| BUILD_OUTPUT_DIRS.contains(&rest))
+}
 fn build_output_path(path: &Path, package_dir: &Path) -> bool {
     let path = crate::extractors::resolution::resolved(path);
     let dir = crate::extractors::resolution::resolved(package_dir);
     path.strip_prefix(&dir).is_ok_and(|rel| {
         rel.components()
             .next()
-            .is_some_and(|c| BUILD_OUTPUT_DIRS.contains(&c.as_os_str().to_string_lossy().as_ref()))
+            .is_some_and(|c| is_build_output_dir(&c.as_os_str().to_string_lossy()))
     })
 }
 pub fn find_js_project_anchor(start: &Path) -> PathBuf {

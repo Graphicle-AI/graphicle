@@ -358,23 +358,73 @@ pub fn prune_sources(graph: &Path, stale: &[String]) -> Result<usize> {
         })
         .cloned()
         .collect::<Vec<_>>();
-    let hs = ar(&data["hyperedges"])
-        .iter()
-        .filter(|e| {
-            e.is_object()
-                && !e["source_file"]
-                    .as_str()
-                    .is_some_and(|s| stale.iter().any(|p| p == s))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    if n == 0 && es.len() == ar(&data[key]).len() && hs.len() == ar(&data["hyperedges"]).len() {
+    let is_stale = |v: &Value| v.as_str().is_some_and(|s| stale.iter().any(|p| p == s));
+    // Drop stale-owned hyperedges and removed-node members, as a merge does:
+    // members whose nodes are gone are dropped, and the hyperedge itself only
+    // when no valid member remains; an unhashable (array or object) member
+    // is dropped too, and the legacy member keys are filtered alongside
+    // `nodes`. Returns the kept list and whether anything changed (Graphify
+    // 0.9.130, #5961).
+    let prune_hyperedges = |hyperedges: &Value| -> (Vec<Value>, bool) {
+        let Some(list) = hyperedges.as_array() else {
+            return (vec![], false);
+        };
+        let mut kept = vec![];
+        let mut changed = false;
+        for h in list {
+            if !h.is_object() || is_stale(&h["source_file"]) {
+                changed = true;
+                continue;
+            }
+            let member_keys: Vec<&str> = ["nodes", "members", "node_ids"]
+                .into_iter()
+                .filter(|k| h[*k].is_array())
+                .collect();
+            let mut h = h.clone();
+            if let Some(primary) = member_keys.first().copied() {
+                let mut filtered = serde_json::Map::new();
+                for key in &member_keys {
+                    let valid: Vec<Value> = ar(&h[*key])
+                        .iter()
+                        .filter(|m| !m.is_array() && !m.is_object() && !removed.contains(m))
+                        .cloned()
+                        .collect();
+                    filtered.insert((*key).to_string(), Value::Array(valid));
+                }
+                if !ar(&h[primary]).is_empty() && ar(&filtered[primary]).is_empty() {
+                    changed = true;
+                    continue;
+                }
+                if member_keys.iter().any(|k| filtered[*k] != h[*k]) {
+                    for (k, v) in filtered {
+                        h[k] = v;
+                    }
+                    changed = true;
+                }
+            }
+            kept.push(h);
+        }
+        (kept, changed)
+    };
+    let (hs, hyper_changed) = prune_hyperedges(data.get("hyperedges").unwrap_or(&json!([])));
+    // The hyperedges are written twice, top level and under
+    // `graph.hyperedges`, and a load reads the nested slot: both are pruned.
+    let nested = data["graph"].is_object() && data["graph"].get("hyperedges").is_some();
+    let (nested_hs, nested_changed) = if nested {
+        prune_hyperedges(&data["graph"]["hyperedges"])
+    } else {
+        (vec![], false)
+    };
+    if n == 0 && es.len() == ar(&data[key]).len() && !hyper_changed && !nested_changed {
         return Ok(0);
     }
     data["nodes"] = json!(ns);
     data[key] = json!(es);
     if data.get("hyperedges").is_some() {
         data["hyperedges"] = json!(hs);
+    }
+    if nested {
+        data["graph"]["hyperedges"] = json!(nested_hs);
     }
     crate::export::backup_if_protected(
         graph.parent().unwrap_or(Path::new(".")),

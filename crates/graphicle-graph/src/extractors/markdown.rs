@@ -41,6 +41,17 @@ static REF: LazyLock<FancyRegex> = LazyLock::new(|| {
 /// `[label][]`. The label resolves to a separate definition, so the use, not
 /// the definition, carries the citation evidence for its section (#4804).
 static REF_LINK: LazyLock<FancyRegex> = LazyLock::new(|| fancy(r"(?<!\!)\[([^\]]*)\]\[([^\]]*)\]"));
+/// `_MD_IMAGE_RE` (Graphify 0.9.130, #5887): an inline image embed
+/// `![alt](target)`, the inline-link destination grammar with the leading
+/// `!` required.
+static IMAGE: LazyLock<FancyRegex> = LazyLock::new(|| {
+    fancy(concat!(
+        r"!\[[^\]]*\]\(\s*(?:",
+        r#"<([^<>\n]+)>\s*(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\))?\s*"#,
+        r"|<?([^)\s>]+)>?(?:\s+[^)]*)?",
+        r")\)",
+    ))
+});
 /// `_MD_FILE_SPAN_RE`: a code span naming a file path (`graphify/build.py`).
 static FILE_SPAN: LazyLock<Regex> =
     LazyLock::new(|| regex_compat::compile(r"^([A-Za-z0-9_./\-]+\.([A-Za-z0-9]+))$"));
@@ -436,7 +447,17 @@ pub fn resolve_markdown_link(
     source_dir: &Path,
     wikilink: bool,
 ) -> crate::Result<Option<PathBuf>> {
-    resolve_link(raw, source_dir, wikilink, false)
+    resolve_link(raw, source_dir, wikilink, LinkExts::Documents)
+}
+/// The `exts` of `_resolve_markdown_link`: the extensions a link may name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkExts {
+    /// Documents only (the default).
+    Documents,
+    /// `_MD_CITEABLE_EXTS`: documents and source files.
+    Citeable,
+    /// `IMAGE_EXTENSIONS`, for an embedded image (Graphify 0.9.130, #5887).
+    Images,
 }
 /// `_MD_CITEABLE_EXTS`: a link may also name a source file, which becomes a
 /// file citation rather than a document edge (Graphify 0.9.105, #4804).
@@ -447,12 +468,12 @@ fn is_citeable(suffix: &str) -> bool {
 fn is_code_suffix(suffix: &str) -> bool {
     markdown_data::CODE_EXTENSIONS.contains(&suffix) && !LINKABLE.contains(&suffix)
 }
-/// `_resolve_markdown_link` with `exts`: `citeable` accepts source files too.
+/// `_resolve_markdown_link` with `exts`.
 fn resolve_link(
     raw: &str,
     source_dir: &Path,
     wikilink: bool,
-    citeable: bool,
+    exts: LinkExts,
 ) -> crate::Result<Option<PathBuf>> {
     let raw = strip(raw)
         .split('#')
@@ -478,10 +499,10 @@ fn resolve_link(
         target.push_str(".md");
         suffix = ".md".into();
     }
-    let linkable = if citeable {
-        is_citeable(&suffix)
-    } else {
-        LINKABLE.contains(&suffix.as_str())
+    let linkable = match exts {
+        LinkExts::Citeable => is_citeable(&suffix),
+        LinkExts::Documents => LINKABLE.contains(&suffix.as_str()),
+        LinkExts::Images => crate::analyze_data::IMAGE_EXTENSIONS.contains(&suffix.as_str()),
     };
     if !linkable {
         if !wikilink {
@@ -634,18 +655,12 @@ impl Extraction {
         owner: &str,
         wiki: bool,
     ) -> crate::Result<()> {
-        if let Some(resolved) = resolve_link(raw, dir, wiki, true)? {
+        if let Some(resolved) = resolve_link(raw, dir, wiki, LinkExts::Citeable)? {
             let file = fsutil::path_string(&resolved);
             let parts = path_syntax::posix_parts(&file);
             let suffix = path_syntax::suffix(path_syntax::posix_name(&parts)).to_lowercase();
             if is_code_suffix(&suffix) {
-                let cited = relpath(&resolved, dir).replace('\\', "/");
-                if !self.citations.insert((owner.into(), cited.clone())) {
-                    return Ok(());
-                }
-                self.calls.push(json!({"caller_nid":file_id,"evidence_owner":owner,"callee":"",
-                    "is_member_call":false,"language":"markdown","context":cited,"source_file":self.path,
-                    "source_location":format!("L{line}"),"path":cited,"file_link":true,"wikilink":wiki}));
+                self.record_file_citation(file_id, dir, &resolved, line, owner, wiki);
                 return Ok(());
             }
             let target = make_id([file.as_str()]);
@@ -655,6 +670,26 @@ impl Extraction {
             }
         }
         Ok(())
+    }
+    /// `_record_file_citation`: a file citation of `owner`, the section
+    /// holding it, which the resolver turns into an edge when the file was
+    /// scanned (Graphify 0.9.105, #4804).
+    fn record_file_citation(
+        &mut self,
+        file_id: &str,
+        dir: &Path,
+        resolved: &Path,
+        line: usize,
+        owner: &str,
+        wiki: bool,
+    ) {
+        let cited = relpath(resolved, dir).replace('\\', "/");
+        if !self.citations.insert((owner.into(), cited.clone())) {
+            return;
+        }
+        self.calls.push(json!({"caller_nid":file_id,"evidence_owner":owner,"callee":"",
+            "is_member_call":false,"language":"markdown","context":cited,"source_file":self.path,
+            "source_location":format!("L{line}"),"path":cited,"file_link":true,"wikilink":wiki}));
     }
     /// The inline, reference-style and wiki links of `text`, owned by `owner`.
     /// A same-page `[[#Heading]]` anchor is kept for after the walk, on
@@ -701,6 +736,16 @@ impl Extraction {
                 continue;
             }
             self.add_link(file_id, dir, page, line, owner, true)?;
+        }
+        // An embedded image is a file citation too, resolved against the
+        // image-type nodes extracted from that file (Graphify 0.9.130,
+        // #5887).
+        for c in IMAGE.captures_iter(if text.contains("![") { text } else { "" }) {
+            let c = c.map_err(|e| format!("Markdown image pattern: {e}"))?;
+            let target = c.get(1).or_else(|| c.get(2)).map_or("", |m| m.as_str());
+            if let Some(resolved) = resolve_link(target, dir, false, LinkExts::Images)? {
+                self.record_file_citation(file_id, dir, &resolved, line, owner, false);
+            }
         }
         Ok(())
     }
@@ -777,7 +822,7 @@ impl Extraction {
 /// an asset.
 fn is_code_file_link(raw: &str, dir: &Path) -> crate::Result<bool> {
     Ok(
-        resolve_link(raw, dir, false, true)?.is_some_and(|resolved| {
+        resolve_link(raw, dir, false, LinkExts::Citeable)?.is_some_and(|resolved| {
             let file = fsutil::path_string(&resolved);
             let parts = path_syntax::posix_parts(&file);
             is_code_suffix(&path_syntax::suffix(path_syntax::posix_name(&parts)).to_lowercase())

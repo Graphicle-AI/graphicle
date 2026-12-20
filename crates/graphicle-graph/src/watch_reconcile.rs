@@ -442,6 +442,9 @@ pub struct Plan {
     /// `(source, target, relation)` of evicted stored edges whose
     /// `reverse_import` stamp moves onto the fresh edge (#4839).
     carried_reverse: BTreeSet<(String, String, String)>,
+    /// The same for a `reverse_call` stamp, which moves whole: it carries
+    /// the dropped leg's call site (Graphify 0.9.130, #5966).
+    carried_reverse_call: BTreeMap<(String, String, String), Value>,
     /// Ids of stored semantic nodes with independent evidence that a fresh
     /// AST node may not take over (#4896).
     protected: HashSet<String>,
@@ -697,10 +700,15 @@ pub fn plan(
     // that file would: the stamp is cleared then (re-extracting the file
     // stamps it again), and moved onto the fresh edge when only this edge's
     // own file was re-extracted.
+    // `reverse_call` is the same for a dropped mutual-call leg (Graphify
+    // 0.9.130, #5966).
     let mut edges = edges;
     let mut carried_reverse = BTreeSet::new();
+    let mut carried_reverse_call = BTreeMap::new();
     let stored_edges: &[Value] = existing[edge_bucket].as_array().map_or(&[], Vec::as_slice);
-    let stamped = |e: &Value| e.get("reverse_import").is_some_and(build::truthy);
+    let import_stamped = |e: &Value| e.get("reverse_import").is_some_and(build::truthy);
+    let call_stamped = |e: &Value| e.get("reverse_call").is_some_and(build::truthy);
+    let stamped = |e: &Value| import_stamped(e) || call_stamped(e);
     if stored_edges.iter().any(stamped) {
         let node_files: HashMap<String, Value> = existing_nodes
             .iter()
@@ -729,11 +737,18 @@ pub fn plan(
                 && let Some(object) = e.as_object_mut()
             {
                 object.shift_remove("reverse_import");
+                object.shift_remove("reverse_call");
             }
         }
         for e in stored_edges {
             if stamped(e) && !edge_kept(e) && !reverse_leg_evicted(e) {
-                carried_reverse.insert((text(e, "source"), text(e, "target"), text(e, "relation")));
+                let key = (text(e, "source"), text(e, "target"), text(e, "relation"));
+                if call_stamped(e) {
+                    carried_reverse_call.insert(key.clone(), e["reverse_call"].clone());
+                }
+                if import_stamped(e) {
+                    carried_reverse.insert(key);
+                }
             }
         }
     }
@@ -759,6 +774,7 @@ pub fn plan(
         edges,
         hyper,
         carried_reverse,
+        carried_reverse_call,
         protected,
         stored_non_ast_aliases,
         previously_referenced,
@@ -865,11 +881,12 @@ pub fn finish(
         edges,
         hyper,
         carried_reverse,
+        carried_reverse_call,
         protected,
         stored_non_ast_aliases,
         previously_referenced,
     } = plan;
-    if !carried_reverse.is_empty() {
+    if !carried_reverse.is_empty() || !carried_reverse_call.is_empty() {
         for edge in result["edges"].as_array_mut().into_iter().flatten() {
             let key = (
                 text(edge, "source"),
@@ -878,6 +895,15 @@ pub fn finish(
             );
             if carried_reverse.contains(&key) {
                 edge["reverse_import"] = json!(true);
+            }
+            if let Some(stamp) = carried_reverse_call.get(&key) {
+                // The stamp lands on a fresh edge, which the rebase pass
+                // never visits: its call-site path is rebased here.
+                let mut stamp = stamp.clone();
+                if stamp.is_object() {
+                    sp.rebase_preserved(&mut stamp);
+                }
+                edge["reverse_call"] = stamp;
             }
         }
     }

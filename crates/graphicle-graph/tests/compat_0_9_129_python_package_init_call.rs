@@ -66,13 +66,25 @@ fn pair(label: &str, dir: &str) -> (String, String) {
 
 #[test]
 fn a_function_in_a_package_init_resolves_through_the_package_name() {
-    let files = [PKG, ("main.py", "import pkg\n\n\ndef go():\n    return pkg.setup()\n")];
+    let files = [
+        PKG,
+        (
+            "main.py",
+            "import pkg\n\n\ndef go():\n    return pkg.setup()\n",
+        ),
+    ];
     assert_eq!(calls(&files, "go()"), vec![pair("setup()", "pkg")]);
 }
 
 #[test]
 fn the_aliased_import_still_resolves() {
-    let files = [PKG, ("main.py", "import pkg as p\n\n\ndef go():\n    return p.setup()\n")];
+    let files = [
+        PKG,
+        (
+            "main.py",
+            "import pkg as p\n\n\ndef go():\n    return p.setup()\n",
+        ),
+    ];
     assert_eq!(calls(&files, "go()"), vec![pair("setup()", "pkg")]);
 }
 
@@ -98,7 +110,10 @@ fn two_imported_packages_each_resolve_to_their_own_init() {
 fn a_from_import_of_a_same_named_package_does_not_make_the_call_ambiguous() {
     let files = [
         ("core/__init__.py", ""),
-        ("core/mail/__init__.py", "def get_connection():\n    return 1\n"),
+        (
+            "core/mail/__init__.py",
+            "def get_connection():\n    return 1\n",
+        ),
         ("tests/__init__.py", ""),
         ("tests/mail/__init__.py", "def helper():\n    return 2\n"),
         (
@@ -116,7 +131,10 @@ fn a_dotted_import_does_not_bind_the_subpackage_name() {
     let files = [
         PKG,
         ("pkg/sub/__init__.py", "def configure():\n    return 2\n"),
-        ("main.py", "import pkg.sub\n\n\ndef go(sub):\n    return sub.configure()\n"),
+        (
+            "main.py",
+            "import pkg.sub\n\n\ndef go(sub):\n    return sub.configure()\n",
+        ),
     ];
     assert_eq!(calls(&files, "go()"), vec![]);
 }
@@ -124,6 +142,12 @@ fn a_dotted_import_does_not_bind_the_subpackage_name() {
 /// `init` is a local, not a module.
 #[test]
 fn a_receiver_named_init_does_not_bind_to_an_imported_package() {
-    let files = [PKG, ("main.py", "import pkg\n\n\ndef go(init):\n    return init.setup()\n")];
+    let files = [
+        PKG,
+        (
+            "main.py",
+            "import pkg\n\n\ndef go(init):\n    return init.setup()\n",
+        ),
+    ];
     assert_eq!(calls(&files, "go()"), vec![]);
 }
