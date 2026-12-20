@@ -3556,6 +3556,8 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
     // import Engine`, `... import helper as assist`) to the defining
     // symbols (Graphify 0.9.130, #6030).
     let mut reexports: BTreeMap<&'a str, BTreeMap<String, BTreeSet<&'a str>>> = BTreeMap::new();
+    // Every module an alias names in a file: two make it rebound.
+    let mut alias_targets: BTreeMap<(&'a str, String), BTreeSet<&'a str>> = BTreeMap::new();
     // The same children by exact name, for a folded key several of them share
     // (`dataclass_schema()` beside `class DataclassSchema`, 0.9.93, #4577).
     let mut children_exact: BTreeMap<(&'a str, &'a str), Vec<&'a str>> = BTreeMap::new();
@@ -3619,6 +3621,10 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                 imports.entry(src).or_default().insert(tgt);
                 if !rs(e, "local_alias").is_empty() {
                     aliases.insert((src, tgt), pkey(rs(e, "local_alias")));
+                    alias_targets
+                        .entry((src, pkey(rs(e, "local_alias"))))
+                        .or_default()
+                        .insert(tgt);
                 } else if e.rec_get("_python_plain_import_undotted") == Some(&Value::Bool(true)) {
                     // Only a plain, unaliased, undotted `import pkg` binds a
                     // package's own name (Graphify 0.9.129, #5894).
@@ -4232,11 +4238,22 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                         .collect()
                 })
                 .unwrap_or_default();
-            let found = if reexports
+            let via_reexport = reexports
                 .get(mods[0])
                 .and_then(|names| names.get(callee))
-                .is_some_and(|t| !t.is_empty())
+                .is_some_and(|t| !t.is_empty());
+            // Graphicle: a receiver a local or parameter shadows, or an alias
+            // two imports bind, is not the package (upstream binds both
+            // through the re-export).
+            if via_reexport
+                && (raw.rec_get("_python_receiver_shadowed") == Some(&Value::Bool(true))
+                    || alias_targets
+                        .get(&(file, rkey.clone()))
+                        .is_some_and(|t| t.len() > 1))
             {
+                continue;
+            }
+            let found = if via_reexport {
                 &reexported[..]
             } else {
                 found

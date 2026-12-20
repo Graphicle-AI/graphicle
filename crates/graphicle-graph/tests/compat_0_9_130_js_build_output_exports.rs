@@ -42,17 +42,19 @@ fn has_edge(result: &Value, source: &str, target: &str) -> bool {
 
 const JS_V: &str = "export const v = 1;\n";
 
+/// (id, manifest, built files, source files, import spec, expected target)
+type Case = (
+    &'static str,
+    Value,
+    Vec<(&'static str, &'static str)>,
+    Vec<(&'static str, &'static str)>,
+    &'static str,
+    &'static str,
+);
+
 #[test]
 fn workspace_exports_into_build_output_resolve_to_source() {
-    // (id, manifest, built files, source files, import spec, expected target)
-    let cases: Vec<(
-        &str,
-        Value,
-        Vec<(&str, &str)>,
-        Vec<(&str, &str)>,
-        &str,
-        &str,
-    )> = vec![
+    let cases: Vec<Case> = vec![
         (
             "issue_dot_build_root",
             json!({"main": ".build/src/index.js", "types": ".build/src/index.d.ts",

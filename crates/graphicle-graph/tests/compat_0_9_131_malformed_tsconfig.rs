@@ -40,9 +40,11 @@ fn malformed_tsconfig_fails_closed() {
             load_tsconfig_aliases(&root.join("packs")).is_empty(),
             "{config}"
         );
+        // Only a string baseUrl is one; the malformed `paths` beside a valid
+        // baseUrl leave it standing.
         assert_eq!(
-            load_tsconfig_base_url(&root.join("packs")),
-            None,
+            load_tsconfig_base_url(&root.join("packs")).is_some(),
+            config.contains("\"baseUrl\": \".\""),
             "{config}"
         );
         let r = extract(

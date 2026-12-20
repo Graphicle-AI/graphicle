@@ -825,26 +825,23 @@ impl<'a, 't> Engine<'a, 't> {
                             _ => None,
                         };
                     } else if self.is("kotlin") {
-                        let raw = kotlin_negated_chain_text(first, self.source)
-                            .unwrap_or_else(|| text(first));
-                        let seg: Vec<_> = raw.split('.').collect();
-                        if seg.iter().all(|s| {
-                            !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_')
-                        }) {
+                        // The chain's identifier segments, read from the tree
+                        // (`_kotlin_nav_identifier_segments`): a safe call
+                        // `x?.m()` and a negated `!X.m()` keep theirs
+                        // (Graphify 0.9.131, #6112).
+                        let segments = kotlin_nav_identifier_segments(first, self.source);
+                        if let Some(seg) = &segments {
                             if seg.len() >= 3 {
                                 c.qualified = Some(seg[..seg.len() - 1].join("."));
-                            } else if seg.len() == 2 && upper(seg[0]) {
-                                c.kotlin_object = Some(seg[0].into());
+                            } else if seg.len() == 2 && upper(&seg[0]) {
+                                c.kotlin_object = Some(seg[0].clone());
                             }
                         }
                         // `x.m()` / `this.x.m()` names a method of x's
                         // declared type (Graphify 0.9.114).
-                        let segments_ok = seg.iter().all(|s| {
-                            !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_')
-                        });
                         let mut this_field = false;
-                        if segments_ok && seg.len() == 2 {
-                            c.kotlin_receiver = (!upper(seg[0])).then(|| seg[0].to_string());
+                        if let Some(seg) = segments.as_ref().filter(|s| s.len() == 2) {
+                            c.kotlin_receiver = (!upper(&seg[0])).then(|| seg[0].clone());
                         } else if let Some(head) = named(first).into_iter().next() {
                             if let Some((factory, parts)) =
                                 kotlin_receiver_call_parts(Some(head), self.source)
@@ -3837,27 +3834,6 @@ fn kotlin_returns_this(body: Node<'_>, owner_name: &str, source: &[u8]) -> bool 
         && (text == "this" || text == format!("this@{owner_name}"))
         && !children(decl).iter().any(|c| c.kind_name() == ".")
         && kotlin_function_return_type_node(decl).is_none()
-}
-/// The text of a Kotlin navigation chain whose head the grammar wrapped in
-/// a prefix `!` (`!Rule.ready()` attaches the `!` to `Rule`), from the
-/// operand on, so the receiver reads as in `Rule.ready()`. A postfix `!!`
-/// and an explicitly grouped `(!value)` receiver are left alone (Graphify
-/// 0.9.131, #6112).
-fn kotlin_negated_chain_text(nav: Node<'_>, source: &[u8]) -> Option<String> {
-    let mut head = nav;
-    while head.kind_name() == "navigation_expression" {
-        head = named(head).into_iter().next()?;
-    }
-    if head.kind_name() != "unary_expression"
-        || head.child_by_field_name("operator")?.kind_name() != "!"
-    {
-        return None;
-    }
-    let argument = head.child_by_field_name("argument")?;
-    if !KOTLIN_IDENTIFIERS.contains(&argument.kind_name()) {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&source[argument.start_byte()..nav.end_byte()]).into_owned())
 }
 fn java_dotted_name(n: Node<'_>, source: &[u8]) -> Option<String> {
     let mut parts = vec![];

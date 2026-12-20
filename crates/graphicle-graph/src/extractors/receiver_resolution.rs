@@ -1105,21 +1105,15 @@ mod tests {
                 && e["relation"] == "imports"
                 && e["confidence"] == "EXTRACTED"
         }));
-        assert!(
-            has(
-                &edges,
-                "tests_test_api_test_post",
-                "parcel_api_post",
-                "module_attr"
-            ),
-            "{graph}"
-        );
-        assert!(has(
-            &edges,
-            "tests_test_api_test_alias",
-            "parcel_api_post",
-            "module_attr"
-        ));
+        // Since Graphify 0.9.130 (#6030) the default pass binds `parcel.post()`
+        // through the re-export in parcel/__init__.py itself.
+        for caller in ["tests_test_api_test_post", "tests_test_api_test_alias"] {
+            assert_eq!(
+                count_calls(&graph, caller, "parcel_api_post"),
+                1,
+                "{caller}: {graph}"
+            );
+        }
         assert!(
             !edges
                 .iter()
