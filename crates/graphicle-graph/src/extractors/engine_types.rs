@@ -777,6 +777,8 @@ pub fn java_receiver_chain(node: Option<Node<'_>>, source: &[u8], depth: usize) 
         }
         kind @ ("this" | "super") => Some(json!([kind])),
         "identifier" => Some(json!(["name", read_text(node, source)])),
+        // `demo.Box<String>::open` (Graphify 0.9.129, #5924).
+        "scoped_type_identifier" => Some(json!(["type", read_text(node, source)])),
         "field_access" => {
             let owner = node.child_by_field_name("object");
             let field = node.child_by_field_name("field");
@@ -982,13 +984,25 @@ pub fn java_method_receiver_types(
             .into_iter()
             .filter(|c| matches!(c.kind_name(), "formal_parameter" | "spread_parameter"))
         {
-            if let Some(n) = p.child_by_field_name("name") {
-                bind(
-                    &mut types,
-                    &mut ambiguous,
-                    read_text(n, source),
-                    java_receiver_type_name(p.child_by_field_name("type"), source),
-                );
+            let mut type_name = java_receiver_type_name(p.child_by_field_name("type"), source);
+            let names = match p.child_by_field_name("name") {
+                Some(n) => vec![read_text(n, source)],
+                // `Svc... svc` names itself in a declarator: an array, none
+                // of whose type's methods can be called on it.
+                None => {
+                    type_name = None;
+                    java_declarator_names(p, source)
+                }
+            };
+            for name in names {
+                if type_name.is_none() {
+                    // `String svc`, `int svc`, `T svc`: no project type, but
+                    // it still hides the field, whose type must not stand in
+                    // (Graphify 0.9.129, #5925).
+                    ambiguous.insert(name);
+                } else {
+                    bind(&mut types, &mut ambiguous, name, type_name.clone());
+                }
             }
         }
     }

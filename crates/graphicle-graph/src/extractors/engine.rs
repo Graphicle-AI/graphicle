@@ -358,6 +358,13 @@ pub(crate) struct Engine<'a, 't> {
         BTreeMap<(String, String), String>,
         BTreeMap<String, usize>,
     )>,
+    /// Python names rebound at module scope, with and without comprehension
+    /// targets (`[with, without]`), read at the first `Cls().m()`
+    /// (Graphify 0.9.129, #5927).
+    pub python_module_rebound: [Option<BTreeSet<String>>; 2],
+    /// Kotlin: each method's owner by its `method` edge (the first wins),
+    /// built at the first function reference (Graphify 0.9.129, #5926).
+    pub kotlin_method_owner: Option<BTreeMap<String, String>>,
     /// #4334: the id of the file's bare stem (`widget` for `pkg/widget.py`)
     /// and the stub a forward reference minted with it -> the same-named
     /// class's local id, settled after the walk.
@@ -1756,18 +1763,7 @@ impl<'a, 't> Engine<'a, 't> {
         }
         self.callable.insert(id.clone());
         if self.is("python") {
-            // `@overload` stubs mint the implementation's id, so the first
-            // stub claimed the node and it pointed at a body that never
-            // runs. Python keeps the undecorated `def` that follows: move the
-            // node there. Overloads with no implementation stay (Graphify
-            // 0.9.128, 124796a4).
-            if python_is_overload(n, self.source) {
-                self.python_overload_stubs.insert(id.clone());
-            } else if self.python_overload_stubs.remove(&id)
-                && let Some(node) = self.nodes.iter_mut().find(|v| v["id"] == id.as_str())
-            {
-                node["source_location"] = json!(format!("L{line}"));
-            }
+            self.python_overload_place(n, &id, line);
         }
         if cpp_member && let Some(declarator) = n.child_by_field_name("declarator") {
             let record = super::engine_cpp::cpp_member_record(n, declarator, &name, self.source);
@@ -2316,6 +2312,20 @@ impl<'a, 't> Engine<'a, 't> {
         }
         underscore_salted_nid(&plain, name, &self.js_member_groups[&key], &['_'])
     }
+    /// `@overload` stubs mint the implementation's id, so the first stub
+    /// claimed the node and it pointed at a body that never runs. Python
+    /// keeps the undecorated `def` that follows: move the node there.
+    /// Overloads with no implementation stay (Graphify 0.9.128, 124796a4;
+    /// nested functions too since 0.9.129, #5955).
+    fn python_overload_place(&mut self, n: Node<'t>, id: &str, line: usize) {
+        if python_is_overload(n, self.source) {
+            self.python_overload_stubs.insert(id.to_string());
+        } else if self.python_overload_stubs.remove(id)
+            && let Some(node) = self.nodes.iter_mut().find(|v| v["id"] == id)
+        {
+            node["source_location"] = json!(format!("L{line}"));
+        }
+    }
     /// `_scan_python_nested_function_declarations`, and for JS/TS
     /// `_scan_js_nested_function_declarations` (Graphify 0.9.123, #5593).
     pub fn nested(&mut self, n: Node<'t>, parent: &str) {
@@ -2338,6 +2348,7 @@ impl<'a, 't> Engine<'a, 't> {
                     let id = make_id([parent, name.as_str()]);
                     let line = target.start_position().row + 1;
                     self.add_node(&id, &format!("{name}()"), line, None, Value::Null);
+                    self.python_overload_place(target, &id, line);
                     self.edge(parent, &id, "contains", line, None, Value::Null);
                     self.callable.insert(id.clone());
                     self.locals
@@ -2397,8 +2408,13 @@ impl<'a, 't> Engine<'a, 't> {
         }
         self.edge(owner, &id, relation, line, None, Value::Null);
         self.callable.insert(id.clone());
-        self.locals
-            .insert(id.clone(), js_local_bound_names(function, self.source));
+        // A nested declaration is walked from its own body, so the enclosing
+        // functions' parameters, vars and block consts come with it: a const
+        // of the enclosing function read inside `function inner()` is not a
+        // free name (Graphify 0.9.129, #5935).
+        let mut locals = js_local_bound_names(function, self.source);
+        locals.extend(js_enclosing_bound_names(function, self.source));
+        self.locals.insert(id.clone(), locals);
         // The nesting, so a call binds the nearest `inner` in scope
         // (Graphify 0.9.97).
         self.parents.insert(id.clone(), owner.into());
@@ -2703,6 +2719,8 @@ pub fn extract_generic_with(
         field_order: vec![],
         java_static_fields: vec![],
         kotlin_tables: None,
+        kotlin_method_owner: None,
+        python_module_rebound: [None, None],
         swift_methods_by_owner: None,
         stem_id,
         stem_forward_refs: Table::new(),

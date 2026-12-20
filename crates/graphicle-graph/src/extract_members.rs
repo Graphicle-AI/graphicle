@@ -44,6 +44,12 @@ fn java_key(s: &str) -> String {
 fn upper(s: &str) -> bool {
     s.chars().next().is_some_and(char::is_uppercase)
 }
+/// `_names_its_type` (Graphify 0.9.129, #5928): a JS/TS `Type.method()`
+/// names the receiver's type in source, so it needs no type table: a corpus
+/// with no annotation (plain JS) still resolves it.
+fn names_its_type<R: Rec>(raw: &R) -> bool {
+    upper(rs(raw, "receiver")) && family(rs(raw, "source_file")) == Some("jsts")
+}
 pub fn park<R: Rec>(node: Option<&mut Value>, callee: &str, receiver: &str, lang: &str, raw: &R) {
     let Some(n) = node else { return };
     if callee.is_empty() || receiver.is_empty() {
@@ -440,8 +446,19 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
     // the same path replaces an earlier one).
     let mut tables: FxHashMap<&str, &serde_json::Map<String, Value>> = FxHashMap::default();
     let mut factories: BTreeMap<&str, &Value> = BTreeMap::new();
+    // TS static factory returns, corpus-wide by (class name, method name);
+    // the first file's answer wins (Graphify 0.9.129, #5889).
+    let mut static_returns: BTreeMap<(&str, &str), &str> = BTreeMap::new();
     for r in per {
         let entry = r.at(table_key);
+        if lang == "typescript" {
+            for (k, ret) in entry["static_returns"].as_object().into_iter().flatten() {
+                let (class, method) = k.split_once('\u{0}').unwrap_or((k.as_str(), ""));
+                if let Some(ret) = ret.as_str() {
+                    static_returns.entry((class, method)).or_insert(ret);
+                }
+            }
+        }
         if let Some(t) = entry["table"].as_object() {
             let path = s(entry, "path");
             if !path.is_empty() {
@@ -479,7 +496,9 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
     if lang == "typescript"
         && !legacy_receivers
         && !raw_calls_of(per).any(|raw| {
-            truthy(at(raw, "_ts_property_receiver")) || !at(raw, "_ts_property_path").is_null()
+            truthy(at(raw, "_ts_property_receiver"))
+                || !at(raw, "_ts_property_path").is_null()
+                || (at(raw, "is_member_call") == true && names_its_type(raw))
         })
     {
         return None;
@@ -724,7 +743,7 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                     .insert(rs(e, "target"));
             }
         }
-        for (path, pending) in factories {
+        for (&path, &pending) in &factories {
             for (receiver, bind) in pending.as_object().into_iter().flatten() {
                 let Some(pair) = bind.as_array().filter(|a| a.len() == 2) else {
                     continue;
@@ -763,6 +782,38 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                     factory_types
                         .entry((path, receiver.as_str()))
                         .or_insert(label);
+                }
+            }
+        }
+    }
+    // TS factory receivers (Graphify 0.9.129, #5889): `const x =
+    // Ident.method()` recorded (factory type, method) per file; both the
+    // factory type and the method's static return type must name exactly
+    // one class before the binding types `x` where the file's own table
+    // has no type for it (mirrors the Swift factory-receiver pass).
+    if lang == "typescript" {
+        for (&path, &pending) in &factories {
+            for (receiver, bind) in pending.as_object().into_iter().flatten() {
+                let Some(pair) = bind.as_array().filter(|a| a.len() == 2) else {
+                    continue;
+                };
+                let (Some(ty), Some(method)) = (pair[0].as_str(), pair[1].as_str()) else {
+                    continue;
+                };
+                if defs.get(&key(ty, lang)).is_none_or(|d| d.len() != 1) {
+                    continue;
+                }
+                let Some(ret) = static_returns.get(&(ty, method)).copied() else {
+                    continue;
+                };
+                if ret.is_empty() || defs.get(&key(ret, lang)).is_none_or(|d| d.len() != 1) {
+                    continue;
+                }
+                let typed = tables
+                    .get(path)
+                    .is_some_and(|t| t.contains_key(receiver.as_str()));
+                if !typed {
+                    factory_types.entry((path, receiver.as_str())).or_insert(ret);
                 }
             }
         }
@@ -981,7 +1032,8 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
         if property.is_none() && receiver.is_empty() {
             continue;
         }
-        if lang == "typescript" && property.is_none() && !legacy_receivers {
+        if lang == "typescript" && property.is_none() && !legacy_receivers && !names_its_type(raw)
+        {
             continue;
         }
         let mut exact = upper(receiver) && property.is_none();
@@ -1059,6 +1111,10 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                 ty = typed;
             }
         } else if upper(receiver) {
+            if lang == "typescript" && truthy(at(raw, "_js_type_receiver_shadowed")) {
+                // A parameter or local of that name, not the class (#5928).
+                continue;
+            }
             ty = receiver.into();
         } else {
             ty = table_type(file, receiver);
@@ -2785,9 +2841,30 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
     let mut parked = Vec::new();
     let mut added = vec![];
     let push = |added: &mut Vec<Value>, caller: &str, target: &str, raw: &P::R, exact: bool| {
-        added.push(json!({"source":caller,"target":target,"relation":"calls","context":"call","confidence":if exact{"EXTRACTED"}else{"INFERRED"},"confidence_score":if exact{1.0}else{0.85},"source_file":rs(raw,"source_file"),"source_location":raw.rec_get("source_location").cloned().unwrap_or(Value::Null),"weight":1.0}));
+        // `svc::run` hands the method over to be called later, as an
+        // `indirect_call` does in the other languages (Graphify 0.9.129,
+        // #5924).
+        let indirect = raw.rec_get("indirect").is_some_and(truthy);
+        let exact = exact && !indirect;
+        let (relation, context) = if indirect {
+            let context = raw
+                .rec_get("context")
+                .cloned()
+                .unwrap_or_else(|| json!("argument"));
+            ("indirect_call", context)
+        } else {
+            ("calls", json!("call"))
+        };
+        added.push(json!({"source":caller,"target":target,"relation":relation,"context":context,"confidence":if exact{"EXTRACTED"}else{"INFERRED"},"confidence_score":if exact{1.0}else{0.85},"source_file":rs(raw,"source_file"),"source_location":raw.rec_get("source_location").cloned().unwrap_or(Value::Null),"weight":1.0}));
     };
-    for raw in raw_calls_of(per) {
+    // One edge survives per pair, so each file's direct calls go before its
+    // method references (a stable sort, as upstream's).
+    let ordered = per.iter().flat_map(|r| {
+        let mut calls: Vec<&P::R> = r.raw_calls().into_iter().flatten().collect();
+        calls.sort_by_key(|c| c.rec_get("indirect").is_some_and(truthy));
+        calls
+    });
+    for raw in ordered {
         if rs(raw, "lang") != "java" {
             continue;
         }
@@ -2820,8 +2897,29 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             continue;
         }
         let chain = at(raw, "java_receiver_chain");
-        if truthy(chain) && receiver.is_empty() && !callee.is_empty() && !caller.is_empty() {
-            let type_nid = tables.chain_type(chain, caller, 0);
+        let qualified_type = rs(raw, "java_qualified_type");
+        if (truthy(chain) || !qualified_type.is_empty())
+            && receiver.is_empty()
+            && !callee.is_empty()
+            && !caller.is_empty()
+        {
+            let mut type_nid = if truthy(chain) {
+                tables.chain_type(chain, caller, 0)
+            } else {
+                None
+            };
+            if type_nid.is_none()
+                && !qualified_type.is_empty()
+                && field_type(
+                    enclosing.get(caller).map(String::as_str).unwrap_or(""),
+                    qualified_type.split('.').next().unwrap_or(""),
+                )
+                .is_none()
+            {
+                // `demo.Svc::stat`: no such field, so a package or an outer
+                // type (Graphify 0.9.129, #5924).
+                type_nid = type_named(qualified_type, caller);
+            }
             if let Some(method) = type_nid.and_then(|t| {
                 method_on_type_or_bases(
                     &t,
@@ -2893,8 +2991,12 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             let simple = ty.rsplit('.').next().unwrap_or(&ty);
             if found.is_none() && type_defs.get(&java_key(simple)).is_none_or(Vec::is_empty) {
                 // Declared nowhere in this corpus: park it for a merged graph
-                // (#3152). An ambiguous name stays dropped.
-                parked.push((caller.to_string(), callee.to_string(), ty, raw));
+                // (#3152). An ambiguous name stays dropped. A method
+                // reference is not parked: the merge links what it parks as
+                // a direct call (Graphify 0.9.129, #5924).
+                if !raw.rec_get("indirect").is_some_and(truthy) {
+                    parked.push((caller.to_string(), callee.to_string(), ty, raw));
+                }
                 continue;
             }
             let Some(found) = found else {
@@ -3347,6 +3449,8 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
     let mut files: BTreeMap<&'a str, &'a str> = BTreeMap::new();
     let mut imports: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
     let mut aliases: BTreeMap<(&'a str, &'a str), String> = BTreeMap::new();
+    // The targets of each file's plain, unaliased, undotted `import pkg`.
+    let mut plain_imports: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
     // The same children by exact name, for a folded key several of them share
     // (`dataclass_schema()` beside `class DataclassSchema`, 0.9.93, #4577).
     let mut children_exact: BTreeMap<(&'a str, &'a str), Vec<&'a str>> = BTreeMap::new();
@@ -3394,6 +3498,10 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                 imports.entry(src).or_default().insert(tgt);
                 if !rs(e, "local_alias").is_empty() {
                     aliases.insert((src, tgt), pkey(rs(e, "local_alias")));
+                } else if e.rec_get("_python_plain_import_undotted") == Some(&Value::Bool(true)) {
+                    // Only a plain, unaliased, undotted `import pkg` binds a
+                    // package's own name (Graphify 0.9.129, #5894).
+                    plain_imports.entry(src).or_default().insert(tgt);
                 }
             }
             _ => {}
@@ -3700,6 +3808,45 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                 "weight": 1.0,
             }));
         };
+    // `_typed_receiver_class` (Graphify 0.9.129, #5927): the one class named
+    // `receiver_type` that the caller's file defines, imports by name, or
+    // reaches through a module it imports (#2553); with `exact_label`, only
+    // a class spelled exactly so.
+    let typed_receiver_class = |caller: &str, receiver_type: &str, exact_label: bool| {
+        let typed = classes
+            .get(pkey(receiver_type).as_str())
+            .map(|c| {
+                c.iter()
+                    .copied()
+                    .filter(|id| {
+                        !exact_label || by_id.get(id).is_some_and(|n| s(n, "label") == receiver_type)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let [class] = typed[..] else {
+            return None;
+        };
+        let caller_file = file_node(caller)?;
+        let imported = imports.get(caller_file);
+        let class_file = file_node(class);
+        (class_file == Some(caller_file)
+            || imported
+                .is_some_and(|i| i.contains(class) || class_file.is_some_and(|f| i.contains(f))))
+        .then_some(class)
+    };
+    // `_module_holds` (Graphify 0.9.129, #5927): whether `from module import
+    // Cls` in a function can mean `class`: the module is the class's own
+    // file or a package around it. A relative import never leaves the
+    // corpus, so only the dotted part is compared.
+    let module_holds = |module: &str, class: &str| {
+        let wanted: Vec<&str> = module.split('.').filter(|p| !p.is_empty()).collect();
+        let sf = by_id.get(class).map_or("", |n| s(n, "source_file"));
+        let stem = sf.rsplit_once('.').map_or("", |(head, _)| head);
+        let path: Vec<&str> = stem.split(['\\', '/']).collect();
+        wanted.len() <= path.len()
+            && (0..=path.len() - wanted.len()).any(|i| path[i..i + wanted.len()] == wanted[..])
+    };
     let mut factory_receivers = vec![];
     // Dispatch-table values go last, so a direct call to the same target
     // claims the pair as `calls` (Graphify 0.9.99); each half keeps its order.
@@ -3755,6 +3902,25 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                 {
                     emit_call(raw, method_of(class, callee), true, &mut added);
                 }
+            }
+            continue;
+        }
+        let ctor_type = rs(raw, "_python_ctor_receiver");
+        if !ctor_type.is_empty()
+            && receiver.is_empty()
+            && !callee.is_empty()
+            && !caller.is_empty()
+            && !indirect
+        {
+            // `Cls().m()` / `mod.Cls().m()`: the receiver is a fresh instance
+            // of the class its constructor names, typed and gated as the local
+            // bound by `obj = Cls()` is in the typed-receiver arm below
+            // (Graphify 0.9.129, #5927).
+            let ctor_module = rs(raw, "_python_ctor_module");
+            if let Some(class) = typed_receiver_class(caller, ctor_type, false)
+                && (ctor_module.is_empty() || module_holds(ctor_module, class))
+            {
+                emit_call(raw, method_of(class, callee), true, &mut added);
             }
             continue;
         }
@@ -3818,32 +3984,8 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
             // of that name, defined in the caller's file, imported by name,
             // or inside a module the file imports. A typed local is never an
             // imported module, so the module arm is skipped.
-            let typed = classes
-                .get(pkey(receiver_type).as_str())
-                .map(|c| {
-                    c.iter()
-                        .copied()
-                        .filter(|id| {
-                            !module_instance
-                                || by_id
-                                    .get(id)
-                                    .is_some_and(|n| s(n, "label") == receiver_type)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            if let [class] = typed[..]
-                && let Some(caller_file) = file_node(caller)
-            {
-                let imported = imports.get(caller_file);
-                let class_file = file_node(class);
-                if class_file == Some(caller_file)
-                    || imported.is_some_and(|i| {
-                        i.contains(class) || class_file.is_some_and(|f| i.contains(f))
-                    })
-                {
-                    emit_call(raw, method_of(class, callee), true, &mut added);
-                }
+            if let Some(class) = typed_receiver_class(caller, receiver_type, module_instance) {
+                emit_call(raw, method_of(class, callee), true, &mut added);
             }
             continue;
         }
@@ -3882,12 +4024,26 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                                     .into_owned()
                             })
                             .unwrap_or_default();
+                        // A package is never bound under the name `__init__`;
+                        // `import pkg` binds it under its directory's name
+                        // (Graphify 0.9.129, #5894).
+                        let package = stem == "__init__";
                         let label = if stem.is_empty() {
                             n.map(|n| s(n, "label")).unwrap_or("").to_string()
                         } else {
                             stem
                         };
-                        pkey(&label) == rkey || aliases.get(&(file, **t)) == Some(&rkey)
+                        let package_key = || {
+                            n.and_then(|n| Path::new(s(n, "source_file")).parent())
+                                .and_then(Path::file_name)
+                                .map(|d| pkey(&d.to_string_lossy()))
+                                .unwrap_or_default()
+                        };
+                        (!package && pkey(&label) == rkey)
+                            || aliases.get(&(file, **t)) == Some(&rkey)
+                            || (package
+                                && plain_imports.get(file).is_some_and(|p| p.contains(*t))
+                                && package_key() == rkey)
                     }
                 })
                 .collect::<Vec<_>>();

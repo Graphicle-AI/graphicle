@@ -295,8 +295,18 @@ pub fn python_global_names(func: Node<'_>, source: &[u8]) -> BTreeSet<String> {
     names
 }
 pub fn python_module_bound_names(root: Node<'_>, source: &[u8]) -> BTreeSet<String> {
+    python_module_bound_names_with(root, source, true)
+}
+/// `_python_module_bound_names(..., comprehension_targets=...)` (Graphify
+/// 0.9.129, #5927): with false, comprehension `for` targets, which a
+/// function of the module does not see, are left out.
+pub fn python_module_bound_names_with(
+    root: Node<'_>,
+    source: &[u8],
+    comprehension_targets: bool,
+) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    python_bind_walk(root, source, &mut out, false);
+    python_bind_walk_with(root, source, &mut out, false, comprehension_targets);
     out
 }
 fn upper_initial(s: &str) -> bool {
@@ -926,14 +936,58 @@ pub fn js_direct_lexical_names_with(
 pub struct JsReceiverBindings {
     bound: BTreeMap<usize, BTreeSet<String>>,
     pub property_alias: bool,
+    /// `bindings_by_scope["module_values"]`: [`js_module_value_names`] of
+    /// the file, read once.
+    module_values: Option<BTreeSet<String>>,
 }
 
 impl JsReceiverBindings {
     pub fn for_property_alias() -> Self {
         Self {
-            bound: BTreeMap::new(),
             property_alias: true,
+            ..Default::default()
         }
+    }
+    /// `_js_type_receiver_shadowed` (Graphify 0.9.129, #5928): whether a
+    /// parameter, local or module value hides the class `name` at
+    /// `Name.method()`. A class read by its own name inside itself, and a
+    /// class of a TS namespace, still mean the declaration; a function
+    /// expression's own name is the function.
+    pub fn type_receiver_shadowed(&mut self, n: Node<'_>, name: &str, source: &[u8]) -> bool {
+        let mut scope = self.binding_scope(n, name, source);
+        while let Some(s) = scope {
+            if s.kind_name() == "program" {
+                break;
+            }
+            let own_name = set("_JS_SCOPE_BOUNDARY")
+                .contains(s.kind_name())
+                .then(|| s.child_by_field_name("name"))
+                .flatten();
+            if own_name.is_none_or(|own| read_text(own, source) != name)
+                || js_local_bound_names(s, source).contains(name)
+            {
+                return s
+                    .parent()
+                    .is_none_or(|p| !matches!(p.kind_name(), "internal_module" | "module"));
+            }
+            if matches!(
+                s.kind_name(),
+                "function_expression" | "function" | "generator_function"
+            ) {
+                return true;
+            }
+            scope = self.binding_scope(s, name, source);
+        }
+        if self.module_values.is_none() {
+            let mut root = n;
+            while let Some(p) = root.parent() {
+                root = p;
+            }
+            self.module_values = Some(js_module_value_names(root, source));
+        }
+        self.module_values
+            .as_ref()
+            .is_some_and(|values| values.contains(name))
     }
     pub fn shadowed(&mut self, n: Node<'_>, name: Option<&str>, source: &[u8]) -> bool {
         let Some(name) = name.filter(|name| !name.is_empty()) else {
@@ -964,6 +1018,84 @@ impl JsReceiverBindings {
         }
         None
     }
+}
+
+/// `_js_module_value_names` (Graphify 0.9.129, #5928): module-scope names
+/// bound to a value that cannot be an imported class: functions, enums and
+/// variables. A class, and a variable read from a module
+/// (`require("./m").X`, `await import("./m")`, `ns.X`), can still be the
+/// class.
+pub fn js_module_value_names(root: Node<'_>, source: &[u8]) -> BTreeSet<String> {
+    let mut modules: BTreeSet<String> = ["require", "import"].map(String::from).into();
+    let mut values = BTreeSet::new();
+    fn reads_module(value: Option<Node<'_>>, modules: &BTreeSet<String>, source: &[u8]) -> bool {
+        let mut value = value;
+        while let Some(v) = value {
+            match v.kind_name() {
+                "identifier" | "import" => return modules.contains(&read_text(v, source)),
+                "member_expression" => value = v.child_by_field_name("object"),
+                "call_expression" => {
+                    return v
+                        .child_by_field_name("function")
+                        .is_some_and(|f| matches!(read_text(f, source).as_str(), "require" | "import"));
+                }
+                "await_expression" | "parenthesized_expression" | "as_expression" => {
+                    value = v.named_child(0)
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+    for statement in named(root) {
+        if statement.kind_name() == "import_statement" {
+            for clause in named(statement) {
+                if clause.kind_name() != "import_clause" {
+                    continue;
+                }
+                for item in named(clause) {
+                    if item.kind_name() == "namespace_import" {
+                        modules.extend(named(item).into_iter().map(|c| read_text(c, source)));
+                    }
+                }
+            }
+            continue;
+        }
+        let declaration = if statement.kind_name() == "export_statement" {
+            statement.child_by_field_name("declaration")
+        } else {
+            Some(statement)
+        };
+        let Some(declaration) = declaration else {
+            continue;
+        };
+        match declaration.kind_name() {
+            "function_declaration" | "generator_function_declaration" | "enum_declaration" => {
+                if let Some(own) = declaration.child_by_field_name("name") {
+                    values.insert(read_text(own, source));
+                }
+            }
+            "lexical_declaration" | "variable_declaration" => {
+                for declarator in named(declaration) {
+                    let pattern = (declarator.kind_name() == "variable_declarator")
+                        .then(|| declarator.child_by_field_name("name"))
+                        .flatten();
+                    let Some(pattern) = pattern else { continue };
+                    let value = declarator.child_by_field_name("value");
+                    if value.is_some_and(|v| v.kind_name() == "class") {
+                        continue;
+                    }
+                    if reads_module(value, &modules, source) {
+                        js_collect_pattern_idents(pattern, source, &mut modules);
+                    } else {
+                        js_collect_pattern_idents(pattern, source, &mut values);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    values
 }
 
 fn js_scope_bindings(scope: Node<'_>, source: &[u8], ignore_require: bool) -> BTreeSet<String> {
@@ -1867,11 +1999,19 @@ pub fn csharp_scoped_receiver_type(
 }
 /// TS class field types by `(class name, static)`: name -> type.
 pub type TsFieldTable = BTreeMap<(String, bool), BTreeMap<String, String>>;
+/// `const x = Factory.make()` receivers by name: (factory type, method).
+pub type TsFactoryPending = BTreeMap<String, (String, String)>;
+/// `ts_type_table`: also, `const x = Factory.make()` names no local type,
+/// so it binds nothing here; it is recorded into `factory_pending` (name ->
+/// (factory type, method name)) for the corpus-side pass to resolve against
+/// `make`'s return type (Graphify 0.9.129, #5889). Only the exact depth-1
+/// shape `Ident.method(...)` with an uppercase `Ident` is taken.
 pub fn ts_receiver_type_table(
     root: Node<'_>,
     source: &[u8],
     table: &mut BTreeMap<String, String>,
     mut field_table: Option<&mut TsFieldTable>,
+    mut factory_pending: Option<&mut TsFactoryPending>,
 ) {
     // `: T`: only a single type_identifier names a class.
     let bare = |ann: Node<'_>| {
@@ -2161,6 +2301,34 @@ pub fn ts_receiver_type_table(
             && !t.is_empty()
         {
             table.entry(name).or_insert(t);
+        } else if n.kind_name() == "variable_declarator"
+            && let Some(pending) = factory_pending.as_deref_mut()
+            && let Some(name_n) = n
+                .child_by_field_name("name")
+                .filter(|v| v.kind_name() == "identifier")
+            && let Some(function) = n
+                .child_by_field_name("value")
+                .filter(|v| v.kind_name() == "call_expression")
+                .and_then(|v| v.child_by_field_name("function"))
+                .filter(|f| f.kind_name() == "member_expression")
+            && let Some(object) = function
+                .child_by_field_name("object")
+                .filter(|o| o.kind_name() == "identifier")
+            && let Some(property) = function
+                .child_by_field_name("property")
+                .filter(|p| p.kind_name() == "property_identifier")
+        {
+            let factory = read_text(object, source);
+            let name = read_text(name_n, source);
+            let method = read_text(property, source);
+            if factory.chars().next().is_some_and(char::is_uppercase)
+                && !name.is_empty()
+                && !table.contains_key(&name)
+                && !pending.contains_key(&name)
+                && !method.is_empty()
+            {
+                pending.insert(name, (factory, method));
+            }
         }
         stack.extend(children(n));
     }
@@ -2192,6 +2360,119 @@ pub fn ts_receiver_type_table(
             }
         }
     }
+}
+/// `_ts_static_factory_returns` (Graphify 0.9.129, #5889): a TS/JS static
+/// method's single returned class by (owning class name, method name),
+/// read from a bare return-type annotation (`static make(): Svc`), else
+/// from the body: every `new X()` directly under a `return` (through `||`,
+/// `??`, `?:`, an assignment or parentheses) is a candidate, and the method
+/// answers only when every candidate names the same `X`. Constructors,
+/// accessors and instance methods are left out.
+pub fn ts_static_factory_returns(
+    root: Node<'_>,
+    source: &[u8],
+) -> BTreeMap<(String, String), String> {
+    let bare = |ann: Node<'_>| {
+        let names = named(ann);
+        (names.len() == 1 && names[0].kind_name() == "type_identifier")
+            .then(|| read_text(names[0], source))
+    };
+    fn unwrap_candidates(value: Option<Node<'_>>, source: &[u8], out: &mut BTreeSet<String>) {
+        let Some(value) = value else { return };
+        match value.kind_name() {
+            "parenthesized_expression" => {
+                unwrap_candidates(named(value).into_iter().next(), source, out)
+            }
+            "assignment_expression" => {
+                unwrap_candidates(value.child_by_field_name("right"), source, out)
+            }
+            "binary_expression" => {
+                let op = value
+                    .child_by_field_name("operator")
+                    .map(|o| read_text(o, source));
+                if matches!(op.as_deref(), Some("||" | "??")) {
+                    unwrap_candidates(value.child_by_field_name("left"), source, out);
+                    unwrap_candidates(value.child_by_field_name("right"), source, out);
+                }
+            }
+            "ternary_expression" => {
+                unwrap_candidates(value.child_by_field_name("consequence"), source, out);
+                unwrap_candidates(value.child_by_field_name("alternative"), source, out);
+            }
+            "new_expression" => {
+                if let Some(ctor) = value
+                    .child_by_field_name("constructor")
+                    .filter(|c| matches!(c.kind_name(), "identifier" | "type_identifier"))
+                {
+                    out.insert(read_text(ctor, source));
+                }
+            }
+            _ => {}
+        }
+    }
+    let return_targets = |body: Node<'_>| {
+        let mut found = BTreeSet::new();
+        let mut pending = vec![body];
+        while let Some(item) = pending.pop() {
+            if matches!(
+                item.kind_name(),
+                "method_definition"
+                    | "function_declaration"
+                    | "function_expression"
+                    | "arrow_function"
+                    | "generator_function_declaration"
+                    | "generator_function"
+            ) {
+                continue;
+            }
+            if item.kind_name() == "return_statement" {
+                unwrap_candidates(named(item).into_iter().next(), source, &mut found);
+            }
+            pending.extend(children(item));
+        }
+        found
+    };
+    let mut returns = BTreeMap::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.kind_name() == "method_definition" {
+            let owner = n
+                .parent()
+                .filter(|p| p.kind_name() == "class_body")
+                .and_then(|p| p.parent());
+            let owner_name = owner
+                .and_then(|o| o.child_by_field_name("name"))
+                .map(|o| read_text(o, source))
+                .filter(|o| !o.is_empty());
+            let method_name = n
+                .child_by_field_name("name")
+                .map(|m| read_text(m, source))
+                .filter(|m| !m.is_empty());
+            let kids = children(n);
+            let is_static = kids.iter().any(|c| c.kind_name() == "static");
+            let is_accessor = kids.iter().any(|c| matches!(c.kind_name(), "get" | "set"));
+            if let (Some(owner_name), Some(method_name)) = (owner_name, method_name)
+                && is_static
+                && !is_accessor
+                && method_name != "constructor"
+            {
+                let mut ty = n.child_by_field_name("return_type").and_then(bare);
+                if ty.is_none()
+                    && let Some(body) = n.child_by_field_name("body")
+                {
+                    let candidates = return_targets(body);
+                    if candidates.len() == 1 {
+                        ty = candidates.into_iter().next();
+                    }
+                }
+                if let Some(ty) = ty.filter(|t| !t.is_empty()) {
+                    returns.insert((owner_name, method_name), ty);
+                }
+            }
+        }
+        stack.extend(children(n));
+    }
+    returns
 }
 /// `_ts_attach_class_fields` (0.9.91): each class's field types on its node
 /// as `_ts_fields` / `_ts_static_fields`. Node ids are case-folded, so a

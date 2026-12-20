@@ -56,6 +56,10 @@ struct Call {
     csharp_path: Option<Vec<String>>,
     /// Java: a receiver that is itself an expression (0.9.88, #4304).
     java_chain: Option<Value>,
+    /// Python `Cls().m()`: the class its constructor receiver names and the
+    /// module a function's own import takes it from ("" for none), Graphify
+    /// 0.9.129, #5927.
+    python_ctor: Option<(String, String)>,
     /// C++ `a.b->m()`: the callee is a `field_expression`, with its receiver
     /// chain and the local binding the chain's root names (Graphify 0.9.105).
     cpp_field: bool,
@@ -951,26 +955,10 @@ impl<'a, 't> Engine<'a, 't> {
                     c.member = true;
                     // `super.m()` records its receiver so resolution can bind
                     // it to the unique superclass (0.9.73).
-                    if matches!(r.kind_name(), "identifier" | "this" | "super") {
-                        c.receiver = Some(text(r));
-                    } else if r.kind_name() == "field_access" {
-                        if let (Some(owner), Some(field)) = (
-                            r.child_by_field_name("object"),
-                            r.child_by_field_name("field"),
-                        ) && owner.kind_name() == "this"
-                        {
-                            c.receiver = Some(format!("this.{}", text(field)));
-                            c.this_field = true;
-                        } else {
-                            // `Service.INSTANCE.get()`: typed from the static
-                            // field, not a bare `get()` (0.9.108, #5149).
-                            c.java_chain = java_receiver_chain(Some(r), self.source, 0);
-                        }
-                    } else {
-                        // A call, `new` or cast receiver, typed by the resolver
-                        // from declared return types (0.9.88, #4304).
-                        c.java_chain = java_receiver_chain(Some(r), self.source, 0);
-                    }
+                    let (receiver, this_field, chain) = java_member_receiver(r, self.source);
+                    c.receiver = receiver;
+                    c.this_field = this_field;
+                    c.java_chain = chain;
                 }
             }
             return c;
@@ -1131,10 +1119,23 @@ impl<'a, 't> Engine<'a, 't> {
         c
     }
     fn indirect_name(&mut self, name: &str, n: Node<'t>, caller: &str, context: &str) {
+        self.indirect_name_to(name, n, caller, context, None);
+    }
+    /// `_emit_indirect_by_name`; a caller that already knows which
+    /// same-file definition is meant passes it as `known` (Graphify
+    /// 0.9.129, #5926).
+    fn indirect_name_to(
+        &mut self,
+        name: &str,
+        n: Node<'t>,
+        caller: &str,
+        context: &str,
+        known: Option<String>,
+    ) {
         // JS/TS: a nested function in scope wins over the file-wide map
         // (Graphify 0.9.97).
-        let mut target = None;
-        if self.js() {
+        let mut target = known;
+        if self.js() && target.is_none() {
             let mut scope = Some(caller.to_string());
             let mut seen = BTreeSet::new();
             while let Some(s) = scope.filter(|s| !s.is_empty() && seen.insert(s.clone())) {
@@ -1350,6 +1351,9 @@ impl<'a, 't> Engine<'a, 't> {
                 self.call_name(n, receivers)
             };
             let mut call = call;
+            if python && call.member && call.receiver.is_none() {
+                call.python_ctor = self.python_ctor_receiver(n);
+            }
             // TypeScript typed property alias (Graphify 0.9.122, a6f205d2):
             // read before the `const { x } = this` destructuring, which it
             // replaces.
@@ -1901,6 +1905,14 @@ impl<'a, 't> Engine<'a, 't> {
                             // receiver to its own producer (Graphify 0.9.96).
                             raw["_python_call_site"] = json!([n.start_byte(), n.end_byte()]);
                         }
+                        if let Some((class, module)) = &call.python_ctor
+                            && call.member
+                        {
+                            raw["_python_ctor_receiver"] = json!(class);
+                            if !module.is_empty() {
+                                raw["_python_ctor_module"] = json!(module);
+                            }
+                        }
                         // The stub may stand in for a definition in another
                         // file; extract() binds it only with evidence (#3888).
                         if external {
@@ -1929,6 +1941,18 @@ impl<'a, 't> Engine<'a, 't> {
                                     call.receiver.as_deref(),
                                     self.source,
                                 ));
+                            if let Some(receiver) = call.receiver.as_deref().filter(|r| upper(r))
+                                && self.js_receiver_bindings.type_receiver_shadowed(
+                                    n,
+                                    receiver,
+                                    self.source,
+                                )
+                            {
+                                // A parameter, local or module value of the
+                                // class's name: `Name.m()` is not the class
+                                // (Graphify 0.9.129, #5928).
+                                raw["_js_type_receiver_shadowed"] = json!(true);
+                            }
                             raw["_js_construct"] = json!(n.kind_name() == "new_expression");
                             if let Some((ty, imported)) = &call.ts_property_receiver {
                                 raw["_ts_property_receiver"] = json!([ty, imported]);
@@ -2083,64 +2107,14 @@ impl<'a, 't> Engine<'a, 't> {
                             if let Some(argc) = java_argc(n) {
                                 raw["arity"] = json!(argc);
                             }
-                            let receiver = call.receiver.as_deref().unwrap_or("");
-                            // The fields this class and its enclosing classes
-                            // declare, less the names a closure rebinds: a call
-                            // through one is typed in the declaring class
-                            // (Graphify 0.9.110, #5185).
-                            let owner = self
-                                .method_owner
-                                .get(caller)
-                                .cloned()
-                                .unwrap_or_else(|| caller.to_string());
-                            if !self.java_owner_fields.contains_key(&owner) {
-                                let names: BTreeSet<String> = self
-                                    .up_chain(&owner)
-                                    .iter()
-                                    .flat_map(|class| {
-                                        self.java_field_names.get(class).into_iter().flatten()
-                                    })
-                                    .cloned()
-                                    .collect();
-                                self.java_owner_fields.insert(owner.clone(), names);
-                            }
-                            let field_names: BTreeSet<String> = self.java_owner_fields[&owner]
-                                .iter()
-                                .filter(|name| !extra.contains(*name))
-                                .cloned()
-                                .collect();
-                            if !receiver.is_empty()
-                                && (call.this_field || field_names.contains(receiver))
-                            {
-                                raw["receiver_field"] =
-                                    json!(receiver.strip_prefix("this.").unwrap_or(receiver));
-                            }
-                            if let Some(ty) = receivers.java.get(receiver).filter(|t| !t.is_empty())
-                            {
-                                raw["receiver_type"] = json!(ty);
-                            } else if call.member
-                                && !receiver.is_empty()
-                                && crate::extract_python::is_identifier(receiver)
-                                && !self
-                                    .java_bound
-                                    .get(caller)
-                                    .is_some_and(|names| names.contains(receiver))
-                            {
-                                // Not a local, a parameter or a field of this
-                                // class: a field it inherits from another file,
-                                // whose type only the resolver sees (#4307).
-                                raw["receiver_unbound"] = json!(true);
-                            }
-                            if let Some(chain) = call.java_chain.as_ref().and_then(|chain| {
-                                java_type_chain_leaf(
-                                    chain,
-                                    &receivers.java,
-                                    self.java_bound.get(caller).unwrap_or(&BTreeSet::new()),
-                                    &field_names,
-                                )
-                            }) {
-                                raw["java_receiver_chain"] = chain;
-                            }
+                            self.java_stamp_receiver(
+                                &mut raw,
+                                caller,
+                                call.this_field,
+                                call.java_chain.as_ref(),
+                                receivers,
+                                extra,
+                            );
                         }
                         if self.is("kotlin") {
                             if let Some(q) = &call.qualified {
@@ -2200,6 +2174,45 @@ impl<'a, 't> Engine<'a, 't> {
                 self.special(caller, &target, relation, n);
             }
         }
+        // Java method reference (`this::run`, `svc::build`): the method is
+        // handed over to be called later, so it is an `indirect_call` like a
+        // callback passed by name, always left to the Java member resolver,
+        // which types the receiver as for `svc.build()` (Graphify 0.9.129,
+        // #5924).
+        if kind == "method_reference"
+            && self.is("java")
+            && let Some((target, method)) = java_method_reference(n, self.source)
+        {
+            let (receiver, this_field, chain) = java_member_receiver(target, self.source);
+            let mut raw = json!({"caller_nid":caller,"callee":method,"is_member_call":true,"indirect":true,"context":"method_reference","source_file":self.path,"source_location":format!("L{}",n.start_position().row+1),"receiver":receiver,"lang":"java"});
+            self.java_stamp_receiver(&mut raw, caller, this_field, chain.as_ref(), receivers, extra);
+            // `demo.Svc::stat` parses like a field read. It can name a type
+            // unless a local, parameter or field has its first name.
+            if let Some(dotted) = java_dotted_name(target, self.source) {
+                let head = dotted.split('.').next().unwrap_or("");
+                if !extra.contains(head)
+                    && !receivers.java.contains_key(head)
+                    && !self
+                        .java_bound
+                        .get(caller)
+                        .is_some_and(|names| names.contains(head))
+                {
+                    raw["java_qualified_type"] = json!(dotted);
+                }
+            }
+            self.raw.push(raw);
+        }
+        // Kotlin function reference (`xs.filter(::isOk)`): the function is
+        // handed over to be called later, like a callback passed by name.
+        // Only the unqualified form parses as a callable_reference with a
+        // lone identifier (Graphify 0.9.129, #5926).
+        if kind == "callable_reference" && self.is("kotlin") {
+            let parts = named(n);
+            if parts.len() == 1 && parts[0].kind_name() == "identifier" {
+                let name = self.text(parts[0]);
+                self.kotlin_function_reference(&name, n, caller);
+            }
+        }
         let vals = if python && ["dictionary", "list", "set", "tuple"].contains(&kind) {
             python_values(n)
         } else if js && matches!(kind, "object" | "array") {
@@ -2254,6 +2267,207 @@ impl<'a, 't> Engine<'a, 't> {
         };
         for c in children(n) {
             self.walk_calls(c, caller, receivers, extra);
+        }
+    }
+    /// Python `Cls().m()` / `mod.Cls().m()` (Graphify 0.9.129, #5927): a
+    /// fresh instance of the class its constructor names, as `obj = Cls()`.
+    /// A parameter, local or module value of that name is not the class; a
+    /// local import may not be. `(class, module of a local import or "")`.
+    fn python_ctor_receiver(&mut self, n: Node<'t>) -> Option<(String, String)> {
+        let f = n.child_by_field_name("function")?;
+        let obj = f
+            .child_by_field_name("object")
+            .filter(|o| o.kind_name() == "call")?;
+        let receiver_func = obj
+            .child_by_field_name("function")
+            .filter(|r| matches!(r.kind_name(), "identifier" | "attribute"))?;
+        if receiver_func.kind_name() == "identifier" && self.text(receiver_func) == "super" {
+            return None;
+        }
+        let mut ctor_root = Some(receiver_func);
+        while let Some(r) = ctor_root.filter(|r| r.kind_name() == "attribute") {
+            ctor_root = r.child_by_field_name("object");
+        }
+        let root_name = ctor_root
+            .filter(|r| r.kind_name() == "identifier")
+            .map(|r| self.text(r));
+        if let Some(name) = &root_name
+            && self.python_ctor_name_shadowed(n, name)
+        {
+            return None;
+        }
+        let mut local_module = Some(String::new());
+        if let Some(name) = &root_name {
+            local_module = python_ctor_local_import(n, name, self.source);
+            if local_module.as_deref().is_some_and(|m| !m.is_empty())
+                && ctor_root != Some(receiver_func)
+            {
+                // `mod.Cls()` on a locally imported name.
+                local_module = None;
+            }
+        }
+        let module = local_module?;
+        let class = python_class_ref(Some(receiver_func), self.source)?;
+        Some((class, module))
+    }
+    /// `_python_ctor_name_shadowed` (Graphify 0.9.129, #5927): whether a
+    /// parameter or local around `n`, or a module rebinding, binds `name`.
+    fn python_ctor_name_shadowed(&mut self, n: Node<'t>, name: &str) -> bool {
+        if matches!(name, "self" | "cls") {
+            return false;
+        }
+        if self.python_lambda_shadow.shadows(n, name, self.source) {
+            return true;
+        }
+        let mut nearest = true;
+        let mut func = n.parent();
+        while let Some(f) = func {
+            if f.kind_name() == "function_definition" {
+                if python_local_bound_names_with(f, self.source, nearest).contains(name) {
+                    return true;
+                }
+                nearest = false;
+            }
+            func = f.parent();
+        }
+        let slot = usize::from(!nearest);
+        if self.python_module_rebound[slot].is_none() {
+            let mut root = n;
+            while let Some(p) = root.parent() {
+                root = p;
+            }
+            self.python_module_rebound[slot] =
+                Some(python_module_bound_names_with(root, self.source, nearest));
+        }
+        self.python_module_rebound[slot]
+            .as_ref()
+            .is_some_and(|names| names.contains(name))
+    }
+    /// `_emit_kotlin_function_reference` (Graphify 0.9.129, #5926): `::name`
+    /// is a method of the caller's own class, else one it inherits, else a
+    /// top-level function of this file, else one in another file. The
+    /// cross-file pass, which sees every base class, decides what this file
+    /// cannot. A name that fits several overloads, or only another class's
+    /// method, is no edge.
+    fn kotlin_function_reference(&mut self, name: &str, n: Node<'t>, caller: &str) {
+        if self.kotlin_method_owner.is_none() {
+            let mut owners = BTreeMap::new();
+            for e in &self.edges {
+                if e["relation"] == "method" {
+                    owners
+                        .entry(e["target"].as_str().unwrap_or("").to_string())
+                        .or_insert_with(|| e["source"].as_str().unwrap_or("").to_string());
+                }
+            }
+            self.kotlin_method_owner = Some(owners);
+        }
+        let owners = self.kotlin_method_owner.as_ref().unwrap();
+        let same_name: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|v| {
+                let label = v["label"].as_str().unwrap_or("");
+                label.ends_with("()")
+                    && label.trim_matches(['(', ')']).trim_start_matches('.') == name
+            })
+            .filter_map(|v| v["id"].as_str().map(str::to_string))
+            .collect();
+        let own_class = owners.get(caller).cloned();
+        let mut hits: Vec<String> = same_name
+            .iter()
+            .filter(|id| own_class.is_some() && owners.get(id.as_str()) == own_class.as_ref())
+            .cloned()
+            .collect();
+        let inherits = own_class.as_ref().is_some_and(|own| {
+            self.edges.iter().any(|e| {
+                e["source"] == own.as_str()
+                    && matches!(e["relation"].as_str(), Some("inherits" | "implements"))
+            })
+        }) && !is_language_builtin(name);
+        if hits.is_empty() && !inherits {
+            hits = same_name
+                .into_iter()
+                .filter(|id| !owners.contains_key(id.as_str()))
+                .collect();
+        }
+        if hits.len() == 1 {
+            let target = hits.pop();
+            self.indirect_name_to(name, n, caller, "function_reference", target);
+        } else if hits.is_empty() {
+            self.raw.push(json!({"caller_nid":caller,"callee":name,"is_member_call":false,"indirect":true,"kotlin_function_reference":true,"context":"function_reference","source_file":self.path,"source_location":format!("L{}",n.start_position().row+1)}));
+        }
+    }
+    /// `_java_stamp_receiver` (Graphify 0.9.129, #5924): what types a Java
+    /// raw call's receiver, recorded on it for the resolver: the field it
+    /// reads, its declared type, that it is bound nowhere here, or the chain
+    /// that types it. Shared by calls and method references.
+    fn java_stamp_receiver(
+        &mut self,
+        raw: &mut Value,
+        caller: &str,
+        is_this_field: bool,
+        chain: Option<&Value>,
+        receivers: &Receivers,
+        extra: &BTreeSet<String>,
+    ) {
+        let receiver_owned = raw["receiver"].as_str().unwrap_or("").to_string();
+        let receiver = receiver_owned.as_str();
+        // The fields this class and its enclosing classes
+        // declare, less the names a closure rebinds: a call
+        // through one is typed in the declaring class
+        // (Graphify 0.9.110, #5185).
+        let owner = self
+            .method_owner
+            .get(caller)
+            .cloned()
+            .unwrap_or_else(|| caller.to_string());
+        if !self.java_owner_fields.contains_key(&owner) {
+            let names: BTreeSet<String> = self
+                .up_chain(&owner)
+                .iter()
+                .flat_map(|class| {
+                    self.java_field_names.get(class).into_iter().flatten()
+                })
+                .cloned()
+                .collect();
+            self.java_owner_fields.insert(owner.clone(), names);
+        }
+        let field_names: BTreeSet<String> = self.java_owner_fields[&owner]
+            .iter()
+            .filter(|name| !extra.contains(*name))
+            .cloned()
+            .collect();
+        if !receiver.is_empty()
+            && (is_this_field || field_names.contains(receiver))
+        {
+            raw["receiver_field"] =
+                json!(receiver.strip_prefix("this.").unwrap_or(receiver));
+        }
+        if let Some(ty) = receivers.java.get(receiver).filter(|t| !t.is_empty())
+        {
+            raw["receiver_type"] = json!(ty);
+        } else if raw["is_member_call"] == true
+            && !receiver.is_empty()
+            && crate::extract_python::is_identifier(receiver)
+            && !self
+                .java_bound
+                .get(caller)
+                .is_some_and(|names| names.contains(receiver))
+        {
+            // Not a local, a parameter or a field of this
+            // class: a field it inherits from another file,
+            // whose type only the resolver sees (#4307).
+            raw["receiver_unbound"] = json!(true);
+        }
+        if let Some(chain) = chain.and_then(|chain| {
+            java_type_chain_leaf(
+                chain,
+                &receivers.java,
+                self.java_bound.get(caller).unwrap_or(&BTreeSet::new()),
+                &field_names,
+            )
+        }) {
+            raw["java_receiver_chain"] = chain;
         }
     }
     fn special(&mut self, src: &str, target: &str, rel: &str, n: Node<'t>) {
@@ -3087,13 +3301,24 @@ impl<'a, 't> Engine<'a, 't> {
         if !self.swift_extensions.is_empty() {
             out["swift_extensions"] = json!(self.swift_extensions);
         }
+        // `const x = Factory.make()` receivers and static factory returns
+        // (Graphify 0.9.129, #5889).
+        let mut ts_factory_pending = TsFactoryPending::new();
+        let mut ts_static_returns = BTreeMap::new();
         if self.js() {
             // Class fields go on their class node (`_ts_fields`), never into
             // the file-wide table: `this.x` reads the caller's class and its
             // bases, which may live in files an incremental rebuild does not
             // re-extract (0.9.91).
             let mut fields = TsFieldTable::new();
-            ts_receiver_type_table(root, self.source, &mut self.type_table, Some(&mut fields));
+            ts_receiver_type_table(
+                root,
+                self.source,
+                &mut self.type_table,
+                Some(&mut fields),
+                Some(&mut ts_factory_pending),
+            );
+            ts_static_returns = ts_static_factory_returns(root, self.source);
             if let Some(nodes) = out["nodes"].as_array_mut() {
                 ts_attach_class_fields(nodes, &fields, &self.path);
             }
@@ -3113,15 +3338,104 @@ impl<'a, 't> Engine<'a, 't> {
             None
         };
         if let Some(key) = key
-            && (!self.type_table.is_empty() || !self.swift_factory.is_empty())
+            && (!self.type_table.is_empty()
+                || !self.swift_factory.is_empty()
+                || !ts_factory_pending.is_empty()
+                || !ts_static_returns.is_empty())
         {
             out[key] = json!({"path":self.path,"table":self.type_table});
             if self.is("swift") && !self.swift_factory.is_empty() {
                 out[key]["factory"] = json!(self.swift_factory);
             }
+            if self.js() {
+                if !ts_factory_pending.is_empty() {
+                    out[key]["factory"] = Value::Object(
+                        ts_factory_pending
+                            .iter()
+                            .map(|(name, (ty, method))| (name.clone(), json!([ty, method])))
+                            .collect(),
+                    );
+                }
+                // Pair keys joined with a character no identifier holds.
+                if !ts_static_returns.is_empty() {
+                    out[key]["static_returns"] = Value::Object(
+                        ts_static_returns
+                            .iter()
+                            .map(|((class, method), ret)| {
+                                (format!("{class}\u{0}{method}"), json!(ret))
+                            })
+                            .collect(),
+                    );
+                }
+            }
         }
         out
     }
+}
+/// `_java_member_receiver` (Graphify 0.9.129, #5924): `(name, is this
+/// field, chain)` of a Java member call's receiver: a plain name, `this`,
+/// `super` or `this.field`, else the chain that types it.
+fn java_member_receiver(r: Node<'_>, source: &[u8]) -> (Option<String>, bool, Option<Value>) {
+    match r.kind_name() {
+        "identifier" | "type_identifier" | "this" | "super" => {
+            (Some(read_text(r, source)), false, None)
+        }
+        "field_access"
+            if r
+                .child_by_field_name("object")
+                .is_some_and(|o| o.kind_name() == "this")
+                && r.child_by_field_name("field").is_some() =>
+        {
+            let field = r.child_by_field_name("field").map(|f| read_text(f, source));
+            (Some(format!("this.{}", field.unwrap_or_default())), true, None)
+        }
+        // `Service.INSTANCE.get()`: typed from the static field, not a bare
+        // `get()` (0.9.108, #5149); a call, `new` or cast receiver is typed
+        // by the resolver from declared return types (0.9.88, #4304).
+        _ => (None, false, java_receiver_chain(Some(r), source, 0)),
+    }
+}
+/// `_java_method_reference` (Graphify 0.9.129, #5924): `(receiver node,
+/// method name)` of `svc::run`, or `None` for `Type::new`.
+fn java_method_reference<'t>(n: Node<'t>, source: &[u8]) -> Option<(Node<'t>, String)> {
+    let parts: Vec<Node<'t>> = named(n)
+        .into_iter()
+        .filter(|c| !matches!(c.kind_name(), "line_comment" | "block_comment"))
+        .collect();
+    if parts.len() < 2 || parts[parts.len() - 1].kind_name() != "identifier" {
+        return None;
+    }
+    let mut receiver = parts[0];
+    if receiver.kind_name() == "generic_type" {
+        // `Box<String>::get` names a method of `Box`.
+        receiver = named(receiver).into_iter().next()?;
+    }
+    Some((receiver, read_text(parts[parts.len() - 1], source)))
+}
+/// `_java_dotted_name` (Graphify 0.9.129, #5924): `demo.Svc` when a
+/// `field_access` is only names, which a type can also be.
+fn java_dotted_name(n: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut parts = vec![];
+    let mut node = n;
+    while node.kind_name() == "field_access" {
+        let (Some(owner), Some(field)) = (
+            node.child_by_field_name("object"),
+            node.child_by_field_name("field"),
+        ) else {
+            return None;
+        };
+        if field.kind_name() != "identifier" {
+            return None;
+        }
+        parts.push(read_text(field, source));
+        node = owner;
+    }
+    if parts.is_empty() || node.kind_name() != "identifier" {
+        return None;
+    }
+    parts.push(read_text(node, source));
+    parts.reverse();
+    Some(parts.join("."))
 }
 /// `_csharp_member_call_parts` (0.9.74 #3797): the name and receiver nodes
 /// of `recv.M()` and of the null-conditional `recv?.M()`, whose receiver is
@@ -3394,6 +3708,64 @@ fn python_call_shadowed_by_local_import(node: Node<'_>, name: &str, source: &[u8
         n = parent;
     }
     false
+}
+/// `_python_ctor_local_import` (Graphify 0.9.129, #5927): the module an
+/// import in a function around `node` takes class `name` from: `Some("")`
+/// when no function imports `name`; `None` when the import binds something
+/// else to it (an alias, a module) or several imports disagree.
+fn python_ctor_local_import(node: Node<'_>, name: &str, source: &[u8]) -> Option<String> {
+    let mut func = node.parent();
+    while let Some(f) = func {
+        if f.kind_name() == "function_definition"
+            && python_local_import_names(f, source).contains(name)
+        {
+            break;
+        }
+        func = f.parent();
+    }
+    let Some(func) = func else {
+        return Some(String::new());
+    };
+    let mut origins: BTreeSet<Option<String>> = BTreeSet::new();
+    let mut pending: Vec<Node<'_>> = func.child_by_field_name("body").into_iter().collect();
+    while let Some(current) = pending.pop() {
+        if matches!(
+            current.kind_name(),
+            "function_definition" | "class_definition" | "lambda"
+        ) {
+            continue;
+        }
+        if matches!(
+            current.kind_name(),
+            "import_statement" | "import_from_statement"
+        ) {
+            if python_import_bound_names(current, source)
+                .iter()
+                .any(|b| b == name)
+            {
+                let module = current.child_by_field_name("module_name");
+                let aliased = format!("{name} as {name}");
+                let plain = current
+                    .children_by_field_name("name", &mut current.walk())
+                    .any(|item| {
+                        let text = read_text(item, source);
+                        text == name || text == aliased
+                    });
+                origins.insert(
+                    module
+                        .filter(|_| plain)
+                        .map(|m| read_text(m, source)),
+                );
+            }
+            continue;
+        }
+        pending.extend(named(current));
+    }
+    if origins.len() == 1 {
+        origins.into_iter().next().flatten()
+    } else {
+        None
+    }
 }
 /// `_python_local_import_names`: the names a Python function body's own
 /// import statements bind (nested scopes excluded).

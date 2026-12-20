@@ -2796,6 +2796,66 @@ impl<'a> JvmScope<'a> {
             .collect()
     }
 }
+/// Method -> declaring class and class -> its supertypes, for a Kotlin
+/// function reference.
+#[derive(Default)]
+struct KotlinReferenceIndex {
+    owner_of: FxHashMap<String, String>,
+    supertypes: FxHashMap<String, Vec<String>>,
+}
+impl KotlinReferenceIndex {
+    /// `_kotlin_reference_candidates` (Graphify 0.9.129, #5926): what a
+    /// Kotlin `::name` in `caller` can mean: the method nearest up its
+    /// class's supertypes, else a top-level function (the caller's file
+    /// first) or a member the file imports. Another class's method is never
+    /// in scope.
+    fn candidates(
+        &self,
+        candidates: Vec<String>,
+        caller: &str,
+        callee: &str,
+        imported: impl Fn(&str) -> bool,
+        same_file: &FxHashSet<String>,
+    ) -> Vec<String> {
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        let mut level: Vec<&str> = self.owner_of.get(caller).map(String::as_str).into_iter().collect();
+        while !level.is_empty() {
+            seen.extend(level.iter().copied());
+            let hits: Vec<String> = candidates
+                .iter()
+                .filter(|c| {
+                    self.owner_of
+                        .get(c.as_str())
+                        .is_some_and(|owner| level.contains(&owner.as_str()))
+                })
+                .cloned()
+                .collect();
+            if !hits.is_empty() {
+                return if hits.len() == 1 { hits } else { vec![] };
+            }
+            let mut next: Vec<&str> = vec![];
+            for class in &level {
+                for base in self.supertypes.get(*class).into_iter().flatten() {
+                    if !seen.contains(base.as_str()) && !next.contains(&base.as_str()) {
+                        next.push(base);
+                    }
+                }
+            }
+            level = next;
+        }
+        let by_name = imported(&extractors::base::make_id([callee]));
+        let in_scope: Vec<String> = candidates
+            .into_iter()
+            .filter(|c| !self.owner_of.contains_key(c.as_str()) || imported(c) || by_name)
+            .collect();
+        let local: Vec<String> = in_scope
+            .iter()
+            .filter(|c| same_file.contains(c.as_str()))
+            .cloned()
+            .collect();
+        if local.is_empty() { in_scope } else { local }
+    }
+}
 /// The ids of the nodes that carry a source file: a fresh one of these hides
 /// the same id in the resolution context; a sourceless stub does not
 /// (`_with_resolution_context`, Graphify 0.9.128, 5c5fbe0b).
@@ -3030,6 +3090,10 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
     // Which classes a bare Kotlin/Java call can reach, built on first use
     // (Graphify 0.9.102, #4935).
     let mut jvm_index: Option<JvmScope<'_>> = None;
+    // Method -> declaring class and class -> its supertypes over the edges
+    // and the resolution context, for Kotlin `::name` (Graphify 0.9.129,
+    // #5926), built on first use.
+    let mut kotlin_reference_index: Option<KotlinReferenceIndex> = None;
     // The tables borrow from `edges`; new edges are appended after the loop.
     let mut added = vec![];
     for &rc in raw {
@@ -3248,7 +3312,44 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         let cf = sf_file.get(sf).or_else(|| id_file.get(caller));
         let syms = cf.and_then(|f| symbols.get(f.as_str()));
         let mods = cf.and_then(|f| modules.get(f.as_str()));
-        if merge::family(sf) == Some("jvm") {
+        if rc
+            .rec_get("kotlin_function_reference")
+            .is_some_and(crate::build::truthy)
+        {
+            let index = kotlin_reference_index.get_or_insert_with(|| {
+                let mut index = KotlinReferenceIndex::default();
+                let mut add = |relation: &str, source: &str, target: &str| match relation {
+                    "method" => {
+                        index.owner_of.insert(target.to_string(), source.to_string());
+                    }
+                    "inherits" | "implements" => index
+                        .supertypes
+                        .entry(source.to_string())
+                        .or_default()
+                        .push(target.to_string()),
+                    _ => {}
+                };
+                for e in edges.iter() {
+                    add(rs(e, "relation"), rs(e, "source"), rs(e, "target"));
+                }
+                for e in context_edges {
+                    add(s(e, "relation"), s(e, "source"), s(e, "target"));
+                }
+                index
+            });
+            let same_file: FxHashSet<String> = cs
+                .iter()
+                .filter(|c| {
+                    id_source.get(c.as_str()).copied() == Some(sf)
+                        && !index.owner_of.contains_key(c.as_str())
+                })
+                .cloned()
+                .collect();
+            cs = index.candidates(cs, caller, callee, |id| syms.is_some_and(|s| s.contains(id)), &same_file);
+            if cs.is_empty() {
+                continue;
+            }
+        } else if merge::family(sf) == Some("jvm") {
             let index = jvm_index.get_or_insert_with(|| JvmScope::new(nodes, &edges[..]));
             cs = index.reachable(cs, caller, callee, |id| {
                 syms.is_some_and(|s| s.contains(id))

@@ -1107,6 +1107,7 @@ pub fn finish<E: Rec>(nodes: &mut [Value], edges: &mut [E], root: &Path, convert
         }
         e.rec_shift_remove("local_alias");
         e.rec_shift_remove("_python_plain_import");
+        e.rec_shift_remove("_python_plain_import_undotted");
         append_origin(e);
     });
 }

@@ -273,6 +273,16 @@ pub fn suppress_ambiguous_imports<P: PerFile>(
         // Plain-import provenance for the external member-call arm (33edd89).
         if module_binding == Some(Value::Bool(true)) {
             edge["_python_plain_import"] = Value::Bool(true);
+            // `import pkg` binds `pkg`; `import pkg.sub` binds `pkg` too, not
+            // `sub`, so only an undotted import binds its target's own name
+            // (Graphify 0.9.129, #5894).
+            if module
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|m| !m.is_empty() && !m.contains('.'))
+            {
+                edge["_python_plain_import_undotted"] = Value::Bool(true);
+            }
         }
         let module_binding = module_binding.is_some_and(|v| crate::build::truthy(&v));
         let marker =
