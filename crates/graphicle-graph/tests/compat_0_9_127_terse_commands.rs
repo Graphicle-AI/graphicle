@@ -758,9 +758,9 @@ fn printed_source_lines_are_redacted() {
 // cache across files, and the scan's limits.
 
 /// Upstream's `walk` prints each row, then, when it may go one hop further,
-/// walks every unvisited caller of the row's target (not only the row's own
-/// caller): the callers of `beta` come under the first row printed, as in
-/// Graphify 0.9.128's `cmd_callers` for the same graph.
+/// walks that row's own caller once (Graphify 0.9.129, #5921; 0.9.128
+/// walked every caller of the row's target under the first row): the
+/// callers of `beta` come under beta's row.
 #[test]
 fn callers_depth_two_matches_upstreams_tree() {
     let dir = tempfile::tempdir().unwrap();
@@ -790,8 +790,8 @@ fn callers_depth_two_matches_upstreams_tree() {
         r.out.lines().collect::<Vec<_>>(),
         vec![
             "a.py:1  alpha()",
-            "  e.py:3  entry()",
             "b.py:2  beta()",
+            "  e.py:3  entry()",
             "source scan agrees",
         ]
     );

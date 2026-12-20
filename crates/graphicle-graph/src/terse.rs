@@ -245,17 +245,20 @@ impl TerseGraph {
 
     /// `edge_src`: `_src` when the link carries one (a canonicalized legacy
     /// file flips the arc), else `source`.
-    fn edge_src(e: &Value) -> String {
+    pub fn edge_src(e: &Value) -> String {
         Self::end(e, "_src", "source")
     }
 
-    fn edge_tgt(e: &Value) -> String {
+    pub fn edge_tgt(e: &Value) -> String {
         Self::end(e, "_tgt", "target")
     }
 
+    /// The marker when it is set: a missing, null or empty marker falls
+    /// back to the plain end (Graphify 0.9.129, #5905); any other value,
+    /// `0` included, is the end.
     fn end(e: &Value, marker: &str, key: &str) -> String {
         match e.get(marker) {
-            Some(v) if crate::build::truthy(v) => crate::python_compat::string(v),
+            Some(v) if !v.is_null() && v.as_str() != Some("") => crate::python_compat::string(v),
             _ => crate::python_compat::string(e.get(key).unwrap_or(&Value::Null)),
         }
     }
@@ -545,24 +548,30 @@ fn sort_rows(rows: &mut [Row]) {
     rows.sort_by(|a, b| (&a.0, a.1.unwrap_or(0), &a.2).cmp(&(&b.0, b.1.unwrap_or(0), &b.2)));
 }
 
-/// `_caller_rows`: (file, line, caller label) of every call site into
-/// `target`.
-fn caller_rows(graph: &TerseGraph, target: &str) -> Vec<Row> {
-    let mut rows = vec![];
+/// A call site into a target: (file, line, caller label, caller id).
+type CallerRow = (String, Option<u64>, String, String);
+
+/// `_caller_rows`: (file, line, caller label, caller id) of every call site
+/// into `target` (the caller id since Graphify 0.9.129, #5921).
+fn caller_rows(graph: &TerseGraph, target: &str) -> Vec<CallerRow> {
+    let mut rows: Vec<CallerRow> = vec![];
     let mut seen = HashSet::new();
     for e in &graph.links {
         if !TerseGraph::relation_in(e, &CALL_RELATIONS) || TerseGraph::edge_tgt(e) != target {
             continue;
         }
-        let caller = graph.label_of(&TerseGraph::edge_src(e));
+        let caller_id = TerseGraph::edge_src(e);
+        let caller = graph.label_of(&caller_id);
         for (f, ln) in edge_sites(e) {
-            let key = (f, ln, caller.clone());
+            let key = (f, ln, caller.clone(), caller_id.clone());
             if seen.insert(key.clone()) {
                 rows.push(key);
             }
         }
     }
-    sort_rows(&mut rows);
+    rows.sort_by(|a, b| {
+        (&a.0, a.1.unwrap_or(0), &a.2, &a.3).cmp(&(&b.0, b.1.unwrap_or(0), &b.2, &b.3))
+    });
     rows
 }
 
@@ -603,11 +612,9 @@ pub fn cmd_callers(graph: &TerseGraph, name: &str, depth: u64) -> Answer {
 }
 
 struct Frame {
-    tid: String,
     level: u64,
-    rows: Vec<Row>,
+    rows: Vec<CallerRow>,
     i: usize,
-    callers: Option<(Vec<String>, usize)>,
 }
 
 /// `cmd_callers`: every call site into `name` (callers of callers, indented
@@ -619,63 +626,37 @@ pub fn cmd_callers_with(graph: &TerseGraph, name: &str, depth: u64, scan: Scanne
         Err(code) => return a.done(code),
     };
     let target = field(node, "id");
-    // Callers of each node by call edge, in link order (the recursion
-    // visits them in that order, as upstream's nested loop does).
-    let mut callers_of: HashMap<String, Vec<String>> = HashMap::new();
-    for e in &graph.links {
-        if TerseGraph::relation_in(e, &CALL_RELATIONS) {
-            callers_of
-                .entry(TerseGraph::edge_tgt(e))
-                .or_default()
-                .push(TerseGraph::edge_src(e));
-        }
-    }
     let mut graph_sites: HashSet<(String, u64)> = HashSet::new();
     let mut visited: HashSet<String> = HashSet::from([target.clone()]);
     // Upstream recurses; an explicit stack keeps a deep call tree off the
-    // thread's stack and prints the same lines in the same order.
-    let frame = |tid: String, level: u64| Frame {
-        rows: caller_rows(graph, &tid),
-        tid,
+    // thread's stack and prints the same lines in the same order. Each row
+    // recurses only into its own caller, once (Graphify 0.9.129, #5921):
+    // a caller's callers come under the first row that names it.
+    let frame = |tid: &str, level: u64| Frame {
+        rows: caller_rows(graph, tid),
         level,
         i: 0,
-        callers: None,
     };
-    let mut stack = vec![frame(target.clone(), 0)];
+    let mut stack = vec![frame(&target, 0)];
     while let Some(top) = stack.last_mut() {
-        if let Some((list, j)) = &mut top.callers {
-            if *j < list.len() {
-                let src = list[*j].clone();
-                *j += 1;
-                if visited.insert(src.clone()) {
-                    let level = top.level + 1;
-                    stack.push(frame(src, level));
-                }
-                continue;
-            }
-            top.callers = None;
-            top.i += 1;
-            continue;
-        }
-        let Some((f, ln, caller)) = top.rows.get(top.i).cloned() else {
+        let Some((f, ln, caller, caller_id)) = top.rows.get(top.i).cloned() else {
             stack.pop();
             continue;
         };
+        top.i += 1;
+        let level = top.level;
         a.out(format!(
             "{}{}  {caller}",
-            "  ".repeat(top.level as usize),
+            "  ".repeat(level as usize),
             site_loc(&f, ln)
         ));
-        if top.level == 0
+        if level == 0
             && let Some(l) = ln.filter(|l| *l > 0)
         {
             graph_sites.insert((f.clone(), l));
         }
-        if top.level + 1 < depth {
-            let list = callers_of.get(&top.tid).cloned().unwrap_or_default();
-            top.callers = Some((list, 0));
-        } else {
-            top.i += 1;
+        if level + 1 < depth && visited.insert(caller_id.clone()) {
+            stack.push(frame(&caller_id, level + 1));
         }
     }
 
@@ -975,12 +956,22 @@ pub fn cmd_chain(graph: &TerseGraph, from: &str, to: &str) -> Answer {
         queue.push_back(sid.clone());
     }
     let mut found = None;
+    // The edge that closes a cycle back onto a start that is also a goal
+    // (`chain f f` for a recursive f, or f -> g -> f): the start is already
+    // seen, so the plain step below would never reach it again (Graphify
+    // 0.9.129, #5948).
+    let mut closing: Option<(String, usize)> = None;
     'search: while let Some(cur) = queue.pop_front() {
         if goal_ids.contains(&cur) && !start_ids.contains(&cur) {
             found = Some(cur);
             break;
         }
         for (next, edge) in adj.get(&cur).into_iter().flatten() {
+            if start_ids.contains(next) && goal_ids.contains(next) {
+                found = Some(next.clone());
+                closing = Some((cur.clone(), *edge));
+                break 'search;
+            }
             if seen.insert(next.clone()) {
                 prev.insert(next.clone(), (cur.clone(), *edge));
                 queue.push_back(next.clone());
@@ -997,6 +988,10 @@ pub fn cmd_chain(graph: &TerseGraph, from: &str, to: &str) -> Answer {
     };
     let mut path = vec![];
     let mut cur = found;
+    if let Some((from_node, edge)) = closing {
+        path.push(edge);
+        cur = from_node;
+    }
     while let Some((parent, edge)) = prev.get(&cur) {
         path.push(*edge);
         cur = parent.clone();
@@ -1024,8 +1019,66 @@ pub fn cmd_chain(graph: &TerseGraph, from: &str, to: &str) -> Answer {
     a.done(EXIT_OK)
 }
 
-/// `cmd_importers`: the files that import `target` (a file or module, by
-/// id, label, label stem, or source file name or stem).
+/// A `/` path as `PurePosixPath` prints it: empty and `.` parts dropped,
+/// a leading `/` kept, `.` for nothing.
+fn posix_norm(path: &str) -> String {
+    let parts: Vec<&str> = path
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    let lead = if path.starts_with('/') { "/" } else { "" };
+    let joined = format!("{lead}{}", parts.join("/"));
+    if joined.is_empty() {
+        ".".to_string()
+    } else {
+        joined
+    }
+}
+
+/// `_module_file_ids` (Graphify 0.9.129, #5946): the nodes of the file a
+/// dotted module name (`pkg.store`, `com.acme.Util`) names:
+/// `pkg/store.<ext>` or the package's `pkg/store/__init__.<ext>`, matched
+/// on whole path parts from the end of `source_file`.
+fn module_file_ids(graph: &TerseGraph, target: &str) -> HashSet<String> {
+    static MODULE_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$").expect("module name pattern")
+    });
+    let mut ids = HashSet::new();
+    if !MODULE_NAME.is_match(target) {
+        return ids;
+    }
+    let module = target.replace('.', "/");
+    for id in &graph.order {
+        let sf = norm_path(&field(&graph.nodes[id], "source_file"));
+        let p = posix_norm(&sf);
+        let name = p.rsplit('/').next().unwrap_or("");
+        let ext = suffix(&p);
+        let mut stem = if ext.is_empty() {
+            sf.clone()
+        } else {
+            p[..p.len() - ext.len()].to_string()
+        };
+        if &name[..name.len() - ext.len()] == "__init__" {
+            stem = match p.rfind('/') {
+                Some(0) => "/".to_string(),
+                Some(i) => p[..i].to_string(),
+                None => ".".to_string(),
+            };
+        }
+        if stem == module || stem.ends_with(&format!("/{module}")) {
+            ids.insert(id.clone());
+        }
+    }
+    ids
+}
+
+/// `cmd_importers`: the files that import `target`. A node of a source
+/// file matches by that file's name or stem (`store`, `store.py`,
+/// `foo.test` for foo.test.ts), never by its own label, and a file named
+/// exactly like the target wins over files that only have it as their stem;
+/// a node with no source file (an external module) matches by label, any
+/// node by id; failing all that, a dotted module name names its file
+/// (Graphify 0.9.129, #5952 and #5946).
 pub fn cmd_importers(graph: &TerseGraph, target: &str) -> Answer {
     let mut a = Answer::default();
     let bn = basename(target);
@@ -1033,20 +1086,32 @@ pub fn cmd_importers(graph: &TerseGraph, target: &str) -> Answer {
         .into_iter()
         .collect();
     let mut target_ids = HashSet::new();
+    let mut exact_ids = HashSet::new();
+    let mut stem_ids = HashSet::new();
     for id in &graph.order {
         let n = &graph.nodes[id];
         let label = field(n, "label");
-        let sf_bn = basename(&field(n, "source_file"));
-        let cands = [
-            id.clone(),
-            label.clone(),
-            stem_of(&label).to_string(),
-            sf_bn.clone(),
-            stem_of(&sf_bn).to_string(),
-        ];
-        if cands.iter().any(|c| wanted.contains(c)) {
+        let sf = field(n, "source_file");
+        if id == target {
+            target_ids.insert(id.clone());
+        } else if !sf.is_empty() {
+            let bsf = basename(&sf);
+            if bsf == bn {
+                exact_ids.insert(id.clone());
+            } else if stem_of(&bsf) == bn {
+                stem_ids.insert(id.clone());
+            }
+        } else if wanted.contains(&label) || wanted.contains(stem_of(&label)) {
             target_ids.insert(id.clone());
         }
+    }
+    target_ids.extend(if exact_ids.is_empty() {
+        stem_ids
+    } else {
+        exact_ids
+    });
+    if target_ids.is_empty() {
+        target_ids = module_file_ids(graph, target);
     }
     if target_ids.is_empty() {
         a.err(format!("not found: no file or module matching '{target}'"));
@@ -1088,12 +1153,14 @@ pub fn cmd_importers(graph: &TerseGraph, target: &str) -> Answer {
 /// `cmd_tests`: the call sites into `name` that lie in test files.
 pub fn cmd_tests(graph: &TerseGraph, name: &str) -> Answer {
     let mut a = Answer::default();
-    let nodes = resolve(graph, name);
-    if nodes.is_empty() {
-        let code = not_found(&mut a, name);
-        return a.done(code);
-    }
-    let target_ids: HashSet<String> = nodes.iter().map(|n| field(n, "id")).collect();
+    // Like callers and callees, fail closed on an ambiguous name: merging
+    // the tests of every same-named definition would report tests of
+    // unrelated code (Graphify 0.9.129, #5943).
+    let node = match resolve_one(graph, name, &mut a) {
+        Ok(n) => n,
+        Err(code) => return a.done(code),
+    };
+    let target_ids: HashSet<String> = HashSet::from([field(node, "id")]);
     let mut rows = vec![];
     let mut seen = HashSet::new();
     for e in &graph.links {
@@ -1123,7 +1190,7 @@ pub fn cmd_tests(graph: &TerseGraph, name: &str) -> Answer {
     if rows.is_empty() {
         a.out(format!(
             "no tests found exercising {}",
-            field(nodes[0], "label")
+            field(node, "label")
         ));
         return a.done(EXIT_OK);
     }
@@ -1139,16 +1206,25 @@ pub fn cmd_tests(graph: &TerseGraph, name: &str) -> Answer {
 pub fn cmd_outline(graph: &TerseGraph, target: &str) -> Answer {
     let mut a = Answer::default();
     let bn = basename(target);
-    let wanted: HashSet<String> = [target.to_string(), bn.clone(), stem_of(&bn).to_string()]
-        .into_iter()
-        .collect();
-    let mut source_files: HashSet<String> = HashSet::new();
+    // The target names a file, so it matches each node's source file only,
+    // never a symbol or heading named like it; a file named exactly like the
+    // target wins, else the target is a stem (`config` -> config.py,
+    // `foo.test` -> foo.test.ts) (Graphify 0.9.129, #5950).
+    let mut exact: HashSet<String> = HashSet::new();
+    let mut by_stem: HashSet<String> = HashSet::new();
     for n in graph.nodes() {
         let sf = field(n, "source_file");
-        if wanted.contains(&field(n, "label")) || wanted.contains(&basename(&sf)) {
-            source_files.insert(sf);
+        if sf.is_empty() {
+            continue;
+        }
+        let bsf = basename(&sf);
+        if bsf == bn {
+            exact.insert(sf);
+        } else if stem_of(&bsf) == bn {
+            by_stem.insert(sf);
         }
     }
+    let source_files = if exact.is_empty() { by_stem } else { exact };
     if source_files.is_empty() {
         a.err(format!("not found: no file matching '{target}'"));
         return a.done(EXIT_NOT_FOUND);
