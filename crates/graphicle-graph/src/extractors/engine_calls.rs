@@ -350,14 +350,19 @@ impl<'a, 't> Engine<'a, 't> {
                 returns.insert(source.to_string(), resolved_target);
             }
         }
+        let owner_labels: BTreeMap<&str, &str> = self
+            .nodes
+            .iter()
+            .map(|n| {
+                (
+                    n["id"].as_str().unwrap_or(""),
+                    n["label"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
         for (method, body) in &self.bodies {
             if let Some(owner) = owners.get(method) {
-                let owner_label = self
-                    .nodes
-                    .iter()
-                    .find(|n| n["id"] == owner.as_str())
-                    .and_then(|n| n["label"].as_str())
-                    .unwrap_or("");
+                let owner_label = owner_labels.get(owner.as_str()).copied().unwrap_or("");
                 if kotlin_returns_this(*body, owner_label, self.source) {
                     returns.insert(method.clone(), owner.clone());
                 }
