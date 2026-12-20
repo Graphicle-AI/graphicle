@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.128 (b2d70c5c), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.131 (05849b4d), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/cluster.py
 //! Community policies translated from graphify/cluster.py. The Leiden kernel is
 //! the very same native dependency used by the pinned Python implementation.
