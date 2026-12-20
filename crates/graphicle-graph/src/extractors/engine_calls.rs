@@ -287,6 +287,7 @@ impl<'a, 't> Engine<'a, 't> {
         if self.kotlin_returns.is_some() {
             return;
         }
+        let owners = self.kotlin_method_owners().clone();
         let labels: BTreeMap<&str, &str> = self
             .nodes
             .iter()
@@ -349,7 +350,6 @@ impl<'a, 't> Engine<'a, 't> {
                 returns.insert(source.to_string(), resolved_target);
             }
         }
-        let owners = self.kotlin_method_owners().clone();
         for (method, body) in &self.bodies {
             if let Some(owner) = owners.get(method) {
                 let owner_label = self
@@ -2695,9 +2695,9 @@ impl<'a, 't> Engine<'a, 't> {
         // parameters) bind as well as the caller's (Graphify 0.9.131, #6132).
         let mut bound = self.java_bound.get(caller).cloned().unwrap_or_default();
         bound.extend(extra.iter().cloned());
-        if let Some(chain) = chain.and_then(|chain| {
-            java_type_chain_leaf(chain, &receivers.java, &bound, &field_names)
-        }) {
+        if let Some(chain) = chain
+            .and_then(|chain| java_type_chain_leaf(chain, &receivers.java, &bound, &field_names))
+        {
             raw["java_receiver_chain"] = chain;
         }
     }
@@ -2709,11 +2709,11 @@ impl<'a, 't> Engine<'a, 't> {
         let mut class = self.class_parent.get(owner).cloned().unwrap_or_default();
         let mut seen = BTreeSet::new();
         while !class.is_empty() && seen.insert(class.clone()) {
-            if self
-                .up_chain(&class)
-                .iter()
-                .any(|c| self.java_field_names.get(c).is_some_and(|f| f.contains(name)))
-            {
+            if self.up_chain(&class).iter().any(|c| {
+                self.java_field_names
+                    .get(c)
+                    .is_some_and(|f| f.contains(name))
+            }) {
                 return true;
             }
             class = self.class_parent.get(&class).cloned().unwrap_or_default();
@@ -3236,8 +3236,11 @@ impl<'a, 't> Engine<'a, 't> {
                 .iter()
                 .map(|(caller, body)| (body.id(), caller.clone()))
                 .collect();
-            let initializer_ids: BTreeSet<usize> =
-                self.initializers.iter().map(|(_, init)| init.id()).collect();
+            let initializer_ids: BTreeSet<usize> = self
+                .initializers
+                .iter()
+                .map(|(_, init)| init.id())
+                .collect();
             callers.extend(
                 self.initializers
                     .iter()
@@ -3496,14 +3499,14 @@ impl<'a, 't> Engine<'a, 't> {
             let id = n["id"].as_str().unwrap_or("");
             if self.callable.contains(id) {
                 let class = self.classes.contains(id);
+                // Its label names the base type (Graphify 0.9.131, #6108).
+                let anonymous = class && self.java_anonymous.contains(id);
                 n["_callable"] = json!(true);
                 if class {
                     n["_callable_class"] = json!(true);
-                    // Its label names the base type (Graphify 0.9.131,
-                    // #6108).
-                    if self.java_anonymous.contains(id) {
-                        n["_java_anonymous"] = json!(true);
-                    }
+                }
+                if anonymous {
+                    n["_java_anonymous"] = json!(true);
                 }
             }
         }

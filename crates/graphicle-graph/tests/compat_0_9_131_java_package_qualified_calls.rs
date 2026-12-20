@@ -59,8 +59,7 @@ fn find(result: &Value, label: &str, id_contains: &str) -> String {
         .to_string()
 }
 
-const APP: &str =
-    "package app;\npublic class MathUtil { public static int add(int a, int b) { return a + b; } }\n";
+const APP: &str = "package app;\npublic class MathUtil { public static int add(int a, int b) { return a + b; } }\n";
 
 #[test]
 fn package_qualified_static_method_call_resolves() {

@@ -91,10 +91,10 @@ pub fn enum_text(data: &[u8]) -> Vec<u8> {
 pub fn is_foundation_enum_header(head: &[u8]) -> bool {
     let text = enum_text(head);
     let text = ENUM_DIRECTIVE.replace_all(&text, &b""[..]);
-    let text = match ENUM_NONNULL_WRAP.captures(&text) {
-        Some(wrapped) => wrapped[1].to_vec(),
-        None => text.into_owned(),
-    };
+    let inner = ENUM_NONNULL_WRAP
+        .captures(&text)
+        .map(|wrapped| wrapped[1].to_vec());
+    let text = inner.unwrap_or_else(|| text.into_owned());
     let text = ENUM_TRAILER_ANY.replace_all(&text, &b"};"[..]);
     ENUM_ONLY_HEADER.is_match(&text)
 }

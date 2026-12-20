@@ -108,7 +108,11 @@ fn setup_code_calls_belong_to_the_class() {
         ("fromInstanceBlock", 11),
         ("fromLambda", 12),
     ] {
-        let want = ("A".to_string(), format!("A.java:.{callee}()"), format!("L{line}"));
+        let want = (
+            "A".to_string(),
+            format!("A.java:.{callee}()"),
+            format!("L{line}"),
+        );
         assert!(calls.contains(&want), "{want:?} in {calls:?}");
     }
 }
@@ -126,7 +130,10 @@ fn a_field_typed_receiver_resolves_across_files() {
 fn an_inherited_field_receiver_resolves() {
     let calls = calls(&[
         ("Base.java", BASE),
-        ("A.java", "package p;\npublic class A extends Base {\n  int g = inh.make();\n}\n"),
+        (
+            "A.java",
+            "package p;\npublic class A extends Base {\n  int g = inh.make();\n}\n",
+        ),
     ]);
     assert!(has(&calls, "A", "Helper.java:.make()"), "{calls:?}");
 }
@@ -230,7 +237,11 @@ fn an_anonymous_class_body_is_not_counted_twice() {
         .filter(|(_, b)| b == "A.java:.other()")
         .map(|(a, _)| a)
         .collect();
-    assert_eq!(sources, BTreeSet::from([".meth()".to_string()]), "{calls:?}");
+    assert_eq!(
+        sources,
+        BTreeSet::from([".meth()".to_string()]),
+        "{calls:?}"
+    );
 }
 
 #[test]
@@ -261,7 +272,10 @@ fn a_nested_methods_parameter_does_not_hide_an_inherited_field() {
             "package p;\npublic class A extends Base {{\n  static int use(Sink s, int v) {{ return v; }}\n{scope}}}\n"
         );
         let calls = calls(&[("Base.java", BASE), ("Sink.java", SINK), ("A.java", &a)]);
-        assert!(targets(&calls).contains("Helper.java:.make()"), "{scope}: {calls:?}");
+        assert!(
+            targets(&calls).contains("Helper.java:.make()"),
+            "{scope}: {calls:?}"
+        );
     }
 }
 
@@ -275,7 +289,10 @@ fn a_nested_methods_own_parameter_is_never_the_inherited_field() {
     ] {
         let a = format!("package p;\npublic class A extends Base {{\n{scope}}}\n");
         let calls = calls(&[("Base.java", BASE), ("Sink.java", SINK), ("A.java", &a)]);
-        assert!(!targets(&calls).contains("Helper.java:.run()"), "{scope}: {calls:?}");
+        assert!(
+            !targets(&calls).contains("Helper.java:.run()"),
+            "{scope}: {calls:?}"
+        );
     }
 }
 
@@ -287,7 +304,10 @@ fn a_compact_constructor_walked_in_place_keeps_its_locals() {
     ] {
         let a = format!("package p;\npublic class A extends Base {{\n{scope}}}\n");
         let calls = calls(&[("Base.java", BASE), ("A.java", &a)]);
-        assert!(!targets(&calls).contains("Helper.java:.run()"), "{scope}: {calls:?}");
+        assert!(
+            !targets(&calls).contains("Helper.java:.run()"),
+            "{scope}: {calls:?}"
+        );
     }
 }
 
@@ -303,7 +323,10 @@ fn a_name_scoped_to_a_subtree_does_not_hide_an_inherited_field_outside_it() {
     ] {
         let a = format!("package p;\npublic class A extends Base {{\n{USE}{scope}}}\n");
         let calls = calls(&[("Base.java", BASE), ("A.java", &a)]);
-        assert!(targets(&calls).contains("Helper.java:.make()"), "{scope}: {calls:?}");
+        assert!(
+            targets(&calls).contains("Helper.java:.make()"),
+            "{scope}: {calls:?}"
+        );
     }
 }
 
@@ -317,7 +340,10 @@ fn a_name_scoped_to_a_subtree_still_shadows_the_field_inside_it() {
     ] {
         let a = format!("package p;\npublic class A extends Base {{\n{scope}}}\n");
         let calls = calls(&[("Base.java", BASE), ("A.java", &a)]);
-        assert!(!targets(&calls).contains("Helper.java:.run()"), "{scope}: {calls:?}");
+        assert!(
+            !targets(&calls).contains("Helper.java:.run()"),
+            "{scope}: {calls:?}"
+        );
     }
 }
 
@@ -331,6 +357,9 @@ fn a_local_enum_or_interface_field_still_shadows_the_inherited_field() {
     ] {
         let a = format!("package p;\npublic class A extends Base {{\n{scope}}}\n");
         let calls = calls(&[("Base.java", BASE), ("A.java", &a)]);
-        assert!(!targets(&calls).contains("Helper.java:.run()"), "{scope}: {calls:?}");
+        assert!(
+            !targets(&calls).contains("Helper.java:.run()"),
+            "{scope}: {calls:?}"
+        );
     }
 }

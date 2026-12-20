@@ -126,7 +126,11 @@ class Client : View.Listener {
             assert_eq!(targets.len(), 1, "{case}");
             assert_eq!(targets[0]["label"], "Listener", "{case}");
             let expected = if include_definition { "View.java" } else { "" };
-            assert_eq!(relative(&root, &targets[0]["source_file"]), expected, "{case}");
+            assert_eq!(
+                relative(&root, &targets[0]["source_file"]),
+                expected,
+                "{case}"
+            );
             let dispatch: BTreeSet<(String, String)> = edges(&result)
                 .iter()
                 .filter(|e| e["relation"] == "dispatches_to")
@@ -139,7 +143,9 @@ class Client : View.Listener {
                 );
             }
             assert!(
-                !dispatch.iter().any(|(source, _)| source == "Registration.java"),
+                !dispatch
+                    .iter()
+                    .any(|(source, _)| source == "Registration.java"),
                 "{case}: {dispatch:?}"
             );
         }
@@ -191,7 +197,9 @@ class Worker implements View.Listener {
         .collect();
     assert_eq!(anonymous.len(), 1, "{anonymous:?}");
     assert!(nodes.iter().any(|n| n["label"] == "Worker"));
-    assert!(!edges(&data).iter().any(|e| {
-        e["relation"] == "implements" && e["target"] == anonymous[0]["id"]
-    }));
+    assert!(
+        !edges(&data)
+            .iter()
+            .any(|e| { e["relation"] == "implements" && e["target"] == anonymous[0]["id"] })
+    );
 }

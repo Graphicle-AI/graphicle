@@ -78,8 +78,16 @@ fn pairs(calls: &Calls) -> BTreeSet<(String, String)> {
 
 fn free() -> String {
     [
-        "f_base", "f_field", "f_body", "f_deleg", "f_brace", "f_lambda", "f_out", "f_tmpl",
-        "f_try", "f_handler",
+        "f_base",
+        "f_field",
+        "f_body",
+        "f_deleg",
+        "f_brace",
+        "f_lambda",
+        "f_out",
+        "f_tmpl",
+        "f_try",
+        "f_handler",
     ]
     .iter()
     .map(|name| format!("int {name}() {{ return 0; }}\n"))
@@ -91,7 +99,11 @@ fn initializer_list_calls_belong_to_the_constructor() {
     let cases: [(&str, &[(&str, &str)]); 7] = [
         (
             "struct Base { Base(int) {} };\nstruct A : Base { A() : Base(f_base()), v(f_field()) { f_body(); } int v; };\n",
-            &[(".A()", "f_base()"), (".A()", "f_field()"), (".A()", "f_body()")],
+            &[
+                (".A()", "f_base()"),
+                (".A()", "f_field()"),
+                (".A()", "f_body()"),
+            ],
         ),
         (
             "struct B { B(int); B() : B(f_deleg()) {} };\n",
@@ -133,13 +145,13 @@ fn initializer_list_calls_belong_to_the_constructor() {
 #[test]
 fn an_initializer_call_keeps_its_own_line() {
     let code = free() + "struct G { G(); int v; };\nG::G()\n    : v(f_out())\n{}\n";
-    let line = code
-        .lines()
-        .position(|l| l == "    : v(f_out())")
-        .unwrap()
-        + 1;
+    let line = code.lines().position(|l| l == "    : v(f_out())").unwrap() + 1;
     let calls = calls(&[("a.cpp", &code)]);
-    let want = ("G::G()".to_string(), "f_out()".to_string(), format!("L{line}"));
+    let want = (
+        "G::G()".to_string(),
+        "f_out()".to_string(),
+        format!("L{line}"),
+    );
     assert!(calls.contains(&want), "{calls:?}");
 }
 
@@ -160,7 +172,10 @@ fn a_member_call_on_a_constructor_parameter_resolves_across_files() {
 
 #[test]
 fn a_member_function_called_in_the_list_resolves_to_the_class() {
-    let calls = calls(&[("a.cpp", "struct E { E() : v(own()) {} int own(); int v; };\n")]);
+    let calls = calls(&[(
+        "a.cpp",
+        "struct E { E() : v(own()) {} int own(); int v; };\n",
+    )]);
     assert!(
         pairs(&calls).contains(&(".E()".to_string(), ".own()".to_string())),
         "{calls:?}"
@@ -190,8 +205,14 @@ fn the_body_keeps_its_own_local_callables() {
     let code = free()
         + "int make() { return 1; }\nstruct S { S() : v(f_field()) { auto make = [] { return 0; }; v = make(); } int v; };\n";
     let found = pairs(&calls(&[("a.cpp", &code)]));
-    assert!(found.contains(&(".S()".to_string(), "f_field()".to_string())), "{found:?}");
-    assert!(!found.contains(&(".S()".to_string(), "make()".to_string())), "{found:?}");
+    assert!(
+        found.contains(&(".S()".to_string(), "f_field()".to_string())),
+        "{found:?}"
+    );
+    assert!(
+        !found.contains(&(".S()".to_string(), "make()".to_string())),
+        "{found:?}"
+    );
 }
 
 #[test]
