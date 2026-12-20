@@ -93,7 +93,7 @@ fn a_method_of_an_embedded_struct_is_promoted() {
     for embed in ["Base", "*Base"] {
         let s = run(&format!("type S struct{{ {embed} }}"), "s.Log(\"x\")");
         assert_eq!(
-            targets(&[("svc/base.go", BASE), ("svc/s.go", &s)]),
+            targets(&[("svc/base.go", BASE), ("svc/s.go", s.as_str())]),
             vec!["Base.Log"],
             "{embed}"
         );
@@ -123,7 +123,7 @@ fn a_method_two_embeddings_deep_is_promoted() {
     let base = format!("{BASE}\ntype Mid struct{{ Base }}\n");
     let s = run("type S struct{ Mid }", "s.Log(\"x\")");
     assert_eq!(
-        targets(&[("svc/base.go", &base), ("svc/s.go", &s)]),
+        targets(&[("svc/base.go", base.as_str()), ("svc/s.go", s.as_str())]),
         vec!["Base.Log"]
     );
 }
@@ -152,7 +152,7 @@ fn the_types_own_method_wins_over_a_promoted_one() {
         "s.Log(\"x\")",
     );
     assert_eq!(
-        targets(&[("svc/base.go", BASE), ("svc/s.go", &s)]),
+        targets(&[("svc/base.go", BASE), ("svc/s.go", s.as_str())]),
         vec!["S.Log"]
     );
 }
@@ -162,7 +162,7 @@ fn the_shallowest_promoted_method_wins() {
     let base = format!("{BASE}\ntype Mid struct{{ Base }}\n\nfunc (m Mid) Log(msg string) {{}}\n");
     let s = run("type S struct{ Mid }", "s.Log(\"x\")");
     assert_eq!(
-        targets(&[("svc/base.go", &base), ("svc/s.go", &s)]),
+        targets(&[("svc/base.go", base.as_str()), ("svc/s.go", s.as_str())]),
         vec!["Mid.Log"]
     );
 }
@@ -188,7 +188,7 @@ fn an_ambiguous_or_hidden_promotion_stays_unresolved() {
     ] {
         let s = run(type_decl, "s.Log(\"x\")");
         assert_eq!(
-            targets(&[("svc/base.go", BASE), ("svc/s.go", &s)]),
+            targets(&[("svc/base.go", BASE), ("svc/s.go", s.as_str())]),
             Vec::<String>::new(),
             "{type_decl}"
         );
@@ -214,7 +214,7 @@ fn an_outside_type_above_the_match_blocks_it() {
     let base = format!("{BASE}\ntype Mid struct{{ Base }}\n");
     assert_eq!(
         targets(&[
-            ("svc/base.go", &base),
+            ("svc/base.go", base.as_str()),
             (
                 "svc/s.go",
                 "package svc\n\nimport \"bufio\"\n\ntype S struct {\n\t*bufio.Writer\n\tMid\n}\n\nfunc (s *S) Run() { s.Log(\"x\") }\n"
@@ -227,7 +227,7 @@ fn an_outside_type_above_the_match_blocks_it() {
 #[test]
 fn an_embedding_cycle_terminates() {
     let s = run("type S struct{ *T }\ntype T struct{ *S }", "s.Missing()");
-    assert_eq!(targets(&[("svc/s.go", &s)]), Vec::<String>::new());
+    assert_eq!(targets(&[("svc/s.go", s.as_str())]), Vec::<String>::new());
 }
 
 /// Only the caller changes; the structs' `embeds` edges and field names come

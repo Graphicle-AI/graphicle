@@ -132,7 +132,7 @@ fn initializer_list_calls_belong_to_the_constructor() {
     ];
     for (code, expected) in cases {
         let source = free() + code;
-        let found = pairs(&calls(&[("a.cpp", &source)]));
+        let found = pairs(&calls(&[("a.cpp", source.as_str())]));
         for (a, b) in expected {
             assert!(
                 found.contains(&(a.to_string(), b.to_string())),
@@ -146,7 +146,7 @@ fn initializer_list_calls_belong_to_the_constructor() {
 fn an_initializer_call_keeps_its_own_line() {
     let code = free() + "struct G { G(); int v; };\nG::G()\n    : v(f_out())\n{}\n";
     let line = code.lines().position(|l| l == "    : v(f_out())").unwrap() + 1;
-    let calls = calls(&[("a.cpp", &code)]);
+    let calls = calls(&[("a.cpp", code.as_str())]);
     let want = (
         "G::G()".to_string(),
         "f_out()".to_string(),
@@ -204,7 +204,7 @@ fn a_member_named_like_a_function_is_not_a_call() {
 fn the_body_keeps_its_own_local_callables() {
     let code = free()
         + "int make() { return 1; }\nstruct S { S() : v(f_field()) { auto make = [] { return 0; }; v = make(); } int v; };\n";
-    let found = pairs(&calls(&[("a.cpp", &code)]));
+    let found = pairs(&calls(&[("a.cpp", code.as_str())]));
     assert!(
         found.contains(&(".S()".to_string(), "f_field()".to_string())),
         "{found:?}"
@@ -224,7 +224,7 @@ fn an_overload_keeps_its_own_parameters() {
         let header = format!(
             "#include <string>\nclass Slice {{\n public:\n  {member}\n  Slice(const char* s) : data_(s) {{}}\n  const char* data() const {{ return data_; }}\n private:\n  const char* data_;\n}};\n"
         );
-        let found = pairs(&calls(&[("a.h", &header)]));
+        let found = pairs(&calls(&[("a.h", header.as_str())]));
         assert!(
             !found.contains(&(".Slice()".to_string(), ".data()".to_string())),
             "{member}: {found:?}"
@@ -256,7 +256,7 @@ fn a_name_declared_in_the_list_is_local() {
         let code = format!(
             "int make() {{ return 0; }}\ntemplate <class F> int apply(F f);\nstruct S {{ {ctor} int v; }};\n"
         );
-        let calls = calls(&[("a.cpp", &code)]);
+        let calls = calls(&[("a.cpp", code.as_str())]);
         assert!(!calls.iter().any(|c| c.0 == ".S()"), "{ctor}: {calls:?}");
     }
 }

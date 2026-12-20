@@ -1429,6 +1429,56 @@ pub(crate) fn github_clone_target(url: &str) -> Option<(String, String, String)>
     Some((git_url, cap[1].to_string(), cap[2].to_string()))
 }
 
+#[cfg(all(test, windows))]
+mod windows_stop_tests {
+    use super::{STOP, console_stop};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn ctrl_c_and_ctrl_break_set_stop() {
+        assert_eq!(console_stop(2), 0);
+        assert!(!STOP.load(Ordering::Relaxed));
+        assert_eq!(console_stop(0), 1);
+        assert!(STOP.load(Ordering::Relaxed));
+        STOP.store(false, Ordering::Relaxed);
+        assert_eq!(console_stop(1), 1);
+        assert!(STOP.load(Ordering::Relaxed));
+        STOP.store(false, Ordering::Relaxed);
+    }
+}
+/// `graphicle cycles` (Graphify 0.9.123, 867fff72, b1233c92): circular
+/// import dependencies at the file level, shortest first.
+pub fn cycles(a: &Args, out: &mut Output) -> Result<()> {
+    check_flag_values("cycles", a)?;
+    let max_length = a
+        .number("max-length", 5)
+        .map_err(|_| "--max-length must be an integer".to_string())?;
+    let top = a
+        .number("top", 20)
+        .map_err(|_| "--top must be an integer".to_string())?;
+    if max_length < 1 {
+        return Err("--max-length must be >= 1".into());
+    }
+    if top < 0 {
+        return Err("--top must be >= 0".into());
+    }
+    let gp = crate::cli_state::resolve(&a.graph());
+    if !gp.exists() {
+        return Err(format!("graph file not found: {}", gp.display()).into());
+    }
+    if gp.extension().and_then(|e| e.to_str()) != Some("json") {
+        return Err("graph file must be a .json file".into());
+    }
+    let g = crate::serve_socket::shared_graph(&gp)?;
+    let found = crate::analyze::find_import_cycles(&g, max_length, top)?;
+    if a.flag("json") {
+        out.value(&json!(found));
+    } else {
+        out.line(crate::analyze::format_import_cycles_text(&found));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod clone_url_tests {
     use super::github_clone_target;
@@ -1504,54 +1554,4 @@ mod clone_url_tests {
             );
         }
     }
-}
-
-#[cfg(all(test, windows))]
-mod windows_stop_tests {
-    use super::{STOP, console_stop};
-    use std::sync::atomic::Ordering;
-
-    #[test]
-    fn ctrl_c_and_ctrl_break_set_stop() {
-        assert_eq!(console_stop(2), 0);
-        assert!(!STOP.load(Ordering::Relaxed));
-        assert_eq!(console_stop(0), 1);
-        assert!(STOP.load(Ordering::Relaxed));
-        STOP.store(false, Ordering::Relaxed);
-        assert_eq!(console_stop(1), 1);
-        assert!(STOP.load(Ordering::Relaxed));
-        STOP.store(false, Ordering::Relaxed);
-    }
-}
-/// `graphicle cycles` (Graphify 0.9.123, 867fff72, b1233c92): circular
-/// import dependencies at the file level, shortest first.
-pub fn cycles(a: &Args, out: &mut Output) -> Result<()> {
-    check_flag_values("cycles", a)?;
-    let max_length = a
-        .number("max-length", 5)
-        .map_err(|_| "--max-length must be an integer".to_string())?;
-    let top = a
-        .number("top", 20)
-        .map_err(|_| "--top must be an integer".to_string())?;
-    if max_length < 1 {
-        return Err("--max-length must be >= 1".into());
-    }
-    if top < 0 {
-        return Err("--top must be >= 0".into());
-    }
-    let gp = crate::cli_state::resolve(&a.graph());
-    if !gp.exists() {
-        return Err(format!("graph file not found: {}", gp.display()).into());
-    }
-    if gp.extension().and_then(|e| e.to_str()) != Some("json") {
-        return Err("graph file must be a .json file".into());
-    }
-    let g = crate::serve_socket::shared_graph(&gp)?;
-    let found = crate::analyze::find_import_cycles(&g, max_length, top)?;
-    if a.flag("json") {
-        out.value(&json!(found));
-    } else {
-        out.line(crate::analyze::format_import_cycles_text(&found));
-    }
-    Ok(())
 }

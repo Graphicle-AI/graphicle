@@ -109,12 +109,11 @@ class Entry {
             (".grouped()".into(), "L6".into()),
         ])
     );
-    let targets: BTreeSet<&str> = edges(&result)
+    let all_edges = edges(&result);
+    let targets: BTreeSet<&str> = all_edges
         .iter()
         .filter(|e| e["relation"] == "calls")
         .filter_map(|e| e["target"].as_str())
-        .collect::<Vec<_>>()
-        .into_iter()
         .collect();
     let files: BTreeSet<String> = result["nodes"]
         .as_array()

@@ -271,7 +271,7 @@ fn a_nested_methods_parameter_does_not_hide_an_inherited_field() {
         let a = format!(
             "package p;\npublic class A extends Base {{\n  static int use(Sink s, int v) {{ return v; }}\n{scope}}}\n"
         );
-        let calls = calls(&[("Base.java", BASE), ("Sink.java", SINK), ("A.java", &a)]);
+        let calls = calls(&[("Base.java", BASE), ("Sink.java", SINK), ("A.java", a.as_str())]);
         assert!(
             targets(&calls).contains("Helper.java:.make()"),
             "{scope}: {calls:?}"
@@ -288,7 +288,7 @@ fn a_nested_methods_own_parameter_is_never_the_inherited_field() {
         "  static { new Sink() { public void on(Other inh) { inh.run(); } }; }\n",
     ] {
         let a = format!("package p;\npublic class A extends Base {{\n{scope}}}\n");
-        let calls = calls(&[("Base.java", BASE), ("Sink.java", SINK), ("A.java", &a)]);
+        let calls = calls(&[("Base.java", BASE), ("Sink.java", SINK), ("A.java", a.as_str())]);
         assert!(
             !targets(&calls).contains("Helper.java:.run()"),
             "{scope}: {calls:?}"
@@ -303,7 +303,7 @@ fn a_compact_constructor_walked_in_place_keeps_its_locals() {
         "  static { record R(int x) { R { Other inh = new Other(); inh.run(); } } }\n",
     ] {
         let a = format!("package p;\npublic class A extends Base {{\n{scope}}}\n");
-        let calls = calls(&[("Base.java", BASE), ("A.java", &a)]);
+        let calls = calls(&[("Base.java", BASE), ("A.java", a.as_str())]);
         assert!(
             !targets(&calls).contains("Helper.java:.run()"),
             "{scope}: {calls:?}"
@@ -322,7 +322,7 @@ fn a_name_scoped_to_a_subtree_does_not_hide_an_inherited_field_outside_it() {
         "  int m() { return use(inh -> inh, inh.make()); }\n",
     ] {
         let a = format!("package p;\npublic class A extends Base {{\n{USE}{scope}}}\n");
-        let calls = calls(&[("Base.java", BASE), ("A.java", &a)]);
+        let calls = calls(&[("Base.java", BASE), ("A.java", a.as_str())]);
         assert!(
             targets(&calls).contains("Helper.java:.make()"),
             "{scope}: {calls:?}"
@@ -339,7 +339,7 @@ fn a_name_scoped_to_a_subtree_still_shadows_the_field_inside_it() {
         "  Runnable r = () -> java.util.List.of(new Other()).forEach(inh -> inh.run());\n",
     ] {
         let a = format!("package p;\npublic class A extends Base {{\n{scope}}}\n");
-        let calls = calls(&[("Base.java", BASE), ("A.java", &a)]);
+        let calls = calls(&[("Base.java", BASE), ("A.java", a.as_str())]);
         assert!(
             !targets(&calls).contains("Helper.java:.run()"),
             "{scope}: {calls:?}"
@@ -356,7 +356,7 @@ fn a_local_enum_or_interface_field_still_shadows_the_inherited_field() {
         "  static { interface I { Other inh = new Other(); int g = inh.run(); } }\n",
     ] {
         let a = format!("package p;\npublic class A extends Base {{\n{scope}}}\n");
-        let calls = calls(&[("Base.java", BASE), ("A.java", &a)]);
+        let calls = calls(&[("Base.java", BASE), ("A.java", a.as_str())]);
         assert!(
             !targets(&calls).contains("Helper.java:.run()"),
             "{scope}: {calls:?}"

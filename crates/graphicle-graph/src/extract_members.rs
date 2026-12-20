@@ -4292,7 +4292,6 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
     for (raw, target) in factory_targets {
         emit_call(raw, target, true, &mut added);
     }
-    drop(emit_call);
     (added, repeat_sites)
 }
 /// The `[start, end]` byte span of a Python call (`_python_call_site`,
@@ -5891,9 +5890,7 @@ pub fn cpp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
         } else {
             single(exact_methods.get(&(type_nid.as_str(), callee.to_string())))
         };
-        let mut method = if ns_target.is_some() {
-            exact_hit
-        } else if has_chain || scoped {
+        let mut method = if ns_target.is_some() || has_chain || scoped {
             exact_hit
         } else {
             // The folded key joins `bar` / `_bar` / `Bar`: the exact spelling

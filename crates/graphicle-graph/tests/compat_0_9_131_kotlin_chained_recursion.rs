@@ -343,7 +343,10 @@ class Other {{
             ),
         ]);
         let expected = match owner {
-            Some(owner) => pairs(&[("Router.value()", &format!("{owner}.active()"))]),
+            Some(owner) => {
+                let target = format!("{owner}.active()");
+                pairs(&[("Router.value()", target.as_str())])
+            }
             None => Pairs::new(),
         };
         assert_eq!(
