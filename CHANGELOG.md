@@ -3,6 +3,64 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
+## Unreleased
+
+The engine follows Graphify 0.9.131 (0.1.27 followed 0.9.128) and reports
+it. Each file is extracted again once: the extraction output changed (AST
+cache schema 15).
+
+### Added
+
+- Arduino sketches (`.ino`) are extracted as C++, from Graphify.
+- Markdown image embeds (`![alt](diagram.png)`) cite the image file and the
+  nodes extracted from it, from Graphify.
+
+### Changed
+
+- Graphify's resolver fixes for Python, TypeScript, Java, Kotlin, C#, Go,
+  C, C++, Objective-C and SQL. Among them: Java method references,
+  package-qualified static calls, calls on enum constants and calls in
+  field initializers and initializer blocks; Kotlin function references,
+  `!x.m()` receivers, bare superclasses and chains through a factory call;
+  C# twin checkouts (a repository and its worktree) binding each type to
+  the copy in the referrer's own checkout; Objective-C messages matched by
+  receiver, selector and arity, and headers holding only Foundation enums;
+  C++ namespace-qualified calls across files and calls in constructor
+  initializer lists; Python package re-exports, constructor receivers and
+  repeated call sites kept as one edge with every site.
+- A mutual call between two functions keeps the dropped direction as
+  evidence on the kept edge, and `callers`, `callees`, `chain` and paths
+  read it, from Graphify.
+- A class name given to a lookup by name resolves to the class, not also
+  to its same-named Java or C# constructor, from Graphify.
+- Lookup commands, from Graphify: `callers --depth` follows each caller
+  once, `chain` closes a recursive start, `importers` and `outline` match
+  module and file names more exactly.
+
+### Fixed
+
+- Security, from Graphify: text sent to an LLM backend has secrets redacted
+  first; `clone` accepts only a GitHub repository URL and keeps the clone
+  inside its folder; URL checks no longer repeat the URL or its
+  credentials in an error, and a host with a trailing dot is normalised
+  before it is checked.
+- The MCP resource reader reports a missing graph instead of failing, and
+  `query_graph`, `affected`, `god_nodes` and `get_pr_impact` reject
+  malformed arguments with a clear error; on the command line, `affected`,
+  `god-nodes` and `cycles` reject a missing flag value or a depth below 1,
+  from Graphify.
+- `exclude_hubs_percentile` outside 0 to 100 is an error, from Graphify.
+- Removing a repository from a global graph also removes its nodes from
+  the remaining hyperedges, and pruning excluded files does the same, from
+  Graphify.
+- The wiki tolerates nodes and communities without a label, and the report
+  lists a bridge node's neighbouring communities in order, from Graphify.
+- Call-flow diagrams accept up to 250,000 characters of Mermaid text, from
+  Graphify.
+- LLM-extracted edges are not marked as extracted from the syntax tree,
+  and rationale stubs are dropped, from Graphify.
+
+
 ## 0.1.27 - 2026-12-19
 
 Every crate is at 0.1.27, and `graphicle --version` prints
