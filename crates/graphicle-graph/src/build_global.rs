@@ -150,7 +150,7 @@ pub fn prune_repo_from_graph(graph: &mut Graph, tag: &str) -> Result<usize> {
     let removed = graph.remove_nodes_from(&ids)?;
     // The surviving hyperedges lose the removed members, and one left with
     // none goes, so no member id dangles (Graphify 0.9.131, #6093).
-    let gone: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let gone: std::collections::HashSet<&str> = ids.iter().filter_map(Value::as_str).collect();
     if !ids.is_empty()
         && let Some(hyperedges) = graph
             .attributes

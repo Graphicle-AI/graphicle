@@ -156,8 +156,7 @@ fn parsed_url(url: &str) -> Result<Url> {
         .split_once(':')
         .filter(|(s, _)| {
             s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
-                && s
-                    .bytes()
+                && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
         })
         .map(|(s, rest)| (s.to_ascii_lowercase(), rest))
