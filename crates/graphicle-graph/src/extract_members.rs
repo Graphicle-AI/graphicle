@@ -2515,6 +2515,14 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             .or_default()
             .insert(rs(e, "target").into());
     }
+    // A field initializer or an initializer block is credited to its class,
+    // so the class itself is the caller and encloses its own calls
+    // (Graphify 0.9.131, #6132).
+    for type_nid in type_defs.values().flatten() {
+        enclosing
+            .entry(type_nid.clone())
+            .or_insert_with(|| type_nid.clone());
+    }
     // `_one` (Graphify 0.9.112, #5251): the single method `hits` name. The
     // overloads of one class are a node each; the call's argument count
     // picks the one it fits, and when several fit or none does, the first
@@ -5478,6 +5486,9 @@ pub fn cpp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
         .collect::<FxHashSet<_>>();
     let mut node_by_id: FxHashMap<&str, &Value> = FxHashMap::default();
     let mut type_defs: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    // Free functions and members by qualified name (`util::greet`), for a
+    // namespace-qualified call from another file (Graphify 0.9.131, #6098).
+    let mut qualified_callables: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
     for n in nodes_ro {
         node_by_id.insert(s(n, "id"), n);
         if !s(n, "source_file").is_empty()
@@ -5489,7 +5500,41 @@ pub fn cpp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
                 .or_default()
                 .push(s(n, "id"));
         }
+        if let Some(qualified) = n.get("_cpp_qualified").and_then(Value::as_str)
+            && qualified.contains("::")
+            && n.get("_callable").is_some_and(truthy)
+            && contained.contains(s(n, "id"))
+        {
+            qualified_callables
+                .entry(qualified)
+                .or_default()
+                .push(s(n, "id"));
+        }
     }
+    // `_resolve_cpp_namespace_callee`: `::util::greet()` names the root;
+    // `util::greet()` is looked up from the call's scope outwards, and the
+    // first level with any candidate binds only a unique one.
+    let namespace_callee = |receiver: &str, callee: &str, scope: &str| -> Option<String> {
+        let unique = |found: Option<&Vec<&str>>| -> Option<Option<String>> {
+            let found = found.filter(|f| !f.is_empty())?;
+            Some((found.len() == 1).then(|| found[0].to_string()))
+        };
+        if let Some(rooted) = receiver.strip_prefix("::") {
+            let rooted = rooted.trim_start_matches(':');
+            return unique(qualified_callables.get(format!("{rooted}::{callee}").as_str()))
+                .flatten();
+        }
+        let parts: Vec<&str> = scope.split("::").filter(|p| !p.is_empty()).collect();
+        for depth in (0..=parts.len()).rev() {
+            let mut prefix = parts[..depth].to_vec();
+            prefix.push(receiver);
+            let key = format!("{}::{callee}", prefix.join("::"));
+            if let Some(hit) = unique(qualified_callables.get(key.as_str())) {
+                return hit;
+            }
+        }
+        None
+    };
     // A class owns its members through `method` edges (out-of-line
     // definitions) and `defines` edges (in-class declarations); `method`
     // wins a key both give.
@@ -5677,6 +5722,7 @@ pub fn cpp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
         let has_chain = raw.rec_get("cpp_receiver_chain").is_some();
         let scoped = raw.rec_get("cpp_scoped_call").is_some_and(truthy);
         let mut fallback_label: Option<String> = None;
+        let mut ns_target: Option<String> = None;
         let type_nid: String;
         let exact: bool;
         if has_chain {
@@ -5710,22 +5756,35 @@ pub fn cpp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
                 .map(text_of)
                 .unwrap_or_default();
             let at = byte(raw, "cpp_call_byte").unwrap_or(0);
-            let Some(found) = lookup.resolve(receiver, &scope, file, at, ".", None) else {
-                if upper(receiver)
-                    && !lookup.is_alias(receiver, &scope, file, at)
-                    && type_defs.get(&cpp_key(receiver)).is_none_or(Vec::is_empty)
-                {
-                    parked.push((
-                        caller.to_string(),
-                        callee.to_string(),
-                        receiver.to_string(),
-                        raw,
-                    ));
+            match lookup.resolve(receiver, &scope, file, at, ".", None) {
+                Some(found) => {
+                    type_nid = found;
+                    fallback_label = Some(format!("{receiver}::{callee}()"));
                 }
-                continue;
-            };
-            type_nid = found;
-            fallback_label = Some(format!("{receiver}::{callee}()"));
+                None => {
+                    // No type: `util::greet()` may name a namespace's free
+                    // function (Graphify 0.9.131, #6098).
+                    let alias = lookup.is_alias(receiver, &scope, file, at);
+                    if !alias {
+                        ns_target = namespace_callee(receiver, callee, &scope);
+                    }
+                    if ns_target.is_none() {
+                        if upper(receiver)
+                            && !alias
+                            && type_defs.get(&cpp_key(receiver)).is_none_or(Vec::is_empty)
+                        {
+                            parked.push((
+                                caller.to_string(),
+                                callee.to_string(),
+                                receiver.to_string(),
+                                raw,
+                            ));
+                        }
+                        continue;
+                    }
+                    type_nid = String::new();
+                }
+            }
             exact = true;
         } else if receiver == "this" {
             let Some(owner) = enclosing.get(caller) else {
@@ -5794,8 +5853,14 @@ pub fn cpp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
             }
             exact = false;
         }
-        let exact_hit = single(exact_methods.get(&(type_nid.as_str(), callee.to_string())));
-        let mut method = if has_chain || scoped {
+        let exact_hit = if ns_target.is_some() {
+            ns_target.clone()
+        } else {
+            single(exact_methods.get(&(type_nid.as_str(), callee.to_string())))
+        };
+        let mut method = if ns_target.is_some() {
+            exact_hit
+        } else if has_chain || scoped {
             exact_hit
         } else {
             // The folded key joins `bar` / `_bar` / `Bar`: the exact spelling
@@ -5807,6 +5872,7 @@ pub fn cpp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
             })
         };
         if method.is_none()
+            && ns_target.is_none()
             && let Owner::Found(owner) = lookup.member_owner(&type_nid, callee, "method")
             && owner != type_nid
         {

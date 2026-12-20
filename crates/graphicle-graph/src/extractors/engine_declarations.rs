@@ -920,6 +920,7 @@ impl<'a, 't> Engine<'a, 't> {
             self.edge(owner, &id, "contains", line, None, Value::Null);
             self.callable.insert(id.clone());
             self.classes.insert(id.clone());
+            self.java_anonymous.insert(id.clone());
             if let Some(b) = first_child(anon, &["class_body"]) {
                 for c in children(b) {
                     self.walk(c, Some(&id));
@@ -1274,6 +1275,42 @@ impl<'a, 't> Engine<'a, 't> {
         {
             self.php_const_refs(n, owner);
         }
+        // Java code that runs when a class or instance is set up has no node
+        // of its own: `static { ... }` and `{ ... }` blocks, enum constant
+        // arguments and interface constant values credit their calls to the
+        // class, as a Kotlin `init` block's are. Each gets a receiver table
+        // of its own; the walk goes on (Graphify 0.9.131, #6132).
+        if self.is("java")
+            && let Some(class) = parent.filter(|p| !p.is_empty())
+            && !java_in_anonymous_class(n)
+        {
+            let mut inits = vec![];
+            if t == "static_initializer"
+                || (t == "block"
+                    && n.parent().is_some_and(|p| {
+                        matches!(p.kind_name(), "class_body" | "enum_body_declarations")
+                    }))
+            {
+                inits.push(n);
+            } else if t == "enum_constant" {
+                inits.extend(
+                    children(n)
+                        .into_iter()
+                        .filter(|c| c.kind_name() == "argument_list"),
+                );
+            } else if t == "constant_declaration" {
+                let mut cursor = n.walk();
+                inits.extend(
+                    n.children_by_field_name("declarator", &mut cursor)
+                        .filter_map(|d| d.child_by_field_name("value")),
+                );
+            }
+            for init in inits {
+                self.initializers.push((class.to_string(), init));
+                self.method_scopes
+                    .insert(init.id(), (init, class.to_string()));
+            }
+        }
         // `init { ... }`: its calls belong to the enclosing class, or the file
         // (Graphify 0.9.102, #4935).
         if self.is("kotlin") && t == "anonymous_initializer" {
@@ -1576,6 +1613,21 @@ impl<'a, 't> Engine<'a, 't> {
                 }
             }
             self.refs(parent, ty, line, "field", false);
+            // `private final Log log = LogFactory.getLog(A.class);`: the value
+            // runs when the class or instance is set up, so its calls belong
+            // to the class (Graphify 0.9.131, #6132).
+            if !java_in_anonymous_class(n) {
+                let mut cursor = n.walk();
+                let values: Vec<_> = n
+                    .children_by_field_name("declarator", &mut cursor)
+                    .filter_map(|d| d.child_by_field_name("value"))
+                    .collect();
+                for value in values {
+                    self.initializers.push((parent.to_string(), value));
+                    self.method_scopes
+                        .insert(value.id(), (value, parent.to_string()));
+                }
+            }
             return true;
         }
         if self.is("java") && t == "annotation_type_element_declaration" {

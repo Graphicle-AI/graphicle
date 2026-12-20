@@ -82,7 +82,18 @@ use std::{
 /// references; Swift switch modifiers; Dart and Rust generic parameters;
 /// VB.NET cross-file calls; Java constructors; and Go vendored imports and
 /// blank functions.
-pub const AST_CACHE_SCHEMA: i64 = 14;
+///
+/// 15 carries the extraction changes ported from Graphify 0.9.129 to
+/// 0.9.131: Python overload placement, constructor receivers, package
+/// re-exports and repeated call sites; TypeScript static factories and
+/// shadowed type receivers; Java method references, scoped type names,
+/// overload arity, enum constant calls, anonymous classes, package-qualified
+/// calls and class initializers; Kotlin function references, negated
+/// receivers, bare superclasses and chained recursion; Go embedded field
+/// names; C and C++ nested and namespace-qualified calls and constructor
+/// initializer lists; Objective-C selectors and Foundation enum headers;
+/// Arduino sketches; Markdown image embeds; and SQL routine lines.
+pub const AST_CACHE_SCHEMA: i64 = 15;
 /// Where an AST entry lists the `target_file` stamps that named an existing
 /// file when it was written; a hit whose target is gone is a miss (#4185).
 pub const CACHED_TARGETS_KEY: &str = "_cached_target_files";

@@ -94,7 +94,10 @@ impl<'r> SourceKeys<'r> {
 /// (Graphify 0.9.94, #4653).
 pub fn is_type_like_definition(n: &Value) -> bool {
     let label = s(n, "label").trim();
+    // An anonymous class owns its methods, but its label names the base
+    // type (Graphify 0.9.131, #6108).
     s(n, "type") != "namespace"
+        && n.get("_java_anonymous") != Some(&Value::Bool(true))
         && !label.is_empty()
         && !label.ends_with(')')
         && !label.starts_with('.')

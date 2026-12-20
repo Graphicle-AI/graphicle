@@ -3247,6 +3247,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                 "_py_property",
                 "_java_ret",
                 "_java_type",
+                "_java_anonymous",
                 "_ts_fields",
                 "_ts_static_fields",
                 "_ts_property_shape",

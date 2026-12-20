@@ -874,11 +874,46 @@ pub fn java_type_chain_leaf(
         _ => Some(chain.clone()),
     }
 }
-/// `_java_bound_names` (0.9.88, #4307): every name a Java method binds itself,
-/// typed or not: parameters, locals (`var` too), lambda, catch, for-each,
-/// resource and pattern variables. A receiver outside this set and the
-/// class's own fields can only be a field the class inherits.
-pub fn java_bound_names(method: Node<'_>, source: &[u8]) -> BTreeSet<String> {
+/// Java declarations that are method scopes with parameters (Graphify
+/// 0.9.131, #6132).
+const JAVA_CALLABLE_DECLARATIONS: [&str; 3] = [
+    "method_declaration",
+    "constructor_declaration",
+    "compact_constructor_declaration",
+];
+/// `_java_scope_parts` (Graphify 0.9.131, #6132): `(parameters, body)` of a
+/// Java method scope. A field initializer value or an initializer block is
+/// its own body and has no parameters.
+pub fn java_scope_parts(scope: Node<'_>) -> (Option<Node<'_>>, Option<Node<'_>>) {
+    if JAVA_CALLABLE_DECLARATIONS.contains(&scope.kind_name()) {
+        (
+            scope.child_by_field_name("parameters"),
+            scope.child_by_field_name("body"),
+        )
+    } else {
+        (None, Some(scope))
+    }
+}
+/// `_java_in_anonymous_class` (Graphify 0.9.131, #6132): a member of an
+/// anonymous class body, which the code creating the object already walks.
+pub fn java_in_anonymous_class(member: Node<'_>) -> bool {
+    member
+        .parent()
+        .filter(|b| b.kind_name() == "class_body")
+        .and_then(|b| b.parent())
+        .is_some_and(|p| p.kind_name() == "object_creation_expression")
+}
+/// The bodies whose members a nested type declares (Graphify 0.9.131,
+/// #6132).
+pub const JAVA_TYPE_BODIES: [&str; 4] = [
+    "class_body",
+    "interface_body",
+    "enum_body_declarations",
+    "annotation_type_body",
+];
+/// `_java_binding_names_at`: the names one Java node itself binds (not its
+/// descendants).
+fn java_binding_names_at(node: Node<'_>, source: &[u8]) -> Vec<String> {
     const NAMED: [&str; 6] = [
         "formal_parameter",
         "variable_declarator",
@@ -892,35 +927,84 @@ pub fn java_bound_names(method: Node<'_>, source: &[u8]) -> BTreeSet<String> {
         "record_pattern_component",
         "type_pattern",
     ];
+    let kind = node.kind_name();
+    if NAMED.contains(&kind) {
+        node.child_by_field_name("name")
+            .filter(|n| n.kind_name() == "identifier")
+            .map(|n| vec![read_text(n, source)])
+            .unwrap_or_default()
+    } else if LISTED.contains(&kind) {
+        children(node)
+            .into_iter()
+            .filter(|c| c.kind_name() == "identifier")
+            .map(|c| read_text(c, source))
+            .collect()
+    } else {
+        vec![]
+    }
+}
+/// `_java_subtree_names` (Graphify 0.9.131, #6132): names in scope only
+/// inside `node`: a lambda's parameters, or the fields of a type body (an
+/// anonymous or local type walked in place).
+pub fn java_subtree_names(node: Node<'_>, source: &[u8]) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    if node.kind_name() == "lambda_expression" {
+        let Some(params) = node.child_by_field_name("parameters") else {
+            return found;
+        };
+        if params.kind_name() == "identifier" {
+            found.insert(read_text(params, source));
+            return found;
+        }
+        let mut stack = vec![params];
+        while let Some(current) = stack.pop() {
+            found.extend(java_binding_names_at(current, source));
+            stack.extend(children(current));
+        }
+    } else if JAVA_TYPE_BODIES.contains(&node.kind_name()) {
+        for member in children(node) {
+            if matches!(
+                member.kind_name(),
+                "field_declaration" | "constant_declaration"
+            ) {
+                found.extend(java_declarator_names(member, source));
+            }
+        }
+    }
+    found
+}
+/// `_java_bound_names` (0.9.88, #4307): every name a Java method binds for
+/// its whole body, typed or not: parameters, locals (`var` too), catch,
+/// for-each, resource and pattern variables. A receiver outside this set
+/// and the class's own fields can only be a field the class inherits. A
+/// method of an anonymous or local class declared inside is a scope of its
+/// own, and a lambda's parameters or a nested type body's fields are in
+/// scope only inside it, where the call walk adds them (Graphify 0.9.131,
+/// #6132).
+pub fn java_bound_names(method: Node<'_>, source: &[u8]) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    let mut stack = vec![
-        method.child_by_field_name("parameters"),
-        method.child_by_field_name("body"),
-    ];
+    let (params, body) = java_scope_parts(method);
+    let mut stack = vec![params, body];
     while let Some(entry) = stack.pop() {
         let Some(node) = entry else { continue };
         let kind = node.kind_name();
-        if NAMED.contains(&kind) {
-            if let Some(name) = node
-                .child_by_field_name("name")
-                .filter(|n| n.kind_name() == "identifier")
-            {
-                names.insert(read_text(name, source));
-            }
-        } else if LISTED.contains(&kind) {
-            names.extend(
-                children(node)
-                    .into_iter()
-                    .filter(|c| c.kind_name() == "identifier")
-                    .map(|c| read_text(c, source)),
-            );
-        } else if kind == "lambda_expression"
-            && let Some(params) = node
-                .child_by_field_name("parameters")
-                .filter(|p| p.kind_name() == "identifier")
-        {
-            names.insert(read_text(params, source));
+        if matches!(kind, "method_declaration" | "constructor_declaration") {
+            continue;
         }
+        if kind == "lambda_expression" {
+            stack.push(node.child_by_field_name("body"));
+            continue;
+        }
+        if matches!(kind, "field_declaration" | "constant_declaration") {
+            let mut cursor = node.walk();
+            let values: Vec<_> = node
+                .children_by_field_name("declarator", &mut cursor)
+                .map(|d| d.child_by_field_name("value"))
+                .collect();
+            stack.extend(values);
+            continue;
+        }
+        names.extend(java_binding_names_at(node, source));
         stack.extend(children(node).into_iter().map(Some));
     }
     names
@@ -979,7 +1063,10 @@ pub fn java_method_receiver_types(
 ) -> BTreeMap<String, String> {
     let mut types = BTreeMap::new();
     let mut ambiguous = BTreeSet::new();
-    if let Some(params) = node.child_by_field_name("parameters") {
+    // An initializer value or block is its own body, without parameters
+    // (Graphify 0.9.131, #6132).
+    let (params, body) = java_scope_parts(node);
+    if let Some(params) = params {
         for p in children(params)
             .into_iter()
             .filter(|c| matches!(c.kind_name(), "formal_parameter" | "spread_parameter"))
@@ -1006,10 +1093,12 @@ pub fn java_method_receiver_types(
             }
         }
     }
-    let mut stack = node
-        .child_by_field_name("body")
-        .map(children)
-        .unwrap_or_default();
+    let mut stack = match body {
+        None => vec![],
+        Some(body) if JAVA_CALLABLE_DECLARATIONS.contains(&node.kind_name()) => children(body),
+        // An initializer: the value itself may be a lambda.
+        Some(body) => vec![body],
+    };
     while let Some(n) = stack.pop() {
         if matches!(
             n.kind_name(),

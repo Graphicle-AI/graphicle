@@ -2335,6 +2335,17 @@ impl<'a, 't> Engine<'a, 't> {
                                 receivers,
                                 extra,
                             );
+                            // `app.MathUtil.add()` names a type by package
+                            // (Graphify 0.9.131, #6099).
+                            if call.member && n.kind_name() == "method_invocation" {
+                                self.java_stamp_qualified_type(
+                                    &mut raw,
+                                    n.child_by_field_name("object"),
+                                    caller,
+                                    receivers,
+                                    extra,
+                                );
+                            }
                         }
                         if self.is("kotlin") {
                             if let Some(q) = &call.qualified {
@@ -2415,18 +2426,7 @@ impl<'a, 't> Engine<'a, 't> {
             );
             // `demo.Svc::stat` parses like a field read. It can name a type
             // unless a local, parameter or field has its first name.
-            if let Some(dotted) = java_dotted_name(target, self.source) {
-                let head = dotted.split('.').next().unwrap_or("");
-                if !extra.contains(head)
-                    && !receivers.java.contains_key(head)
-                    && !self
-                        .java_bound
-                        .get(caller)
-                        .is_some_and(|names| names.contains(head))
-                {
-                    raw["java_qualified_type"] = json!(dotted);
-                }
-            }
+            self.java_stamp_qualified_type(&mut raw, Some(target), caller, receivers, extra);
             self.raw.push(raw);
         }
         // Kotlin function reference (`xs.filter(::isOk)`): the function is
@@ -2491,6 +2491,24 @@ impl<'a, 't> Engine<'a, 't> {
             &extended
         } else {
             extra
+        };
+        // Java: a lambda's parameters and a nested class body's fields are in
+        // scope only inside it (Graphify 0.9.131, #6132).
+        let subtree_names = if self.is("java")
+            && (kind == "lambda_expression" || JAVA_TYPE_BODIES.contains(&kind))
+        {
+            java_subtree_names(n, self.source)
+        } else {
+            BTreeSet::new()
+        };
+        let scoped;
+        let extra = if subtree_names.is_empty() {
+            extra
+        } else {
+            let mut more = extra.clone();
+            more.extend(subtree_names);
+            scoped = more;
+            &scoped
         };
         for c in children(n) {
             self.walk_calls(c, caller, receivers, extra);
@@ -2664,21 +2682,72 @@ impl<'a, 't> Engine<'a, 't> {
                 .java_bound
                 .get(caller)
                 .is_some_and(|names| names.contains(receiver))
+            && !extra.contains(receiver)
         {
             // Not a local, a parameter or a field of this
             // class: a field it inherits from another file,
             // whose type only the resolver sees (#4307).
             raw["receiver_unbound"] = json!(true);
         }
+        // The scope's own names (an initializer's locals, a lambda's
+        // parameters) bind as well as the caller's (Graphify 0.9.131, #6132).
+        let mut bound = self.java_bound.get(caller).cloned().unwrap_or_default();
+        bound.extend(extra.iter().cloned());
         if let Some(chain) = chain.and_then(|chain| {
-            java_type_chain_leaf(
-                chain,
-                &receivers.java,
-                self.java_bound.get(caller).unwrap_or(&BTreeSet::new()),
-                &field_names,
-            )
+            java_type_chain_leaf(chain, &receivers.java, &bound, &field_names)
         }) {
             raw["java_receiver_chain"] = chain;
+        }
+    }
+    /// `_java_enclosing_field` (Graphify 0.9.131, #6099): whether a class
+    /// enclosing the caller's own class (or one of its bases) declares a
+    /// field `name`.
+    fn java_enclosing_field(&self, caller: &str, name: &str) -> bool {
+        let owner = self.method_owner.get(caller).map_or("", String::as_str);
+        let mut class = self.class_parent.get(owner).cloned().unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        while !class.is_empty() && seen.insert(class.clone()) {
+            if self
+                .up_chain(&class)
+                .iter()
+                .any(|c| self.java_field_names.get(c).is_some_and(|f| f.contains(name)))
+            {
+                return true;
+            }
+            class = self.class_parent.get(&class).cloned().unwrap_or_default();
+        }
+        false
+    }
+    /// `_java_stamp_qualified_type` (Graphify 0.9.131, #6099): stamp
+    /// `java_qualified_type` for `pkg.Type.m()` / `pkg.Type::m` when no
+    /// local, parameter, field or enclosing class's field has the first
+    /// name.
+    fn java_stamp_qualified_type(
+        &self,
+        raw: &mut Value,
+        expr: Option<Node<'_>>,
+        caller: &str,
+        receivers: &Receivers,
+        extra: &BTreeSet<String>,
+    ) {
+        let Some(expr) = expr else { return };
+        if crate::build::truthy(&raw["receiver"]) {
+            return;
+        }
+        let Some(dotted) = java_dotted_name(expr, self.source) else {
+            return;
+        };
+        let head = dotted.split('.').next().unwrap_or("");
+        if head != "this"
+            && !extra.contains(head)
+            && !receivers.java.contains_key(head)
+            && !self
+                .java_bound
+                .get(caller)
+                .is_some_and(|names| names.contains(head))
+            && !self.java_enclosing_field(caller, head)
+        {
+            raw["java_qualified_type"] = json!(dotted);
         }
     }
     fn special(&mut self, src: &str, target: &str, rel: &str, n: Node<'t>) {
@@ -3157,16 +3226,30 @@ impl<'a, 't> Engine<'a, 't> {
             }
             // Names a receiver can be without being an inherited field, per
             // caller: overloads share one node, so their names are pooled.
-            let callers: BTreeMap<usize, String> = self
+            // A class's initializers share the class's node but not their
+            // locals: each one's own names reach the call walk as its extra
+            // locals instead (Graphify 0.9.131, #6132).
+            let mut callers: BTreeMap<usize, String> = self
                 .bodies
                 .iter()
                 .map(|(caller, body)| (body.id(), caller.clone()))
                 .collect();
+            let initializer_ids: BTreeSet<usize> =
+                self.initializers.iter().map(|(_, init)| init.id()).collect();
+            callers.extend(
+                self.initializers
+                    .iter()
+                    .map(|(owner, init)| (init.id(), owner.clone())),
+            );
             for (body, (_, class)) in &self.method_scopes {
                 let Some(caller) = callers.get(body) else {
                     continue;
                 };
-                let mut names = java_locals.get(body).cloned().unwrap_or_default();
+                let mut names = if initializer_ids.contains(body) {
+                    BTreeSet::new()
+                } else {
+                    java_locals.get(body).cloned().unwrap_or_default()
+                };
                 for ancestor in self.up_chain(class) {
                     names.extend(
                         self.java_field_names
@@ -3235,8 +3318,13 @@ impl<'a, 't> Engine<'a, 't> {
                 cpp_local_var_types(*body, self.source, &mut table);
                 cpp_parameter_types(*body, self.source, &mut table);
                 fold(table, &mut self.type_table);
-                self.cpp_local_bindings
-                    .insert(caller.clone(), cpp_local_binding_ranges(*body, self.source));
+                // Overloads share one id: their ranges are merged, each
+                // covering only its own declaration (Graphify 0.9.131,
+                // #6131).
+                let merged = self.cpp_local_bindings.entry(caller.clone()).or_default();
+                for (name, ranges) in cpp_local_binding_ranges(*body, self.source) {
+                    merged.entry(name).or_default().extend(ranges);
+                }
             }
             let mut fields = BTreeMap::new();
             cpp_field_types(root, self.source, &mut fields);
@@ -3300,7 +3388,11 @@ impl<'a, 't> Engine<'a, 't> {
             self.walk_calls(body, &caller, &table, &extra);
         }
         for (caller, n) in self.initializers.clone() {
-            self.walk_calls(n, &caller, &Receivers::default(), &BTreeSet::new());
+            // A Java initializer has a receiver table and locals of its own
+            // (Graphify 0.9.131, #6132).
+            let table = receiver_tables.remove(&n.id()).unwrap_or_default();
+            let extra = java_locals.get(&n.id()).cloned().unwrap_or_default();
+            self.walk_calls(n, &caller, &table, &extra);
         }
         let mut pairs = BTreeSet::new();
         for (event, listener, line) in self.listeners.clone() {
@@ -3405,6 +3497,11 @@ impl<'a, 't> Engine<'a, 't> {
                 n["_callable"] = json!(true);
                 if class {
                     n["_callable_class"] = json!(true);
+                    // Its label names the base type (Graphify 0.9.131,
+                    // #6108).
+                    if self.java_anonymous.contains(id) {
+                        n["_java_anonymous"] = json!(true);
+                    }
                 }
             }
         }

@@ -667,12 +667,20 @@ pub fn cpp_local_binding_ranges(
     ];
     let mut ranges: BTreeMap<String, Vec<CppBinding>> = BTreeMap::new();
     let mut stack = vec![body];
-    if let Some(declarator) = body
+    if let Some(function) = body
         .parent()
         .filter(|f| f.kind_name() == "function_definition")
-        .and_then(|f| f.child_by_field_name("declarator"))
     {
-        stack.push(declarator);
+        if let Some(declarator) = function.child_by_field_name("declarator") {
+            stack.push(declarator);
+        }
+        // The member-initializer list is walked with this function's table,
+        // so names it declares are bound here too (Graphify 0.9.131, #6131).
+        stack.extend(
+            children(function)
+                .into_iter()
+                .filter(|c| c.kind_name() == "field_initializer_list"),
+        );
     }
     while let Some(node) = stack.pop() {
         if matches!(

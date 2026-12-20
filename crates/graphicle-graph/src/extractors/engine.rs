@@ -224,6 +224,9 @@ pub(crate) struct Engine<'a, 't> {
     pub seen: BTreeSet<String>,
     pub callable: BTreeSet<String>,
     pub classes: BTreeSet<String>,
+    /// Java anonymous classes (`new Listener() { ... }`): labelled with
+    /// their base type, never a named type (Graphify 0.9.131, #6108).
+    pub java_anonymous: BTreeSet<String>,
     pub namespace: Vec<String>,
     pub scopes: Vec<String>,
     pub bodies: Vec<(String, Node<'t>)>,
@@ -1677,6 +1680,14 @@ impl<'a, 't> Engine<'a, 't> {
         if cpp_member {
             let qualified = cpp_qualified_name(n, &name, self.source);
             self.note_cpp_qualified(&id, qualified);
+        } else if self.is("cpp") {
+            // A free function in a namespace keeps its qualified name, so
+            // `util::greet()` in another file can name it (Graphify 0.9.131,
+            // #6098).
+            let qualified = cpp_qualified_name(n, &name, self.source);
+            if qualified.contains("::") {
+                self.note_cpp_qualified(&id, qualified);
+            }
         }
         let mut meta = Value::Null;
         if let Some((_, _, overload_meta)) = &overload {
@@ -1799,7 +1810,22 @@ impl<'a, 't> Engine<'a, 't> {
             };
             self.java_returns.insert(id.clone(), kept);
         }
-        if let Some(body) = find_body(n, self.config) {
+        let mut body = find_body(n, self.config);
+        // C++: a constructor's member-initializer list (`S() : v(make()) {}`)
+        // sits beside the body; it is walked as an initializer owned by the
+        // constructor, not as a second body. A function-try-block
+        // constructor leaves its `try_statement` off the `body` field: that
+        // statement is the body (Graphify 0.9.131, #6131).
+        if self.is("cpp") && n.kind_name() == "function_definition" {
+            for c in children(n) {
+                if c.kind_name() == "field_initializer_list" {
+                    self.initializers.push((id.clone(), c));
+                } else if body.is_none() && c.kind_name() == "try_statement" {
+                    body = Some(c);
+                }
+            }
+        }
+        if let Some(body) = body {
             if self.js() {
                 self.js_members(body, parent.unwrap_or(&id), true);
             }
@@ -2661,6 +2687,7 @@ pub fn extract_generic_with(
         seen: BTreeSet::new(),
         callable: BTreeSet::new(),
         classes: BTreeSet::new(),
+        java_anonymous: BTreeSet::new(),
         namespace: vec![],
         scopes: vec![],
         bodies: vec![],
