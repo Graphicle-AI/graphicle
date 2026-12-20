@@ -4253,11 +4253,7 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
             {
                 continue;
             }
-            let found = if via_reexport {
-                &reexported[..]
-            } else {
-                found
-            };
+            let found = if via_reexport { &reexported[..] } else { found };
             (found.len() == 1).then(|| found[0])
         };
         emit_call(raw, target, false, &mut added);

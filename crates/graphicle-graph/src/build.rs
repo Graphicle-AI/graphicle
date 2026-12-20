@@ -1114,6 +1114,15 @@ pub(crate) fn fold_record_site<E: crate::resolver_registry::Rec>(
     edge: &mut E,
     evidence: &Map<String, Value>,
 ) {
+    // The edge's own site again is the same call met by a second pass, not
+    // a repeat: before the edge is stamped with its score it would not read
+    // as its own provenance, and a later build would drop it.
+    if let (Some(file), Some(line)) = (evidence.get("source_file"), evidence.get("source_location"))
+        && edge.rec_get("source_file") == Some(file)
+        && edge.rec_get("source_location") == Some(line)
+    {
+        return;
+    }
     let Value::Object(mut map) = edge.to_value() else {
         return;
     };
