@@ -811,7 +811,8 @@ pub fn dedupe_nodes(nodes: &[Value]) -> Result<Vec<Value>> {
 }
 /// Collapse exact parallel edges by `(source, target, relation)`, keeping the
 /// first occurrence; its `type_only` marker survives only if every folded
-/// duplicate carries one too ([`execution_wins`], 0.9.80).
+/// duplicate carries one too ([`execution_wins`], 0.9.80), and the others'
+/// provenance is folded into `also_seen` (Graphify 0.9.130, #5969).
 pub fn dedupe_edges(edges: &[Value]) -> Result<Vec<Value>> {
     let mut seen = BTreeMap::new();
     let mut out: Vec<Value> = Vec::new();
@@ -822,6 +823,11 @@ pub fn dedupe_edges(edges: &[Value]) -> Result<Vec<Value>> {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         if let Some(&index) = seen.get(&key) {
             execution_wins(&mut out[index], &mut e.clone());
+            // The duplicate's place and confidence go to `also_seen`
+            // (Graphify 0.9.130, #5969).
+            if let (Some(winner), Some(loser)) = (out[index].as_object_mut(), e.as_object()) {
+                crate::build::fold_also_seen(winner, loser);
+            }
             continue;
         }
         seen.insert(key, out.len());

@@ -1310,16 +1310,38 @@ pub fn resolve_java_type_references<P: crate::extract::per_file::PerFile>(
         for n in nodes.iter() {
             by_id.insert(s(n, "id"), n);
         }
-        let mut parents = FxHashMap::default();
-        for e in edges.iter().filter(|e| s(e, "relation") == "contains") {
-            if let (Some(child), Some(parent)) = (
+        let mut parents: FxHashMap<&str, &str> = FxHashMap::default();
+        // Types declared inside a method body (anonymous classes, labelled
+        // after their base type, and local classes) have no package-level
+        // name, and enum constants (`case_of`) are values, not types: neither
+        // may claim `pkg.Label` (Graphify 0.9.130, #5998).
+        let mut method_local: FxHashSet<&str> = FxHashSet::default();
+        let mut method_local_parent: FxHashMap<&str, &str> = FxHashMap::default();
+        let mut enum_constants: FxHashSet<String> = FxHashSet::default();
+        for e in edges.iter() {
+            match s(e, "relation") {
+                "case_of" => {
+                    enum_constants.insert(s(e, "target").to_string());
+                    continue;
+                }
+                "contains" => {}
+                _ => continue,
+            }
+            let (Some(child), Some(parent)) = (
                 by_id.get(s(e, "target")).copied(),
                 by_id.get(s(e, "source")).copied(),
-            ) && !s(child, "source_file").is_empty()
-                && s(parent, "source_file") == s(child, "source_file")
-                && upper(s(parent, "label"))
-                && !s(parent, "label").ends_with(".java")
-            {
+            ) else {
+                continue;
+            };
+            let same_file = !s(child, "source_file").is_empty()
+                && s(parent, "source_file") == s(child, "source_file");
+            if same_file && s(parent, "label").ends_with(')') {
+                method_local.insert(s(child, "id"));
+                method_local_parent
+                    .entry(s(child, "id"))
+                    .or_insert(s(parent, "id"));
+            }
+            if same_file && upper(s(parent, "label")) && !s(parent, "label").ends_with(".java") {
                 parents.insert(s(child, "id"), s(parent, "id"));
             }
         }
@@ -1327,6 +1349,9 @@ pub fn resolve_java_type_references<P: crate::extract::per_file::PerFile>(
         for n in nodes.iter() {
             let (label, src, id) = (s(n, "label"), s(n, "source_file"), s(n, "id"));
             if !upper(label) || label.ends_with(')') || label.ends_with(".java") || id.is_empty() {
+                continue;
+            }
+            if method_local.contains(id) || enum_constants.contains(id) {
                 continue;
             }
             let Some(pkg) = packages.get(src) else {
@@ -1337,7 +1362,11 @@ pub fn resolve_java_type_references<P: crate::extract::per_file::PerFile>(
             } else {
                 format!("{pkg}.")
             };
-            fqns.entry(format!("{prefix}{label}")).or_insert(id);
+            // Only a top-level type is `pkg.Label`; a nested type is
+            // `pkg.Outer.Inner`, below (#5998).
+            if !parents.contains_key(id) {
+                fqns.entry(format!("{prefix}{label}")).or_insert(id);
+            }
             let mut names = vec![label];
             let mut seen = BTreeSet::from([id]);
             let mut parent = parents.get(id).copied();
@@ -1356,7 +1385,57 @@ pub fn resolve_java_type_references<P: crate::extract::per_file::PerFile>(
                     .or_insert(id);
             }
         }
-        drop(parents);
+        drop(enum_constants);
+        // The owning type of each method (its `method` edge, the first
+        // wins), so a reference made inside a nested type sees the types
+        // declared around it.
+        let mut member_owner: FxHashMap<String, String> = FxHashMap::default();
+        for e in edges.iter().filter(|e| s(e, "relation") == "method") {
+            let (owner, member) = (s(e, "source"), s(e, "target"));
+            if !owner.is_empty() && !member.is_empty() {
+                member_owner
+                    .entry(member.to_string())
+                    .or_insert_with(|| owner.to_string());
+            }
+        }
+        let fqn_ids: FxHashSet<&str> = fqns.values().copied().collect();
+        // `_enclosing_type_paths`: the dotted type paths enclosing an edge's
+        // source, innermost first. A supertype clause is read outside the
+        // declaring type's body; an anonymous or local class has no name and
+        // sees the types around the method declaring it.
+        let enclosing_type_paths = |relation: &str, source: &str| -> Vec<String> {
+            let mut start: Option<String> =
+                if matches!(relation, "inherits" | "implements" | "extends") {
+                    parents.get(source).map(|p| p.to_string())
+                } else if fqn_ids.contains(source) || method_local.contains(source) {
+                    Some(source.to_string())
+                } else {
+                    member_owner.get(source).cloned()
+                };
+            let mut chain: Vec<String> = vec![];
+            let mut seen: FxHashSet<String> = FxHashSet::default();
+            while let Some(current) = start.take() {
+                if current.is_empty() || !by_id.contains_key(current.as_str()) || !seen.insert(current.clone()) {
+                    break;
+                }
+                if method_local.contains(current.as_str()) {
+                    start = method_local_parent
+                        .get(current.as_str())
+                        .and_then(|p| member_owner.get(*p))
+                        .cloned();
+                    continue;
+                }
+                chain.push(s(by_id[current.as_str()], "label").to_string());
+                start = parents.get(current.as_str()).map(|p| p.to_string());
+            }
+            (0..chain.len())
+                .map(|i| {
+                    let mut part: Vec<&str> = chain[i..].iter().map(String::as_str).collect();
+                    part.reverse();
+                    part.join(".")
+                })
+                .collect()
+        };
         let mut stubs = FxHashMap::default();
         for n in nodes.iter().filter(|n| {
             s(n, "source_file").is_empty() && (upper(s(n, "label")) || s(n, "label").contains('.'))
@@ -1377,6 +1456,7 @@ pub fn resolve_java_type_references<P: crate::extract::per_file::PerFile>(
             let target = s(e, "target").to_string();
             let src = s(e, "source_file");
             let mut explicit = false;
+            let mut scoped = None;
             let fqn = if label.contains('.') {
                 label.to_string()
             } else if let Some(fqn) = imports.get(src).and_then(|m| m.get(label)) {
@@ -1384,13 +1464,27 @@ pub fn resolve_java_type_references<P: crate::extract::per_file::PerFile>(
                 fqn.clone()
             } else {
                 let pkg = packages.get(src).map(String::as_str).unwrap_or("");
+                // A simple name resolves in the enclosing types first,
+                // innermost outward (JLS 6.4.1), then at package level
+                // (Graphify 0.9.130, #5998).
+                for scope in enclosing_type_paths(s(e, "relation"), s(e, "source")) {
+                    let key = if pkg.is_empty() {
+                        format!("{scope}.{label}")
+                    } else {
+                        format!("{pkg}.{scope}.{label}")
+                    };
+                    if let Some(id) = fqns.get(&key) {
+                        scoped = Some(id.to_string());
+                        break;
+                    }
+                }
                 if pkg.is_empty() {
                     label.to_string()
                 } else {
                     format!("{pkg}.{label}")
                 }
             };
-            let mut bound = fqns.get(&fqn).map(|id: &&str| id.to_string());
+            let mut bound = scoped.or_else(|| fqns.get(&fqn).map(|id: &&str| id.to_string()));
             if explicit && bound.is_none() {
                 let mut head = fqn.split('.').collect::<Vec<_>>();
                 head.pop();
@@ -1444,6 +1538,55 @@ pub fn resolve_java_type_references<P: crate::extract::per_file::PerFile>(
     edges.retain(|_| keep.next().unwrap_or(true));
     drop(keep);
     prune_repointed(nodes, edges, &old);
+}
+/// `_JAVA_ANNOTATION_NOISE` (Graphify 0.9.130, #5970): the annotations
+/// `java.lang` declares, compiler markers every Java file sees without an
+/// import.
+pub const JAVA_ANNOTATION_NOISE: [&str; 5] = [
+    "Override",
+    "Deprecated",
+    "SuppressWarnings",
+    "FunctionalInterface",
+    "SafeVarargs",
+];
+/// `_drop_java_lang_annotation_stubs` (Graphify 0.9.130, #5970): drop the
+/// attribute references a Java file left on a `java.lang` marker stub
+/// (`@Override` from every overriding method). Runs once type resolution is
+/// done, so only what is still a sourceless stub goes: a project annotation
+/// of the same name that resolved keeps its edge. A stub left with no edge
+/// goes too.
+pub fn drop_java_lang_annotation_stubs(nodes: &mut Vec<Value>, edges: &mut Vec<Value>) {
+    let noise = |label: &str| {
+        let bare = label.strip_prefix("java.lang.").unwrap_or(label);
+        JAVA_ANNOTATION_NOISE.contains(&bare)
+            && (label == bare || !bare.contains('.'))
+    };
+    let stubs: FxHashSet<String> = nodes
+        .iter()
+        .filter(|n| !crate::build::truthy(&n["source_file"]) && n["label"].as_str().is_some_and(noise))
+        .filter_map(|n| n["id"].as_str().map(str::to_string))
+        .collect();
+    if stubs.is_empty() {
+        return;
+    }
+    edges.retain(|e| {
+        !(e["target"].as_str().is_some_and(|t| stubs.contains(t))
+            && s(e, "relation") == "references"
+            && s(e, "context") == "attribute"
+            && crate::rcfile::effective_suffix(s(e, "source_file")) == ".java")
+    });
+    let used: FxHashSet<&str> = edges
+        .iter()
+        .flat_map(|e| [e["source"].as_str(), e["target"].as_str()])
+        .flatten()
+        .collect();
+    let keep: Vec<bool> = nodes
+        .iter()
+        .map(|n| n["id"].as_str().is_none_or(|id| !stubs.contains(id) || used.contains(id)))
+        .collect();
+    drop(used);
+    let mut keep = keep.into_iter();
+    nodes.retain(|_| keep.next().unwrap_or(true));
 }
 /// The import path of the Go package that holds `source` (relative paths
 /// are taken from `root`): the nearest `go.mod` above the resolved file

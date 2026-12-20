@@ -146,8 +146,12 @@ fn varargs_and_ambiguous_calls() {
     ]);
     let runs = methods(&r, ".run()");
     let go = by_label(&r, ".go()");
-    assert!(has(&r, &go, &id(&runs["L2"])));
-    assert!(!has(&r, &go, &id(&runs["L3"])));
+    // `run(String)` and `run(int)` both fit one argument: the first declared
+    // of those, never `run()`, which cannot take an argument (Graphify
+    // 0.9.130, #5968; it was `run()` before).
+    assert!(has(&r, &go, &id(&runs["L3"])));
+    assert!(!has(&r, &go, &id(&runs["L2"])));
+    assert!(!has(&r, &go, &id(&runs["L4"])));
 }
 
 #[test]

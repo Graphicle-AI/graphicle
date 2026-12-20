@@ -2305,6 +2305,23 @@ pub fn csharp_pick_overload<'a>(
     }
     (fits.len() == 1).then(|| fits[0])
 }
+/// `_first_fitting_overload` (Graphify 0.9.130, #5968): the first of
+/// `overloads` (in declaration order) a call with `argc` arguments fits, the
+/// fallback when [`csharp_pick_overload`] cannot decide: the first declared
+/// overload stands for the name, but never one whose parameter count cannot
+/// take the call (`build(a, b)` against `build(A)` / `build(A, B)` /
+/// `build(A, C)` binds `build(A, B)`).
+pub fn first_fitting_overload<'a>(
+    overloads: impl IntoIterator<Item = (&'a str, &'a Value)>,
+    argc: Option<i64>,
+) -> Option<&'a str> {
+    let argc = argc?;
+    overloads.into_iter().find_map(|(id, meta)| {
+        let arity = meta["arity"].as_i64()?;
+        let low = meta["min_arity"].as_i64().unwrap_or(arity);
+        (low <= argc && (argc <= arity || crate::build::truthy(&meta["variadic"]))).then_some(id)
+    })
+}
 pub fn swift_pre_scan(root: Node<'_>, source: &[u8]) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut protocols = BTreeSet::new();
     let mut classes = BTreeSet::new();

@@ -171,6 +171,7 @@ fn context_where(g: &Graph, keep: impl Fn(&str) -> bool) -> (Vec<Value>, Vec<Val
             "_cpp_include_paths",
             "_py_return_type",
             "_go_fields",
+            "_go_field_names",
             "_go_package_path",
         ] {
             // C++ lookup facts are kept even when empty: an empty field
@@ -277,6 +278,16 @@ fn context_where(g: &Graph, keep: impl Fn(&str) -> bool) -> (Vec<Value>, Vec<Val
                 .filter(|v| v.is_string())
         {
             c["source_location"] = location.clone();
+        }
+        // A package __init__.py's re-exports, for `pkg.Name()` calls
+        // (Graphify 0.9.130, #6030).
+        if relation == Some("imports")
+            && let Some(names) = e
+                .attributes
+                .get("_python_reexport_names")
+                .filter(|v| v.is_array())
+        {
+            c["_python_reexport_names"] = names.clone();
         }
         if let Some(context) = context.filter(|_| return_type) {
             c["context"] = json!(context);

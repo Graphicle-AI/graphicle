@@ -2024,6 +2024,9 @@ pub(crate) struct ImportRef<'a> {
     pub(crate) scope_id: Option<&'a str>,
     /// A module-level ESM value import (Graphify 0.9.124, #5614).
     pub(crate) runtime: bool,
+    /// A package `__init__.py` import that leaves its name bound
+    /// (Graphify 0.9.130, #6030).
+    pub(crate) python_reexport: bool,
 }
 /// A lexical alias as a resolution pass reads it.
 pub(crate) struct AliasRef<'a> {
@@ -2141,6 +2144,7 @@ impl PassFacts {
                 line: i.line,
                 scope_id: None,
                 runtime: i.runtime,
+                python_reexport: false,
             })
         });
         js.chain(self.rest.imports.iter().map(|i| ImportRef {
@@ -2151,6 +2155,7 @@ impl PassFacts {
             line: i.line,
             scope_id: i.scope_id.as_deref(),
             runtime: false,
+            python_reexport: i.python_reexport,
         }))
     }
     pub(crate) fn aliases(&self) -> impl Iterator<Item = AliasRef<'_>> {
@@ -2552,6 +2557,10 @@ pub struct PythonSyntax {
     /// The module-level `from` imports and the function-local import
     /// scopes, for the import bindings of direct calls (#5229).
     bindings: super::resolution_types::PythonImportSyntax,
+    /// A package `__init__.py`'s `(line, local name)` of each `from` import
+    /// that leaves the name bound once the module has run (Graphify
+    /// 0.9.130, #6030); empty for any other file.
+    reexports: std::collections::BTreeSet<(i64, String)>,
 }
 /// What a Python file's direct calls bind through its imports (Graphify
 /// 0.9.115, #5229): each module-level `from` import's local name, as
@@ -2580,8 +2589,10 @@ struct StoredPythonSyntax {
     calls: Vec<(String, String, i64)>,
     visit: super::resolution_types::PythonVisitFacts,
     bindings: super::resolution_types::PythonImportSyntax,
+    reexports: std::collections::BTreeSet<(i64, String)>,
 }
-const STORED_PYTHON_SYNTAX_FORMAT: u32 = 3;
+/// 4: package re-exports (Graphify 0.9.130, #6030).
+const STORED_PYTHON_SYNTAX_FORMAT: u32 = 4;
 impl PythonSyntax {
     /// The bytes the AST cache keeps for these facts, recorded for `path`.
     pub fn encode(&self, path: &Path) -> Option<Vec<u8>> {
@@ -2596,6 +2607,7 @@ impl PythonSyntax {
                 .collect(),
             visit: self.visit.clone(),
             bindings: self.bindings.clone(),
+            reexports: self.reexports.clone(),
         })
         .ok()
     }
@@ -2625,8 +2637,99 @@ impl PythonSyntax {
             uses,
             visit: stored.visit,
             bindings: stored.bindings,
+            reexports: stored.reexports,
         })
     }
+}
+/// `_python_module_bindings` (Graphify 0.9.130, #6030): the start byte of
+/// each module-level `def`, `class` or assignment, by the name it binds,
+/// those in `if`/`try` blocks included. A bare annotation binds nothing.
+fn python_module_bindings(root: tree_sitter::Node<'_>, source: &[u8]) -> BTreeMap<String, Vec<usize>> {
+    let mut found: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if matches!(node.kind_name(), "function_definition" | "class_definition") {
+            if let Some(name) = node.child_by_field_name("name") {
+                found
+                    .entry(read_text(name, source))
+                    .or_default()
+                    .push(node.start_byte());
+            }
+            continue;
+        }
+        if node.kind_name() == "assignment" && node.child_by_field_name("right").is_some() {
+            let mut targets: Vec<tree_sitter::Node<'_>> =
+                node.child_by_field_name("left").into_iter().collect();
+            while let Some(target) = targets.pop() {
+                match target.kind_name() {
+                    "identifier" => found
+                        .entry(read_text(target, source))
+                        .or_default()
+                        .push(node.start_byte()),
+                    "pattern_list" | "tuple_pattern" | "list_pattern" => {
+                        targets.extend(children(target))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        stack.extend(children(node));
+    }
+    found
+}
+/// `_python_import_stays_bound` (Graphify 0.9.130, #6030): whether import
+/// `node` is what leaves `name` bound once the module has run. Not an import
+/// local to a function or class, nor one under `TYPE_CHECKING`. A later
+/// definition or assignment rebinds the name, except in an `except` clause
+/// of the import's own `try`, the fallback for a failed import.
+fn python_import_stays_bound(
+    node: tree_sitter::Node<'_>,
+    name: &str,
+    source: &[u8],
+    bindings: &BTreeMap<String, Vec<usize>>,
+) -> bool {
+    if super::engine_scope::python_under_type_checking(node, source) {
+        return false;
+    }
+    let mut fallbacks: Vec<(usize, usize)> = vec![];
+    let mut scope = node.parent();
+    while let Some(s) = scope {
+        if matches!(s.kind_name(), "function_definition" | "class_definition") {
+            return false;
+        }
+        if s.kind_name() == "try_statement" {
+            fallbacks.extend(
+                children(s)
+                    .into_iter()
+                    .filter(|c| matches!(c.kind_name(), "except_clause" | "except_group_clause"))
+                    .map(|c| (c.start_byte(), c.end_byte())),
+            );
+        }
+        scope = s.parent();
+    }
+    !bindings.get(name).into_iter().flatten().any(|&start| {
+        start > node.start_byte() && !fallbacks.iter().any(|&(a, b)| a <= start && start < b)
+    })
+}
+/// The `(line, local name)` of each `from` import of a package
+/// `__init__.py` that stays bound ([`python_import_stays_bound`]).
+fn python_reexports(root: tree_sitter::Node<'_>, source: &[u8]) -> std::collections::BTreeSet<(i64, String)> {
+    let bindings = python_module_bindings(root, source);
+    let mut out = std::collections::BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind_name() == "import_from_statement" {
+            let line = (node.start_position().row + 1) as i64;
+            for (_, local) in python_imported_names(node, source) {
+                if python_import_stays_bound(node, &local, source, &bindings) {
+                    out.insert((line, local));
+                }
+            }
+            continue;
+        }
+        stack.extend(children(node));
+    }
+    out
 }
 pub fn python_syntax(path: &Path, parsed: &super::engine_parser::Parsed) -> PythonSyntax {
     let (visit, imports, calls, bindings) = super::resolution_types::record_python_syntax_full(
@@ -2647,11 +2750,17 @@ pub fn python_syntax(path: &Path, parsed: &super::engine_parser::Parsed) -> Pyth
             )
         })
         .collect();
+    let reexports = if path.file_stem().is_some_and(|n| n == "__init__") {
+        python_reexports(parsed.tree.root_node(), &parsed.source)
+    } else {
+        Default::default()
+    };
     PythonSyntax {
         imports,
         uses,
         visit,
         bindings,
+        reexports,
     }
 }
 /// The facts of every Python file, and each file's import bindings for its
@@ -2695,6 +2804,7 @@ pub fn collect_python(
             uses,
             visit,
             bindings: (top_imports, local_imports),
+            reexports,
         } = syntax;
         let mut file_bindings = PythonImportBindings {
             path: path.clone(),
@@ -2778,7 +2888,8 @@ pub fn collect_python(
                             imported.clone(),
                             line,
                         )
-                        .scoped(scope.clone()),
+                        .scoped(scope.clone())
+                        .reexported(reexports.contains(&(line, local.clone()))),
                     );
                     // A function-local import in a package `__init__`
                     // binds only inside that function: no package

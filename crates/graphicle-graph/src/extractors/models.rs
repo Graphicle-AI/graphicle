@@ -127,6 +127,10 @@ pub struct SymbolImportFact {
     /// (Graphify 0.9.120, #5421). JS and TS imports leave it `None`.
     #[serde(default)]
     pub(crate) scope_id: Option<String>,
+    /// A package `__init__.py`'s import that leaves `local_name` bound in
+    /// the package (Graphify 0.9.130, #6030).
+    #[serde(default)]
+    pub(crate) python_reexport: bool,
 }
 impl SymbolImportFact {
     pub fn new(
@@ -143,11 +147,17 @@ impl SymbolImportFact {
             imported_name,
             line,
             scope_id: None,
+            python_reexport: false,
         }
     }
     /// The fact local to the function `scope_id` (`None`: module level).
     pub fn scoped(mut self, scope_id: Option<String>) -> Self {
         self.scope_id = scope_id;
+        self
+    }
+    /// The fact of a package re-export (`python_reexport`).
+    pub fn reexported(mut self, python_reexport: bool) -> Self {
+        self.python_reexport = python_reexport;
         self
     }
     pub fn file_path(&self) -> &PathBuf {

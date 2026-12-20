@@ -244,6 +244,7 @@ fn context(
             "_cpp_include_paths",
             "_py_return_type",
             "_go_fields",
+            "_go_field_names",
             "_go_package_path",
         ] {
             // C++ lookup facts are kept even when empty: an empty field
@@ -342,6 +343,11 @@ fn context(
         // type lookup (Graphify 0.9.106, 6edd017f).
         if e["relation"] == "imports" && e["source_location"].is_string() {
             c["source_location"] = e["source_location"].clone();
+        }
+        // A package __init__.py's re-exports, for `pkg.Name()` calls
+        // (Graphify 0.9.130, #6030).
+        if e["relation"] == "imports" && e["_python_reexport_names"].is_array() {
+            c["_python_reexport_names"] = e["_python_reexport_names"].clone();
         }
         if return_type {
             c["context"] = e["context"].clone();

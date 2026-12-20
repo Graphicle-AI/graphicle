@@ -1107,6 +1107,24 @@ pub(crate) fn fold_also_seen<R: crate::record::Record>(
         );
     }
 }
+/// [`fold_also_seen`] of one more place `evidence` an edge record of
+/// either form was seen at (Graphify 0.9.130, #5969: a repeated call of a
+/// resolved pair).
+pub(crate) fn fold_record_site<E: crate::resolver_registry::Rec>(
+    edge: &mut E,
+    evidence: &Map<String, Value>,
+) {
+    let Value::Object(mut map) = edge.to_value() else {
+        return;
+    };
+    fold_also_seen(&mut map, evidence);
+    match map.remove("also_seen") {
+        Some(also) => edge.rec_set("also_seen", also),
+        None => {
+            edge.rec_shift_remove("also_seen");
+        }
+    }
+}
 fn same_relation_is_weaker(
     old: &dyn crate::record::Properties,
     new: &dyn crate::record::Properties,
@@ -1966,6 +1984,21 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
         if let Some(sf) = attrs.get("source_file") {
             let sf = norm_source_file(sf, root)?;
             attrs.put("source_file", sf);
+        }
+        // The other places an edge was seen are normalized as its own file
+        // is, then folded again, so the same site written two ways is one
+        // (Graphify 0.9.130, #5969).
+        if let Some(mut also) = attrs.get("also_seen").cloned() {
+            if let Some(list) = also.as_array_mut() {
+                for evidence in list.iter_mut().filter(|e| e.is_object()) {
+                    if let Some(sf) = evidence.get("source_file").filter(|v| truthy(v)) {
+                        let sf = norm_source_file(sf, root)?;
+                        evidence["source_file"] = sf;
+                    }
+                }
+            }
+            attrs.put("also_seen", also);
+            fold_also_seen(&mut attrs, &Map::new());
         }
         if let Some(sf) = attrs.get("definition_file").filter(|v| truthy(v)) {
             let sf = norm_source_file(sf, root)?;

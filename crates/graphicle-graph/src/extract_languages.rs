@@ -21,8 +21,17 @@ pub fn suffix(path: &Path) -> String {
         .unwrap_or_default()
 }
 pub fn generic(path: &Path, language: &str, source: Option<&[u8]>) -> Value {
+    generic_with(path, language, source, false)
+}
+/// [`generic`], keeping every call site's edge when `preserve_call_sites`.
+pub fn generic_with(
+    path: &Path,
+    language: &str,
+    source: Option<&[u8]>,
+    preserve_call_sites: bool,
+) -> Value {
     match engine_config::config(language) {
-        Ok(c) => engine::extract_generic(path, &c, source),
+        Ok(c) => engine::extract_generic_with(path, &c, source, preserve_call_sites),
         Err(_) => json!({"nodes":[],"edges":[],"error":format!("Unknown parser: {language}")}),
     }
 }
@@ -2371,7 +2380,9 @@ pub fn extract_language(path: &Path, language: &str) -> Value {
         );
         text = Some(src);
     }
-    let mut r = generic(path, lang, source.as_deref());
+    // Python keeps every call site of a repeated call (Graphify 0.9.130,
+    // #5969).
+    let mut r = generic_with(path, lang, source.as_deref(), language == "PYTHON");
     match language.as_str() {
         "PYTHON" if r.get("error").is_none() => {
             python_rationale(path, &mut r);

@@ -1159,11 +1159,14 @@ impl<'a, 't> Engine<'a, 't> {
             return;
         }
         let target = target.unwrap();
+        // With every call site kept, a repeated reference is another edge
+        // (Graphify 0.9.130, #5969).
         if target == caller
             || !self.callable.contains(&target)
             || self.classes.contains(&target)
             || self.seen_calls.contains(&(caller.into(), target.clone()))
-            || !self.seen_indirect.insert((caller.into(), target.clone()))
+            || (!self.seen_indirect.insert((caller.into(), target.clone()))
+                && !self.preserve_call_sites)
         {
             return;
         }
@@ -1287,6 +1290,19 @@ impl<'a, 't> Engine<'a, 't> {
                 for c in children(n) {
                     self.walk_calls(c, caller, receivers, &locals);
                 }
+            } else if (self.is("c") || self.is("cpp"))
+                && kind == "function_definition"
+                && n.parent().is_some_and(|p| p.kind_name() == "compound_statement")
+                && let Some(b) = n.child_by_field_name("body")
+                && !self.bodies.iter().any(|(_, body)| body.id() == b.id())
+            {
+                // C/C++: a block macro (`FOR_EACH_ITEM(it) { work(it); }`)
+                // in a function body can parse as a nested function
+                // definition, which gets no node: its body's calls belong
+                // to the enclosing caller. Only a definition directly in a
+                // block qualifies, so a local class's method keeps its own
+                // boundary (Graphify 0.9.130, #6006).
+                self.walk_calls(b, caller, receivers, extra);
             }
             return;
         }
@@ -1835,14 +1851,23 @@ impl<'a, 't> Engine<'a, 't> {
                             .collect::<Vec<_>>()
                         && peers.len() > 1
                     {
+                        let call_argc = if self.is("java") {
+                            java_argc(n)
+                        } else {
+                            csharp_argc(n)
+                        };
+                        // Else the first declared that fits the call
+                        // (Graphify 0.9.130, #5968).
                         let picked = csharp_pick_overload(
                             peers.iter().map(|(_, id, meta)| (id.as_str(), meta)),
-                            if self.is("java") {
-                                java_argc(n)
-                            } else {
-                                csharp_argc(n)
-                            },
-                        );
+                            call_argc,
+                        )
+                        .or_else(|| {
+                            first_fitting_overload(
+                                peers.iter().map(|(_, id, meta)| (id.as_str(), meta)),
+                                call_argc,
+                            )
+                        });
                         target = Some(picked.unwrap_or(peers[0].1.as_str()).to_string());
                     }
                     if self.is("c_sharp")

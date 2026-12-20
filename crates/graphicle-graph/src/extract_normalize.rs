@@ -1054,6 +1054,31 @@ pub fn finish<E: Rec>(nodes: &mut [Value], edges: &mut [E], root: &Path, convert
     }
     for item in edges.iter_mut() {
         relativize(item, &owned, &mut map, &mut source_files, &sf_entry);
+        // The other places an edge was seen are made portable too (Graphify
+        // 0.9.130, #5969: repeated call sites).
+        let absolute = |ev: &Value| {
+            ev["source_file"]
+                .as_str()
+                .is_some_and(|sf| !sf.is_empty() && Path::new(sf).is_absolute())
+        };
+        if let Some(mut also) = item
+            .rec_get("also_seen")
+            .filter(|v| v.as_array().is_some_and(|a| a.iter().any(absolute)))
+            .cloned()
+        {
+            for ev in also.as_array_mut().into_iter().flatten() {
+                if absolute(ev) {
+                    let sf = ev["source_file"].as_str().unwrap_or_default().to_string();
+                    let source = source_files
+                        .entry(sf)
+                        .or_insert_with_key(|sf| sf_entry(sf))
+                        .0
+                        .clone();
+                    ev["source_file"] = json!(source);
+                }
+            }
+            item.rec_set("also_seen", also);
+        }
     }
     for (old, new) in sidecar_symbols {
         map.entry(old).or_insert(new);
@@ -1108,6 +1133,10 @@ pub fn finish<E: Rec>(nodes: &mut [Value], edges: &mut [E], root: &Path, convert
         e.rec_shift_remove("local_alias");
         e.rec_shift_remove("_python_plain_import");
         e.rec_shift_remove("_python_plain_import_undotted");
+        // Sites spelled alike once portable fold into one (#5969).
+        if e.rec_get("also_seen").is_some() {
+            crate::build::fold_record_site(e, &serde_json::Map::new());
+        }
         append_origin(e);
     });
 }

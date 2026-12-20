@@ -1786,6 +1786,7 @@ fn language_passes<P: PerFile>(
     let (idx, java, jp) = select(per, &exact(".java"));
     if !jp.is_empty() {
         types::resolve_java_type_references(&java[..], &jp, nodes, edges);
+        types::drop_java_lang_annotation_stubs(nodes, edges);
     }
     restore(per, idx, java);
     let (idx, go, gp) = select(per, &exact(".go"));
@@ -2518,9 +2519,40 @@ fn assemble_records(
         combined.extend(options.resolution_context_edges.iter().cloned());
         let (n0, e0) = (resolution_nodes.len(), combined.len());
         mark("context_edges");
+        // A changed `_test.go` declaring a method on an unchanged file's Go
+        // struct mints its own node for it, which shadows the declaration;
+        // the field names (which hide promoted methods) live only on the
+        // declaration, so they are lent for the resolvers and taken back
+        // after (Graphify 0.9.130, #6031).
+        let context_field_names: FxHashMap<&str, &Value> = options
+            .resolution_context_nodes
+            .iter()
+            .filter(|n| !s(n, "id").is_empty() && n["_go_field_names"].is_array())
+            .map(|n| (s(n, "id"), &n["_go_field_names"]))
+            .collect();
+        let mut lent: FxHashSet<String> = FxHashSet::default();
+        if !context_field_names.is_empty() {
+            for n in resolution_nodes.iter_mut() {
+                if let Some(names) = context_field_names.get(s(n, "id"))
+                    && !crate::build::truthy(&n["_go_field_names"])
+                    && n.is_object()
+                {
+                    lent.insert(s(n, "id").to_string());
+                    n["_go_field_names"] = (*names).clone();
+                }
+            }
+        }
+        drop(context_field_names);
         let mut combined = EdgeList::Values(combined);
         run_defaults(paths, &mut per, &mut resolution_nodes, &mut combined);
         let combined = combined.into_values();
+        for n in resolution_nodes.iter_mut() {
+            if lent.contains(s(n, "id"))
+                && let Some(map) = n.as_object_mut()
+            {
+                map.shift_remove("_go_field_names");
+            }
+        }
         mark("resolvers");
         for n in nodes.iter_mut() {
             if let Some(new) = resolution_nodes.iter().find(|v| v["id"] == n["id"]) {
@@ -2923,12 +2955,15 @@ fn csharp_collapse_overloads(
             keep.insert(members[0].to_string());
             continue;
         }
-        let picked = crate::extractors::engine_types::csharp_pick_overload(
+        let overloads = || {
             members
                 .iter()
-                .map(|m| (*m, node_by_id.get(m).map_or(&null, |n| &n["metadata"]))),
-            argc,
-        );
+                .map(|m| (*m, node_by_id.get(m).map_or(&null, |n| &n["metadata"])))
+        };
+        // Else the first declared that fits the call (Graphify 0.9.130,
+        // #5968).
+        let picked = crate::extractors::engine_types::csharp_pick_overload(overloads(), argc)
+            .or_else(|| crate::extractors::engine_types::first_fitting_overload(overloads(), argc));
         keep.insert(picked.unwrap_or(members[0]).to_string());
     }
     candidates
@@ -3023,7 +3058,15 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
     let mut existing: FxHashSet<(u32, u32)> =
         FxHashSet::with_capacity_and_hasher(edges.len(), Default::default());
     let mut call_pairs: FxHashSet<(u32, u32)> = FxHashSet::default();
-    for e in edges.iter() {
+    // The first call-like edge of each (pair, indirect), so a repeated call
+    // of a resolved pair adds its site to that edge's `also_seen` (Graphify
+    // 0.9.130, #5969): `Ok(i)` an edge given, `Err(j)` one added here.
+    let mut call_edges: FxHashMap<((u32, u32), bool), std::result::Result<usize, usize>> =
+        FxHashMap::default();
+    // (edge, evidence) folds, applied once the tables stop borrowing `edges`.
+    let mut repeat_sites: Vec<(std::result::Result<usize, usize>, serde_json::Map<String, Value>)> =
+        vec![];
+    for (index, e) in edges.iter().enumerate() {
         let (source, target, relation) = (rs(e, "source"), rs(e, "target"), rs(e, "relation"));
         // A Rust `use` binding edge is not evidence that the caller's file
         // imported the callee's module (#4135).
@@ -3044,8 +3087,25 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         existing.insert(pair);
         if ["calls", "indirect_call"].contains(&relation) {
             call_pairs.insert(pair);
+            call_edges
+                .entry((pair, relation == "indirect_call"))
+                .or_insert(Ok(index));
         }
     }
+    let repeat_site = |rc: &R, confidence: &str, score: f64| {
+        let mut ev = serde_json::Map::new();
+        ev.insert("confidence".into(), json!(confidence));
+        ev.insert("confidence_score".into(), json!(score));
+        ev.insert(
+            "source_file".into(),
+            rc.rec_get("source_file").cloned().unwrap_or_else(|| json!("")),
+        );
+        ev.insert(
+            "source_location".into(),
+            rc.rec_get("source_location").cloned().unwrap_or(Value::Null),
+        );
+        ev
+    };
     // A Go bare call never names a method: methods are reached through their
     // receivers (Graphify 0.9.102).
     let method_ids: FxHashSet<&str> = edges
@@ -3491,10 +3551,14 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         }
         let indirect = rc.rec_get("indirect") == Some(&Value::Bool(true));
         if indirect {
-            if !callable.contains(target.as_str())
-                || classes.contains(target.as_str())
-                || !call_pairs.insert(pair_ids.pair(caller, &target))
-            {
+            if !callable.contains(target.as_str()) || classes.contains(target.as_str()) {
+                continue;
+            }
+            let pair = pair_ids.pair(caller, &target);
+            if !call_pairs.insert(pair) {
+                if let Some(&at) = call_edges.get(&(pair, true)) {
+                    repeat_sites.push((at, repeat_site(rc, "INFERRED", 0.85)));
+                }
                 continue;
             }
         } else {
@@ -3518,6 +3582,16 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
                 existing.contains(&pair)
             };
             if taken {
+                if let Some(&at) = call_edges.get(&(pair, false)) {
+                    repeat_sites.push((
+                        at,
+                        if evidence {
+                            repeat_site(rc, "EXTRACTED", 1.0)
+                        } else {
+                            repeat_site(rc, "INFERRED", 0.85)
+                        },
+                    ));
+                }
                 continue;
             }
             existing.insert(pair);
@@ -3526,6 +3600,10 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         let label = id_label.get(target.as_str()).copied().unwrap_or("");
         let constructor =
             !indirect && sf.ends_with(".rs") && !label.is_empty() && !label.ends_with(')');
+        if !constructor {
+            let pair = pair_ids.pair(caller, &target);
+            call_edges.insert((pair, indirect), Err(added.len()));
+        }
         let mut edge = json!({"source":caller,"target":target,"relation":if indirect{"indirect_call"}else if constructor{"references"}else{"calls"},"context":if indirect{rc.rec_get("context").and_then(Value::as_str).unwrap_or("argument")}else if constructor{"constructor"}else{"call"},"confidence":if !indirect&&evidence{"EXTRACTED"}else{"INFERRED"},"confidence_score":if !indirect&&evidence{1.0}else{0.85},"source_file":sf,"source_location":rc.rec_get("source_location").cloned().unwrap_or(Value::Null),"weight":1.0});
         tighten(&mut edge);
         let Value::Object(edge) = edge else {
@@ -3534,8 +3612,18 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         added.push(E::from_object(edge));
     }
     drop(jvm_index);
+    let base = edges.len();
     edges.reserve_exact(added.len());
     edges.extend(added);
+    for (at, evidence) in repeat_sites {
+        let i = match at {
+            Ok(i) => i,
+            Err(j) => base + j,
+        };
+        if let Some(edge) = edges.get_mut(i) {
+            crate::build::fold_record_site(edge, &evidence);
+        }
+    }
     repoint_go_imports(
         &sf_file,
         edges,

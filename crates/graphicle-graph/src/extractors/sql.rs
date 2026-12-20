@@ -1069,6 +1069,16 @@ impl Extractor<'_> {
             }
             "create_view" | "create_function" | "create_procedure" => {
                 if let Some(name) = object(node, self.source).filter(|n| !n.is_empty()) {
+                    // A DO block running dollar-quoted SQL right before a
+                    // top-level CREATE FUNCTION can merge both into one node
+                    // anchored at the DO block: a routine's line is that of
+                    // its own name (Graphify 0.9.130, #6046).
+                    let line = match node.kind() {
+                        "create_view" => line,
+                        _ => children(node)
+                            .find(|n| n.kind() == "object_reference")
+                            .map_or(line, |r| r.start_position().row + 1),
+                    };
                     let id = make_id([self.stem.as_str(), name.as_str()]);
                     let label = if node.kind() == "create_view" {
                         clean_ident(&name)

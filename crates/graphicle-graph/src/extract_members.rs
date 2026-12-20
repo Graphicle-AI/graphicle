@@ -2531,7 +2531,17 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
                 .and_then(|d| d.parse::<i64>().ok())
                 .unwrap_or(0)
         };
-        hits.iter().min_by_key(|h| (line(h), (*h).clone())).cloned()
+        // Never one whose arity cannot take the call when another can: a
+        // 2-argument call does not mean `build(A)` (Graphify 0.9.130,
+        // #5968).
+        let pool: Vec<&String> = if fits.is_empty() {
+            hits.iter().collect()
+        } else {
+            fits
+        };
+        pool.into_iter()
+            .min_by_key(|h| (line(h), (*h).clone()))
+            .cloned()
     };
     let mut seen: Seen = pairs(edges_ro, false);
     let mut inherits_bases: Index = BTreeMap::new();
@@ -3369,9 +3379,43 @@ pub fn python_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
         let inherits = inherits_pairs(nodes, edges, &by_id);
         python_member_edges(per, edges, &by_id, &inherits)
     };
+    let (added, repeat_sites) = added;
+    let base = edges.len();
     // Every table borrowed `edges` and is gone: grow by exactly the new
     // edges, not by doubling the whole edge list for a handful of calls.
     append(edges, added);
+    // A repeated call of a resolved pair adds its site to the edge's
+    // `also_seen` (Graphify 0.9.130, #5969).
+    for (at, evidence) in repeat_sites {
+        let i = match at {
+            Ok(i) => i,
+            Err(j) => base + j,
+        };
+        if let Some(edge) = edges.get_mut(i) {
+            crate::build::fold_record_site(edge, &evidence);
+        }
+    }
+}
+/// Where a repeated call's site goes: `Ok(i)` an edge given, `Err(j)` the
+/// `j`-th edge added; and the site's evidence.
+type RepeatSites = Vec<(std::result::Result<usize, usize>, serde_json::Map<String, Value>)>;
+/// The evidence of one more call site of `raw` (`_fold_repeat_call_site`).
+fn repeat_site<R: Rec>(raw: &R, inferred: bool) -> serde_json::Map<String, Value> {
+    let mut ev = serde_json::Map::new();
+    ev.insert(
+        "confidence".into(),
+        json!(if inferred { "INFERRED" } else { "EXTRACTED" }),
+    );
+    ev.insert("confidence_score".into(), json!(if inferred { 0.85 } else { 1.0 }));
+    ev.insert(
+        "source_file".into(),
+        raw.rec_get("source_file").cloned().unwrap_or_else(|| json!("")),
+    );
+    ev.insert(
+        "source_location".into(),
+        raw.rec_get("source_location").cloned().unwrap_or(Value::Null),
+    );
+    ev
 }
 /// The (class, base) ids of the `inherits` edges, in edge order, for the
 /// base walk of [`python_members`]. A changed-files rebuild still has a base
@@ -3438,7 +3482,7 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
     edges: &'a [E],
     by_id: &FxHashMap<&'a str, &'a Value>,
     inherits: &'a [(Cow<'_, str>, Cow<'_, str>)],
-) -> Vec<Value> {
+) -> (Vec<Value>, RepeatSites) {
     let mut keys = PyKeys::default();
     let mut classes: BTreeMap<Rc<str>, BTreeSet<&'a str>> = BTreeMap::new();
     // Every method under its folded key: `run` and `_run` of one class share
@@ -3452,6 +3496,10 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
     let mut aliases: BTreeMap<(&'a str, &'a str), String> = BTreeMap::new();
     // The targets of each file's plain, unaliased, undotted `import pkg`.
     let mut plain_imports: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
+    // The names a package __init__.py binds by re-export (`from .core
+    // import Engine`, `... import helper as assist`) to the defining
+    // symbols (Graphify 0.9.130, #6030).
+    let mut reexports: BTreeMap<&'a str, BTreeMap<String, BTreeSet<&'a str>>> = BTreeMap::new();
     // The same children by exact name, for a folded key several of them share
     // (`dataclass_schema()` beside `class DataclassSchema`, 0.9.93, #4577).
     let mut children_exact: BTreeMap<(&'a str, &'a str), Vec<&'a str>> = BTreeMap::new();
@@ -3496,6 +3544,22 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                 }
             }
             "imports" | "imports_from" => {
+                if rs(e, "relation") == "imports"
+                    && let Some(names) = e
+                        .rec_get("_python_reexport_names")
+                        .and_then(Value::as_array)
+                    && !src.is_empty()
+                    && !tgt.is_empty()
+                {
+                    for name in names {
+                        reexports
+                            .entry(src)
+                            .or_default()
+                            .entry(string(name))
+                            .or_default()
+                            .insert(tgt);
+                    }
+                }
                 imports.entry(src).or_default().insert(tgt);
                 if !rs(e, "local_alias").is_empty() {
                     aliases.insert((src, tgt), pkey(rs(e, "local_alias")));
@@ -3721,6 +3785,19 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
         .map(|e| (rs(e, "source"), rs(e, "target")))
         .collect();
     let mut added = vec![];
+    // The first call-like edge of each (caller, target, indirect), for the
+    // sites of repeated calls (Graphify 0.9.130, #5969).
+    let mut call_edges: FxHashMap<(&'a str, &'a str, bool), std::result::Result<usize, usize>> =
+        FxHashMap::default();
+    for (i, e) in edges.iter().enumerate() {
+        let relation = rs(e, "relation");
+        if matches!(relation, "calls" | "indirect_call") {
+            call_edges
+                .entry((rs(e, "source"), rs(e, "target"), relation == "indirect_call"))
+                .or_insert(Ok(i));
+        }
+    }
+    let mut repeat_sites: RepeatSites = vec![];
     // The targets each exact Python call site resolved to, recorded before
     // the pair dedupe, for the factory receivers (Graphify 0.9.96).
     let resolved_sites: RefCell<FxHashMap<(&'a str, CallSite), BTreeSet<&'a str>>> =
@@ -3745,14 +3822,20 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                 // an INFERRED `indirect_call`, only to a real callable, never a
                 // class used as a value (Graphify 0.9.99, #1566, #2137).
                 let node = by_id.get(target).copied().unwrap_or(&Value::Null);
-                if call_like.contains(&(caller, target))
-                    || !node.get("_callable").is_some_and(truthy)
+                if call_like.contains(&(caller, target)) {
+                    if let Some(&at) = call_edges.get(&(caller, target, true)) {
+                        repeat_sites.push((at, repeat_site(raw, true)));
+                    }
+                    return;
+                }
+                if !node.get("_callable").is_some_and(truthy)
                     || node.get("_callable_class").is_some_and(truthy)
                 {
                     return;
                 }
                 call_like.insert((caller, target));
                 seen.insert(caller, target);
+                call_edges.insert((caller, target, true), Err(added.len()));
                 let context = rs(raw, "context");
                 let context = if context.is_empty() {
                     "collection"
@@ -3791,11 +3874,15 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                     .insert(target);
             }
             if seen.contains(caller, target) {
+                if !attr_read && let Some(&at) = call_edges.get(&(caller, target, false)) {
+                    repeat_sites.push((at, repeat_site(raw, inferred_call)));
+                }
                 return;
             }
             seen.insert(caller, target);
             if !attr_read {
                 call_like.insert((caller, target));
+                call_edges.insert((caller, target, false), Err(added.len()));
             }
             added.push(json!({
                 "source": caller,
@@ -4017,7 +4104,9 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                 .flatten()
                 .filter(|t| {
                     // A `contains` target is a nested def, not a module (#3887).
-                    children.contains_key(*t) && !files.contains_key(*t) && {
+                    (children.contains_key(*t) || reexports.contains_key(*t))
+                        && !files.contains_key(*t)
+                        && {
                         let n = by_id.get(*t);
                         let stem = n
                             .map(|n| {
@@ -4066,6 +4155,23 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                     .get(&(mods[0], callee))
                     .map(Vec::as_slice)
                     .unwrap_or_default()
+            } else {
+                found
+            };
+            // A name __init__.py leaves bound to an import beats its own
+            // definitions: one of that name was rebound by the import, any
+            // other matched only by the folded key (#6030).
+            let reexported: Vec<&'a str> = reexports
+                .get(mods[0])
+                .and_then(|names| names.get(callee))
+                .map(|targets| targets.iter().copied().filter(|t| by_id.contains_key(t)).collect())
+                .unwrap_or_default();
+            let found = if reexports
+                .get(mods[0])
+                .and_then(|names| names.get(callee))
+                .is_some_and(|t| !t.is_empty())
+            {
+                &reexported[..]
             } else {
                 found
             };
@@ -4120,7 +4226,8 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
     for (raw, target) in factory_targets {
         emit_call(raw, target, true, &mut added);
     }
-    added
+    drop(emit_call);
+    (added, repeat_sites)
 }
 /// The `[start, end]` byte span of a Python call (`_python_call_site`,
 /// `_python_receiver_factory`, Graphify 0.9.96).
@@ -4742,6 +4849,79 @@ pub fn go_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mu
             }
         }
     }
+    // Every field of a struct, typed or not, embedded types included: a
+    // field hides a method of that name an embedded type would promote
+    // (Graphify 0.9.130, #6031).
+    let mut field_names: FxHashMap<String, BTreeSet<String>> = FxHashMap::default();
+    let mut go_types: FxHashSet<String> = FxHashSet::default();
+    for n in nodes.iter() {
+        if let Some(names) = n["_go_field_names"].as_array() {
+            field_names
+                .entry(s(n, "id").to_string())
+                .or_default()
+                .extend(names.iter().filter_map(Value::as_str).map(str::to_string));
+        }
+        if truthy(&n["_callable_class"]) && family(s(n, "source_file")) == Some("go") {
+            go_types.insert(s(n, "id").to_string());
+        }
+    }
+    // `type Server struct{ Base }` / `struct{ *Base }` / `interface{ Reader }`:
+    // each embed already points at the embedded type's node.
+    let mut embeds: FxHashMap<String, Vec<String>> = FxHashMap::default();
+    for e in edges.iter().filter(|e| rs(*e, "relation") == "embeds") {
+        let (src, tgt) = (rs(e, "source"), rs(e, "target"));
+        if !src.is_empty() && !tgt.is_empty() {
+            embeds.entry(src.to_string()).or_default().push(tgt.to_string());
+        }
+    }
+    // `promoted_methods`: Go's selector rule. `x.f` is the `f` at the
+    // shallowest embedding depth and is illegal unless exactly one `f` sits
+    // there; each level counts the paths reaching a type, so a type
+    // embedded twice at one depth stays ambiguous, and a field of that name
+    // at the level hides the method. An embedded type the corpus does not
+    // declare has unknown members: beside the match it is harmless, above
+    // it its own `f` would win, so a match below one is dropped.
+    let promoted = |type_nid: &str, name: &str| -> Vec<String> {
+        let mut seen_types: FxHashSet<String> = FxHashSet::from_iter([type_nid.to_string()]);
+        let mut level: Vec<(String, usize)> = vec![(type_nid.to_string(), 1)];
+        let mut opaque_above = false;
+        while !level.is_empty() {
+            let mut next: Vec<(String, usize)> = vec![];
+            for (nid, paths) in &level {
+                for embedded in embeds.get(nid).into_iter().flatten() {
+                    if seen_types.contains(embedded) {
+                        continue;
+                    }
+                    match next.iter_mut().find(|(n, _)| n == embedded) {
+                        Some((_, count)) => *count = (*count + paths).min(2),
+                        None => next.push((embedded.clone(), (*paths).min(2))),
+                    }
+                }
+            }
+            seen_types.extend(next.iter().map(|(n, _)| n.clone()));
+            level = next;
+            let mut found = vec![];
+            for (nid, paths) in &level {
+                for m in methods.get(&(nid.clone(), name.to_string())).into_iter().flatten() {
+                    for _ in 0..*paths {
+                        found.push(m.clone());
+                    }
+                }
+            }
+            let hidden = level
+                .iter()
+                .any(|(nid, _)| field_names.get(nid).is_some_and(|f| f.contains(name)));
+            if !found.is_empty() || hidden {
+                return if found.len() == 1 && !hidden && !opaque_above {
+                    found
+                } else {
+                    vec![]
+                };
+            }
+            opaque_above = opaque_above || !level.iter().all(|(nid, _)| go_types.contains(nid));
+        }
+        vec![]
+    };
     let mut parked = Vec::new();
     let mut seen = pairs(&edges[..], false);
     let mut added = vec![];
@@ -4867,9 +5047,17 @@ pub fn go_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mu
         if found.len() != 1 {
             continue;
         }
-        let Some(targets) = methods.get(&(found[0].clone(), java_key(callee))) else {
-            continue;
-        };
+        let key = java_key(callee);
+        let mut targets = methods
+            .get(&(found[0].clone(), key.clone()))
+            .cloned()
+            .unwrap_or_default();
+        if targets.is_empty() && !field_names.get(&found[0]).is_some_and(|f| f.contains(&key)) {
+            // Not declared on the type itself: a method promoted from an
+            // embedded type (`type Server struct{ Base }` + `s.Log()` ->
+            // `Base.Log`, Graphify 0.9.130, #6031).
+            targets = promoted(&found[0], &key);
+        }
         if targets.len() == 1 {
             let before = added.len();
             let relation = if indirect { "indirect_call" } else { "calls" };

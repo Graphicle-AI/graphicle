@@ -296,12 +296,23 @@ fn inferred_composite_bindings<'t>(
 }
 /// `_go_struct_field_types` (Graphify 0.9.99, #3368): `struct -> {field ->
 /// TypeName}` for every struct the file declares, by the rule of the flat
-/// receiver table, keyed by the struct.
-fn struct_field_types(root: Node<'_>, source: &[u8]) -> BTreeMap<String, BTreeMap<String, String>> {
+/// receiver table, keyed by the struct; and `struct -> [field name]` for
+/// every field whatever its type (Graphify 0.9.130, #6031): any field hides
+/// a method of that name an embedded type would promote. An embedded type
+/// is a field too, under its bare type name (`*pkg.Log` declares `Log`).
+type StructFields = (
+    BTreeMap<String, BTreeMap<String, String>>,
+    BTreeMap<String, Vec<String>>,
+);
+fn struct_field_types(root: Node<'_>, source: &[u8]) -> StructFields {
     let mut by_struct = BTreeMap::new();
+    let mut names_by_struct = BTreeMap::new();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
-        if matches!(n.kind(), "function_declaration" | "method_declaration") {
+        if matches!(
+            n.kind(),
+            "function_declaration" | "method_declaration" | "func_literal"
+        ) {
             continue;
         }
         if n.kind() == "type_spec" {
@@ -310,29 +321,45 @@ fn struct_field_types(root: Node<'_>, source: &[u8]) -> BTreeMap<String, BTreeMa
                 && body.kind() == "struct_type"
             {
                 let mut fields = BTreeMap::new();
+                let mut names = std::collections::BTreeSet::new();
                 for list in children(body).filter(|c| c.kind() == "field_declaration_list") {
                     for field in children(list).filter(|c| c.kind() == "field_declaration") {
-                        let Some(type_name) =
+                        let named: Vec<String> = children(field)
+                            .filter(|c| c.kind() == "field_identifier")
+                            .map(|c| read_text(c, source))
+                            .collect();
+                        names.extend(named.iter().cloned());
+                        if let Some(type_name) =
                             single_type_name(field.child_by_field_name("type"), source)
-                        else {
-                            continue;
-                        };
-                        for c in children(field).filter(|c| c.kind() == "field_identifier") {
-                            fields
-                                .entry(read_text(c, source))
-                                .or_insert_with(|| type_name.clone());
+                        {
+                            for name in &named {
+                                fields
+                                    .entry(name.clone())
+                                    .or_insert_with(|| type_name.clone());
+                            }
+                        }
+                        if named.is_empty()
+                            && let Some(embedded) = field.child_by_field_name("type")
+                        {
+                            let text = read_text(embedded, source);
+                            let bare = text.split('[').next().unwrap_or("");
+                            let last = bare.rsplit('.').next().unwrap_or("");
+                            names.insert(last.trim_matches(['*', ' ', '\t']).to_string());
                         }
                     }
                 }
                 if !fields.is_empty() {
                     by_struct.insert(read_text(name, source), fields);
                 }
+                if !names.is_empty() {
+                    names_by_struct.insert(read_text(name, source), names.into_iter().collect());
+                }
             }
             continue;
         }
         stack.extend(children(n));
     }
-    by_struct
+    (by_struct, names_by_struct)
 }
 /// A function body to walk for calls: the caller, the body, the method's
 /// receiver name and type, and the function's own-scope type table.
@@ -1188,7 +1215,8 @@ pub fn extract_go(path: &Path) -> Value {
     // `s.field` (Graphify 0.9.99, #3368). A `pkg.T` field is stored as
     // `<import path>.T`, settled by this file's imports (0.9.102).
     let mut struct_fields = BTreeMap::new();
-    for (name, fields) in struct_field_types(tree.root_node(), &source) {
+    let (field_types, field_names) = struct_field_types(tree.root_node(), &source);
+    for (name, fields) in field_types {
         let mut typed = BTreeMap::new();
         for (field, type_name) in fields {
             match type_name.split_once('.') {
@@ -1210,6 +1238,18 @@ pub fn extract_go(path: &Path) -> Value {
         && let Some(file_node) = ex.nodes.iter_mut().find(|n| n["id"] == file.as_str())
     {
         file_node["_go_fields"] = json!(struct_fields);
+    }
+    // Every field, typed or not, on the struct's own node (kept by
+    // graph.json, so an incremental rebuild gets it back): a field hides a
+    // method an embedded type would promote (Graphify 0.9.130, #6031).
+    let names_by_id: BTreeMap<String, Vec<String>> = field_names
+        .into_iter()
+        .map(|(name, names)| (ex.type_symbol(&name), names))
+        .collect();
+    for n in ex.nodes.iter_mut() {
+        if let Some(names) = n["id"].as_str().and_then(|id| names_by_id.get(id)) {
+            n["_go_field_names"] = json!(names);
+        }
     }
     let type_table = receiver_type_table(tree.root_node(), &source, false);
     let package_vars = receiver_type_table(tree.root_node(), &source, true);

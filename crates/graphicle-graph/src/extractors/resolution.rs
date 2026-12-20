@@ -697,6 +697,20 @@ impl EdgeSet {
         more.push(i);
         true
     }
+    /// The first edge with identity `k`, if any.
+    fn find(&self, edges: Edges<'_>, rs: &mut Resolver, root: &Path, k: &Ident<'_>) -> Option<u32> {
+        let hash = ident_hash(k);
+        let first = *self.first.get(&hash)?;
+        if ident(edges.get(first), rs, root) == *k {
+            return Some(first);
+        }
+        self.more
+            .get(&hash)
+            .into_iter()
+            .flatten()
+            .copied()
+            .find(|&j| ident(edges.get(j), rs, root) == *k)
+    }
 }
 /// The edges a pass appends, kept apart from the ones it was given until the
 /// pass ends, then moved over in one exactly sized step.
@@ -762,6 +776,60 @@ impl NewEdges {
             e.insert("type_only".into(), json!(true));
         }
         self.added.push(Value::Object(e));
+    }
+    /// [`Self::add`] of an import a package `__init__.py` re-exports as
+    /// `name`: the edge records the names the package binds the symbol
+    /// under (`_python_reexport_names`), so `pkg.Name()` resolves to it; an
+    /// edge with this identity already there gains the name, since `from
+    /// .core import helper` and `... import helper as assist` bind two names
+    /// to one edge (Graphify 0.9.130, #6030). Kept in the graph, so an
+    /// incremental rebuild hands it back as resolution context.
+    #[allow(clippy::too_many_arguments)]
+    fn add_reexport(
+        &mut self,
+        base: &mut [Value],
+        rs: &mut Resolver,
+        root: &Path,
+        src: &str,
+        target: &str,
+        relation: &str,
+        context: ImportEvidence<'_>,
+        name: &str,
+    ) {
+        let file = rs.source(&context.path.to_string_lossy(), root).map(|p| p.entry);
+        let found = self.keys.find(
+            Edges {
+                base,
+                added: &self.added,
+            },
+            rs,
+            root,
+            &(src, target, relation, context.context, file),
+        );
+        let push_name = |e: &mut Value| {
+            if !e["_python_reexport_names"].is_array() {
+                e["_python_reexport_names"] = json!([]);
+            }
+            let names = e["_python_reexport_names"].as_array_mut().unwrap();
+            if !names.iter().any(|n| n == name) {
+                names.push(json!(name));
+            }
+        };
+        if let Some(i) = found {
+            let i = i as usize;
+            match i.checked_sub(base.len()) {
+                Some(j) => push_name(&mut self.added[j]),
+                None => push_name(&mut base[i]),
+            }
+            return;
+        }
+        let before = self.added.len();
+        self.add(base, rs, root, src, target, relation, context);
+        if self.added.len() > before
+            && let Some(e) = self.added.last_mut()
+        {
+            push_name(e);
+        }
     }
 }
 fn origin(
@@ -1562,22 +1630,36 @@ fn apply_pass_facts(
                 &mut FxHashSet::default(),
             );
             if let Some(sym) = symbols.get(&o) {
-                new.add(
-                    edges,
-                    &mut rs,
-                    root,
-                    source,
-                    sym_id(*sym, all, context_nodes),
-                    "imports",
-                    ImportEvidence {
-                        context: "import",
-                        line: i.line,
-                        path: i.file_path,
-                        target_file: None,
-                        alias: None,
-                        type_only: false,
-                    },
-                );
+                let evidence = ImportEvidence {
+                    context: "import",
+                    line: i.line,
+                    path: i.file_path,
+                    target_file: None,
+                    alias: None,
+                    type_only: false,
+                };
+                if i.python_reexport {
+                    new.add_reexport(
+                        edges,
+                        &mut rs,
+                        root,
+                        source,
+                        sym_id(*sym, all, context_nodes),
+                        "imports",
+                        evidence,
+                        i.local_name,
+                    );
+                } else {
+                    new.add(
+                        edges,
+                        &mut rs,
+                        root,
+                        source,
+                        sym_id(*sym, all, context_nodes),
+                        "imports",
+                        evidence,
+                    );
+                }
             }
         }
     }
