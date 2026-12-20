@@ -2547,15 +2547,18 @@ fn assemble_records(
             .filter(|n| !s(n, "id").is_empty() && n["_go_field_names"].is_array())
             .map(|n| (s(n, "id"), &n["_go_field_names"]))
             .collect();
-        let mut lent: FxHashSet<String> = FxHashSet::default();
+        // Each borrowing node is marked, so the names are taken back from
+        // it alone, never from a declaration of the same id that has its own.
+        let mut lent = false;
         if !context_field_names.is_empty() {
             for n in resolution_nodes.iter_mut() {
                 if let Some(names) = context_field_names.get(s(n, "id"))
                     && !crate::build::truthy(&n["_go_field_names"])
                     && n.is_object()
                 {
-                    lent.insert(s(n, "id").to_string());
+                    lent = true;
                     n["_go_field_names"] = (*names).clone();
+                    n["_go_field_names_lent"] = Value::Bool(true);
                 }
             }
         }
@@ -2563,11 +2566,13 @@ fn assemble_records(
         let mut combined = EdgeList::Values(combined);
         run_defaults(paths, &mut per, &mut resolution_nodes, &mut combined);
         let combined = combined.into_values();
-        for n in resolution_nodes.iter_mut() {
-            if lent.contains(s(n, "id"))
-                && let Some(map) = n.as_object_mut()
-            {
-                map.shift_remove("_go_field_names");
+        if lent {
+            for n in resolution_nodes.iter_mut() {
+                if let Some(map) = n.as_object_mut()
+                    && map.shift_remove("_go_field_names_lent").is_some()
+                {
+                    map.shift_remove("_go_field_names");
+                }
             }
         }
         mark("resolvers");
