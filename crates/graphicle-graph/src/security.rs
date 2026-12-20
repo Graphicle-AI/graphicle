@@ -148,8 +148,18 @@ impl Resolver for SystemResolver {
 }
 
 fn parsed_url(url: &str) -> Result<Url> {
+    // `urllib.parse.urlsplit`: the text before the first `:` is a scheme
+    // only when it starts with an ASCII letter and holds nothing but
+    // letters, digits, `+`, `-` and `.`; anything else (`user:pw@host`,
+    // `//token@host:8443`) has no scheme, so no part of it is echoed.
     let (scheme, rest) = url
         .split_once(':')
+        .filter(|(s, _)| {
+            s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+                && s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        })
         .map(|(s, rest)| (s.to_ascii_lowercase(), rest))
         .unwrap_or_default();
     // No refusal echoes the URL: the scheme check runs before the
@@ -972,6 +982,25 @@ mod tests {
     }
     /// Graphify 0.9.131 (#6100): no refusal echoes the URL's credentials,
     /// the scheme refusal included.
+    #[test]
+    fn a_malformed_scheme_is_not_echoed() {
+        for url in [
+            "//super_secret_token@example.com:8443/path",
+            "example.com/hook?api_key=secret123&next=https://ok.example",
+        ] {
+            let error = validate_url_with(url, &NoDns).unwrap_err().to_string();
+            assert!(error.contains("Blocked URL scheme ''"), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+        // `alice` is a well-formed scheme name, as urlsplit reads it; what
+        // follows the colon is never shown.
+        let error = validate_url_with("alice:super_secret_pw@example.com/path", &NoDns)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Blocked URL scheme 'alice'"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+    }
+
     #[test]
     fn url_refusals_do_not_leak_credentials() {
         let public = FixedDns(vec!["93.184.215.14:443".parse().unwrap()]);

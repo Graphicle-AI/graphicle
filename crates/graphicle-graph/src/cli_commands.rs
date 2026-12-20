@@ -1413,7 +1413,7 @@ fn clone_repo(
 pub(crate) fn github_clone_target(url: &str) -> Option<(String, String, String)> {
     static GITHUB: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"^(?:https?://(?:[^/@\s]+@)?(?:www\.)?github\.com/|(?:git@)?github\.com:|ssh://(?:git@)?github\.com/)([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)$",
+            r"^(?:https?://(?:[^/@\s?#\\]+@)?(?:www\.)?github\.com/|(?:git@)?github\.com:|ssh://(?:git@)?github\.com/)([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)$",
         )
         .expect("GitHub URL pattern")
     });
@@ -1423,7 +1423,13 @@ pub(crate) fn github_clone_target(url: &str) -> Option<(String, String, String)>
         None => (format!("{url}.git"), url),
     };
     let cap = GITHUB.captures(clean)?;
-    if matches!(&cap[2], "." | "..") {
+    // Graphicle is stricter than upstream: `?`, `#` and `\` end a URL's
+    // authority before an `@`, so `https://evil.example?@github.com/o/r`
+    // names evil.example and is refused by the pattern; a repository named
+    // `.git` would make its folder the owner folder's git directory, and a
+    // trailing dot (`...`, `repo.`) names another folder on Windows.
+    let repo = &cap[2];
+    if repo.ends_with('.') || repo.eq_ignore_ascii_case(".git") {
         return None;
     }
     Some((git_url, cap[1].to_string(), cap[2].to_string()))
@@ -1494,6 +1500,13 @@ mod clone_url_tests {
             "https://evil.example/github.com/owner/repo",
             "ssh://untrusted.example/github.com/owner/repo",
             "ext::sh -c touch% /tmp/pwned github.com/owner/repo",
+            "https://evil.example?@github.com/owner/repo",
+            "https://evil.example#@github.com/owner/repo",
+            "http://127.0.0.1:8080\\@github.com/owner/repo",
+            "https://github.com/owner/.git.git",
+            "https://github.com/owner/.GIT",
+            "https://github.com/owner/...",
+            "https://github.com/owner/repo.",
         ] {
             assert_eq!(github_clone_target(bad), None, "{bad}");
         }

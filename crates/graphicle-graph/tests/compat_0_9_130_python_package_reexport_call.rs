@@ -320,3 +320,22 @@ fn an_incremental_rebuild_of_the_caller_keeps_the_reexport_call() {
         assert_eq!(calls(), full, "{update}");
     }
 }
+
+/// Graphicle only: a receiver a parameter shadows, or a name two imports
+/// bind, is not the package, so no re-export edge is made for it (upstream
+/// binds both).
+#[test]
+fn a_shadowed_or_rebound_receiver_is_not_the_package() {
+    for main in [
+        "import pkg\n\n\ndef go(pkg):\n    return pkg.Engine()\n",
+        "import pkg\nimport other as pkg\n\n\ndef go():\n    return pkg.Engine()\n",
+        "import pkg as p\nimport other as p\n\n\ndef go():\n    return p.Engine()\n",
+    ] {
+        let got = calls(
+            "from .core import Engine\n",
+            main,
+            &[("other.py", "def helper():\n    return 2\n")],
+        );
+        assert_eq!(got, pairs(&[]), "{main}");
+    }
+}

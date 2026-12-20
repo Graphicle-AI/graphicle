@@ -239,17 +239,26 @@ pub fn type_def_candidates_of<E: Rec>(nodes: &[Value], edges: Option<&[E]>) -> T
 /// `_pick_nearest_candidate`: among twin definitions, the one nearest
 /// `referrer_file`; the sorted default when proximity names no unique
 /// winner or there is nothing to compare against (Graphify 0.9.131, #6152).
-pub fn pick_nearest_candidate(candidates: &[(String, String)], referrer_file: &str) -> String {
+pub fn pick_nearest_candidate(
+    candidates: &[(String, String)],
+    referrer_file: &str,
+) -> Option<String> {
+    let (first, _) = candidates.first()?;
+    // One id under every file (a namespace several files declare) needs no
+    // proximity.
+    if candidates.iter().all(|(id, _)| id == first) {
+        return Some(first.clone());
+    }
     if candidates.len() > 1 && !referrer_file.is_empty() {
         let files: Map<String, Value> = candidates
             .iter()
             .map(|(id, file)| (id.clone(), Value::from(file.as_str())))
             .collect();
         if let Some(winner) = crate::paths::path_proximity_winner(referrer_file, &files) {
-            return winner;
+            return Some(winner);
         }
     }
-    candidates[0].0.clone()
+    Some(first.clone())
 }
 pub fn strip_trailing_csharp_generic_args(value: &str) -> String {
     let value = strip(value);
@@ -335,7 +344,7 @@ pub fn resolve_cross_file_csharp_imports(nodes: &mut Vec<Value>, edges: &mut [Va
         let resolved = match meta.get("using_kind").and_then(Value::as_str) {
             Some("namespace") => namespace_candidates
                 .get(target)
-                .map(|found| pick_nearest_candidate(found, referrer)),
+                .and_then(|found| pick_nearest_candidate(found, referrer)),
             Some("alias") => {
                 let base = strip_trailing_csharp_generic_args(&html_compat::unescape(target));
                 base.rsplit_once('.').and_then(|(prefix, name)| {
@@ -344,7 +353,7 @@ pub fn resolve_cross_file_csharp_imports(nodes: &mut Vec<Value>, edges: &mut [Va
                         .then(|| {
                             types
                                 .get(&(prefix.into(), name.into()))
-                                .map(|found| pick_nearest_candidate(found, referrer))
+                                .and_then(|found| pick_nearest_candidate(found, referrer))
                         })
                         .flatten()
                 })
@@ -764,7 +773,7 @@ impl CsharpNameResolver {
         self.type_def_candidates
             .get(&(namespace.to_string(), name.to_string()))
             .filter(|found| !found.is_empty())
-            .map(|found| pick_nearest_candidate(found, file))
+            .and_then(|found| pick_nearest_candidate(found, file))
     }
     /// `_resolve_holder_nid`: the type a `using static` target names, a
     /// top-level type or a type nested (at any depth) in one, as seen from

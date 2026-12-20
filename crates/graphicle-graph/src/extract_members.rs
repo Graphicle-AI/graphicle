@@ -3629,6 +3629,26 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                     // Only a plain, unaliased, undotted `import pkg` binds a
                     // package's own name (Graphify 0.9.129, #5894).
                     plain_imports.entry(src).or_default().insert(tgt);
+                    // The name it binds, beside the aliases: `import pkg`
+                    // then `import other as pkg` binds `pkg` twice.
+                    if let Some(n) = by_id.get(tgt) {
+                        let file = Path::new(s(n, "source_file"));
+                        let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+                        let bound = if stem == "__init__" {
+                            file.parent()
+                                .and_then(Path::file_name)
+                                .map(|d| d.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        } else {
+                            stem.into_owned()
+                        };
+                        if !bound.is_empty() {
+                            alias_targets
+                                .entry((src, pkey(&bound)))
+                                .or_default()
+                                .insert(tgt);
+                        }
+                    }
                 }
             }
             _ => {}
