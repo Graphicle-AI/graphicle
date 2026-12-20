@@ -51,7 +51,12 @@ fn prune_filters_nested_hyperedges() {
     assert_eq!(prune(&graph, &["gone.py"]), 1);
     let pruned = read(&graph);
     for slot in [&pruned["hyperedges"], &pruned["graph"]["hyperedges"]] {
-        let ids: Vec<&str> = slot.as_array().unwrap().iter().map(|h| h["id"].as_str().unwrap()).collect();
+        let ids: Vec<&str> = slot
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["id"].as_str().unwrap())
+            .collect();
         assert_eq!(ids, vec!["owned_by_keep"]);
         assert_eq!(slot[0]["nodes"], json!(["keep"]));
     }
@@ -62,7 +67,8 @@ fn prune_drops_hyperedge_when_no_member_survives() {
     let dir = tempfile::tempdir().unwrap();
     let graph = dir.path().join("graph.json");
     let mut data = keep_and_drop(&graph);
-    data["hyperedges"] = json!([{"id": "empty_after", "label": "e", "nodes": ["drop"], "source_file": "keep.py"}]);
+    data["hyperedges"] =
+        json!([{"id": "empty_after", "label": "e", "nodes": ["drop"], "source_file": "keep.py"}]);
     fs::write(&graph, data.to_string()).unwrap();
     assert_eq!(prune(&graph, &["gone.py"]), 1);
     assert_eq!(read(&graph)["hyperedges"], json!([]));
@@ -85,7 +91,8 @@ fn prune_writes_nested_only_change() {
     let graph = dir.path().join("graph.json");
     let mut data = graph_file(&graph, &["keep"]);
     data["nodes"][0]["source_file"] = json!("keep.py");
-    data["graph"]["hyperedges"] = json!([{"id": "stale", "label": "s", "nodes": ["keep"], "source_file": "gone.py"}]);
+    data["graph"]["hyperedges"] =
+        json!([{"id": "stale", "label": "s", "nodes": ["keep"], "source_file": "gone.py"}]);
     fs::write(&graph, data.to_string()).unwrap();
     assert_eq!(prune(&graph, &["gone.py"]), 0);
     assert_eq!(read(&graph)["graph"]["hyperedges"], json!([]));
@@ -104,7 +111,12 @@ fn prune_filters_legacy_hyperedge_member_fields() {
         fs::write(&graph, data.to_string()).unwrap();
         assert_eq!(prune(&graph, &["gone.py"]), 1, "{field}");
         let pruned = read(&graph);
-        let ids: Vec<&str> = pruned["hyperedges"].as_array().unwrap().iter().map(|h| h["id"].as_str().unwrap()).collect();
+        let ids: Vec<&str> = pruned["hyperedges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["id"].as_str().unwrap())
+            .collect();
         assert_eq!(ids, vec!["legacy"], "{field}");
         assert_eq!(pruned["hyperedges"][0][field], json!(["keep"]), "{field}");
     }

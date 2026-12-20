@@ -16,7 +16,10 @@ fn write(path: &Path, text: &str) -> PathBuf {
 }
 
 fn file_node(result: &Value, source_file: &str) -> String {
-    let name = Path::new(source_file).file_name().unwrap().to_string_lossy();
+    let name = Path::new(source_file)
+        .file_name()
+        .unwrap()
+        .to_string_lossy();
     result["nodes"]
         .as_array()
         .unwrap()
@@ -31,7 +34,9 @@ fn file_node(result: &Value, source_file: &str) -> String {
 fn has_edge(result: &Value, source: &str, target: &str) -> bool {
     let (source, target) = (file_node(result, source), file_node(result, target));
     result["edges"].as_array().unwrap().iter().any(|e| {
-        e["source"] == source.as_str() && e["target"] == target.as_str() && e["relation"] == "imports_from"
+        e["source"] == source.as_str()
+            && e["target"] == target.as_str()
+            && e["relation"] == "imports_from"
     })
 }
 
@@ -40,12 +45,22 @@ const JS_V: &str = "export const v = 1;\n";
 #[test]
 fn workspace_exports_into_build_output_resolve_to_source() {
     // (id, manifest, built files, source files, import spec, expected target)
-    let cases: Vec<(&str, Value, Vec<(&str, &str)>, Vec<(&str, &str)>, &str, &str)> = vec![
+    let cases: Vec<(
+        &str,
+        Value,
+        Vec<(&str, &str)>,
+        Vec<(&str, &str)>,
+        &str,
+        &str,
+    )> = vec![
         (
             "issue_dot_build_root",
             json!({"main": ".build/src/index.js", "types": ".build/src/index.d.ts",
                    "exports": {".": {"types": "./.build/src/index.d.ts", "import": "./.build/src/index.js"}}}),
-            vec![(".build/src/index.js", JS_V), (".build/src/index.d.ts", "export declare const v: number;\n")],
+            vec![
+                (".build/src/index.js", JS_V),
+                (".build/src/index.d.ts", "export declare const v: number;\n"),
+            ],
             vec![("src/index.ts", JS_V)],
             "@scope/lib-a",
             "src/index.ts",
@@ -127,7 +142,10 @@ fn workspace_exports_into_build_output_resolve_to_source() {
     for (id, manifest, built, src, spec, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        write(&root.join("pnpm-workspace.yaml"), "packages:\n  - 'apps/*'\n  - 'packages/*'\n");
+        write(
+            &root.join("pnpm-workspace.yaml"),
+            "packages:\n  - 'apps/*'\n  - 'packages/*'\n",
+        );
         write(&root.join(".gitignore"), ".build\n.dist\n.out\ndist\n");
         let pkg = root.join("packages/lib-a");
         let mut manifest = manifest;
@@ -136,7 +154,10 @@ fn workspace_exports_into_build_output_resolve_to_source() {
         for (rel, text) in &built {
             write(&pkg.join(rel), text);
         }
-        let mut paths: Vec<PathBuf> = src.iter().map(|(rel, text)| write(&pkg.join(rel), text)).collect();
+        let mut paths: Vec<PathBuf> = src
+            .iter()
+            .map(|(rel, text)| write(&pkg.join(rel), text))
+            .collect();
         paths.push(write(
             &root.join("apps/app/src/consumer.ts"),
             &format!("import {{ v }} from '{spec}'\nexport const w = v\n"),
@@ -152,7 +173,11 @@ fn workspace_exports_into_build_output_resolve_to_source() {
         )
         .unwrap();
         assert!(
-            has_edge(&result, "apps/app/src/consumer.ts", &format!("packages/lib-a/{expected}")),
+            has_edge(
+                &result,
+                "apps/app/src/consumer.ts",
+                &format!("packages/lib-a/{expected}")
+            ),
             "{id}"
         );
     }

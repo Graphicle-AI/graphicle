@@ -51,7 +51,11 @@ fn extract_markdown_records_an_image_embed_as_a_citation() {
         })
         .collect();
     assert_eq!(pairs, vec![(page, "../assets/diagram.png".to_string())]);
-    assert!(citations.iter().all(|rc| rc["file_link"] == true && rc["wikilink"] != true));
+    assert!(
+        citations
+            .iter()
+            .all(|rc| rc["file_link"] == true && rc["wikilink"] != true)
+    );
 }
 
 #[test]
@@ -94,5 +98,8 @@ fn image_embed_to_an_unextracted_image_yields_no_edge_or_phantom() {
     let all_nodes: Vec<Value> = result["nodes"].as_array().unwrap().clone();
     let mut all_edges: Vec<Value> = result["edges"].as_array().unwrap().clone();
     resolve_markdown_mentions(std::slice::from_ref(&result), &all_nodes, &mut all_edges);
-    assert!(all_edges.iter().all(|e| e["relation"] == "contains"), "{all_edges:?}");
+    assert!(
+        all_edges.iter().all(|e| e["relation"] == "contains"),
+        "{all_edges:?}"
+    );
 }

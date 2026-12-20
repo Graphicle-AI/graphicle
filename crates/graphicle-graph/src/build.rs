@@ -823,7 +823,7 @@ fn family(extension: &str) -> Option<&'static str> {
         ".rs" => "rs",
         ".java" | ".kt" | ".scala" | ".groovy" => "jvm",
         ".c" | ".h" | ".cc" | ".cpp" | ".hpp" | ".cxx" | ".hh" | ".hxx" | ".cu" | ".cuh"
-        | ".metal" | ".m" | ".mm" => "c",
+        | ".metal" | ".m" | ".mm" | ".ino" => "c",
         ".rb" | ".rake" => "rb",
         ".php" => "php",
         ".cs" => "cs",
@@ -2144,7 +2144,8 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
                     Some(mut stamp) if stamp.is_object() => {
                         // Several dropped call sites accumulate under
                         // `also_seen` instead of keeping only the last one.
-                        let pair = |v: &Value| (v["source_file"].clone(), v["source_location"].clone());
+                        let pair =
+                            |v: &Value| (v["source_file"].clone(), v["source_location"].clone());
                         let key = pair(&site);
                         let known = std::iter::once(pair(&stamp))
                             .chain(

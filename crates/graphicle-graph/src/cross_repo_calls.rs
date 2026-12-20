@@ -51,7 +51,7 @@ pub fn suffix(value: &Value) -> String {
 pub fn language_suffixes(lang: &str) -> &'static [&'static str] {
     match lang {
         "cpp" => &[
-            ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h", ".cu", ".cuh",
+            ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h", ".cu", ".cuh", ".ino",
         ],
         "csharp" => &[".cs"],
         "go" => &[".go"],

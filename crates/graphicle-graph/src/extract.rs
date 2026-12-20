@@ -193,6 +193,12 @@ pub fn get_extractor_with(path: &Path, sniff_headers: bool) -> Option<String> {
         if header_kind(path, true) {
             return Some("objc".into());
         }
+        // A header of Foundation enum typedefs only is Objective-C; checked
+        // before the C++ markers, which prose in a comment can hold too
+        // (Graphify 0.9.131, #6114).
+        if foundation_enum_header(path) {
+            return Some("objc".into());
+        }
         if header_kind(path, false) {
             return Some("cpp".into());
         }
@@ -245,6 +251,15 @@ pub fn header_kind(path: &Path, objc: bool) -> bool {
         ]
     };
     markers.iter().any(|m| source.contains(m))
+}
+/// `b"NS_" in head and _is_foundation_enum_header(head)` over the same
+/// sniffed head as [`header_kind`].
+pub fn foundation_enum_header(path: &Path) -> bool {
+    let Ok(bytes) = extractors::parse_cache::read(path) else {
+        return false;
+    };
+    let head = &bytes[..bytes.len().min(256 * 1024)];
+    head.windows(3).any(|w| w == b"NS_") && extractors::objc::is_foundation_enum_header(head)
 }
 /// `_redact_rationale_labels` (Graphify 0.9.97): credential shapes are
 /// redacted from every rationale label, on every extractor's output and
@@ -528,7 +543,7 @@ pub fn register_resolvers() {
             (
                 "cpp_member_calls",
                 "cpp",
-                vec![".cpp", ".cc", ".cxx", ".hpp", ".cu", ".cuh", ".metal", ".h"],
+                vec![".cpp", ".cc", ".cxx", ".hpp", ".cu", ".cuh", ".metal", ".h", ".ino"],
             ),
             ("objc_member_calls", "objc", vec![".m", ".mm", ".h"]),
             ("csharp_member_calls", "csharp", vec![".cs"]),

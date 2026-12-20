@@ -13,7 +13,87 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
 };
+use std::sync::LazyLock;
 use tree_sitter::Node;
+/// An `API_AVAILABLE` platform version, `ios(13.0)`.
+const ENUM_PLATFORM_VERSION: &str = r"[a-zA-Z_]\w*\s*\(\s*\d+(?:\.\d+)*\s*\)";
+/// `_OBJC_ENUM_TRAILER_RE` (Graphify 0.9.131, #6114): what may sit between
+/// a Foundation enum's closing brace and its semicolon. Header routing and
+/// member extraction agree on it.
+static ENUM_TRAILER: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+    let v = ENUM_PLATFORM_VERSION;
+    regex::bytes::Regex::new(&format!(
+        r"(?-u)\A\}}(?:\s*(?:API_AVAILABLE\s*\(\s*{v}(?:\s*,\s*{v})*\s*\)|NS_SWIFT_NAME\s*\(\s*[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*\s*\)))*\s*;\z"
+    ))
+    .unwrap()
+});
+/// [`ENUM_TRAILER`] unanchored, for rewriting a trailer to `};`.
+static ENUM_TRAILER_ANY: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+    let v = ENUM_PLATFORM_VERSION;
+    regex::bytes::Regex::new(&format!(
+        r"(?-u)\}}(?:\s*(?:API_AVAILABLE\s*\(\s*{v}(?:\s*,\s*{v})*\s*\)|NS_SWIFT_NAME\s*\(\s*[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*\s*\)))*\s*;"
+    ))
+    .unwrap()
+});
+static ENUM_COMMENT: LazyLock<regex::bytes::Regex> =
+    LazyLock::new(|| regex::bytes::Regex::new(r"(?s-u)/\*.*?(?:\*/|\z)|//[^\n]*").unwrap());
+static ENUM_DIRECTIVE: LazyLock<regex::bytes::Regex> =
+    LazyLock::new(|| regex::bytes::Regex::new(r"(?m-u)^[ \t]*#[^\n]*").unwrap());
+static ENUM_NONNULL_WRAP: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+    regex::bytes::Regex::new(
+        r"(?s-u)\A\s*NS_ASSUME_NONNULL_BEGIN\b(.*)\bNS_ASSUME_NONNULL_END\s*\z",
+    )
+    .unwrap()
+});
+static ENUM_ONLY_HEADER: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+    regex::bytes::Regex::new(
+        r"(?-u)\A\s*(?:typedef\s+NS_(?:ENUM|OPTIONS|CLOSED_ENUM)\s*\(\s*\w+(?:\s+\w+)*\s*,\s*\w+\s*\)\s*\{[^{}]*\}\s*;\s*)+\z",
+    )
+    .unwrap()
+});
+/// `_objc_enum_text`: line endings normalised, continuations spliced and
+/// comments blanked, for matching only; the parser's bytes stay intact. A
+/// sample that ends inside a comment loses that suffix once (Graphify
+/// 0.9.131, #6114).
+pub fn enum_text(data: &[u8]) -> Vec<u8> {
+    let mut text = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == b'\r' {
+            text.push(b'\n');
+            i += if data.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+        } else {
+            text.push(data[i]);
+            i += 1;
+        }
+    }
+    let mut spliced = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] == b'\\' && text.get(i + 1) == Some(&b'\n') {
+            i += 2;
+        } else {
+            spliced.push(text[i]);
+            i += 1;
+        }
+    }
+    ENUM_COMMENT.replace_all(&spliced, &b" "[..]).into_owned()
+}
+/// `_is_foundation_enum_header` (Graphify 0.9.131, #6114): a header holding
+/// only Foundation enum typedefs (`NS_ENUM`, `NS_OPTIONS`,
+/// `NS_CLOSED_ENUM`) and directives. Continuations are spliced first so a
+/// macro definition or a line comment cannot expose a fake typedef; a mixed
+/// C header keeps its parser.
+pub fn is_foundation_enum_header(head: &[u8]) -> bool {
+    let text = enum_text(head);
+    let text = ENUM_DIRECTIVE.replace_all(&text, &b""[..]);
+    let text = match ENUM_NONNULL_WRAP.captures(&text) {
+        Some(wrapped) => wrapped[1].to_vec(),
+        None => text.into_owned(),
+    };
+    let text = ENUM_TRAILER_ANY.replace_all(&text, &b"};"[..]);
+    ENUM_ONLY_HEADER.is_match(&text)
+}
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     (0..node.child_count()).filter_map(move |i| node.child(i))
 }
@@ -201,11 +281,19 @@ fn macro_enum_members(
         let Some(close_brace) = close_brace else {
             continue;
         };
-        if source_leaves
+        // Annotations may sit between the closing brace and the semicolon
+        // (`} API_AVAILABLE(ios(13.0));`); between two of them the grammar
+        // can insert a missing semicolon (Graphify 0.9.131, #6114).
+        let Some(end) = following
             .iter()
-            .find(|t| t.start_byte() >= close_brace.end_byte())
-            .is_none_or(|t| t.kind() != ";")
-        {
+            .find(|t| {
+                t.start_byte() >= close_brace.end_byte() && t.kind() == ";" && !t.is_missing()
+            })
+            .map(|t| t.end_byte())
+        else {
+            continue;
+        };
+        if !ENUM_TRAILER.is_match(&enum_text(&source[close_brace.start_byte()..end])) {
             continue;
         }
         let name_bytes = &source[name.byte_range()];
@@ -216,9 +304,43 @@ fn macro_enum_members(
         let mut fragment = prefix.clone();
         fragment.extend_from_slice(body_bytes);
         fragment.push(b';');
-        let Some(tree) = crate::extractors::base::parse_or_decline(parser, &fragment) else {
+        let Some(mut tree) = crate::extractors::base::parse_or_decline(parser, &fragment) else {
             continue;
         };
+        if tree.root_node().has_error() && fragment.windows(13).any(|w| w == b"__attribute__") {
+            // The grammar splits `Name __attribute__((...)) = value` into an
+            // enumerator, a valid attribute and an error at the assignment.
+            // Mask just that attribute, keeping byte offsets and lines; the
+            // whole enum then passes the same checks as a plain body
+            // (Graphify 0.9.131, #6116).
+            let mut masked = fragment.clone();
+            let mut attrs = vec![];
+            descendants(tree.root_node(), "attribute_specifier", &mut attrs);
+            for attr in attrs {
+                let prev = attr.prev_named_sibling();
+                if attr.has_error()
+                    || attr.parent().is_none_or(|p| p.kind() != "enumerator_list")
+                    || prev.is_none_or(|p| {
+                        p.kind() != "enumerator" || p.child_by_field_name("value").is_some()
+                    })
+                    || !fragment[attr.end_byte()..].trim_ascii_start().starts_with(b"=")
+                {
+                    continue;
+                }
+                for byte in &mut masked[attr.byte_range()] {
+                    if !matches!(*byte, b'\r' | b'\n') {
+                        *byte = b' ';
+                    }
+                }
+            }
+            if masked != fragment {
+                let Some(reparsed) = crate::extractors::base::parse_or_decline(parser, &masked)
+                else {
+                    continue;
+                };
+                tree = reparsed;
+            }
+        }
         let fragment_root = tree.root_node();
         let mut specs = vec![];
         descendants(fragment_root, "enum_specifier", &mut specs);
@@ -311,7 +433,16 @@ pub fn category_base_stem(stem: &str) -> String {
 pub fn is_category(node: Node<'_>) -> bool {
     children(node).any(|n| n.kind() == "(")
 }
-pub fn local_var_types(body: Node<'_>, source: &[u8], table: &mut Map<String, Value>) {
+/// `_objc_local_var_types`: `var -> ClassName` from the local declarations
+/// of a method body into `table`. Returns the declaration sites of
+/// capitalized locals, by node id, so such a variable shadows a class only
+/// inside its own scope (Graphify 0.9.131, #6104).
+pub fn local_var_types(
+    body: Node<'_>,
+    source: &[u8],
+    table: &mut Map<String, Value>,
+) -> HashMap<usize, (String, String)> {
+    let mut declared = HashMap::new();
     let mut stack = vec![body];
     while let Some(node) = stack.pop() {
         if node.kind() == "method_definition" && node != body {
@@ -337,11 +468,15 @@ pub fn local_var_types(body: Node<'_>, source: &[u8], table: &mut Map<String, Va
                 && let Some(var) =
                     cpp_declarator_name(declarations[0], source).filter(|s| !s.is_empty())
             {
+                if var.chars().next().is_some_and(char::is_uppercase) {
+                    declared.insert(node.id(), (var.clone(), typ.clone()));
+                }
                 table.entry(var).or_insert(json!(typ));
             }
         }
         stack.extend(children(node));
     }
+    declared
 }
 fn type_identifiers(node: Node<'_>) -> Vec<Node<'_>> {
     if node.kind() == "type_identifier" {
@@ -368,7 +503,8 @@ struct Extractor<'source, 'tree> {
     raw_calls: Vec<Value>,
     types: Map<String, Value>,
     fields: Map<String, Value>,
-    all_methods: BTreeSet<String>,
+    /// `(container, sigil, selector parts, arity)` -> method id (#6104).
+    selectors: HashMap<(String, String, Vec<String>, usize), String>,
     siblings: HashMap<String, HashSet<String>>,
     calls: HashSet<(String, String)>,
     /// Each container's method names by the id they fold to (Graphify
@@ -730,10 +866,11 @@ impl<'tree> Extractor<'_, 'tree> {
                     .find(|n| matches!(n.kind(), "+" | "-"))
                     .map(|n| n.kind())
                     .unwrap_or("-");
-                let name = children(node)
+                let parts = children(node)
                     .filter(|n| n.kind() == "identifier")
                     .map(|n| read(n, self.source))
-                    .collect::<String>();
+                    .collect::<Vec<_>>();
+                let name = parts.concat();
                 if !name.is_empty() {
                     // `-setup` / `-_setup` of one container are two methods
                     // (Graphify 0.9.118).
@@ -744,6 +881,11 @@ impl<'tree> Extractor<'_, 'tree> {
                         &['_'],
                     );
                     self.marked(&id, &format!("{prefix}{name}"), line, CALLABLE);
+                    let arity = children(node)
+                        .filter(|n| n.kind() == "method_parameter")
+                        .count();
+                    self.selectors
+                        .insert((container.clone(), prefix.into(), parts, arity), id.clone());
                     self.edge(&container, &id, "method", line, None);
                     if node.kind() == "method_definition" {
                         self.bodies.push(Body {
@@ -848,22 +990,48 @@ impl<'tree> Extractor<'_, 'tree> {
         }
         self.raw_calls.push(call);
     }
-    fn walk_calls(&mut self, node: Node<'_>, caller: &str, container: &str) -> Result<()> {
+    fn walk_calls(
+        &mut self,
+        node: Node<'_>,
+        body: &BodyScope<'_>,
+        locals: &mut HashMap<String, String>,
+    ) -> Result<()> {
+        let (caller, container) = (body.caller, body.container);
+        // A block or a `for` opens a scope; a capitalized local declared in
+        // it shadows a class of that name until the scope ends (#6104).
+        let mut scoped;
+        let locals = if !body.declared.is_empty()
+            && matches!(node.kind(), "compound_statement" | "for_statement")
+        {
+            scoped = locals.clone();
+            &mut scoped
+        } else {
+            locals
+        };
+        if let Some((var, typ)) = body.declared.get(&node.id()) {
+            locals.insert(var.clone(), typ.clone());
+        }
         let line = node.start_position().row + 1;
         match node.kind() {
             "message_expression" => {
                 let method = node.child_by_field_name("method");
                 let receiver = node.child_by_field_name("receiver");
-                if method
-                    .is_some_and(|n| n.kind() == "identifier" && read(n, self.source) == "alloc")
-                    && let Some(receiver) = receiver.filter(|n| n.kind() == "identifier")
+                let recv_name = receiver
+                    .filter(|n| n.kind() == "identifier")
+                    .map(|n| read(n, self.source))
+                    .unwrap_or_default();
+                let local_type = locals.get(&recv_name).cloned();
+                if !recv_name.is_empty()
+                    && local_type.is_none()
+                    && method
+                        .is_some_and(|n| n.kind() == "identifier" && read(n, self.source) == "alloc")
                 {
-                    let target = self.named(&read(receiver, self.source));
+                    let target = self.named(&recv_name);
                     if target != caller {
                         self.reference(caller, &target, "type", line)?;
                     }
                 }
-                let name = (0..node.child_count())
+                let sel_parts = (0..node.child_count())
                     .filter_map(|i| {
                         node.child(i).filter(|n| {
                             ts_index(i).and_then(|i| node.field_name_for_child(i)) == Some("method")
@@ -871,23 +1039,67 @@ impl<'tree> Extractor<'_, 'tree> {
                         })
                     })
                     .map(|n| read(n, self.source))
-                    .collect::<String>();
+                    .collect::<Vec<_>>();
+                let name = sel_parts.concat();
                 if !name.is_empty() {
-                    let needle = make_id(["", name.as_str()])
-                        .trim_start_matches('_')
-                        .to_string();
-                    let candidates: Vec<_> = self
-                        .all_methods
-                        .iter()
-                        .filter(|n| n.ends_with(&needle))
-                        .cloned()
-                        .collect();
-                    for candidate in candidates {
-                        self.call_edge(caller, &candidate, line, false);
+                    // Match the written selector on a known receiver (#6104):
+                    // an id suffix such as `init` also matched unrelated
+                    // methods like `tabInit`.
+                    let mut owner: Option<String> = None;
+                    let mut kind = "-";
+                    if !recv_name.is_empty() {
+                        if recv_name == "self" {
+                            owner = Some(container.to_string());
+                            kind = body.kind;
+                        } else if recv_name == "super" {
+                            owner = body.bases.get(container).cloned();
+                            kind = body.kind;
+                        } else if let Some(local) = &local_type {
+                            owner = body.classes.get(local).cloned();
+                        } else if let Some(class) = body.classes.get(&recv_name) {
+                            owner = Some(class.clone());
+                            kind = "+";
+                        }
+                    } else if let Some(recv) = receiver.filter(|n| n.kind() == "message_expression")
+                        && let Some(inner) = recv
+                            .child_by_field_name("receiver")
+                            .filter(|n| n.kind() == "identifier")
+                        && !locals.contains_key(&read(inner, self.source))
+                        && recv
+                            .child_by_field_name("method")
+                            .is_some_and(|n| read(n, self.source) == "alloc")
+                    {
+                        owner = body.classes.get(&read(inner, self.source)).cloned();
+                    }
+                    let arity = children(node).filter(|n| n.kind() == ":").count();
+                    let local_name = owner
+                        .as_ref()
+                        .is_some_and(|o| body.names.contains(&(o.clone(), name.clone())));
+                    let mut candidate = None;
+                    let mut visited = HashSet::new();
+                    while let Some(current) = owner.take() {
+                        if !visited.insert(current.clone()) {
+                            break;
+                        }
+                        candidate = self
+                            .selectors
+                            .get(&(current.clone(), kind.into(), sel_parts.clone(), arity))
+                            .cloned();
+                        if candidate.is_some() {
+                            break;
+                        }
+                        owner = body.bases.get(&current).cloned();
+                    }
+                    if let Some(candidate) = &candidate {
+                        self.call_edge(caller, candidate, line, false);
                     }
                     if let Some(receiver) = receiver {
-                        if receiver.kind() == "identifier" {
-                            self.raw_call(caller, &name, &read(receiver, self.source), line, false);
+                        if !recv_name.is_empty() && !local_name && candidate.is_none() {
+                            self.raw_call(caller, &name, &recv_name, line, false);
+                            if let Some(local) = &local_type {
+                                self.raw_calls.last_mut().unwrap()["objc_local_type"] =
+                                    json!(local);
+                            }
                         } else if receiver.kind() == "field_expression" {
                             let kids: Vec<_> = children(receiver).collect();
                             if kids.len() == 3
@@ -942,16 +1154,39 @@ impl<'tree> Extractor<'_, 'tree> {
             _ => {}
         }
         for n in children(node) {
-            self.walk_calls(n, caller, container)?;
+            self.walk_calls(n, body, locals)?;
         }
         Ok(())
     }
+}
+/// What the message-send pass knows about one method body (#6104).
+struct BodyScope<'a> {
+    caller: &'a str,
+    container: &'a str,
+    /// The method's sigil, `-` or `+`.
+    kind: &'a str,
+    declared: &'a HashMap<usize, (String, String)>,
+    /// Class label -> id, for the classes this file declares.
+    classes: &'a HashMap<String, String>,
+    /// Class id -> its base class id.
+    bases: &'a HashMap<String, String>,
+    /// `(owner, selector)` of every method this file declares.
+    names: &'a HashSet<(String, String)>,
 }
 pub fn extract_objc(path: &Path) -> Result<Value> {
     let mut source = match super::base::read_source_bytes(path, true) {
         Ok(s) => s.to_vec(),
         Err(e) => return Ok(json!({"nodes":[],"edges":[],"error":io_compat::read_error(&e,path)})),
     };
+    // A directive in a CR-only source file would otherwise consume the
+    // whole file (Graphify 0.9.131, #6114).
+    if source.contains(&b'\r') && !source.contains(&b'\n') {
+        for byte in &mut source {
+            if *byte == b'\r' {
+                *byte = b'\n';
+            }
+        }
+    }
     for marker in [
         b"NS_ASSUME_NONNULL_BEGIN".as_slice(),
         b"NS_ASSUME_NONNULL_END".as_slice(),
@@ -993,7 +1228,7 @@ pub fn extract_objc(path: &Path) -> Result<Value> {
         raw_calls: vec![],
         types: Map::new(),
         fields: Map::new(),
-        all_methods: BTreeSet::new(),
+        selectors: HashMap::new(),
         siblings: HashMap::new(),
         calls: HashSet::new(),
         method_groups: Default::default(),
@@ -1012,16 +1247,47 @@ pub fn extract_objc(path: &Path) -> Result<Value> {
     for (name, line, members) in &macro_enums {
         ex.emit_enum_members(name, *line, members);
     }
-    ex.all_methods = ex.seen.iter().filter(|n| **n != file).cloned().collect();
+    let classes: HashMap<String, String> = ex
+        .nodes
+        .iter()
+        .filter(|n| n["_callable_class"] == true)
+        .filter_map(|n| Some((n["label"].as_str()?.to_string(), n["id"].as_str()?.to_string())))
+        .collect();
+    let bases: HashMap<String, String> = ex
+        .edges
+        .iter()
+        .filter(|e| e["relation"] == "inherits")
+        .filter_map(|e| Some((e["source"].as_str()?.to_string(), e["target"].as_str()?.to_string())))
+        .collect();
+    // The cross-file index lacks arity and method kind: a local declaration
+    // rejected on those grounds is not retried there.
+    let names: HashSet<(String, String)> = ex
+        .selectors
+        .keys()
+        .map(|(owner, _, parts, _)| (owner.clone(), parts.concat()))
+        .collect();
     for body in &ex.bodies {
         ex.siblings
             .entry(body.container.clone())
             .or_default()
             .insert(body.id.clone());
-        local_var_types(body.node, &source, &mut ex.types);
     }
     for body in ex.bodies.clone() {
-        ex.walk_calls(body.node, &body.id, &body.container)?;
+        let declared = local_var_types(body.node, &source, &mut ex.types);
+        let kind = children(body.node)
+            .find(|n| matches!(n.kind(), "+" | "-"))
+            .map(|n| n.kind())
+            .unwrap_or("-");
+        let scope = BodyScope {
+            caller: &body.id,
+            container: &body.container,
+            kind,
+            declared: &declared,
+            classes: &classes,
+            bases: &bases,
+            names: &names,
+        };
+        ex.walk_calls(body.node, &scope, &mut HashMap::new())?;
     }
     let mut result = json!({"nodes":ex.nodes,"edges":ex.edges,"raw_calls":ex.raw_calls,"input_tokens":0,"output_tokens":0});
     if !ex.types.is_empty() {

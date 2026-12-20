@@ -825,11 +825,19 @@ mod tests {
             max_concurrency: 1,
             ..Default::default()
         };
-        let call =
-            |_: &[Unit], _: &ExtractOptions, _: &mut Diagnostics| -> Result<Value> { Ok(response.clone()) };
+        let call = |_: &[Unit], _: &ExtractOptions, _: &mut Diagnostics| -> Result<Value> {
+            Ok(response.clone())
+        };
         let mut d = Diagnostics::default();
         let result = rt
-            .corpus_using(&files, &o, &mut ExtractionCache::default(), &mut d, &mut |_| {}, &call)
+            .corpus_using(
+                &files,
+                &o,
+                &mut ExtractionCache::default(),
+                &mut d,
+                &mut |_| {},
+                &call,
+            )
             .unwrap();
         (result, d.stderr.join("\n"))
     }
@@ -865,8 +873,14 @@ mod tests {
             "input_tokens": 1, "output_tokens": 1,
         }));
         let ids = ids(&result);
-        assert!(!ids.contains("adr_rationale_14") && !ids.contains("adr_rationale_27"), "{ids:?}");
-        assert!(ids.contains("adr_offline_first") && ids.contains("adr_eventual_consistency"), "{ids:?}");
+        assert!(
+            !ids.contains("adr_rationale_14") && !ids.contains("adr_rationale_27"),
+            "{ids:?}"
+        );
+        assert!(
+            ids.contains("adr_offline_first") && ids.contains("adr_eventual_consistency"),
+            "{ids:?}"
+        );
         assert_eq!(result["rationale_stubs_dropped"], 2);
         let edges = result["edges"].as_array().unwrap();
         assert!(edges.iter().all(|e| {
@@ -874,7 +888,9 @@ mod tests {
                 .iter()
                 .any(|stub| e["source"] == *stub || e["target"] == *stub)
         }));
-        assert!(edges.iter().any(|e| e["source"] == "adr_eventual_consistency" && e["target"] == "adr_offline_first"));
+        assert!(edges.iter().any(
+            |e| e["source"] == "adr_eventual_consistency" && e["target"] == "adr_offline_first"
+        ));
         let hyper: Vec<&str> = result["hyperedges"]
             .as_array()
             .unwrap()
@@ -898,7 +914,10 @@ mod tests {
         assert_eq!(result["rationale_stubs_dropped"], 0);
         assert_eq!(
             ids(&result),
-            BTreeSet::from(["adr_offline_first".to_string(), "adr_eventual_consistency".to_string()])
+            BTreeSet::from([
+                "adr_offline_first".to_string(),
+                "adr_eventual_consistency".to_string()
+            ])
         );
         assert!(!err.contains("rationale-stub"), "{err}");
     }

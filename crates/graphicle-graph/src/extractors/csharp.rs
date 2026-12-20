@@ -7,9 +7,11 @@ use crate::{
     resolver_registry::Rec,
 };
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub const DOTNET_SOURCE_EXTS: &[&str] = &[".cs", ".razor", ".cshtml"];
 pub type TypeIndex = BTreeMap<(String, String), String>;
+/// `(namespace, name)` -> `(id, source_file)` definitions, sorted.
+pub type TypeCandidates = BTreeMap<(String, String), Vec<(String, String)>>;
 fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -133,9 +135,17 @@ pub fn is_dotnet_source_file(value: &Value) -> bool {
         .as_str()
         .is_some_and(|s| DOTNET_SOURCE_EXTS.contains(&effective_suffix(s).as_str()))
 }
-fn sort_key(node: &Value) -> (String, String, String) {
+/// `_definition_sort_key`: duplicate definitions in a deterministic order,
+/// the source path compared by segment, so `repo/...` sorts before
+/// `repo-feature/...` and a referrer that nothing nearer decides for binds
+/// to the canonical checkout (Graphify 0.9.131, #6152).
+fn sort_key(node: &Value) -> (Vec<String>, String, String) {
     (
-        text_or_empty(&node["source_file"]),
+        text_or_empty(&node["source_file"])
+            .replace('\\', "/")
+            .split('/')
+            .map(str::to_string)
+            .collect(),
         text_or_empty(&node["source_location"]),
         text_or_empty(&node["id"]),
     )
@@ -153,6 +163,16 @@ fn edge_at<'a, E: Rec>(edge: &'a E, key: &str) -> &'a Value {
 }
 /// [`build_csharp_type_def_index`] over edges in either record form.
 pub fn type_def_index_of<E: Rec>(nodes: &[Value], edges: Option<&[E]>) -> TypeIndex {
+    type_def_candidates_of(nodes, edges)
+        .into_iter()
+        .map(|(key, candidates)| (key, candidates[0].0.clone()))
+        .collect()
+}
+/// `(namespace, name)` -> every C# definition as `(id, source_file)`, in
+/// [`sort_key`] order, so element 0 is the deterministic default. A scan
+/// root can hold one checkout twice, a repo and its worktree
+/// (`_build_csharp_type_def_candidates`, Graphify 0.9.131, #6152).
+pub fn type_def_candidates_of<E: Rec>(nodes: &[Value], edges: Option<&[E]>) -> TypeCandidates {
     let non_type_ids: HashSet<&str> = edges
         .into_iter()
         .flatten()
@@ -172,7 +192,7 @@ pub fn type_def_index_of<E: Rec>(nodes: &[Value], edges: Option<&[E]>) -> TypeIn
             target.as_str()
         })
         .collect();
-    let mut candidates: BTreeMap<(String, String), &Value> = BTreeMap::new();
+    let mut candidates: BTreeMap<(String, String), Vec<&Value>> = BTreeMap::new();
     for node in nodes {
         if node["type"] == "namespace" {
             continue;
@@ -197,17 +217,39 @@ pub fn type_def_index_of<E: Rec>(nodes: &[Value], edges: Option<&[E]>) -> TypeIn
         }
         let namespace = meta.get("namespace").and_then(Value::as_str).unwrap_or("");
         let key = (namespace.to_string(), label.to_string());
-        match candidates.get(&key) {
-            Some(previous) if sort_key(previous) <= sort_key(node) => (),
-            _ => {
-                candidates.insert(key, node);
-            }
-        }
+        candidates.entry(key).or_default().push(node);
     }
     candidates
         .into_iter()
-        .map(|(key, node)| (key, node["id"].as_str().unwrap().to_string()))
+        .map(|(key, mut found)| {
+            found.sort_by_cached_key(|node| sort_key(node));
+            let found = found
+                .into_iter()
+                .map(|node| {
+                    (
+                        node["id"].as_str().unwrap().to_string(),
+                        text_or_empty(&node["source_file"]),
+                    )
+                })
+                .collect();
+            (key, found)
+        })
         .collect()
+}
+/// `_pick_nearest_candidate`: among twin definitions, the one nearest
+/// `referrer_file`; the sorted default when proximity names no unique
+/// winner or there is nothing to compare against (Graphify 0.9.131, #6152).
+pub fn pick_nearest_candidate(candidates: &[(String, String)], referrer_file: &str) -> String {
+    if candidates.len() > 1 && !referrer_file.is_empty() {
+        let files: Map<String, Value> = candidates
+            .iter()
+            .map(|(id, file)| (id.clone(), Value::from(file.as_str())))
+            .collect();
+        if let Some(winner) = crate::paths::path_proximity_winner(referrer_file, &files) {
+            return winner;
+        }
+    }
+    candidates[0].0.clone()
 }
 pub fn strip_trailing_csharp_generic_args(value: &str) -> String {
     let value = strip(value);
@@ -243,6 +285,7 @@ pub fn resolve_cross_file_csharp_imports(nodes: &mut Vec<Value>, edges: &mut [Va
     let mut sorted: Vec<_> = nodes.iter().collect();
     sorted.sort_by_key(|n| sort_key(n));
     let mut namespaces = BTreeMap::new();
+    let mut namespace_candidates: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for node in sorted {
         if node["type"] != "namespace" {
             continue;
@@ -254,12 +297,24 @@ pub fn resolve_cross_file_csharp_imports(nodes: &mut Vec<Value>, edges: &mut [Va
             namespaces
                 .entry(label.to_string())
                 .or_insert_with(|| id.to_string());
+            namespace_candidates
+                .entry(label.to_string())
+                .or_default()
+                .push((id.to_string(), text_or_empty(&node["source_file"])));
         }
     }
-    let types = build_csharp_type_def_index(nodes, Some(edges));
+    let types = type_def_candidates_of(nodes, Some(edges));
     if namespaces.is_empty() && types.is_empty() {
         return;
     }
+    let file_by_id: HashMap<String, String> = nodes
+        .iter()
+        .filter_map(|node| {
+            node["id"]
+                .as_str()
+                .map(|id| (id.to_string(), text_or_empty(&node["source_file"])))
+        })
+        .collect();
     let mut repointed = BTreeSet::new();
     for edge in edges.iter_mut() {
         if edge["relation"] != "imports" {
@@ -273,14 +328,24 @@ pub fn resolve_cross_file_csharp_imports(nodes: &mut Vec<Value>, edges: &mut [Va
         else {
             continue;
         };
+        let referrer = edge["source"]
+            .as_str()
+            .and_then(|id| file_by_id.get(id))
+            .map_or("", String::as_str);
         let resolved = match meta.get("using_kind").and_then(Value::as_str) {
-            Some("namespace") => namespaces.get(target).cloned(),
+            Some("namespace") => namespace_candidates
+                .get(target)
+                .map(|found| pick_nearest_candidate(found, referrer)),
             Some("alias") => {
                 let base = strip_trailing_csharp_generic_args(&html_compat::unescape(target));
                 base.rsplit_once('.').and_then(|(prefix, name)| {
                     namespaces
                         .contains_key(prefix)
-                        .then(|| types.get(&(prefix.into(), name.into())).cloned())
+                        .then(|| {
+                            types
+                                .get(&(prefix.into(), name.into()))
+                                .map(|found| pick_nearest_candidate(found, referrer))
+                        })
                         .flatten()
                 })
             }
@@ -306,7 +371,9 @@ pub struct Using {
 #[derive(Clone, Debug)]
 pub struct CsharpNameResolver {
     pub node_by_id: BTreeMap<String, Value>,
-    pub type_def_index: TypeIndex,
+    /// `(namespace, name)` -> every definition, sorted; a referrer picks the
+    /// one in its own checkout (Graphify 0.9.131, #6152).
+    pub type_def_candidates: TypeCandidates,
     pub known_namespaces: BTreeSet<String>,
     pub namespace_usings_by_file: BTreeMap<String, Vec<Using>>,
     pub aliases_by_file: BTreeMap<String, Vec<(String, Vec<Using>)>>,
@@ -343,7 +410,7 @@ impl CsharpNameResolver {
                     .map(|id| (id.to_string(), node.clone()))
             })
             .collect();
-        let type_def_index = type_def_index_of(nodes, Some(edges));
+        let type_def_candidates = type_def_candidates_of(nodes, Some(edges));
         let known_namespaces = nodes
             .iter()
             .filter(|n| n["type"] == "namespace")
@@ -351,7 +418,7 @@ impl CsharpNameResolver {
             .collect();
         let mut out = Self {
             node_by_id,
-            type_def_index,
+            type_def_candidates,
             known_namespaces,
             namespace_usings_by_file: BTreeMap::new(),
             aliases_by_file: BTreeMap::new(),
@@ -554,7 +621,7 @@ impl CsharpNameResolver {
                 head_is_namespace = true;
                 let mut full = parts[..i].iter().map(|p| p.to_string()).collect::<Vec<_>>();
                 full.extend(segments.iter().cloned());
-                namespace_type = self.resolve_holder(&full.join("."));
+                namespace_type = self.resolve_holder(&full.join("."), file);
                 break;
             }
         }
@@ -576,7 +643,7 @@ impl CsharpNameResolver {
         let mut holders: Vec<String> = vec![];
         for entry in self.static_usings_by_file.get(file).into_iter().flatten() {
             if Self::using_in_scope(&entry.scope_kind, &entry.scope_id, node)
-                && let Some(holder) = self.resolve_holder(&entry.target)
+                && let Some(holder) = self.resolve_holder(&entry.target, file)
                 && !holders.contains(&holder)
             {
                 holders.push(holder);
@@ -691,9 +758,18 @@ impl CsharpNameResolver {
         }
         (None, false)
     }
+    /// `_lookup_type`: the type id for `(namespace, name)`, preferring the
+    /// copy in the referrer's own checkout (Graphify 0.9.131, #6152).
+    pub fn lookup_type(&self, namespace: &str, name: &str, file: &str) -> Option<String> {
+        self.type_def_candidates
+            .get(&(namespace.to_string(), name.to_string()))
+            .filter(|found| !found.is_empty())
+            .map(|found| pick_nearest_candidate(found, file))
+    }
     /// `_resolve_holder_nid`: the type a `using static` target names, a
-    /// top-level type or a type nested (at any depth) in one.
-    pub fn resolve_holder(&self, target: &str) -> Option<String> {
+    /// top-level type or a type nested (at any depth) in one, as seen from
+    /// `file`.
+    pub fn resolve_holder(&self, target: &str, file: &str) -> Option<String> {
         let base = strip(&strip_trailing_csharp_generic_args(&html_compat::unescape(
             target,
         )))
@@ -702,12 +778,12 @@ impl CsharpNameResolver {
             return None;
         }
         let Some((prefix, name)) = base.rsplit_once('.') else {
-            return self.type_def_index.get(&(String::new(), base)).cloned();
+            return self.lookup_type("", &base, file);
         };
-        if let Some(hit) = self.type_def_index.get(&(prefix.into(), name.into())) {
-            return Some(hit.clone());
+        if let Some(hit) = self.lookup_type(prefix, name, file) {
+            return Some(hit);
         }
-        let parent = self.resolve_holder(prefix)?;
+        let parent = self.resolve_holder(prefix, file)?;
         self.resolve_nested_type(&parent, name)
     }
     pub fn namespace(node: &Value) -> String {
@@ -804,8 +880,8 @@ impl CsharpNameResolver {
             if name.is_empty() {
                 continue;
             }
-            if let Some(hit) = self.type_def_index.get(&(namespace.into(), name.into())) {
-                hits.insert(hit.clone());
+            if let Some(hit) = self.lookup_type(namespace, name, file) {
+                hits.insert(hit);
             }
         }
         (hits.len() == 1).then(|| hits.into_iter().next().unwrap())
@@ -819,7 +895,7 @@ impl CsharpNameResolver {
         // `global::A.B` names a type from the root; `Outer.Inner` walks the
         // nested types of what `Outer` names (Graphify 0.9.110, #5185).
         if let Some(rest) = label.strip_prefix("global::") {
-            return (self.resolve_holder(rest), true);
+            return (self.resolve_holder(rest, file), true);
         }
         if let Some((first, rest)) = label.split_once('.') {
             let (holder, decisive) = self.resolve_type_name(first, node, file);
@@ -843,7 +919,7 @@ impl CsharpNameResolver {
                 if decisive {
                     None
                 } else {
-                    self.resolve_holder(label)
+                    self.resolve_holder(label, file)
                 },
                 true,
             );
@@ -859,14 +935,14 @@ impl CsharpNameResolver {
         }
         let mut candidates = BTreeSet::new();
         for namespace in self.scopes_for(node, file) {
-            if let Some(hit) = self.type_def_index.get(&(namespace, label.into())) {
-                candidates.insert(hit.clone());
+            if let Some(hit) = self.lookup_type(&namespace, label, file) {
+                candidates.insert(hit);
             }
         }
         // `using static Holder;` brings Holder's nested types into scope (#4235).
         for entry in self.static_usings_by_file.get(file).into_iter().flatten() {
             if Self::using_in_scope(&entry.scope_kind, &entry.scope_id, node)
-                && let Some(holder) = self.resolve_holder(&entry.target)
+                && let Some(holder) = self.resolve_holder(&entry.target, file)
                 && let Some(hit) = self
                     .nested_types_by_holder
                     .get(&holder)
@@ -887,11 +963,8 @@ impl CsharpNameResolver {
         let parts = namespace.split('.').collect::<Vec<_>>();
         if parts.len() > 1 {
             for i in (1..parts.len()).rev() {
-                if let Some(hit) = self
-                    .type_def_index
-                    .get(&(parts[..i].join("."), label.into()))
-                {
-                    return (Some(hit.clone()), true);
+                if let Some(hit) = self.lookup_type(&parts[..i].join("."), label, file) {
+                    return (Some(hit), true);
                 }
             }
         }
@@ -920,15 +993,13 @@ impl CsharpNameResolver {
                 .filter_map(|entry| {
                     let namespace =
                         strip_trailing_csharp_generic_args(&html_compat::unescape(&entry.target));
-                    self.type_def_index.get(&(namespace, label.into())).cloned()
+                    self.lookup_type(&namespace, label, file)
                 })
                 .collect();
             return (hits.len() == 1).then(|| hits.into_iter().next().unwrap());
         }
         if self.known_namespaces.contains(qualifier) {
-            self.type_def_index
-                .get(&(qualifier.into(), label.into()))
-                .cloned()
+            self.lookup_type(qualifier, label, file)
         } else {
             None
         }

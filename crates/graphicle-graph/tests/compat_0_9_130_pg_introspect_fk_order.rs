@@ -54,7 +54,12 @@ fn fk_edges_survive_unparseable_view_bodies() {
             .as_array()
             .unwrap()
             .iter()
-            .map(|n| (n["id"].as_str().unwrap_or(""), n["label"].as_str().unwrap_or("")))
+            .map(|n| {
+                (
+                    n["id"].as_str().unwrap_or(""),
+                    n["label"].as_str().unwrap_or(""),
+                )
+            })
             .collect();
         let pairs: BTreeSet<(String, String)> = res["edges"]
             .as_array()
@@ -69,7 +74,12 @@ fn fk_edges_survive_unparseable_view_bodies() {
             })
             .collect();
         let expected: BTreeSet<(String, String)> = (0..n)
-            .map(|i| (q("public", &format!("t{i}")), q("public", &format!("t{}", i + 1))))
+            .map(|i| {
+                (
+                    q("public", &format!("t{i}")),
+                    q("public", &format!("t{}", i + 1)),
+                )
+            })
             .collect();
         assert_eq!(pairs, expected);
     }

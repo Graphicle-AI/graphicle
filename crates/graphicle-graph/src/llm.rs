@@ -484,7 +484,7 @@ pub fn downgrade_non_ast_extracted_confidence(result: &mut Value) {
     {
         if h.is_object()
             && h["confidence"] == "EXTRACTED"
-            && !h["nodes"].as_array().into_iter().flatten().all(|id| ast(id))
+            && !h["nodes"].as_array().into_iter().flatten().all(&ast)
         {
             h["confidence"] = json!("INFERRED");
         }

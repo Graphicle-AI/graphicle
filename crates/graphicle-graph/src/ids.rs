@@ -207,10 +207,14 @@ impl DeclIdRegistry {
     /// type, fn, var, ns, alias; `None` when the first kind with any has
     /// several.
     pub fn lookup(&self, name: &str) -> Option<String> {
+        self.lookup_in(name, &["type", "fn", "var", "ns", "alias"])
+    }
+    /// [`Self::lookup`] over the declaration `kinds` only, in that order.
+    pub fn lookup_in(&self, name: &str, kinds: &[&str]) -> Option<String> {
         let norm = normalize_id(name);
         // A declaration spelled exactly like the reference wins over one that
         // only normalizes alike, whatever its kind (Graphify 0.9.101).
-        let exact = ["type", "fn", "var", "ns", "alias"]
+        let exact = kinds
             .iter()
             .filter_map(|kind| self.by_name.get(&(kind.to_string(), norm.clone())))
             .flatten()
@@ -219,7 +223,7 @@ impl DeclIdRegistry {
         if exact.len() == 1 {
             return exact.into_iter().next().cloned();
         }
-        for kind in ["type", "fn", "var", "ns", "alias"] {
+        for kind in kinds {
             if let Some(ids) = self.by_name.get(&(kind.to_string(), norm.clone()))
                 && !ids.is_empty()
             {

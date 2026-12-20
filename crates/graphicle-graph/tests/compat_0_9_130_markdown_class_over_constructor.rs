@@ -72,9 +72,16 @@ fn path_qualified_csharp_class_with_constructor_resolves_to_class() {
     ]);
     let classes = node(&r, "Classes", "SPEC.md");
     let refs = references(&r);
-    for (label, what) in [("Widget", "class"), (".Render()", "method"), (".Widget()", "constructor")] {
+    for (label, what) in [
+        ("Widget", "class"),
+        (".Render()", "method"),
+        (".Widget()", "constructor"),
+    ] {
         let target = node(&r, label, "Widget.cs");
-        assert!(refs.contains(&(classes.clone(), target)), "{what}: {refs:?}");
+        assert!(
+            refs.contains(&(classes.clone(), target)),
+            "{what}: {refs:?}"
+        );
     }
 }
 
@@ -85,7 +92,10 @@ fn path_qualified_csharp_duplicate_classes_remain_ambiguous() {
             "Dup.cs",
             "namespace A { public class Widget { public Widget() {} } }\nnamespace B { public class Widget { public Widget() {} } }\n",
         ),
-        ("SPEC.md", "## Classes\n\n- `Dup.cs::Widget` is ambiguous.\n"),
+        (
+            "SPEC.md",
+            "## Classes\n\n- `Dup.cs::Widget` is ambiguous.\n",
+        ),
     ]);
     let classes = node(&r, "Classes", "SPEC.md");
     let targets: Vec<String> = references(&r)

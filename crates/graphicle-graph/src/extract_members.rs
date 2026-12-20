@@ -31,6 +31,16 @@ fn key(s: &str, lang: &str) -> String {
         label_key(s, true)
     }
 }
+/// The member resolver's method key. An ObjC selector strips only the
+/// method sigil: case and underscores are significant when a header and an
+/// implementation declare similar selectors (Graphify 0.9.131, #6104).
+fn method_key(s: &str, lang: &str) -> String {
+    if lang == "objc" {
+        s.trim_start_matches(['+', '-']).to_string()
+    } else {
+        key(s, lang)
+    }
+}
 /// Python's `str.strip()`.
 fn py_strip(s: &str) -> &str {
     s.trim_matches(crate::dedup_strings::whitespace)
@@ -653,7 +663,7 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
         for e in edges.iter().filter(|e| rs(*e, "relation") == rel) {
             if let Some(n) = snapshot.get(rs(e, "target")) {
                 enclosing.entry(rs(e, "target")).or_insert(rs(e, "source"));
-                let folded = (rs(e, "source"), key(s(n, "label"), lang));
+                let folded = (rs(e, "source"), method_key(s(n, "label"), lang));
                 if lang == "typescript" {
                     if methods
                         .get(&folded)
@@ -1080,6 +1090,11 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
             if direct.is_none() {
                 continue;
             }
+        } else if lang == "objc" && !rs(raw, "objc_local_type").is_empty() {
+            // A typed local shadows a class of its name (Graphify 0.9.131,
+            // #6104).
+            ty = rs(raw, "objc_local_type").into();
+            exact = false;
         } else if lang == "cpp" && upper(receiver) {
             // `Foo::bar()` names a type, but a capitalized receiver is often a
             // variable (the parameter `T`, the field `Inner`): without one
@@ -1220,7 +1235,7 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                 // when exactly one of them DEFINES it (an implementation in a
                 // `.m`/`.mm`, or a folded node naming one); two unrelated
                 // classes that both define it stay ambiguous.
-                let selector = key(callee, lang);
+                let selector = method_key(callee, lang);
                 let definitions = classes
                     .iter()
                     .filter_map(|class| methods.get(&(*class, selector.clone())).copied())
@@ -1257,7 +1272,7 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
         {
             continue;
         }
-        let mut target = methods.get(&(owner, key(callee, lang))).copied();
+        let mut target = methods.get(&(owner, method_key(callee, lang))).copied();
         let mut exact_name = false;
         if lang == "typescript" {
             if let Some(found) = method_exact.get(&(owner, callee.to_string())) {
@@ -1324,7 +1339,7 @@ pub fn cpp_out_of_line_methods<P: PerFile>(
     context_nodes: &[Value],
     context_edges: &[Value],
 ) {
-    const SUFFIXES: [&str; 8] = [".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx", ".cu"];
+    const SUFFIXES: [&str; 9] = [".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx", ".cu", ".ino"];
     let qualified_definition = |n: &Value| {
         let label = s(n, "label");
         label.ends_with("()")
@@ -2397,6 +2412,9 @@ struct JavaTables<'a> {
     /// An instance field's declared type and the class declaring it, from
     /// the caller's class up its supertypes (Graphify 0.9.110, #5185).
     field_type: &'a FieldLookup<'a>,
+    /// (enum, constant label) of every `case_of` edge: `Status.OK` is a
+    /// `Status` (Graphify 0.9.131, #6146).
+    enum_constants: &'a BTreeSet<(String, String)>,
 }
 impl JavaTables<'_> {
     /// `_chain_type`: `["type", T]`, `["this"]`, `["super"]` or
@@ -2439,8 +2457,13 @@ impl JavaTables<'_> {
             "field" => {
                 let owner = self.chain_type(items.get(2)?, caller, depth + 1)?;
                 let name = items.get(1).map(string).unwrap_or_default();
-                let (declared, class) = (self.static_field)(&owner, &name)?;
-                (self.type_named)(&declared, &class)
+                if let Some((declared, class)) = (self.static_field)(&owner, &name) {
+                    return (self.type_named)(&declared, &class);
+                }
+                // An enum constant is a value of its enum (#6146).
+                self.enum_constants
+                    .contains(&(owner.clone(), name))
+                    .then_some(owner)
             }
             _ => None,
         }
@@ -2840,6 +2863,18 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
     };
     let field_type =
         |owner: &str, field: &str| inherited_field_at(&class_fields, &supertypes, owner, field);
+    let mut enum_constants: BTreeSet<(String, String)> = BTreeSet::new();
+    for e in edges_ro.iter().filter(|e| rs(*e, "relation") == "case_of") {
+        let (src, tgt) = (rs(e, "source"), rs(e, "target"));
+        if let Some(label) = node_by_id
+            .get(tgt)
+            .map(|n| s(n, "label"))
+            .filter(|l| !l.is_empty())
+            && !src.is_empty()
+        {
+            enum_constants.insert((src.to_string(), label.to_string()));
+        }
+    }
     let tables = JavaTables {
         enclosing: &enclosing,
         jvm_bases: &jvm_bases,
@@ -2848,6 +2883,7 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
         type_named: &type_named,
         static_field: &static_field,
         field_type: &field_type,
+        enum_constants: &enum_constants,
     };
     let mut parked = Vec::new();
     let mut added = vec![];
@@ -4307,6 +4343,7 @@ pub fn jvm_references<P: PerFile>(
         imports.insert(source_file, file_imports);
     }
     if packages.is_empty() {
+        strip_kotlin_supertypes(edges);
         return;
     }
     // A Kotlin file's imports are its `imports` edges with a written FQN.
@@ -4316,10 +4353,18 @@ pub fn jvm_references<P: PerFile>(
             continue;
         }
         let fqn = s(&e["metadata"], "target_fqn");
+        // `import p.Other as Parent` binds `Parent` (Graphify 0.9.131,
+        // #6110).
+        let alias = s(&e["metadata"], "alias");
         if !fqn.is_empty()
             && let Some(file_imports) = imports.get_mut(sf)
         {
-            set(file_imports, fqn.rsplit('.').next().unwrap_or(""), fqn);
+            let simple = if alias.is_empty() {
+                fqn.rsplit('.').next().unwrap_or("")
+            } else {
+                alias
+            };
+            set(file_imports, simple, fqn);
         }
     }
     let mut by_fqn: FxHashMap<String, Vec<&str>> = FxHashMap::default();
@@ -4339,6 +4384,7 @@ pub fn jvm_references<P: PerFile>(
         by_fqn.entry(fqn).or_default().push(s(n, "id"));
     }
     if by_fqn.is_empty() {
+        strip_kotlin_supertypes(edges);
         return;
     }
     let by_id = nodes
@@ -4367,6 +4413,29 @@ pub fn jvm_references<P: PerFile>(
         }
         let target_node = by_id.get(target.as_str()).copied();
         let mut fqn = s(&e["metadata"], "target_fqn").to_string();
+        // A bare Kotlin supertype keeps its written name until this index
+        // can tell a class from an interface (Graphify 0.9.131, #6110).
+        let supertype = e
+            .as_object_mut()
+            .and_then(|m| m.shift_remove("_kotlin_supertype"))
+            .and_then(|v| v.as_str().map(str::to_string))
+            .filter(|v| !v.is_empty());
+        if let Some(written) = &supertype {
+            if written.contains('.') {
+                fqn = written.clone();
+            } else {
+                let package = packages.get(&sf).map_or("", String::as_str);
+                let local = if package.is_empty() {
+                    written.clone()
+                } else {
+                    format!("{package}.{written}")
+                };
+                fqn = imports
+                    .get(&sf)
+                    .and_then(|file| file.iter().find(|(name, _)| name == written))
+                    .map_or(local, |(_, fqn)| fqn.clone());
+            }
+        }
         if fqn.is_empty() {
             let label = target_node.map_or("", |n| s(n, "label"));
             let sourced = target_node.is_some_and(|n| truthy(&n["source_file"]));
@@ -4395,6 +4464,9 @@ pub fn jvm_references<P: PerFile>(
         let Some([candidate]) = by_fqn.get(&fqn).map(Vec::as_slice) else {
             continue;
         };
+        if supertype.is_some() && by_id.get(candidate).is_some_and(|n| n["_kotlin_class"] == true) {
+            e["relation"] = json!("inherits");
+        }
         if *candidate == target {
             continue;
         }
@@ -4407,6 +4479,14 @@ pub fn jvm_references<P: PerFile>(
         }
     }
     edges.extend(added);
+}
+/// Drop the `_kotlin_supertype` stamps when no JVM index reads them.
+fn strip_kotlin_supertypes(edges: &mut [Value]) {
+    for e in edges {
+        if let Some(m) = e.as_object_mut() {
+            m.shift_remove("_kotlin_supertype");
+        }
+    }
 }
 pub fn kotlin_imports<P: PerFile>(per: &[P], nodes: &[&Value], edges: &mut [Value]) {
     let mut symbols: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();

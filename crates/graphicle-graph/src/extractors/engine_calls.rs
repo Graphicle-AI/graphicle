@@ -43,6 +43,9 @@ struct Call {
     /// 0.9.114.
     kotlin_receiver: Option<String>,
     kotlin_receiver_type: Option<String>,
+    /// Kotlin `f().m()`: the receiver call (by node id), its name segments
+    /// and, for `Q.f()`, the type `Q` names (Graphify 0.9.131, #6106).
+    kotlin_call_receiver: Option<(usize, Vec<String>, Option<String>)>,
     /// `self`/`this`/`super` receiver of a self-call (0.9.75).
     self_receiver: Option<&'static str>,
     /// PHP `Helper::format()`: a member call on the scope, always deferred
@@ -216,7 +219,171 @@ impl<'a, 't> Engine<'a, 't> {
     /// the receiver's declared type when this file declares exactly one type
     /// of that name, else by the bare name only when one declaration here
     /// carries it.
+    /// Kotlin: each method's owner by its `method` edge, the first winning.
+    fn kotlin_method_owners(&mut self) -> &BTreeMap<String, String> {
+        if self.kotlin_method_owner.is_none() {
+            let mut owners = BTreeMap::new();
+            for e in &self.edges {
+                if e["relation"] == "method" {
+                    owners
+                        .entry(e["target"].as_str().unwrap_or("").to_string())
+                        .or_insert_with(|| e["source"].as_str().unwrap_or("").to_string());
+                }
+            }
+            self.kotlin_method_owner = Some(owners);
+        }
+        self.kotlin_method_owner.as_ref().unwrap()
+    }
+    /// Whether `caller`'s call of its own name through the receiver call
+    /// `factory` is real recursion (Graphify 0.9.131, #6106): the factory
+    /// is one method, of the caller's class (or of the one type `Q` names
+    /// in `Q.f()`), not overloaded, and returns the caller's class. The
+    /// factory call is settled here too, so it cannot fall back to a bare
+    /// name.
+    fn kotlin_recursion_through_factory(
+        &mut self,
+        caller: &str,
+        factory: usize,
+        parts: &[String],
+        qualifier_type: Option<&str>,
+    ) -> bool {
+        let Some(owner) = self.kotlin_method_owners().get(caller).cloned() else {
+            return false;
+        };
+        self.ensure_kotlin_tables();
+        self.ensure_kotlin_returns();
+        let (types, methods, _) = self.kotlin_tables.as_ref().unwrap();
+        let factory_owner = match parts {
+            [_] => Some(owner.clone()),
+            [_, _] => qualifier_type
+                .and_then(|t| types.get(t))
+                .filter(|found| found.len() == 1)
+                .map(|found| found[0].clone()),
+            _ => None,
+        };
+        let Some(factory_owner) = factory_owner else {
+            return false;
+        };
+        let Some(found) = methods
+            .get(&(factory_owner, parts.last().cloned().unwrap_or_default()))
+            .cloned()
+        else {
+            return false;
+        };
+        let mut method = Some(found);
+        let (returns, overloaded) = self.kotlin_returns.as_ref().unwrap();
+        if method.as_ref().is_some_and(|m| overloaded.contains(m)) {
+            method = None;
+        }
+        let proven = method
+            .as_ref()
+            .is_some_and(|m| returns.get(m) == Some(&owner));
+        self.kotlin_factory_targets.insert(factory, method);
+        proven
+    }
+    /// The Kotlin return-type and overload tables of
+    /// [`Engine::kotlin_returns`].
+    fn ensure_kotlin_returns(&mut self) {
+        if self.kotlin_returns.is_some() {
+            return;
+        }
+        let labels: BTreeMap<&str, &str> = self
+            .nodes
+            .iter()
+            .map(|n| {
+                (
+                    n["id"].as_str().unwrap_or(""),
+                    n["label"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        let mut first: BTreeMap<(String, String), String> = BTreeMap::new();
+        let mut overloaded = BTreeSet::new();
+        let mut returns: BTreeMap<String, String> = BTreeMap::new();
+        for e in &self.edges {
+            let source = e["source"].as_str().unwrap_or("");
+            let target = e["target"].as_str().unwrap_or("");
+            if e["relation"] == "method" {
+                // Overloads can share a node id: a repeated method edge on
+                // one owner marks the method.
+                let name = labels
+                    .get(target)
+                    .copied()
+                    .unwrap_or("")
+                    .trim_matches(['(', ')'])
+                    .trim_start_matches('.')
+                    .to_string();
+                match first.get(&(source.to_string(), name.clone())) {
+                    Some(found) => {
+                        overloaded.insert(found.clone());
+                    }
+                    None => {
+                        first.insert((source.to_string(), name), target.to_string());
+                    }
+                }
+            } else if e["context"] == "return_type" {
+                // Aliases are followed by name, for call resolution only.
+                let mut resolved_target = target.to_string();
+                let mut name = self
+                    .type_paths
+                    .get(target)
+                    .map(String::as_str)
+                    .or_else(|| labels.get(target).copied())
+                    .unwrap_or("")
+                    .to_string();
+                if self.kotlin_aliases.contains_key(&name) {
+                    let mut visited = BTreeSet::new();
+                    while let Some(next) = self.kotlin_aliases.get(&name) {
+                        if !visited.insert(name.clone()) {
+                            break;
+                        }
+                        name = next.clone();
+                    }
+                    if let Some(resolved) = self.decl.lookup_in(&name, &["type"])
+                        && self.type_paths.get(&resolved) == Some(&name)
+                        && !visited.contains(&name)
+                    {
+                        resolved_target = resolved;
+                    }
+                }
+                returns.insert(source.to_string(), resolved_target);
+            }
+        }
+        let owners = self.kotlin_method_owners().clone();
+        for (method, body) in &self.bodies {
+            if let Some(owner) = owners.get(method) {
+                let owner_label = self
+                    .nodes
+                    .iter()
+                    .find(|n| n["id"] == owner.as_str())
+                    .and_then(|n| n["label"].as_str())
+                    .unwrap_or("");
+                if kotlin_returns_this(*body, owner_label, self.source) {
+                    returns.insert(method.clone(), owner.clone());
+                }
+            }
+        }
+        self.kotlin_returns = Some((returns, overloaded));
+    }
     fn kotlin_member_target(&mut self, receiver_type: &str, callee: &str) -> Option<String> {
+        self.ensure_kotlin_tables();
+        let (types, methods, counts) = self.kotlin_tables.as_ref().unwrap();
+        if !receiver_type.is_empty() {
+            let owners = types.get(receiver_type)?;
+            if owners.len() != 1 {
+                return None;
+            }
+            return methods
+                .get(&(owners[0].clone(), callee.to_string()))
+                .cloned();
+        }
+        if counts.get(callee) == Some(&1) {
+            return self.labels.get(callee).cloned();
+        }
+        None
+    }
+    /// The Kotlin tables of [`Engine::kotlin_tables`].
+    fn ensure_kotlin_tables(&mut self) {
         if self.kotlin_tables.is_none() {
             let labels = self
                 .nodes
@@ -267,20 +434,6 @@ impl<'a, 't> Engine<'a, 't> {
             }
             self.kotlin_tables = Some((types, methods, counts));
         }
-        let (types, methods, counts) = self.kotlin_tables.as_ref().unwrap();
-        if !receiver_type.is_empty() {
-            let owners = types.get(receiver_type)?;
-            if owners.len() != 1 {
-                return None;
-            }
-            return methods
-                .get(&(owners[0].clone(), callee.to_string()))
-                .cloned();
-        }
-        if counts.get(callee) == Some(&1) {
-            return self.labels.get(callee).cloned();
-        }
-        None
     }
     pub(crate) fn lexical_relations(&self) -> Option<&'static [&'static str]> {
         match self.config.ts_module.as_str() {
@@ -672,7 +825,8 @@ impl<'a, 't> Engine<'a, 't> {
                             _ => None,
                         };
                     } else if self.is("kotlin") {
-                        let raw = text(first);
+                        let raw = kotlin_negated_chain_text(first, self.source)
+                            .unwrap_or_else(|| text(first));
                         let seg: Vec<_> = raw.split('.').collect();
                         if seg.iter().all(|s| {
                             !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_')
@@ -692,6 +846,17 @@ impl<'a, 't> Engine<'a, 't> {
                         if segments_ok && seg.len() == 2 {
                             c.kotlin_receiver = (!upper(seg[0])).then(|| seg[0].to_string());
                         } else if let Some(head) = named(first).into_iter().next() {
+                            if let Some((factory, parts)) =
+                                kotlin_receiver_call_parts(Some(head), self.source)
+                            {
+                                let qualifier_type = (parts.len() == 2)
+                                    .then(|| {
+                                        kotlin_receiver_type(factory, &parts[0], self.source, false)
+                                            .or_else(|| upper(&parts[0]).then(|| parts[0].clone()))
+                                    })
+                                    .flatten();
+                                c.kotlin_call_receiver = Some((factory.id(), parts, qualifier_type));
+                            }
                             let parts = named(head);
                             if head.kind_name() == "navigation_expression"
                                 && parts.len() == 2
@@ -1704,7 +1869,19 @@ impl<'a, 't> Engine<'a, 't> {
                             (n.start_position().row + 1) as i64,
                         ));
                     }
-                    if let Some(binding) = ts_local_binding {
+                    // A factory call its receiving call already settled
+                    // (Graphify 0.9.131, #6106): `None` means local
+                    // overloads, which the cross-file pass would pick
+                    // between by name again.
+                    let factory_hit = if self.is("kotlin") {
+                        self.kotlin_factory_targets.remove(&n.id())
+                    } else {
+                        None
+                    };
+                    let drop_call = factory_hit.as_ref().is_some_and(Option::is_none);
+                    if let Some(found) = factory_hit {
+                        target = found;
+                    } else if let Some(binding) = ts_local_binding {
                         target = self
                             .ts_scopes
                             .bindings
@@ -1809,6 +1986,23 @@ impl<'a, 't> Engine<'a, 't> {
                             });
                         } else {
                             target = self.labels.get(name).cloned();
+                            // In `value() = active().value()` the last name
+                            // alone cannot prove recursion: kept only for a
+                            // unique local factory known to return the
+                            // caller's class (Graphify 0.9.131, #6106).
+                            if self.is("kotlin")
+                                && target.as_deref() == Some(caller)
+                                && let Some((factory, parts, qualifier_type)) =
+                                    &call.kotlin_call_receiver
+                                && !self.kotlin_recursion_through_factory(
+                                    caller,
+                                    *factory,
+                                    parts,
+                                    qualifier_type.as_deref(),
+                                )
+                            {
+                                target = None;
+                            }
                         }
                         if self.is("c_sharp")
                             && call.qualified.is_some()
@@ -1907,6 +2101,7 @@ impl<'a, 't> Engine<'a, 't> {
                             );
                         }
                     } else if (target.is_none() || external)
+                        && !drop_call
                         && ts_local_binding.is_none()
                         && !(self.is("python") && !call.member && locals.contains(name))
                         // Shadowed by a local import with a same-named
@@ -2382,17 +2577,7 @@ impl<'a, 't> Engine<'a, 't> {
     /// cannot. A name that fits several overloads, or only another class's
     /// method, is no edge.
     fn kotlin_function_reference(&mut self, name: &str, n: Node<'t>, caller: &str) {
-        if self.kotlin_method_owner.is_none() {
-            let mut owners = BTreeMap::new();
-            for e in &self.edges {
-                if e["relation"] == "method" {
-                    owners
-                        .entry(e["target"].as_str().unwrap_or("").to_string())
-                        .or_insert_with(|| e["source"].as_str().unwrap_or("").to_string());
-                }
-            }
-            self.kotlin_method_owner = Some(owners);
-        }
+        self.kotlin_method_owners();
         let owners = self.kotlin_method_owner.as_ref().unwrap();
         let same_name: Vec<String> = self
             .nodes
@@ -3443,6 +3628,126 @@ fn java_method_reference<'t>(n: Node<'t>, source: &[u8]) -> Option<(Node<'t>, St
 }
 /// `_java_dotted_name` (Graphify 0.9.129, #5924): `demo.Svc` when a
 /// `field_access` is only names, which a type can also be.
+/// `_kotlin_nav_identifier_segments`: a navigation chain's dotted
+/// identifier segments (`com.example.Foo.bar`), or `None` when any segment
+/// is not a plain identifier. A prefix `!` on the head is seen through
+/// (Graphify 0.9.131, #6112).
+fn kotlin_nav_identifier_segments(nav: Node<'_>, source: &[u8]) -> Option<Vec<String>> {
+    let mut segments = vec![];
+    let mut node = nav;
+    while node.kind_name() == "navigation_expression" {
+        let parts = named(node);
+        let [head, tail] = parts[..] else {
+            return None;
+        };
+        if !matches!(tail.kind_name(), "simple_identifier" | "identifier") {
+            return None;
+        }
+        segments.push(read_text(tail, source));
+        node = head;
+    }
+    if node.kind_name() == "unary_expression"
+        && node
+            .child_by_field_name("operator")
+            .is_some_and(|o| o.kind_name() == "!")
+    {
+        node = node.child_by_field_name("argument")?;
+    }
+    if !matches!(node.kind_name(), "simple_identifier" | "identifier") {
+        return None;
+    }
+    segments.push(read_text(node, source));
+    segments.reverse();
+    Some(segments)
+}
+/// `_kotlin_receiver_call_parts` (Graphify 0.9.131, #6106): the receiver
+/// call of `f().m()` (through parentheses and `!!`) and its name segments;
+/// `None` for a receiver that is no call.
+fn kotlin_receiver_call_parts<'t>(
+    call: Option<Node<'t>>,
+    source: &[u8],
+) -> Option<(Node<'t>, Vec<String>)> {
+    let mut call = call?;
+    loop {
+        match call.kind_name() {
+            "parenthesized_expression" => {
+                call = named(call).into_iter().find(|c| !c.is_extra())?;
+            }
+            "unary_expression" => {
+                if call
+                    .child_by_field_name("operator")
+                    .is_none_or(|o| o.kind_name() != "!!")
+                {
+                    return None;
+                }
+                call = call.child_by_field_name("argument")?;
+            }
+            _ => break,
+        }
+    }
+    if call.kind_name() != "call_expression" {
+        return None;
+    }
+    let mut factory = named(call).into_iter().next();
+    if let Some(f) = factory.filter(|f| f.kind_name() == "navigation_expression") {
+        let parts = named(f);
+        if parts.len() == 2 && parts[0].kind_name() == "this_expression" {
+            factory = Some(parts[1]);
+        } else {
+            return Some((call, kotlin_nav_identifier_segments(f, source).unwrap_or_default()));
+        }
+    }
+    if let Some(f) = factory.filter(|f| KOTLIN_IDENTIFIERS.contains(&f.kind_name())) {
+        return Some((call, vec![read_text(f, source)]));
+    }
+    Some((call, vec![]))
+}
+/// `_kotlin_returns_this` (Graphify 0.9.131, #6106): an inferred
+/// expression body returning the declaring instance. A label can name an
+/// outer instance, and an extension's plain `this` is its receiver.
+fn kotlin_returns_this(body: Node<'_>, owner_name: &str, source: &[u8]) -> bool {
+    let Some(decl) = body.parent().filter(|_| body.kind_name() == "function_body") else {
+        return false;
+    };
+    let parts: Vec<_> = children(body).into_iter().filter(|c| !c.is_extra()).collect();
+    if parts.len() != 2 || parts[0].kind_name() != "=" || parts[1].has_error() {
+        return false;
+    }
+    let mut expr = parts[1];
+    while expr.kind_name() == "parenthesized_expression" {
+        let inner: Vec<_> = named(expr).into_iter().filter(|c| !c.is_extra()).collect();
+        let [only] = inner[..] else {
+            return false;
+        };
+        expr = only;
+    }
+    let text = read_text(expr, source);
+    expr.kind_name() == "this_expression"
+        && (text == "this" || text == format!("this@{owner_name}"))
+        && !children(decl).iter().any(|c| c.kind_name() == ".")
+        && kotlin_function_return_type_node(decl).is_none()
+}
+/// The text of a Kotlin navigation chain whose head the grammar wrapped in
+/// a prefix `!` (`!Rule.ready()` attaches the `!` to `Rule`), from the
+/// operand on, so the receiver reads as in `Rule.ready()`. A postfix `!!`
+/// and an explicitly grouped `(!value)` receiver are left alone (Graphify
+/// 0.9.131, #6112).
+fn kotlin_negated_chain_text(nav: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut head = nav;
+    while head.kind_name() == "navigation_expression" {
+        head = named(head).into_iter().next()?;
+    }
+    if head.kind_name() != "unary_expression"
+        || head.child_by_field_name("operator")?.kind_name() != "!"
+    {
+        return None;
+    }
+    let argument = head.child_by_field_name("argument")?;
+    if !KOTLIN_IDENTIFIERS.contains(&argument.kind_name()) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&source[argument.start_byte()..nav.end_byte()]).into_owned())
+}
 fn java_dotted_name(n: Node<'_>, source: &[u8]) -> Option<String> {
     let mut parts = vec![];
     let mut node = n;
@@ -3472,7 +3777,7 @@ fn java_dotted_name(n: Node<'_>, source: &[u8]) -> Option<String> {
 const KOTLIN_IDENTIFIERS: [&str; 3] = ["identifier", "simple_identifier", "type_identifier"];
 /// `_kotlin_type_name`: `Greeter`, `a.b.Greeter`, `Greeter?` and `Box<T>`
 /// name `Greeter`/`Box`; other types name nothing.
-fn kotlin_type_name(node: Option<Node<'_>>, source: &[u8]) -> Option<String> {
+pub(crate) fn kotlin_type_name(node: Option<Node<'_>>, source: &[u8]) -> Option<String> {
     let mut node = node?;
     if node.kind_name() == "nullable_type" {
         node = children(node)

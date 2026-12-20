@@ -73,7 +73,7 @@ const JS_TS: &[&str] = &[
     "*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs",
 ];
 const C_CPP: &[&str] = &[
-    "*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hpp", "*.hh", "*.hxx",
+    "*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hpp", "*.hh", "*.hxx", "*.ino",
 ];
 const PY: &[&str] = &["*.py", "*.pyi"];
 const KT: &[&str] = &["*.kt", "*.kts"];

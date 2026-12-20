@@ -290,7 +290,10 @@ fn split_own_constructors(g: &Graph, symbol: &str, tier: Vec<usize>) -> (Vec<usi
     if ctors.is_empty() {
         return (tier, vec![]);
     }
-    (tier.into_iter().filter(|i| !ctors.contains(i)).collect(), ctors)
+    (
+        tier.into_iter().filter(|i| !ctors.contains(i)).collect(),
+        ctors,
+    )
 }
 pub fn tiers(g: &Graph, index: &SearchIndex, query: &str) -> [Vec<usize>; 4] {
     let term = tokens(query).join(" ");
@@ -1010,7 +1013,13 @@ fn shortest_path_with(
         }
     }
     let undirected = args["undirected"].as_bool().unwrap_or(false);
-    let slot = if undirected { 1 } else if cli { 2 } else { 0 };
+    let slot = if undirected {
+        1
+    } else if cli {
+        2
+    } else {
+        0
+    };
     let adjacency =
         index.path_adjacency_in(slot, || path_adjacency(g, undirected, cli && !undirected));
     let (adj, reverse) = &*adjacency;

@@ -205,9 +205,6 @@ pub fn python_collect_assignment_targets(
         }
     }
 }
-fn python_bind_walk(n: Node<'_>, source: &[u8], out: &mut BTreeSet<String>, with_alias: bool) {
-    python_bind_walk_with(n, source, out, with_alias, true)
-}
 fn python_bind_walk_with(
     n: Node<'_>,
     source: &[u8],

@@ -82,7 +82,10 @@ fn mutual_call_stamps_the_kept_edge() {
 #[test]
 fn one_way_call_is_not_stamped() {
     let (_d, root) = tmp();
-    let r = extraction(&root, &[("a.py", "def a():\n    b()\n\n\ndef b():\n    return 1\n")]);
+    let r = extraction(
+        &root,
+        &[("a.py", "def a():\n    b()\n\n\ndef b():\n    return 1\n")],
+    );
     let c = calls(&build(&root, &r));
     assert_eq!(c.len(), 1);
     assert!(c.iter().all(|e| e["reverse_call"].is_null()));
@@ -114,7 +117,11 @@ fn chain_uses_the_dropped_leg() {
     let r = terse::cmd_chain(&graph, "visit", "expand");
     assert_eq!(r.code, terse::EXIT_OK);
     assert!(!r.out.contains("no call path"), "{}", r.out);
-    assert!(r.out.contains("visit()") && r.out.contains("expand()"), "{}", r.out);
+    assert!(
+        r.out.contains("visit()") && r.out.contains("expand()"),
+        "{}",
+        r.out
+    );
 }
 
 #[test]
@@ -148,7 +155,11 @@ fn incremental_call_edges(root: &Path, changed: Option<Vec<std::path::PathBuf>>)
     let result = watch::rebuild(root, &options).unwrap();
     assert!(result.success, "{:?}", result.messages);
     let data: Value = serde_json::from_str(
-        &fs::read_to_string(root.join(graphicle::paths::OUT_DIR.as_str()).join("graph.json")).unwrap(),
+        &fs::read_to_string(
+            root.join(graphicle::paths::OUT_DIR.as_str())
+                .join("graph.json"),
+        )
+        .unwrap(),
     )
     .unwrap();
     let mut x = json!({"nodes": data["nodes"], "edges": data["links"], "hyperedges": []});
@@ -215,7 +226,11 @@ fn multiple_dropped_call_sites_accumulate() {
     let graph = terse_of(&g, &root);
     let r = terse::cmd_callees(&graph, "visit");
     assert_eq!(r.code, terse::EXIT_OK);
-    assert!(r.out.contains("walk.py:3") && r.out.contains("walk.py:4"), "{}", r.out);
+    assert!(
+        r.out.contains("walk.py:3") && r.out.contains("walk.py:4"),
+        "{}",
+        r.out
+    );
 }
 
 /// A `path` hop along the dropped mutual-call leg is a real call in the
@@ -236,9 +251,15 @@ fn path_renders_a_reverse_call_hop_forward() {
         out.stdout
     };
     let out = run("visit", "expand");
-    assert!(out.contains("visit() --calls [EXTRACTED]--> expand()"), "{out}");
+    assert!(
+        out.contains("visit() --calls [EXTRACTED]--> expand()"),
+        "{out}"
+    );
     assert!(!out.contains("<--calls"), "{out}");
     let out = run("expand", "visit");
-    assert!(out.contains("expand() --calls [EXTRACTED]--> visit()"), "{out}");
+    assert!(
+        out.contains("expand() --calls [EXTRACTED]--> visit()"),
+        "{out}"
+    );
     assert!(!out.contains("<--calls"), "{out}");
 }

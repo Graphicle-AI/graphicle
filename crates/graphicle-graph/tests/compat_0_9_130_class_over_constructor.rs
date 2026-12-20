@@ -35,8 +35,10 @@ fn graph(files: &[(&str, &str)]) -> Value {
 }
 
 fn serve(graph: &Value, action: &str, label: &str) -> Value {
-    graphicle::dispatch(&json!({"operation": "serve", "action": action, "graph": graph, "label": label}))
-        .unwrap()
+    graphicle::dispatch(
+        &json!({"operation": "serve", "action": action, "graph": graph, "label": label}),
+    )
+    .unwrap()
 }
 
 fn is_ctor(n: &Value) -> bool {
@@ -78,7 +80,17 @@ fn csharp_class_name_resolves_to_the_class() {
     let g = graph(&[("Impl.cs", CS)]);
     let cls = class_id(&g);
     assert!(!ctor_ids(&g).is_empty());
-    assert_eq!(serve(&g, "resolve", "Impl"), json!([cls, null]));
+    let named: Vec<&Value> = g["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["id"].as_str().is_some_and(|id| id.starts_with("impl")))
+        .collect();
+    assert_eq!(
+        serve(&g, "resolve", "Impl"),
+        json!([cls, null]),
+        "nodes: {named:?}"
+    );
     assert_eq!(serve(&g, "resolve", "Impl.cs::Impl"), json!([cls, null]));
 }
 
@@ -87,7 +99,12 @@ fn constructors_move_one_tier_down() {
     let g = graph(&[("src/demo/Impl.java", JAVA)]);
     let tiers = serve(&g, "find_tiers", "Impl");
     assert_eq!(tiers[1], json!([class_id(&g)]));
-    let prefix: BTreeSet<String> = tiers[2].as_array().unwrap().iter().map(|v| v.to_string()).collect();
+    let prefix: BTreeSet<String> = tiers[2]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.to_string())
+        .collect();
     for ctor in ctor_ids(&g) {
         assert!(prefix.contains(&ctor.to_string()), "{ctor} in {prefix:?}");
     }
@@ -101,7 +118,12 @@ fn same_named_classes_in_two_files_stay_ambiguous() {
     let g = graph(&[("a/Impl.java", &a), ("b/Impl.java", &b)]);
     let got = serve(&g, "resolve", "Impl");
     assert!(got[0].is_null(), "{got}");
-    assert!(got[1].as_str().is_some_and(|m| m.contains("different files")), "{got}");
+    assert!(
+        got[1]
+            .as_str()
+            .is_some_and(|m| m.contains("different files")),
+        "{got}"
+    );
 }
 
 /// `.Impl()` is written as the constructor call, so the class is not

@@ -358,9 +358,62 @@ impl<'a, 't> Engine<'a, 't> {
             }
         }
         if self.is("kotlin") {
+            // A `class` (not an interface or object) may name a bare
+            // superclass: `class Secondary : Base` with a secondary
+            // constructor calling `super()` (Graphify 0.9.131, #6110).
+            let kotlin_class = children(n).iter().any(|c| c.kind_name() == "class");
+            if kotlin_class
+                && let Some(node) = self.nodes.iter_mut().rev().find(|v| v["id"] == id.as_str())
+            {
+                node["_kotlin_class"] = json!(true);
+            }
+            // A top-level `typealias Name = Type` lets a return type name
+            // its target. A qualified `other.Router` never binds a local
+            // `Router` by its last segment (Graphify 0.9.131, #6106).
+            if n.kind_name() == "type_alias"
+                && n.parent().is_some_and(|p| p.parent().is_none())
+            {
+                let mut target = named(n)
+                    .into_iter()
+                    .find(|c| matches!(c.kind_name(), "user_type" | "nullable_type"));
+                if let Some(t) = target.filter(|t| t.kind_name() == "nullable_type") {
+                    target = named(t).into_iter().find(|c| c.kind_name() == "user_type");
+                }
+                if let Some(target) = target
+                    && !children(target).iter().any(|c| c.kind_name() == ".")
+                    && let Some(alias_type) =
+                        super::engine_calls::kotlin_type_name(Some(target), self.source)
+                    && !alias_type.is_empty()
+                    && !kotlin_type_parameters_in_scope(n, self.source).contains(&alias_type)
+                {
+                    self.kotlin_aliases.insert(name.clone(), alias_type);
+                }
+            }
             for (base, rel, ty) in self.kotlin_bases(n) {
                 let target = self.ensure(&base, true);
                 self.edge(&id, &target, rel, line, None, Value::Null);
+                // The written name stays until the JVM index can tell
+                // whether this bare supertype is a class or an interface.
+                if kotlin_class
+                    && ty.parent().is_some_and(|p| p.kind_name() == "delegation_specifier")
+                {
+                    let written = children(ty)
+                        .into_iter()
+                        .filter(|c| {
+                            matches!(
+                                c.kind_name(),
+                                "identifier" | "simple_identifier" | "type_identifier"
+                            )
+                        })
+                        .map(|c| super::base::read_text(c, self.source))
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    if !written.is_empty()
+                        && let Some(edge) = self.edges.last_mut()
+                    {
+                        edge["_kotlin_supertype"] = json!(written);
+                    }
+                }
                 if let Some(args) = first_child(ty, &["type_arguments"]) {
                     for a in named(args) {
                         self.type_refs(&id, Some(a), line, "generic_arg", true, false);

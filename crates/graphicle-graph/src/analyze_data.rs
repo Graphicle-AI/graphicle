@@ -161,6 +161,7 @@ pub const CODE_EXTENSIONS: &[&str] = &[
     ".hpp",
     ".hrl",
     ".inc",
+    ".ino",
     ".java",
     ".jl",
     ".js",

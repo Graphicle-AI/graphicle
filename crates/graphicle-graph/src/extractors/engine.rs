@@ -365,6 +365,18 @@ pub(crate) struct Engine<'a, 't> {
     /// Kotlin: each method's owner by its `method` edge (the first wins),
     /// built at the first function reference (Graphify 0.9.129, #5926).
     pub kotlin_method_owner: Option<BTreeMap<String, String>>,
+    /// Kotlin: top-level `typealias Name = Type` -> `Type`, unqualified
+    /// targets only (Graphify 0.9.131, #6106).
+    pub kotlin_aliases: BTreeMap<String, String>,
+    /// Kotlin: method -> the type it returns (aliases followed; an
+    /// expression body returning `this` names its owner) and the methods
+    /// that share an owner and name, built at the first receiver-call
+    /// check (Graphify 0.9.131, #6106).
+    #[allow(clippy::type_complexity)]
+    pub kotlin_returns: Option<(BTreeMap<String, String>, BTreeSet<String>)>,
+    /// Kotlin: a factory call (by node id) already settled by the call it
+    /// receives (`active()` in `active().value()`); `None` drops it.
+    pub kotlin_factory_targets: std::collections::HashMap<usize, Option<String>>,
     /// #4334: the id of the file's bare stem (`widget` for `pkg/widget.py`)
     /// and the stub a forward reference minted with it -> the same-named
     /// class's local id, settled after the walk.
@@ -2720,6 +2732,9 @@ pub fn extract_generic_with(
         java_static_fields: vec![],
         kotlin_tables: None,
         kotlin_method_owner: None,
+        kotlin_aliases: BTreeMap::new(),
+        kotlin_returns: None,
+        kotlin_factory_targets: Default::default(),
         python_module_rebound: [None, None],
         swift_methods_by_owner: None,
         stem_id,

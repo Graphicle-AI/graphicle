@@ -108,7 +108,8 @@ pub fn cross_language(a: &str, b: &str) -> bool {
             ".go" => Some("go"),
             ".rs" => Some("rust"),
             ".java" | ".kt" | ".kts" | ".scala" => Some("jvm"),
-            ".c" | ".h" | ".cpp" | ".cc" | ".cxx" | ".hpp" => Some("c"),
+            // Arduino sketches are C++ (Graphify 0.9.131, #6148).
+            ".c" | ".h" | ".cpp" | ".cc" | ".cxx" | ".hpp" | ".ino" => Some("c"),
             ".rb" | ".rake" => Some("ruby"),
             ".swift" => Some("swift"),
             ".cs" | ".vb" => Some("dotnet"),

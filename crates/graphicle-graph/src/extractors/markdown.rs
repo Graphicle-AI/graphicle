@@ -687,9 +687,11 @@ impl Extraction {
         if !self.citations.insert((owner.into(), cited.clone())) {
             return;
         }
-        self.calls.push(json!({"caller_nid":file_id,"evidence_owner":owner,"callee":"",
+        self.calls.push(
+            json!({"caller_nid":file_id,"evidence_owner":owner,"callee":"",
             "is_member_call":false,"language":"markdown","context":cited,"source_file":self.path,
-            "source_location":format!("L{line}"),"path":cited,"file_link":true,"wikilink":wiki}));
+            "source_location":format!("L{line}"),"path":cited,"file_link":true,"wikilink":wiki}),
+        );
     }
     /// The inline, reference-style and wiki links of `text`, owned by `owner`.
     /// A same-page `[[#Heading]]` anchor is kept for after the walk, on

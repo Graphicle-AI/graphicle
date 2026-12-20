@@ -388,7 +388,7 @@ pub fn merge_decl_def_classes(nodes: &mut Vec<Value>, edges: &mut Vec<Value>) {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_lowercase();
-            if !["h", "hpp", "hh", "hxx", "m", "mm", "cpp", "cc", "cxx", "c"]
+            if !["h", "hpp", "hh", "hxx", "m", "mm", "cpp", "cc", "cxx", "c", "ino"]
                 .contains(&ext.as_str())
             {
                 good = false;
