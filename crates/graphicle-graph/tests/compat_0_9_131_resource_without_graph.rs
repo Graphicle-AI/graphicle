@@ -16,7 +16,9 @@ fn read(graph: &Path, uri: &str) -> String {
         "uri": uri,
     }))
     .unwrap();
-    v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())
+    v.as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| v.to_string())
 }
 
 #[test]

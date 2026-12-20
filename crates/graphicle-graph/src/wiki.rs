@@ -34,7 +34,11 @@ fn display(v: &Value) -> String {
 /// file name and the link then read "unnamed"), anything else its text
 /// (Graphify 0.9.131, #6149).
 fn label_text(v: &Value) -> String {
-    if v.is_null() { String::new() } else { display(v) }
+    if v.is_null() {
+        String::new()
+    } else {
+        display(v)
+    }
 }
 fn truthy(v: &Value) -> bool {
     match v {

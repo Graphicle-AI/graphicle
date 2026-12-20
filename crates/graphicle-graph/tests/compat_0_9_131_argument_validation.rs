@@ -132,9 +132,19 @@ fn context() -> graphicle::serve::GraphContext {
 #[test]
 fn mcp_tools_reject_malformed_arguments() {
     let ctx = context();
-    let call = |name: &str, args: Value| graphicle::serve::call_graph_tool(&ctx, name, &args, None).unwrap();
-    for args in [json!({}), json!({"question": null}), json!({"question": 123}), json!({"question": ["a"]})] {
-        assert!(call("query_graph", args.clone()).contains("error: question must be a string"), "{args}");
+    let call = |name: &str, args: Value| {
+        graphicle::serve::call_graph_tool(&ctx, name, &args, None).unwrap()
+    };
+    for args in [
+        json!({}),
+        json!({"question": null}),
+        json!({"question": 123}),
+        json!({"question": ["a"]}),
+    ] {
+        assert!(
+            call("query_graph", args.clone()).contains("error: question must be a string"),
+            "{args}"
+        );
     }
     for args in [
         json!({}),
@@ -144,7 +154,8 @@ fn mcp_tools_reject_malformed_arguments() {
         json!({"pr_number": true}),
     ] {
         assert!(
-            call("get_pr_impact", args.clone()).contains("error: pr_number must be a positive integer"),
+            call("get_pr_impact", args.clone())
+                .contains("error: pr_number must be a positive integer"),
             "{args}"
         );
     }

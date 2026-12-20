@@ -1339,7 +1339,9 @@ pub fn cpp_out_of_line_methods<P: PerFile>(
     context_nodes: &[Value],
     context_edges: &[Value],
 ) {
-    const SUFFIXES: [&str; 9] = [".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx", ".cu", ".ino"];
+    const SUFFIXES: [&str; 9] = [
+        ".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx", ".cu", ".ino",
+    ];
     let qualified_definition = |n: &Value| {
         let label = s(n, "label");
         label.ends_with("()")
@@ -3442,7 +3444,10 @@ pub fn python_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
 }
 /// Where a repeated call's site goes: `Ok(i)` an edge given, `Err(j)` the
 /// `j`-th edge added; and the site's evidence.
-type RepeatSites = Vec<(std::result::Result<usize, usize>, serde_json::Map<String, Value>)>;
+type RepeatSites = Vec<(
+    std::result::Result<usize, usize>,
+    serde_json::Map<String, Value>,
+)>;
 /// The evidence of one more call site of `raw` (`_fold_repeat_call_site`).
 fn repeat_site<R: Rec>(raw: &R, inferred: bool) -> serde_json::Map<String, Value> {
     let mut ev = serde_json::Map::new();
@@ -3450,14 +3455,21 @@ fn repeat_site<R: Rec>(raw: &R, inferred: bool) -> serde_json::Map<String, Value
         "confidence".into(),
         json!(if inferred { "INFERRED" } else { "EXTRACTED" }),
     );
-    ev.insert("confidence_score".into(), json!(if inferred { 0.85 } else { 1.0 }));
+    ev.insert(
+        "confidence_score".into(),
+        json!(if inferred { 0.85 } else { 1.0 }),
+    );
     ev.insert(
         "source_file".into(),
-        raw.rec_get("source_file").cloned().unwrap_or_else(|| json!("")),
+        raw.rec_get("source_file")
+            .cloned()
+            .unwrap_or_else(|| json!("")),
     );
     ev.insert(
         "source_location".into(),
-        raw.rec_get("source_location").cloned().unwrap_or(Value::Null),
+        raw.rec_get("source_location")
+            .cloned()
+            .unwrap_or(Value::Null),
     );
     ev
 }
@@ -3837,7 +3849,11 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
         let relation = rs(e, "relation");
         if matches!(relation, "calls" | "indirect_call") {
             call_edges
-                .entry((rs(e, "source"), rs(e, "target"), relation == "indirect_call"))
+                .entry((
+                    rs(e, "source"),
+                    rs(e, "target"),
+                    relation == "indirect_call",
+                ))
                 .or_insert(Ok(i));
         }
     }
@@ -4151,37 +4167,37 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                     (children.contains_key(*t) || reexports.contains_key(*t))
                         && !files.contains_key(*t)
                         && {
-                        let n = by_id.get(*t);
-                        let stem = n
-                            .map(|n| {
-                                Path::new(s(n, "source_file"))
-                                    .file_stem()
+                            let n = by_id.get(*t);
+                            let stem = n
+                                .map(|n| {
+                                    Path::new(s(n, "source_file"))
+                                        .file_stem()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .into_owned()
+                                })
+                                .unwrap_or_default();
+                            // A package is never bound under the name `__init__`;
+                            // `import pkg` binds it under its directory's name
+                            // (Graphify 0.9.129, #5894).
+                            let package = stem == "__init__";
+                            let label = if stem.is_empty() {
+                                n.map(|n| s(n, "label")).unwrap_or("").to_string()
+                            } else {
+                                stem
+                            };
+                            let package_key = || {
+                                n.and_then(|n| Path::new(s(n, "source_file")).parent())
+                                    .and_then(Path::file_name)
+                                    .map(|d| pkey(&d.to_string_lossy()))
                                     .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .into_owned()
-                            })
-                            .unwrap_or_default();
-                        // A package is never bound under the name `__init__`;
-                        // `import pkg` binds it under its directory's name
-                        // (Graphify 0.9.129, #5894).
-                        let package = stem == "__init__";
-                        let label = if stem.is_empty() {
-                            n.map(|n| s(n, "label")).unwrap_or("").to_string()
-                        } else {
-                            stem
-                        };
-                        let package_key = || {
-                            n.and_then(|n| Path::new(s(n, "source_file")).parent())
-                                .and_then(Path::file_name)
-                                .map(|d| pkey(&d.to_string_lossy()))
-                                .unwrap_or_default()
-                        };
-                        (!package && pkey(&label) == rkey)
-                            || aliases.get(&(file, **t)) == Some(&rkey)
-                            || (package
-                                && plain_imports.get(file).is_some_and(|p| p.contains(*t))
-                                && package_key() == rkey)
-                    }
+                            };
+                            (!package && pkey(&label) == rkey)
+                                || aliases.get(&(file, **t)) == Some(&rkey)
+                                || (package
+                                    && plain_imports.get(file).is_some_and(|p| p.contains(*t))
+                                    && package_key() == rkey)
+                        }
                 })
                 .collect::<Vec<_>>();
             if mods.len() != 1 {
@@ -4208,7 +4224,13 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
             let reexported: Vec<&'a str> = reexports
                 .get(mods[0])
                 .and_then(|names| names.get(callee))
-                .map(|targets| targets.iter().copied().filter(|t| by_id.contains_key(t)).collect())
+                .map(|targets| {
+                    targets
+                        .iter()
+                        .copied()
+                        .filter(|t| by_id.contains_key(t))
+                        .collect()
+                })
                 .unwrap_or_default();
             let found = if reexports
                 .get(mods[0])
@@ -4472,7 +4494,11 @@ pub fn jvm_references<P: PerFile>(
         let Some([candidate]) = by_fqn.get(&fqn).map(Vec::as_slice) else {
             continue;
         };
-        if supertype.is_some() && by_id.get(candidate).is_some_and(|n| n["_kotlin_class"] == true) {
+        if supertype.is_some()
+            && by_id
+                .get(candidate)
+                .is_some_and(|n| n["_kotlin_class"] == true)
+        {
             e["relation"] = json!("inherits");
         }
         if *candidate == target {
@@ -4959,7 +4985,10 @@ pub fn go_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mu
     for e in edges.iter().filter(|e| rs(*e, "relation") == "embeds") {
         let (src, tgt) = (rs(e, "source"), rs(e, "target"));
         if !src.is_empty() && !tgt.is_empty() {
-            embeds.entry(src.to_string()).or_default().push(tgt.to_string());
+            embeds
+                .entry(src.to_string())
+                .or_default()
+                .push(tgt.to_string());
         }
     }
     // `promoted_methods`: Go's selector rule. `x.f` is the `f` at the
@@ -4990,7 +5019,11 @@ pub fn go_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mu
             level = next;
             let mut found = vec![];
             for (nid, paths) in &level {
-                for m in methods.get(&(nid.clone(), name.to_string())).into_iter().flatten() {
+                for m in methods
+                    .get(&(nid.clone(), name.to_string()))
+                    .into_iter()
+                    .flatten()
+                {
                     for _ in 0..*paths {
                         found.push(m.clone());
                     }

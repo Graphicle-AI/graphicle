@@ -316,7 +316,11 @@ fn qualified_factory_needs_an_unambiguous_return_type() {
             "",
             None,
         ),
-        ("fun active(): Router = Router()", "Registry: Other", Some("Other")),
+        (
+            "fun active(): Router = Router()",
+            "Registry: Other",
+            Some("Other"),
+        ),
     ] {
         let result = extract_files(&[
             ("Provider.kt", PROVIDER.to_string()),
@@ -342,7 +346,11 @@ class Other {{
             Some(owner) => pairs(&[("Router.value()", &format!("{owner}.active()"))]),
             None => Pairs::new(),
         };
-        assert_eq!(method_calls(&result), expected, "{declarations} / {parameter}");
+        assert_eq!(
+            method_calls(&result),
+            expected,
+            "{declarations} / {parameter}"
+        );
     }
 }
 

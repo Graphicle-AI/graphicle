@@ -370,9 +370,7 @@ impl<'a, 't> Engine<'a, 't> {
             // A top-level `typealias Name = Type` lets a return type name
             // its target. A qualified `other.Router` never binds a local
             // `Router` by its last segment (Graphify 0.9.131, #6106).
-            if n.kind_name() == "type_alias"
-                && n.parent().is_some_and(|p| p.parent().is_none())
-            {
+            if n.kind_name() == "type_alias" && n.parent().is_some_and(|p| p.parent().is_none()) {
                 let mut target = named(n)
                     .into_iter()
                     .find(|c| matches!(c.kind_name(), "user_type" | "nullable_type"));
@@ -395,7 +393,9 @@ impl<'a, 't> Engine<'a, 't> {
                 // The written name stays until the JVM index can tell
                 // whether this bare supertype is a class or an interface.
                 if kotlin_class
-                    && ty.parent().is_some_and(|p| p.kind_name() == "delegation_specifier")
+                    && ty
+                        .parent()
+                        .is_some_and(|p| p.kind_name() == "delegation_specifier")
                 {
                     let written = children(ty)
                         .into_iter()

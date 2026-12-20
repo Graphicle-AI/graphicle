@@ -86,7 +86,10 @@ fn java_lang_annotations_leave_no_stub() {
         .filter(|n| n["source_file"].as_str().is_none_or(str::is_empty))
         .filter_map(|n| n["label"].as_str())
         .collect();
-    assert!(NOISE.iter().all(|n| !stub_labels.contains(n)), "{stub_labels:?}");
+    assert!(
+        NOISE.iter().all(|n| !stub_labels.contains(n)),
+        "{stub_labels:?}"
+    );
     let targets = attribute_targets(&r);
     assert!(
         targets
@@ -95,8 +98,16 @@ fn java_lang_annotations_leave_no_stub() {
             .all(|(label, _)| !NOISE.contains(&label.as_str())),
         "{targets:?}"
     );
-    assert!(targets["all"].contains(&pair("Audited", "src/demo/Impl.java")), "{targets:?}");
-    assert!(targets["check"].iter().any(|(label, _)| label.contains("Test")), "{targets:?}");
+    assert!(
+        targets["all"].contains(&pair("Audited", "src/demo/Impl.java")),
+        "{targets:?}"
+    );
+    assert!(
+        targets["check"]
+            .iter()
+            .any(|(label, _)| label.contains("Test")),
+        "{targets:?}"
+    );
 }
 
 /// A same-package declaration, an explicit import and a declaration in the
@@ -104,17 +115,32 @@ fn java_lang_annotations_leave_no_stub() {
 #[test]
 fn project_annotations_named_like_java_lang_keep_their_edge() {
     let r = run(&[
-        ("src/other/Deprecated.java", "package other;\npublic @interface Deprecated {}\n"),
-        ("src/demo/Override.java", "package demo;\npublic @interface Override {}\n"),
+        (
+            "src/other/Deprecated.java",
+            "package other;\npublic @interface Deprecated {}\n",
+        ),
+        (
+            "src/demo/Override.java",
+            "package demo;\npublic @interface Override {}\n",
+        ),
         (
             "src/demo/Use.java",
             "package demo;\nimport other.Deprecated;\n@interface SuppressWarnings {}\nclass Use {\n    @Override void a() {}\n    @Deprecated void b() {}\n    @SuppressWarnings void c() {}\n    @FunctionalInterface void d() {}\n}\n",
         ),
     ]);
     let targets = attribute_targets(&r);
-    assert_eq!(targets["a"], BTreeSet::from([pair("Override", "src/demo/Override.java")]));
-    assert_eq!(targets["b"], BTreeSet::from([pair("Deprecated", "src/other/Deprecated.java")]));
-    assert_eq!(targets["c"], BTreeSet::from([pair("SuppressWarnings", "src/demo/Use.java")]));
+    assert_eq!(
+        targets["a"],
+        BTreeSet::from([pair("Override", "src/demo/Override.java")])
+    );
+    assert_eq!(
+        targets["b"],
+        BTreeSet::from([pair("Deprecated", "src/other/Deprecated.java")])
+    );
+    assert_eq!(
+        targets["c"],
+        BTreeSet::from([pair("SuppressWarnings", "src/demo/Use.java")])
+    );
     // No project `FunctionalInterface`: that one is java.lang's, so no edge.
     assert!(!targets.contains_key("d"), "{targets:?}");
 }

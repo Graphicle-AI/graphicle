@@ -112,9 +112,7 @@ fn local_messages_use_receiver_and_exact_selector() {
         .collect();
     let calls: BTreeSet<(String, String, String)> = edges(&result)
         .into_iter()
-        .filter(|e| {
-            e["relation"] == "calls" && labels[e["source"].as_str().unwrap()] == "-show"
-        })
+        .filter(|e| e["relation"] == "calls" && labels[e["source"].as_str().unwrap()] == "-show")
         .map(|e| {
             let target = e["target"].as_str().unwrap();
             (
@@ -153,7 +151,10 @@ fn local_selector_mismatch_cannot_fall_back_to_the_flat_name() {
 ",
     )]);
     let found: BTreeSet<String> = labels(&result).into_values().collect();
-    assert!(found.contains("-run") && found.contains("-show"), "{found:?}");
+    assert!(
+        found.contains("-run") && found.contains("-show"),
+        "{found:?}"
+    );
     assert!(!edges(&result).iter().any(|e| e["relation"] == "calls"));
 }
 

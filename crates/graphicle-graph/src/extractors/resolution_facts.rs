@@ -2644,7 +2644,10 @@ impl PythonSyntax {
 /// `_python_module_bindings` (Graphify 0.9.130, #6030): the start byte of
 /// each module-level `def`, `class` or assignment, by the name it binds,
 /// those in `if`/`try` blocks included. A bare annotation binds nothing.
-fn python_module_bindings(root: tree_sitter::Node<'_>, source: &[u8]) -> BTreeMap<String, Vec<usize>> {
+fn python_module_bindings(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+) -> BTreeMap<String, Vec<usize>> {
     let mut found: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -2713,7 +2716,10 @@ fn python_import_stays_bound(
 }
 /// The `(line, local name)` of each `from` import of a package
 /// `__init__.py` that stays bound ([`python_import_stays_bound`]).
-fn python_reexports(root: tree_sitter::Node<'_>, source: &[u8]) -> std::collections::BTreeSet<(i64, String)> {
+fn python_reexports(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+) -> std::collections::BTreeSet<(i64, String)> {
     let bindings = python_module_bindings(root, source);
     let mut out = std::collections::BTreeSet::new();
     let mut stack = vec![root];

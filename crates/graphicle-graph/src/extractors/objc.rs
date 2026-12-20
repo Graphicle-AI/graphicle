@@ -9,11 +9,11 @@ use super::{
 };
 use crate::{Result, fsutil, io_compat, path_syntax};
 use serde_json::{Map, Value, json};
+use std::sync::LazyLock;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
 };
-use std::sync::LazyLock;
 use tree_sitter::Node;
 /// An `API_AVAILABLE` platform version, `ios(13.0)`.
 const ENUM_PLATFORM_VERSION: &str = r"[a-zA-Z_]\w*\s*\(\s*\d+(?:\.\d+)*\s*\)";
@@ -61,7 +61,11 @@ pub fn enum_text(data: &[u8]) -> Vec<u8> {
     while i < data.len() {
         if data[i] == b'\r' {
             text.push(b'\n');
-            i += if data.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+            i += if data.get(i + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
         } else {
             text.push(data[i]);
             i += 1;
@@ -323,7 +327,9 @@ fn macro_enum_members(
                     || prev.is_none_or(|p| {
                         p.kind() != "enumerator" || p.child_by_field_name("value").is_some()
                     })
-                    || !fragment[attr.end_byte()..].trim_ascii_start().starts_with(b"=")
+                    || !fragment[attr.end_byte()..]
+                        .trim_ascii_start()
+                        .starts_with(b"=")
                 {
                     continue;
                 }
@@ -1023,8 +1029,9 @@ impl<'tree> Extractor<'_, 'tree> {
                 let local_type = locals.get(&recv_name).cloned();
                 if !recv_name.is_empty()
                     && local_type.is_none()
-                    && method
-                        .is_some_and(|n| n.kind() == "identifier" && read(n, self.source) == "alloc")
+                    && method.is_some_and(|n| {
+                        n.kind() == "identifier" && read(n, self.source) == "alloc"
+                    })
                 {
                     let target = self.named(&recv_name);
                     if target != caller {
@@ -1251,13 +1258,23 @@ pub fn extract_objc(path: &Path) -> Result<Value> {
         .nodes
         .iter()
         .filter(|n| n["_callable_class"] == true)
-        .filter_map(|n| Some((n["label"].as_str()?.to_string(), n["id"].as_str()?.to_string())))
+        .filter_map(|n| {
+            Some((
+                n["label"].as_str()?.to_string(),
+                n["id"].as_str()?.to_string(),
+            ))
+        })
         .collect();
     let bases: HashMap<String, String> = ex
         .edges
         .iter()
         .filter(|e| e["relation"] == "inherits")
-        .filter_map(|e| Some((e["source"].as_str()?.to_string(), e["target"].as_str()?.to_string())))
+        .filter_map(|e| {
+            Some((
+                e["source"].as_str()?.to_string(),
+                e["target"].as_str()?.to_string(),
+            ))
+        })
         .collect();
     // The cross-file index lacks arity and method kind: a local declaration
     // rejected on those grounds is not retried there.

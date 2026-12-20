@@ -1345,8 +1345,7 @@ fn clone_repo(
     output: Option<PathBuf>,
     out: &mut Output,
 ) -> Result<PathBuf> {
-    let (git_url, owner, repo) =
-        github_clone_target(url).ok_or("not a recognised GitHub URL")?;
+    let (git_url, owner, repo) = github_clone_target(url).ok_or("not a recognised GitHub URL")?;
     if branch.is_some_and(|s| s.starts_with('-')) {
         return Err("invalid branch name".into());
     }
@@ -1366,12 +1365,10 @@ fn clone_repo(
             // The destination stays below the cache folder (Graphify
             // 0.9.131, #6047).
             if !dest.starts_with(&repos_root)
-                || dest
-                    .strip_prefix(&repos_root)
-                    .is_ok_and(|rel| {
-                        rel.components()
-                            .any(|c| !matches!(c, std::path::Component::Normal(_)))
-                    })
+                || dest.strip_prefix(&repos_root).is_ok_and(|rel| {
+                    rel.components()
+                        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                })
             {
                 return Err(format!("invalid clone destination: {}", dest.display()).into());
             }
@@ -1455,15 +1452,50 @@ mod clone_url_tests {
     #[test]
     fn clone_accepts_valid_github_urls() {
         for (url, git_url, owner, repo) in [
-            ("https://github.com/Graphify-Labs/graphify", "https://github.com/Graphify-Labs/graphify.git", "Graphify-Labs", "graphify"),
-            ("https://www.github.com/Graphify-Labs/graphify", "https://www.github.com/Graphify-Labs/graphify.git", "Graphify-Labs", "graphify"),
-            ("http://github.com/Graphify-Labs/graphify", "http://github.com/Graphify-Labs/graphify.git", "Graphify-Labs", "graphify"),
-            ("https://github.com/vercel/next.js.git", "https://github.com/vercel/next.js.git", "vercel", "next.js"),
-            ("git@github.com:Graphify-Labs/graphify.git", "git@github.com:Graphify-Labs/graphify.git", "Graphify-Labs", "graphify"),
-            ("ssh://git@github.com/a/b", "ssh://git@github.com/a/b.git", "a", "b"),
+            (
+                "https://github.com/Graphify-Labs/graphify",
+                "https://github.com/Graphify-Labs/graphify.git",
+                "Graphify-Labs",
+                "graphify",
+            ),
+            (
+                "https://www.github.com/Graphify-Labs/graphify",
+                "https://www.github.com/Graphify-Labs/graphify.git",
+                "Graphify-Labs",
+                "graphify",
+            ),
+            (
+                "http://github.com/Graphify-Labs/graphify",
+                "http://github.com/Graphify-Labs/graphify.git",
+                "Graphify-Labs",
+                "graphify",
+            ),
+            (
+                "https://github.com/vercel/next.js.git",
+                "https://github.com/vercel/next.js.git",
+                "vercel",
+                "next.js",
+            ),
+            (
+                "git@github.com:Graphify-Labs/graphify.git",
+                "git@github.com:Graphify-Labs/graphify.git",
+                "Graphify-Labs",
+                "graphify",
+            ),
+            (
+                "ssh://git@github.com/a/b",
+                "ssh://git@github.com/a/b.git",
+                "a",
+                "b",
+            ),
             ("ssh://github.com/a/b", "ssh://github.com/a/b.git", "a", "b"),
             ("github.com:a/b", "github.com:a/b.git", "a", "b"),
-            ("https://TOKEN@github.com/a/b", "https://TOKEN@github.com/a/b.git", "a", "b"),
+            (
+                "https://TOKEN@github.com/a/b",
+                "https://TOKEN@github.com/a/b.git",
+                "a",
+                "b",
+            ),
         ] {
             assert_eq!(
                 github_clone_target(url),

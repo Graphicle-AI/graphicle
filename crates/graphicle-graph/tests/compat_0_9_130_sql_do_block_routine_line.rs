@@ -20,7 +20,12 @@ fn sql_routine_after_a_do_block_keeps_its_own_line() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|n| (n["label"].as_str().unwrap_or(""), n["source_location"].as_str().unwrap_or("")))
+        .map(|n| {
+            (
+                n["label"].as_str().unwrap_or(""),
+                n["source_location"].as_str().unwrap_or(""),
+            )
+        })
         .collect();
     // api.t is on line 4, in the DO block's first embedded statement.
     assert_eq!(by_label.get("api.t"), Some(&"L4"), "{by_label:?}");

@@ -22,9 +22,16 @@ fn save_non_semantic_kind_creates_missing_target_dir() {
         ..CacheOptions::default()
     };
     ExtractionCache::default()
-        .save(&src, &json!({"nodes": [{"id": "n1"}], "edges": []}), &options)
+        .save(
+            &src,
+            &json!({"nodes": [{"id": "n1"}], "edges": []}),
+            &options,
+        )
         .unwrap();
-    let loaded = ExtractionCache::default().load(&src, &options).unwrap().unwrap();
+    let loaded = ExtractionCache::default()
+        .load(&src, &options)
+        .unwrap()
+        .unwrap();
     assert_eq!(loaded["nodes"][0]["id"], "n1");
 }
 
@@ -44,8 +51,13 @@ fn save_large_payload_round_trip_integrity() {
         kind: "ast".into(),
         ..CacheOptions::default()
     };
-    ExtractionCache::default().save(&src, &payload, &options).unwrap();
-    let loaded = ExtractionCache::default().load(&src, &options).unwrap().unwrap();
+    ExtractionCache::default()
+        .save(&src, &payload, &options)
+        .unwrap();
+    let loaded = ExtractionCache::default()
+        .load(&src, &options)
+        .unwrap()
+        .unwrap();
     assert_eq!(loaded["nodes"], payload["nodes"]);
     assert_eq!(loaded["edges"], payload["edges"]);
 }

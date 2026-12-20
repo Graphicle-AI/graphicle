@@ -27,7 +27,12 @@ fn calls(name: &str, code: &str) -> BTreeSet<(String, String)> {
         .as_array()
         .unwrap()
         .iter()
-        .map(|n| (n["id"].as_str().unwrap_or(""), n["label"].as_str().unwrap_or("")))
+        .map(|n| {
+            (
+                n["id"].as_str().unwrap_or(""),
+                n["label"].as_str().unwrap_or(""),
+            )
+        })
         .collect();
     r["edges"]
         .as_array()
@@ -78,7 +83,10 @@ fn atomic_block_style_macro() {
             name,
             "\nvoid work(void) {}\nvoid after(void) {}\nvoid a(void) { ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { work(); } after(); }\n",
         );
-        assert!(has(&c, "a()", "work()") && has(&c, "a()", "after()"), "{name}: {c:?}");
+        assert!(
+            has(&c, "a()", "work()") && has(&c, "a()", "after()"),
+            "{name}: {c:?}"
+        );
     }
 }
 
@@ -88,7 +96,10 @@ fn cpp_foreach_with_declaration_argument() {
         "m.cpp",
         "\nvoid work() {}\nvoid after() {}\nvoid c() { BOOST_FOREACH(int x, v) { work(); } after(); }\n",
     );
-    assert!(has(&c, "c()", "work()") && has(&c, "c()", "after()"), "{c:?}");
+    assert!(
+        has(&c, "c()", "work()") && has(&c, "c()", "after()"),
+        "{c:?}"
+    );
 }
 
 #[test]

@@ -285,7 +285,10 @@ pub fn check_hub_percentile(percent: f64) -> Result<()> {
     } else {
         crate::python_compat::repr(&json!(percent))
     };
-    Err(format!("ValueError: exclude_hubs_percentile must be between 0 and 100, got {shown}").into())
+    Err(
+        format!("ValueError: exclude_hubs_percentile must be between 0 and 100, got {shown}")
+            .into(),
+    )
 }
 pub fn god_nodes(
     graph: &Graph,

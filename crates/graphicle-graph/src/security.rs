@@ -980,12 +980,18 @@ mod tests {
             "https://alice@example.com/path",
         ] {
             let error = validate_url_with(url, &public).unwrap_err().to_string();
-            assert!(!error.contains("alice") && !error.contains("super_secret_pw"), "{error}");
+            assert!(
+                !error.contains("alice") && !error.contains("super_secret_pw"),
+                "{error}"
+            );
             assert!(error.to_lowercase().contains("credentials"), "{error}");
         }
         for url in ["ftp://user:topsecret@host/x", "gopher://alice:pw123@host/x"] {
             let error = validate_url_with(url, &public).unwrap_err().to_string();
-            assert!(!error.contains("topsecret") && !error.contains("pw123"), "{error}");
+            assert!(
+                !error.contains("topsecret") && !error.contains("pw123"),
+                "{error}"
+            );
         }
     }
     /// A resolver that must not be asked, and one that records the host.
@@ -1006,9 +1012,18 @@ mod tests {
     /// before any lookup, and a trailing dot is dropped before resolving.
     #[test]
     fn trailing_dot_hosts_are_normalised() {
-        for url in ["http://metadata.google.internal./", "http://metadata.google.com./"] {
-            let error = validate_url_with(url, &NoDns).unwrap_err().to_string().to_lowercase();
-            assert!(error.contains("blocked") || error.contains("metadata"), "{error}");
+        for url in [
+            "http://metadata.google.internal./",
+            "http://metadata.google.com./",
+        ] {
+            let error = validate_url_with(url, &NoDns)
+                .unwrap_err()
+                .to_string()
+                .to_lowercase();
+            assert!(
+                error.contains("blocked") || error.contains("metadata"),
+                "{error}"
+            );
         }
         let dns = RecordingDns(Default::default());
         assert_eq!(

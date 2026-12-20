@@ -388,8 +388,10 @@ pub fn merge_decl_def_classes(nodes: &mut Vec<Value>, edges: &mut Vec<Value>) {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_lowercase();
-            if !["h", "hpp", "hh", "hxx", "m", "mm", "cpp", "cc", "cxx", "c", "ino"]
-                .contains(&ext.as_str())
+            if ![
+                "h", "hpp", "hh", "hxx", "m", "mm", "cpp", "cc", "cxx", "c", "ino",
+            ]
+            .contains(&ext.as_str())
             {
                 good = false;
                 break;
@@ -1415,7 +1417,10 @@ pub fn resolve_java_type_references<P: crate::extract::per_file::PerFile>(
             let mut chain: Vec<String> = vec![];
             let mut seen: FxHashSet<String> = FxHashSet::default();
             while let Some(current) = start.take() {
-                if current.is_empty() || !by_id.contains_key(current.as_str()) || !seen.insert(current.clone()) {
+                if current.is_empty()
+                    || !by_id.contains_key(current.as_str())
+                    || !seen.insert(current.clone())
+                {
                     break;
                 }
                 if method_local.contains(current.as_str()) {
@@ -1558,12 +1563,13 @@ pub const JAVA_ANNOTATION_NOISE: [&str; 5] = [
 pub fn drop_java_lang_annotation_stubs(nodes: &mut Vec<Value>, edges: &mut Vec<Value>) {
     let noise = |label: &str| {
         let bare = label.strip_prefix("java.lang.").unwrap_or(label);
-        JAVA_ANNOTATION_NOISE.contains(&bare)
-            && (label == bare || !bare.contains('.'))
+        JAVA_ANNOTATION_NOISE.contains(&bare) && (label == bare || !bare.contains('.'))
     };
     let stubs: FxHashSet<String> = nodes
         .iter()
-        .filter(|n| !crate::build::truthy(&n["source_file"]) && n["label"].as_str().is_some_and(noise))
+        .filter(|n| {
+            !crate::build::truthy(&n["source_file"]) && n["label"].as_str().is_some_and(noise)
+        })
         .filter_map(|n| n["id"].as_str().map(str::to_string))
         .collect();
     if stubs.is_empty() {
@@ -1582,7 +1588,11 @@ pub fn drop_java_lang_annotation_stubs(nodes: &mut Vec<Value>, edges: &mut Vec<V
         .collect();
     let keep: Vec<bool> = nodes
         .iter()
-        .map(|n| n["id"].as_str().is_none_or(|id| !stubs.contains(id) || used.contains(id)))
+        .map(|n| {
+            n["id"]
+                .as_str()
+                .is_none_or(|id| !stubs.contains(id) || used.contains(id))
+        })
         .collect();
     drop(used);
     let mut keep = keep.into_iter();

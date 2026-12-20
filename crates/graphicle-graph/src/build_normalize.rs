@@ -814,7 +814,7 @@ pub fn dedupe_nodes(nodes: &[Value]) -> Result<Vec<Value>> {
 /// duplicate carries one too ([`execution_wins`], 0.9.80), and the others'
 /// provenance is folded into `also_seen` (Graphify 0.9.130, #5969).
 pub fn dedupe_edges(edges: &[Value]) -> Result<Vec<Value>> {
-    let mut seen = BTreeMap::new();
+    let mut seen: BTreeMap<_, usize> = BTreeMap::new();
     let mut out: Vec<Value> = Vec::new();
     for e in edges {
         let key = ["source", "target", "relation"]

@@ -100,10 +100,22 @@ class External : Missing {
     let at = |a: &str, b: &str| found[&(a.to_string(), b.to_string())].clone();
     assert_eq!(at("Primary", "Base"), ("inherits".into(), "L2".into()));
     assert_eq!(at("Secondary", "Base"), ("inherits".into(), "L3".into()));
-    assert_eq!(at("Secondary", "Contract"), ("implements".into(), "L3".into()));
-    assert_eq!(at("Secondary", "Marker"), ("implements".into(), "L3".into()));
-    assert_eq!(at("OnlyContract", "Contract"), ("implements".into(), "L6".into()));
-    assert_eq!(at("External", "Missing"), ("implements".into(), "L7".into()));
+    assert_eq!(
+        at("Secondary", "Contract"),
+        ("implements".into(), "L3".into())
+    );
+    assert_eq!(
+        at("Secondary", "Marker"),
+        ("implements".into(), "L3".into())
+    );
+    assert_eq!(
+        at("OnlyContract", "Contract"),
+        ("implements".into(), "L6".into())
+    );
+    assert_eq!(
+        at("External", "Missing"),
+        ("implements".into(), "L7".into())
+    );
     assert!(
         edges(&result)
             .iter()
@@ -122,7 +134,10 @@ fn imported_and_aliased_superclasses_beat_unrelated_names() {
                 "Unrelated.kt",
                 "package unrelated\ninterface Base\nopen class Contract\n",
             ),
-            ("Bases.kt", "package api\nopen class Base\nopen class Other\n"),
+            (
+                "Bases.kt",
+                "package api\nopen class Base\nopen class Other\n",
+            ),
             (
                 "Clients.kt",
                 "package app

@@ -543,7 +543,9 @@ pub fn register_resolvers() {
             (
                 "cpp_member_calls",
                 "cpp",
-                vec![".cpp", ".cc", ".cxx", ".hpp", ".cu", ".cuh", ".metal", ".h", ".ino"],
+                vec![
+                    ".cpp", ".cc", ".cxx", ".hpp", ".cu", ".cuh", ".metal", ".h", ".ino",
+                ],
             ),
             ("objc_member_calls", "objc", vec![".m", ".mm", ".h"]),
             ("csharp_member_calls", "csharp", vec![".cs"]),
@@ -3079,8 +3081,10 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
     let mut call_edges: FxHashMap<((u32, u32), bool), std::result::Result<usize, usize>> =
         FxHashMap::default();
     // (edge, evidence) folds, applied once the tables stop borrowing `edges`.
-    let mut repeat_sites: Vec<(std::result::Result<usize, usize>, serde_json::Map<String, Value>)> =
-        vec![];
+    let mut repeat_sites: Vec<(
+        std::result::Result<usize, usize>,
+        serde_json::Map<String, Value>,
+    )> = vec![];
     for (index, e) in edges.iter().enumerate() {
         let (source, target, relation) = (rs(e, "source"), rs(e, "target"), rs(e, "relation"));
         // A Rust `use` binding edge is not evidence that the caller's file
@@ -3113,11 +3117,15 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         ev.insert("confidence_score".into(), json!(score));
         ev.insert(
             "source_file".into(),
-            rc.rec_get("source_file").cloned().unwrap_or_else(|| json!("")),
+            rc.rec_get("source_file")
+                .cloned()
+                .unwrap_or_else(|| json!("")),
         );
         ev.insert(
             "source_location".into(),
-            rc.rec_get("source_location").cloned().unwrap_or(Value::Null),
+            rc.rec_get("source_location")
+                .cloned()
+                .unwrap_or(Value::Null),
         );
         ev
     };

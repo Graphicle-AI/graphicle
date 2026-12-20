@@ -13,7 +13,11 @@ fn enum_constant_method_and_chained_calls_resolve_across_files() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let builder = root.join("Builder.java");
-    fs::write(&builder, "public class Builder { public void build() {} }\n").unwrap();
+    fs::write(
+        &builder,
+        "public class Builder { public void build() {} }\n",
+    )
+    .unwrap();
     let status = root.join("Status.java");
     fs::write(
         &status,
@@ -40,7 +44,12 @@ fn enum_constant_method_and_chained_calls_resolve_across_files() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|n| (n["id"].as_str().unwrap_or(""), n["label"].as_str().unwrap_or("")))
+        .map(|n| {
+            (
+                n["id"].as_str().unwrap_or(""),
+                n["label"].as_str().unwrap_or(""),
+            )
+        })
         .collect();
     let calls: BTreeSet<(&str, &str)> = r["edges"]
         .as_array()

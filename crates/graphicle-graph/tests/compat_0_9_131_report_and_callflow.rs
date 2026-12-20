@@ -33,7 +33,9 @@ fn suggest_questions_bridge_ignores_unclustered_neighbors_and_is_deterministic()
     let questions = graphicle::analyze::suggest_questions(&g, &communities, &labels, 10).unwrap();
     let bridge = questions
         .iter()
-        .find(|q| q["type"] == "bridge_node" && q["question"].as_str().is_some_and(|t| t.contains("`b`")))
+        .find(|q| {
+            q["type"] == "bridge_node" && q["question"].as_str().is_some_and(|t| t.contains("`b`"))
+        })
         .unwrap_or_else(|| panic!("{questions:?}"));
     let text = bridge["question"].as_str().unwrap();
     assert!(!text.contains("Community None"), "{text}");
@@ -61,7 +63,8 @@ fn callflow_html_sets_mermaid_max_text_size() {
         max_sections: 2,
         ..Default::default()
     };
-    let written = graphicle::callflow_html::write_callflow_html(&options, Some("2026-12-18")).unwrap();
+    let written =
+        graphicle::callflow_html::write_callflow_html(&options, Some("2026-12-18")).unwrap();
     let html = fs::read_to_string(written.path).unwrap();
     assert!(html.contains("maxTextSize: 250000"), "client script");
     assert!(

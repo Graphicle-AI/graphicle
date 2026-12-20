@@ -24,7 +24,11 @@ fn write(root: &Path, rel: &str, body: &str) {
 fn calls(init: &str, main: &str, extra: &[(&str, &str)]) -> Vec<(String, String)> {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let mut files: Vec<(&str, &str)> = vec![("pkg/__init__.py", init), ("pkg/core.py", CORE), ("main.py", main)];
+    let mut files: Vec<(&str, &str)> = vec![
+        ("pkg/__init__.py", init),
+        ("pkg/core.py", CORE),
+        ("main.py", main),
+    ];
     files.extend_from_slice(extra);
     let mut paths = vec![];
     for (rel, body) in &files {
@@ -54,7 +58,9 @@ fn calls(init: &str, main: &str, extra: &[(&str, &str)]) -> Vec<(String, String)
         .iter()
         .filter(|e| {
             e["relation"] == "calls"
-                && node.get(e["source"].as_str().unwrap_or("")).is_some_and(|n| n["label"] == "go()")
+                && node
+                    .get(e["source"].as_str().unwrap_or(""))
+                    .is_some_and(|n| n["label"] == "go()")
                 && node.contains_key(e["target"].as_str().unwrap_or(""))
         })
         .map(|e| {
@@ -72,20 +78,31 @@ fn calls(init: &str, main: &str, extra: &[(&str, &str)]) -> Vec<(String, String)
 }
 
 fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
-    let mut v: Vec<(String, String)> = items.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let mut v: Vec<(String, String)> = items
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
     v.sort();
     v
 }
 
 #[test]
 fn a_reexported_class_resolves_to_its_definition() {
-    let got = calls("from .core import Engine\n", "import pkg\n\n\ndef go():\n    return pkg.Engine()\n", &[]);
+    let got = calls(
+        "from .core import Engine\n",
+        "import pkg\n\n\ndef go():\n    return pkg.Engine()\n",
+        &[],
+    );
     assert_eq!(got, pairs(&[("Engine", "core.py")]));
 }
 
 #[test]
 fn a_reexported_function_resolves_to_its_definition() {
-    let got = calls("from pkg.core import helper\n", "import pkg\n\n\ndef go():\n    return pkg.helper()\n", &[]);
+    let got = calls(
+        "from pkg.core import helper\n",
+        "import pkg\n\n\ndef go():\n    return pkg.helper()\n",
+        &[],
+    );
     assert_eq!(got, pairs(&[("helper()", "core.py")]));
 }
 
@@ -106,11 +123,22 @@ fn a_reexport_chain_resolves_to_the_defining_module() {
 fn an_aliased_reexport_resolves_only_through_its_alias() {
     let init = "from .core import helper as assist\n";
     assert_eq!(
-        calls(init, "import pkg\n\n\ndef go():\n    return pkg.assist()\n", &[]),
+        calls(
+            init,
+            "import pkg\n\n\ndef go():\n    return pkg.assist()\n",
+            &[]
+        ),
         pairs(&[("helper()", "core.py")])
     );
     // `helper` is not bound in pkg's namespace: fail closed.
-    assert_eq!(calls(init, "import pkg\n\n\ndef go():\n    return pkg.helper()\n", &[]), vec![]);
+    assert_eq!(
+        calls(
+            init,
+            "import pkg\n\n\ndef go():\n    return pkg.helper()\n",
+            &[]
+        ),
+        vec![]
+    );
 }
 
 #[test]
@@ -121,7 +149,11 @@ fn a_symbol_reexported_under_two_names_resolves_through_both() {
     ] {
         for name in ["helper", "assist"] {
             let main = format!("import pkg\n\n\ndef go():\n    return pkg.{name}()\n");
-            assert_eq!(calls(init, &main, &[]), pairs(&[("helper()", "core.py")]), "{init} {name}");
+            assert_eq!(
+                calls(init, &main, &[]),
+                pairs(&[("helper()", "core.py")]),
+                "{init} {name}"
+            );
         }
     }
 }
@@ -131,11 +163,19 @@ fn an_exact_reexport_beats_a_definition_differing_only_in_case() {
     let init = "from .impl import engine\n\n\nclass Engine:\n    pass\n";
     let impl_file = [("pkg/impl.py", "def engine():\n    return 1\n")];
     assert_eq!(
-        calls(init, "import pkg\n\n\ndef go():\n    return pkg.engine()\n", &impl_file),
+        calls(
+            init,
+            "import pkg\n\n\ndef go():\n    return pkg.engine()\n",
+            &impl_file
+        ),
         pairs(&[("engine()", "impl.py")])
     );
     assert_eq!(
-        calls(init, "import pkg\n\n\ndef go():\n    return pkg.Engine()\n", &impl_file),
+        calls(
+            init,
+            "import pkg\n\n\ndef go():\n    return pkg.Engine()\n",
+            &impl_file
+        ),
         pairs(&[("Engine", "__init__.py")])
     );
 }
@@ -149,9 +189,18 @@ fn a_name_resolves_to_what_the_package_leaves_it_bound_to() {
         (format!("{DEF}\n\n{IMPORT}"), vec!["core.py"]),
         (format!("{IMPORT}\n\n{DEF}"), vec!["__init__.py"]),
         // The `except` definition is the fallback for a failed import.
-        (format!("try:\n    {IMPORT}except ImportError:\n    def helper():\n        return 0\n"), vec!["core.py"]),
-        (format!("{DEF}\n\ntry:\n    {IMPORT}except ImportError:\n    pass\n"), vec!["core.py"]),
-        (format!("try:\n    {IMPORT}except ImportError:\n    helper = None\n"), vec!["core.py"]),
+        (
+            format!("try:\n    {IMPORT}except ImportError:\n    def helper():\n        return 0\n"),
+            vec!["core.py"],
+        ),
+        (
+            format!("{DEF}\n\ntry:\n    {IMPORT}except ImportError:\n    pass\n"),
+            vec!["core.py"],
+        ),
+        (
+            format!("try:\n    {IMPORT}except ImportError:\n    helper = None\n"),
+            vec!["core.py"],
+        ),
         // An assignment rebinds the name too.
         (format!("{IMPORT}\nhelper = print\n"), vec![]),
         (format!("{IMPORT}\nversion, helper = 1, print\n"), vec![]),
@@ -159,9 +208,15 @@ fn a_name_resolves_to_what_the_package_leaves_it_bound_to() {
         (format!("{IMPORT}\nhelper: object\n"), vec!["core.py"]),
         // An import for type checkers never runs.
         (format!("{TYPING}if TYPE_CHECKING:\n    {IMPORT}"), vec![]),
-        (format!("{TYPING}\n{DEF}\n\nif TYPE_CHECKING:\n    {IMPORT}"), vec!["__init__.py"]),
+        (
+            format!("{TYPING}\n{DEF}\n\nif TYPE_CHECKING:\n    {IMPORT}"),
+            vec!["__init__.py"],
+        ),
         // ...while its `else` branch does.
-        (format!("{TYPING}if TYPE_CHECKING:\n    helper = None\nelse:\n    {IMPORT}"), vec!["core.py"]),
+        (
+            format!("{TYPING}if TYPE_CHECKING:\n    helper = None\nelse:\n    {IMPORT}"),
+            vec!["core.py"],
+        ),
         // A class body is its own namespace.
         (format!("class Box:\n    {IMPORT}"), vec![]),
     ];
@@ -200,10 +255,16 @@ fn an_incremental_rebuild_of_the_caller_keeps_the_reexport_call() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().canonicalize().unwrap().join("proj");
         let main = "import pkg\n\n\ndef go():\n    pkg.assist()\n    return pkg.Engine()\n";
-        write(&project, "pkg/__init__.py", "from .core import Engine, helper\nfrom .core import helper as assist\n");
+        write(
+            &project,
+            "pkg/__init__.py",
+            "from .core import Engine, helper\nfrom .core import helper as assist\n",
+        );
         write(&project, "pkg/core.py", CORE);
         write(&project, "main.py", main);
-        let graph = project.join(graphicle::paths::OUT_DIR.as_str()).join("graph.json");
+        let graph = project
+            .join(graphicle::paths::OUT_DIR.as_str())
+            .join("graph.json");
         let calls = || -> Vec<(String, String)> {
             let data: Value = serde_json::from_str(&fs::read_to_string(&graph).unwrap()).unwrap();
             let links = data.get("links").or_else(|| data.get("edges")).unwrap();
@@ -212,21 +273,34 @@ fn an_incremental_rebuild_of_the_caller_keeps_the_reexport_call() {
                 .unwrap()
                 .iter()
                 .filter(|e| e["relation"] == "calls")
-                .map(|e| (e["source"].as_str().unwrap().to_string(), e["target"].as_str().unwrap().to_string()))
+                .map(|e| {
+                    (
+                        e["source"].as_str().unwrap().to_string(),
+                        e["target"].as_str().unwrap().to_string(),
+                    )
+                })
                 .collect();
             v.sort();
             v
         };
-        let argv: Vec<String> = ["extract", project.to_str().unwrap(), "--code-only", "--no-cluster"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let argv: Vec<String> = [
+            "extract",
+            project.to_str().unwrap(),
+            "--code-only",
+            "--no-cluster",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         let before = graphicle::cli::run(&argv);
         assert_eq!(before.exit_code, 0, "{}{}", before.stdout, before.stderr);
         let full = calls();
         assert_eq!(
             full,
-            pairs(&[("main_go", "pkg_core_engine"), ("main_go", "pkg_core_helper")]),
+            pairs(&[
+                ("main_go", "pkg_core_engine"),
+                ("main_go", "pkg_core_helper")
+            ]),
             "{update}"
         );
         fs::write(project.join("main.py"), format!("{main}# edited\n")).unwrap();

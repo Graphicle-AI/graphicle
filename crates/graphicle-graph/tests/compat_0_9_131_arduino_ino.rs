@@ -49,8 +49,16 @@ fn ino_sketch_extracts_setup_and_loop() {
             "int ledPin = 13;\n\nvoid setup() {\n  pinMode(ledPin, OUTPUT);\n}\n\nvoid loop() {\n  digitalWrite(ledPin, HIGH);\n  delay(1000);\n}\n",
         )],
     );
-    let labels: Vec<&str> = r["nodes"].as_array().unwrap().iter().filter_map(|n| n["label"].as_str()).collect();
-    assert!(labels.contains(&"setup()") && labels.contains(&"loop()"), "{labels:?}");
+    let labels: Vec<&str> = r["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["label"].as_str())
+        .collect();
+    assert!(
+        labels.contains(&"setup()") && labels.contains(&"loop()"),
+        "{labels:?}"
+    );
 }
 
 #[test]
@@ -61,15 +69,26 @@ fn ino_sketch_resolves_calls_to_a_sibling_header() {
         &root,
         &[
             ("blink.h", "void blink(int pin);\n"),
-            ("blink.cpp", "#include \"blink.h\"\nvoid blink(int pin) {}\n"),
-            ("sketch.ino", "#include \"blink.h\"\nvoid setup() {\n  blink(13);\n}\nvoid loop() {}\n"),
+            (
+                "blink.cpp",
+                "#include \"blink.h\"\nvoid blink(int pin) {}\n",
+            ),
+            (
+                "sketch.ino",
+                "#include \"blink.h\"\nvoid setup() {\n  blink(13);\n}\nvoid loop() {}\n",
+            ),
         ],
     );
     let blink_def = r["nodes"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|n| n["label"] == "blink()" && n["source_file"].as_str().is_some_and(|f| f.contains("blink.cpp")))
+        .find(|n| {
+            n["label"] == "blink()"
+                && n["source_file"]
+                    .as_str()
+                    .is_some_and(|f| f.contains("blink.cpp"))
+        })
         .expect("blink() in blink.cpp");
     let targets: Vec<&Value> = r["edges"]
         .as_array()

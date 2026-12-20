@@ -73,7 +73,10 @@ fn run(roots: &[&str], extra: &[(&str, &str)]) -> Run {
 impl Run {
     /// The node's source file relative to the scan root, `/`-separated.
     fn file_of(&self, node: &Value) -> String {
-        let raw = node["source_file"].as_str().unwrap_or("").replace('\\', "/");
+        let raw = node["source_file"]
+            .as_str()
+            .unwrap_or("")
+            .replace('\\', "/");
         let root = self.root.to_string_lossy().replace('\\', "/");
         match Path::new(&raw).is_absolute() {
             true => raw

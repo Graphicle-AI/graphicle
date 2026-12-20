@@ -799,7 +799,9 @@ impl NewEdges {
         context: ImportEvidence<'_>,
         name: &str,
     ) {
-        let file = rs.source(&context.path.to_string_lossy(), root).map(|p| p.entry);
+        let file = rs
+            .source(&context.path.to_string_lossy(), root)
+            .map(|p| p.entry);
         let found = self.keys.find(
             Edges {
                 base,

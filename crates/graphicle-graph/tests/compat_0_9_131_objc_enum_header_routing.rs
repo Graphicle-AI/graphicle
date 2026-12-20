@@ -119,14 +119,21 @@ fn c_header_stays_c() {
         "typedef NS_ENUM(int, State) { Open };",
     ] {
         let (_dir, root) = tmp();
-        let header = write(&root, "Api.h", format!("{text}\nint api(void);\n").as_bytes());
+        let header = write(
+            &root,
+            "Api.h",
+            format!("{text}\nint api(void);\n").as_bytes(),
+        );
         assert_eq!(get_extractor(&header).as_deref(), Some("c"), "{text:?}");
     }
 }
 
 #[test]
 fn comment_and_directive_do_not_hide_enum() {
-    for intro in [&b"// The class uses a template\n"[..], &b"#pragma once\r"[..]] {
+    for intro in [
+        &b"// The class uses a template\n"[..],
+        &b"#pragma once\r"[..],
+    ] {
         let (_dir, root) = tmp();
         let mut body = intro.to_vec();
         body.extend_from_slice(b"typedef NS_ENUM(int, State) { Open };\r");
@@ -160,7 +167,11 @@ fn unterminated_block_comment_in_header_sample() {
     let typedef = b"typedef NS_ENUM(int, State) { Open };";
     let header = write(&root, "Api.h", &[comment.as_slice(), typedef].concat());
     assert_eq!(get_extractor(&header).as_deref(), Some("c"));
-    let header = write(&root, "Api.h", &[typedef.as_slice(), comment.as_slice()].concat());
+    let header = write(
+        &root,
+        "Api.h",
+        &[typedef.as_slice(), comment.as_slice()].concat(),
+    );
     assert_eq!(get_extractor(&header).as_deref(), Some("objc"));
 }
 
@@ -209,7 +220,11 @@ fn foundation_enum_annotations_keep_members_and_lines() {
             text = format!("NS_ASSUME_NONNULL_BEGIN\n{text}NS_ASSUME_NONNULL_END\n");
         }
         let header = write(&root, "State.h", text.as_bytes());
-        assert_eq!(get_extractor(&header).as_deref(), Some("objc"), "{suffix:?}");
+        assert_eq!(
+            get_extractor(&header).as_deref(),
+            Some("objc"),
+            "{suffix:?}"
+        );
         let result = run(&root, &[header]);
         let (open, idle) = if wrap { ("L3", "L4") } else { ("L2", "L3") };
         assert_eq!(

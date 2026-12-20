@@ -32,9 +32,19 @@ fn malformed_tsconfig_fails_closed() {
         let root = dir.path().canonicalize().unwrap();
         write(&root.join("tsconfig.json"), &format!("{config}\n"));
         let local = write(&root.join("packs/Local.js"), "export default 1;\n");
-        let main = write(&root.join("packs/main.js"), "import L from './Local.js';\nexport default L;\n");
-        assert!(load_tsconfig_aliases(&root.join("packs")).is_empty(), "{config}");
-        assert_eq!(load_tsconfig_base_url(&root.join("packs")), None, "{config}");
+        let main = write(
+            &root.join("packs/main.js"),
+            "import L from './Local.js';\nexport default L;\n",
+        );
+        assert!(
+            load_tsconfig_aliases(&root.join("packs")).is_empty(),
+            "{config}"
+        );
+        assert_eq!(
+            load_tsconfig_base_url(&root.join("packs")),
+            None,
+            "{config}"
+        );
         let r = extract(
             &[main],
             &ExtractOptions {
@@ -51,7 +61,9 @@ fn malformed_tsconfig_fails_closed() {
             .filter_map(|e| e["target"].as_str())
             .collect();
         assert!(
-            targets.iter().any(|t| *t == local_id || t.ends_with("local_js") || t.contains("local")),
+            targets
+                .iter()
+                .any(|t| *t == local_id || t.ends_with("local_js") || t.contains("local")),
             "{config}: {targets:?}"
         );
     }

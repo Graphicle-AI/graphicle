@@ -855,7 +855,8 @@ impl<'a, 't> Engine<'a, 't> {
                                             .or_else(|| upper(&parts[0]).then(|| parts[0].clone()))
                                     })
                                     .flatten();
-                                c.kotlin_call_receiver = Some((factory.id(), parts, qualifier_type));
+                                c.kotlin_call_receiver =
+                                    Some((factory.id(), parts, qualifier_type));
                             }
                             let parts = named(head);
                             if head.kind_name() == "navigation_expression"
@@ -1457,7 +1458,8 @@ impl<'a, 't> Engine<'a, 't> {
                 }
             } else if (self.is("c") || self.is("cpp"))
                 && kind == "function_definition"
-                && n.parent().is_some_and(|p| p.kind_name() == "compound_statement")
+                && n.parent()
+                    .is_some_and(|p| p.kind_name() == "compound_statement")
                 && let Some(b) = n.child_by_field_name("body")
                 && !self.bodies.iter().any(|(_, body)| body.id() == b.id())
             {
@@ -3791,7 +3793,10 @@ fn kotlin_receiver_call_parts<'t>(
         if parts.len() == 2 && parts[0].kind_name() == "this_expression" {
             factory = Some(parts[1]);
         } else {
-            return Some((call, kotlin_nav_identifier_segments(f, source).unwrap_or_default()));
+            return Some((
+                call,
+                kotlin_nav_identifier_segments(f, source).unwrap_or_default(),
+            ));
         }
     }
     if let Some(f) = factory.filter(|f| KOTLIN_IDENTIFIERS.contains(&f.kind_name())) {
@@ -3803,10 +3808,16 @@ fn kotlin_receiver_call_parts<'t>(
 /// expression body returning the declaring instance. A label can name an
 /// outer instance, and an extension's plain `this` is its receiver.
 fn kotlin_returns_this(body: Node<'_>, owner_name: &str, source: &[u8]) -> bool {
-    let Some(decl) = body.parent().filter(|_| body.kind_name() == "function_body") else {
+    let Some(decl) = body
+        .parent()
+        .filter(|_| body.kind_name() == "function_body")
+    else {
         return false;
     };
-    let parts: Vec<_> = children(body).into_iter().filter(|c| !c.is_extra()).collect();
+    let parts: Vec<_> = children(body)
+        .into_iter()
+        .filter(|c| !c.is_extra())
+        .collect();
     if parts.len() != 2 || parts[0].kind_name() != "=" || parts[1].has_error() {
         return false;
     }

@@ -12,7 +12,9 @@ fn graph() -> Graph {
     let mut nodes = vec![json!({"id": "hub", "label": "hub()", "source_file": "a.py"})];
     let mut links = vec![];
     for i in 0..6 {
-        nodes.push(json!({"id": format!("leaf{i}"), "label": format!("leaf{i}()"), "source_file": "a.py"}));
+        nodes.push(
+            json!({"id": format!("leaf{i}"), "label": format!("leaf{i}()"), "source_file": "a.py"}),
+        );
         links.push(json!({"source": "hub", "target": format!("leaf{i}"), "relation": "calls"}));
     }
     links.push(json!({"source": "leaf0", "target": "leaf1", "relation": "calls"}));
@@ -29,7 +31,9 @@ const BAD: [f64; 5] = [-1.0, 101.0, 150.0, f64::NAN, f64::INFINITY];
 fn god_nodes_out_of_range_percentile_is_an_error() {
     let g = graph();
     for bad in BAD {
-        let error = graphicle::analyze::god_nodes(&g, 10, Some(bad)).unwrap_err().to_string();
+        let error = graphicle::analyze::god_nodes(&g, 10, Some(bad))
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("exclude_hubs_percentile"), "{bad}: {error}");
     }
     assert!(graphicle::analyze::god_nodes(&g, 10, Some(90.0)).is_ok());
@@ -42,7 +46,10 @@ fn cluster_out_of_range_percentile_is_an_error() {
         let error = graphicle::cluster::cluster(&g, 1.0, Some(bad), "auto")
             .unwrap_err()
             .to_string();
-        assert!(error.contains("between 0 and 100") || error.contains("exclude_hubs_percentile"), "{bad}: {error}");
+        assert!(
+            error.contains("between 0 and 100") || error.contains("exclude_hubs_percentile"),
+            "{bad}: {error}"
+        );
     }
     let communities = graphicle::cluster::cluster(&g, 1.0, Some(50.0), "auto").unwrap();
     let placed: usize = communities.iter().map(|(_, members)| members.len()).sum();
@@ -52,9 +59,13 @@ fn cluster_out_of_range_percentile_is_an_error() {
 #[test]
 fn mcp_god_nodes_rejects_an_out_of_range_percentile() {
     let ctx = graphicle::serve::GraphContext::new(graph()).unwrap();
-    let call = |args: Value| graphicle::serve::call_graph_tool(&ctx, "god_nodes", &args, None).unwrap();
+    let call =
+        |args: Value| graphicle::serve::call_graph_tool(&ctx, "god_nodes", &args, None).unwrap();
     for bad in [150, -1] {
         let text = call(json!({"exclude_hubs_percentile": bad}));
-        assert!(text.contains("error: exclude_hubs_percentile must be between 0 and 100"), "{bad}: {text}");
+        assert!(
+            text.contains("error: exclude_hubs_percentile must be between 0 and 100"),
+            "{bad}: {text}"
+        );
     }
 }

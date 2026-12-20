@@ -93,9 +93,7 @@ class Entry {
     let labels = labels(&result);
     let callers: BTreeSet<(String, String)> = edges(&result)
         .iter()
-        .filter(|e| {
-            e["relation"] == "calls" && labels[e["target"].as_str().unwrap()] == ".ready()"
-        })
+        .filter(|e| e["relation"] == "calls" && labels[e["target"].as_str().unwrap()] == ".ready()")
         .map(|e| {
             (
                 labels[e["source"].as_str().unwrap()].clone(),
@@ -152,9 +150,7 @@ fun safe(rule: Rule?) = rule?.ready()
     let labels = labels(&result);
     let lines: BTreeSet<String> = edges(&result)
         .iter()
-        .filter(|e| {
-            e["relation"] == "calls" && labels[e["target"].as_str().unwrap()] == ".ready()"
-        })
+        .filter(|e| e["relation"] == "calls" && labels[e["target"].as_str().unwrap()] == ".ready()")
         .map(|e| e["source_location"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(lines, BTreeSet::from(["L2".to_string(), "L4".to_string()]));

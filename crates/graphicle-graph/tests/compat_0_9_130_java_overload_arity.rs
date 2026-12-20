@@ -40,7 +40,9 @@ fn assert_two_argument_build(r: &Value, caller_label: &str) {
     let nodes = r["nodes"].as_array().unwrap();
     let builds: BTreeMap<String, String> = nodes
         .iter()
-        .filter(|n| n["label"] == ".build()" && n["source_file"].as_str().is_some_and(|f| !f.is_empty()))
+        .filter(|n| {
+            n["label"] == ".build()" && n["source_file"].as_str().is_some_and(|f| !f.is_empty())
+        })
         .map(|n| {
             (
                 n["source_location"].as_str().unwrap().to_string(),
@@ -66,10 +68,16 @@ fn assert_two_argument_build(r: &Value, caller_label: &str) {
             )
         })
         .collect();
-    assert!(!calls.contains(&(caller.clone(), builds["L2"].clone())), "{caller_label}: {calls:?}");
+    assert!(
+        !calls.contains(&(caller.clone(), builds["L2"].clone())),
+        "{caller_label}: {calls:?}"
+    );
     // Which of the two 2-argument overloads runs depends on argument types:
     // the first declared one stands for the name.
-    assert!(calls.contains(&(caller, builds["L3"].clone())), "{caller_label}: {calls:?}");
+    assert!(
+        calls.contains(&(caller, builds["L3"].clone())),
+        "{caller_label}: {calls:?}"
+    );
 }
 
 #[test]
@@ -79,7 +87,10 @@ fn same_file_call_never_binds_an_overload_its_arity_rules_out() {
 
 #[test]
 fn member_call_never_binds_an_overload_its_arity_rules_out() {
-    assert_two_argument_build(&run(&[("Svc.java", BUILDS), ("Caller.java", BUILD_CALLER)]), ".direct()");
+    assert_two_argument_build(
+        &run(&[("Svc.java", BUILDS), ("Caller.java", BUILD_CALLER)]),
+        ".direct()",
+    );
 }
 
 #[test]

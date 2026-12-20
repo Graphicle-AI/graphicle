@@ -26,7 +26,10 @@ fn sites(edge: &Value) -> BTreeSet<(String, u64)> {
     let own = edge["source_file"].as_str().unwrap_or("").to_string();
     let mut out = BTreeSet::from([(own.clone(), line(edge))]);
     for ev in edge["also_seen"].as_array().into_iter().flatten() {
-        let f = ev["source_file"].as_str().filter(|f| !f.is_empty()).unwrap_or(&own);
+        let f = ev["source_file"]
+            .as_str()
+            .filter(|f| !f.is_empty())
+            .unwrap_or(&own);
         out.insert((f.to_string(), line(ev)));
     }
     out
@@ -72,11 +75,23 @@ fn run_extract(paths: &[std::path::PathBuf], root: &Path) -> Value {
 #[test]
 fn repeated_python_calls_keep_all_sites_and_real_missing_callers() {
     let cases = [
-        ("import prices as provider\n", "provider.signal({value})", "calls"),
+        (
+            "import prices as provider\n",
+            "provider.signal({value})",
+            "calls",
+        ),
         ("from prices import signal\n", "signal({value})", "calls"),
         ("", "signal({value})", "calls"),
-        ("import prices as provider\n", "[provider.signal]", "indirect_call"),
-        ("from prices import signal\n", "submit(signal)", "indirect_call"),
+        (
+            "import prices as provider\n",
+            "[provider.signal]",
+            "indirect_call",
+        ),
+        (
+            "from prices import signal\n",
+            "submit(signal)",
+            "indirect_call",
+        ),
         ("", "submit(signal)", "indirect_call"),
     ];
     for (import_line, call, relation) in cases {
@@ -87,12 +102,25 @@ fn repeated_python_calls_keep_all_sites_and_real_missing_callers() {
             fs::write(&helper, "def signal(value):\n    return value\n").unwrap();
             let caller = root.join("caller.py");
             let (mut text, paths, start) = if import_line.is_empty() {
-                ("def signal(value):\n    return value\n\n".to_string(), vec![caller.clone()], 5u64)
+                (
+                    "def signal(value):\n    return value\n\n".to_string(),
+                    vec![caller.clone()],
+                    5u64,
+                )
             } else {
-                (import_line.to_string(), vec![helper.clone(), caller.clone()], 3u64)
+                (
+                    import_line.to_string(),
+                    vec![helper.clone(), caller.clone()],
+                    3u64,
+                )
             };
             let at = |v: u32| call.replace("{value}", &v.to_string());
-            text.push_str(&format!("def run():\n    {}\n    {}\n    return {}\n", at(1), at(2), at(3)));
+            text.push_str(&format!(
+                "def run():\n    {}\n    {}\n    return {}\n",
+                at(1),
+                at(2),
+                at(3)
+            ));
             fs::write(&caller, text).unwrap();
             let case = format!("{import_line:?} {call} clustered={clustered}");
 
@@ -108,20 +136,26 @@ fn repeated_python_calls_keep_all_sites_and_real_missing_callers() {
                     .to_string()
             };
             let (target, source) = (id_of(&extraction, "signal()"), id_of(&extraction, "run()"));
-            extraction["edges"] = json!(dedupe_edges(extraction["edges"].as_array().unwrap()).unwrap());
+            extraction["edges"] =
+                json!(dedupe_edges(extraction["edges"].as_array().unwrap()).unwrap());
             let matching = |x: &Value| -> Vec<Value> {
                 x["edges"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .filter(|e| e["source"] == source.as_str() && e["target"] == target.as_str() && e["relation"] == relation)
+                    .filter(|e| {
+                        e["source"] == source.as_str()
+                            && e["target"] == target.as_str()
+                            && e["relation"] == relation
+                    })
                     .cloned()
                     .collect()
             };
             let calls = matching(&extraction);
             assert_eq!(calls.len(), 1, "{case}: {calls:?}");
-            let want: BTreeSet<(String, u64)> =
-                (start..start + 3).map(|l| ("caller.py".to_string(), l)).collect();
+            let want: BTreeSet<(String, u64)> = (start..start + 3)
+                .map(|l| ("caller.py".to_string(), l))
+                .collect();
             assert_eq!(sites(&calls[0]), want, "{case}");
 
             let mut replay = run_extract(&paths, &root);
@@ -146,10 +180,18 @@ fn repeated_python_calls_keep_all_sites_and_real_missing_callers() {
             assert!(r.out.contains("source scan agrees"), "{case}: {}", r.out);
             assert!(!r.out.contains("graph-miss"), "{case}: {}", r.out);
             for line in start..start + 3 {
-                assert!(r.out.contains(&format!("caller.py:{line}  run()")), "{case}: {}", r.out);
+                assert!(
+                    r.out.contains(&format!("caller.py:{line}  run()")),
+                    "{case}: {}",
+                    r.out
+                );
             }
 
-            let module = if import_line.is_empty() { "caller" } else { "prices" };
+            let module = if import_line.is_empty() {
+                "caller"
+            } else {
+                "prices"
+            };
             fs::write(
                 root.join("missing.py"),
                 format!("from {module} import signal\ndef unseen():\n    return signal(4)\n"),
@@ -157,7 +199,11 @@ fn repeated_python_calls_keep_all_sites_and_real_missing_callers() {
             .unwrap();
             let r = terse::cmd_callers(&graph, "signal", 1);
             assert_eq!(r.code, 0, "{case}");
-            assert!(r.out.contains("source scan found 1 call line(s)"), "{case}: {}", r.out);
+            assert!(
+                r.out.contains("source scan found 1 call line(s)"),
+                "{case}: {}",
+                r.out
+            );
             assert!(r.out.contains("missing.py:3"), "{case}: {}", r.out);
         }
     }
@@ -169,18 +215,32 @@ fn incremental_repeated_calls_keep_current_sites_without_false_misses() {
     let root = dir.path().canonicalize().unwrap().join("corpus");
     fs::create_dir_all(root.join("src")).unwrap();
     for name in ["a", "b", "c"] {
-        fs::write(root.join("src").join(format!("{name}.py")), format!("def f{name}():\n    return 1\n")).unwrap();
+        fs::write(
+            root.join("src").join(format!("{name}.py")),
+            format!("def f{name}():\n    return 1\n"),
+        )
+        .unwrap();
     }
     let caller = root.join("src").join("uses.py");
-    fs::write(&caller, "from src.a import fa\n\ndef use():\n    return fa()\n").unwrap();
+    fs::write(
+        &caller,
+        "from src.a import fa\n\ndef use():\n    return fa()\n",
+    )
+    .unwrap();
     let full = RebuildOptions {
         acquire_lock: false,
         ..Default::default()
     };
     assert!(watch::rebuild(&root, &full).unwrap().success);
     for (source, lines) in [
-        ("from src.a import fa\n\ndef use():\n    fa()\n    fa()\n    return fa()\n", vec![4u64, 5, 6]),
-        ("from src.a import fa\n\n\ndef use():\n\n\n    return fa()\n", vec![7]),
+        (
+            "from src.a import fa\n\ndef use():\n    fa()\n    fa()\n    return fa()\n",
+            vec![4u64, 5, 6],
+        ),
+        (
+            "from src.a import fa\n\n\ndef use():\n\n\n    return fa()\n",
+            vec![7],
+        ),
     ] {
         fs::write(&caller, source).unwrap();
         let options = RebuildOptions {
@@ -191,7 +251,11 @@ fn incremental_repeated_calls_keep_current_sites_without_false_misses() {
         let result = watch::rebuild(&root, &options).unwrap();
         assert!(result.success, "{:?}", result.messages);
         let raw: Value = serde_json::from_str(
-            &fs::read_to_string(root.join(graphicle::paths::OUT_DIR.as_str()).join("graph.json")).unwrap(),
+            &fs::read_to_string(
+                root.join(graphicle::paths::OUT_DIR.as_str())
+                    .join("graph.json"),
+            )
+            .unwrap(),
         )
         .unwrap();
         let label = |id: &Value| {
@@ -207,10 +271,17 @@ fn incremental_repeated_calls_keep_current_sites_without_false_misses() {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|e| e["relation"] == "calls" && label(&e["source"]) == "use()" && label(&e["target"]) == "fa()")
+            .filter(|e| {
+                e["relation"] == "calls"
+                    && label(&e["source"]) == "use()"
+                    && label(&e["target"]) == "fa()"
+            })
             .collect();
         assert_eq!(calls.len(), 1, "{source}: {calls:?}");
-        let want: BTreeSet<(String, u64)> = lines.iter().map(|l| ("src/uses.py".to_string(), *l)).collect();
+        let want: BTreeSet<(String, u64)> = lines
+            .iter()
+            .map(|l| ("src/uses.py".to_string(), *l))
+            .collect();
         assert_eq!(sites(calls[0]), want, "{source}");
         let r = terse::cmd_callers(&TerseGraph::new(&raw, &root), "fa", 1);
         assert_eq!(r.code, 0);

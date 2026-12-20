@@ -86,5 +86,8 @@ fn god_node_article_links_zero_label_community() {
 #[test]
 fn god_node_article_links_null_label_community() {
     let article = export_with(json!({"0": null, "1": "Rendering Layer"}));
-    assert!(article.contains("**Community:** [Community 0](Community_0.md)"), "{article}");
+    assert!(
+        article.contains("**Community:** [Community 0](Community_0.md)"),
+        "{article}"
+    );
 }

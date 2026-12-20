@@ -8,8 +8,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 fn wrap(rel: &str, content: &str) -> String {
-    let v: Value = graphicle::dispatch(&json!({"operation": "llm", "function": "_wrap_untrusted", "rel": rel, "content": content}))
-        .unwrap();
+    let v: Value = graphicle::dispatch(
+        &json!({"operation": "llm", "function": "_wrap_untrusted", "rel": rel, "content": content}),
+    )
+    .unwrap();
     v.get("value")
         .and_then(Value::as_str)
         .or_else(|| v.as_str())
@@ -22,7 +24,10 @@ fn wrap_untrusted_redacts_secret_shaped_text_before_it_reaches_the_prompt() {
     let doc = "DATABASE_URL=postgres://admin:hunter2@db.internal/prod\ntoken ghp_abcdefghijklmnopqrstuvwxyz0123456789";
     let wrapped = wrap("ops/runbook.md", doc);
     assert!(!wrapped.contains("hunter2"), "{wrapped}");
-    assert!(!wrapped.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"), "{wrapped}");
+    assert!(
+        !wrapped.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+        "{wrapped}"
+    );
     assert!(wrapped.contains("[redacted]"), "{wrapped}");
 }
 

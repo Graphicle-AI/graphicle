@@ -11,10 +11,11 @@ pub fn call(g: &Graph, name: &str, args: &Value, commands: &dyn prs::Commands) -
         // (Graphify 0.9.131, #6038).
         let refused = || Ok("error: pr_number must be a positive integer".to_string());
         let number = match &args["pr_number"] {
-            Value::Number(n) => match n
-                .as_i64()
-                .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64))
-            {
+            Value::Number(n) => match n.as_i64().or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.trunc() as i64)
+            }) {
                 Some(n) => n,
                 None => return refused(),
             },
