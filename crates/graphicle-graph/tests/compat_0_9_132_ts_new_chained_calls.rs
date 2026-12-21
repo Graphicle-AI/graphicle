@@ -81,7 +81,10 @@ fn ts_shadowed_ctor_name_does_not_bind_chained_method() {
 #[test]
 fn ts_external_new_chained_method_does_not_fabricate_edge() {
     let c = calls(&[
-        ("other.ts", "export class Unrelated {\n  ping() { return 1; }\n}\n"),
+        (
+            "other.ts",
+            "export class Unrelated {\n  ping() { return 1; }\n}\n",
+        ),
         (
             "main.ts",
             "export function run() { return new ExternalBase().ping(); }\n",

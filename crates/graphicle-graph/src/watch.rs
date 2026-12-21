@@ -501,7 +501,11 @@ pub fn go_package_partners(
         .collect::<BTreeSet<_>>();
     // Files the run already re-extracts need no widening of their own.
     let mut skip = have.keys().cloned().collect::<BTreeSet<_>>();
-    skip.extend(already.iter().filter_map(|p| identity(&p.to_string_lossy())));
+    skip.extend(
+        already
+            .iter()
+            .filter_map(|p| identity(&p.to_string_lossy())),
+    );
     let mut corpus: BTreeMap<String, PathBuf> = BTreeMap::new();
     for path in code_files {
         let absolute = crate::detect_ignore::absolute_lexical(path);

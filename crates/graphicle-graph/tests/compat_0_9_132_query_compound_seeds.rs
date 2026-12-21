@@ -29,7 +29,12 @@ fn graph(nodes: &[(&str, &str, &str, &str)], links: &[(&str, &str)]) -> Value {
 fn report_graph() -> Value {
     graph(
         &[
-            ("sr", "SelectionReport", "fork-core/SelectionReport.kt", "L69"),
+            (
+                "sr",
+                "SelectionReport",
+                "fork-core/SelectionReport.kt",
+                "L69",
+            ),
             ("sel", "Selection", "source-api/Filter.kt", "L28"),
             ("rep", "Report", "fork-core/SourceInventory.kt", "L31"),
             ("mig", "Migration", "app/Migration.kt", "L3"),

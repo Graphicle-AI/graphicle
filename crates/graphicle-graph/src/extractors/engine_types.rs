@@ -1474,7 +1474,7 @@ pub fn php_receiver_types_at_calls(
         }
     }
     let mut stack: Vec<(Node<'_>, usize, Option<usize>)> = vec![(root, 0, None)];
-    while let Some((n, mut scope, mut props)) = stack.pop() {
+    while let Some((n, mut scope, props)) = stack.pop() {
         let t = n.kind_name();
         if PHP_CLASS_SCOPE_TYPES.contains(&t) {
             let uses_trait = named(n)
@@ -1495,7 +1495,11 @@ pub fn php_receiver_types_at_calls(
             let own = Some(classes.len() - 1);
             // `new class($this->p)`: the arguments run in the enclosing method.
             for c in named(n).into_iter().rev() {
-                let p = if c.kind_name() == "arguments" { outer } else { own };
+                let p = if c.kind_name() == "arguments" {
+                    outer
+                } else {
+                    own
+                };
                 stack.push((c, scope, p));
             }
             continue;
@@ -1565,10 +1569,7 @@ pub fn php_receiver_types_at_calls(
                 .map(|c| read_text(*c, source))
                 .unwrap_or_else(|| "public".to_string());
             let is_static = kids.iter().any(|c| c.kind_name() == "static_modifier");
-            for element in kids
-                .iter()
-                .filter(|c| c.kind_name() == "property_element")
-            {
+            for element in kids.iter().filter(|c| c.kind_name() == "property_element") {
                 let name = var(first_child(*element, &["variable_name"]));
                 if ty.is_some() {
                     php_bind(&mut classes[p].declared, name.as_deref(), ty.clone());
@@ -1596,7 +1597,10 @@ pub fn php_receiver_types_at_calls(
                         None
                     };
                     php_bind(&mut scopes[scope].vars, var(Some(left)).as_deref(), ty);
-                } else if matches!(left.kind_name(), "list_literal" | "array_creation_expression") {
+                } else if matches!(
+                    left.kind_name(),
+                    "list_literal" | "array_creation_expression"
+                ) {
                     untype_targets(left, &mut scopes[scope], &mut foreign_writes, source);
                 } else {
                     match php_property_name(Some(left), source) {
@@ -3812,7 +3816,8 @@ fn kotlin_parameters(node: Node<'_>, source: &[u8]) -> Vec<(String, String, bool
         match c.kind_name() {
             "parameter_modifiers" => {
                 pending_vararg = children(*c).iter().any(|m| {
-                    m.kind_name() == "parameter_modifier" && read_text(*m, source).trim() == "vararg"
+                    m.kind_name() == "parameter_modifier"
+                        && read_text(*m, source).trim() == "vararg"
                 });
             }
             "parameter" => {
@@ -4418,10 +4423,7 @@ fn php_closure_class_names(node: Node<'_>, src: &[u8]) -> BTreeSet<String> {
                 .filter(|c| matches!(c.kind_name(), "name" | "qualified_name"))
                 .collect::<Vec<_>>();
             if parts.first().is_some_and(|p| {
-                read_text(*p, src)
-                    .trim_start_matches('\\')
-                    .to_lowercase()
-                    == "closure"
+                read_text(*p, src).trim_start_matches('\\').to_lowercase() == "closure"
             }) {
                 names.insert(if parts.len() == 2 {
                     read_text(parts[1], src).to_lowercase()
@@ -4444,7 +4446,7 @@ fn php_closure_use(value: Node<'_>, src: &[u8]) -> &'static str {
     let Some(parent) = parent else {
         return "unknown";
     };
-    let arguments_of = |call: Node<'_>| -> Vec<Node<'_>> {
+    fn arguments_of(call: Node<'_>) -> Vec<Node<'_>> {
         call.child_by_field_name("arguments")
             .map(|args| {
                 named(args)
@@ -4453,7 +4455,7 @@ fn php_closure_use(value: Node<'_>, src: &[u8]) -> &'static str {
                     .collect()
             })
             .unwrap_or_default()
-    };
+    }
     // Only positional arguments can be matched up: not named, not spread.
     let plain = |args: &[Node<'_>]| {
         args.iter().all(|a| {
@@ -4585,10 +4587,13 @@ fn php_closure_use(value: Node<'_>, src: &[u8]) -> &'static str {
                 .then(|| call.child_by_field_name("scope"))
                 .flatten();
             if let Some(scope) = scope
-                && php_closure_class_names(call, src).contains(&read_text(scope, src).to_lowercase())
+                && php_closure_class_names(call, src)
+                    .contains(&read_text(scope, src).to_lowercase())
             {
                 let args = arguments_of(call);
-                if name != "bind" || !plain(&args) || args.first().map(|a| a.id()) != Some(parent.id())
+                if name != "bind"
+                    || !plain(&args)
+                    || args.first().map(|a| a.id()) != Some(parent.id())
                 {
                     return "unknown";
                 }
@@ -4615,9 +4620,7 @@ fn php_closure_use(value: Node<'_>, src: &[u8]) -> &'static str {
         {
             "runs"
         }
-        "expression_statement" | "anonymous_function_use_clause" | "simple_parameter" => {
-            "inspect"
-        }
+        "expression_statement" | "anonymous_function_use_clause" | "simple_parameter" => "inspect",
         "unary_op_expression" => "inspect",
         "binary_expression" => {
             let op = parent
@@ -4688,8 +4691,10 @@ fn php_variable_index<'t>(
         if node.id() != body.id() {
             if matches!(node.kind_name(), "anonymous_function" | "arrow_function") {
                 chain.push(node);
-            } else if matches!(node.kind_name(), "method_declaration" | "function_definition")
-                || PHP_CLASS_LIKE_TYPES.contains(&node.kind_name())
+            } else if matches!(
+                node.kind_name(),
+                "method_declaration" | "function_definition"
+            ) || PHP_CLASS_LIKE_TYPES.contains(&node.kind_name())
             {
                 continue;
             }

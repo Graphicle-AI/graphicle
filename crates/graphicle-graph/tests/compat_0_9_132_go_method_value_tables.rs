@@ -11,10 +11,8 @@ use compat132::*;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-const ROUTING: &str =
-    "package routing\n\ntype Handler func(string) string\n\nfunc Wrap(h Handler) Handler { return h }\n";
-const SERVER: &str =
-    "package api\n\ntype Server struct{}\n\nfunc (s *Server) Health(name string) string { return name }\n";
+const ROUTING: &str = "package routing\n\ntype Handler func(string) string\n\nfunc Wrap(h Handler) Handler { return h }\n";
+const SERVER: &str = "package api\n\ntype Server struct{}\n\nfunc (s *Server) Health(name string) string { return name }\n";
 
 type Edges = BTreeMap<(String, String, String), Value>;
 
@@ -121,10 +119,11 @@ fn go_handler_table_affects_routes_across_a_caller_rebuild() {
         .collect::<BTreeSet<_>>();
     let routes_rel = |sf: &str| c.rel(sf);
     assert!(
-        hits.iter().any(|(id, rel, file, loc)| *id == ids[".Routes()"]
-            && rel == "indirect_call"
-            && routes_rel(file) == "routes.go"
-            && loc == "L4"),
+        hits.iter()
+            .any(|(id, rel, file, loc)| *id == ids[".Routes()"]
+                && rel == "indirect_call"
+                && routes_rel(file) == "routes.go"
+                && loc == "L4"),
         "{hits:?}"
     );
     // The receiver's field and method now come from the unchanged server.go.
@@ -186,7 +185,10 @@ fn go_literal_keys_and_expressions_are_not_handler_values() {
         "\nfunc Keys(s *Server) any { return map[any]routing.Handler{s.Health: nil} }\nfunc Call(s *Server) any { return []string{s.Health(\"ok\")} }\nfunc Both(s *Server) {\n    _ = []routing.Handler{s.Health}\n    s.Health(\"ok\")\n}\n",
     );
     assert!(indirect(&edges).is_empty(), "{edges:?}");
-    assert!(edges.contains_key(&key("Call()", "calls", ".Health()")), "{edges:?}");
+    assert!(
+        edges.contains_key(&key("Call()", "calls", ".Health()")),
+        "{edges:?}"
+    );
     assert_eq!(
         edges[&key("Both()", "calls", ".Health()")]["source_location"],
         "L10"

@@ -13,10 +13,7 @@ const CONTROL: &str = "\n\ndef control():\n    return target\n";
 
 fn extract(body: &str) -> (BTreeSet<(String, String)>, BTreeSet<String>) {
     let c = Corpus::new();
-    let result = c.run(&[(
-        "m.py",
-        &format!("def target():\n    return 1\n\n\n{body}"),
-    )]);
+    let result = c.run(&[("m.py", &format!("def target():\n    return 1\n\n\n{body}"))]);
     let ids = nodes(&result)
         .iter()
         .map(|n| n["id"].as_str().unwrap().to_string())
@@ -51,16 +48,21 @@ fn locally_bound_name_is_not_an_indirect_call() {
             edges.contains(&pair("m_control", "m_target")),
             "positive control: {body} {edges:?}"
         );
-        assert!(!edges.contains(&pair("m_user", "m_target")), "{body} {edges:?}");
+        assert!(
+            !edges.contains(&pair("m_user", "m_target")),
+            "{body} {edges:?}"
+        );
     }
 }
 
 #[test]
 fn nested_def_resolves_to_the_nested_function() {
-    let (edges, _) = extract(
-        "def user():\n    def target():\n        return 2\n    return target\n",
+    let (edges, _) =
+        extract("def user():\n    def target():\n        return 2\n    return target\n");
+    assert!(
+        edges.contains(&pair("m_user", "m_user_target")),
+        "{edges:?}"
     );
-    assert!(edges.contains(&pair("m_user", "m_user_target")), "{edges:?}");
     assert!(!edges.contains(&pair("m_user", "m_target")), "{edges:?}");
 }
 
@@ -74,6 +76,9 @@ fn unbound_name_still_resolves_to_the_module_function() {
         "def user():\n    global target\n    return target\n",
     ] {
         let (edges, _) = extract(body);
-        assert!(edges.contains(&pair("m_user", "m_target")), "{body} {edges:?}");
+        assert!(
+            edges.contains(&pair("m_user", "m_target")),
+            "{body} {edges:?}"
+        );
     }
 }

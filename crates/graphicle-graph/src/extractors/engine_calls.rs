@@ -294,9 +294,9 @@ impl<'a, 't> Engine<'a, 't> {
                     .collect()
             };
             let pool_ids = ids(&pool);
-            let as_refs = |list: &[(String, Value)]| -> Vec<(&str, &Value)> {
+            fn as_refs(list: &[(String, Value)]) -> Vec<(&str, &Value)> {
                 list.iter().map(|(id, meta)| (id.as_str(), meta)).collect()
-            };
+            }
             let argc_fits = if call_argc.is_some() {
                 pool.iter()
                     .filter(|(_, id, meta)| {
@@ -2238,7 +2238,8 @@ impl<'a, 't> Engine<'a, 't> {
                             java_argc(n)
                         } else if self.is("kotlin") {
                             let call_argc = kotlin_argc(n);
-                            let (found, scoped_peers) = self.kotlin_pick_overload(n, &peers, call_argc);
+                            let (found, scoped_peers) =
+                                self.kotlin_pick_overload(n, &peers, call_argc);
                             picked = found;
                             peers = scoped_peers;
                             call_argc
@@ -2312,8 +2313,10 @@ impl<'a, 't> Engine<'a, 't> {
                             && let Some(shadow) = self.python_shadow.as_mut()
                         {
                             let receiver = call.receiver.as_deref().unwrap_or("");
-                            if let Some(dotted) =
-                                call.python_dotted.as_deref().filter(|_| receiver.is_empty())
+                            if let Some(dotted) = call
+                                .python_dotted
+                                .as_deref()
+                                .filter(|_| receiver.is_empty())
                             {
                                 // The chain's root name is the binding the
                                 // import made; it must not be rebound.
@@ -3935,7 +3938,8 @@ impl<'a, 't> Engine<'a, 't> {
                 let mut closures = vec![];
                 for (closure, records) in &self.php_closure_scopes {
                     for scope in records {
-                        if let (Some(own), Some(parent)) = (node_ref(closure), node_ref(&scope.parent))
+                        if let (Some(own), Some(parent)) =
+                            (node_ref(closure), node_ref(&scope.parent))
                         {
                             closures.push(json!({"closure": own, "parent": parent,
                                 "no_this": scope.no_this, "in_trait": scope.in_trait,

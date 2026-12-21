@@ -287,7 +287,10 @@ fn literal_element_value(element: Node<'_>) -> Option<Node<'_>> {
     if element.kind() != "literal_element" || element.has_error() {
         return None;
     }
-    while matches!(element.kind(), "literal_element" | "parenthesized_expression") {
+    while matches!(
+        element.kind(),
+        "literal_element" | "parenthesized_expression"
+    ) {
         element = children(element).find(|c| c.is_named() && !c.is_extra())?;
     }
     Some(element)
@@ -405,7 +408,10 @@ fn inferred_factory_bindings(node: Node<'_>, source: &[u8]) -> Factories {
         && matches!(names.len(), 1 | 2)
     {
         let mut out = Factories::new();
-        out.insert(read_text(names[0], source), call_factory_target(*value, source));
+        out.insert(
+            read_text(names[0], source),
+            call_factory_target(*value, source),
+        );
         if names.len() == 2 {
             out.insert(read_text(names[1], source), None);
         }
@@ -1133,7 +1139,9 @@ impl<'tree> Extractor<'_, 'tree> {
             } else {
                 None
             };
-            let narrowed = narrowed.filter(|n| n != "nil").map_or(Value::Null, Value::from);
+            let narrowed = narrowed
+                .filter(|n| n != "nil")
+                .map_or(Value::Null, Value::from);
             for name in children(alias).filter(|c| c.is_named() && c.kind() == "identifier") {
                 let binding = read_text(name, self.source);
                 // The alias is a fresh variable: the outer factory binding
@@ -1356,8 +1364,7 @@ impl<'tree> Extractor<'_, 'tree> {
                     if !(self_bound
                         && inner.is_some_and(|i| {
                             i.kind() == "identifier"
-                                && Some(read_text(i, self.source).as_str())
-                                    == self_name.as_deref()
+                                && Some(read_text(i, self.source).as_str()) == self_name.as_deref()
                         }))
                     {
                         continue;
@@ -1554,7 +1561,13 @@ pub fn extract_go(path: &Path) -> Value {
     for scope in std::mem::take(&mut ex.bodies) {
         let mut types = scope.scope_types.clone();
         let mut factories = Factories::new();
-        ex.calls(scope.body, &scope.caller, &scope, &mut types, &mut factories);
+        ex.calls(
+            scope.body,
+            &scope.caller,
+            &scope,
+            &mut types,
+            &mut factories,
+        );
     }
     ex.edges.retain(|e| {
         e["source"].as_str().is_some_and(|s| ex.seen.contains(s))

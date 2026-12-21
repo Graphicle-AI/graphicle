@@ -10,7 +10,8 @@ use compat132::*;
 use std::path::PathBuf;
 
 const OTHER: &str = "<?php\nnamespace App;\n\nfinal class Other\n{\n    public static function helper(int $n): int { return $n; }\n    public function boot(): void {}\n}\n";
-const BASE: &str = "<?php\nnamespace App;\n\nclass Base\n{\n    public function boot(): void {}\n}\n";
+const BASE: &str =
+    "<?php\nnamespace App;\n\nclass Base\n{\n    public function boot(): void {}\n}\n";
 
 type Call = (String, String, String, String);
 
@@ -47,7 +48,9 @@ fn call(a: &str, b: &str, c: &str, d: &str) -> Call {
 }
 
 fn seeder(body: &str) -> String {
-    format!("<?php\nnamespace App;\n\nfinal class Seeder\n{{\n{body}\n    public static function helper(int $n): int {{ return $n; }}\n    public function own(): int {{ return 0; }}\n}}\n")
+    format!(
+        "<?php\nnamespace App;\n\nfinal class Seeder\n{{\n{body}\n    public static function helper(int $n): int {{ return $n; }}\n    public function own(): int {{ return 0; }}\n}}\n"
+    )
 }
 
 fn child(body: &str) -> String {
@@ -55,17 +58,34 @@ fn child(body: &str) -> String {
 }
 
 fn boot() -> Vec<Call> {
-    vec![call("src/Child.php", "{closure#1}()", "src/Base.php", ".boot()")]
+    vec![call(
+        "src/Child.php",
+        "{closure#1}()",
+        "src/Base.php",
+        ".boot()",
+    )]
 }
 
 fn helper() -> Vec<Call> {
-    vec![call("src/Child.php", "{closure#1}()", "src/Child.php", ".helper()")]
+    vec![call(
+        "src/Child.php",
+        "{closure#1}()",
+        "src/Child.php",
+        ".helper()",
+    )]
 }
 
 #[test]
 fn the_issue_repro_links_each_closure_to_the_method() {
-    let s = seeder("\n    public function direct(): int { return self::helper(1); }\n    public function viaArrow(): int { return (fn () => self::helper(2))(); }\n    public function viaClosure(): int { return (function () { return self::helper(3); })(); }\n    public function viaArg(): array { return array_map(fn ($n) => self::helper($n), [1]); }\n    public function viaClosureArg(): array { return array_map(function ($n) { return self::helper($n); }, [1]); }\n");
-    let mut want = vec![call("src/Seeder.php", ".direct()", "src/Seeder.php", ".helper()")];
+    let s = seeder(
+        "\n    public function direct(): int { return self::helper(1); }\n    public function viaArrow(): int { return (fn () => self::helper(2))(); }\n    public function viaClosure(): int { return (function () { return self::helper(3); })(); }\n    public function viaArg(): array { return array_map(fn ($n) => self::helper($n), [1]); }\n    public function viaClosureArg(): array { return array_map(function ($n) { return self::helper($n); }, [1]); }\n",
+    );
+    let mut want = vec![call(
+        "src/Seeder.php",
+        ".direct()",
+        "src/Seeder.php",
+        ".helper()",
+    )];
     for n in 1..=4 {
         want.push(call(
             "src/Seeder.php",
@@ -75,19 +95,36 @@ fn the_issue_repro_links_each_closure_to_the_method() {
         ));
     }
     want.sort();
-    assert_eq!(calls(&[("src/Seeder.php", &s), ("src/Other.php", OTHER)]), want);
+    assert_eq!(
+        calls(&[("src/Seeder.php", &s), ("src/Other.php", OTHER)]),
+        want
+    );
 }
 
 #[test]
 fn every_receiver_of_the_enclosing_class_resolves() {
-    for c in ["self::helper(1)", "static::helper(1)", "$this->own()", "Seeder::helper(1)"] {
+    for c in [
+        "self::helper(1)",
+        "static::helper(1)",
+        "$this->own()",
+        "Seeder::helper(1)",
+    ] {
         let s = seeder(&format!(
             "    public function run(): mixed {{ return (fn () => {c})(); }}\n"
         ));
-        let target = if c.contains("own") { ".own()" } else { ".helper()" };
+        let target = if c.contains("own") {
+            ".own()"
+        } else {
+            ".helper()"
+        };
         assert_eq!(
             calls(&[("src/Seeder.php", &s), ("src/Other.php", OTHER)]),
-            vec![call("src/Seeder.php", "{closure#1}()", "src/Seeder.php", target)],
+            vec![call(
+                "src/Seeder.php",
+                "{closure#1}()",
+                "src/Seeder.php",
+                target
+            )],
             "{c}"
         );
     }
@@ -100,7 +137,11 @@ fn a_method_inherited_from_another_file_resolves() {
             "    public function run(): void {{ (function () {{ {c}; }})(); }}\n"
         ));
         assert_eq!(
-            calls(&[("src/Child.php", &ch), ("src/Base.php", BASE), ("src/Other.php", OTHER)]),
+            calls(&[
+                ("src/Child.php", &ch),
+                ("src/Base.php", BASE),
+                ("src/Other.php", OTHER)
+            ]),
             boot(),
             "{c}"
         );
@@ -109,48 +150,102 @@ fn a_method_inherited_from_another_file_resolves() {
 
 #[test]
 fn a_nested_closure_resolves_through_every_enclosing_closure() {
-    let s = seeder("    public function run(): int { return (fn () => (function () { return self::helper(1); })())(); }\n");
+    let s = seeder(
+        "    public function run(): int { return (fn () => (function () { return self::helper(1); })())(); }\n",
+    );
     assert_eq!(
         calls(&[("src/Seeder.php", &s)]),
-        vec![call("src/Seeder.php", "{closure#2}()", "src/Seeder.php", ".helper()")]
+        vec![call(
+            "src/Seeder.php",
+            "{closure#2}()",
+            "src/Seeder.php",
+            ".helper()"
+        )]
     );
 }
 
 #[test]
 fn a_static_closure_has_the_class_scope_but_no_this() {
-    let ch = child("\n    public static function helper(): void {}\n    public function scoped(): void { (static fn () => self::helper())(); }\n    public function instance(): void { (static function () { $this->boot(); })(); }\n");
-    assert_eq!(calls(&[("src/Child.php", &ch), ("src/Base.php", BASE)]), helper());
+    let ch = child(
+        "\n    public static function helper(): void {}\n    public function scoped(): void { (static fn () => self::helper())(); }\n    public function instance(): void { (static function () { $this->boot(); })(); }\n",
+    );
+    assert_eq!(
+        calls(&[("src/Child.php", &ch), ("src/Base.php", BASE)]),
+        helper()
+    );
 }
 
 #[test]
 fn a_closure_in_a_static_method_has_no_this() {
-    let ch = child("\n    public static function helper(): void {}\n    public static function scoped(): void { (fn () => self::helper())(); }\n    public static function instance(): void { (function () { (fn () => $this->boot())(); })(); }\n");
-    assert_eq!(calls(&[("src/Child.php", &ch), ("src/Base.php", BASE)]), helper());
+    let ch = child(
+        "\n    public static function helper(): void {}\n    public static function scoped(): void { (fn () => self::helper())(); }\n    public static function instance(): void { (function () { (fn () => $this->boot())(); })(); }\n",
+    );
+    assert_eq!(
+        calls(&[("src/Child.php", &ch), ("src/Base.php", BASE)]),
+        helper()
+    );
 }
 
 #[test]
 fn a_rebound_closure_resolves_only_what_keeps_its_class() {
     let none: Vec<Call> = vec![];
     for (rebound, expected) in [
-        ("Str::macro('shout', fn () => parent::boot());", none.clone()),
-        ("$this->builder->macro('shout', function () { return parent::boot(); });", none.clone()),
-        ("$b = \\Closure::bind(function () { return parent::boot(); }, null, Other::class);", none.clone()),
-        ("$b = (function () { return parent::boot(); })->bindTo($other, Other::class);", none.clone()),
-        ("(function () { return parent::boot(); })->call($other);", none.clone()),
-        ("$b = (fn () => $this->boot())->bindTo($other);", none.clone()),
-        ("$b = \\Closure::bind(fn () => $this->boot(), $other);", none.clone()),
-        ("$b = (fn () => static::helper())->bindTo($other);", none.clone()),
+        (
+            "Str::macro('shout', fn () => parent::boot());",
+            none.clone(),
+        ),
+        (
+            "$this->builder->macro('shout', function () { return parent::boot(); });",
+            none.clone(),
+        ),
+        (
+            "$b = \\Closure::bind(function () { return parent::boot(); }, null, Other::class);",
+            none.clone(),
+        ),
+        (
+            "$b = (function () { return parent::boot(); })->bindTo($other, Other::class);",
+            none.clone(),
+        ),
+        (
+            "(function () { return parent::boot(); })->call($other);",
+            none.clone(),
+        ),
+        (
+            "$b = (fn () => $this->boot())->bindTo($other);",
+            none.clone(),
+        ),
+        (
+            "$b = \\Closure::bind(fn () => $this->boot(), $other);",
+            none.clone(),
+        ),
+        (
+            "$b = (fn () => static::helper())->bindTo($other);",
+            none.clone(),
+        ),
         ("$b = (fn () => parent::boot())->bindTo($other);", boot()),
-        ("$b = \\Closure::bind(fn () => parent::boot(), $other);", boot()),
+        (
+            "$b = \\Closure::bind(fn () => parent::boot(), $other);",
+            boot(),
+        ),
         ("$b = (fn () => self::helper())->bindTo(null);", helper()),
-        ("(function () { return parent::boot(); })->bindTo($other, Other::class);", boot()),
-        ("\\Closure::bind(function () { return parent::boot(); }, null, Other::class);", boot()),
+        (
+            "(function () { return parent::boot(); })->bindTo($other, Other::class);",
+            boot(),
+        ),
+        (
+            "\\Closure::bind(function () { return parent::boot(); }, null, Other::class);",
+            boot(),
+        ),
     ] {
         let ch = child(&format!(
             "    public static function helper(): void {{}}\n    public function run(): void {{ {rebound} }}\n"
         ));
         assert_eq!(
-            calls(&[("src/Child.php", &ch), ("src/Base.php", BASE), ("src/Other.php", OTHER)]),
+            calls(&[
+                ("src/Child.php", &ch),
+                ("src/Base.php", BASE),
+                ("src/Other.php", OTHER)
+            ]),
             expected,
             "{rebound}"
         );
@@ -160,31 +255,86 @@ fn a_rebound_closure_resolves_only_what_keeps_its_class() {
 fn run_body(body: &str, with_o: bool) -> Vec<Call> {
     let sig = if with_o { "run($o)" } else { "run()" };
     let ch = child(&format!("    public function {sig}: void {{ {body} }}\n"));
-    calls(&[("src/Child.php", &ch), ("src/Base.php", BASE), ("src/Other.php", OTHER)])
+    calls(&[
+        ("src/Child.php", &ch),
+        ("src/Base.php", BASE),
+        ("src/Other.php", OTHER),
+    ])
 }
 
 #[test]
 fn a_closure_stored_in_a_variable_is_rebound_through_it() {
     let none: Vec<Call> = vec![];
     for (body, expected) in [
-        ("$fn = fn () => $this->boot(); $b = $fn->bindTo($other);", none.clone()),
-        ("$fn = function () { return parent::boot(); }; $fn->call($other);", none.clone()),
-        ("$fn = fn () => parent::boot(); Str::macro('shout', $fn);", none.clone()),
-        ("$fn = fn () => parent::boot(); $bound = \\Closure::bind($fn, $other, Other::class);", none.clone()),
-        ("$fn = fn () => parent::boot(); $bound = \\Closure::bind($fn, $other);", boot()),
+        (
+            "$fn = fn () => $this->boot(); $b = $fn->bindTo($other);",
+            none.clone(),
+        ),
+        (
+            "$fn = function () { return parent::boot(); }; $fn->call($other);",
+            none.clone(),
+        ),
+        (
+            "$fn = fn () => parent::boot(); Str::macro('shout', $fn);",
+            none.clone(),
+        ),
+        (
+            "$fn = fn () => parent::boot(); $bound = \\Closure::bind($fn, $other, Other::class);",
+            none.clone(),
+        ),
+        (
+            "$fn = fn () => parent::boot(); $bound = \\Closure::bind($fn, $other);",
+            boot(),
+        ),
         ("$fn = fn () => parent::boot(); $fn();", boot()),
-        ("$fn = fn () => parent::boot(); $fn->bindTo($other, Other::class); $fn();", boot()),
-        ("$fn = fn () => parent::boot(); $g = function () use ($fn) { $fn->call($this); };", none.clone()),
-        ("$fn = fn () => parent::boot(); $g = fn () => $fn->call($this);", none.clone()),
-        ("$fn = fn () => parent::boot(); $g = function ($fn) { $fn->call($this); }; $fn();", boot()),
-        ("$fn = fn () => parent::boot(); $g = function () { $fn = null; $fn->call($this); }; $fn();", boot()),
-        ("$fn = fn () => parent::boot(); $g = fn ($fn) => $fn->call($this); $fn();", boot()),
-        ("$fn = fn () => parent::boot(); $b = $fn->bindTo($other, Other::class); $fn();", boot()),
-        ("$fn = fn () => parent::boot(); $b = $fn->bindTo($other, Other::class); array_map($fn, [1]);", boot()),
-        ("$fn = fn () => $this->boot(); $b = $fn->bindTo($other); $fn->__invoke();", boot()),
-        ("$fn = fn () => parent::boot(); $fn = $fn->bindTo($other, Other::class); $fn();", none.clone()),
-        ("$fn = fn () => parent::boot(); $b = $fn->bindTo($other, Other::class); isset($fn); $b();", none.clone()),
-        ("$fn = fn () => parent::boot(); $b = \\Closure::bind($fn, $other, Other::class); $b();", none.clone()),
+        (
+            "$fn = fn () => parent::boot(); $fn->bindTo($other, Other::class); $fn();",
+            boot(),
+        ),
+        (
+            "$fn = fn () => parent::boot(); $g = function () use ($fn) { $fn->call($this); };",
+            none.clone(),
+        ),
+        (
+            "$fn = fn () => parent::boot(); $g = fn () => $fn->call($this);",
+            none.clone(),
+        ),
+        (
+            "$fn = fn () => parent::boot(); $g = function ($fn) { $fn->call($this); }; $fn();",
+            boot(),
+        ),
+        (
+            "$fn = fn () => parent::boot(); $g = function () { $fn = null; $fn->call($this); }; $fn();",
+            boot(),
+        ),
+        (
+            "$fn = fn () => parent::boot(); $g = fn ($fn) => $fn->call($this); $fn();",
+            boot(),
+        ),
+        (
+            "$fn = fn () => parent::boot(); $b = $fn->bindTo($other, Other::class); $fn();",
+            boot(),
+        ),
+        (
+            "$fn = fn () => parent::boot(); $b = $fn->bindTo($other, Other::class); array_map($fn, [1]);",
+            boot(),
+        ),
+        (
+            "$fn = fn () => $this->boot(); $b = $fn->bindTo($other); $fn->__invoke();",
+            boot(),
+        ),
+        (
+            "$fn = fn () => parent::boot(); $fn = $fn->bindTo($other, Other::class); $fn();",
+            none.clone(),
+        ),
+        (
+            "$fn = fn () => parent::boot(); $b = $fn->bindTo($other, Other::class); isset($fn); $b();",
+            none.clone(),
+        ),
+        (
+            "$fn = fn () => parent::boot(); $b = \\Closure::bind($fn, $other, Other::class); $b();",
+            none.clone(),
+        ),
     ] {
         assert_eq!(run_body(body, false), expected, "{body}");
     }
@@ -193,7 +343,14 @@ fn a_closure_stored_in_a_variable_is_rebound_through_it() {
 #[test]
 fn closure_bind_under_an_imported_alias_is_still_a_rebinding() {
     let ch = "<?php\nnamespace App;\n\nuse Closure as C;\n\nclass Child extends Base\n{\n    public function run(): void { $b = C::bind(function () { return parent::boot(); }, null, Other::class); }\n}\n";
-    assert!(calls(&[("src/Child.php", ch), ("src/Base.php", BASE), ("src/Other.php", OTHER)]).is_empty());
+    assert!(
+        calls(&[
+            ("src/Child.php", ch),
+            ("src/Base.php", BASE),
+            ("src/Other.php", OTHER)
+        ])
+        .is_empty()
+    );
 }
 
 #[test]
@@ -206,9 +363,15 @@ fn bare_closure_inside_a_namespace() {
         ("use Closure;\n", none.clone()),
         ("use \\Closure;\n", none.clone()),
     ] {
-        let ch = format!("<?php\nnamespace App;\n\n{head}\nclass Child extends Base\n{{\n    public function run(): void {{ $b = Closure::bind(function () {{ return parent::boot(); }}, null, Other::class); }}\n}}\n");
+        let ch = format!(
+            "<?php\nnamespace App;\n\n{head}\nclass Child extends Base\n{{\n    public function run(): void {{ $b = Closure::bind(function () {{ return parent::boot(); }}, null, Other::class); }}\n}}\n"
+        );
         assert_eq!(
-            calls(&[("src/Child.php", &ch), ("src/Base.php", BASE), ("src/Other.php", OTHER)]),
+            calls(&[
+                ("src/Child.php", &ch),
+                ("src/Base.php", BASE),
+                ("src/Other.php", OTHER)
+            ]),
             expected,
             "{head}"
         );
@@ -226,7 +389,11 @@ fn bare_closure_outside_a_namespace_is_php_closure() {
 fn a_group_import_alias_is_not_php_closure() {
     let ch = "<?php\nnamespace App;\n\nuse Foo\\{Closure as Z};\n\nclass Child extends Base\n{\n    public function run(): void { $b = Z::bind(function () { return parent::boot(); }, null, Other::class); }\n}\n";
     assert_eq!(
-        calls(&[("src/Child.php", ch), ("src/Base.php", BASE), ("src/Other.php", OTHER)]),
+        calls(&[
+            ("src/Child.php", ch),
+            ("src/Base.php", BASE),
+            ("src/Other.php", OTHER)
+        ]),
         boot()
     );
 }
@@ -235,11 +402,26 @@ fn a_group_import_alias_is_not_php_closure() {
 fn the_scope_argument_of_a_rebinding() {
     let none: Vec<Call> = vec![];
     for (body, expected) in [
-        ("$b = (function () { return parent::boot(); })->bindTo($other, 'static');", boot()),
-        ("$b = \\Closure::bind(fn () => parent::boot(), $other, \"static\");", boot()),
-        ("$b = (fn () => $this->boot())->bindTo($other, 'static');", none.clone()),
-        ("$b = (function () { return parent::boot(); })->bindTo($other, null);", none.clone()),
-        ("$b = \\Closure::bind(fn () => parent::boot(), $other, null);", none.clone()),
+        (
+            "$b = (function () { return parent::boot(); })->bindTo($other, 'static');",
+            boot(),
+        ),
+        (
+            "$b = \\Closure::bind(fn () => parent::boot(), $other, \"static\");",
+            boot(),
+        ),
+        (
+            "$b = (fn () => $this->boot())->bindTo($other, 'static');",
+            none.clone(),
+        ),
+        (
+            "$b = (function () { return parent::boot(); })->bindTo($other, null);",
+            none.clone(),
+        ),
+        (
+            "$b = \\Closure::bind(fn () => parent::boot(), $other, null);",
+            none.clone(),
+        ),
     ] {
         assert_eq!(run_body(body, false), expected, "{body}");
     }
@@ -278,12 +460,30 @@ fn a_closure_whose_path_is_not_followed_resolves_nothing() {
 fn scope_arguments_and_harmless_uses() {
     let none: Vec<Call> = vec![];
     for (body, expected) in [
-        ("$b = (fn () => parent::boot())->bindTo($o, self::class); $b();", boot()),
-        ("$b = \\Closure::bind(fn () => parent::boot(), $o, __CLASS__); $b();", boot()),
-        ("$b = (fn () => parent::boot())->bindTo(null, Child::class); $b();", boot()),
-        ("$fn = fn () => parent::boot(); $b = $fn?->bindTo($o); $b();", boot()),
-        ("$b = (fn () => parent::boot())->bindTo($o, static::class); $b();", none.clone()),
-        ("$fn = fn () => parent::boot(); if ($fn !== null && !$fn instanceof \\Closure) {} $fn();", boot()),
+        (
+            "$b = (fn () => parent::boot())->bindTo($o, self::class); $b();",
+            boot(),
+        ),
+        (
+            "$b = \\Closure::bind(fn () => parent::boot(), $o, __CLASS__); $b();",
+            boot(),
+        ),
+        (
+            "$b = (fn () => parent::boot())->bindTo(null, Child::class); $b();",
+            boot(),
+        ),
+        (
+            "$fn = fn () => parent::boot(); $b = $fn?->bindTo($o); $b();",
+            boot(),
+        ),
+        (
+            "$b = (fn () => parent::boot())->bindTo($o, static::class); $b();",
+            none.clone(),
+        ),
+        (
+            "$fn = fn () => parent::boot(); if ($fn !== null && !$fn instanceof \\Closure) {} $fn();",
+            boot(),
+        ),
     ] {
         assert_eq!(run_body(body, true), expected, "{body}");
     }
@@ -314,9 +514,15 @@ fn closure_in_braced_namespaces() {
         ("namespace App { }\nnamespace {\n", vec![]),
         ("namespace Lib { use Closure; }\nnamespace App {\n", boot()),
     ] {
-        let ch = format!("<?php\n{head}class Child extends \\App\\Base\n{{\n    public function run(): void {{ $b = Closure::bind(function () {{ return parent::boot(); }}, null, \\App\\Other::class); $b(); }}\n}}\n}}\n");
+        let ch = format!(
+            "<?php\n{head}class Child extends \\App\\Base\n{{\n    public function run(): void {{ $b = Closure::bind(function () {{ return parent::boot(); }}, null, \\App\\Other::class); $b(); }}\n}}\n}}\n"
+        );
         assert_eq!(
-            calls(&[("src/Child.php", &ch), ("src/Base.php", BASE), ("src/Other.php", OTHER)]),
+            calls(&[
+                ("src/Child.php", &ch),
+                ("src/Base.php", BASE),
+                ("src/Other.php", OTHER)
+            ]),
             expected,
             "{head}"
         );
@@ -325,9 +531,15 @@ fn closure_in_braced_namespaces() {
 
 #[test]
 fn another_class_bind_is_not_a_rebinding() {
-    let ch = child("    public function run(): void { $b = Binder::bind(function () { return parent::boot(); }, null, Other::class); }\n");
+    let ch = child(
+        "    public function run(): void { $b = Binder::bind(function () { return parent::boot(); }, null, Other::class); }\n",
+    );
     assert_eq!(
-        calls(&[("src/Child.php", &ch), ("src/Base.php", BASE), ("src/Other.php", OTHER)]),
+        calls(&[
+            ("src/Child.php", &ch),
+            ("src/Base.php", BASE),
+            ("src/Other.php", OTHER)
+        ]),
         boot()
     );
 }
@@ -348,10 +560,22 @@ fn closures_in_same_line_methods_of_two_classes() {
 fn route_closures_sharing_one_node() {
     let one = vec![call("src/Child.php", "GET /x()", "src/Base.php", ".boot()")];
     for (methods, expected) in [
-        ("    public function a($r): void { $r->get('/x', fn () => $this->boot()); $r->get('/x', fn () => $this->boot()); }\n", one.clone()),
-        ("    public static function a($r): void { $r->get('/x', fn () => $this->boot()); }\n    public function b($r): void { $r->get('/x', fn () => $this->boot()); }\n", one.clone()),
-        ("    public function b($r): void { $r->get('/x', fn () => $this->boot()); }\n    public static function a($r): void { $r->get('/x', fn () => $this->boot()); }\n", one.clone()),
-        ("    public static function a($r): void { $r->get('/x', fn () => $this->boot()); } public function b($r): void { $r->get('/x', fn () => $this->boot()); }\n", vec![]),
+        (
+            "    public function a($r): void { $r->get('/x', fn () => $this->boot()); $r->get('/x', fn () => $this->boot()); }\n",
+            one.clone(),
+        ),
+        (
+            "    public static function a($r): void { $r->get('/x', fn () => $this->boot()); }\n    public function b($r): void { $r->get('/x', fn () => $this->boot()); }\n",
+            one.clone(),
+        ),
+        (
+            "    public function b($r): void { $r->get('/x', fn () => $this->boot()); }\n    public static function a($r): void { $r->get('/x', fn () => $this->boot()); }\n",
+            one.clone(),
+        ),
+        (
+            "    public static function a($r): void { $r->get('/x', fn () => $this->boot()); } public function b($r): void { $r->get('/x', fn () => $this->boot()); }\n",
+            vec![],
+        ),
     ] {
         assert_eq!(
             calls(&[("src/Child.php", &child(methods)), ("src/Base.php", BASE)]),
@@ -365,8 +589,15 @@ fn route_closures_sharing_one_node() {
 fn a_closure_in_a_trait_resolves_nothing() {
     let greets = "<?php\nnamespace App;\n\ntrait Greets\n{\n    public function viaSelf(): string { return (fn () => self::shout())(); }\n    public function viaStatic(): string { return (fn () => static::shout())(); }\n    public function viaParent(): void { (function () { parent::boot(); })(); }\n    public static function shout(): string { return 'T'; }\n}\n";
     let greeter = "<?php\nnamespace App;\n\nfinal class Greeter extends Base\n{\n    use Greets;\n    public static function shout(): string { return 'G'; }\n}\n";
-    let c = calls(&[("src/Greets.php", greets), ("src/Greeter.php", greeter), ("src/Base.php", BASE)]);
-    assert!(!c.iter().any(|(_, l, _, _)| l.starts_with("{closure")), "{c:?}");
+    let c = calls(&[
+        ("src/Greets.php", greets),
+        ("src/Greeter.php", greeter),
+        ("src/Base.php", BASE),
+    ]);
+    assert!(
+        !c.iter().any(|(_, l, _, _)| l.starts_with("{closure")),
+        "{c:?}"
+    );
 }
 
 #[test]
@@ -375,7 +606,10 @@ fn a_closure_outside_any_class_still_gets_no_edge() {
         "<?php\nnamespace App;\n\n$top = fn () => self::helper(1);\n",
         "<?php\nnamespace App;\n\nfunction run() { return (fn () => self::helper(1))(); }\n",
     ] {
-        assert!(calls(&[("src/run.php", source), ("src/Other.php", OTHER)]).is_empty(), "{source}");
+        assert!(
+            calls(&[("src/run.php", source), ("src/Other.php", OTHER)]).is_empty(),
+            "{source}"
+        );
     }
 }
 
@@ -402,7 +636,12 @@ fn a_cached_rebuild_keeps_the_closure_edge() {
     let first = calls_in(&c, &files);
     assert_eq!(
         first,
-        vec![call("src/Seeder.php", "{closure#1}()", "src/Seeder.php", ".helper()")]
+        vec![call(
+            "src/Seeder.php",
+            "{closure#1}()",
+            "src/Seeder.php",
+            ".helper()"
+        )]
     );
     assert_eq!(calls_in(&c, &files), first);
 }

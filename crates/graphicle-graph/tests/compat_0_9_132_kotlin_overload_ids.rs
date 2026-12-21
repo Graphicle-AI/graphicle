@@ -128,8 +128,14 @@ fn extension_overloads_differ_by_receiver() {
     let m = methods(&r, ".greet()");
     assert_ne!(m[0]["id"], m[1]["id"]);
     let c = calls3(&r);
-    assert!(c.contains(&(id(&m[0]), "greeter_greeter_first".into(), "L3".into())), "{c:?}");
-    assert!(c.contains(&(id(&m[1]), "greeter_greeter_second".into(), "L4".into())), "{c:?}");
+    assert!(
+        c.contains(&(id(&m[0]), "greeter_greeter_first".into(), "L3".into())),
+        "{c:?}"
+    );
+    assert!(
+        c.contains(&(id(&m[1]), "greeter_greeter_second".into(), "L4".into())),
+        "{c:?}"
+    );
 }
 
 #[test]

@@ -50,7 +50,10 @@ fn base_hit(files: &[(&str, &str)]) {
 #[test]
 fn ts_cross_file_inherited_this_method_resolves_to_base() {
     base_hit(&[
-        ("base.ts", "export class Base {\n  ping() { return 1; }\n}\n"),
+        (
+            "base.ts",
+            "export class Base {\n  ping() { return 1; }\n}\n",
+        ),
         (
             "child.ts",
             "import { Base } from \"./base\";\nexport class Child extends Base {\n  run() { return this.ping(); }\n}\n",
@@ -61,7 +64,10 @@ fn ts_cross_file_inherited_this_method_resolves_to_base() {
 #[test]
 fn js_cross_file_inherited_this_method_resolves_to_base() {
     base_hit(&[
-        ("base.js", "export class Base {\n  ping() { return 1; }\n}\n"),
+        (
+            "base.js",
+            "export class Base {\n  ping() { return 1; }\n}\n",
+        ),
         (
             "child.js",
             "import { Base } from \"./base.js\";\nexport class Child extends Base {\n  run() { return this.ping(); }\n}\n",
@@ -108,7 +114,10 @@ fn ts_inherited_this_method_prefers_nearest_base() {
 #[test]
 fn ts_inherited_this_method_does_not_bypass_own_override() {
     let (_, c) = calls(&[
-        ("base.ts", "export class Base {\n  ping() { return 1; }\n}\n"),
+        (
+            "base.ts",
+            "export class Base {\n  ping() { return 1; }\n}\n",
+        ),
         (
             "child.ts",
             "import { Base } from \"./base\";\nexport class Child extends Base {\n  ping() { return 2; }\n  run() { return this.ping(); }\n}\n",
@@ -116,14 +125,20 @@ fn ts_inherited_this_method_does_not_bypass_own_override() {
     ]);
     assert_eq!(
         ids(&c),
-        [("child_child_run".to_string(), "child_child_ping".to_string())]
+        [(
+            "child_child_run".to_string(),
+            "child_child_ping".to_string()
+        )]
     );
 }
 
 #[test]
 fn ts_inherited_this_method_on_external_base_does_not_fabricate_edge() {
     let (_, c) = calls(&[
-        ("other.ts", "export class Unrelated {\n  ping() { return 1; }\n}\n"),
+        (
+            "other.ts",
+            "export class Unrelated {\n  ping() { return 1; }\n}\n",
+        ),
         (
             "child.ts",
             "export class Child extends ExternalBase {\n  run() { return this.ping(); }\n}\n",

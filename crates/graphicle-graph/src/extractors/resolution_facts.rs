@@ -2860,9 +2860,9 @@ fn python_import_stays_bound(
             // The fallback for an import in the `try` body, which runs first.
             if matches!(child.kind_name(), "except_clause" | "except_group_clause")
                 && let Some(body) = s.child_by_field_name("body")
-                && named_bindings
-                    .iter()
-                    .any(|b| body.start_byte() <= b.start_byte() && b.start_byte() < body.end_byte())
+                && named_bindings.iter().any(|b| {
+                    body.start_byte() <= b.start_byte() && b.start_byte() < body.end_byte()
+                })
             {
                 return false;
             }
@@ -2872,10 +2872,12 @@ fn python_import_stays_bound(
     }
     let branches = python_branches(node);
     let other_branch = |binding: &tree_sitter::Node<'_>| {
-        matches!(binding.kind_name(), "import_statement" | "import_from_statement")
-            && python_branches(*binding)
-                .iter()
-                .any(|(statement, block)| branches.get(statement).unwrap_or(block) != block)
+        matches!(
+            binding.kind_name(),
+            "import_statement" | "import_from_statement"
+        ) && python_branches(*binding)
+            .iter()
+            .any(|(statement, block)| branches.get(statement).unwrap_or(block) != block)
     };
     !named_bindings.iter().any(|binding| {
         let start = binding.start_byte();

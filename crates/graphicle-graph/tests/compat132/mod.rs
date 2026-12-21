@@ -86,7 +86,10 @@ pub fn edges(result: &Value) -> &Vec<Value> {
 }
 
 pub fn labelled<'a>(result: &'a Value, label: &str) -> Vec<&'a Value> {
-    nodes(result).iter().filter(|n| n["label"] == label).collect()
+    nodes(result)
+        .iter()
+        .filter(|n| n["label"] == label)
+        .collect()
 }
 
 /// The one node labelled `label`; panics with the labels seen otherwise.

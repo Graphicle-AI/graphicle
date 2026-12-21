@@ -38,7 +38,10 @@ fn labels(result: &[Value]) -> Vec<String> {
 #[test]
 fn document_node_is_not_a_god_node() {
     let result = labels(&graphicle::analyze::god_nodes(&graph(), 10, None).unwrap());
-    assert!(!result.contains(&"Registro de cambios - Proyecto".to_string()), "{result:?}");
+    assert!(
+        !result.contains(&"Registro de cambios - Proyecto".to_string()),
+        "{result:?}"
+    );
     assert!(result.contains(&"Manga".to_string()), "{result:?}");
     assert!(result.contains(&"Source".to_string()), "{result:?}");
 }

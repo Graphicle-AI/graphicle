@@ -119,7 +119,10 @@ fn cases() -> Vec<(&'static str, Files, Files)> {
             "add-in-subpackage",
             s(&[
                 ("go.mod", Some(GO_MOD)),
-                ("p/b.go", Some(EMBED.replace("package ex", "package p").as_str())),
+                (
+                    "p/b.go",
+                    Some(EMBED.replace("package ex", "package p").as_str()),
+                ),
             ]),
             s(&[("p/a.go", Some("package p\n\ntype Base struct{}\n"))]),
         ),
@@ -370,7 +373,11 @@ fn go_declared_names() {
             .iter()
             .map(|s| s.to_string())
             .collect::<BTreeSet<_>>();
-        assert_eq!(graphicle::watch::go_declared_names(&path), expected, "{source}");
+        assert_eq!(
+            graphicle::watch::go_declared_names(&path),
+            expected,
+            "{source}"
+        );
     }
 }
 
@@ -379,8 +386,10 @@ fn file_node_does_not_count_as_a_dropped_declaration() {
     let (_d, root) = root();
     let (mut nodes, _) = stored();
     nodes.push(json!({"id": "a", "label": "a.go", "source_file": "a.go"}));
-    let edges = vec![json!({"source": "proj_child", "target": "a", "relation": "references",
-                            "confidence": "EXTRACTED", "source_file": "b.go", "_origin": "ast"})];
+    let edges = vec![
+        json!({"source": "proj_child", "target": "a", "relation": "references",
+                            "confidence": "EXTRACTED", "source_file": "b.go", "_origin": "ast"}),
+    ];
     let edited = format!("{BASE}// edited\n");
     let files = [("a.go", edited.as_str()), ("b.go", EMBED)];
     assert!(partners(&root, &files, &nodes, &edges, &["a.go"], &[]).is_empty());

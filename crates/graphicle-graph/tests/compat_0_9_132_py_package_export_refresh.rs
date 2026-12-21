@@ -78,45 +78,109 @@ fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
 #[test]
 fn changed_initializer_refreshes_unchanged_clients() {
     for command in ["extract", "update"] {
-        for edit in ["switch", "add", "remove", "nested", "other-package", "cycle"] {
-            let package = if edit == "nested" { "pkg/backend" } else { "pkg" };
+        for edit in [
+            "switch",
+            "add",
+            "remove",
+            "nested",
+            "other-package",
+            "cycle",
+        ] {
+            let package = if edit == "nested" {
+                "pkg/backend"
+            } else {
+                "pkg"
+            };
             let init = format!("{package}/__init__.py");
             let mut before: Vec<(String, String)> = vec![
-                (format!("{package}/legacy.py"), "def connect(): return 1\n".into()),
-                (format!("{package}/current.py"), "def connect(): return 2\n".into()),
+                (
+                    format!("{package}/legacy.py"),
+                    "def connect(): return 1\n".into(),
+                ),
+                (
+                    format!("{package}/current.py"),
+                    "def connect(): return 2\n".into(),
+                ),
                 (
                     init.clone(),
-                    if edit == "add" { "" } else { "from .legacy import connect\n" }.into(),
+                    if edit == "add" {
+                        ""
+                    } else {
+                        "from .legacy import connect\n"
+                    }
+                    .into(),
                 ),
-                ("client.py".into(), "from pkg import connect\ndef run(): return connect()\n".into()),
-                ("aliased.py".into(), "from pkg import connect as use\ndef run(): return use()\n".into()),
-                ("qualified.py".into(), "import pkg\ndef run(): return pkg.connect()\n".into()),
+                (
+                    "client.py".into(),
+                    "from pkg import connect\ndef run(): return connect()\n".into(),
+                ),
+                (
+                    "aliased.py".into(),
+                    "from pkg import connect as use\ndef run(): return use()\n".into(),
+                ),
+                (
+                    "qualified.py".into(),
+                    "import pkg\ndef run(): return pkg.connect()\n".into(),
+                ),
             ];
             let mut callers: BTreeSet<&str> = ["client_run", "aliased_run", "qualified_run"].into();
             if edit == "switch" {
-                set(&mut before, "local.py", "def run():\n    from pkg import connect\n    return connect()\n");
-                set(&mut before, "direct.py", "from pkg.legacy import connect\ndef run(): return connect()\n");
+                set(
+                    &mut before,
+                    "local.py",
+                    "def run():\n    from pkg import connect\n    return connect()\n",
+                );
+                set(
+                    &mut before,
+                    "direct.py",
+                    "from pkg.legacy import connect\ndef run(): return connect()\n",
+                );
                 callers.insert("local_run");
             }
             if edit == "nested" {
-                set(&mut before, "pkg/__init__.py", "from .backend import connect\n");
+                set(
+                    &mut before,
+                    "pkg/__init__.py",
+                    "from .backend import connect\n",
+                );
             }
             let mut change: Vec<(String, String)> = vec![(
                 init.clone(),
-                if edit == "remove" { "# removed\n" } else { "from .current import connect\n" }.into(),
+                if edit == "remove" {
+                    "# removed\n"
+                } else {
+                    "from .current import connect\n"
+                }
+                .into(),
             )];
             if edit == "other-package" {
-                set(&mut before, "backend/__init__.py", "from pkg.current import connect\n");
+                set(
+                    &mut before,
+                    "backend/__init__.py",
+                    "from pkg.current import connect\n",
+                );
                 set(&mut change, &init, "from backend import connect\n");
                 set(&mut before, "other/__init__.py", "from .util import ping\n");
                 set(&mut before, "other/util.py", "def ping(): return 3\n");
-                append(&mut before, "client.py", "from other import ping\ndef check(): return ping()\n");
+                append(
+                    &mut before,
+                    "client.py",
+                    "from other import ping\ndef check(): return ping()\n",
+                );
             }
             if edit == "cycle" {
                 append(&mut before, &init, "from other import ping\n");
                 append(&mut change, &init, "from other import ping\n");
-                set(&mut before, "other/__init__.py", "from pkg import connect\ndef ping(): return 3\n");
-                set(&mut before, "through.py", "from other import connect\ndef run(): return connect()\n");
+                set(
+                    &mut before,
+                    "other/__init__.py",
+                    "from pkg import connect\ndef ping(): return 3\n",
+                );
+                set(
+                    &mut before,
+                    "through.py",
+                    "from other import connect\ndef run(): return connect()\n",
+                );
                 callers.insert("through_run");
             }
             let (_d, inc, full) = dirs();
@@ -131,7 +195,11 @@ fn changed_initializer_refreshes_unchanged_clients() {
             write(&full, &merged);
             cli(&full, command);
             let expected = shape(&full);
-            let target = if edit == "nested" { "pkg_backend_current_connect" } else { "pkg_current_connect" };
+            let target = if edit == "nested" {
+                "pkg_backend_current_connect"
+            } else {
+                "pkg_current_connect"
+            };
             let calls = expected
                 .1
                 .iter()
@@ -141,14 +209,25 @@ fn changed_initializer_refreshes_unchanged_clients() {
             let want = if edit == "remove" {
                 BTreeSet::new()
             } else {
-                callers.iter().map(|s| (s.to_string(), target.to_string())).collect()
+                callers
+                    .iter()
+                    .map(|s| (s.to_string(), target.to_string()))
+                    .collect()
             };
             assert_eq!(calls, want, "{command} {edit}");
             if edit == "other-package" {
-                assert!(expected.1.contains(&("client_check".into(), "other_util_ping".into(), "calls".into())));
+                assert!(expected.1.contains(&(
+                    "client_check".into(),
+                    "other_util_ping".into(),
+                    "calls".into()
+                )));
             }
             if edit == "switch" {
-                assert!(expected.1.contains(&("direct_run".into(), "pkg_legacy_connect".into(), "calls".into())));
+                assert!(expected.1.contains(&(
+                    "direct_run".into(),
+                    "pkg_legacy_connect".into(),
+                    "calls".into()
+                )));
             }
             let got = shape(&inc);
             assert_eq!(
@@ -188,7 +267,11 @@ fn local_import_survives_switch_from_wildcard_to_named_export() {
         for client_edit in [false, true] {
             if client_edit {
                 append(&mut files, "client.py", "# client-only edit\n");
-                let client = files.iter().find(|(r, _)| r == "client.py").unwrap().clone();
+                let client = files
+                    .iter()
+                    .find(|(r, _)| r == "client.py")
+                    .unwrap()
+                    .clone();
                 write(&inc, &[client]);
             }
             cli(&inc, command);
@@ -214,19 +297,42 @@ fn local_import_survives_switch_from_wildcard_to_named_export() {
                 .filter(|e| e["target"] == package_ids[0] && e["relation"] == "imports_from")
                 .map(|e| json!([e["source"], e["source_location"], e["deferred"]]))
                 .collect::<Vec<_>>();
-            assert_eq!(deps, vec![json!(["client_run", "L3", true])], "{command} {client_edit}");
-            assert!(shape(&inc).1.contains(&("client_run".into(), "other_util_ping".into(), "calls".into())));
+            assert_eq!(
+                deps,
+                vec![json!(["client_run", "L3", true])],
+                "{command} {client_edit}"
+            );
+            assert!(shape(&inc).1.contains(&(
+                "client_run".into(),
+                "other_util_ping".into(),
+                "calls".into()
+            )));
         }
-        let change = vec![("pkg/__init__.py".to_string(), "from .current import connect\n".to_string())];
+        let change = vec![(
+            "pkg/__init__.py".to_string(),
+            "from .current import connect\n".to_string(),
+        )];
         write(&inc, &change);
         cli(&inc, command);
         let mut merged = files.clone();
-        set(&mut merged, "pkg/__init__.py", "from .current import connect\n");
+        set(
+            &mut merged,
+            "pkg/__init__.py",
+            "from .current import connect\n",
+        );
         write(&full, &merged);
         cli(&full, command);
         let expected = shape(&full);
-        assert!(expected.1.contains(&("client_run".into(), "pkg_current_connect".into(), "calls".into())));
-        assert!(expected.1.contains(&("client_run".into(), "other_util_ping".into(), "calls".into())));
+        assert!(expected.1.contains(&(
+            "client_run".into(),
+            "pkg_current_connect".into(),
+            "calls".into()
+        )));
+        assert!(expected.1.contains(&(
+            "client_run".into(),
+            "other_util_ping".into(),
+            "calls".into()
+        )));
         assert_eq!(shape(&inc), expected, "{command}");
     }
 }
@@ -272,9 +378,13 @@ fn reexport_refresh_stays_in_scope_and_stops_at_clients() {
     let identity = |p: &str| -> Option<String> {
         let path = Path::new(p);
         Some(
-            if path.is_absolute() { path.to_path_buf() } else { root.join(path) }
-                .to_string_lossy()
-                .replace('\\', "/"),
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                root.join(path)
+            }
+            .to_string_lossy()
+            .replace('\\', "/"),
         )
     };
     let excluded = root.join("excluded.py");
@@ -286,5 +396,8 @@ fn reexport_refresh_stays_in_scope_and_stops_at_clients() {
         &identity,
         &|p: &Path| p == excluded.as_path(),
     );
-    assert_eq!(found, vec![root.join("api/__init__.py"), root.join("client.py")]);
+    assert_eq!(
+        found,
+        vec![root.join("api/__init__.py"), root.join("client.py")]
+    );
 }

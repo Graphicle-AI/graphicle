@@ -100,9 +100,16 @@ fn comment_block_boundaries() {
 #[test]
 fn every_heading_outside_comments_is_readable() {
     let (_d, path) = write(DOC);
-    for n in extract_markdown(&path).unwrap()["nodes"].as_array().unwrap() {
-        let section = read_section(&with_name(n, &path), path.parent().unwrap(), DEFAULT_MAX_CHARS)
-            .unwrap_or_else(|e| panic!("{e}"));
+    for n in extract_markdown(&path).unwrap()["nodes"]
+        .as_array()
+        .unwrap()
+    {
+        let section = read_section(
+            &with_name(n, &path),
+            path.parent().unwrap(),
+            DEFAULT_MAX_CHARS,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         assert!(!section.moved, "{n}");
     }
 }

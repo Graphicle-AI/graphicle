@@ -223,8 +223,14 @@ fn python_collect_as_target(node: Node<'_>, source: &[u8], out: &mut BTreeSet<St
                 out.insert(read_text(n, source));
             }
             // `as (a, b)` / `as [a, *b]` parse as expression nodes here.
-            "as_pattern_target" | "tuple" | "list" | "list_splat" | "parenthesized_expression"
-            | "pattern_list" | "tuple_pattern" | "list_pattern" => pending.extend(named(n)),
+            "as_pattern_target"
+            | "tuple"
+            | "list"
+            | "list_splat"
+            | "parenthesized_expression"
+            | "pattern_list"
+            | "tuple_pattern"
+            | "list_pattern" => pending.extend(named(n)),
             _ => {}
         }
     }

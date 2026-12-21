@@ -43,8 +43,14 @@ fn go_cross_package_factory_variable_resolves_method_call() {
             "package main\nimport \"example.com/app/pkg\"\nfunc main() {\n  b := pkg.NewBase()\n  b.Ping()\n}\n",
         ),
     ]);
-    assert!(has(&calls, "main_main", "pkg_base_newbase", "EXTRACTED"), "{calls:?}");
-    assert!(has(&calls, "main_main", "pkg_base_ping", "INFERRED"), "{calls:?}");
+    assert!(
+        has(&calls, "main_main", "pkg_base_newbase", "EXTRACTED"),
+        "{calls:?}"
+    );
+    assert!(
+        has(&calls, "main_main", "pkg_base_ping", "INFERRED"),
+        "{calls:?}"
+    );
 }
 
 #[test]
@@ -60,7 +66,10 @@ fn go_factory_tuple_with_error_resolves_method_call() {
             "package main\nimport \"example.com/app/pkg\"\nfunc main() {\n  b, err := pkg.NewBase()\n  _ = err\n  b.Ping()\n}\n",
         ),
     ]);
-    assert!(has(&calls, "main_main", "pkg_base_ping", "INFERRED"), "{calls:?}");
+    assert!(
+        has(&calls, "main_main", "pkg_base_ping", "INFERRED"),
+        "{calls:?}"
+    );
 }
 
 #[test]
@@ -73,8 +82,14 @@ fn go_chained_factory_call_resolves_method_call() {
             "package main\nimport \"example.com/app/pkg\"\nfunc main() { pkg.NewBase().Ping() }\n",
         ),
     ]);
-    assert!(has(&calls, "main_main", "pkg_base_newbase", "EXTRACTED"), "{calls:?}");
-    assert!(has(&calls, "main_main", "pkg_base_ping", "INFERRED"), "{calls:?}");
+    assert!(
+        has(&calls, "main_main", "pkg_base_newbase", "EXTRACTED"),
+        "{calls:?}"
+    );
+    assert!(
+        has(&calls, "main_main", "pkg_base_ping", "INFERRED"),
+        "{calls:?}"
+    );
 }
 
 #[test]
@@ -87,7 +102,10 @@ fn go_same_package_sibling_factory_resolves_method_call() {
             "package pkg\nfunc Use() {\n  b := NewBase()\n  b.Ping()\n}\n",
         ),
     ]);
-    assert!(has(&calls, "pkg_use_use", "pkg_base_ping", "INFERRED"), "{calls:?}");
+    assert!(
+        has(&calls, "pkg_use_use", "pkg_base_ping", "INFERRED"),
+        "{calls:?}"
+    );
 }
 
 #[test]

@@ -1671,7 +1671,9 @@ fn apply_pass_facts(
                     );
                 }
             } else if let Some(scope) = i.scope_id
-                && i.target_path.file_name().is_some_and(|n| n == "__init__.py")
+                && i.target_path
+                    .file_name()
+                    .is_some_and(|n| n == "__init__.py")
             {
                 let package = rs.get(i.target_path);
                 if package != rs.get(i.file_path) {

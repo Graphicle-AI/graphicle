@@ -541,7 +541,10 @@ fn partial_note(graph: &TerseGraph, source_file: &str) -> Option<String> {
     }
     let line = &info["error_line"];
     let place = if truthy(line) {
-        format!("syntax error at line {}", crate::python_compat::string(line))
+        format!(
+            "syntax error at line {}",
+            crate::python_compat::string(line)
+        )
     } else {
         "syntax error".to_string()
     };

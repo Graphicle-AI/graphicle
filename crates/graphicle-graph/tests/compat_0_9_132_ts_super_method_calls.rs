@@ -31,7 +31,10 @@ fn hits<'a>(result: &Value, calls: &'a [Value], from: &str, to: &str) -> Vec<&'a
 #[test]
 fn ts_cross_file_super_method_resolves_to_base() {
     let (r, c) = calls(&[
-        ("base.ts", "export class Base {\n  ping() { return 1; }\n}\n"),
+        (
+            "base.ts",
+            "export class Base {\n  ping() { return 1; }\n}\n",
+        ),
         (
             "child.ts",
             "import { Base } from \"./base\";\nexport class Child extends Base {\n  run() { return super.ping(); }\n}\n",
@@ -62,7 +65,10 @@ fn ts_same_file_overriding_super_method_skips_self() {
 #[test]
 fn js_cross_file_super_method_resolves_to_base() {
     let (r, c) = calls(&[
-        ("base.js", "export class Base {\n  ping() { return 1; }\n}\n"),
+        (
+            "base.js",
+            "export class Base {\n  ping() { return 1; }\n}\n",
+        ),
         (
             "child.js",
             "import { Base } from \"./base.js\";\nexport class Child extends Base {\n  run() { return super.ping(); }\n}\n",
@@ -77,7 +83,10 @@ fn js_cross_file_super_method_resolves_to_base() {
 #[test]
 fn ts_multi_level_super_method_walks_inheritance_chain() {
     let (_, c) = calls(&[
-        ("grand.ts", "export class Grand {\n  deep() { return 1; }\n}\n"),
+        (
+            "grand.ts",
+            "export class Grand {\n  deep() { return 1; }\n}\n",
+        ),
         (
             "mid.ts",
             "import { Grand } from \"./grand\";\nexport class Mid extends Grand {}\n",
@@ -110,7 +119,10 @@ fn ts_multi_level_super_method_walks_inheritance_chain() {
 #[test]
 fn ts_super_method_on_external_base_does_not_fabricate_edge() {
     let (_, c) = calls(&[
-        ("other.ts", "export class Unrelated {\n  ping() { return 1; }\n}\n"),
+        (
+            "other.ts",
+            "export class Unrelated {\n  ping() { return 1; }\n}\n",
+        ),
         (
             "child.ts",
             "export class Child extends ExternalBase {\n  run() { return super.ping(); }\n}\n",

@@ -2202,7 +2202,10 @@ pub fn normalize_kotlin_explicit_backing_fields(source: &[u8]) -> Option<Vec<u8>
     if error_lines.is_empty() {
         return None;
     }
-    let mut lines = source.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect::<Vec<_>>();
+    let mut lines = source
+        .split(|b| *b == b'\n')
+        .map(<[u8]>::to_vec)
+        .collect::<Vec<_>>();
     let mut changed = false;
     for (i, line) in lines.iter_mut().enumerate() {
         if !error_lines.contains(&i) {

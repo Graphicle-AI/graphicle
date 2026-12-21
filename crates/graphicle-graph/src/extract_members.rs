@@ -3368,7 +3368,8 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
                 .map(str::to_string)
         };
         for scope in records {
-            if let (Some(own), Some(parent)) = (node_id(&scope["closure"]), node_id(&scope["parent"]))
+            if let (Some(own), Some(parent)) =
+                (node_id(&scope["closure"]), node_id(&scope["parent"]))
             {
                 closure_scopes.entry(own).or_default().push((
                     parent,
@@ -3406,7 +3407,9 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
                 })
                 .collect::<Vec<_>>();
             let first = records.first()?;
-            if records.iter().any(|r| (&r.0, r.1, r.2, &r.3) != (&first.0, first.1, first.2, &first.3))
+            if records
+                .iter()
+                .any(|r| (&r.0, r.1, r.2, &r.3) != (&first.0, first.1, first.2, &first.3))
             {
                 return None;
             }
@@ -3462,9 +3465,7 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
         let scoped = raw.rec_get("php_scoped").is_some_and(truthy);
         // `$this` itself, not a property called `this`; a call recorded
         // before the flag reads its receiver.
-        let php_this = raw
-            .rec_get("php_this")
-            .map_or(receiver == "this", truthy);
+        let php_this = raw.rec_get("php_this").map_or(receiver == "this", truthy);
         // The call's line picks among route closures that share a node.
         let location = rs(raw, "source_location");
         let line = location
@@ -4376,7 +4377,8 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                 .flatten()
                 .copied()
                 .filter(|t| {
-                    (children.contains_key(t) || reexports.contains_key(t)) && !files.contains_key(t)
+                    (children.contains_key(t) || reexports.contains_key(t))
+                        && !files.contains_key(t)
                 })
                 .collect::<Vec<_>>();
             // `import x.y as pkg` also binds `pkg`, to some other module.
@@ -5902,9 +5904,8 @@ pub fn rust_associated_fn_calls<P: PerFile, E: Rec>(
             };
             let decl_file = nid_to_file.get(decl).copied().unwrap_or("");
             let imports = imported.get(caller_file);
-            let is_imported = |id: Option<&str>| {
-                id.is_some_and(|id| imports.is_some_and(|i| i.contains(id)))
-            };
+            let is_imported =
+                |id: Option<&str>| id.is_some_and(|id| imports.is_some_and(|i| i.contains(id)));
             if decl_file != caller_file
                 && !is_imported(Some(decl))
                 && !is_imported(file_nid_by_path.get(decl_file).copied())

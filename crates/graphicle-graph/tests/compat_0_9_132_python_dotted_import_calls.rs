@@ -10,7 +10,10 @@ use std::collections::BTreeSet;
 
 const PACKAGE: &[(&str, &str)] = &[
     ("pkg/__init__.py", ""),
-    ("pkg/mod.py", "def f():\n    return 1\n\n\nclass K:\n    pass\n"),
+    (
+        "pkg/mod.py",
+        "def f():\n    return 1\n\n\nclass K:\n    pass\n",
+    ),
     ("pkg/other.py", "def f():\n    return 2\n"),
     ("x/__init__.py", ""),
     ("x/y.py", "def f():\n    return 3\n"),
@@ -60,7 +63,8 @@ fn three_level_dotted_path_resolves() {
 
 #[test]
 fn two_dotted_imports_of_one_package_both_resolve() {
-    let c = calls("import pkg.mod\nimport pkg.other\n\ndef h():\n    pkg.mod.f()\n    pkg.other.f()\n");
+    let c =
+        calls("import pkg.mod\nimport pkg.other\n\ndef h():\n    pkg.mod.f()\n    pkg.other.f()\n");
     assert!(c.contains(&pair("c_h", "pkg_mod_f")), "{c:?}");
     assert!(c.contains(&pair("c_h", "pkg_other_f")), "{c:?}");
 }
@@ -77,7 +81,10 @@ fn dotted_call_fails_closed_without_a_clean_binding() {
         "import pkg.mod\n\ndef h():\n    return pkg.mod.get().f()\n",
     ] {
         let c = calls(&format!("{caller}{CONTROL}"));
-        assert!(c.contains(&pair("c_ctrl", "z_g")), "control: {caller} {c:?}");
+        assert!(
+            c.contains(&pair("c_ctrl", "z_g")),
+            "control: {caller} {c:?}"
+        );
         assert!(
             !c.iter()
                 .any(|(s, t)| s == "c_h" && (t.starts_with("pkg_") || t.starts_with("x_"))),

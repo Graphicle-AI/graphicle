@@ -27,11 +27,11 @@ fn go_calls(init: &str, main: &str) -> Vec<(String, String)> {
     ]);
     let mut out = edges(&result)
         .iter()
-        .filter(|e| e["relation"] == "calls" && label_of(&result, e["source"].as_str().unwrap()) == "go()")
+        .filter(|e| {
+            e["relation"] == "calls" && label_of(&result, e["source"].as_str().unwrap()) == "go()"
+        })
         .filter_map(|e| {
-            let t = nodes(&result)
-                .iter()
-                .find(|n| n["id"] == e["target"])?;
+            let t = nodes(&result).iter().find(|n| n["id"] == e["target"])?;
             let file = Path::new(t["source_file"].as_str().unwrap_or(""))
                 .file_name()
                 .unwrap_or_default()
@@ -130,7 +130,10 @@ fn a_type_alias_rebinds_a_reexport() {
     for alias in ["type helper = list\n", "type helper[T] = list[T]\n"] {
         let init = format!("{IMPORT}{alias}");
         assert_eq!(
-            go_calls(&init, "import pkg\n\n\ndef go():\n    return pkg.helper()\n"),
+            go_calls(
+                &init,
+                "import pkg\n\n\ndef go():\n    return pkg.helper()\n"
+            ),
             vec![("helper".to_string(), "__init__.py".to_string())],
             "{alias}"
         );

@@ -36,28 +36,70 @@ fn app(members: &str, run: &str) -> String {
 }
 
 const CASES: &[(&str, &str, &str)] = &[
-    ("typed property", "    private ?Greeter $greeter = null;\n", "$this->greeterARROWgreet();"),
+    (
+        "typed property",
+        "    private ?Greeter $greeter = null;\n",
+        "$this->greeterARROWgreet();",
+    ),
     (
         "promoted constructor parameter",
         "    public function __construct(private ?Greeter $greeter) {}\n",
         "$this->greeterARROWgreet();",
     ),
-    ("nullable parameter", "    public function with(?Greeter $g): void { $gARROWgreet(); }\n", ""),
-    ("plain parameter", "    public function with(Greeter $g): void { $gARROWgreet(); }\n", ""),
+    (
+        "nullable parameter",
+        "    public function with(?Greeter $g): void { $gARROWgreet(); }\n",
+        "",
+    ),
+    (
+        "plain parameter",
+        "    public function with(Greeter $g): void { $gARROWgreet(); }\n",
+        "",
+    ),
     ("local from new", "", "$g = new Greeter(); $gARROWgreet();"),
-    ("nullsafe property read", "    private ?Greeter $greeter = null;\n", "$thisARROWgreeter->greet();"),
-    ("own method", "    public function own(): void {}\n", "$thisARROWown();"),
-    ("first-class callable", "    private ?Greeter $greeter = null;\n", "$f = $this->greeterARROWgreet(...);"),
-    ("untyped parameter", "    public function with($g): void { $gARROWgreet(); }\n", ""),
-    ("union type", "    public function with(Greeter|Other $g): void { $gARROWgreet(); }\n", ""),
-    ("longer chain", "    public function make(): ?Greeter { return null; }\n", "$this->make()ARROWgreet();"),
+    (
+        "nullsafe property read",
+        "    private ?Greeter $greeter = null;\n",
+        "$thisARROWgreeter->greet();",
+    ),
+    (
+        "own method",
+        "    public function own(): void {}\n",
+        "$thisARROWown();",
+    ),
+    (
+        "first-class callable",
+        "    private ?Greeter $greeter = null;\n",
+        "$f = $this->greeterARROWgreet(...);",
+    ),
+    (
+        "untyped parameter",
+        "    public function with($g): void { $gARROWgreet(); }\n",
+        "",
+    ),
+    (
+        "union type",
+        "    public function with(Greeter|Other $g): void { $gARROWgreet(); }\n",
+        "",
+    ),
+    (
+        "longer chain",
+        "    public function make(): ?Greeter { return null; }\n",
+        "$this->make()ARROWgreet();",
+    ),
 ];
 
 fn case(name: &str, arrow: &str) -> Vec<(String, String, String)> {
     let (_, members, run) = CASES.iter().find(|(n, _, _)| *n == name).unwrap();
     calls(&[
         ("Greeter.php", GREETER),
-        ("App.php", &app(&members.replace("ARROW", arrow), &run.replace("ARROW", arrow))),
+        (
+            "App.php",
+            &app(
+                &members.replace("ARROW", arrow),
+                &run.replace("ARROW", arrow),
+            ),
+        ),
     ])
 }
 
@@ -106,7 +148,10 @@ fn bindings(arrow: &str) -> BTreeSet<(String, String)> {
 #[test]
 fn a_nullsafe_container_binding_links_contract_to_implementation() {
     let nullsafe = bindings("?->");
-    assert!(nullsafe.contains(&("Mailer".into(), "SmtpMailer".into())), "{nullsafe:?}");
+    assert!(
+        nullsafe.contains(&("Mailer".into(), "SmtpMailer".into())),
+        "{nullsafe:?}"
+    );
     assert_eq!(nullsafe, bindings("->"));
 }
 
@@ -150,17 +195,30 @@ fn a_delegating_call_reaches_the_receivers_method_not_the_callers() {
     for arrow in ["->", "?->"] {
         let c = file_calls(arrow);
         let t = |a: &str, b: &str, k: &str| (a.to_string(), b.to_string(), k.to_string());
-        assert!(c.contains(&t(".save()", ".save()@Repo.php", "INFERRED")), "{arrow} {c:?}");
-        assert!(c.contains(&t(".other()", ".save()@Repo.php", "INFERRED")), "{arrow} {c:?}");
         assert!(
-            !c.iter().any(|(s, t, _)| (s == ".save()" || s == ".other()")
-                && t.ends_with("@CachedRepo.php")),
+            c.contains(&t(".save()", ".save()@Repo.php", "INFERRED")),
+            "{arrow} {c:?}"
+        );
+        assert!(
+            c.contains(&t(".other()", ".save()@Repo.php", "INFERRED")),
+            "{arrow} {c:?}"
+        );
+        assert!(
+            !c.iter()
+                .any(|(s, t, _)| (s == ".save()" || s == ".other()")
+                    && t.ends_with("@CachedRepo.php")),
             "{arrow} {c:?}"
         );
         // An untyped receiver binds to no same-file name.
-        assert!(!c.iter().any(|(s, _, _)| s == ".untyped()"), "{arrow} {c:?}");
+        assert!(
+            !c.iter().any(|(s, _, _)| s == ".untyped()"),
+            "{arrow} {c:?}"
+        );
         // `$this->m()` still binds in the caller's class.
-        assert!(c.contains(&t(".own()", ".save()@CachedRepo.php", "EXTRACTED")), "{arrow} {c:?}");
+        assert!(
+            c.contains(&t(".own()", ".save()@CachedRepo.php", "EXTRACTED")),
+            "{arrow} {c:?}"
+        );
     }
 }
 
@@ -172,7 +230,10 @@ fn a_receiver_with_no_name_binds_to_no_same_file_method() {
         );
         let r = Corpus::new().run(&[("C.php", &src)]);
         let c = pairs(&r, "calls");
-        assert!(c.contains(&(".a()".into(), ".make()".into())), "{arrow} {c:?}");
+        assert!(
+            c.contains(&(".a()".into(), ".make()".into())),
+            "{arrow} {c:?}"
+        );
         assert!(!c.iter().any(|(_, t)| t == ".save()"), "{arrow} {c:?}");
     }
 }
@@ -286,7 +347,10 @@ fn a_variable_named_like_a_keyword_is_not_the_keyword() {
         let has = |a: &str, b: &str, k: &str| c.contains(&(a.into(), Some(b.into()), k.into()));
         assert!(has(".viaLocal()", "Category", "INFERRED"), "{arrow} {c:?}");
         assert!(has(".viaKeyword()", "Model", "EXTRACTED"), "{arrow} {c:?}");
-        assert!(!c.iter().any(|(s, _, _)| s == ".viaUntyped()"), "{arrow} {c:?}");
+        assert!(
+            !c.iter().any(|(s, _, _)| s == ".viaUntyped()"),
+            "{arrow} {c:?}"
+        );
         assert!(
             !c.iter()
                 .any(|(s, o, _)| s == ".viaLocal()" && o.as_deref() == Some("Model")),

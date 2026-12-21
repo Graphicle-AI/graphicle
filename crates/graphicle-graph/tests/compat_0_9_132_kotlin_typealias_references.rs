@@ -23,8 +23,16 @@ fn typealias_emits_reference_edge_to_target_type() {
         "m.kt",
         "class Repository\ntypealias Repo = Repository\nclass Service(val repo: Repository)\n",
     )]);
-    assert!(node(&r, "Repository")["source_file"].as_str().is_some_and(|s| !s.is_empty()));
-    assert!(node(&r, "Repo")["source_file"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(
+        node(&r, "Repository")["source_file"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        node(&r, "Repo")["source_file"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
     let alias = refs(&r, "Repo", "Repository");
     assert!(!alias.is_empty(), "{:?}", edges(&r));
     assert_eq!(alias[0]["confidence"], "EXTRACTED");
@@ -71,7 +79,10 @@ fn typealias_skips_qualified_type_params_and_self_reference() {
         .map(|e| e["target"].as_str().unwrap().to_string())
         .collect::<Vec<_>>();
     assert_eq!(box_refs, [id_of(&r, "Box")]);
-    assert!(labelled(&r, "T").is_empty(), "a type parameter must not mint a stub");
+    assert!(
+        labelled(&r, "T").is_empty(),
+        "a type parameter must not mint a stub"
+    );
     let self_alias = id_of(&r, "Self");
     assert!(!edges(&r).iter().any(|e| e["relation"] == "references"
         && e["source"] == self_alias.as_str()

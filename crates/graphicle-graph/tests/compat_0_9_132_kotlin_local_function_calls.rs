@@ -22,7 +22,10 @@ fn local_function_call_is_attributed_to_the_enclosing_function() {
     let c = Corpus::new();
     let result = c.run(&[("Pool.kt", SOURCE)]);
     let labels = all_labels(&result);
-    assert!(!labels.iter().any(|l| l.contains("localPass")), "{labels:?}");
+    assert!(
+        !labels.iter().any(|l| l.contains("localPass")),
+        "{labels:?}"
+    );
     let hits = locations(&result, ".outer()", "helper()");
     assert!(hits.iter().any(|l| l == "L7"), "{hits:?}");
 }

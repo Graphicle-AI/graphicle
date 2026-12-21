@@ -1839,14 +1839,18 @@ impl<'a, 't> Engine<'a, 't> {
             let record = PhpClosureScope {
                 parent: parent_id,
                 no_this: parent_no_this
-                    || children(n).iter().any(|c| c.kind_name() == "static_modifier"),
+                    || children(n)
+                        .iter()
+                        .any(|c| c.kind_name() == "static_modifier"),
                 in_trait: parent_in_trait,
                 rebound: php_closure_rebinding(n, self.source, &mut self.php_rebind_cache),
                 lines: [n.start_position().row + 1, n.end_position().row + 1],
             };
             match self.php_closure_scopes.iter_mut().find(|(k, _)| *k == id) {
                 Some((_, records)) => records.push(record.clone()),
-                None => self.php_closure_scopes.push((id.clone(), vec![record.clone()])),
+                None => self
+                    .php_closure_scopes
+                    .push((id.clone(), vec![record.clone()])),
             }
             php_own_scope = Some(record);
         }
@@ -1912,7 +1916,9 @@ impl<'a, 't> Engine<'a, 't> {
                     Some(scope) => (scope.no_this, scope.in_trait),
                     None => {
                         let no_this = n.kind_name() != "method_declaration"
-                            || children(n).iter().any(|c| c.kind_name() == "static_modifier");
+                            || children(n)
+                                .iter()
+                                .any(|c| c.kind_name() == "static_modifier");
                         let mut owner = n.parent();
                         while let Some(o) = owner {
                             if matches!(
@@ -1934,7 +1940,8 @@ impl<'a, 't> Engine<'a, 't> {
                         )
                     }
                 };
-                self.php_callable_stack.push((id.clone(), no_this, in_trait));
+                self.php_callable_stack
+                    .push((id.clone(), no_this, in_trait));
                 self.walk(body, parent);
                 self.php_callable_stack.pop();
             }
