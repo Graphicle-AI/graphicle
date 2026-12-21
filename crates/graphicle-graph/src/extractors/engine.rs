@@ -302,6 +302,7 @@ pub(crate) struct Engine<'a, 't> {
     /// `(id, has no $this, in a trait)`; and the rebinding memo (Graphify
     /// 0.9.132, #6084).
     pub php_closure_scopes: Vec<(String, Vec<PhpClosureScope>)>,
+    pub php_closure_index: BTreeMap<String, usize>,
     pub php_callable_stack: Vec<(String, bool, bool)>,
     pub php_rebind_cache: PhpRebindCache<'t>,
     /// Lua: method id -> the table it is attached to (`Animal` for
@@ -1846,11 +1847,14 @@ impl<'a, 't> Engine<'a, 't> {
                 rebound: php_closure_rebinding(n, self.source, &mut self.php_rebind_cache),
                 lines: [n.start_position().row + 1, n.end_position().row + 1],
             };
-            match self.php_closure_scopes.iter_mut().find(|(k, _)| *k == id) {
-                Some((_, records)) => records.push(record.clone()),
-                None => self
-                    .php_closure_scopes
-                    .push((id.clone(), vec![record.clone()])),
+            match self.php_closure_index.get(&id) {
+                Some(&at) => self.php_closure_scopes[at].1.push(record.clone()),
+                None => {
+                    self.php_closure_index
+                        .insert(id.clone(), self.php_closure_scopes.len());
+                    self.php_closure_scopes
+                        .push((id.clone(), vec![record.clone()]));
+                }
             }
             php_own_scope = Some(record);
         }
@@ -2840,6 +2844,7 @@ pub fn extract_generic_with(
         },
         php_closures: BTreeMap::new(),
         php_closure_scopes: vec![],
+        php_closure_index: BTreeMap::new(),
         php_callable_stack: vec![],
         php_rebind_cache: PhpRebindCache::default(),
         lua_self_table: Table::new(),

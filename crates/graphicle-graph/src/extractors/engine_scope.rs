@@ -902,7 +902,11 @@ fn python_condition_needs_type_checking(cond: Option<Node<'_>>, source: &[u8]) -
                 if c.child_by_field_name("operator")
                     .is_some_and(|o| o.kind_name() == "and") =>
             {
-                pending.extend(["left", "right"].iter().filter_map(|side| c.child_by_field_name(side)));
+                pending.extend(
+                    ["left", "right"]
+                        .iter()
+                        .filter_map(|side| c.child_by_field_name(side)),
+                );
                 false
             }
             _ => false,

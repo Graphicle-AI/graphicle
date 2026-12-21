@@ -4476,7 +4476,8 @@ fn php_closure_use(value: Node<'_>, src: &[u8]) -> &'static str {
         let text = read_text(node, src);
         match node.kind_name() {
             "string" | "encapsed_string" => {
-                return text.len() >= 2 && &text[1..text.len() - 1] == "static";
+                // `get`: a malformed string may end inside a character.
+                return text.len() >= 2 && text.get(1..text.len() - 1) == Some("static");
             }
             "name" => return text.to_lowercase() == "__class__",
             "class_constant_access_expression" if text.to_lowercase().ends_with("::class") => {}
@@ -4679,11 +4680,15 @@ fn php_variable_index<'t>(
         return index.clone();
     }
     let mut index: PhpVariableIndex<'t> = BTreeMap::new();
-    let mut pending: Vec<(Node<'t>, Vec<Node<'t>>)> = vec![(body, vec![])];
+    // The closure chain is shared by every node under one closure: a new
+    // copy is made only on entering a nested closure.
+    let mut pending: Vec<(Node<'t>, Rc<Vec<Node<'t>>>)> = vec![(body, Rc::new(vec![]))];
     while let Some((node, mut chain)) = pending.pop() {
         if node.id() != body.id() {
             if matches!(node.kind_name(), "anonymous_function" | "arrow_function") {
-                chain.push(node);
+                let mut longer = (*chain).clone();
+                longer.push(node);
+                chain = Rc::new(longer);
             } else if matches!(
                 node.kind_name(),
                 "method_declaration" | "function_definition"
@@ -4696,7 +4701,7 @@ fn php_variable_index<'t>(
             index
                 .entry(read_text(node, src))
                 .or_default()
-                .push((node, chain.clone()));
+                .push((node, (*chain).clone()));
         }
         let mut cursor = node.walk();
         let kids = node.children(&mut cursor).collect::<Vec<_>>();
