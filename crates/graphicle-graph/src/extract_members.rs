@@ -5417,6 +5417,199 @@ pub fn go_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mu
     append(edges, added);
     apply_parks(nodes, parked, "go");
 }
+/// `_rust_mod_path_matches` (Graphify 0.9.132, #6195): Rust module path
+/// segments matched right to left against a `.rs` file's path: the last is
+/// the defining module (`<seg>.rs` or `<seg>/mod.rs`, `crate` a `lib.rs` or
+/// `main.rs`), each other one the next parent directory, up to `crate`,
+/// `super` or `self`.
+fn rust_mod_path_matches(segments: &[&str], file: &str) -> bool {
+    let Some((&last, rest)) = segments.split_last() else {
+        return false;
+    };
+    let path = Path::new(file);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    if last == "crate" {
+        return matches!(stem, "lib" | "main");
+    }
+    if matches!(last, "super" | "self") {
+        return false;
+    }
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let mut cursor = if stem == last {
+        parent
+    } else if stem == "mod" && parent.file_name().and_then(|s| s.to_str()) == Some(last) {
+        parent.parent().unwrap_or(Path::new(""))
+    } else {
+        return false;
+    };
+    for seg in rest.iter().rev() {
+        if matches!(*seg, "crate" | "super" | "self") {
+            break;
+        }
+        if cursor.file_name().and_then(|s| s.to_str()).unwrap_or("") != *seg {
+            return false;
+        }
+        cursor = cursor.parent().unwrap_or(Path::new(""));
+    }
+    true
+}
+/// `_resolve_rust_associated_fn_calls` (Graphify 0.9.132, #6195): a Rust
+/// associated function called across files, `crate::util::Boxed::make()` or
+/// a `use`-imported `Boxed::make()`, binds the one `make` of the one type
+/// of that name in the caller's crate: a module path must name the type's
+/// file, a bare type must be declared in the caller's file or imported by
+/// it. Ambiguous or external types bind nothing.
+pub fn rust_associated_fn_calls<P: PerFile, E: Rec>(
+    per: &[P],
+    nodes: &[Value],
+    edges: &mut Vec<E>,
+) {
+    let raw = raw_calls_of(per)
+        .filter(|rc| {
+            truthy(at(*rc, "is_scoped_call"))
+                && !rs(*rc, "scope_qualifier").is_empty()
+                && !rs(*rc, "callee").is_empty()
+                && !rs(*rc, "caller_nid").is_empty()
+                && rs(*rc, "source_file").ends_with(".rs")
+        })
+        .collect::<Vec<_>>();
+    if raw.is_empty() {
+        return;
+    }
+    let edges_ro: &[E] = edges;
+    let contains_targets = edges_ro
+        .iter()
+        .filter(|e| rs(*e, "relation") == "contains")
+        .map(|e| rs(e, "target"))
+        .collect::<FxHashSet<_>>();
+    type CrateKey = (Option<String>, String);
+    let mut crate_nodes: FxHashMap<CrateKey, Vec<&str>> = FxHashMap::default();
+    let mut crate_decls: FxHashMap<CrateKey, Vec<&str>> = FxHashMap::default();
+    let mut nid_to_file: FxHashMap<&str, &str> = FxHashMap::default();
+    let mut file_nid_by_path: FxHashMap<&str, &str> = FxHashMap::default();
+    let mut by_id: FxHashMap<&str, &Value> = FxHashMap::default();
+    for n in nodes {
+        by_id.insert(s(n, "id"), n);
+        let file = s(n, "source_file");
+        let id = s(n, "id");
+        if !file.ends_with(".rs") || id.is_empty() {
+            continue;
+        }
+        nid_to_file.insert(id, file);
+        let key = (
+            crate::symbol_resolution::rust_crate_root(file),
+            s(n, "label").to_string(),
+        );
+        crate_nodes.entry(key.clone()).or_default().push(id);
+        if contains_targets.contains(id) {
+            crate_decls.entry(key).or_default().push(id);
+        }
+        if Path::new(file).file_name().and_then(|f| f.to_str()) == Some(s(n, "label")) {
+            file_nid_by_path.insert(file, id);
+        }
+    }
+    let file_path_by_nid = file_nid_by_path
+        .iter()
+        .map(|(path, id)| (*id, *path))
+        .collect::<FxHashMap<_, _>>();
+    let mut methods: FxHashMap<(&str, String), BTreeSet<&str>> = FxHashMap::default();
+    let mut imported: FxHashMap<&str, FxHashSet<&str>> = FxHashMap::default();
+    for e in edges_ro {
+        let (src, tgt) = (rs(e, "source"), rs(e, "target"));
+        match rs(e, "relation") {
+            "method" => {
+                if let Some(target) = by_id.get(tgt) {
+                    let name = s(target, "label")
+                        .trim_matches(['(', ')'])
+                        .trim_start_matches('.')
+                        .to_string();
+                    methods.entry((src, name)).or_default().insert(tgt);
+                }
+            }
+            "imports_from" if !tgt.is_empty() => {
+                if let Some(path) = file_path_by_nid.get(src) {
+                    imported.entry(*path).or_default().insert(tgt);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut seen = pairs(edges_ro, true);
+    let mut added = vec![];
+    let empty: Vec<&str> = vec![];
+    for rc in raw {
+        let segments = rs(rc, "scope_qualifier")
+            .split("::")
+            .map(|seg| seg.split('<').next().unwrap_or("").trim())
+            .filter(|seg| !seg.is_empty())
+            .collect::<Vec<_>>();
+        let Some((&type_name, mod_segments)) = segments.split_last() else {
+            continue;
+        };
+        if !type_name.chars().next().is_some_and(char::is_uppercase) || type_name == "Self" {
+            continue;
+        }
+        let caller_file = rs(rc, "source_file");
+        let key = (
+            crate::symbol_resolution::rust_crate_root(caller_file),
+            type_name.to_string(),
+        );
+        let decls = crate_decls.get(&key).unwrap_or(&empty);
+        let all_type_nodes = crate_nodes.get(&key).unwrap_or(&empty);
+        let owners: Vec<&str> = if !mod_segments.is_empty() {
+            let matching = decls
+                .iter()
+                .copied()
+                .filter(|id| {
+                    rust_mod_path_matches(mod_segments, nid_to_file.get(id).copied().unwrap_or(""))
+                })
+                .collect::<Vec<_>>();
+            if matching.len() != 1 {
+                continue;
+            }
+            if decls.len() <= 1 {
+                all_type_nodes.clone()
+            } else {
+                let decl_file = nid_to_file.get(matching[0]).copied().unwrap_or("");
+                all_type_nodes
+                    .iter()
+                    .copied()
+                    .filter(|id| nid_to_file.get(id).copied().unwrap_or("") == decl_file)
+                    .collect()
+            }
+        } else {
+            let [decl] = decls[..] else {
+                continue;
+            };
+            let decl_file = nid_to_file.get(decl).copied().unwrap_or("");
+            let imports = imported.get(caller_file);
+            let is_imported = |id: Option<&str>| {
+                id.is_some_and(|id| imports.is_some_and(|i| i.contains(id)))
+            };
+            if decl_file != caller_file
+                && !is_imported(Some(decl))
+                && !is_imported(file_nid_by_path.get(decl_file).copied())
+            {
+                continue;
+            }
+            all_type_nodes.clone()
+        };
+        let callee = rs(rc, "callee").to_string();
+        let mut candidates: BTreeSet<&str> = BTreeSet::new();
+        for owner in owners {
+            if let Some(found) = methods.get(&(owner, callee.clone())) {
+                candidates.extend(found.iter().copied());
+            }
+        }
+        if candidates.len() != 1 {
+            continue;
+        }
+        let target = candidates.into_iter().next().unwrap();
+        emit(&mut added, &mut seen, rc, target, "calls", true);
+    }
+    drop(seen);
+    append(edges, added);
+}
 pub fn rust_self_calls<P: PerFile, E: Rec>(per: &[P], nodes: &[Value], edges: &mut Vec<E>) {
     let mut labels: Index = BTreeMap::new();
     let mut impls: Index = BTreeMap::new();

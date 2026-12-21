@@ -766,25 +766,49 @@ pub fn python_property_reads(
     }
     out
 }
+/// `_python_condition_needs_type_checking` (Graphify 0.9.132, #6079): the
+/// condition holds only while `TYPE_CHECKING` does: `TYPE_CHECKING`,
+/// `<module>.TYPE_CHECKING`, parenthesized, or one operand of `and`.
+fn python_condition_needs_type_checking(cond: Option<Node<'_>>, source: &[u8]) -> bool {
+    let mut cond = cond;
+    while let Some(c) = cond
+        && c.kind_name() == "parenthesized_expression"
+        && c.named_child_count() == 1
+    {
+        cond = c.named_child(0);
+    }
+    let Some(c) = cond else {
+        return false;
+    };
+    match c.kind_name() {
+        "attribute" => c
+            .child_by_field_name("attribute")
+            .is_some_and(|a| read_text(a, source) == "TYPE_CHECKING"),
+        "identifier" => read_text(c, source) == "TYPE_CHECKING",
+        "boolean_operator" => {
+            c.child_by_field_name("operator")
+                .is_some_and(|o| o.kind_name() == "and")
+                && ["left", "right"].iter().any(|side| {
+                    python_condition_needs_type_checking(c.child_by_field_name(side), source)
+                })
+        }
+        _ => false,
+    }
+}
 /// `_python_under_type_checking` (0.9.80, #4179): `node` sits in the body of
 /// an `if TYPE_CHECKING:` (or `if <module>.TYPE_CHECKING:`) block. The
 /// `else:` branch and `if not TYPE_CHECKING:` run at import time.
+/// Since Graphify 0.9.132 (#6079) also as one operand of `and` (`if
+/// TYPE_CHECKING and DEBUG:`); `or` can run at import time.
 pub fn python_under_type_checking(node: Node<'_>, source: &[u8]) -> bool {
     let mut child = node;
     let mut parent = node.parent();
     while let Some(p) = parent {
         if matches!(p.kind_name(), "if_statement" | "elif_clause")
             && p.child_by_field_name("consequence") == Some(child)
+            && python_condition_needs_type_checking(p.child_by_field_name("condition"), source)
         {
-            let mut cond = p.child_by_field_name("condition");
-            if let Some(c) = cond.filter(|c| c.kind_name() == "attribute") {
-                cond = c.child_by_field_name("attribute");
-            }
-            if cond.is_some_and(|c| {
-                c.kind_name() == "identifier" && read_text(c, source) == "TYPE_CHECKING"
-            }) {
-                return true;
-            }
+            return true;
         }
         child = p;
         parent = p.parent();

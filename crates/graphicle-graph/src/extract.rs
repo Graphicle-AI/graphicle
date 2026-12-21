@@ -566,6 +566,11 @@ pub fn register_resolvers() {
         member_pass!("rust_self_member_calls", [".rs"], |p, n, e| {
             members::rust_self_calls(p, n, e)
         });
+        // Rust associated functions called across files (Graphify 0.9.132,
+        // #6195).
+        member_pass!("rust_associated_fn_calls", [".rs"], |p, n, e| {
+            members::rust_associated_fn_calls(p, n, e)
+        });
         add(
             "vbnet_partial_calls",
             &[".vb"],

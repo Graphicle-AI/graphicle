@@ -3390,3 +3390,529 @@ mod python_type_ref_tests {
         );
     }
 }
+/// `_KOTLIN_MEMBER_BODY_TYPES`: the bodies whose functions are members.
+const KOTLIN_MEMBER_BODY_TYPES: [&str; 2] = ["class_body", "enum_class_body"];
+/// The basic types a Kotlin literal argument has (Graphify 0.9.132, #6118).
+const KOTLIN_LITERAL_TYPES: [&str; 9] = [
+    "Int", "Long", "Short", "Byte", "Double", "Float", "String", "Char", "Boolean",
+];
+/// `_KOTLIN_LITERAL_FITS`: the parameter types a literal of each type fits;
+/// an integer literal also fits the narrower and wider integer types when
+/// that is the expected type, though Kotlin prefers the exact one.
+fn kotlin_literal_fits(literal: &str) -> &'static [&'static str] {
+    match literal {
+        "Int" => &["Int", "Long", "Short", "Byte"],
+        "Long" => &["Long"],
+        "Double" => &["Double"],
+        "Float" => &["Float"],
+        "String" => &["String"],
+        "Char" => &["Char"],
+        "Boolean" => &["Boolean"],
+        _ => &[],
+    }
+}
+/// `_KOTLIN_INT_RANGES`.
+fn kotlin_int_range(ty: &str) -> Option<(i128, i128)> {
+    match ty {
+        "Byte" => Some((-(1 << 7), (1 << 7) - 1)),
+        "Short" => Some((-(1 << 15), (1 << 15) - 1)),
+        "Int" => Some((-(1 << 31), (1 << 31) - 1)),
+        _ => None,
+    }
+}
+/// The parameters of a Kotlin function, in order: names, types (`vararg `
+/// prefixed) and whether each must be passed (no default, not `vararg`).
+#[derive(Clone, Debug, Default)]
+pub struct KotlinParams {
+    pub names: Vec<String>,
+    pub types: Vec<String>,
+    pub required: Vec<bool>,
+}
+/// One parameter of a Kotlin `function_value_parameters`: its name, type
+/// text (whitespace removed), `vararg` and default flags.
+fn kotlin_parameters(node: Node<'_>, source: &[u8]) -> Vec<(String, String, bool, bool)> {
+    let Some(params) = first_child(node, &["function_value_parameters"]) else {
+        return vec![];
+    };
+    let kids = children(params);
+    let mut out = vec![];
+    let mut pending_vararg = false;
+    for (i, c) in kids.iter().enumerate() {
+        match c.kind_name() {
+            "parameter_modifiers" => {
+                pending_vararg = children(*c).iter().any(|m| {
+                    m.kind_name() == "parameter_modifier" && read_text(*m, source).trim() == "vararg"
+                });
+            }
+            "parameter" => {
+                let parts = children(*c);
+                let type_text = parts
+                    .iter()
+                    .find(|x| {
+                        x.is_named() && !matches!(x.kind_name(), "identifier" | "simple_identifier")
+                    })
+                    .map(|t| read_text(*t, source).split_whitespace().collect::<String>())
+                    .unwrap_or_default();
+                let name = parts
+                    .iter()
+                    .find(|x| matches!(x.kind_name(), "identifier" | "simple_identifier"))
+                    .map(|x| read_text(*x, source).trim().to_string())
+                    .unwrap_or_default();
+                // The default follows the parameter node; accept it inside too.
+                let has_default = kids.get(i + 1).is_some_and(|n| n.kind_name() == "=")
+                    || parts.iter().any(|x| x.kind_name() == "=");
+                out.push((name, type_text, pending_vararg, has_default));
+                pending_vararg = false;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+/// `_kotlin_function_signature` (Graphify 0.9.132, #6118): the parameter
+/// type signature that tells a Kotlin function's overloads apart
+/// (`String,Int,vararg Int`, `Recv.` before an extension's, `companion `
+/// before a companion member's), and the argument counts it accepts
+/// (`arity`, `min_arity` with defaults or a `vararg`, `variadic`).
+pub fn kotlin_function_signature(node: Node<'_>, source: &[u8]) -> (String, Value) {
+    let mut parts = vec![];
+    let (mut arity, mut required, mut variadic) = (0i64, 0i64, false);
+    for (_, text, vararg, has_default) in kotlin_parameters(node, source) {
+        if vararg {
+            parts.push(format!("vararg {text}"));
+            variadic = true;
+        } else {
+            parts.push(text);
+            if !has_default {
+                required += 1;
+            }
+        }
+        arity += 1;
+    }
+    let mut meta = json!({"arity": arity});
+    if variadic {
+        meta["variadic"] = json!(true);
+    }
+    if variadic || required != arity {
+        meta["min_arity"] = json!(required);
+    }
+    let mut signature = parts.join(",");
+    // `fun String.greet()` and `fun Int.greet()` can sit side by side.
+    let kids = children(node);
+    if let Some(dot) = kids.iter().position(|c| c.kind_name() == ".")
+        && dot > 0
+        && kids[dot - 1].is_named()
+    {
+        let receiver = read_text(kids[dot - 1], source)
+            .split_whitespace()
+            .collect::<String>();
+        signature = format!("{receiver}.{signature}");
+    }
+    // A companion `fun clear()` may sit beside the class's own `fun clear()`.
+    if let Some(body) = node.parent()
+        && KOTLIN_MEMBER_BODY_TYPES.contains(&body.kind_name())
+        && body
+            .parent()
+            .is_some_and(|p| p.kind_name() == "companion_object")
+    {
+        signature = format!("companion {signature}");
+    }
+    (signature, meta)
+}
+/// The parameter names, types and required flags of a Kotlin function.
+pub fn kotlin_params(node: Node<'_>, source: &[u8]) -> KotlinParams {
+    let mut out = KotlinParams::default();
+    for (name, text, vararg, has_default) in kotlin_parameters(node, source) {
+        out.names.push(name);
+        out.types.push(if vararg {
+            format!("vararg {text}")
+        } else {
+            text
+        });
+        out.required.push(!has_default && !vararg);
+    }
+    out
+}
+/// `_kotlin_is_lambda_wrapper`: the `call_expression` a bare trailing
+/// lambda adds around a call.
+fn kotlin_is_lambda_wrapper(node: Node<'_>) -> bool {
+    let kids = children(node);
+    node.kind_name() == "call_expression"
+        && kids.len() == 2
+        && kids[0].kind_name() == "call_expression"
+        && kids[1].kind_name() == "annotated_lambda"
+}
+/// The outermost call a bare trailing lambda wraps `call` in.
+fn kotlin_outer_call(mut call: Node<'_>) -> Node<'_> {
+    while let Some(parent) = call.parent()
+        && kotlin_is_lambda_wrapper(parent)
+        && children(parent).first() == Some(&call)
+    {
+        call = parent;
+    }
+    call
+}
+/// `_kotlin_argc` (Graphify 0.9.132, #6118): the argument count of a
+/// Kotlin `call_expression`, a trailing lambda included; `None` for a
+/// spread (`run(*items)`) or anything else.
+pub fn kotlin_argc(call: Node<'_>) -> Option<i64> {
+    if call.kind_name() != "call_expression" {
+        return None;
+    }
+    let mut current = Some(kotlin_outer_call(call));
+    let mut argc = 0;
+    while let Some(level) = current {
+        let mut inner = None;
+        for c in children(level) {
+            match c.kind_name() {
+                "call_expression" => {
+                    if kotlin_is_lambda_wrapper(level) {
+                        inner = Some(c);
+                    }
+                }
+                "value_arguments" => {
+                    for a in children(c)
+                        .into_iter()
+                        .filter(|a| a.kind_name() == "value_argument")
+                    {
+                        if children(a)
+                            .iter()
+                            .any(|x| matches!(x.kind_name(), "*" | "spread_expression"))
+                        {
+                            return None;
+                        }
+                        argc += 1;
+                    }
+                }
+                "annotated_lambda" => argc += 1,
+                _ => {}
+            }
+        }
+        current = inner;
+    }
+    Some(argc)
+}
+/// `_kotlin_in_companion`: whether `node` sits in a companion object
+/// rather than its class.
+pub fn kotlin_in_companion(node: Node<'_>) -> bool {
+    let mut n = node.parent();
+    while let Some(p) = n {
+        match p.kind_name() {
+            "companion_object" => return true,
+            "class_declaration" | "object_declaration" | "object_literal" => return false,
+            _ => n = p.parent(),
+        }
+    }
+    false
+}
+/// One value argument of a Kotlin call: a spread (`*items`) or its
+/// expression.
+#[derive(Clone, Copy)]
+enum KotlinArg<'t> {
+    Spread,
+    Expr(Option<Node<'t>>),
+}
+type KotlinArgs<'t> = (Vec<(Option<String>, KotlinArg<'t>)>, usize);
+/// `_kotlin_call_args`: the value arguments of a Kotlin call as `(name,
+/// argument)` (`None` for a positional one) and its trailing lambda count.
+fn kotlin_call_args<'t>(call: Node<'t>, source: &[u8]) -> Option<KotlinArgs<'t>> {
+    if call.kind_name() != "call_expression" {
+        return None;
+    }
+    let mut levels = vec![];
+    let mut current = Some(kotlin_outer_call(call));
+    while let Some(level) = current {
+        levels.push(level);
+        current = kotlin_is_lambda_wrapper(level)
+            .then(|| children(level).first().copied())
+            .flatten();
+    }
+    let mut args = vec![];
+    let mut lambdas = 0;
+    for level in levels.into_iter().rev() {
+        for c in children(level) {
+            match c.kind_name() {
+                "annotated_lambda" => lambdas += 1,
+                "value_arguments" => {
+                    for a in children(c)
+                        .into_iter()
+                        .filter(|a| a.kind_name() == "value_argument")
+                    {
+                        let kids = children(a);
+                        if kids
+                            .iter()
+                            .any(|x| matches!(x.kind_name(), "*" | "spread_expression"))
+                        {
+                            args.push((None, KotlinArg::Spread));
+                        } else if kids.len() >= 3
+                            && kids[1].kind_name() == "="
+                            && matches!(kids[0].kind_name(), "identifier" | "simple_identifier")
+                        {
+                            args.push((
+                                Some(read_text(kids[0], source).trim().to_string()),
+                                KotlinArg::Expr(Some(kids[2])),
+                            ));
+                        } else {
+                            args.push((
+                                None,
+                                KotlinArg::Expr(kids.iter().find(|x| x.is_named()).copied()),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some((args, lambdas))
+}
+/// A parameter type with `vararg `, a trailing `?` and `kotlin.` removed.
+fn kotlin_bare_type(ty: &str) -> &str {
+    let ty = ty.strip_prefix("vararg ").unwrap_or(ty);
+    let ty = ty.strip_suffix('?').unwrap_or(ty);
+    ty.strip_prefix("kotlin.").unwrap_or(ty)
+}
+/// `_kotlin_bind_args`: the parameter each argument lands on, or `None`
+/// when the overload cannot take the call. Positional arguments fill the
+/// free parameters in order (a `vararg` takes the rest), named ones go to
+/// their parameter and a trailing lambda to the last; every parameter
+/// without a default must get an argument.
+fn kotlin_bind_args(
+    args: &[(Option<String>, KotlinArg<'_>)],
+    lambdas: usize,
+    params: &KotlinParams,
+) -> Option<Vec<usize>> {
+    let n = params.types.len();
+    let vararg = params.types.iter().position(|t| t.starts_with("vararg "));
+    let mut bound = vec![false; n];
+    let mut out = vec![];
+    let mut pos = 0;
+    for (name, _) in args {
+        if name.is_none() {
+            // A named argument in its own position lets positional ones
+            // follow it.
+            while pos < n && bound[pos] && Some(pos) != vararg {
+                pos += 1;
+            }
+        }
+        let i = if let Some(name) = name {
+            let i = params.names.iter().position(|p| p == name)?;
+            if bound[i] {
+                return None;
+            }
+            i
+        } else if let Some(v) = vararg.filter(|v| pos >= *v) {
+            v
+        } else if pos < n {
+            pos += 1;
+            pos - 1
+        } else {
+            return None;
+        };
+        bound[i] = true;
+        out.push(i);
+    }
+    if lambdas > 0 {
+        if lambdas > 1 || n == 0 || (bound[n - 1] && Some(n - 1) != vararg) {
+            return None;
+        }
+        // A lambda cannot be an Int or a String; other types may be
+        // function types.
+        if KOTLIN_LITERAL_TYPES.contains(&kotlin_bare_type(&params.types[n - 1])) {
+            return None;
+        }
+        bound[n - 1] = true;
+    }
+    if params
+        .required
+        .iter()
+        .zip(&bound)
+        .any(|(required, bound)| *required && !bound)
+    {
+        return None;
+    }
+    Some(out)
+}
+/// `_kotlin_named_args`: the names of a Kotlin call's named arguments.
+pub fn kotlin_named_args(call: Node<'_>, source: &[u8]) -> Vec<String> {
+    let Some(args) = first_child(call, &["value_arguments"]) else {
+        return vec![];
+    };
+    children(args)
+        .into_iter()
+        .filter(|a| a.kind_name() == "value_argument")
+        .filter_map(|a| {
+            let kids = children(a);
+            (kids.len() >= 3
+                && kids[1].kind_name() == "="
+                && matches!(kids[0].kind_name(), "identifier" | "simple_identifier"))
+            .then(|| read_text(kids[0], source).trim().to_string())
+        })
+        .collect()
+}
+/// `_kotlin_int_value`: the value of a Kotlin integer literal (`1_000`,
+/// `0x7F`, `0b101`, `2L`); one past the i128 range saturates.
+fn kotlin_int_value(text: &str) -> Option<i128> {
+    let t = text
+        .replace(['_', ' '], "")
+        .trim_end_matches(['l', 'L'])
+        .to_lowercase();
+    let negative = t.starts_with('-');
+    let t = t.trim_start_matches(['+', '-']);
+    let (digits, radix) = if let Some(hex) = t.strip_prefix("0x") {
+        (hex, 16)
+    } else if let Some(bin) = t.strip_prefix("0b") {
+        (bin, 2)
+    } else {
+        (t, 10)
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    let value = i128::from_str_radix(digits, radix).unwrap_or(i128::MAX);
+    Some(if negative { -value } else { value })
+}
+/// `_kotlin_literal_type`: the type of a literal argument (`"s"`, `1`,
+/// `-2L`, `true`), else `None`.
+fn kotlin_literal_type(arg: Node<'_>, source: &[u8]) -> Option<&'static str> {
+    let kind = arg.kind_name();
+    let text = read_text(arg, source);
+    let text = text.trim();
+    let kids = children(arg);
+    if kind == "unary_expression" && kids.len() == 2 && matches!(kids[0].kind_name(), "-" | "+") {
+        // `-1000`: a signed number literal has the type of the number.
+        let operand = kids[1];
+        if !matches!(operand.kind_name(), "number_literal" | "float_literal") {
+            return None;
+        }
+        let at = kotlin_literal_type(operand, source);
+        let value = if at == Some("Int") {
+            kotlin_int_value(text)
+        } else {
+            None
+        };
+        if value.is_some_and(|v| v < kotlin_int_range("Int").unwrap().0) {
+            return Some("Long");
+        }
+        return at;
+    }
+    match kind {
+        "string_literal" | "multiline_string_literal" => Some("String"),
+        "character_literal" => Some("Char"),
+        "number_literal" => {
+            if text.trim_end_matches(['l', 'L']).ends_with(['u', 'U']) {
+                return None; // unsigned
+            }
+            if text.ends_with(['L', 'l']) {
+                return Some("Long");
+            }
+            // A literal past Int's range is a Long literal even without `L`.
+            if kotlin_int_value(text).is_some_and(|v| v > kotlin_int_range("Int").unwrap().1) {
+                return Some("Long");
+            }
+            Some("Int")
+        }
+        "float_literal" => Some(if text.ends_with(['f', 'F']) {
+            "Float"
+        } else {
+            "Double"
+        }),
+        "boolean_literal" => Some("Boolean"),
+        "identifier" if matches!(text, "true" | "false") => Some("Boolean"),
+        _ => None,
+    }
+}
+/// A Kotlin overload as the engine keeps it: `(signature, id, metadata)`.
+pub type KotlinOverload = (String, String, Value);
+/// `_kotlin_applicable` (Graphify 0.9.132, #6118): the overloads whose
+/// parameters can take the call's arguments; empty when the call cannot be
+/// read or none fit.
+pub fn kotlin_applicable(
+    overloads: &[KotlinOverload],
+    call: Node<'_>,
+    source: &[u8],
+    params: &BTreeMap<String, KotlinParams>,
+) -> Vec<KotlinOverload> {
+    let Some((args, lambdas)) = kotlin_call_args(call, source) else {
+        return vec![];
+    };
+    overloads
+        .iter()
+        .filter(|(_, id, _)| {
+            params
+                .get(id)
+                .is_some_and(|p| kotlin_bind_args(&args, lambdas, p).is_some())
+        })
+        .cloned()
+        .collect()
+}
+/// `_kotlin_pick_by_literals` (Graphify 0.9.132, #6118): the one overload
+/// the call's literal arguments fit. Same-arity overloads (`show(Int)` /
+/// `show(String)`) differ only by type; a literal's type is known, which
+/// rules out a different basic parameter type. A named argument is checked
+/// against the parameter it names; anything else is not judged.
+pub fn kotlin_pick_by_literals(
+    overloads: &[KotlinOverload],
+    call: Node<'_>,
+    source: &[u8],
+    params: &BTreeMap<String, KotlinParams>,
+) -> Option<String> {
+    let (args, lambdas) = kotlin_call_args(call, source)?;
+    let mut arg_types = vec![];
+    let mut arg_values = vec![];
+    for (_, arg) in &args {
+        let at = match arg {
+            KotlinArg::Expr(Some(expr)) => kotlin_literal_type(*expr, source),
+            _ => None,
+        };
+        arg_types.push(at);
+        arg_values.push(match arg {
+            KotlinArg::Expr(Some(expr)) if at == Some("Int") => {
+                kotlin_int_value(read_text(*expr, source).trim())
+            }
+            _ => None,
+        });
+    }
+    if arg_types.iter().all(Option::is_none) && args.iter().all(|(name, _)| name.is_none()) {
+        return None;
+    }
+    let fit = |id: &str, exact: bool| -> bool {
+        let Some(info) = params.get(id) else {
+            return false;
+        };
+        let Some(slots) = kotlin_bind_args(&args, lambdas, info) else {
+            return false;
+        };
+        for (i, at) in arg_types.iter().enumerate() {
+            let Some(at) = at else { continue };
+            let pt = kotlin_bare_type(&info.types[slots[i]]);
+            if !KOTLIN_LITERAL_TYPES.contains(&pt) {
+                continue; // Any, generics, own types: not judged
+            }
+            let mismatch = if exact {
+                pt != *at
+            } else {
+                !kotlin_literal_fits(at).contains(&pt)
+            };
+            if mismatch {
+                return false;
+            }
+            // `pick(1000)` cannot mean pick(Byte): the value has to fit.
+            if let Some((low, high)) = kotlin_int_range(pt)
+                && let Some(value) = arg_values[i]
+                && !(low <= value && value <= high)
+            {
+                return false;
+            }
+        }
+        true
+    };
+    let mut fits = overloads
+        .iter()
+        .filter(|(_, id, _)| fit(id, false))
+        .collect::<Vec<_>>();
+    if fits.len() > 1 {
+        fits.retain(|(_, id, _)| fit(id, true));
+    }
+    (fits.len() == 1).then(|| fits[0].1.clone())
+}

@@ -379,12 +379,37 @@ impl<'a, 't> Engine<'a, 't> {
                 }
                 if let Some(target) = target
                     && !children(target).iter().any(|c| c.kind_name() == ".")
-                    && let Some(alias_type) =
-                        super::engine_calls::kotlin_type_name(Some(target), self.source)
-                    && !alias_type.is_empty()
-                    && !kotlin_type_parameters_in_scope(n, self.source).contains(&alias_type)
                 {
-                    self.kotlin_aliases.insert(name.clone(), alias_type);
+                    if let Some(alias_type) =
+                        super::engine_calls::kotlin_type_name(Some(target), self.source)
+                        && !alias_type.is_empty()
+                        && !kotlin_type_parameters_in_scope(n, self.source).contains(&alias_type)
+                    {
+                        self.kotlin_aliases.insert(name.clone(), alias_type);
+                    }
+                    // The alias references its target type (generic
+                    // arguments included), never itself (Graphify 0.9.132,
+                    // #6221).
+                    let mut refs = vec![];
+                    super::engine_types::kotlin_collect_type_refs(
+                        Some(target),
+                        self.source,
+                        false,
+                        &mut refs,
+                    );
+                    for (ref_name, role) in refs {
+                        let target_id = self.ensure(&ref_name, true);
+                        if target_id != id {
+                            self.edge(
+                                &id,
+                                &target_id,
+                                "references",
+                                line,
+                                (role == "generic_arg").then_some("generic_arg"),
+                                Value::Null,
+                            );
+                        }
+                    }
                 }
             }
             for (base, rel, ty) in self.kotlin_bases(n) {

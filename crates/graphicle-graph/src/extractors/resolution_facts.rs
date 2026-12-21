@@ -2591,8 +2591,9 @@ struct StoredPythonSyntax {
     bindings: super::resolution_types::PythonImportSyntax,
     reexports: std::collections::BTreeSet<(i64, String)>,
 }
-/// 4: package re-exports (Graphify 0.9.130, #6030).
-const STORED_PYTHON_SYNTAX_FORMAT: u32 = 4;
+/// 4: package re-exports (Graphify 0.9.130, #6030); 5: every module-level
+/// rebinding of a re-export counts (Graphify 0.9.132, #6079).
+const STORED_PYTHON_SYNTAX_FORMAT: u32 = 5;
 impl PythonSyntax {
     /// The bytes the AST cache keeps for these facts, recorded for `path`.
     pub fn encode(&self, path: &Path) -> Option<Vec<u8>> {
@@ -2641,61 +2642,210 @@ impl PythonSyntax {
         })
     }
 }
-/// `_python_module_bindings` (Graphify 0.9.130, #6030): the start byte of
-/// each module-level `def`, `class` or assignment, by the name it binds,
-/// those in `if`/`try` blocks included. A bare annotation binds nothing.
-fn python_module_bindings(
-    root: tree_sitter::Node<'_>,
+/// `_PYTHON_TARGET_GROUPS` (Graphify 0.9.132, #6079): the target shapes
+/// whose plain names an assignment-like statement binds.
+const PYTHON_TARGET_GROUPS: [&str; 10] = [
+    "pattern_list",
+    "tuple_pattern",
+    "list_pattern",
+    "list_splat_pattern",
+    "tuple",
+    "list",
+    "expression_list",
+    "parenthesized_expression",
+    "list_splat",
+    "as_pattern_target",
+];
+/// `_python_target_names`: the plain names a target binds (`a` and `b` in
+/// `a, (b, x.y) = ...`); an attribute or subscript binds none.
+fn python_target_names(target: Option<tree_sitter::Node<'_>>, source: &[u8]) -> Vec<String> {
+    let mut names = vec![];
+    let mut pending: Vec<tree_sitter::Node<'_>> = target.into_iter().collect();
+    while let Some(node) = pending.pop() {
+        if node.kind_name() == "identifier" {
+            names.push(read_text(node, source));
+        } else if PYTHON_TARGET_GROUPS.contains(&node.kind_name()) {
+            pending.extend(named(node));
+        }
+    }
+    names
+}
+/// `_python_module_bindings` (Graphify 0.9.130, #6030; every binding form
+/// since 0.9.132, #6079): the module-level statements by each name they
+/// bind, those in `if`/`try`/`for`/`with` blocks included: `def`, `class`,
+/// imports, assignments (`=`, `+=`, `:=`), `for` and `with`/`except`
+/// targets, `match` captures, `del` and `type` aliases. A bare annotation
+/// (`x: int`) binds nothing; a lambda is its own scope.
+fn python_module_bindings<'t>(
+    root: tree_sitter::Node<'t>,
     source: &[u8],
-) -> BTreeMap<String, Vec<usize>> {
-    let mut found: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+) -> BTreeMap<String, Vec<tree_sitter::Node<'t>>> {
+    let mut found: BTreeMap<String, Vec<tree_sitter::Node<'t>>> = BTreeMap::new();
+    let mut bind = |names: Vec<String>, node: tree_sitter::Node<'t>| {
+        for name in names {
+            found.entry(name).or_default().push(node);
+        }
+    };
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if matches!(node.kind_name(), "function_definition" | "class_definition") {
-            if let Some(name) = node.child_by_field_name("name") {
-                found
-                    .entry(read_text(name, source))
-                    .or_default()
-                    .push(node.start_byte());
+        match node.kind_name() {
+            "function_definition" | "class_definition" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    bind(vec![read_text(name, source)], node);
+                }
+                continue;
             }
-            continue;
-        }
-        if node.kind_name() == "assignment" && node.child_by_field_name("right").is_some() {
-            let mut targets: Vec<tree_sitter::Node<'_>> =
-                node.child_by_field_name("left").into_iter().collect();
-            while let Some(target) = targets.pop() {
-                match target.kind_name() {
-                    "identifier" => found
-                        .entry(read_text(target, source))
-                        .or_default()
-                        .push(node.start_byte()),
-                    "pattern_list" | "tuple_pattern" | "list_pattern" => {
-                        targets.extend(children(target))
-                    }
-                    _ => {}
+            // Its own scope, even for `:=`.
+            "lambda" => continue,
+            "assignment" => {
+                if node.child_by_field_name("right").is_some() {
+                    bind(
+                        python_target_names(node.child_by_field_name("left"), source),
+                        node,
+                    );
                 }
             }
+            "augmented_assignment" | "for_statement" | "type_alias_statement" => {
+                let mut left = node.child_by_field_name("left");
+                // `type helper = ...`, `type Pair[T] = ...`.
+                if left.is_some_and(|l| l.kind_name() == "type") {
+                    left = left.and_then(|l| named(l).first().copied());
+                }
+                if left.is_some_and(|l| l.kind_name() == "generic_type") {
+                    left = left.and_then(|l| named(l).first().copied());
+                }
+                bind(python_target_names(left, source), node);
+            }
+            "named_expression" => bind(
+                python_target_names(node.child_by_field_name("name"), source),
+                node,
+            ),
+            "as_pattern_target" => bind(python_target_names(Some(node), source), node),
+            "delete_statement" => bind(
+                named(node)
+                    .into_iter()
+                    .flat_map(|c| python_target_names(Some(c), source))
+                    .collect(),
+                node,
+            ),
+            "import_statement" => {
+                let mut cursor = node.walk();
+                let imported = node
+                    .children_by_field_name("name", &mut cursor)
+                    .collect::<Vec<_>>();
+                for imported in imported {
+                    if let Some(alias) = imported.child_by_field_name("alias") {
+                        bind(vec![read_text(alias, source)], node);
+                    } else if let Some(first) = named(imported).first() {
+                        // `import a.b` binds `a`.
+                        bind(vec![read_text(*first, source)], node);
+                    }
+                }
+            }
+            "import_from_statement" => bind(
+                python_imported_names(node, source)
+                    .into_iter()
+                    .map(|(_, local)| local)
+                    .collect(),
+                node,
+            ),
+            "case_clause" => bind(python_match_captures(node, source), node),
+            _ => {}
         }
         stack.extend(children(node));
     }
     found
 }
-/// `_python_import_stays_bound` (Graphify 0.9.130, #6030): whether import
-/// `node` is what leaves `name` bound once the module has run. Not an import
-/// local to a function or class, nor one under `TYPE_CHECKING`. A later
-/// definition or assignment rebinds the name, except in an `except` clause
-/// of the import's own `try`, the fallback for a failed import.
+/// `_python_match_captures` (Graphify 0.9.132, #6079): the names a `case`
+/// pattern binds (`case helper:`, `case [helper, *rest]:`, `case {"k":
+/// helper}:`, `case Point(x=helper):`, `case ... as helper:`). A dotted
+/// value, a class name and the wildcard `_` bind nothing.
+fn python_match_captures(case_clause: tree_sitter::Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut names = vec![];
+    let mut pending = named(case_clause)
+        .into_iter()
+        .filter(|c| c.kind_name() == "case_pattern")
+        .collect::<Vec<_>>();
+    while let Some(node) = pending.pop() {
+        if node.kind_name() == "dotted_name" {
+            if node.named_child_count() == 1 {
+                names.push(read_text(node, source));
+            }
+            continue;
+        }
+        if matches!(node.kind_name(), "splat_pattern" | "as_pattern") {
+            names.extend(
+                named(node)
+                    .into_iter()
+                    .filter(|c| c.kind_name() == "identifier")
+                    .map(|c| read_text(c, source)),
+            );
+        }
+        let mut kids = named(node);
+        if node.kind_name() == "class_pattern"
+            && kids.first().is_some_and(|c| c.kind_name() == "dotted_name")
+        {
+            // The class being matched, not a capture.
+            kids.remove(0);
+        }
+        pending.extend(kids);
+    }
+    names.retain(|n| n != "_");
+    names
+}
+/// `_python_branches` (Graphify 0.9.132, #6079): for each `if` or `match`
+/// around `node`, the id of the branch block it sits in, by the
+/// statement's id (a `match` by its body).
+fn python_branches(node: tree_sitter::Node<'_>) -> BTreeMap<usize, usize> {
+    let mut branches = BTreeMap::new();
+    let mut current = Some(node);
+    while let Some(n) = current {
+        let parent = n.parent();
+        if n.kind_name() == "block"
+            && let Some(p) = parent
+        {
+            match p.kind_name() {
+                "if_statement" => {
+                    branches.insert(p.id(), n.id());
+                }
+                "elif_clause" | "else_clause" => {
+                    if let Some(grand) = p.parent().filter(|g| g.kind_name() == "if_statement") {
+                        branches.insert(grand.id(), n.id());
+                    }
+                }
+                "case_clause" => {
+                    if let Some(grand) = p.parent() {
+                        branches.insert(grand.id(), n.id());
+                    }
+                }
+                _ => {}
+            }
+        }
+        current = parent;
+    }
+    branches
+}
+/// `_python_import_stays_bound` (Graphify 0.9.130, #6030; 0.9.132,
+/// #6079): whether import `node` is what leaves `name` bound once the
+/// module has run. Not an import local to a function or class, nor one
+/// under `TYPE_CHECKING`. Any later module-level binding of the name
+/// rebinds it, except one under `TYPE_CHECKING`, one in an `except` clause
+/// of the import's own `try` (the fallback for a failed import, and so is
+/// an import in that clause), and an import in another branch of the same
+/// `if` or `match`: only one runs, so both stay candidates.
 fn python_import_stays_bound(
     node: tree_sitter::Node<'_>,
     name: &str,
     source: &[u8],
-    bindings: &BTreeMap<String, Vec<usize>>,
+    bindings: &BTreeMap<String, Vec<tree_sitter::Node<'_>>>,
 ) -> bool {
     if super::engine_scope::python_under_type_checking(node, source) {
         return false;
     }
+    let named_bindings = bindings.get(name).map(Vec::as_slice).unwrap_or(&[]);
     let mut fallbacks: Vec<(usize, usize)> = vec![];
     let mut scope = node.parent();
+    let mut child = node;
     while let Some(s) = scope {
         if matches!(s.kind_name(), "function_definition" | "class_definition") {
             return false;
@@ -2707,11 +2857,32 @@ fn python_import_stays_bound(
                     .filter(|c| matches!(c.kind_name(), "except_clause" | "except_group_clause"))
                     .map(|c| (c.start_byte(), c.end_byte())),
             );
+            // The fallback for an import in the `try` body, which runs first.
+            if matches!(child.kind_name(), "except_clause" | "except_group_clause")
+                && let Some(body) = s.child_by_field_name("body")
+                && named_bindings
+                    .iter()
+                    .any(|b| body.start_byte() <= b.start_byte() && b.start_byte() < body.end_byte())
+            {
+                return false;
+            }
         }
+        child = s;
         scope = s.parent();
     }
-    !bindings.get(name).into_iter().flatten().any(|&start| {
-        start > node.start_byte() && !fallbacks.iter().any(|&(a, b)| a <= start && start < b)
+    let branches = python_branches(node);
+    let other_branch = |binding: &tree_sitter::Node<'_>| {
+        matches!(binding.kind_name(), "import_statement" | "import_from_statement")
+            && python_branches(*binding)
+                .iter()
+                .any(|(statement, block)| branches.get(statement).unwrap_or(block) != block)
+    };
+    !named_bindings.iter().any(|binding| {
+        let start = binding.start_byte();
+        start > node.start_byte()
+            && !fallbacks.iter().any(|&(a, b)| a <= start && start < b)
+            && !super::engine_scope::python_under_type_checking(*binding, source)
+            && !other_branch(binding)
     })
 }
 /// The `(line, local name)` of each `from` import of a package

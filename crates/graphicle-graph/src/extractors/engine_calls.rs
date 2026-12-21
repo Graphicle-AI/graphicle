@@ -234,6 +234,103 @@ impl<'a, 't> Engine<'a, 't> {
         }
         self.kotlin_method_owner.as_ref().unwrap()
     }
+    /// Kotlin's pick among the overloads a call's name found (Graphify
+    /// 0.9.132, #6118): inside a companion only its own functions are in
+    /// scope; inside the class, `this` wins over the companion, which is
+    /// tried only when nothing fits. Each pool drops the overloads the
+    /// arguments cannot bind to, then picks by count, by literal argument
+    /// types among same-count overloads, then the first that fits; a spread
+    /// fills only a `vararg`. Returns the pick and the peers the fallback
+    /// reads (the companion's own inside a companion).
+    fn kotlin_pick_overload(
+        &self,
+        call: Node<'_>,
+        peers: &[KotlinOverload],
+        call_argc: Option<i64>,
+    ) -> (Option<String>, Vec<KotlinOverload>) {
+        let in_companion = kotlin_in_companion(call);
+        let scoped = peers
+            .iter()
+            .filter(|(_, _, meta)| {
+                meta["signature"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("companion ")
+                    == in_companion
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut peers = peers.to_vec();
+        let mut pools = vec![];
+        if !scoped.is_empty() && scoped.len() < peers.len() {
+            if in_companion {
+                peers = scoped.clone();
+            }
+            pools.push(scoped);
+        }
+        pools.push(peers.clone());
+        let params = &self.kotlin_params;
+        for pool in pools {
+            let applicable = kotlin_applicable(&pool, call, self.source, params);
+            let pool = if applicable.is_empty() {
+                pool
+            } else {
+                applicable
+            };
+            let ids = |list: &[KotlinOverload]| -> Vec<(String, Value)> {
+                list.iter()
+                    .map(|(_, id, meta)| (id.clone(), meta.clone()))
+                    .collect()
+            };
+            let pool_ids = ids(&pool);
+            let as_refs = |list: &[(String, Value)]| -> Vec<(&str, &Value)> {
+                list.iter().map(|(id, meta)| (id.as_str(), meta)).collect()
+            };
+            let argc_fits = if call_argc.is_some() {
+                pool.iter()
+                    .filter(|(_, id, meta)| {
+                        first_fitting_overload([(id.as_str(), meta)], call_argc).is_some()
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                pool.clone()
+            };
+            let mut picked = csharp_pick_overload(as_refs(&pool_ids), call_argc)
+                .map(str::to_string)
+                .or_else(|| {
+                    (argc_fits.len() > 1)
+                        .then(|| kotlin_pick_by_literals(&argc_fits, call, self.source, params))
+                        .flatten()
+                })
+                .or_else(|| {
+                    first_fitting_overload(as_refs(&pool_ids), call_argc).map(str::to_string)
+                });
+            if picked.is_none() && call_argc.is_none() && call.kind_name() == "call_expression" {
+                // Only a spread leaves the count unknown, and it can only
+                // fill a vararg; named arguments must name real parameters.
+                let named = kotlin_named_args(call, self.source);
+                let spread_fits = pool
+                    .iter()
+                    .filter(|(_, id, meta)| {
+                        crate::build::truthy(&meta["variadic"])
+                            && named
+                                .iter()
+                                .all(|name| params.get(id).is_some_and(|p| p.names.contains(name)))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                picked = (spread_fits.len() > 1)
+                    .then(|| kotlin_pick_by_literals(&spread_fits, call, self.source, params))
+                    .flatten()
+                    .or_else(|| spread_fits.first().map(|(_, id, _)| id.clone()));
+            }
+            if picked.is_some() {
+                return (picked, peers);
+            }
+        }
+        (None, peers)
+    }
     /// Whether `caller`'s call of its own name through the receiver call
     /// `factory` is real recursion (Graphify 0.9.131, #6106): the factory
     /// is one method, of the caller's class (or of the one type `Q` names
@@ -1472,6 +1569,21 @@ impl<'a, 't> Engine<'a, 't> {
                 // block qualifies, so a local class's method keeps its own
                 // boundary (Graphify 0.9.130, #6006).
                 self.walk_calls(b, caller, receivers, extra);
+            } else if self.is("kotlin")
+                && kind == "function_declaration"
+                && n.parent()
+                    .is_some_and(|p| matches!(p.kind_name(), "block" | "statements"))
+                && super::engine_scope::find_body(n, self.config)
+                    .is_none_or(|b| !self.bodies.iter().any(|(_, body)| body.id() == b.id()))
+            {
+                // Kotlin: a local function inside another function's body
+                // gets no node of its own; its calls belong to the
+                // enclosing caller. A class member or a top-level function
+                // is tracked and keeps its boundary (Graphify 0.9.132,
+                // #6186).
+                for c in children(n) {
+                    self.walk_calls(c, caller, receivers, extra);
+                }
             }
             return;
         }
@@ -1994,8 +2106,20 @@ impl<'a, 't> Engine<'a, 't> {
                             // alone cannot prove recursion: kept only for a
                             // unique local factory known to return the
                             // caller's class (Graphify 0.9.131, #6106).
-                            if self.is("kotlin")
-                                && target.as_deref() == Some(caller)
+                            // With per-overload nodes the bare name can
+                            // name a sibling overload, so the guard fires
+                            // for any member of the caller's own class
+                            // (Graphify 0.9.132, #6118).
+                            let own_class = self.is("kotlin")
+                                && target.as_deref().is_some_and(|t| {
+                                    t == caller || {
+                                        let owners = self.kotlin_method_owners();
+                                        owners
+                                            .get(caller)
+                                            .is_some_and(|owner| owners.get(t) == Some(owner))
+                                    }
+                                });
+                            if own_class
                                 && let Some((factory, parts, qualifier_type)) =
                                     &call.kotlin_call_receiver
                                 && !self.kotlin_recursion_through_factory(
@@ -2035,7 +2159,7 @@ impl<'a, 't> Engine<'a, 't> {
                     // the one this call means, else the first declared
                     // (0.9.95, #4584).
                     // Java overloads pick theirs the same way (0.9.112, #5251).
-                    if (self.is("c_sharp") || self.is("java"))
+                    if (self.is("c_sharp") || self.is("java") || self.is("kotlin"))
                         && let Some(found) = target.clone()
                         && let Some(peers) = self.csharp_overloads.values().find(|group| {
                             group.len() > 1 && group.iter().any(|(_, id, _)| *id == found)
@@ -2049,24 +2173,35 @@ impl<'a, 't> Engine<'a, 't> {
                             .collect::<Vec<_>>()
                         && peers.len() > 1
                     {
+                        let mut peers = peers;
+                        let mut picked: Option<String> = None;
                         let call_argc = if self.is("java") {
                             java_argc(n)
+                        } else if self.is("kotlin") {
+                            let call_argc = kotlin_argc(n);
+                            let (found, scoped_peers) = self.kotlin_pick_overload(n, &peers, call_argc);
+                            picked = found;
+                            peers = scoped_peers;
+                            call_argc
                         } else {
                             csharp_argc(n)
                         };
                         // Else the first declared that fits the call
                         // (Graphify 0.9.130, #5968).
-                        let picked = csharp_pick_overload(
-                            peers.iter().map(|(_, id, meta)| (id.as_str(), meta)),
-                            call_argc,
-                        )
-                        .or_else(|| {
-                            first_fitting_overload(
+                        let picked = picked.or_else(|| {
+                            csharp_pick_overload(
                                 peers.iter().map(|(_, id, meta)| (id.as_str(), meta)),
                                 call_argc,
                             )
+                            .or_else(|| {
+                                first_fitting_overload(
+                                    peers.iter().map(|(_, id, meta)| (id.as_str(), meta)),
+                                    call_argc,
+                                )
+                            })
+                            .map(str::to_string)
                         });
-                        target = Some(picked.unwrap_or(peers[0].1.as_str()).to_string());
+                        target = Some(picked.unwrap_or_else(|| peers[0].1.clone()));
                     }
                     if self.is("c_sharp")
                         && n.kind_name() == "object_creation_expression"

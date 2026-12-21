@@ -8,7 +8,7 @@ use serde_json::Value;
 
 /// Every member pass, in registry order: the fixture wakes each of them, and
 /// none of the passes before them reads only JSON.
-const PASSES: [&str; 18] = [
+const PASSES: [&str; 19] = [
     "swift_member_calls",
     "python_member_calls",
     "typescript_member_calls",
@@ -19,6 +19,7 @@ const PASSES: [&str; 18] = [
     "java_member_calls",
     "php_member_calls",
     "rust_self_member_calls",
+    "rust_associated_fn_calls",
     "elixir_import_targets",
     "elixir_qualified_calls",
     "kotlin_qualified_calls",

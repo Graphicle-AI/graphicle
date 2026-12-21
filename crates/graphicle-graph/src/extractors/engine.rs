@@ -420,6 +420,9 @@ pub(crate) struct Engine<'a, 't> {
     /// C#: plain method id -> `(signature, id, metadata)` of the overloads of
     /// one name on one type, in declaration order (0.9.95, #4584).
     pub csharp_overloads: BTreeMap<String, Vec<(String, String, Value)>>,
+    /// Kotlin: method id -> parameter names, types and which lack a default
+    /// (Graphify 0.9.132, #6118); its overloads share `csharp_overloads`.
+    pub kotlin_params: BTreeMap<String, KotlinParams>,
     /// C#: every member's plain id (a constructor's id must not take one),
     /// the signatures of each plain constructor id, and the `new X(...)` and
     /// `: base(...)` / `: this(...)` records for the constructor pass
@@ -1623,6 +1626,20 @@ impl<'a, 't> Engine<'a, 't> {
             && n.kind_name() == "function_declaration"
         {
             id = self.kotlin_member_nid(class, n, &sanitized);
+            // Overloads shared one id and the later ones vanished into the
+            // first, taking their calls with them: as for Java, the first
+            // declaration keeps the plain id and each other signature is
+            // salted (Graphify 0.9.132, #6118).
+            let (signature, mut meta) = kotlin_function_signature(n, self.source);
+            let group = self.csharp_overloads.entry(id.clone()).or_default();
+            let plain = id.clone();
+            if !group.is_empty() && !group.iter().any(|(sig, _, _)| *sig == signature) {
+                use sha1::Digest;
+                let salt = format!("{:x}", sha1::Sha1::digest(signature.as_bytes()));
+                id = make_id([id.as_str(), &salt[..6]]);
+            }
+            meta["signature"] = json!(signature);
+            overload = Some((plain, signature, meta));
         } else if self.is("ruby")
             && let Some(class) = parent
             && matches!(n.kind_name(), "method" | "singleton_method")
@@ -1755,6 +1772,10 @@ impl<'a, 't> Engine<'a, 't> {
             let group = self.csharp_overloads.entry(plain).or_default();
             if fresh && !group.iter().any(|(sig, _, _)| *sig == signature) {
                 group.push((signature, id.clone(), meta));
+                if self.is("kotlin") {
+                    self.kotlin_params
+                        .insert(id.clone(), kotlin_params(n, self.source));
+                }
             }
         }
         let owner = parent.unwrap_or(&self.file).to_string();
@@ -2780,6 +2801,7 @@ pub fn extract_generic_with(
         python_attr_types: BTreeMap::new(),
         python_factory_bindings: BTreeMap::new(),
         csharp_overloads: BTreeMap::new(),
+        kotlin_params: BTreeMap::new(),
         csharp_member_ids: BTreeSet::new(),
         csharp_ctor_overloads: BTreeMap::new(),
         csharp_indexer_overloads: BTreeMap::new(),

@@ -292,7 +292,7 @@ pub fn resolve_python_import_guided_calls_with(
 /// `_rust_crate_root` (Graphify 0.9.101): the crate a Rust file belongs to,
 /// the nearest directory holding a `Cargo.toml`, else the directory above the
 /// nearest `src`; `None` for a flat layout.
-fn rust_crate_root(source_file: &str) -> Option<String> {
+pub(crate) fn rust_crate_root(source_file: &str) -> Option<String> {
     let path = Path::new(source_file);
     for parent in path.ancestors().skip(1) {
         if crate::inputs::is_file(&parent.join("Cargo.toml")) {

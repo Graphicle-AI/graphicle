@@ -29,6 +29,10 @@ static INLINE: LazyLock<FancyRegex> = LazyLock::new(|| {
 });
 // Group 1 is the page (empty for a same-page `[[#Heading]]`), group 2 the heading
 // fragment; a table-escaped alias pipe `\|` is not part of the page (PRs #3450, #3772).
+/// `_MD_PREDICATE_RE` (Graphify 0.9.132, #6072): the whole text before a
+/// wikilink is `name::`, optionally after a list marker.
+static PREDICATE: LazyLock<Regex> =
+    LazyLock::new(|| regex_compat::compile(r"^\s*(?:[-*+]\s+)?(\w[\w.-]*)::\s*$"));
 static WIKI: LazyLock<FancyRegex> =
     LazyLock::new(|| fancy(r"(?<!\!)\[\[([^\]|#]*?)(?:#([^\]|]*))?(?:\\?\|[^\]]*)?\]\]"));
 static CODE: LazyLock<FancyRegex> = LazyLock::new(|| fancy(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)"));
@@ -78,6 +82,18 @@ fn fence_open(line: &str) -> Option<(char, usize)> {
     }
     Some((mark, run.len()))
 }
+/// `_MD_HTML_COMMENT_OPEN_RE` (Graphify 0.9.132, #6167).
+static HTML_COMMENT_OPEN: LazyLock<Regex> = LazyLock::new(|| regex_compat::compile(r"^ {0,3}<!--"));
+/// `_html_comment_opens` (Graphify 0.9.132, #6167): `line` opens an HTML
+/// comment block (CommonMark HTML block type 2: `<!--` up to three spaces
+/// in) that stays open past it; the block runs to the first line holding
+/// `-->`, and nothing inside it is Markdown. The close is searched from the
+/// start of `<!--`, so `<!-->` and `<!--->` close at once.
+fn html_comment_opens(line: &str) -> bool {
+    HTML_COMMENT_OPEN
+        .find(line)
+        .is_some_and(|m| !line[m.start()..].contains("-->"))
+}
 /// `_fence_closes`: a run of the opener's character, at least as long, with
 /// nothing but whitespace after it.
 fn fence_closes(line: &str, fence: (char, usize)) -> bool {
@@ -93,7 +109,16 @@ pub fn headings(lines: &[&str]) -> Vec<(usize, usize, String)> {
     let (_, body_start) = split_frontmatter(lines);
     let mut out = vec![];
     let mut fence: Option<(char, usize)> = None;
+    let mut html_comment = false;
     for (i, text) in lines.iter().enumerate() {
+        if html_comment {
+            // Nothing inside `<!-- ... -->` is a heading or a fence
+            // (Graphify 0.9.132, #6167).
+            if text.contains("-->") {
+                html_comment = false;
+            }
+            continue;
+        }
         if let Some(open) = fence {
             if fence_closes(text, open) {
                 fence = None;
@@ -105,6 +130,10 @@ pub fn headings(lines: &[&str]) -> Vec<(usize, usize, String)> {
             continue;
         }
         if i < body_start {
+            continue;
+        }
+        if html_comment_opens(text) {
+            html_comment = true;
             continue;
         }
         if let Some(c) = HEADING.captures(text) {
@@ -613,7 +642,9 @@ struct Extraction {
     calls: Vec<Value>,
     ids: HashSet<String>,
     mentions: HashSet<(String, Option<String>, Vec<String>)>,
-    links: HashSet<String>,
+    /// Page reference edges by target id: the index of the one edge kept
+    /// per linked page, which declared predicates are stamped on.
+    links: HashMap<String, usize>,
     /// `seeded_citations`: (section owner, cited path) pairs already recorded.
     citations: HashSet<(String, String)>,
 }
@@ -655,6 +686,23 @@ impl Extraction {
         owner: &str,
         wiki: bool,
     ) -> crate::Result<()> {
+        self.add_link_declared(file_id, dir, raw, line, owner, wiki, None)
+    }
+    /// [`Self::add_link`] with the predicate an author declared for a
+    /// wikilink (`is_a:: [[Target]]`), stamped on the page's one
+    /// `references` edge as `declared_predicates`, even when a plain link
+    /// came first (Graphify 0.9.132, #6072).
+    #[allow(clippy::too_many_arguments)]
+    fn add_link_declared(
+        &mut self,
+        file_id: &str,
+        dir: &Path,
+        raw: &str,
+        line: usize,
+        owner: &str,
+        wiki: bool,
+        predicate: Option<&str>,
+    ) -> crate::Result<()> {
         if let Some(resolved) = resolve_link(raw, dir, wiki, LinkExts::Citeable)? {
             let file = fsutil::path_string(&resolved);
             let parts = path_syntax::posix_parts(&file);
@@ -664,9 +712,28 @@ impl Extraction {
                 return Ok(());
             }
             let target = make_id([file.as_str()]);
-            if target != file_id && self.links.insert(target.clone()) {
-                let target_file = crate::inputs::is_file(&resolved).then_some(file);
-                self.add_edge(file_id, &target, "references", line, target_file);
+            if target == file_id {
+                return Ok(());
+            }
+            let at = match self.links.get(&target) {
+                Some(at) => *at,
+                None => {
+                    let target_file = crate::inputs::is_file(&resolved).then_some(file);
+                    self.add_edge(file_id, &target, "references", line, target_file);
+                    let at = self.edges.len() - 1;
+                    self.links.insert(target, at);
+                    at
+                }
+            };
+            if let Some(predicate) = predicate.filter(|p| !p.is_empty()) {
+                let edge = &mut self.edges[at];
+                if !edge["declared_predicates"].is_array() {
+                    edge["declared_predicates"] = json!([]);
+                }
+                edge["declared_predicates"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"predicate": predicate, "source_location": format!("L{line}")}));
             }
         }
         Ok(())
@@ -737,7 +804,13 @@ impl Extraction {
                 pending_anchors.push((anchor.to_owned(), line, owner.to_owned()));
                 continue;
             }
-            self.add_link(file_id, dir, page, line, owner, true)?;
+            // Only a declaration at the start of the line labels the link.
+            let start = c.get(0).map_or(0, |m| m.start());
+            let predicate = PREDICATE
+                .captures(&text[..start])
+                .and_then(|p| p.get(1))
+                .map(|p| p.as_str());
+            self.add_link_declared(file_id, dir, page, line, owner, true, predicate)?;
         }
         // An embedded image is a file citation too, resolved against the
         // image-type nodes extracted from that file (Graphify 0.9.130,
@@ -873,7 +946,7 @@ pub fn extract_markdown(path: &Path) -> crate::Result<Value> {
         calls: vec![],
         ids: HashSet::new(),
         mentions: HashSet::new(),
-        links: HashSet::new(),
+        links: HashMap::new(),
         citations: HashSet::new(),
     };
     let lines: Vec<&str> = fsutil::split_lines(&source).collect();
@@ -898,17 +971,33 @@ pub fn extract_markdown(path: &Path) -> crate::Result<Value> {
     let ref_defs = reference_definitions(&lines)?;
     // The open fence, by CommonMark rules (Graphify 0.9.97, #4787).
     let mut fence: Option<(char, usize)> = None;
+    // Inside a multi-line `<!-- ... -->` block: no heading and no fence opens
+    // there, so a commented-out section neither becomes a node nor ends the
+    // section around it; its lines are still scanned as prose (Graphify
+    // 0.9.132, #6167).
+    let mut html_comment = false;
     for (offset, text) in lines.into_iter().enumerate() {
         let line = offset + 1;
-        if let Some(open) = fence {
-            if fence_closes(text, open) {
-                fence = None;
+        let mut comment_line = html_comment;
+        if html_comment {
+            if text.contains("-->") {
+                html_comment = false;
             }
-            continue;
-        }
-        if let Some(open) = fence_open(text) {
-            fence = Some(open);
-            continue;
+        } else {
+            if let Some(open) = fence {
+                if fence_closes(text, open) {
+                    fence = None;
+                }
+                continue;
+            }
+            if let Some(open) = fence_open(text) {
+                fence = Some(open);
+                continue;
+            }
+            if offset >= body_start && html_comment_opens(text) {
+                html_comment = true;
+                comment_line = true;
+            }
         }
         if offset < body_start {
             // Inside the frontmatter a leading `#` is a YAML comment; links
@@ -925,10 +1014,13 @@ pub fn extract_markdown(path: &Path) -> crate::Result<Value> {
             out.ref_definition(&file_id, dir, text, line)?;
             continue;
         }
-        let heading = HEADING.captures(text).and_then(|c| {
-            let title = HEADING_CLOSE.replace(strip(&c[2]), "").into_owned();
-            (!title.is_empty()).then(|| (c[1].len(), title))
-        });
+        let heading = (!comment_line)
+            .then(|| HEADING.captures(text))
+            .flatten()
+            .and_then(|c| {
+                let title = HEADING_CLOSE.replace(strip(&c[2]), "").into_owned();
+                (!title.is_empty()).then(|| (c[1].len(), title))
+            });
         if let Some((level, title)) = heading {
             let title = title.as_str();
             let mut id = make_id([stem.as_str(), title]);

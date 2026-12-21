@@ -2169,6 +2169,58 @@ fn swift_in_switch_context(node: tree_sitter::Node<'_>) -> bool {
     }
     false
 }
+/// `_normalize_kotlin_explicit_backing_fields` (Graphify 0.9.132, #6181):
+/// the bundled Kotlin grammar predates explicit backing fields (Kotlin 2.2):
+/// `val state: StateFlow<S>` followed by `field = MutableStateFlow(S())`
+/// collapses into an ERROR region that can swallow the rest of the file.
+/// Blanking the `field` keyword (spaces, so positions hold) on the lines an
+/// ERROR region covers turns it into a plain initialized property. The
+/// rewrite is kept only when the whole file then parses cleanly; a `field`
+/// assignment inside a custom accessor, which parses, is never touched.
+pub fn normalize_kotlin_explicit_backing_fields(source: &[u8]) -> Option<Vec<u8>> {
+    static BACKING_FIELD: LazyLock<regex::bytes::Regex> =
+        LazyLock::new(|| regex::bytes::Regex::new(r"^([ \t]*)field([ \t]*=)").unwrap());
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&graphicle_tree_sitter_kotlin::LANGUAGE.into())
+        .ok()?;
+    let original = crate::extractors::base::parse_or_decline(&mut parser, source)?;
+    if !original.root_node().has_error() {
+        return None;
+    }
+    // The (first, last) 0-based lines each ERROR node covers.
+    let mut error_lines = BTreeSet::new();
+    let mut stack = vec![original.root_node()];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "ERROR" {
+            error_lines.extend(n.start_position().row..=n.end_position().row);
+            continue;
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.children(&mut cursor));
+    }
+    if error_lines.is_empty() {
+        return None;
+    }
+    let mut lines = source.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect::<Vec<_>>();
+    let mut changed = false;
+    for (i, line) in lines.iter_mut().enumerate() {
+        if !error_lines.contains(&i) {
+            continue;
+        }
+        if let Some(indent) = BACKING_FIELD.captures(line).and_then(|c| c.get(1)) {
+            let at = indent.end();
+            line[at..at + 5].copy_from_slice(b"     ");
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let fixed = lines.join(&b'\n');
+    let tree = crate::extractors::base::parse_or_decline(&mut parser, &fixed)?;
+    (!tree.root_node().has_error()).then_some(fixed)
+}
 /// `_normalize_swift_switch_modifier_idents` (Graphify 0.9.124, #5641,
 /// #5006): tree-sitter-swift reads a contextual-modifier identifier used as
 /// a value in a `switch` case (`return prefix + "a"`) as a declaration
@@ -2355,6 +2407,15 @@ pub fn extract_language(path: &Path, language: &str) -> Value {
                 .unwrap_or_else(|| masked.into_bytes())
         });
         text = Some(src);
+    } else if language == "KOTLIN" {
+        // Kotlin 2.2 explicit backing fields (Graphify 0.9.132, #6181).
+        if let Ok(s) = read_source_bytes(path, true) {
+            let mut padded = s.to_vec();
+            if !padded.is_empty() && !padded.ends_with(b"\n") {
+                padded.push(b'\n');
+            }
+            source = normalize_kotlin_explicit_backing_fields(&padded);
+        }
     } else if language == "SWIFT" {
         // Modifier-named locals in a `switch` case (Graphify 0.9.124, #5641).
         if let Ok(s) = read_source_bytes(path, true) {
