@@ -5,11 +5,19 @@ library (`graphicle-memory`) and the `graphicle` program.
 
 ## Unreleased
 
-The engine follows Graphify 0.9.131 (0.1.27 followed 0.9.128) and reports
+The engine follows Graphify 0.9.132 (0.1.27 followed 0.9.128) and reports
 it. Each file is extracted again once: the extraction output changed (AST
-cache schema 15).
+cache schema 16).
 
 ### Added
+
+- The HTML graph view can group communities whose labels share a first
+  word under one heading with its own show/hide box, from Graphify.
+- A file that lost symbols to a syntax error records it on its file node
+  (`partial_extraction`), and `def` and `outline` say so when an answer
+  touches it, from Graphify.
+- A Markdown wikilink with a declared predicate (`is_a:: [[Note]]`) keeps
+  it on the page's reference edge (`declared_predicates`), from Graphify.
 
 - Arduino sketches (`.ino`) are extracted as C++, from Graphify.
 - Markdown image embeds (`![alt](diagram.png)`) cite the image file and the
@@ -17,6 +25,21 @@ cache schema 15).
 
 ### Changed
 
+- Graphify 0.9.132's resolver fixes: Go calls on composite literals and on
+  receivers a factory call returns, method values stored in handler
+  tables, and an exported `Service` kept apart from an unexported
+  `service`; Kotlin overloads each with their own node and calls picking
+  the overload their arguments fit, calls on enum constants, calls from
+  local functions, typealias references and files using explicit backing
+  fields; PHP nullsafe `?->` calls, receivers typed by their own scope, no
+  more same-file fallback for member calls, and `self::`, `static::`,
+  `parent::` and `$this` inside closures; Python re-exports a later
+  binding replaces, names a function binds itself, and `pkg.mod.f()` after
+  `import pkg.mod`; Rust associated functions across files; TypeScript and
+  JavaScript `super.m()`, inherited `this.m()` and `new X().m()`.
+- `tests NAME` counts calls to a type's members, `god_nodes` leaves out
+  document, paper and image nodes, and a query naming a compound
+  identifier in words (`selection report`) seeds it, from Graphify.
 - Graphify's resolver fixes for Python, TypeScript, Java, Kotlin, C#, Go,
   C, C++, Objective-C and SQL. Among them: Java method references,
   package-qualified static calls, calls on enum constants and calls in
@@ -39,6 +62,11 @@ cache schema 15).
 
 ### Fixed
 
+- `update` and `watch` match a full build when a Go file adds or drops a
+  declaration its package's other files use, and when a Python package's
+  `__init__.py` changes what it exports, from Graphify.
+- A Markdown heading inside an HTML comment is no heading, in the graph
+  and for `section`, from Graphify.
 - Security, from Graphify: text sent to an LLM backend has secrets redacted
   first; `clone` accepts only a GitHub repository URL and keeps the clone
   inside its folder; URL checks no longer repeat the URL or its
