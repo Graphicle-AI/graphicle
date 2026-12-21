@@ -102,7 +102,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
+import threading
+import weakref
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
@@ -127,6 +130,21 @@ _UNSUPPORTED = {
 }
 T = TypeVar("T")
 Turn = Tuple[str, Optional[str], str]
+_MEMORY_INSTANCES = weakref.WeakSet()
+
+
+def _reset_connector_locks_after_fork() -> None:
+    """Replace connector locks inherited by a forked child process."""
+    replacements = {}
+    for memory in list(_MEMORY_INSTANCES):
+        old_lock = memory._connector_lock
+        if old_lock not in replacements:
+            replacements[old_lock] = threading.Lock()
+        memory._connector_lock = replacements[old_lock]
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_connector_locks_after_fork)
 
 
 def _entity(value: Any, name: str) -> Optional[str]:
@@ -291,6 +309,24 @@ class Memory:
         self.connector_name = f"{namespace} sessions"
         self._projects: Dict[str, str] = {}  # project key -> project id
         self._connectors: Dict[str, List[str]] = {}  # project id -> session connector ids
+        self._connector_lock = threading.Lock()
+        _MEMORY_INSTANCES.add(self)
+
+    def __copy__(self) -> "Memory":
+        copied = type(self).__new__(type(self))
+        copied.__dict__.update(self.__dict__)
+        _MEMORY_INSTANCES.add(copied)
+        return copied
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_connector_lock", None)
+        return state
+
+    def __setstate__(self, state: Mapping[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._connector_lock = threading.Lock()
+        _MEMORY_INSTANCES.add(self)
 
     def __repr__(self) -> str:
         return f"Memory(client={self.client!r}, namespace={self.namespace!r})"
@@ -367,12 +403,16 @@ class Memory:
         return cached
 
     def _writable_connector(self, project: Project) -> str:
-        found = self._connector_ids(project)
+        found = self._connectors.get(project.id)
         if found:
             return found[0]
-        created = project.connector(self.connector_name)
-        self._connectors[project.id] = [created]
-        return created
+        with self._connector_lock:
+            found = self._connector_ids(project)
+            if found:
+                return found[0]
+            created = project.connector(self.connector_name)
+            self._connectors[project.id] = [created]
+            return created
 
     def project_for(self, *, user_id: Any = None, agent_id: Any = None, run_id: Any = None,
                     create: bool = False) -> Optional[Project]:
