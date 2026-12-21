@@ -491,7 +491,8 @@ class Project:
         id replaces that document; a forgotten id is skipped and counted in ``forgotten_skipped``.
         Options: ``mode`` ("delta", default, or "snapshot", which removes documents not listed) and
         ``deleted_ids``. Large delta imports are split to fit the service's request limits; the
-        counts are summed and ``deleted_ids`` is sent once on the final batch.
+        counts are summed and ``deleted_ids`` is sent once on the final batch. Duplicate string ids
+        in one call are rejected before any documents are sent.
         """
         request_options = _present(options)
         raw_deleted_ids = request_options.pop("deleted_ids", None)
@@ -501,6 +502,13 @@ class Project:
             item = dict(document)
             item.setdefault("title", item.get("id"))
             prepared.append(item)
+        seen_ids = set()
+        for document in prepared:
+            document_id = document.get("id")
+            if isinstance(document_id, str):
+                if document_id in seen_ids:
+                    raise ValueError("Duplicate imported document ID")
+                seen_ids.add(document_id)
         batches = [prepared] if request_options.get("mode") == "snapshot" else (list(_batches(prepared)) or [[]])
         imported = skipped = 0
         result: Dict[str, Any] = {}

@@ -99,6 +99,31 @@ class ProjectImportDocumentsTests(unittest.TestCase):
         self.client = Client("http://127.0.0.1:8854", "workspace-1", "capability")
         self.project = Project(self.client, "project-1")
 
+    def test_duplicate_ids_across_batches_rejected_before_sending(self) -> None:
+        documents = [
+            {"id": "duplicate", "content": "first"},
+            {"id": "unique", "content": "middle"},
+            {"id": "duplicate", "content": "last"},
+        ]
+        with patch("graphicle_sdk.client._IMPORT_DOCUMENTS", 2), patch.object(
+            self.project, "command"
+        ) as command_mock:
+            with self.assertRaisesRegex(ValueError, "Duplicate imported document ID"):
+                self.project.import_documents("conn-1", documents)
+
+        command_mock.assert_not_called()
+
+    def test_duplicate_ids_in_one_batch_rejected_before_sending(self) -> None:
+        documents = [
+            {"id": "duplicate", "content": "first"},
+            {"id": "duplicate", "content": "last"},
+        ]
+        with patch.object(self.project, "command") as command_mock:
+            with self.assertRaisesRegex(ValueError, "Duplicate imported document ID"):
+                self.project.import_documents("conn-1", documents)
+
+        command_mock.assert_not_called()
+
     def test_multibatch_delta_import_sends_deleted_ids_only_on_final_batch(self) -> None:
         calls = []
 
@@ -143,6 +168,29 @@ class ProjectImportDocumentsTests(unittest.TestCase):
                 "batches": 3,
             },
         )
+
+    def test_non_hashable_id_is_left_for_service_validation(self) -> None:
+        with patch.object(
+            self.project,
+            "command",
+            return_value={"imported": 1, "forgotten_skipped": 0},
+        ) as command_mock:
+            result = self.project.import_documents(
+                "conn-1", [{"id": ["not", "hashable"], "content": "body"}]
+            )
+
+        command_mock.assert_called_once_with(
+            "connector.import",
+            connector_id="conn-1",
+            documents=[
+                {
+                    "id": ["not", "hashable"],
+                    "title": ["not", "hashable"],
+                    "content": "body",
+                }
+            ],
+        )
+        self.assertEqual(result["imported"], 1)
 
     def test_multibatch_byte_limit_sends_generator_deleted_ids_only_on_final_batch(self) -> None:
         calls = []
