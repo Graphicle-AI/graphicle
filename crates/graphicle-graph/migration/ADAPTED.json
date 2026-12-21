@@ -1,6 +1,6 @@
 {
-  "upstream_version": "0.9.131",
-  "upstream_commit": "05849b4d4fca94a4cba8b70501346720246106ed",
+  "upstream_version": "0.9.132",
+  "upstream_commit": "2229fd5871a460d383406b889fe3ba1f7108a418",
   "files": {
     "src/affected.rs": [
       "graphify/affected.py"

@@ -16,10 +16,10 @@ PROJECT = ROOT.parents[1]
 # research folder).
 DOWNLOAD = Path(os.environ.get("GRAPHICLE_UPSTREAM_DOWNLOAD")
                 or PROJECT / "research/memory-runtime-integration-2026-09-22/upstream")
-SOURCE = DOWNLOAD / "Graphify-Labs__graphify-0.9.131"
-ARCHIVE = DOWNLOAD / "Graphify-Labs__graphify-05849b4d4fca.tar.gz"
-COMMIT = "05849b4d4fca94a4cba8b70501346720246106ed"
-VERSION = "0.9.131"
+SOURCE = DOWNLOAD / "Graphify-Labs__graphify-0.9.132"
+ARCHIVE = DOWNLOAD / "Graphify-Labs__graphify-2229fd5871a4.tar.gz"
+COMMIT = "2229fd5871a460d383406b889fe3ba1f7108a418"
+VERSION = "0.9.132"
 
 
 def category(path):

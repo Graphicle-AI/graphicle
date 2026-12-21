@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.131 (05849b4d), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/cpp_resolution.py
 //! Conservative C++ type lookup for declared member-call receivers (Graphify
 //! 0.9.106: 988389ce, f724030c, 6edd017f, 8bc5d1a7, bacb40c1, 0bea08b2,

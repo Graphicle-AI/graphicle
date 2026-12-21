@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.131 (05849b4d), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/llm.py
 //! Batched community names with bounded recovery and usage accounting.
 use crate::{

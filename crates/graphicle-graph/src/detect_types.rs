@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.131 (05849b4d), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/detect.py
 //! Classification, credential filtering, interpreter resolution and noise rules.
 use crate::{Result, detect_documents, manifest_ingest, path_syntax};

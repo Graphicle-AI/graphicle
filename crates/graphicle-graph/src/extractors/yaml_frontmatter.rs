@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.131 (05849b4d), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/markdown.py, graphify/extractors/yaml_config.py
 //! YAML frontmatter with the reference's YAML-1.1 scalar and merge semantics.
 //! Uses a Rust parser, preserving scalar style before resolving types.

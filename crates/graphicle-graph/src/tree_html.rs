@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.131 (05849b4d), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/tree_html.py
 //! Port of graphify/tree_html.py. Its browser code is retained verbatim in
 //! assets/tree.html.template; hierarchy construction and rendering are native.

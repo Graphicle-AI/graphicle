@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.131 (05849b4d), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/export.py
 //! Native graphify/export.py: protected artifacts and graph serialization.
 pub use crate::export_formats::{to_graphml, to_svg};

@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.131 (05849b4d), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/fortran.py, graphify/llm.py
 //! Native bounded subprocess execution for upstream command integrations.
 use std::{

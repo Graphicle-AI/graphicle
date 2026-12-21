@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.131 (05849b4d), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/go.py
 //! Go package-scoped types, case-stable symbols, signatures and call candidates.
 use super::base::{file_stem, is_language_builtin, make_id, read_text};

@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.131 (05849b4d), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/analyze.py, graphify/validate.py
 //! Small native value helpers shared by translated modules, not a Python runtime.
 use crate::python_repr_data::PRINTABLE;
