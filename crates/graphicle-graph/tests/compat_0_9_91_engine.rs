@@ -248,10 +248,9 @@ fn php_receiver_table_and_member_receivers() {
         "App.php",
         "<?php\nclass App {\n    private Greeter $g;\n    private ?Logger $log;\n    private A|B $u;\n    public function __construct(private Store $store) {}\n    public function run(Client $c, $x) {\n        $n = new Notifier();\n        $this->g->greet();\n        $c->send();\n        $this->a->b->c();\n        Helper::format();\n    }\n}\n",
     );
-    assert_eq!(
-        r["php_type_table"]["table"],
-        serde_json::json!({"c": "Client", "g": "Greeter", "log": "Logger", "n": "Notifier", "store": "Store"})
-    );
+    // Graphify 0.9.132 (#6125): no flat per-file table any more; each
+    // member call carries its receiver's type in its own scope.
+    assert!(r.get("php_type_table").is_none(), "{r:#}");
     let call = |callee: &str| {
         array(&r, "raw_calls")
             .iter()
@@ -261,7 +260,9 @@ fn php_receiver_table_and_member_receivers() {
     };
     assert_eq!(call("greet")["receiver"], "g");
     assert_eq!(call("greet")["php_scoped"], false);
+    assert_eq!(call("greet")["php_receiver_type"], "Greeter");
     assert_eq!(call("send")["receiver"], "c");
+    assert_eq!(call("send")["php_receiver_type"], "Client");
     assert!(call("c")["receiver"].is_null());
     assert_eq!(call("format")["receiver"], "Helper");
     assert_eq!(call("format")["php_scoped"], true);

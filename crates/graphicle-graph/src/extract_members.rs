@@ -3318,6 +3318,114 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
             tables.insert(path.to_string(), table);
         }
     }
+    // A closure's node hangs off the file, not the class: its `self::`,
+    // `static::`, `parent::` and `$this` are the class of the method it is
+    // declared in, found through the labels and lines the extractor recorded
+    // for both nodes (Graphify 0.9.132, #6084).
+    let mut node_by_ref: FxHashMap<(&str, &str, String), Option<&str>> = FxHashMap::default();
+    for n in nodes_ro {
+        let key = (
+            s(n, "source_file"),
+            s(n, "label"),
+            n.get("source_location").map(string).unwrap_or_default(),
+        );
+        node_by_ref
+            .entry(key)
+            .and_modify(|v| *v = None)
+            .or_insert(Some(s(n, "id")));
+    }
+    let mut closure_scopes: FxHashMap<String, Vec<(String, bool, bool, Value, Value)>> =
+        FxHashMap::default();
+    for r in per {
+        let scopes = r.at("php_closure_scopes");
+        let Some(records) = scopes["closures"].as_array() else {
+            continue;
+        };
+        let path = s(scopes, "path");
+        let file_nodes = r.nodes().unwrap_or_default();
+        // The node at the recorded position of this file's node list, if it
+        // still has that label and line; otherwise the only node with them.
+        let node_id = |node_ref: &Value| -> Option<String> {
+            let label = string(&node_ref[0]);
+            let location = string(&node_ref[1]);
+            if let Some(i) = node_ref[2].as_u64().map(|i| i as usize)
+                && let Some(n) = file_nodes.get(i)
+                && n.rec_get("label").map(string).unwrap_or_default() == label
+                && n.rec_get("source_location").map(string).unwrap_or_default() == location
+            {
+                let id = rs(n, "id");
+                if node_by_id.get(id).is_some_and(|m| {
+                    s(m, "label") == label
+                        && m.get("source_location").map(string).unwrap_or_default() == location
+                }) {
+                    return Some(id.to_string());
+                }
+            }
+            node_by_ref
+                .get(&(path, label.as_str(), location))
+                .copied()
+                .flatten()
+                .map(str::to_string)
+        };
+        for scope in records {
+            if let (Some(own), Some(parent)) = (node_id(&scope["closure"]), node_id(&scope["parent"]))
+            {
+                closure_scopes.entry(own).or_default().push((
+                    parent,
+                    truthy(&scope["no_this"]),
+                    truthy(&scope["in_trait"]),
+                    scope["rebound"].clone(),
+                    scope["lines"].clone(),
+                ));
+            }
+        }
+    }
+    // Up through nested closures to the method. `self::`/`parent::` keep the
+    // class unless a closure's scope is rebound; `static::` and `$this`
+    // follow the bound object, so any rebinding loses them. A closure that
+    // is, or sits in, something `static` has no `$this`; in a trait every
+    // one of them names the class using it, so a closure there resolves
+    // nothing. Route closures sharing a node are told apart by the line.
+    let class_of = |caller: &str, receiver: &str, line: Option<i64>| -> Option<String> {
+        let mut caller = caller.to_string();
+        let mut seen = BTreeSet::new();
+        while let Some(records) = closure_scopes.get(&caller) {
+            if !seen.insert(caller.clone()) {
+                break;
+            }
+            let records = records
+                .iter()
+                .filter(|r| {
+                    let lines = r.4.as_array().filter(|l| l.len() == 2);
+                    match (line, lines) {
+                        (Some(line), Some(l)) => {
+                            l[0].as_i64().unwrap_or(0) <= line && line <= l[1].as_i64().unwrap_or(0)
+                        }
+                        _ => true,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let first = records.first()?;
+            if records.iter().any(|r| (&r.0, r.1, r.2, &r.3) != (&first.0, first.1, first.2, &first.3))
+            {
+                return None;
+            }
+            if first.2 {
+                return None;
+            }
+            let rebound = first.3.as_str();
+            if rebound == Some("scope")
+                || (rebound.is_some_and(|r| !r.is_empty()) && matches!(receiver, "static" | "this"))
+            {
+                return None;
+            }
+            if receiver == "this" && first.1 {
+                return None;
+            }
+            caller = first.0.clone();
+        }
+        enclosing.get(&caller).cloned()
+    };
     // One edge per call site, not per pair (#5362).
     let mut sites: BTreeSet<(String, String, String)> = edges_ro
         .iter()
@@ -3348,35 +3456,55 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
         }
         let lowered = receiver.to_lowercase();
         let mut inferred = false;
-        let type_nid = if matches!(lowered.as_str(), "self" | "static") {
-            let Some(owner) = enclosing.get(caller) else {
+        // `self::`/`static::`/`parent::` are keywords only as a `::` scope:
+        // `$parent->m()` is a variable like any other (Graphify 0.9.132,
+        // #6125).
+        let scoped = raw.rec_get("php_scoped").is_some_and(truthy);
+        // `$this` itself, not a property called `this`; a call recorded
+        // before the flag reads its receiver.
+        let php_this = raw
+            .rec_get("php_this")
+            .map_or(receiver == "this", truthy);
+        // The call's line picks among route closures that share a node.
+        let location = rs(raw, "source_location");
+        let line = location
+            .strip_prefix('L')
+            .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|d| d.parse::<i64>().ok());
+        let type_nid = if scoped && matches!(lowered.as_str(), "self" | "static") {
+            let Some(owner) = class_of(caller, &lowered, line) else {
                 continue;
             };
-            owner.clone()
-        } else if lowered == "parent" {
-            let Some(base) = enclosing
-                .get(caller)
-                .and_then(|owner| inherits_bases.get(owner))
+            owner
+        } else if scoped && lowered == "parent" {
+            let Some(base) = class_of(caller, "parent", line)
+                .and_then(|owner| inherits_bases.get(&owner).cloned())
                 .filter(|b| b.len() == 1)
             else {
                 continue;
             };
             base[0].clone()
-        } else if lowered == "this" && !raw.rec_get("php_scoped").is_some_and(truthy) {
-            // `$this->m()`: the enclosing class, exact like `self::`.
-            let Some(owner) = enclosing.get(caller) else {
+        } else if lowered == "this" && !scoped && php_this {
+            // `$this->m()`: the enclosing class, exact like `self::`; a
+            // closure's is its method's (Graphify 0.9.132, #6084).
+            let Some(owner) = class_of(caller, "this", line) else {
                 continue;
             };
-            owner.clone()
+            owner
         } else if !raw.rec_get("php_scoped").is_some_and(truthy) && !receiver.starts_with('$') {
-            // An instance receiver (`$g->m()`, `$this->prop->m()`): typed by
-            // the file's annotation table, never the call site, so INFERRED.
-            // An untyped, union or longer-chain receiver stays unresolved.
-            let Some(typed) = tables
-                .get(rs(raw, "source_file"))
-                .and_then(|t| t.get(receiver))
-                .and_then(Value::as_str)
-            else {
+            // An instance receiver (`$g->m()`, `$this->prop->m()`): typed
+            // from declarations in the call's own scope (Graphify 0.9.132,
+            // #6125), never the call site, so INFERRED. An untyped, union or
+            // longer-chain receiver has no type and stays unresolved. A call
+            // cached before then reads its file's flat table.
+            let typed = match raw.rec_get("php_receiver_type") {
+                Some(ty) => ty.as_str().filter(|t| !t.is_empty()),
+                None => tables
+                    .get(rs(raw, "source_file"))
+                    .and_then(|t| t.get(receiver))
+                    .and_then(Value::as_str),
+            };
+            let Some(typed) = typed else {
                 continue;
             };
             inferred = true;

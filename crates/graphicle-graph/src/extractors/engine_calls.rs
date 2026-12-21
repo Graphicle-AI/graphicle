@@ -87,6 +87,9 @@ struct Call {
     /// Python `pkg.mod.f()`: the dotted module path the receiver spells
     /// (Graphify 0.9.132, #6168).
     python_dotted: Option<String>,
+    /// PHP: the receiver is the `$this` variable itself (`$this->m()`), not
+    /// a property called `this` (Graphify 0.9.132, #6125).
+    php_this: bool,
 }
 fn upper(s: &str) -> bool {
     s.chars().next().is_some_and(char::is_uppercase)
@@ -1032,8 +1035,11 @@ impl<'a, 't> Engine<'a, 't> {
                     match object.map(|o| o.kind_name()) {
                         Some("variable_name") => {
                             c.receiver = php_variable_text(object, self.source);
+                            c.php_this = c.receiver.as_deref() == Some("this");
                         }
-                        Some("member_access_expression") => {
+                        // `$this?->p->m()` reads the property as `->` does
+                        // (Graphify 0.9.132, #6125).
+                        Some("member_access_expression" | "nullsafe_member_access_expression") => {
                             let o = object.unwrap();
                             if php_variable_text(o.child_by_field_name("object"), self.source)
                                 .as_deref()
@@ -1887,6 +1893,17 @@ impl<'a, 't> Engine<'a, 't> {
                         // same-named one (Graphify 0.9.110, #5185).
                         || (self.is("swift") && call.member && call.self_receiver.is_none())
                         || (self.is("lua") && call.member && !lua_self_qualified)
+                        // PHP `$x->m()` / `$this->inner->m()` names a method
+                        // of the receiver's class, never whatever `m` this
+                        // file declares: deferred to the PHP member pass,
+                        // which types the receiver. Only `$this->m()` binds
+                        // in the file (Graphify 0.9.132, #6125).
+                        || (self.is("php")
+                            && matches!(
+                                n.kind_name(),
+                                "member_call_expression" | "nullsafe_member_call_expression"
+                            )
+                            && !call.php_this)
                         || (call.member && builtin && !php_builtin_self_call)
                         || call.scoped
                         // A C# member call defers even without a capturable
@@ -2444,6 +2461,15 @@ impl<'a, 't> Engine<'a, 't> {
                         // resolver types through the file's table (0.9.89).
                         if self.is("php") {
                             raw["php_scoped"] = json!(call.scoped);
+                            if matches!(
+                                n.kind_name(),
+                                "member_call_expression" | "nullsafe_member_call_expression"
+                            ) {
+                                // Typed after the walk, by the call's own
+                                // scope (Graphify 0.9.132, #6125).
+                                raw["php_this"] = json!(call.php_this);
+                                raw["php_call_byte"] = json!(n.start_byte());
+                            }
                         }
                         if self.is("c_sharp") {
                             raw["lang"] = json!("csharp");
@@ -3022,8 +3048,10 @@ impl<'a, 't> Engine<'a, 't> {
                 self.special(caller, &target, &format!("uses_{name}"), n);
             }
         }
-        if n.kind_name() == "member_call_expression"
-            && self.config.container_bind_methods.contains(name)
+        if matches!(
+            n.kind_name(),
+            "member_call_expression" | "nullsafe_member_call_expression"
+        ) && self.config.container_bind_methods.contains(name)
         {
             let classes = n
                 .child_by_field_name("arguments")
@@ -3868,7 +3896,57 @@ impl<'a, 't> Engine<'a, 't> {
             }
         }
         if self.is("php") {
-            php_receiver_type_table(root, self.source, &mut self.type_table);
+            // Each member call's receiver typed by its own scope; "" is
+            // untyped there, no edge (Graphify 0.9.132, #6125).
+            let mut types_at = None;
+            for raw in out["raw_calls"].as_array_mut().into_iter().flatten() {
+                let Some(byte) = raw
+                    .as_object_mut()
+                    .and_then(|o| o.shift_remove("php_call_byte"))
+                else {
+                    continue;
+                };
+                let types =
+                    types_at.get_or_insert_with(|| php_receiver_types_at_calls(root, self.source));
+                let typed = byte
+                    .as_u64()
+                    .and_then(|b| types.get(&(b as usize)))
+                    .filter(|(name, _)| raw["receiver"].as_str() == Some(name.as_str()))
+                    .and_then(|(_, ty)| ty.clone())
+                    .unwrap_or_default();
+                raw["php_receiver_type"] = json!(typed);
+            }
+            // Each closure's context by its node's position in this file's
+            // node list, checked against label and line, not by id: an id
+            // that collides with another file's is salted later (Graphify
+            // 0.9.132, #6084).
+            if !self.php_closure_scopes.is_empty() {
+                let nodes = out["nodes"].as_array().cloned().unwrap_or_default();
+                let index = nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n["id"].as_str().unwrap_or("").to_string(), i))
+                    .collect::<BTreeMap<_, _>>();
+                let node_ref = |id: &str| {
+                    index
+                        .get(id)
+                        .map(|&i| json!([nodes[i]["label"], nodes[i]["source_location"], i]))
+                };
+                let mut closures = vec![];
+                for (closure, records) in &self.php_closure_scopes {
+                    for scope in records {
+                        if let (Some(own), Some(parent)) = (node_ref(closure), node_ref(&scope.parent))
+                        {
+                            closures.push(json!({"closure": own, "parent": parent,
+                                "no_this": scope.no_this, "in_trait": scope.in_trait,
+                                "rebound": scope.rebound, "lines": scope.lines}));
+                        }
+                    }
+                }
+                if !closures.is_empty() {
+                    out["php_closure_scopes"] = json!({"path": self.path, "closures": closures});
+                }
+            }
         }
         let key = if self.is("swift") {
             Some("swift_type_table")
@@ -3876,8 +3954,6 @@ impl<'a, 't> Engine<'a, 't> {
             Some("ts_type_table")
         } else if self.is("cpp") {
             Some("cpp_type_table")
-        } else if self.is("php") {
-            Some("php_type_table")
         } else {
             None
         };

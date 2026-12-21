@@ -296,6 +296,14 @@ pub(crate) struct Engine<'a, 't> {
     pub scan_root: Option<PathBuf>,
     /// PHP closure ordinals per enclosing class or file (#3409).
     pub php_closures: BTreeMap<String, usize>,
+    /// PHP: each closure node's records of the callable it is declared in
+    /// (several when route closures share a node), in first-seen order;
+    /// the stack of callables whose bodies are walked for nested closures,
+    /// `(id, has no $this, in a trait)`; and the rebinding memo (Graphify
+    /// 0.9.132, #6084).
+    pub php_closure_scopes: Vec<(String, Vec<PhpClosureScope>)>,
+    pub php_callable_stack: Vec<(String, bool, bool)>,
+    pub php_rebind_cache: PhpRebindCache<'t>,
     /// Lua: method id -> the table it is attached to (`Animal` for
     /// `Animal:speak`), so `self:other()` resolves to a sibling (#3991).
     pub lua_self_table: Table,
@@ -1818,6 +1826,30 @@ impl<'a, 't> Engine<'a, 't> {
             overloads.as_array_mut().unwrap().push(info);
         }
         self.callable.insert(id.clone());
+        // A PHP closure's node hangs off the file, but its `self::`/`$this`
+        // are the enclosing method's class: record which callable it sits
+        // in, whether it has a `$this` at all, and how it is rebound
+        // (Graphify 0.9.132, #6084).
+        let mut php_own_scope: Option<PhpClosureScope> = None;
+        if self.is("php")
+            && matches!(n.kind_name(), "anonymous_function" | "arrow_function")
+            && let Some((parent_id, parent_no_this, parent_in_trait)) =
+                self.php_callable_stack.last().cloned()
+        {
+            let record = PhpClosureScope {
+                parent: parent_id,
+                no_this: parent_no_this
+                    || children(n).iter().any(|c| c.kind_name() == "static_modifier"),
+                in_trait: parent_in_trait,
+                rebound: php_closure_rebinding(n, self.source, &mut self.php_rebind_cache),
+                lines: [n.start_position().row + 1, n.end_position().row + 1],
+            };
+            match self.php_closure_scopes.iter_mut().find(|(k, _)| *k == id) {
+                Some((_, records)) => records.push(record.clone()),
+                None => self.php_closure_scopes.push((id.clone(), vec![record.clone()])),
+            }
+            php_own_scope = Some(record);
+        }
         if self.is("python") {
             self.python_overload_place(n, &id, line);
         }
@@ -1872,8 +1904,39 @@ impl<'a, 't> Engine<'a, 't> {
                 self.nested(body, &id);
             }
             if self.is("php") {
-                // Closures nested in the body become their own functions.
+                // Closures nested in the body become their own functions,
+                // each knowing the callable it sits in (Graphify 0.9.132,
+                // #6084): a plain function, or a static method, has no
+                // `$this`.
+                let (no_this, in_trait) = match &php_own_scope {
+                    Some(scope) => (scope.no_this, scope.in_trait),
+                    None => {
+                        let no_this = n.kind_name() != "method_declaration"
+                            || children(n).iter().any(|c| c.kind_name() == "static_modifier");
+                        let mut owner = n.parent();
+                        while let Some(o) = owner {
+                            if matches!(
+                                o.kind_name(),
+                                "class_declaration"
+                                    | "trait_declaration"
+                                    | "interface_declaration"
+                                    | "enum_declaration"
+                                    | "anonymous_class"
+                                    | "program"
+                            ) {
+                                break;
+                            }
+                            owner = o.parent();
+                        }
+                        (
+                            no_this,
+                            owner.is_some_and(|o| o.kind_name() == "trait_declaration"),
+                        )
+                    }
+                };
+                self.php_callable_stack.push((id.clone(), no_this, in_trait));
                 self.walk(body, parent);
+                self.php_callable_stack.pop();
             }
             if self.is("kotlin") {
                 self.kotlin_literals(body, &id);
@@ -2769,6 +2832,9 @@ pub fn extract_generic_with(
             None
         },
         php_closures: BTreeMap::new(),
+        php_closure_scopes: vec![],
+        php_callable_stack: vec![],
+        php_rebind_cache: PhpRebindCache::default(),
         lua_self_table: Table::new(),
         method_owner: Table::new(),
         methods_by_owner: BTreeMap::new(),

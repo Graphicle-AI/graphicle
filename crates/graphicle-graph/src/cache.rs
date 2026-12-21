@@ -93,7 +93,16 @@ use std::{
 /// names; C and C++ nested and namespace-qualified calls and constructor
 /// initializer lists; Objective-C selectors and Foundation enum headers;
 /// Arduino sketches; Markdown image embeds; and SQL routine lines.
-pub const AST_CACHE_SCHEMA: i64 = 15;
+///
+/// 16 carries those of Graphify 0.9.132: Go factory returns, composite
+/// literal receivers and handler-table method values; Kotlin overload
+/// nodes, local functions, typealias references and explicit backing
+/// fields; Python local bindings, dotted module calls and `and
+/// TYPE_CHECKING` guards; TypeScript `super`/`this`/`new` receivers; PHP
+/// nullsafe calls, scoped receiver types and closure scopes; Markdown
+/// comment headings and wikilink predicates; and partial-extraction
+/// records.
+pub const AST_CACHE_SCHEMA: i64 = 16;
 /// Where an AST entry lists the `target_file` stamps that named an existing
 /// file when it was written; a hit whose target is gone is a miss (#4185).
 pub const CACHED_TARGETS_KEY: &str = "_cached_target_files";
