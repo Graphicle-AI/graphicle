@@ -1219,10 +1219,11 @@ struct Repository {
 
 impl Repository {
     fn of(git: &Git, folder: &Path) -> Result<Self> {
-        let top = PathBuf::from(git.run(folder, &["rev-parse", "--show-toplevel"])?.trim());
+        let top_output = git.run(folder, &["rev-parse", "--show-toplevel"])?;
+        let top = PathBuf::from(top_output.trim_end_matches(['\n', '\r']));
         let prefix = git
             .run(folder, &["rev-parse", "--show-prefix"])?
-            .trim()
+            .trim_end_matches(['\n', '\r'])
             .to_string();
         let base = git
             .run(folder, &["rev-parse", "HEAD"])
@@ -2599,6 +2600,29 @@ fn report_text(report: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_preserves_spaces_at_path_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo ");
+        let project = root.join(" project");
+        std::fs::create_dir_all(&project).unwrap();
+        let git = Git::new(&dir.path().join("data")).unwrap();
+        git.run(&root, &["init", "-q"]).unwrap();
+        git.run(&root, &["config", "user.name", "Fixture"]).unwrap();
+        git.run(&root, &["config", "user.email", "fixture@example.invalid"])
+            .unwrap();
+        git.run(&root, &["config", "commit.gpgsign", "false"])
+            .unwrap();
+        std::fs::write(root.join("base.rs"), "fn base() {}\n").unwrap();
+        git.run(&root, &["add", "base.rs"]).unwrap();
+        git.run(&root, &["commit", "-q", "-m", "base"]).unwrap();
+
+        let repository = Repository::of(&git, &project).unwrap();
+        assert_eq!(repository.top, root.canonicalize().unwrap());
+        assert_eq!(repository.prefix, " project/");
+    }
 
     #[test]
     fn diff_returns_unquoted_file_names() {
