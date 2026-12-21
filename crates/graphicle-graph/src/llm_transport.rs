@@ -429,6 +429,8 @@ pub fn plan(
                     !v.is_null() && (extract.is_some() || crate::exporters::common::truth(v))
                 }) {
                     request.body["reasoning_effort"] = v.clone()
+                } else if backend == "openai" && cfg::luna_reasoning_off(base, &model) {
+                    request.body["reasoning_effort"] = json!("none")
                 }
                 if backend == "ollama" && extract.is_some() {
                     ollama_seed = cfg::resolve_ollama_seed(env).map_err(Error::value)?;
@@ -756,6 +758,97 @@ impl Transport for NativeTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn openai_request(model: Option<&str>, extract: Option<bool>, env: Environment) -> Request {
+        let config = Configuration::builtins(env);
+        plan(
+            &config,
+            CallOptions {
+                backend: "openai",
+                model,
+                api_key: Some("fixture"),
+                user: "hello",
+                images: &[],
+                max_tokens: 100,
+                extract,
+            },
+            &mut Diagnostics::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn luna_extraction_and_plain_calls_disable_reasoning() {
+        for extract in [Some(false), None] {
+            let request = openai_request(None, extract, Environment::new());
+            assert_eq!(request.model, "gpt-6-luna");
+            assert_eq!(request.body["max_completion_tokens"], json!(100));
+            assert_eq!(request.body["reasoning_effort"], json!("none"));
+            assert!(request.body.get("temperature").is_none());
+            assert!(request.body.get("max_tokens").is_none());
+        }
+        let prefixed = openai_request(Some("gateway/gpt-6-luna"), None, Environment::new());
+        assert_eq!(prefixed.body["reasoning_effort"], json!("none"));
+        // A server that ignores the model name keeps a plain request.
+        let env = [("OPENAI_BASE_URL".into(), "http://localhost:8080/v1".into())];
+        let local = openai_request(None, None, env.into_iter().collect());
+        assert!(local.body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn a_configured_openai_reasoning_effort_is_kept() {
+        let mut config = Configuration::builtins(Environment::new());
+        config.backends["openai"]["reasoning_effort"] = json!("low");
+        for model in [None, Some("gpt-5")] {
+            let request = plan(
+                &config,
+                CallOptions {
+                    backend: "openai",
+                    model,
+                    api_key: Some("fixture"),
+                    user: "hello",
+                    images: &[],
+                    max_tokens: 100,
+                    extract: None,
+                },
+                &mut Diagnostics::default(),
+            )
+            .unwrap();
+            assert_eq!(request.body["reasoning_effort"], json!("low"));
+        }
+    }
+
+    #[test]
+    fn other_openai_models_get_no_reasoning_effort() {
+        for model in ["gpt-4o", "my-local-model"] {
+            let request = openai_request(Some(model), None, Environment::new());
+            assert_eq!(request.body["temperature"], json!(0.0));
+            assert!(request.body.get("reasoning_effort").is_none(), "{model}");
+        }
+        for (key, model) in [
+            ("OPENAI_MODEL", "gpt-4o"),
+            ("GRAPHICLE_OPENAI_MODEL", "my-local-model"),
+        ] {
+            let env = [(key.into(), model.into())].into_iter().collect();
+            let request = openai_request(None, None, env);
+            assert_eq!(request.model, model);
+            assert_eq!(request.body["temperature"], json!(0.0));
+            assert!(request.body.get("reasoning_effort").is_none(), "{key}");
+        }
+        let sol = openai_request(Some("gpt-6.2-sol"), None, Environment::new());
+        assert!(sol.body.get("temperature").is_none());
+        assert!(sol.body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn explicit_temperature_still_overrides_luna_default() {
+        let env = [("GRAPHICLE_LLM_TEMPERATURE".into(), "0".into())]
+            .into_iter()
+            .collect();
+        let request = openai_request(None, None, env);
+        assert_eq!(request.body["temperature"], json!(0.0));
+        assert_eq!(request.body["reasoning_effort"], json!("none"));
+    }
     #[test]
     fn ollama_num_ctx_merges_with_disabled_thinking() {
         // Graphify 69d87e0 (#3988): num_ctx used to replace the thinking body.

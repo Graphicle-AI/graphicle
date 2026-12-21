@@ -141,6 +141,24 @@
       "behavior": "Upstream merged #3708 in 0.9.66 (bounded retries of missing community labels). The oracle keeps the reviewed follow-up: missing ids are retried outside the batch parse, so a malformed nested retry keeps the labels it already had.",
       "native_regression": "truncated_label_response_retries_only_missing_ids_and_counts_usage; label_retry_depth_is_bounded_and_shape_errors_are_typed; partial_labels_survive_a_failed_missing_id_retry",
       "oracle_adaptation": "_label_batch_with_retry is replaced in memory: parse failures of the original batch still split and retry; missing-id groups retry independently and successful siblings are retained; non-parse provider errors still propagate."
+    },
+    {
+      "url": "https://github.com/Graphify-Labs/graphify/pull/5954",
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-20",
+      "behavior": "The openai backend defaults to gpt-6-luna ($0.10 input, $0.50 output per million tokens) because OpenAI shuts gpt-4.1-mini down on 2027-01-14. GPT-6 models omit the default temperature. A gpt-6-luna request to OpenAI, or with a gateway prefix, sends reasoning_effort none unless the configuration sets one.",
+      "native_regression": "llm_config::tests::built_in_openai_defaults_to_luna_at_documented_prices; llm_config::tests::gpt_6_models_use_provider_default_temperature; llm_config::tests::luna_reasoning_is_off_only_where_the_setting_is_known; llm_transport::tests::luna_extraction_and_plain_calls_disable_reasoning",
+      "oracle_adaptation": "adapt_llm_oracle changes the default model, its price and the temperature rule of the imported module; check_llm_execution.py adds the reasoning effort for the default model. The pinned archive is unchanged."
+    }
+  ],
+  "graphify/prs.py": [
+    {
+      "url": "https://github.com/Graphify-Labs/graphify/pull/5954",
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-20",
+      "behavior": "OpenAI PR triage defaults to gpt-6-luna and, for that model, sends max_completion_tokens instead of the deprecated max_tokens, and the same reasoning_effort rule. Other models and backends are unchanged.",
+      "native_regression": "prs_triage::tests::triage_body_fits_luna_and_leaves_other_models_alone; prs_triage::tests::triage_selects_luna_for_an_isolated_openai_environment",
+      "oracle_adaptation": "None; check_prs.py and check_prs_execution.py name their own model, so neither compares this default."
     }
   ],
   "graphify/serve.py": [

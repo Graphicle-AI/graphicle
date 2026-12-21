@@ -53,13 +53,13 @@
   },
   "openai": {
     "base_url": "https://api.openai.com/v1",
-    "default_model": "gpt-4.1-mini",
+    "default_model": "gpt-6-luna",
     "env_key": "OPENAI_API_KEY",
     "model_env_key": "GRAPHICLE_OPENAI_MODEL",
     "max_tokens": 16384,
     "pricing": {
-      "input": 0.4,
-      "output": 1.6
+      "input": 0.1,
+      "output": 0.5
     },
     "temperature": 0,
     "vision": true

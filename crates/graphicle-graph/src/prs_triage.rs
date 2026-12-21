@@ -40,7 +40,7 @@ pub fn resolve_triage_backend(
         match backend {
             "claude" => Ok("claude-opus-4-7".into()),
             "kimi" => Ok("kimi-k2.6".into()),
-            "openai" => Ok("gpt-4.1-mini".into()),
+            "openai" => Ok("gpt-6-luna".into()),
             "gemini" => Ok("gemini-3-flash-preview".into()),
             _ => config.model(backend),
         }
@@ -57,6 +57,21 @@ pub fn resolve_triage_backend(
         return Ok(("claude-cli".into(), "claude-code-plan".into()));
     }
     Ok(("ollama".into(), config.model("ollama")?))
+}
+fn triage_body(config: &Value, backend: &str, model: &str, prompt: &str) -> Value {
+    let mut body = json!({"model":model,"max_tokens":1024,"stream":true,"messages":[{"role":"user","content":prompt}]});
+    if backend == "openai" && crate::llm_config::is_luna(model) {
+        // `max_tokens` is deprecated and fails on OpenAI's o-series models.
+        body.as_object_mut().unwrap().remove("max_tokens");
+        body["max_completion_tokens"] = json!(1024);
+        let base = config["base_url"].as_str().unwrap_or("");
+        if let Some(effort) = config.get("reasoning_effort").filter(|v| !v.is_null()) {
+            body["reasoning_effort"] = effort.clone();
+        } else if crate::llm_config::luna_reasoning_off(base, model) {
+            body["reasoning_effort"] = json!("none");
+        }
+    }
+    body
 }
 pub struct NativeTriage {
     pub runtime: Runtime,
@@ -240,7 +255,7 @@ impl Triage for NativeTriage {
                     .trim_end_matches('/')
             )
         };
-        let body = json!({"model":model,"max_tokens":1024,"stream":true,"messages":[{"role":"user","content":prompt}]});
+        let body = triage_body(config, backend, model, prompt);
         let client =
             crate::net::blocking_client(|builder| builder.timeout(Duration::from_secs(600)))
                 .map_err(crate::Error::from)?;
@@ -381,4 +396,52 @@ pub fn triage_with_opus(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm_config::Environment;
+
+    #[test]
+    fn triage_body_fits_luna_and_leaves_other_models_alone() {
+        let config = Configuration::builtins(Environment::new());
+        let body = |backend: &str, model: &str| {
+            triage_body(config.backend(backend).unwrap(), backend, model, "rank")
+        };
+        let luna = body("openai", "gpt-6-luna");
+        assert_eq!(
+            luna,
+            json!({"model":"gpt-6-luna","max_completion_tokens":1024,"reasoning_effort":"none","stream":true,"messages":[{"role":"user","content":"rank"}]})
+        );
+        let mut configured = config.backend("openai").unwrap().clone();
+        configured["reasoning_effort"] = json!("low");
+        let low = triage_body(&configured, "openai", "gpt-6-luna", "rank");
+        assert_eq!(low["reasoning_effort"], json!("low"));
+        for (backend, model) in [
+            ("openai", "my-local-model"),
+            ("kimi", "kimi-k2.6"),
+            ("gemini", "gemini-3-flash-preview"),
+            ("ollama", "qwen2.5-coder:7b"),
+            ("claude", "claude-opus-4-7"),
+        ] {
+            assert_eq!(
+                body(backend, model),
+                json!({"model":model,"max_tokens":1024,"stream":true,"messages":[{"role":"user","content":"rank"}]})
+            );
+        }
+    }
+
+    #[test]
+    fn triage_selects_luna_for_an_isolated_openai_environment() {
+        let config = Configuration::builtins(
+            [("OPENAI_API_KEY".into(), "fixture".into())]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(
+            resolve_triage_backend(&config, false).unwrap(),
+            ("openai".into(), "gpt-6-luna".into())
+        );
+    }
 }
