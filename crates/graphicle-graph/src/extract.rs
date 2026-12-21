@@ -658,6 +658,10 @@ pub fn register_resolvers() {
         member_pass!("kotlin_qualified_calls", [".kt", ".kts"], |p, n, e| {
             members::qualified_calls("kotlin", p, n, e)
         });
+        // Kotlin calls on enum constants (Graphify 0.9.132, #6188).
+        member_pass!("kotlin_enum_constant_calls", [".kt", ".kts"], |p, n, e| {
+            members::kotlin_enum_constant_calls(p, n, e)
+        });
         member_pass!("kotlin_member_calls", [".kt", ".kts"], |p, n, e| {
             members::kotlin_members(p, n, e)
         });
@@ -1519,6 +1523,58 @@ fn keep_cached_syntax(dir: &Path, path: &Path, entry: &Path, generation: u64) {
 /// Exactly one node, so the zero-node case stays with the failure report;
 /// files with parse errors (warned above), extractor errors, intentional
 /// skips, no extractor, or only whitespace are not reported.
+/// The files that lost symbols to a syntax-error region, as the warning of
+/// [`failed_sources`] names them: (index, path relative to the root, error
+/// line, symbols kept beside the file node). The record is stamped on the
+/// file node, so it survives into graph.json (Graphify 0.9.132, #6182).
+fn partial_sources<P: PerFile>(
+    per: &[P],
+    paths: &[PathBuf],
+    root: &Path,
+) -> Vec<(usize, String, Value, usize)> {
+    let mut out = vec![];
+    for (i, (r, p)) in per.iter().zip(paths).enumerate() {
+        let errors = r.at("parse_errors");
+        if !crate::build::truthy(errors) {
+            continue;
+        }
+        let count = r.node_count().unwrap_or(0);
+        if count > 1 && !crate::build::truthy(&errors["multiline_error"]) {
+            continue;
+        }
+        let rel = p
+            .strip_prefix(root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let line = [&errors["lossy_error_line"], &errors["first_error_line"]]
+            .into_iter()
+            .find(|v| crate::build::truthy(v))
+            .cloned()
+            .unwrap_or(Value::Null);
+        out.push((i, rel, line, count.saturating_sub(1)));
+    }
+    out
+}
+/// Stamps `partial_extraction` on the file node of each partial source: the
+/// node labelled with the file's name whose source file names it.
+fn stamp_partial_sources(per: &mut PerList, partial: Vec<(usize, String, Value, usize)>) {
+    for (i, rel, line, kept) in partial {
+        let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+        per.edit_json(i, |r| {
+            for n in r["nodes"].as_array_mut().into_iter().flatten() {
+                if n["label"].as_str() != Some(name.as_str()) {
+                    continue;
+                }
+                let sf = n["source_file"].as_str().unwrap_or("").replace('\\', "/");
+                if sf == rel || sf.ends_with(&format!("/{rel}")) {
+                    n["partial_extraction"] =
+                        json!({"error_line": line.clone(), "symbols_extracted": kept});
+                }
+            }
+        });
+    }
+}
 fn warn_symbolless_files<P: PerFile>(per: &[P], paths: &[PathBuf], root: &Path) {
     let truthy = crate::build::truthy;
     let mut files = vec![];
@@ -2306,6 +2362,8 @@ fn assemble_records(
             });
         }
     }
+    let partial = per_dispatch!(&per, p => partial_sources(&p[..], paths, root));
+    stamp_partial_sources(&mut per, partial);
     for (i, p) in paths.iter().enumerate() {
         if [".tf", ".tfvars", ".hcl"].contains(&languages::suffix(p).as_str()) {
             per.edit_json(i, |r| extractors::terraform::prepare_terraform(r, p, root))?;

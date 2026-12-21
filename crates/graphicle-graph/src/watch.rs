@@ -337,6 +337,266 @@ pub fn added_import_partners(
         .filter_map(|k| corpus.get(k).cloned())
         .collect()
 }
+/// `_GO_SKIP_RE` (Graphify 0.9.132, #6123): comments and string or rune
+/// literals, blanked before the Go declarations scan so a `type T` inside
+/// one is not taken for a declaration. Newlines are kept.
+static GO_SKIP_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\\n])*"|`[^`]*`|'(?:\\.|[^'\\\n])*'"#)
+        .unwrap()
+});
+/// `_GO_TOKEN_RE`: a Go identifier (a Unicode letter or `_`, then word
+/// characters) or one bracket, `;` or newline.
+static GO_TOKEN_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"[^\W\d]\w*|[{}()\[\];\n]").unwrap());
+/// `_GO_LABEL_RE`: the name a Go node's label starts with (`.M()` -> `M`).
+static GO_LABEL_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"^\.?([^\W\d]\w*)").unwrap());
+/// `_go_declared_names` (Graphify 0.9.132, #6123): the top-level names a Go
+/// file declares that its package can use unimported: `type T`, each spec
+/// of a `type ( ... )` group, `func F` and `func (r R) M`, at any
+/// indentation. Struct fields and interface methods (inside braces), and
+/// anything in a comment or literal, are not declarations.
+pub fn go_declared_names(path: &Path) -> BTreeSet<String> {
+    let Ok(text) = crate::extractors::base::read_source_text(path, false) else {
+        return BTreeSet::new();
+    };
+    let text = GO_SKIP_RE.replace_all(&text, |c: &regex::Captures<'_>| {
+        let lines = c[0].matches('\n').count();
+        if lines == 0 {
+            " ".to_string()
+        } else {
+            "\n".repeat(lines)
+        }
+    });
+    let tokens = GO_TOKEN_RE
+        .find_iter(&text)
+        .map(|m| m.as_str())
+        .collect::<Vec<_>>();
+    let punct = |t: &str| matches!(t, "{" | "}" | "(" | ")" | "[" | "]" | ";" | "\n");
+    let mut names = BTreeSet::new();
+    let (mut braces, mut parens) = (0i64, 0i64);
+    // The paren depth inside an open `type ( ... )` group.
+    let mut group: Option<i64> = None;
+    // The next identifier in the group starts a spec.
+    let mut spec_start = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        match tok {
+            "{" => braces += 1,
+            "}" => braces = (braces - 1).max(0),
+            "(" | "[" => parens += 1,
+            ")" | "]" => {
+                parens = (parens - 1).max(0);
+                if group.is_some_and(|g| parens < g) {
+                    group = None;
+                }
+            }
+            _ => {}
+        }
+        if braces > 0 {
+            i += 1;
+            continue;
+        }
+        if let Some(g) = group {
+            if tok == "\n" || tok == ";" || (tok == "(" && parens == g) {
+                spec_start = parens == g;
+            } else if spec_start && !matches!(tok, "(" | ")" | "[" | "]") {
+                names.insert(tok.to_string());
+                spec_start = false;
+            }
+            i += 1;
+            continue;
+        }
+        if parens == 0
+            && (tok == "type" || tok == "func")
+            && (i == 0 || matches!(tokens[i - 1], "\n" | ";"))
+        {
+            let mut j = i + 1;
+            while j < tokens.len() && tokens[j] == "\n" {
+                j += 1;
+            }
+            if tok == "type" && j < tokens.len() && tokens[j] == "(" {
+                parens += 1;
+                group = Some(parens);
+                spec_start = true;
+                i = j + 1;
+                continue;
+            }
+            if tok == "func" && j < tokens.len() && tokens[j] == "(" {
+                // Skip the receiver `(r *R)`.
+                let mut depth = 0i64;
+                while j < tokens.len() {
+                    depth += match tokens[j] {
+                        "(" => 1,
+                        ")" => -1,
+                        _ => 0,
+                    };
+                    j += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            if j < tokens.len() && !punct(tokens[j]) {
+                names.insert(tokens[j].to_string());
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    names
+}
+/// `_go_package_partners` (Graphify 0.9.132, #6123): unchanged Go files
+/// whose same-package reference a changed file moves. A Go file names the
+/// types and functions of its own package with no import, and their ids are
+/// scoped to the package, not the file, so no import edge ties a sibling's
+/// `embeds` or `references` edge to the file that declares the type. A
+/// sibling in a changed file's directory is re-extracted only when one of
+/// its AST edges ends on a placeholder a changed file now declares, or on a
+/// node of a changed or deleted file whose name that file no longer
+/// declares. Moving a declaration between two files widens nothing.
+/// `changed` are the changed files only (an importer the chain widened has
+/// the same declarations as before); `already` every file the run already
+/// re-extracts.
+#[allow(clippy::too_many_arguments)]
+pub fn go_package_partners(
+    changed: &[PathBuf],
+    deleted: &BTreeSet<String>,
+    code_files: &[PathBuf],
+    stored_nodes: &[Value],
+    stored_edges: &[Value],
+    identity: &dyn Fn(&str) -> Option<String>,
+    exclude: &dyn Fn(&Path) -> bool,
+    already: &[PathBuf],
+) -> Vec<PathBuf> {
+    let is_go = |key: &str| key.to_lowercase().ends_with(".go");
+    let mut have: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for p in changed {
+        if let Some(key) = identity(&p.to_string_lossy())
+            && is_go(&key)
+        {
+            have.insert(key, crate::detect_ignore::absolute_lexical(p));
+        }
+    }
+    let gone = deleted
+        .iter()
+        .filter(|k| is_go(k))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    if have.is_empty() && gone.is_empty() {
+        return vec![];
+    }
+    let parent = |key: &str| {
+        Path::new(key)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let dirs = have
+        .keys()
+        .chain(gone.iter())
+        .map(|k| parent(k))
+        .collect::<BTreeSet<_>>();
+    // Files the run already re-extracts need no widening of their own.
+    let mut skip = have.keys().cloned().collect::<BTreeSet<_>>();
+    skip.extend(already.iter().filter_map(|p| identity(&p.to_string_lossy())));
+    let mut corpus: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for path in code_files {
+        let absolute = crate::detect_ignore::absolute_lexical(path);
+        if exclude(&absolute) || !crate::inputs::is_file(&absolute) {
+            continue;
+        }
+        if let Some(key) = identity(&absolute.to_string_lossy())
+            && is_go(&key)
+            && !skip.contains(&key)
+            && dirs.contains(&parent(&key))
+        {
+            corpus.insert(key, absolute);
+        }
+    }
+    if corpus.is_empty() {
+        return vec![];
+    }
+    let declared = have
+        .iter()
+        .map(|(key, path)| (key.clone(), go_declared_names(path)))
+        .collect::<BTreeMap<_, _>>();
+    let declared_ids = declared
+        .values()
+        .flatten()
+        .map(|name| crate::ids::make_id([name.as_str()]))
+        .filter(|id| !id.is_empty())
+        .collect::<BTreeSet<_>>();
+    let source_of = |v: &Value| -> Option<String> {
+        v.get("source_file")
+            .filter(|s| crate::build::truthy(s))
+            .and_then(|s| identity(&crate::python_compat::string(s)))
+    };
+    let mut ends: BTreeSet<&str> = BTreeSet::new();
+    for node in stored_nodes {
+        let Some(id) = node
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(source) = source_of(node) else {
+            // A placeholder a changed file now declares.
+            if declared_ids.contains(id) {
+                ends.insert(id);
+            }
+            continue;
+        };
+        if gone.contains(&source) {
+            ends.insert(id);
+        } else if let Some(names) = declared.get(&source) {
+            let label = node
+                .get("label")
+                .filter(|l| crate::build::truthy(l))
+                .map(crate::python_compat::string)
+                .unwrap_or_default();
+            let file_name = Path::new(&source)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if label == file_name {
+                // The file node itself, not a declaration.
+                continue;
+            }
+            if let Some(m) = GO_LABEL_RE.captures(&label)
+                && !names.contains(&m[1])
+            {
+                ends.insert(id);
+            }
+        }
+    }
+    if ends.is_empty() {
+        return vec![];
+    }
+    let mut partners = BTreeSet::new();
+    for edge in stored_edges {
+        if !build::is_ast_tier(edge)
+            || !edge
+                .get("target")
+                .and_then(Value::as_str)
+                .is_some_and(|t| ends.contains(t))
+        {
+            continue;
+        }
+        if let Some(owner) = source_of(edge)
+            && corpus.contains_key(&owner)
+        {
+            partners.insert(owner);
+        }
+    }
+    partners
+        .iter()
+        .filter_map(|k| corpus.get(k).cloned())
+        .collect()
+}
 /// `_JS_REEXPORT_RE` (Graphify 0.9.124, #5636): `export * from`, `export *
 /// as ns from`, `export { a, b as c } from`, `export type { T } from`. A match
 /// inside a comment only widens the re-extraction.
@@ -3141,6 +3401,20 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             &|p: &Path| semantic_docs.contains(p),
         );
         targets.extend(added);
+        // Unchanged Go files of a changed file's package whose
+        // same-package reference it adds or drops (Graphify 0.9.132,
+        // #6123); only the changed files declare anything new.
+        let go_package = go_package_partners(
+            &targets[..before_partners],
+            &deleted_ids.iter().map(|d| d.replace('\\', "/")).collect(),
+            &code,
+            items_ref(&existing, "nodes"),
+            edges,
+            &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
+            &|p: &Path| semantic_docs.contains(p),
+            &targets,
+        );
+        targets.extend(go_package);
         // Importers whose import an added JS/TS file now resolves instead
         // (Graphify 0.9.126, #5724).
         let shadowed = js_shadowed_importers(

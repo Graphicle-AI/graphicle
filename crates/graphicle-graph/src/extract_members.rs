@@ -4768,6 +4768,130 @@ pub fn qualified_calls<P: PerFile, E: Rec>(
     drop((seen, by_id, index, types, methods, contains));
     append(edges, added);
 }
+/// Kotlin calls on an enum constant (`Status.OK.log()`,
+/// `pkg.Status.OK.log()`): the constant must be one of the enum's `case_of`
+/// members, the enum one by its name (or by package and name), and the method
+/// one of that enum's (Graphify 0.9.132, #6188).
+pub fn kotlin_enum_constant_calls<P: PerFile, E: Rec>(
+    per: &[P],
+    nodes: &[Value],
+    edges: &mut Vec<E>,
+) {
+    let raw = raw_calls_of(per)
+        .filter(|rc| {
+            rs(*rc, "lang") == "kotlin"
+                && rs(*rc, "qualified_prefix").contains('.')
+                && !rs(*rc, "callee").is_empty()
+                && !rs(*rc, "caller_nid").is_empty()
+        })
+        .collect::<Vec<_>>();
+    if raw.is_empty() {
+        return;
+    }
+    let by_id = nodes
+        .iter()
+        .map(|n| (s(n, "id"), n))
+        .collect::<FxHashMap<_, _>>();
+    let label = |id: &str| by_id.get(id).map(|n| s(n, "label")).unwrap_or("");
+    let mut constants: FxHashSet<(String, String)> = FxHashSet::default();
+    let mut enums_by_name: FxHashMap<String, Vec<String>> = FxHashMap::default();
+    let mut seen_enums: FxHashSet<String> = FxHashSet::default();
+    let mut methods: Index = BTreeMap::new();
+    let mut contains: Index = BTreeMap::new();
+    let edges_ro: &[E] = edges;
+    for e in edges_ro {
+        let (src, tgt) = (rs(e, "source"), rs(e, "target"));
+        if src.is_empty() || tgt.is_empty() {
+            continue;
+        }
+        match rs(e, "relation") {
+            "case_of" => {
+                let tgt_label = label(tgt);
+                if tgt_label.is_empty() {
+                    continue;
+                }
+                constants.insert((src.into(), tgt_label.into()));
+                if seen_enums.insert(src.into()) {
+                    let enum_label = label(src);
+                    if !enum_label.is_empty() {
+                        enums_by_name
+                            .entry(enum_label.into())
+                            .or_default()
+                            .push(src.into());
+                    }
+                }
+            }
+            "method" => methods.entry(src.into()).or_default().push(tgt.into()),
+            "contains" => contains.entry(src.into()).or_default().push(tgt.into()),
+            _ => {}
+        }
+    }
+    if constants.is_empty() {
+        return;
+    }
+    // package -> enum name -> enum ids declared at a file's top level.
+    let mut pkg_enums: FxHashMap<String, FxHashMap<String, Vec<String>>> = FxHashMap::default();
+    for r in per {
+        let pkg = r.at("kotlin_package").as_str().unwrap_or("");
+        if pkg.is_empty() {
+            continue;
+        }
+        let by_name = pkg_enums.entry(pkg.into()).or_default();
+        let Some(file) = r.nodes().into_iter().flatten().find(|n| {
+            !rs(*n, "source_file").is_empty()
+                && Path::new(rs(*n, "source_file"))
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    == Some(rs(*n, "label"))
+        }) else {
+            continue;
+        };
+        for tgt in contains.get(rs(file, "id")).into_iter().flatten() {
+            if seen_enums.contains(tgt) {
+                let enum_label = label(tgt.as_str());
+                if !enum_label.is_empty() {
+                    by_name
+                        .entry(enum_label.into())
+                        .or_default()
+                        .push(tgt.clone());
+                }
+            }
+        }
+    }
+    let mut seen = pairs(edges_ro, false);
+    let mut added = vec![];
+    for rc in raw {
+        let prefix = rs(rc, "qualified_prefix");
+        let Some((owner, constant)) = prefix.rsplit_once('.') else {
+            continue;
+        };
+        let candidates = match owner.rsplit_once('.') {
+            Some((pkg, type_name)) => pkg_enums.get(pkg).and_then(|m| m.get(type_name)),
+            None => enums_by_name.get(owner),
+        };
+        let matching = candidates
+            .into_iter()
+            .flatten()
+            .filter(|id| constants.contains(&((*id).clone(), constant.to_string())))
+            .collect::<Vec<_>>();
+        if matching.len() != 1 {
+            continue;
+        }
+        let wanted = format!(".{}", rs(rc, "callee"));
+        let found = methods
+            .get(matching[0])
+            .into_iter()
+            .flatten()
+            .filter(|m| label(m.as_str()).trim_matches(['(', ')']) == wanted)
+            .collect::<Vec<_>>();
+        if found.len() != 1 {
+            continue;
+        }
+        emit(&mut added, &mut seen, rc, found[0].as_str(), "calls", true);
+    }
+    drop(seen);
+    append(edges, added);
+}
 pub fn kotlin_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mut Vec<E>) {
     let nodes_ro: &[Value] = nodes;
     let by_id = nodes_ro
@@ -4930,6 +5054,9 @@ pub fn go_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mu
     let mut package_vars: FxHashMap<&str, &serde_json::Map<String, Value>> = FxHashMap::default();
     let mut file_imports: FxHashMap<&str, &Value> = FxHashMap::default();
     let mut file_package: FxHashMap<&str, &str> = FxHashMap::default();
+    // (package path, function) -> the type a factory returns, `None` when
+    // two declarations disagree (Graphify 0.9.132, #6058).
+    let mut func_returns: FxHashMap<(&str, &str), Option<(&str, &str)>> = FxHashMap::default();
     for r in per {
         let entry = r.at("go_type_table");
         let path = s(entry, "path");
@@ -4939,8 +5066,23 @@ pub fn go_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mu
         if let Some(vars) = entry["package_vars"].as_object() {
             package_vars.insert(path, vars);
         }
-        if !s(entry, "package_path").is_empty() {
-            file_package.insert(path, s(entry, "package_path"));
+        let package = s(entry, "package_path");
+        if !package.is_empty() {
+            file_package.insert(path, package);
+            for (name, ret) in entry["func_returns"].as_object().into_iter().flatten() {
+                let ret = ret.as_str().unwrap_or("");
+                let value = ret.rsplit_once('.').unwrap_or((package, ret));
+                match func_returns.entry((package, name.as_str())) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(Some(value));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        if *slot.get() != Some(value) {
+                            slot.insert(None);
+                        }
+                    }
+                }
+            }
         }
         file_imports.insert(path, r.at("go_imports"));
     }
@@ -5126,13 +5268,57 @@ pub fn go_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mu
                 .and_then(Value::as_str)
                 .unwrap_or("");
         }
-        if ty.is_empty() || is_language_builtin(ty) {
+        // An untyped receiver bound by a factory call (`x := pkg.NewFoo()`,
+        // `pkg.NewFoo().M()`): the type the factory returns, declared at the
+        // package it names (Graphify 0.9.132, #6058).
+        let mut factory: Option<Vec<String>> = None;
+        if ty.is_empty()
+            && let Some(spec) = at(rc, "_go_receiver_factory")
+                .as_array()
+                .filter(|a| !a.is_empty())
+        {
+            let (alias, name) = match spec.as_slice() {
+                [alias, name] => (
+                    alias.as_str().filter(|a| !a.is_empty()),
+                    name.as_str().unwrap_or(""),
+                ),
+                _ => (None, ""),
+            };
+            let target = match alias {
+                Some(alias) => file_imports
+                    .get(rs(rc, "source_file"))
+                    .and_then(|i| i.get(alias))
+                    .and_then(Value::as_str),
+                None => file_package.get(rs(rc, "source_file")).copied(),
+            };
+            if let Some(target) = target.filter(|t| !t.is_empty())
+                && !name.is_empty()
+                && let Some(Some((ret_pkg, ret_bare))) = func_returns.get(&(target, name))
+            {
+                if ret_bare.is_empty() || is_language_builtin(ret_bare) {
+                    continue;
+                }
+                factory = Some(
+                    defs.get(&java_key(ret_bare))
+                        .into_iter()
+                        .flatten()
+                        .filter(|id| {
+                            package_paths
+                                .get(id.as_str())
+                                .is_some_and(|paths| paths.contains(*ret_pkg))
+                        })
+                        .cloned()
+                        .collect(),
+                );
+            }
+        }
+        if factory.is_none() && (ty.is_empty() || is_language_builtin(ty)) {
             continue;
         }
         // `pkg.T` binds only to the `T` declared at the path the file imports
         // `pkg` from; no match is stdlib or outside the corpus, never parked
         // (Graphify 0.9.102, #3368). A sibling's field carries the path.
-        let qualified: Option<Vec<String>> = ty.contains('.').then(|| {
+        let qualified: Option<Vec<String>> = (factory.is_none() && ty.contains('.')).then(|| {
             let (import_path, bare) = if from_sibling {
                 let (path, bare) = ty.rsplit_once('.').unwrap_or(("", ty));
                 (Some(path.to_string()), bare)
@@ -5169,7 +5355,8 @@ pub fn go_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mu
         // own package when that is known, so two packages that both declare
         // the type do not collide into one ambiguity (Graphify 0.9.112,
         // #5242).
-        let scoped: Option<Vec<String>> = if qualified.is_none()
+        let scoped: Option<Vec<String>> = if factory.is_none()
+            && qualified.is_none()
             && let Some(own) = file_package.get(rs(rc, "source_file"))
         {
             let hits = defs
@@ -5187,9 +5374,10 @@ pub fn go_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mu
         } else {
             None
         };
-        let found = match (&qualified, &scoped) {
-            (Some(found), _) | (None, Some(found)) => Some(found),
-            (None, None) => defs.get(&java_key(ty)).filter(|d| !d.is_empty()),
+        let found = match (&factory, &qualified, &scoped) {
+            (Some(found), _, _) => Some(found).filter(|d| !d.is_empty()),
+            (None, Some(found), _) | (None, None, Some(found)) => Some(found),
+            (None, None, None) => defs.get(&java_key(ty)).filter(|d| !d.is_empty()),
         };
         let Some(found) = found else {
             if !indirect {

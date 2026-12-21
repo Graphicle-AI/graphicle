@@ -1552,6 +1552,8 @@ fn community_order_controls_reach_the_graph_view() {
         &[(0, &["a"])],
     );
     assert!(html.contains("enableLegendReordering(legendEl)"));
+    // Graphify 0.9.132 (#6073): rows can be grouped by their first word.
+    assert!(html.contains("enableLegendGrouping(legendEl, toggleAllCommunities)"));
     assert!(html.contains("item.dataset.community = String(c.cid)"));
     assert!(html.contains(".legend-grip {"));
 }

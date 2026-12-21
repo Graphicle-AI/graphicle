@@ -257,7 +257,9 @@ pub fn receiver_type_table(
                     }
                 }
             }
-            "range_clause" if children(n).any(|c| c.kind() == ":=") => {
+            // A select receive (`case v := <-ch`) binds its names too
+            // (Graphify 0.9.132, #6121).
+            "range_clause" | "receive_statement" if children(n).any(|c| c.kind() == ":=") => {
                 if let Some(left) = n.child_by_field_name("left") {
                     for name in children(left).filter(|c| c.is_named() && c.kind() == "identifier")
                     {
@@ -272,6 +274,147 @@ pub fn receiver_type_table(
         stack.extend(kids);
     }
     table
+}
+/// `_go_literal_element_value` (Graphify 0.9.132, #6121): the value of a
+/// positional or keyed composite literal element, through parentheses only;
+/// `None` for a key, a malformed element or anything else.
+fn literal_element_value(element: Node<'_>) -> Option<Node<'_>> {
+    let mut element = if element.kind() == "keyed_element" {
+        element.child_by_field_name("value")?
+    } else {
+        element
+    };
+    if element.kind() != "literal_element" || element.has_error() {
+        return None;
+    }
+    while matches!(element.kind(), "literal_element" | "parenthesized_expression") {
+        element = children(element).find(|c| c.is_named() && !c.is_extra())?;
+    }
+    Some(element)
+}
+/// A local's factory binding: `(package alias or None, function name)`, or
+/// `None` when the name is bound but not by one factory call.
+type Factories = BTreeMap<String, Option<(Option<String>, String)>>;
+/// The type node of a parameter declaration: its `type` field, else its
+/// first named child.
+fn parameter_type(param: Node<'_>) -> Option<Node<'_>> {
+    param
+        .child_by_field_name("type")
+        .or_else(|| children(param).find(|c| c.is_named()))
+}
+/// `_go_single_factory_return_type` (Graphify 0.9.132, #6058): the single
+/// non-error return type of a Go function (`T`, `*T`, `(T, error)`), with an
+/// imported package's alias replaced by its import path, or `None`.
+fn single_factory_return_type(
+    result: Option<Node<'_>>,
+    source: &[u8],
+    imports: &Map<String, Value>,
+) -> Option<String> {
+    let result = result?;
+    let type_node = if result.kind() != "parameter_list" {
+        Some(result)
+    } else {
+        let params = children(result)
+            .filter(|c| c.kind() == "parameter_declaration")
+            .collect::<Vec<_>>();
+        match params.as_slice() {
+            [one] => parameter_type(*one),
+            [first, second] => parameter_type(*second)
+                .filter(|t| read_text(*t, source) == "error")
+                .and_then(|_| parameter_type(*first)),
+            _ => None,
+        }
+    }?;
+    let ret = single_type_name(Some(type_node), source)?;
+    match ret.split_once('.') {
+        Some((alias, bare)) => imports
+            .get(alias)
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(|path| format!("{path}.{bare}")),
+        None => Some(ret),
+    }
+}
+/// `_go_call_factory_target` (Graphify 0.9.132, #6058): `(package alias or
+/// None, function name)` of `F()` or `pkg.F()`.
+fn call_factory_target(call: Node<'_>, source: &[u8]) -> Option<(Option<String>, String)> {
+    let function = call.child_by_field_name("function")?;
+    match function.kind() {
+        "identifier" => {
+            let name = read_text(function, source);
+            (!name.is_empty()).then_some((None, name))
+        }
+        "selector_expression" => {
+            let operand = function
+                .child_by_field_name("operand")
+                .filter(|o| o.kind() == "identifier")?;
+            let field = function.child_by_field_name("field")?;
+            let (package, name) = (read_text(operand, source), read_text(field, source));
+            (!package.is_empty() && !name.is_empty()).then_some((Some(package), name))
+        }
+        _ => None,
+    }
+}
+/// `_go_inferred_factory_bindings` (Graphify 0.9.132, #6058): `x :=
+/// pkg.NewFoo()` and `x, err := NewFoo()` bind `x` to the factory; every
+/// other name the declaration binds maps to `None`.
+fn inferred_factory_bindings(node: Node<'_>, source: &[u8]) -> Factories {
+    let (names, values) = match node.kind() {
+        "short_var_declaration" => {
+            let (Some(left), Some(right)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) else {
+                return Factories::new();
+            };
+            (
+                children(left)
+                    .filter(|c| c.kind() == "identifier")
+                    .collect::<Vec<_>>(),
+                children(right).filter(|c| c.is_named()).collect::<Vec<_>>(),
+            )
+        }
+        "var_spec" => {
+            if node.child_by_field_name("type").is_some() {
+                return Factories::new();
+            }
+            (
+                children(node)
+                    .filter(|c| matches!(c.kind(), "field_identifier" | "identifier"))
+                    .collect::<Vec<_>>(),
+                node.child_by_field_name("value")
+                    .map(|v| children(v).filter(|c| c.is_named()).collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            )
+        }
+        "range_clause" | "receive_statement" if children(node).any(|c| c.kind() == ":=") => {
+            return node
+                .child_by_field_name("left")
+                .map(|left| {
+                    children(left)
+                        .filter(|c| c.is_named() && c.kind() == "identifier")
+                        .map(|c| (read_text(c, source), None))
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        _ => return Factories::new(),
+    };
+    if let [value] = values.as_slice()
+        && value.kind() == "call_expression"
+        && matches!(names.len(), 1 | 2)
+    {
+        let mut out = Factories::new();
+        out.insert(read_text(names[0], source), call_factory_target(*value, source));
+        if names.len() == 2 {
+            out.insert(read_text(names[1], source), None);
+        }
+        return out;
+    }
+    names
+        .into_iter()
+        .map(|n| (read_text(n, source), None))
+        .collect()
 }
 /// `_go_inferred_composite_bindings`: each same-position name and `T{}` /
 /// `&T{}` value binds the name to `T`.
@@ -395,6 +538,9 @@ struct Extractor<'source, 'tree> {
     labels: HashMap<String, String>,
     call_pairs: HashSet<(String, String)>,
     raw_calls: Vec<Value>,
+    /// Each top-level function's single non-error return type (Graphify
+    /// 0.9.132, #6058): `Foo`, or `import/path.Foo` for an imported type.
+    func_returns: Map<String, Value>,
 }
 impl<'tree> Extractor<'_, 'tree> {
     fn node(&mut self, id: &str, label: &str, line: usize) {
@@ -678,6 +824,13 @@ impl<'tree> Extractor<'_, 'tree> {
                     self.callable.insert(id.clone());
                     self.edge(&self.file.clone(), &id, "contains", line, None);
                     self.signatures(node, &id, line, &HashSet::new());
+                    if let Some(ret) = single_factory_return_type(
+                        node.child_by_field_name("result"),
+                        self.source,
+                        &self.imports,
+                    ) {
+                        self.func_returns.insert(name.clone(), json!(ret));
+                    }
                     if let Some(body) = node.child_by_field_name("body") {
                         let scope_types = receiver_type_table(node, self.source, false);
                         self.bodies.push(Body {
@@ -912,12 +1065,14 @@ impl<'tree> Extractor<'_, 'tree> {
         caller: &str,
         scope: &Body<'_>,
         types: &mut Map<String, Value>,
+        factories: &mut Factories,
     ) {
         if matches!(node.kind(), "function_declaration" | "method_declaration") {
             return;
         }
         let mut inner_types;
-        let types = if matches!(
+        let mut inner_factories;
+        let scoped = matches!(
             node.kind(),
             "block"
                 | "if_statement"
@@ -930,7 +1085,8 @@ impl<'tree> Extractor<'_, 'tree> {
                 | "communication_case"
                 | "default_case"
                 | "func_literal"
-        ) {
+        );
+        let types = if scoped {
             inner_types = types.clone();
             if node.kind() == "func_literal" {
                 for (name, ty) in receiver_type_table(node, self.source, false) {
@@ -941,6 +1097,51 @@ impl<'tree> Extractor<'_, 'tree> {
         } else {
             types
         };
+        // The factory bindings (`x := pkg.NewFoo()`) follow the same scopes;
+        // a binding with a known type drops the name's factory (Graphify
+        // 0.9.132, #6058).
+        let factories = if scoped {
+            inner_factories = factories.clone();
+            if node.kind() == "func_literal" {
+                for (name, ty) in receiver_type_table(node, self.source, false) {
+                    if !ty.is_null() {
+                        inner_factories.remove(&name);
+                    }
+                }
+                inner_factories.extend(inferred_factory_bindings(node, self.source));
+            }
+            &mut inner_factories
+        } else {
+            factories
+        };
+        // Each clause of a type switch declares its own alias: a one-type
+        // clause narrows it to that type; a multi-type, nil or default
+        // clause still hides the outer name but proves no concrete type
+        // (Graphify 0.9.132, #6121).
+        if matches!(node.kind(), "type_case" | "default_case")
+            && let Some(parent) = node
+                .parent()
+                .filter(|p| p.kind() == "type_switch_statement")
+            && let Some(alias) = parent.child_by_field_name("alias")
+        {
+            let mut cursor = node.walk();
+            let case_types = node
+                .children_by_field_name("type", &mut cursor)
+                .collect::<Vec<_>>();
+            let narrowed = if case_types.len() == 1 {
+                single_type_name(Some(case_types[0]), self.source)
+            } else {
+                None
+            };
+            let narrowed = narrowed.filter(|n| n != "nil").map_or(Value::Null, Value::from);
+            for name in children(alias).filter(|c| c.is_named() && c.kind() == "identifier") {
+                let binding = read_text(name, self.source);
+                // The alias is a fresh variable: the outer factory binding
+                // of the name no longer applies.
+                factories.remove(&binding);
+                types.insert(binding, narrowed.clone());
+            }
+        }
         let typed = |types: &Map<String, Value>, name: &str| {
             types.get(name).and_then(Value::as_str).map(str::to_string)
         };
@@ -956,6 +1157,7 @@ impl<'tree> Extractor<'_, 'tree> {
             let mut receiver = None;
             let mut member_receiver = None;
             let mut member_receiver_type = None;
+            let mut factory_receiver: Option<(Option<String>, String)> = None;
             let mut field_owner: Option<String> = None;
             let mut import_path = None;
             if let Some(function) = node.child_by_field_name("function") {
@@ -981,6 +1183,9 @@ impl<'tree> Extractor<'_, 'tree> {
                     } else if let Some(op) = operand_node {
                         if op.kind() == "identifier" {
                             member_receiver_type = typed(&*types, &operand);
+                            if member_receiver_type.is_none() {
+                                factory_receiver = factories.get(&operand).cloned().flatten();
+                            }
                             // A type named as the receiver (`T.M`), unless a
                             // binding shadows it.
                             if !types.contains_key(&operand)
@@ -989,6 +1194,22 @@ impl<'tree> Extractor<'_, 'tree> {
                                 member_receiver_type = Some(operand.clone());
                             }
                             member_receiver = Some(operand.clone());
+                        } else if op.kind() == "composite_literal" {
+                            // `T{}.M()`, `pkg.T{}.M()`: the literal's type
+                            // (Graphify 0.9.132, #6194).
+                            if let Some(type_name) =
+                                single_type_name(op.child_by_field_name("type"), self.source)
+                            {
+                                member_receiver = Some(type_name.clone());
+                                member_receiver_type = Some(type_name);
+                            }
+                        } else if op.kind() == "call_expression" {
+                            // `pkg.NewBase().Ping()`: the factory's return
+                            // type (Graphify 0.9.132, #6058).
+                            factory_receiver = call_factory_target(op, self.source);
+                            if let Some((_, name)) = &factory_receiver {
+                                member_receiver = Some(name.clone());
+                            }
                         } else if op.kind() == "parenthesized_expression" {
                             // `(*T).M`: the method expression of a local type.
                             let mut expression = op;
@@ -997,18 +1218,30 @@ impl<'tree> Extractor<'_, 'tree> {
                             {
                                 expression = first;
                             }
-                            if expression.kind() == "unary_expression"
-                                && read_text(expression, self.source).starts_with('*')
-                            {
-                                let name = expression
-                                    .child_by_field_name("operand")
-                                    .map(|o| read_text(o, self.source))
-                                    .unwrap_or_default();
-                                if self.local_type_names.contains(&name)
-                                    && !types.contains_key(&name)
+                            if expression.kind() == "unary_expression" {
+                                let op_text = read_text(expression, self.source);
+                                let inner_op = expression.child_by_field_name("operand");
+                                if op_text.starts_with('*') {
+                                    let name = inner_op
+                                        .map(|o| read_text(o, self.source))
+                                        .unwrap_or_default();
+                                    if self.local_type_names.contains(&name)
+                                        && !types.contains_key(&name)
+                                    {
+                                        member_receiver = Some(name.clone());
+                                        member_receiver_type = Some(name);
+                                    }
+                                } else if op_text.starts_with('&')
+                                    && let Some(inner) =
+                                        inner_op.filter(|o| o.kind() == "composite_literal")
+                                    && let Some(type_name) = single_type_name(
+                                        inner.child_by_field_name("type"),
+                                        self.source,
+                                    )
                                 {
-                                    member_receiver = Some(name.clone());
-                                    member_receiver_type = Some(name);
+                                    // `(&T{}).M()` (Graphify 0.9.132, #6194).
+                                    member_receiver = Some(type_name.clone());
+                                    member_receiver_type = Some(type_name);
                                 }
                             }
                         } else if op.kind() == "selector_expression" {
@@ -1069,62 +1302,93 @@ impl<'tree> Extractor<'_, 'tree> {
                         && member_receiver
                             .as_ref()
                             .is_some_and(|r| types.contains_key(r));
-                    self.raw_calls.push(json!({"caller_nid":caller,"callee":callee,"is_member_call":member,"language":"go","receiver":receiver,"member_receiver":member_receiver,"receiver_type":member_receiver_type,"receiver_bound":bound,"field_owner":field_owner,"import_path":import_path,"source_file":self.path,"source_location":format!("L{}",node.start_position().row+1)}));
-                }
-            }
-            // A method value passed as an argument (`routing.Wrap(s.Handle)`)
-            // registers a handler: an indirect member call through the
-            // receiver's type (Graphify 0.9.99, #1566).
-            if let Some(args) = node.child_by_field_name("arguments") {
-                for arg in children(args).filter(|a| a.kind() == "selector_expression") {
-                    let (Some(operand), Some(field)) = (
-                        arg.child_by_field_name("operand"),
-                        arg.child_by_field_name("field"),
-                    ) else {
-                        continue;
-                    };
-                    let (name, receiver_type, field_owner) = if operand.kind() == "identifier" {
-                        let name = read_text(operand, self.source);
-                        if self.imports.contains_key(&name) && !types.contains_key(&name) {
-                            continue;
-                        }
-                        let receiver_type = typed(&*types, &name);
-                        (name, receiver_type, None)
-                    } else if operand.kind() == "selector_expression" {
-                        // `s.field.Handle`, typed through the field only when
-                        // `s` is this method's receiver (Graphify 0.9.101).
-                        let inner = operand.child_by_field_name("operand");
-                        if !(self_bound
-                            && inner.is_some_and(|i| {
-                                i.kind() == "identifier"
-                                    && Some(read_text(i, self.source).as_str())
-                                        == self_name.as_deref()
-                            }))
-                        {
-                            continue;
-                        }
-                        let name = operand
-                            .child_by_field_name("field")
-                            .map(|f| read_text(f, self.source))
-                            .unwrap_or_default();
-                        (name, None, scope.self_type.clone())
-                    } else {
-                        continue;
-                    };
-                    let bound = field_owner.is_none() && types.contains_key(&name);
-                    self.raw_calls.push(json!({"caller_nid":caller,"callee":read_text(field, self.source),"is_member_call":true,"indirect":true,"context":"argument","language":"go","receiver":null,"member_receiver":name,"receiver_type":receiver_type,"receiver_bound":bound,"field_owner":field_owner,"import_path":null,"source_file":self.path,"source_location":format!("L{}",arg.start_position().row+1)}));
+                    let mut raw = json!({"caller_nid":caller,"callee":callee,"is_member_call":member,"language":"go","receiver":receiver,"member_receiver":member_receiver,"receiver_type":member_receiver_type,"receiver_bound":bound,"field_owner":field_owner,"import_path":import_path,"source_file":self.path,"source_location":format!("L{}",node.start_position().row+1)});
+                    if let Some((package, name)) = factory_receiver {
+                        raw["_go_receiver_factory"] = json!([package, name]);
+                    }
+                    self.raw_calls.push(raw);
                 }
             }
         }
+        // A method value passed as an argument (`routing.Wrap(s.Handle)`)
+        // registers a handler: an indirect member call through the
+        // receiver's type (Graphify 0.9.99, #1566). One stored in a handler
+        // table (`[]Handler{s.Health}`, a map value, a struct field) is one
+        // too; a map key never is (Graphify 0.9.132, #6121).
+        let literal = node.kind() == "literal_value";
+        let args = if literal {
+            Some(node)
+        } else if node.kind() == "call_expression" {
+            node.child_by_field_name("arguments")
+        } else {
+            None
+        };
+        if let Some(args) = args {
+            let items = children(args)
+                .filter(|a| a.is_named())
+                .filter_map(|item| {
+                    if literal {
+                        literal_element_value(item)
+                    } else {
+                        Some(item)
+                    }
+                })
+                .filter(|a| a.kind() == "selector_expression")
+                .collect::<Vec<_>>();
+            for arg in items {
+                let (Some(operand), Some(field)) = (
+                    arg.child_by_field_name("operand"),
+                    arg.child_by_field_name("field"),
+                ) else {
+                    continue;
+                };
+                let (name, receiver_type, field_owner) = if operand.kind() == "identifier" {
+                    let name = read_text(operand, self.source);
+                    if self.imports.contains_key(&name) && !types.contains_key(&name) {
+                        continue;
+                    }
+                    let receiver_type = typed(&*types, &name);
+                    (name, receiver_type, None)
+                } else if operand.kind() == "selector_expression" {
+                    // `s.field.Handle`, typed through the field only when
+                    // `s` is this method's receiver (Graphify 0.9.101).
+                    let inner = operand.child_by_field_name("operand");
+                    if !(self_bound
+                        && inner.is_some_and(|i| {
+                            i.kind() == "identifier"
+                                && Some(read_text(i, self.source).as_str())
+                                    == self_name.as_deref()
+                        }))
+                    {
+                        continue;
+                    }
+                    let name = operand
+                        .child_by_field_name("field")
+                        .map(|f| read_text(f, self.source))
+                        .unwrap_or_default();
+                    (name, None, scope.self_type.clone())
+                } else {
+                    continue;
+                };
+                let bound = field_owner.is_none() && types.contains_key(&name);
+                self.raw_calls.push(json!({"caller_nid":caller,"callee":read_text(field, self.source),"is_member_call":true,"indirect":true,"context":if literal{"collection"}else{"argument"},"language":"go","receiver":null,"member_receiver":name,"receiver_type":receiver_type,"receiver_bound":bound,"field_owner":field_owner,"import_path":null,"source_file":self.path,"source_location":format!("L{}",arg.start_position().row+1)}));
+            }
+        }
         for n in children(node) {
-            self.calls(n, caller, scope, types);
+            self.calls(n, caller, scope, types, factories);
+            // A select receive declaration takes effect only after its
+            // channel expression (Graphify 0.9.132, #6121).
             if matches!(
                 n.kind(),
-                "short_var_declaration" | "var_spec" | "range_clause"
+                "short_var_declaration" | "var_spec" | "range_clause" | "receive_statement"
             ) {
                 for (name, ty) in receiver_type_table(n, self.source, false) {
+                    if !ty.is_null() {
+                        factories.remove(&name);
+                    }
                     types.insert(name, ty);
                 }
+                factories.extend(inferred_factory_bindings(n, self.source));
             }
         }
     }
@@ -1179,6 +1443,7 @@ pub fn extract_go(path: &Path) -> Value {
         labels: HashMap::new(),
         call_pairs: HashSet::new(),
         raw_calls: vec![],
+        func_returns: Map::new(),
     };
     ex.node(&file, &name, 1);
     ex.scan_types(tree.root_node());
@@ -1288,7 +1553,8 @@ pub fn extract_go(path: &Path) -> Value {
         .collect();
     for scope in std::mem::take(&mut ex.bodies) {
         let mut types = scope.scope_types.clone();
-        ex.calls(scope.body, &scope.caller, &scope, &mut types);
+        let mut factories = Factories::new();
+        ex.calls(scope.body, &scope.caller, &scope, &mut types, &mut factories);
     }
     ex.edges.retain(|e| {
         e["source"].as_str().is_some_and(|s| ex.seen.contains(s))
@@ -1297,7 +1563,7 @@ pub fn extract_go(path: &Path) -> Value {
     });
     let path = ex.path.clone();
     json!({"nodes":ex.nodes,"edges":ex.edges,"raw_calls":ex.raw_calls,"go_imports":ex.imports,
-        "go_type_table":{"path":path,"table":type_table,"package_vars":package_vars,"package_path":package_path}})
+        "go_type_table":{"path":path,"table":type_table,"package_vars":package_vars,"package_path":package_path,"func_returns":ex.func_returns}})
 }
 #[cfg(test)]
 mod tests {

@@ -850,15 +850,34 @@ fn score_on_weighted(
     per_term: bool,
     weight: Option<&dyn Fn(usize) -> f64>,
 ) -> QueryScores {
+    let raw_terms = terms.iter().flat_map(|s| tokens(s)).collect::<Vec<_>>();
     let mut seen = BTreeSet::new();
-    let terms = terms
+    let terms = raw_terms
         .iter()
-        .flat_map(|s| tokens(s))
-        .filter(|s| seen.insert(s.clone()))
+        .filter(|s| seen.insert((*s).clone()))
+        .cloned()
         .collect::<Vec<_>>();
     let weights = source.idf(&terms);
     let joined = terms.join(" ");
     let joined_w = weights.values().copied().reduce(f64::max).unwrap_or(1.0);
+    // Adjacent-term compounds: consecutive query terms joined the way an
+    // identifier joins them ("selection report" is how SelectionReport
+    // tokenizes), weighted by the rarer term. Pairs come from the raw token
+    // sequence, not the deduplicated terms, so no adjacency is invented;
+    // each distinct pair counts once (Graphify 0.9.132, #6185).
+    let mut pair_seen = BTreeSet::new();
+    let term_pairs = raw_terms
+        .windows(2)
+        .filter(|w| pair_seen.insert((w[0].clone(), w[1].clone())))
+        .map(|w| {
+            let weight = |t: &String| weights.get(t).copied().unwrap_or(1.0);
+            (
+                format!("{} {}", w[0], w[1]),
+                format!("{}{}", w[0], w[1]),
+                weight(&w[0]).max(weight(&w[1])),
+            )
+        })
+        .collect::<Vec<_>>();
     let mut needles = terms.clone();
     if !joined.is_empty() {
         needles.push(joined.clone());
@@ -895,6 +914,17 @@ fn score_on_weighted(
                 // give a node whose whole label is one query token (Graphify
                 // 0.9.105, #5080).
                 score += QUALIFIED_MATCH_BONUS * joined_w / qualifier_tokens as f64;
+            }
+        }
+        // Adjacent-compound tier: a label fusing two adjacent query terms
+        // into one identifier matches neither the whole-query tier nor any
+        // per-term exact tier; an exact compound scores between the two, a
+        // prefix at the per-term exact scale (Graphify 0.9.132, #6185).
+        for (spaced, flat, pair_w) in &term_pairs {
+            if spaced == lt || flat == norm || flat == bare {
+                score += 5000.0 * pair_w;
+            } else if lt.starts_with(spaced.as_str()) || norm.starts_with(flat.as_str()) {
+                score += 1000.0 * pair_w;
             }
         }
         let (mut matched, mut tiered) = (0, 0.0);

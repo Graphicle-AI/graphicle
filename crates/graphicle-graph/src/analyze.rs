@@ -324,6 +324,15 @@ pub fn god_nodes(
         {
             continue;
         }
+        // Prose and media nodes are not code abstractions: a Markdown
+        // heading with many backlinks otherwise outranks the domain model
+        // (Graphify 0.9.132, #6184).
+        if get(&graph.nodes[node].attributes, "file_type", "")
+            .as_str()
+            .is_some_and(|t| matches!(t, "document" | "paper" | "image"))
+        {
+            continue;
+        }
         let name = get(&graph.nodes[node].attributes, "label", "");
         if name.is_array() || name.is_object() {
             return Err("TypeError: unhashable label".into());

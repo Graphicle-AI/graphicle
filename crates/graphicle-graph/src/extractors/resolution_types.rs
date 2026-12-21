@@ -254,7 +254,24 @@ fn fold_go_package_types(nodes: &mut Vec<Value>, edges: &[Value]) {
                 None => by_dir.push((dir, vec![i])),
             }
         }
-        for (_, members) in by_dir {
+        // Go identifiers are case sensitive: an exported `Service` and an
+        // unexported `service` share the id only because ids fold case, so
+        // each directory group splits again by the exact label before it
+        // folds; otherwise an interface and its own implementing struct
+        // merge into one node (Graphify 0.9.132, #6165).
+        let mut by_label: Vec<Vec<usize>> = vec![];
+        for (_, dir_members) in by_dir {
+            let mut labels: Vec<(&str, Vec<usize>)> = vec![];
+            for i in dir_members {
+                let label = s(&nodes[i], "label");
+                match labels.iter_mut().find(|(l, _)| *l == label) {
+                    Some((_, members)) => members.push(i),
+                    None => labels.push((label, vec![i])),
+                }
+            }
+            by_label.extend(labels.into_iter().map(|(_, members)| members));
+        }
+        for members in by_label {
             if members.len() < 2 {
                 continue;
             }

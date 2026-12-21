@@ -153,6 +153,11 @@ pub struct TerseGraph {
     /// The lines of the file read last (`source_file`, lines): one file at a
     /// time, so a command that prints lines from many files holds one.
     lines: RefCell<Option<(String, Vec<String>)>>,
+    /// Files the extractor flagged as partially extracted (a syntax-error
+    /// region cost them symbols), by `/`-normalised source file: the record
+    /// rides on the file node, so lookups warn instead of presenting an
+    /// incomplete map as whole (Graphify 0.9.132, #6182).
+    partial_files: HashMap<String, Value>,
 }
 
 fn truthy(v: &Value) -> bool {
@@ -206,7 +211,16 @@ impl TerseGraph {
     pub fn new(raw: &Value, root: &Path) -> Self {
         let mut nodes = HashMap::new();
         let mut order = vec![];
+        let mut partial_files = HashMap::new();
         for n in raw["nodes"].as_array().into_iter().flatten() {
+            if let Some(info) = n.get("partial_extraction").filter(|i| i.is_object())
+                && truthy(&n["source_file"])
+            {
+                partial_files.insert(
+                    norm_path(&crate::python_compat::string(&n["source_file"])),
+                    info.clone(),
+                );
+            }
             let id = &n["id"];
             if id.is_null() {
                 continue;
@@ -231,7 +245,13 @@ impl TerseGraph {
             order,
             links: links.as_array().cloned().unwrap_or_default(),
             lines: RefCell::new(None),
+            partial_files,
         }
+    }
+
+    /// The partial-extraction records, by `/`-normalised source file.
+    pub fn partial_files(&self) -> &HashMap<String, Value> {
+        &self.partial_files
     }
 
     /// The folder reads are confined to.
@@ -512,6 +532,25 @@ fn fmt_def(graph: &TerseGraph, node: &Value) -> String {
     }
 }
 
+/// `_partial_note`: the warning for an answer drawn from a file that lost
+/// symbols to a syntax-error region, or `None` (Graphify 0.9.132, #6182).
+fn partial_note(graph: &TerseGraph, source_file: &str) -> Option<String> {
+    let info = graph.partial_files.get(&norm_path(source_file))?;
+    if !truthy(info) {
+        return None;
+    }
+    let line = &info["error_line"];
+    let place = if truthy(line) {
+        format!("syntax error at line {}", crate::python_compat::string(line))
+    } else {
+        "syntax error".to_string()
+    };
+    Some(format!(
+        "note: {source_file} was partially extracted ({place}; {} symbol(s) kept); its symbols may be missing from this graph",
+        crate::python_compat::string(info.get("symbols_extracted").unwrap_or(&Value::Null))
+    ))
+}
+
 fn not_found(a: &mut Answer, name: &str) -> i32 {
     let (file_filter, sym) = parse_name(name);
     let sym = symbol_of_label(sym);
@@ -618,10 +657,25 @@ pub fn cmd_def(graph: &TerseGraph, name: &str) -> Answer {
     let nodes = resolve(graph, name);
     if nodes.is_empty() {
         let code = not_found(&mut a, name);
+        if !graph.partial_files.is_empty() {
+            a.err(format!(
+                "note: this graph has {} partially extracted file(s); the symbol may be among their missing symbols",
+                graph.partial_files.len()
+            ));
+        }
         return a.done(code);
     }
+    let mut noted = HashSet::new();
     for n in nodes {
         a.out(fmt_def(graph, n));
+        let sf = field(n, "source_file");
+        if !sf.is_empty()
+            && !noted.contains(&sf)
+            && let Some(note) = partial_note(graph, &sf)
+        {
+            a.err(note);
+            noted.insert(sf);
+        }
     }
     a.done(EXIT_OK)
 }
@@ -1220,6 +1274,11 @@ pub fn cmd_importers(graph: &TerseGraph, target: &str) -> Answer {
 }
 
 /// `cmd_tests`: the call sites into `name` that lie in test files.
+/// Bound of the member expansion in [`cmd_tests`]: outer type, nested type,
+/// its methods is two edges; eight leaves headroom without walking a
+/// pathological graph forever (Graphify 0.9.132, #6183).
+const MEMBER_EXPANSION_DEPTH: usize = 8;
+
 pub fn cmd_tests(graph: &TerseGraph, name: &str) -> Answer {
     let mut a = Answer::default();
     // Like callers and callees, fail closed on an ambiguous name: merging
@@ -1229,7 +1288,33 @@ pub fn cmd_tests(graph: &TerseGraph, name: &str) -> Answer {
         Ok(n) => n,
         Err(code) => return a.done(code),
     };
-    let target_ids: HashSet<String> = HashSet::from([field(node, "id")]);
+    let mut target_ids: HashSet<String> = HashSet::from([field(node, "id")]);
+    // Tests exercise a type through its members far more often than through
+    // the type node itself, so the targets grow by the members hung off the
+    // node (`method`, and `contains` where a language emits membership that
+    // way), walked transitively and bounded, as a nested class's method
+    // hangs two edges away. A file node is never expanded: it `contains`
+    // every symbol it declares (Graphify 0.9.132, #6183).
+    if !crate::build_labels::is_file_node_label(&node["label"], &node["source_file"]) {
+        let mut frontier: HashSet<String> = target_ids.clone();
+        for _ in 0..MEMBER_EXPANSION_DEPTH {
+            let next: HashSet<String> = graph
+                .links
+                .iter()
+                .filter(|e| {
+                    matches!(e["relation"].as_str(), Some("method" | "contains"))
+                        && frontier.contains(&TerseGraph::edge_src(e))
+                })
+                .map(TerseGraph::edge_tgt)
+                .filter(|t| !target_ids.contains(t))
+                .collect();
+            if next.is_empty() {
+                break;
+            }
+            target_ids.extend(next.iter().cloned());
+            frontier = next;
+        }
+    }
     let mut rows = vec![];
     let mut seen = HashSet::new();
     for e in &graph.links {
@@ -1316,11 +1401,20 @@ pub fn cmd_outline(graph: &TerseGraph, target: &str) -> Answer {
     }
     if rows.is_empty() {
         a.out(format!("no symbols recorded for '{target}'"));
-        return a.done(EXIT_OK);
+    } else {
+        rows.sort_by(|x, y| (&x.1, x.0, &x.2).cmp(&(&y.1, y.0, &y.2)));
+        for (line, sf, label) in rows {
+            a.out(format!("{}  {label}", site_loc(&sf, Some(line))));
+        }
     }
-    rows.sort_by(|x, y| (&x.1, x.0, &x.2).cmp(&(&y.1, y.0, &y.2)));
-    for (line, sf, label) in rows {
-        a.out(format!("{}  {label}", site_loc(&sf, Some(line))));
+    // A file that lost symbols to a syntax-error region is warned about, so
+    // the outline is not read as whole (Graphify 0.9.132, #6182).
+    let mut files = source_files.into_iter().collect::<Vec<_>>();
+    files.sort();
+    for sf in files {
+        if let Some(note) = partial_note(graph, &sf) {
+            a.err(note);
+        }
     }
     a.done(EXIT_OK)
 }

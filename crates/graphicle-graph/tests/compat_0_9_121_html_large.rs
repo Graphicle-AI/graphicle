@@ -121,6 +121,9 @@ fn large_graph_uses_canvas_binary_renderer() {
     assert!(html.contains(r#"data-graphicle-renderer="canvas-large""#));
     // Graphify 0.9.124 (ccb36413): the Canvas sidebar keeps its order too.
     assert!(html.contains("enableLegendReordering(legendEl)"));
+    // Graphify 0.9.132 (#6073): rows can be grouped by their first word.
+    assert!(html.contains("enableLegendGrouping(legendEl, toggleAllCommunities)"));
+    assert!(html.contains("function enableLegendGrouping(legend, setVisibility)"));
     assert!(html.contains("function enableLegendReordering(legend)"));
     assert!(html.contains("row.dataset.community = item.communityId;"));
     assert!(!html.contains("new vis.Network"));
