@@ -146,8 +146,8 @@
       "url": "https://github.com/Graphify-Labs/graphify/pull/5954",
       "kind": "native_regression",
       "reviewed_utc": "2026-12-20",
-      "behavior": "The openai backend defaults to gpt-6-luna ($0.10 input, $0.50 output per million tokens) because OpenAI shuts gpt-4.1-mini down on 2027-01-14. GPT-6 models omit the default temperature. A gpt-6-luna request to OpenAI, or with a gateway prefix, sends reasoning_effort none unless the configuration sets one.",
-      "native_regression": "llm_config::tests::built_in_openai_defaults_to_luna_at_documented_prices; llm_config::tests::gpt_6_models_use_provider_default_temperature; llm_config::tests::luna_reasoning_is_off_only_where_the_setting_is_known; llm_transport::tests::luna_extraction_and_plain_calls_disable_reasoning",
+      "behavior": "The openai backend defaults to gpt-6-luna ($0.10 input, $0.50 output per million tokens) because OpenAI shuts gpt-4.1-mini down on 2027-01-14. GPT-6 models omit the default temperature. A gpt-6-luna request to OpenAI, or through a gateway with the openai/ prefix, sends reasoning_effort none unless the configuration sets one.",
+      "native_regression": "llm_config::tests::built_in_openai_defaults_to_luna_at_documented_prices; llm_config::tests::gpt_6_models_use_provider_default_temperature; llm_config::tests::luna_reasoning_is_off_only_where_the_setting_is_known; llm_config::tests::luna_reasoning_needs_an_openai_host_or_an_openai_gateway_prefix; llm_transport::tests::luna_extraction_and_plain_calls_disable_reasoning",
       "oracle_adaptation": "adapt_llm_oracle changes the default model, its price and the temperature rule of the imported module; check_llm_execution.py adds the reasoning effort for the default model. The pinned archive is unchanged."
     }
   ],

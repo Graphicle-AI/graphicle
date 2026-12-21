@@ -142,13 +142,19 @@ pub(crate) fn is_luna(model: &str) -> bool {
 }
 /// Whether a request turns Luna's reasoning off. It is on by default and
 /// counts against the output limit, so the small label and triage budgets
-/// could come back empty. Only OpenAI itself and gateways (which name models
-/// `openai/gpt-6-luna`) get the setting: a local server that ignores the
-/// model name may reject it.
+/// could come back empty. Only OpenAI itself and gateways that route to it
+/// (which name models `openai/gpt-6-luna`) get the setting: a local server or
+/// another provider behind a gateway (`my-org/gpt-6-luna-q4`,
+/// `azure/gpt-6-luna`, a weights folder such as `/models/openai/gpt-6-luna`)
+/// may reject it.
 pub(crate) fn luna_reasoning_off(base_url: &str, model: &str) -> bool {
     let host = url_parts(base_url).map(|(_, h)| h).unwrap_or_default();
-    is_luna(model)
-        && (host == "api.openai.com" || host.ends_with(".api.openai.com") || model.contains('/'))
+    let host = host.trim_end_matches('.');
+    let low = model.to_lowercase();
+    let via_openai = low.rsplit_once('/').is_some_and(|(prefix, _)| {
+        !prefix.starts_with(['/', '.']) && prefix.rsplit('/').next() == Some("openai")
+    });
+    is_luna(model) && (host == "api.openai.com" || host.ends_with(".api.openai.com") || via_openai)
 }
 pub fn temperature(
     env: &Environment,
@@ -755,6 +761,26 @@ mod tests {
             (openai, "gpt-6-lunar", false),
             (openai, "gpt-6.2-sol", false),
             (openai, "gpt-4o", false),
+        ] {
+            assert_eq!(luna_reasoning_off(base, model), off, "{base} {model}");
+        }
+    }
+
+    #[test]
+    fn luna_reasoning_needs_an_openai_host_or_an_openai_gateway_prefix() {
+        let local = "http://localhost:8080/v1";
+        let gateway = "https://gateway.example/v1";
+        for (base, model, off) in [
+            (local, "my-org/gpt-6-luna-q4", false),
+            (local, "/models/gpt-6-luna", false),
+            (local, "/models/openai/gpt-6-luna-q4", false),
+            (local, "./openai/gpt-6-luna", false),
+            (gateway, "azure/gpt-6-luna", false),
+            (gateway, "openai-compatible/gpt-6-luna", false),
+            (gateway, "OpenAI/gpt-6-luna", true),
+            (gateway, "router/openai/gpt-6-luna", true),
+            ("https://api.openai.com./v1", "gpt-6-luna", true),
+            ("https://API.OPENAI.COM:443/v1", "gpt-6-luna", true),
         ] {
             assert_eq!(luna_reasoning_off(base, model), off, "{base} {model}");
         }
