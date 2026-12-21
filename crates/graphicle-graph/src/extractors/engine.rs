@@ -554,6 +554,19 @@ impl<'a, 't> Engine<'a, 't> {
         // this runs for every syntax node.
         self.config.ts_module.strip_prefix("tree_sitter_") == Some(lang)
     }
+    /// The local names the file binds to external (package) imports,
+    /// read once per file from the tree `node` belongs to.
+    pub fn js_external_imports_of(&mut self, node: Node<'_>) -> &BTreeSet<String> {
+        if self.js_external_imports.is_none() {
+            let mut root = node;
+            while let Some(p) = root.parent() {
+                root = p;
+            }
+            self.js_external_imports =
+                Some(js_external_import_names(root, self.source, &self.path));
+        }
+        self.js_external_imports.as_ref().unwrap()
+    }
     pub fn js(&self) -> bool {
         self.is("javascript") || self.is("typescript")
     }
@@ -621,20 +634,7 @@ impl<'a, 't> Engine<'a, 't> {
         if ident.start_byte() < end {
             return None;
         }
-        if self.js_external_imports.is_none() {
-            let mut root = ident;
-            while let Some(p) = root.parent() {
-                root = p;
-            }
-            self.js_external_imports =
-                Some(js_external_import_names(root, self.source, &self.path));
-        }
-        if self
-            .js_external_imports
-            .as_ref()
-            .unwrap()
-            .contains(&type_name)
-        {
+        if self.js_external_imports_of(ident).contains(&type_name) {
             return None;
         }
         Some((type_name, imported))
@@ -1768,6 +1768,18 @@ impl<'a, 't> Engine<'a, 't> {
             None,
             meta,
         );
+        // A static JS/TS member method is marked, so an inherited
+        // `this.m()` matches its kind (Graphify 0.9.132, #6056).
+        if self.js()
+            && matches!(
+                n.kind_name(),
+                "method_definition" | "method_signature" | "abstract_method_signature"
+            )
+            && children(n).iter().any(|c| c.kind_name() == "static")
+            && let Some(node) = self.nodes.last_mut().filter(|v| v["id"] == id.as_str())
+        {
+            node["_ts_static_method"] = json!(true);
+        }
         if let Some((plain, signature, meta)) = overload {
             let group = self.csharp_overloads.entry(plain).or_default();
             if fresh && !group.iter().any(|(sig, _, _)| *sig == signature) {

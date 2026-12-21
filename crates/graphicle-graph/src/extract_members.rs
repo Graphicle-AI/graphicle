@@ -508,6 +508,9 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
         && !raw_calls_of(per).any(|raw| {
             truthy(at(raw, "_ts_property_receiver"))
                 || !at(raw, "_ts_property_path").is_null()
+                || truthy(at(raw, "_ts_super"))
+                || truthy(at(raw, "_ts_this"))
+                || truthy(at(raw, "_ts_new_receiver"))
                 || (at(raw, "is_member_call") == true && names_its_type(raw))
         })
     {
@@ -650,6 +653,9 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
     let mut imports: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     // Named symbol imports only (`imports`), for property aliases.
     let mut symbol_imports: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    // Module imports only (`imports_from`), for `new ns.X()` (Graphify
+    // 0.9.132, #6057).
+    let mut module_imports: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     // TS (0.9.92, #4475): `updateHash` / `_updateHash` are two nodes of one
     // class, so the exact member name is tried first; the folded key stays the
     // fallback unless several members fold to it.
@@ -696,6 +702,15 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                     .entry(rs(e, "source"))
                     .or_default()
                     .insert(rs(e, "target"));
+                if rs(e, "relation") == "imports_from"
+                    && at(e, "source").is_string()
+                    && at(e, "target").is_string()
+                {
+                    module_imports
+                        .entry(rs(e, "source"))
+                        .or_default()
+                        .insert(rs(e, "target"));
+                }
                 if rs(e, "relation") == "imports"
                     && at(e, "source").is_string()
                     && at(e, "target").is_string()
@@ -1028,6 +1043,85 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
         {
             continue;
         }
+        // `super.m()`: the method on the caller's class's base chain, the
+        // nearest level holding exactly one (Graphify 0.9.132, #6055).
+        // `this.m()` in a class method: the class itself first, then its
+        // bases, a static method only for a static caller (#6056).
+        let ts_super = truthy(at(raw, "_ts_super"));
+        if lang == "typescript" && (ts_super || truthy(at(raw, "_ts_this"))) {
+            if family(file) != Some("jsts") {
+                continue;
+            }
+            let Some(owner) = class_of_method.get(caller).copied() else {
+                continue;
+            };
+            let lookup = |ty: &str| -> (Option<&str>, bool) {
+                if let Some(found) = method_exact.get(&(ty, callee.to_string())) {
+                    return (Some(*found), true);
+                }
+                if !method_key_ambiguous.contains(&(ty, key(callee, lang))) {
+                    return (methods.get(&(ty, method_key(callee, lang))).copied(), false);
+                }
+                (None, false)
+            };
+            let is_static = truthy(at(raw, "ts_static_this"));
+            let mut seen_types: BTreeSet<&str> = BTreeSet::new();
+            let mut level: Vec<&str> = vec![owner];
+            if ts_super {
+                seen_types.insert(owner);
+                level.clear();
+                for b in bases.get(owner).into_iter().flatten() {
+                    if !seen_types.contains(b.as_str()) && !level.contains(&b.as_str()) {
+                        level.push(b.as_str());
+                    }
+                }
+            }
+            let mut found = None;
+            while !level.is_empty() {
+                seen_types.extend(level.iter().copied());
+                let mut hits: BTreeSet<&str> = BTreeSet::new();
+                for &base in &level {
+                    let (Some(method), exact) = lookup(base) else {
+                        continue;
+                    };
+                    if !ts_super
+                        && snapshot
+                            .get(method)
+                            .is_some_and(|m| m.get("_ts_static_method").is_some_and(truthy))
+                            != is_static
+                    {
+                        continue;
+                    }
+                    let private = snapshot.get(method).is_some_and(|m| {
+                        s(m, "label").trim_start_matches('.').starts_with('#')
+                            && !m.get("_ts_public_twin").is_some_and(truthy)
+                    });
+                    if !exact && private && !callee.starts_with('#') {
+                        continue;
+                    }
+                    hits.insert(method);
+                }
+                if !hits.is_empty() {
+                    if hits.len() == 1 {
+                        found = hits.into_iter().next();
+                    }
+                    break;
+                }
+                let mut next = vec![];
+                for b in &level {
+                    for nb in bases.get(*b).into_iter().flatten() {
+                        if !seen_types.contains(nb.as_str()) && !next.contains(&nb.as_str()) {
+                            next.push(nb.as_str());
+                        }
+                    }
+                }
+                level = next;
+            }
+            if let Some(method) = found {
+                emit_with(&mut added, &mut seen, raw, method, "calls", true);
+            }
+            continue;
+        }
         // `[type name, imported]` of a typed property alias (#5529).
         let mut property = (lang == "typescript")
             .then(|| at(raw, "_ts_property_receiver").as_array())
@@ -1126,6 +1220,17 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                 exact = false;
                 ty = typed;
             }
+        } else if lang == "typescript" && truthy(at(raw, "_ts_new_receiver")) {
+            // `new X().m()`: the constructed type, unless a parameter, local
+            // or external import shadows the constructor or its namespace
+            // (Graphify 0.9.132, #6057).
+            if truthy(at(raw, "_js_type_receiver_shadowed"))
+                || truthy(at(raw, "_ts_new_namespace_shadowed"))
+            {
+                continue;
+            }
+            ty = receiver.into();
+            exact = false;
         } else if upper(receiver) {
             if lang == "typescript" && truthy(at(raw, "_js_type_receiver_shadowed")) {
                 // A parameter or local of that name, not the class (#5928).
@@ -1189,12 +1294,22 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                     direct = Some(target);
                 }
                 let imported = cf.and_then(|f| imports.get(f));
+                // `new ns.X()` sees only a type its file declares or a
+                // module it imports whole (Graphify 0.9.132, #6057).
+                let namespace = truthy(at(raw, "_ts_new_namespace"));
+                let module_imported = cf.and_then(|f| module_imports.get(f));
                 let visible = defs
                     .get(&key(&ty, lang))
                     .into_iter()
                     .flatten()
                     .filter(|nid| {
                         let tf = file_of.get(**nid);
+                        if namespace {
+                            return (cf.is_some() && cf == tf)
+                                || tf.is_some_and(|f| {
+                                    module_imported.is_some_and(|i| i.contains(f))
+                                });
+                        }
                         (cf.is_some() && cf == tf)
                             || imported.is_some_and(|i| {
                                 i.contains(**nid) || tf.is_some_and(|f| i.contains(f))
@@ -3552,6 +3667,10 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
     let mut aliases: BTreeMap<(&'a str, &'a str), String> = BTreeMap::new();
     // The targets of each file's plain, unaliased, undotted `import pkg`.
     let mut plain_imports: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
+    // Targets of an unaliased dotted `import pkg.sub`, by the path it spells:
+    // the file then calls `pkg.sub.f()` (Graphify 0.9.132, #6168).
+    let mut dotted_imports: BTreeMap<&'a str, BTreeMap<&'a str, BTreeSet<&'a str>>> =
+        BTreeMap::new();
     // The names a package __init__.py binds by re-export (`from .core
     // import Engine`, `... import helper as assist`) to the defining
     // symbols (Graphify 0.9.130, #6030).
@@ -3619,6 +3738,15 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                     }
                 }
                 imports.entry(src).or_default().insert(tgt);
+                let dotted = rs(e, "_python_plain_import_dotted");
+                if !dotted.is_empty() {
+                    dotted_imports
+                        .entry(src)
+                        .or_default()
+                        .entry(dotted)
+                        .or_default()
+                        .insert(tgt);
+                }
                 if !rs(e, "local_alias").is_empty() {
                     aliases.insert((src, tgt), pkey(rs(e, "local_alias")));
                     alias_targets
@@ -4098,6 +4226,69 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                 && (ctor_module.is_empty() || module_holds(ctor_module, class))
             {
                 emit_call(raw, method_of(class, callee), true, &mut added);
+            }
+            continue;
+        }
+        let dotted = rs(raw, "_python_dotted_receiver");
+        if !dotted.is_empty()
+            && receiver.is_empty()
+            && !callee.is_empty()
+            && !caller.is_empty()
+            && !indirect
+        {
+            // Dotted module arm: `pkg.sub.f()` after an unaliased `import
+            // pkg.sub` in the caller's file, the root name bound by nothing
+            // but module-level imports; anything else fails closed (Graphify
+            // 0.9.132, #6168).
+            let caller_file = file_node(caller);
+            let mods = caller_file
+                .and_then(|f| dotted_imports.get(f))
+                .and_then(|m| m.get(dotted))
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|t| {
+                    (children.contains_key(t) || reexports.contains_key(t)) && !files.contains_key(t)
+                })
+                .collect::<Vec<_>>();
+            // `import x.y as pkg` also binds `pkg`, to some other module.
+            let root = pkey(dotted.split('.').next().unwrap_or(""));
+            let root_aliased = caller_file.is_some_and(|f| {
+                aliases
+                    .iter()
+                    .any(|((src, _), alias)| *src == f && *alias == root)
+            });
+            if raw.rec_get("_python_receiver_shadowed") == Some(&Value::Bool(false))
+                && mods.len() == 1
+                && !root_aliased
+            {
+                // The one definition `callee` names in the module (`_module_member`).
+                let found = children
+                    .get(mods[0])
+                    .and_then(|m| m.get(pkey(callee).as_str()))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let found = if found.len() > 1 {
+                    children_exact
+                        .get(&(mods[0], callee))
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                } else {
+                    found
+                };
+                let reexported: Option<Vec<&'a str>> = reexports
+                    .get(mods[0])
+                    .and_then(|names| names.get(callee))
+                    .filter(|t| !t.is_empty())
+                    .map(|targets| {
+                        targets
+                            .iter()
+                            .copied()
+                            .filter(|t| by_id.contains_key(t))
+                            .collect()
+                    });
+                let found = reexported.as_deref().unwrap_or(found);
+                emit_call(raw, (found.len() == 1).then(|| found[0]), false, &mut added);
             }
             continue;
         }

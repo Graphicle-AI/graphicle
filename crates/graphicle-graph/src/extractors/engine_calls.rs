@@ -79,6 +79,14 @@ struct Call {
     /// TypeScript `const { m } = param; m()`: a member call through a
     /// destructured method (Graphify 0.9.124, #5612).
     ts_destructured_method: bool,
+    /// JS/TS `new X().m()` / `new ns.X().m()`: the receiver is the
+    /// constructed type, and the namespace that qualifies it (Graphify
+    /// 0.9.132, #6057).
+    ts_new_receiver: bool,
+    ts_new_namespace: Option<String>,
+    /// Python `pkg.mod.f()`: the dotted module path the receiver spells
+    /// (Graphify 0.9.132, #6168).
+    python_dotted: Option<String>,
 }
 fn upper(s: &str) -> bool {
     s.chars().next().is_some_and(char::is_uppercase)
@@ -1356,6 +1364,30 @@ impl<'a, 't> Engine<'a, 't> {
                         } else {
                             "super"
                         });
+                    } else if self.is("python") && obj.kind_name() == "attribute" {
+                        // `pkg.mod.f()` after `import pkg.mod`: the dotted
+                        // path for the module arm; the receiver stays unset
+                        // (Graphify 0.9.132, #6168).
+                        c.python_dotted = python_dotted_name(obj, self.source);
+                    } else if self.js() && obj.kind_name() == "new_expression" {
+                        // `new X().m()`: `.m()` on the constructed type
+                        // (Graphify 0.9.132, #6057).
+                        let ctor = obj.child_by_field_name("constructor");
+                        if let Some(ctor) = ctor.filter(|c| c.kind_name() == "identifier") {
+                            c.receiver = Some(text(ctor));
+                        } else if let Some(ctor) =
+                            ctor.filter(|c| c.kind_name() == "member_expression")
+                            && let Some(ns) = ctor
+                                .child_by_field_name("object")
+                                .filter(|o| o.kind_name() == "identifier")
+                            && let Some(prop) = ctor.child_by_field_name("property")
+                        {
+                            c.ts_new_namespace = Some(text(ns));
+                            c.receiver = Some(text(prop));
+                        }
+                        if c.receiver.as_deref().is_some_and(|r| !r.is_empty()) {
+                            c.ts_new_receiver = true;
+                        }
                     } else if self.is("python")
                         && obj.kind_name() == "call"
                         && obj
@@ -1400,7 +1432,8 @@ impl<'a, 't> Engine<'a, 't> {
         // JS/TS: a nested function in scope wins over the file-wide map
         // (Graphify 0.9.97).
         let mut target = known;
-        if self.js() && target.is_none() {
+        // Python too since Graphify 0.9.132 (#6166).
+        if (self.js() || self.is("python")) && target.is_none() {
             let mut scope = Some(caller.to_string());
             let mut seen = BTreeSet::new();
             while let Some(s) = scope.filter(|s| !s.is_empty() && seen.insert(s.clone())) {
@@ -1496,10 +1529,19 @@ impl<'a, 't> Engine<'a, 't> {
             // A lambda parameter is no function reference (Graphify 0.9.119).
             let lambda_param =
                 self.is("python") && self.python_lambda_shadow.shadows(n, &name, self.source);
+            // A function-local import binds the name for this scope: a
+            // same-named definition of this file is not what it names, so
+            // fail closed as the direct-call path does (Graphify 0.9.132,
+            // #6166).
+            let local_import = self.is("python")
+                && !lambda_param
+                && self.labels.contains_key(&name)
+                && python_call_shadowed_by_local_import(n, &name, self.source);
             if !locals.contains(&name)
                 && !["self", "cls"].contains(&name.as_str())
                 && !self.external.contains(&name)
                 && !lambda_param
+                && !local_import
             {
                 self.indirect_name(&name, n, caller, context);
             }
@@ -2253,8 +2295,19 @@ impl<'a, 't> Engine<'a, 't> {
                             && let Some(shadow) = self.python_shadow.as_mut()
                         {
                             let receiver = call.receiver.as_deref().unwrap_or("");
-                            raw["_python_receiver_shadowed"] =
-                                json!(shadow.is_shadowed(n, receiver, self.source));
+                            if let Some(dotted) =
+                                call.python_dotted.as_deref().filter(|_| receiver.is_empty())
+                            {
+                                // The chain's root name is the binding the
+                                // import made; it must not be rebound.
+                                raw["_python_dotted_receiver"] = json!(dotted);
+                                let root = dotted.split('.').next().unwrap_or("");
+                                raw["_python_receiver_shadowed"] =
+                                    json!(shadow.is_shadowed_with(n, root, self.source, true));
+                            } else {
+                                raw["_python_receiver_shadowed"] =
+                                    json!(shadow.is_shadowed(n, receiver, self.source));
+                            }
                         }
                         if python && call.member {
                             self.python_member_stamps(n, caller, &call, &mut raw);
@@ -2294,18 +2347,44 @@ impl<'a, 't> Engine<'a, 't> {
                         // ancestor rebinds the receiver, and whether this is a
                         // `new`, for the default-exported object pass.
                         if self.js() && call.member {
+                            // `super.m()` binds through the caller's class's
+                            // base chain (Graphify 0.9.132, #6055).
+                            if call.self_receiver == Some("super") {
+                                raw["receiver"] = json!("super");
+                                raw["_ts_super"] = json!(true);
+                            }
+                            // `this.m()` in a class method binds through the
+                            // class and its bases, static matched to static
+                            // (Graphify 0.9.132, #6056).
+                            if call.self_receiver == Some("this")
+                                && ts_this_owner_is_class_method(n)
+                            {
+                                raw["receiver"] = json!("this");
+                                raw["_ts_this"] = json!(true);
+                                if ts_in_static_method(n) {
+                                    raw["ts_static_this"] = json!(true);
+                                }
+                            }
                             raw["_js_receiver_shadowed"] =
                                 json!(self.js_receiver_bindings.shadowed(
                                     n,
                                     call.receiver.as_deref(),
                                     self.source,
                                 ));
-                            if let Some(receiver) = call.receiver.as_deref().filter(|r| upper(r))
-                                && self.js_receiver_bindings.type_receiver_shadowed(
-                                    n,
-                                    receiver,
-                                    self.source,
-                                )
+                            // A `new X()` receiver is shadowed by an external
+                            // import of `X` too (Graphify 0.9.132, #6057).
+                            if let Some(receiver) = call
+                                .receiver
+                                .as_deref()
+                                .filter(|r| !r.is_empty() && call.ts_new_namespace.is_none())
+                                .filter(|r| upper(r) || call.ts_new_receiver)
+                                && ((call.ts_new_receiver
+                                    && self.js_external_imports_of(n).contains(receiver))
+                                    || self.js_receiver_bindings.type_receiver_shadowed(
+                                        n,
+                                        receiver,
+                                        self.source,
+                                    ))
                             {
                                 // A parameter, local or module value of the
                                 // class's name: `Name.m()` is not the class
@@ -2321,6 +2400,21 @@ impl<'a, 't> Engine<'a, 't> {
                             }
                             if call.ts_destructured_method {
                                 raw["_ts_destructured_method"] = json!(true);
+                            }
+                            if call.ts_new_receiver {
+                                raw["_ts_new_receiver"] = json!(true);
+                                if let Some(ns) = &call.ts_new_namespace {
+                                    raw["_ts_new_namespace"] = json!(ns);
+                                    if self.js_external_imports_of(n).contains(ns)
+                                        || self.js_receiver_bindings.type_receiver_shadowed(
+                                            n,
+                                            ns,
+                                            self.source,
+                                        )
+                                    {
+                                        raw["_ts_new_namespace_shadowed"] = json!(true);
+                                    }
+                                }
                             }
                         }
                         if self.is("cpp") {

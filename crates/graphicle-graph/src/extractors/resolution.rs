@@ -1624,6 +1624,11 @@ fn apply_pass_facts(
     }
     drop(span);
     let span = crate::profile::span("assemble.symbol_resolution.imports");
+    // A function-local `from pkg import f` that binds nothing (a wildcard
+    // re-export) keeps a dependency on the package initializer, so a later
+    // explicit export refreshes it: (scope, package, file, line) (Graphify
+    // 0.9.132, #6119).
+    let mut unresolved_packages: Vec<(String, P, PathBuf, i64)> = vec![];
     for i in facts.imports() {
         if let Some(source) = file_ids.get(&rs.get(i.file_path)) {
             let o = origin(
@@ -1664,6 +1669,18 @@ fn apply_pass_facts(
                         "imports",
                         evidence,
                     );
+                }
+            } else if let Some(scope) = i.scope_id
+                && i.target_path.file_name().is_some_and(|n| n == "__init__.py")
+            {
+                let package = rs.get(i.target_path);
+                if package != rs.get(i.file_path) {
+                    unresolved_packages.push((
+                        scope.to_string(),
+                        package,
+                        i.file_path.to_path_buf(),
+                        i.line,
+                    ));
                 }
             }
         }
@@ -1804,6 +1821,66 @@ fn apply_pass_facts(
     }
     facts.free_module_imports();
     drop(provisional);
+    if !unresolved_packages.is_empty() {
+        // The initializer's file node, at the exact path; a stored one may
+        // carry a directory-qualified label (#2032).
+        let mut package_ids: FxHashMap<P, BTreeSet<&str>> = unresolved_packages
+            .iter()
+            .map(|(_, package, _, _)| (*package, BTreeSet::new()))
+            .collect();
+        for n in all.iter().chain(context_nodes.iter()) {
+            let Some(path) = rs.source(s(n, "source_file"), root) else {
+                continue;
+            };
+            if package_ids.contains_key(&path)
+                && crate::build_labels::is_file_node_label_str(
+                    s(n, "label"),
+                    &rs.path(path).to_string_lossy(),
+                )
+                && let Some(ids) = package_ids.get_mut(&path)
+            {
+                ids.insert(s(n, "id"));
+            }
+        }
+        for (scope, package, file, line) in &unresolved_packages {
+            let caller = salt_siblings
+                .caller(scope, file, *line, root)
+                .unwrap_or(scope.as_str());
+            let ids = &package_ids[package];
+            if !owned.contains(caller) || ids.len() != 1 {
+                continue;
+            }
+            let target = *ids.iter().next().unwrap();
+            let target_file = path_map
+                .get(package)
+                .map(|&i| paths[i].clone())
+                .unwrap_or_else(|| rs.path(*package).to_path_buf());
+            // Local to the function: a deferred import establishes no
+            // module-load cycle and binds no sibling's call.
+            let before = new.added.len();
+            new.add(
+                edges,
+                &mut rs,
+                root,
+                caller,
+                target,
+                "imports_from",
+                ImportEvidence {
+                    context: "import",
+                    line: *line,
+                    path: file,
+                    target_file: Some(&target_file),
+                    alias: None,
+                    type_only: false,
+                },
+            );
+            if new.added.len() > before
+                && let Some(edge) = new.added.last_mut()
+            {
+                edge["deferred"] = json!(true);
+            }
+        }
+    }
     drop(span);
     let span = crate::profile::span("assemble.symbol_resolution.uses");
     let mut apply_use = |u: UseRef<'_>| {
@@ -2072,6 +2149,9 @@ pub fn augment_symbol_resolution_edges(
     let span = crate::profile::span("assemble.symbol_resolution.collect_python");
     let mut python = SymbolResolutionFacts::default();
     let bindings = super::resolution_facts::collect_python(paths, root, &mut python, ambiguous);
+    if !context_nodes.is_empty() {
+        package_export_context(paths, root, context_nodes, &mut python, ambiguous);
+    }
     drop(span);
     let facts = PassFacts::new(js, python);
     apply_pass_facts(
@@ -2084,6 +2164,62 @@ pub fn augment_symbol_resolution_edges(
         js_member_calls,
     );
     bindings
+}
+/// `_package_export_context` (Graphify 0.9.132, #6119): an incremental run
+/// reads the export bindings of the unchanged package initializers the
+/// batch's imports reach, following their re-exports, so a refreshed
+/// initializer or client binds through them as in a full build. Only an
+/// initializer a context file node names under `root` is read; it keeps
+/// its own nodes and edges.
+fn package_export_context(
+    paths: &[PathBuf],
+    root: &Path,
+    context_nodes: &[Value],
+    facts: &mut SymbolResolutionFacts,
+    ambiguous: &super::resolution_facts::AmbiguousModules,
+) {
+    let is_init = |p: &Path| p.file_name().is_some_and(|n| n == "__init__.py");
+    let mut pending = facts
+        .imports
+        .iter()
+        .map(|f| f.target_path.clone())
+        .filter(|p| is_init(p))
+        .collect::<Vec<_>>();
+    if pending.is_empty() {
+        return;
+    }
+    let root = resolved(root);
+    let mut live: FxHashSet<PathBuf> = FxHashSet::default();
+    for n in context_nodes {
+        let source = s(n, "source_file");
+        if source.is_empty() || !is_init(Path::new(source)) {
+            continue;
+        }
+        let path = resolved(&root.join(source));
+        if path.starts_with(&root) {
+            live.insert(path);
+        }
+    }
+    for p in paths {
+        live.remove(&resolved(p));
+    }
+    while let Some(path) = pending.pop() {
+        let path = resolved(&path);
+        if !live.remove(&path) {
+            continue;
+        }
+        // Named bindings only: a wildcard alone supplies no known symbol to
+        // follow, as in a clean extraction.
+        let mut context = SymbolResolutionFacts::default();
+        super::resolution_facts::collect_python(
+            std::slice::from_ref(&path),
+            &root,
+            &mut context,
+            ambiguous,
+        );
+        pending.extend(context.exports.iter().filter_map(|e| e.target_path.clone()));
+        facts.exports.extend(context.exports);
+    }
 }
 /// A JS/TS member call the extractor left unresolved, as the pass through a
 /// default-exported object reads it (Graphify 0.9.102, #4963).

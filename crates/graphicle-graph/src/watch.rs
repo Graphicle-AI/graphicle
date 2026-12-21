@@ -715,10 +715,6 @@ pub fn js_shadowed_importers(
 }
 /// `_PY_SHADOW_SUFFIXES` (Graphify 0.9.127, 4cb0331c).
 const PY_SHADOW_SUFFIXES: [&str; 2] = [".py", ".pyi"];
-fn is_py_source(source: &str) -> bool {
-    let lower = source.to_lowercase();
-    PY_SHADOW_SUFFIXES.iter().any(|s| lower.ends_with(s))
-}
 /// `_has_py_import`: whether a Python file holds an import statement. Read
 /// through [`crate::extractors::base::read_source_text`] (remote paths
 /// refused); an unreadable file has none.
@@ -778,7 +774,12 @@ fn py_shadowed_targets(source: &str) -> (BTreeSet<String>, BTreeSet<String>) {
 }
 /// `_py_shadowed_importers` (Graphify 0.9.127, 4cb0331c): unchanged Python
 /// files whose import can now bind to an added module or package, and the
-/// enclosing package `__init__` files that import anything.
+/// enclosing package `__init__` files that import anything. Since Graphify
+/// 0.9.132 (#6119) also the importers of an edited package initializer: a
+/// client owns the call to the concrete definition, so changing only the
+/// package's re-export left it on the old one. The importers of the
+/// symbols the edited initializer re-exported count too, and a parent
+/// package that re-exports again is followed, each initializer once.
 pub fn py_shadowed_importers(
     targets: &[PathBuf],
     code_files: &[PathBuf],
@@ -789,6 +790,13 @@ pub fn py_shadowed_importers(
 ) -> Vec<PathBuf> {
     let mut corpus: BTreeMap<String, PathBuf> = BTreeMap::new();
     for path in code_files {
+        let suffix = path
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+            .unwrap_or_default();
+        if !PY_SHADOW_SUFFIXES.contains(&suffix.as_str()) {
+            continue;
+        }
         let absolute = crate::detect_ignore::absolute_lexical(path);
         if exclude(&absolute) || !crate::inputs::is_file(&absolute) {
             continue;
@@ -797,6 +805,11 @@ pub fn py_shadowed_importers(
             corpus.insert(key, absolute);
         }
     }
+    let is_init = |key: &str| {
+        corpus
+            .get(key)
+            .is_some_and(|p| p.file_name().is_some_and(|n| n == "__init__.py"))
+    };
     let source_of = |v: &Value| -> Option<String> {
         v.get("source_file")
             .filter(|s| crate::build::truthy(s))
@@ -817,35 +830,81 @@ pub fn py_shadowed_importers(
     let mut shadowed = BTreeSet::new();
     let mut enclosing = BTreeSet::new();
     for source in have.difference(&stored_sources) {
-        if is_py_source(source) {
+        if corpus.contains_key(source) {
             let (t, e) = py_shadowed_targets(source);
             shadowed.extend(t);
             enclosing.extend(e);
         }
     }
-    if shadowed.is_empty() {
+    // Even an initializer with no previous exports can gain its first one.
+    let mut changed_inits = have
+        .intersection(&stored_sources)
+        .filter(|key| is_init(key))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    if shadowed.is_empty() && changed_inits.is_empty() {
         return vec![];
     }
+    let mut watched = shadowed.clone();
+    let mut exported: BTreeSet<&str> = BTreeSet::new();
+    if !changed_inits.is_empty() {
+        watched.extend(corpus.keys().filter(|key| is_init(key)).cloned());
+        // A function-local import may only have the resolved symbol edge,
+        // and a reciprocal package import can lose its file edge on merge:
+        // the importers of those exact symbols are revisited too.
+        exported = stored_edges
+            .iter()
+            .filter(|e| {
+                e.get("_python_reexport_names")
+                    .is_some_and(crate::build::truthy)
+                    && e.get("source")
+                        .map(crate::python_compat::string)
+                        .and_then(|s| node_source.get(s.as_str()))
+                        .is_some_and(|s| changed_inits.contains(s))
+            })
+            .filter_map(|e| e.get("target").and_then(Value::as_str))
+            .collect();
+    }
     let mut partners = BTreeSet::new();
+    let mut importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for edge in stored_edges {
         let relation = edge.get("relation").and_then(Value::as_str).unwrap_or("");
         if !["imports", "imports_from", "re_exports"].contains(&relation) {
             continue;
         }
+        let Some(target_id) = edge.get("target").and_then(Value::as_str) else {
+            continue;
+        };
+        let via_symbol = relation == "imports" && exported.contains(target_id);
+        let Some(target) = node_source.get(target_id) else {
+            continue;
+        };
+        if !watched.contains(target) && !via_symbol {
+            continue;
+        }
         let Some(owner) = source_of(edge) else {
             continue;
         };
-        if have.contains(&owner) || !corpus.contains_key(&owner) || !is_py_source(&owner) {
+        if owner == *target || have.contains(&owner) || !corpus.contains_key(&owner) {
             continue;
         }
-        if let Some(target) = edge
-            .get("target")
-            .and_then(Value::as_str)
-            .and_then(|t| node_source.get(t))
-            && *target != owner
-            && shadowed.contains(target)
-        {
-            partners.insert(owner);
+        if via_symbol || shadowed.contains(target) {
+            partners.insert(owner.clone());
+        }
+        if !changed_inits.is_empty() && watched.contains(target) {
+            importers.entry(target.clone()).or_default().insert(owner);
+        }
+    }
+    // A parent package can re-export the name again: stop at ordinary
+    // clients and visit each initializer once, import cycles included.
+    changed_inits.extend(partners.iter().filter(|p| is_init(p)).cloned());
+    let mut pending = changed_inits.iter().cloned().collect::<Vec<_>>();
+    while let Some(next) = pending.pop() {
+        for importer in importers.get(&next).into_iter().flatten() {
+            partners.insert(importer.clone());
+            if is_init(importer) && changed_inits.insert(importer.clone()) {
+                pending.push(importer.clone());
+            }
         }
     }
     for init in enclosing {

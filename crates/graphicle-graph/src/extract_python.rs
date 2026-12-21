@@ -282,6 +282,13 @@ pub fn suppress_ambiguous_imports<P: PerFile>(
                 .is_some_and(|m| !m.is_empty() && !m.contains('.'))
             {
                 edge["_python_plain_import_undotted"] = Value::Bool(true);
+            } else if let Some(m) = module.as_ref().and_then(Value::as_str).filter(|m| m.contains('.'))
+                && !crate::build::truthy(&edge["local_alias"])
+            {
+                // `import pkg.sub` binds `pkg`, so code reaches the module
+                // by its whole dotted path, `pkg.sub.f()` (Graphify 0.9.132,
+                // #6168).
+                edge["_python_plain_import_dotted"] = Value::String(m.to_string());
             }
         }
         let module_binding = module_binding.is_some_and(|v| crate::build::truthy(&v));

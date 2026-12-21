@@ -205,6 +205,87 @@ pub fn python_collect_assignment_targets(
         }
     }
 }
+/// `_python_collect_as_target` (Graphify 0.9.132, #6166): the names the
+/// `as` target of a `with_item` or `except_clause` binds. The grammar puts
+/// the target on a nested `as_pattern` (`with_item -> as_pattern[alias] ->
+/// as_pattern_target`), not on the item itself.
+fn python_collect_as_target(node: Node<'_>, source: &[u8], out: &mut BTreeSet<String>) {
+    let alias = node.child_by_field_name("alias").or_else(|| {
+        named(node)
+            .into_iter()
+            .find(|c| c.kind_name() == "as_pattern")
+            .and_then(|p| p.child_by_field_name("alias"))
+    });
+    let mut pending: Vec<Node<'_>> = alias.into_iter().collect();
+    while let Some(n) = pending.pop() {
+        match n.kind_name() {
+            "identifier" => {
+                out.insert(read_text(n, source));
+            }
+            // `as (a, b)` / `as [a, *b]` parse as expression nodes here.
+            "as_pattern_target" | "tuple" | "list" | "list_splat" | "parenthesized_expression"
+            | "pattern_list" | "tuple_pattern" | "list_pattern" => pending.extend(named(n)),
+            _ => {}
+        }
+    }
+}
+/// `_python_collect_case_captures` (Graphify 0.9.132, #6166): the names a
+/// `match` case pattern captures. A bare name binds a local; a dotted value
+/// pattern, a class pattern's class and a keyword pattern's keyword bind
+/// nothing.
+fn python_collect_case_captures(node: Node<'_>, source: &[u8], out: &mut BTreeSet<String>) {
+    match node.kind_name() {
+        "dotted_name" => {
+            let parts = named(node)
+                .into_iter()
+                .filter(|c| c.kind_name() == "identifier")
+                .collect::<Vec<_>>();
+            if let [one] = parts[..] {
+                out.insert(read_text(one, source));
+            }
+        }
+        "splat_pattern" | "as_pattern" => {
+            for child in named(node) {
+                if child.kind_name() == "identifier" {
+                    out.insert(read_text(child, source));
+                } else {
+                    python_collect_case_captures(child, source, out);
+                }
+            }
+        }
+        "class_pattern" => {
+            for child in named(node) {
+                if child.kind_name() != "dotted_name" {
+                    python_collect_case_captures(child, source, out);
+                }
+            }
+        }
+        "keyword_pattern" => {
+            for child in named(node).into_iter().skip(1) {
+                python_collect_case_captures(child, source, out);
+            }
+        }
+        "dict_pattern" => {
+            let mut cursor = node.walk();
+            let values = node
+                .children_by_field_name("value", &mut cursor)
+                .collect::<Vec<_>>();
+            for child in values {
+                python_collect_case_captures(child, source, out);
+            }
+            for child in named(node) {
+                if child.kind_name() == "splat_pattern" {
+                    python_collect_case_captures(child, source, out);
+                }
+            }
+        }
+        _ => {
+            for child in named(node) {
+                python_collect_case_captures(child, source, out);
+            }
+        }
+    }
+}
 fn python_bind_walk_with(
     n: Node<'_>,
     source: &[u8],
@@ -238,12 +319,19 @@ fn python_bind_walk_with(
                         .into_iter()
                         .filter(|c| c.kind_name() == "with_item")
                     {
-                        python_collect_assignment_targets(
-                            item.child_by_field_name("alias"),
-                            source,
-                            out,
-                        )
+                        python_collect_as_target(item, source, out)
                     }
+                }
+            }
+            // `except E as e` and `except* E as e`, and `match` captures
+            // (Graphify 0.9.132, #6166).
+            "except_clause" if with_alias => python_collect_as_target(child, source, out),
+            "case_clause" if with_alias => {
+                for pattern in children(child)
+                    .into_iter()
+                    .filter(|c| c.kind_name() == "case_pattern")
+                {
+                    python_collect_case_captures(pattern, source, out);
                 }
             }
             _ => {}
@@ -322,6 +410,26 @@ pub type PythonFactories = BTreeMap<String, [usize; 2]>;
 enum PyBound {
     Class(String),
     Site([usize; 2]),
+}
+/// `_python_dotted_name` (Graphify 0.9.132, #6168): `a.b.c` when `node` is
+/// an attribute chain of plain names, else `None`: only a spelled-out module
+/// path can name an imported module.
+pub fn python_dotted_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut parts = vec![];
+    let mut current = node;
+    while current.kind_name() == "attribute" {
+        let attr = current
+            .child_by_field_name("attribute")
+            .filter(|a| a.kind_name() == "identifier")?;
+        parts.push(read_text(attr, source));
+        current = current.child_by_field_name("object")?;
+    }
+    if current.kind_name() != "identifier" {
+        return None;
+    }
+    parts.push(read_text(current, source));
+    parts.reverse();
+    Some(parts.join("."))
 }
 /// `_python_self_attr` (0.9.80, #2860): `X` when `node` is `self.X`.
 pub fn python_self_attr(node: Option<Node<'_>>, source: &[u8]) -> Option<String> {
@@ -2549,6 +2657,22 @@ const TS_FUNCTION_NODES: &[&str] = &[
 ];
 /// `_ts_in_static_method`: whether `node` runs in a `static` method, where
 /// `this` is the class. Arrow functions keep the enclosing `this`.
+/// `_ts_this_owner_is_class_method` (Graphify 0.9.132, #6056): whether
+/// `node`'s lexical `this` belongs to a class method, not to an object
+/// literal's method or a plain function (arrows are transparent).
+pub fn ts_this_owner_is_class_method(node: Node<'_>) -> bool {
+    let mut current = Some(node);
+    while let Some(n) = current {
+        if n.kind_name() == "method_definition" {
+            return n.parent().is_some_and(|p| p.kind_name() == "class_body");
+        }
+        if TS_FUNCTION_NODES.contains(&n.kind_name()) && n.kind_name() != "arrow_function" {
+            return false;
+        }
+        current = n.parent();
+    }
+    false
+}
 pub fn ts_in_static_method(node: Node<'_>) -> bool {
     let mut current = Some(node);
     while let Some(n) = current {
@@ -3027,6 +3151,19 @@ impl PythonReceiverShadow {
         shadow
     }
     pub fn is_shadowed(&mut self, call: Node<'_>, receiver: &str, source: &[u8]) -> bool {
+        self.is_shadowed_with(call, receiver, source, false)
+    }
+    /// [`Self::is_shadowed`]; `package_root`: the receiver is the root of a
+    /// dotted module path (`pkg` in `pkg.sub.f()`), which `import pkg.a` and
+    /// `import pkg.b` both bind to one package, so repeated plain imports are
+    /// fine (Graphify 0.9.132, #6168).
+    pub fn is_shadowed_with(
+        &mut self,
+        call: Node<'_>,
+        receiver: &str,
+        source: &[u8],
+        package_root: bool,
+    ) -> bool {
         let mut found_module = false;
         let mut node = Some(call);
         while let Some(current) = node {
@@ -3051,6 +3188,11 @@ impl PythonReceiverShadow {
                             if !allowed.contains_key(receiver)
                                 || plain_imports.get(receiver).is_some_and(|&n| n > 0)
                             {
+                                return true;
+                            }
+                        }
+                        None if package_root => {
+                            if plain_imports.get(receiver).is_none_or(|&n| n == 0) {
                                 return true;
                             }
                         }
