@@ -261,15 +261,20 @@ fn fold_go_package_types(nodes: &mut Vec<Value>, edges: &[Value]) {
         // merge into one node (Graphify 0.9.132, #6165).
         let mut by_label: Vec<Vec<usize>> = vec![];
         for (_, dir_members) in by_dir {
-            let mut labels: Vec<(&str, Vec<usize>)> = vec![];
+            // First-seen order of the labels, each found through an index.
+            let mut groups: Vec<Vec<usize>> = vec![];
+            let mut slot: FxHashMap<&str, usize> = FxHashMap::default();
             for i in dir_members {
                 let label = s(&nodes[i], "label");
-                match labels.iter_mut().find(|(l, _)| *l == label) {
-                    Some((_, members)) => members.push(i),
-                    None => labels.push((label, vec![i])),
+                match slot.get(label) {
+                    Some(&at) => groups[at].push(i),
+                    None => {
+                        slot.insert(label, groups.len());
+                        groups.push(vec![i]);
+                    }
                 }
             }
-            by_label.extend(labels.into_iter().map(|(_, members)| members));
+            by_label.extend(groups);
         }
         for members in by_label {
             if members.len() < 2 {

@@ -3941,11 +3941,7 @@ pub fn kotlin_argc(call: Node<'_>) -> Option<i64> {
         let mut inner = None;
         for c in children(level) {
             match c.kind_name() {
-                "call_expression" => {
-                    if kotlin_is_lambda_wrapper(level) {
-                        inner = Some(c);
-                    }
-                }
+                "call_expression" if kotlin_is_lambda_wrapper(level) => inner = Some(c),
                 "value_arguments" => {
                     for a in children(c)
                         .into_iter()
@@ -4536,22 +4532,19 @@ fn php_closure_use(value: Node<'_>, src: &[u8]) -> &'static str {
             }
             "unknown"
         }
-        "function_call_expression" => {
+        "function_call_expression"
             if parent
                 .child_by_field_name("function")
-                .is_some_and(|f| f.id() == child.id())
+                .is_some_and(|f| f.id() == child.id()) =>
+        {
+            // `$fn(...)` makes a new closure from it rather than run it.
+            if arguments_of(parent)
+                .iter()
+                .any(|a| a.kind_name() == "variadic_placeholder")
             {
-                // `$fn(...)` makes a new closure from it rather than run it.
-                if arguments_of(parent)
-                    .iter()
-                    .any(|a| a.kind_name() == "variadic_placeholder")
-                {
-                    "unknown"
-                } else {
-                    "runs"
-                }
-            } else {
                 "unknown"
+            } else {
+                "runs"
             }
         }
         "argument"

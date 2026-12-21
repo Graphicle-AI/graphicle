@@ -2697,14 +2697,10 @@ fn python_module_bindings<'t>(
             }
             // Its own scope, even for `:=`.
             "lambda" => continue,
-            "assignment" => {
-                if node.child_by_field_name("right").is_some() {
-                    bind(
-                        python_target_names(node.child_by_field_name("left"), source),
-                        node,
-                    );
-                }
-            }
+            "assignment" if node.child_by_field_name("right").is_some() => bind(
+                python_target_names(node.child_by_field_name("left"), source),
+                node,
+            ),
             "augmented_assignment" | "for_statement" | "type_alias_statement" => {
                 let mut left = node.child_by_field_name("left");
                 // `type helper = ...`, `type Pair[T] = ...`.

@@ -3334,8 +3334,9 @@ pub fn php_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
             .and_modify(|v| *v = None)
             .or_insert(Some(s(n, "id")));
     }
-    let mut closure_scopes: FxHashMap<String, Vec<(String, bool, bool, Value, Value)>> =
-        FxHashMap::default();
+    // closure id -> (enclosing callable, no `$this`, in a trait, rebound, lines).
+    type ClosureScope = (String, bool, bool, Value, Value);
+    let mut closure_scopes: FxHashMap<String, Vec<ClosureScope>> = FxHashMap::default();
     for r in per {
         let scopes = r.at("php_closure_scopes");
         let Some(records) = scopes["closures"].as_array() else {

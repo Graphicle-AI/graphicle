@@ -1311,10 +1311,10 @@ function other() { const c = new Base(); c.ping(); }
         // table; the opt-in pass must not duplicate it.
         let n = count_calls(&on, "app_main", "client_client_send");
         assert_eq!(n, 1);
-        assert!(
-            has(&c, "app_wrapper_run", "base_base_ping", "self_method"),
-            "{c:?}"
-        );
+        // `this.ping()` inherited from `Base` is bound by the default
+        // TypeScript member pass since Graphify 0.9.132 (#6056); the
+        // opt-in pass must not duplicate it.
+        assert_eq!(count_calls(&on, "app_wrapper_run", "base_base_ping"), 1);
         // The field annotation `inner: Client` is in the parity type table
         // since Graphify 0.9.81 (#4231), which binds `this.inner.send(1)`; the
         // opt-in pass must not duplicate it.
