@@ -382,7 +382,8 @@ def _batches(documents: Sequence[Dict[str, Any]]) -> Iterator[List[Dict[str, Any
     batch: List[Dict[str, Any]] = []
     size = 0
     for document in documents:
-        cost = len(json.dumps(document, ensure_ascii=False).encode("utf-8")) + 1
+        # The service accepts JSON numbers only. Check every batch before sending the first one.
+        cost = len(json.dumps(document, ensure_ascii=False, allow_nan=False).encode("utf-8")) + 1
         if batch and (len(batch) >= _IMPORT_DOCUMENTS or size + cost > _IMPORT_BYTES):
             yield batch
             batch, size = [], 0
@@ -505,6 +506,13 @@ class Project:
         imported = skipped = 0
         result: Dict[str, Any] = {}
         last_batch = len(batches) - 1
+        if last_batch:
+            # One request is atomic and can leave validation to the service. For a split import,
+            # match string(doc, "id", 500) before the first batch can commit.
+            for item in prepared:
+                key = item.get("id")
+                if not isinstance(key, str) or not key.strip() or len(key.encode("utf-8")) > 500:
+                    raise ValueError("Imported document id must be a non-blank string of at most 500 UTF-8 bytes")
         for index, batch in enumerate(batches):
             batch_options = (
                 request_options

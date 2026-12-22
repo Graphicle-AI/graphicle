@@ -47,6 +47,12 @@ episode.
 allowance. `project.export_memories()` remains available at the request limit.
 The service's `/docs` and `/v1/openapi.json` describe the versioned transport.
 
+Before sending a split delta import, `project.import_documents` checks that every
+document has a non-blank string ID of at most 500 UTF-8 bytes and that the
+documents serialize to JSON without non-finite numbers. The service commits
+each batch separately. A later service error can still leave earlier batches
+in place.
+
 For async applications, `AsyncClient` makes the same public instance methods
 awaitable using worker threads. Construct it synchronously; for example,
 `AsyncClient.from_session(...)` is a synchronous local session-file factory.
