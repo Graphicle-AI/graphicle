@@ -70,10 +70,12 @@ import math
 import os
 import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Union
@@ -292,6 +294,16 @@ class Client:
         if _is_loopback(parts.hostname):
             handlers.append(urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
+        # Memory can construct several Project handles for the same id. Share creation locks across
+        # those handles, and let them go when the last caller for that name is done.
+        self._connector_guard = threading.Lock()
+        self._connector_locks: weakref.WeakValueDictionary[tuple[str, str], threading.Lock] = (
+            weakref.WeakValueDictionary()
+        )
+
+    def _connector_lock(self, project: str, name: str) -> threading.Lock:
+        with self._connector_guard:
+            return self._connector_locks.setdefault((project, name), threading.Lock())
 
     @classmethod
     def from_session(cls, url: str, data_dir: Union[str, os.PathLike, None] = None,
@@ -445,9 +457,19 @@ class Project:
     def connector(self, name: str, *, acl: Optional[Mapping[str, Any]] = None) -> str:
         """Id of this project's JSONL connector called ``name``, created on first use.
 
-        ``acl`` applies only when the connector is created; the default shares its documents with
+        Concurrent calls using the same Client coordinate creation. Different clients and processes
+        do not share a lock. ``acl`` applies only when created; the default shares its documents with
         every reader of the workspace: ``{"workspace_readers": True, "credentials": []}``.
         """
+        cached = self._connector_ids.get(name)
+        if cached:
+            return cached
+        # The service serializes individual writes but allows equal names. Hold the lock over
+        # lookup and creation, leaving other projects and connector names independent.
+        with self.client._connector_lock(self.id, name):
+            return self._resolve_connector(name, acl)
+
+    def _resolve_connector(self, name: str, acl: Mapping[str, Any] | None) -> str:
         cached = self._connector_ids.get(name)
         if cached:
             return cached
