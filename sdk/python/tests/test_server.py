@@ -291,6 +291,30 @@ class LocalServerValidationAndLifecycleTests(unittest.TestCase):
                 run_mock.assert_not_called()
                 popen_mock.assert_not_called()
 
+    def test_reader_start_failure_reaps_the_child_and_allows_a_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            server = self._make_server(Path(tmp), stop_timeout=0.01)
+            first = _FakeProcess("", timeout_on_terminate=True)
+            second = _FakeProcess("Graphicle is ready at http://127.0.0.1:18854\n")
+            init = subprocess.CompletedProcess(args=["graphicle", "init"], returncode=0)
+            with mock.patch("graphicle_sdk.server.subprocess.run", return_value=init), mock.patch(
+                "graphicle_sdk.server.subprocess.Popen", side_effect=[first, second]
+            ):
+                with (
+                    mock.patch("graphicle_sdk.server.threading.Thread.start",
+                               side_effect=RuntimeError("can't start new thread")),
+                    self.assertRaisesRegex(RuntimeError, "can't start new thread"),
+                ):
+                    server.start()
+                self.assertTrue(first.terminated and first.killed)
+                self.assertEqual(first.stderr.closed_calls, 1)
+                self.assertIsNone(server._reader)
+                self.assertIsNone(server.process)
+                self.assertIsNone(server.stop())
+                with server as client:
+                    self.assertEqual(client.url, "http://127.0.0.1:18854")
+                self.assertEqual(second.stderr.closed_calls, 1)
+
     def test_start_stops_process_and_clears_state_when_wait_is_interrupted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             server = self._make_server(Path(tmp))
