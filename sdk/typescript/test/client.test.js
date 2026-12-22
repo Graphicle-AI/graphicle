@@ -231,3 +231,32 @@ test("register without a name sends the whole key and a name of at most 150 byte
   await c.register("\u{1F600}".repeat(38) + "ab");
   assert.equal(sent.at(-1).name, "\u{1F600}".repeat(37));
 });
+
+test("an interrupted HTTP error keeps the status and delay without retrying the write", async t => {
+  let posts = 0;
+  const url = await server(t, async (req, res) => {
+    for await (const _ of req) { /* drain the request body */ }
+    posts++;
+    res.writeHead(429, {"content-length": "300", "retry-after": "37", "connection": "close"});
+    res.end('{"error":"only a prefix"}');
+  });
+  await assert.rejects(client(url).register("project"), error => {
+    assert.ok(error instanceof GraphicleError);
+    assert.equal(error.status, 429);
+    assert.equal(error.retryAfterSeconds, 37);
+    assert.equal(error.body, undefined);
+    assert.ok(error.cause instanceof Error);
+    return true;
+  });
+  assert.equal(posts, 1);
+});
+
+test("caller cancellation while reading an error body keeps the caller's reason", async () => {
+  const controller = new AbortController();
+  const reason = new Error("cancelled by caller");
+  const c = client("https://example.test", {fetch: async () => ({
+    status: 503, ok: false, headers: new Headers({"retry-after": "11"}),
+    async text() { controller.abort(reason); throw new Error("body interrupted"); }
+  })});
+  await assert.rejects(c.health({signal: controller.signal}), error => error === reason);
+});
