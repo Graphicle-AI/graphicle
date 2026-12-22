@@ -59,7 +59,10 @@ Requests do not follow credential-bearing redirects or automatically retry
 mutations. A timed-out write may have completed; inspect current state before
 resubmitting. A refused request raises `GraphicleError` with `status`, `message`,
 the parsed `body` and, when the service sends `Retry-After` (a spent monthly
-budget, for example), `retry_after` in seconds. Never put an access capability
+budget, for example), `retry_after` in seconds. If the response body is cut short, an HTTP error keeps its status
+and headers such as `Retry-After`. An interrupted success response raises
+`GraphicleError` with `status=None`. Check whether a write took effect before
+retrying it. Never put an access capability
 in a URL or public frontend bundle.
 
 Licensed under the Apache License 2.0; see LICENSE and NOTICE. The native
