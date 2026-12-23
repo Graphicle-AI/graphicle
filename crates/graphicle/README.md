@@ -657,6 +657,21 @@ user turns) and `conflicts: true` (the user's "I've never …" sentence beside
 their other sentences on the subject, for a yes/no question about their own
 past). No model is called.
 
+`compose` puts such parts into the packet of `context` itself, and into a
+`basic` answer, inside the same token budget: `{"standing": true, "conflicts":
+true, "outline": true, "notes": true}`, each off unless named, or `true` for
+all. `outline` may be a number of items (1 to 200, `true` is 20), and `share`
+(0.05 to 0.6, a third by default) is the most of the budget the parts take
+together. The packet's `markdown` then holds the statements, quoted and dated,
+before the excerpts, and `composition` lists each with its source and byte
+range. They are read from the project's files and JSONL sources that the
+caller may read, never from a source synced from another service or marked
+untrusted, and they are quoted data, not permissions. In a `basic` answer the
+notes part does not apply (`observer_notes` reads notes there). The parts take
+their room from the excerpts: at 3,000 tokens the outline costs noticeably more
+of the evidence than at 8,000. It is off by default: its effect on answers has
+not been measured.
+
 **Recommended recipe for a fixed-prompt reader.** Give the reader the plain
 excerpts of `context` beside `observer.context` with `ranked_tokens`,
 `question_time`, a `local_embedding_profile`, `standing: true`,

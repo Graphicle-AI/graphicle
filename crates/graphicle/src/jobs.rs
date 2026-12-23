@@ -989,7 +989,14 @@ pub fn check(args: &Value, config: &model::Config) -> Result<&'static str> {
     if kind == "basic" {
         crate::query::Filter::parse(args)?;
         crate::untrusted::Cap::parse(args)?;
-    } else if let Some(field) = ["where", crate::untrusted::FIELD]
+        if crate::composition::Parts::parse(args)?.is_some_and(|parts| parts.notes)
+            && args[crate::composition::FIELD] != true
+        {
+            return Err(Error::bad(
+                "compose.notes applies only to context; an answer reads notes with observer_notes",
+            ));
+        }
+    } else if let Some(field) = ["where", crate::composition::FIELD, crate::untrusted::FIELD]
         .into_iter()
         .find(|field| args.get(*field).is_some_and(|v| !v.is_null()))
     {

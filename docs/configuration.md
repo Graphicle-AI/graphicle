@@ -942,7 +942,7 @@ and of the one synced before it, are kept.
 `graphicle context`, the memory server's `recall_project` and the prompt hook
 then look a question up in the index. The ranking is the one the full path
 gives over every passage of the project. These read the project the full way
-instead: a call with `include` or `metadata`, `stem: false`, a `speaker` list,
+instead: a call with `include`, `metadata`, `where` or `compose`, `stem: false`, a `speaker` list,
 `query_variants`, `key_expansion`, `note_keys`, `doc_links: true`,
 `symbol_links: true`, `source_age: true`, `notes_first: true`,
 `graph_retrieval: true` or a local model profile, and a project with reviewed

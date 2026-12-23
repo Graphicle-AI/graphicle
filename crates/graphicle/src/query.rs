@@ -1131,6 +1131,11 @@ fn context_impl(
         .and_then(|m| m.shift_remove(crate::code_question::DEFINING))
         .and_then(|files| serde_json::from_value(files).ok())
         .unwrap_or_default();
+    // The composed parts (`compose`), passed beside the rankings by the
+    // caller that made them; never fused.
+    let composed = extra_rankings
+        .as_object_mut()
+        .and_then(|m| m.shift_remove(crate::composition::REPORT));
     let graph_enabled = args["graph_retrieval"] != false;
     if !graph_enabled && let Some(rankings) = extra_rankings.as_object_mut() {
         // A precomputed property-graph arm must obey the same switch as the
@@ -1962,6 +1967,9 @@ fn context_impl(
             pack_request[option] = value.clone();
         }
     }
+    if let Some(composed) = &composed {
+        pack_request["preface"] = composed["text"].clone();
+    }
     if let Some(cap) = &cap {
         pack_request[crate::untrusted::FIELD] =
             json!({"tokens":cap.part(max_tokens),"chars":cap.part(max_chars)});
@@ -1990,6 +1998,9 @@ fn context_impl(
     }
     let mut packet = crate::phase::phase("assemble_pack", || native("pack", pack_request))?;
     packet["question"] = json!(question);
+    if let Some(mut composed) = composed {
+        packet[crate::composition::REPORT] = composed["report"].take();
+    }
     if let Some(cap) = &cap {
         packet[crate::untrusted::FIELD]["share"] = json!(cap.share());
     }
@@ -2469,6 +2480,7 @@ impl Store {
                 }
                 // Checked here, so that a wrong one is refused whichever
                 // path answers.
+                crate::composition::Parts::parse(args)?;
                 crate::untrusted::Cap::parse(args)?;
                 let repository = repo(db, p, string(args, "repository_id", 100)?)?;
                 // An identifier, or a question that only asks where named
@@ -2492,6 +2504,11 @@ impl Store {
             // read as this project is above; the identifier route answers
             // one project's questions only.
             crate::workspace::Scope::Workspace => {
+                if crate::composition::Parts::parse(args)?.is_some() {
+                    return Err(Error::bad(
+                        "compose applies to one project, not to scope workspace",
+                    ));
+                }
                 let (on, defaulted) = crate::identifier_route::switch(args)?;
                 let mut packet = crate::workspace::context(db, p, args, embedding, reranker)?;
                 let mut route =
@@ -2506,6 +2523,47 @@ impl Store {
         }
         Ok(packet)
     }
+}
+
+/// The parts `compose` asks for, over what the snapshot holds: within their
+/// share of the call's budget, and never so much that the packet falls under
+/// its smallest budget.
+fn compose_for(
+    db: &Connection,
+    repository: &str,
+    snapshot: &Snapshot,
+    args: &Value,
+    question: &str,
+    parts: &crate::composition::Parts,
+) -> Result<crate::composition::Composition> {
+    let share = |budget: usize, least: usize| {
+        ((budget as f64 * parts.share) as usize).min(budget.saturating_sub(least))
+    };
+    let tokens = share(integer(args, "max_tokens", 3000, 16000)?.max(256), 512);
+    let characters = share(integer(args, "max_chars", 12000, 64000)?.max(2000), 2500);
+    let question_time = match args.get("question_time") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(string(args, "question_time", 100)?),
+    };
+    let untrusted = crate::untrusted::Cap::parse(args)?
+        .map(|cap| cap.sources(&snapshot.documents))
+        .unwrap_or_default();
+    let documents =
+        crate::composition::conversations(db, repository, &snapshot.documents, &untrusted)?;
+    let notes = if parts.notes {
+        crate::observer::notes_for(db, repository, &documents)?
+    } else {
+        Vec::new()
+    };
+    Ok(crate::composition::compose(
+        parts,
+        &documents,
+        &notes,
+        question,
+        question_time,
+        tokens,
+        characters,
+    ))
 }
 
 /// One project's `context` packet for `p` (who may read `repository`): its
@@ -2698,6 +2756,13 @@ pub fn project_packet(
             s(repository, "id"),
             &snap.documents
         )?);
+    }
+    if let Some(parts) = crate::composition::Parts::parse(args)? {
+        let composed = crate::phase::phase("context_compose", || {
+            compose_for(db, s(repository, "id"), &snap, args, question, &parts)
+        })?;
+        rankings[crate::composition::REPORT] =
+            json!({"text":composed.text,"report":composed.report});
     }
     let mut packet = crate::phase::phase("context_assemble", || {
         context_on(

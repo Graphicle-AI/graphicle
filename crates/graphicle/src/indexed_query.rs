@@ -49,6 +49,10 @@ pub fn ineligible(args: &Value) -> Result<Option<&'static str>> {
     if query::Filter::parse(args)?.is_some() {
         return Ok(Some("filter"));
     }
+    // The composed parts read every conversation.
+    if crate::composition::Parts::parse(args)?.is_some() {
+        return Ok(Some(crate::composition::FIELD));
+    }
     let set = |key: &str| args.get(key).filter(|v| !v.is_null());
     if set("stem").is_some_and(|v| v != &json!(true)) {
         return Ok(Some("stem"));

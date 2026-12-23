@@ -15,6 +15,7 @@ pub mod code_graph_arm;
 pub mod code_pack;
 pub mod code_question;
 pub mod codex_config;
+pub mod composition;
 pub mod computer;
 pub mod connectors;
 pub mod core_capabilities;

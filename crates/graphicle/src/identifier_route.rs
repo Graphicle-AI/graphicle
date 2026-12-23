@@ -713,7 +713,10 @@ pub fn answer(db: &Connection, p: &Principal, repository: &Value, args: &Value) 
     {
         return retrieval("needs", &names);
     }
-    // Definitions and references keep to no cap.
+    // Definitions and references hold neither composed parts nor a cap.
+    if crate::composition::Parts::parse(args)?.is_some() {
+        return retrieval(crate::composition::FIELD, &names);
+    }
     if crate::untrusted::Cap::parse(args)?.is_some() {
         return retrieval(crate::untrusted::FIELD, &names);
     }
