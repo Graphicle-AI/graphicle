@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 /// Version of the stored link state (`gf_cross_link_state`). Another value,
 /// as after an upgrade, rebuilds every export index and relinks every
@@ -71,6 +72,34 @@ struct Surface {
     /// on it: nothing in the index is ever left out of the comparison.
     rest: Option<String>,
     modules: usize,
+    /// Each package's import roots as [`Mentions::reach`] looks for them:
+    /// every project of the workspace is compared with every other.
+    #[serde(skip)]
+    spelled: OnceLock<Vec<Vec<Spelled>>>,
+}
+
+/// An import root in the spelling of [`plain`], and what modules below it
+/// begin with; also its package part, where that is another one.
+#[derive(Clone, Debug)]
+struct Spelled(Vec<(String, String)>);
+
+impl Spelled {
+    fn of(root: &str) -> Self {
+        let mut spellings = vec![plain(root)];
+        let package = plain(package_part(root));
+        if package != spellings[0] {
+            spellings.push(package);
+        }
+        Self(
+            spellings
+                .into_iter()
+                .map(|root| {
+                    let below = format!("{root}_");
+                    (root, below)
+                })
+                .collect(),
+        )
+    }
 }
 
 fn root_key(ecosystem: Ecosystem, root: &str) -> String {
@@ -123,6 +152,7 @@ impl Surface {
             names,
             rest,
             modules: modules.len(),
+            spelled: OnceLock::new(),
         };
         index.packages = packages;
         index.modules = modules;
@@ -151,15 +181,31 @@ impl Surface {
     /// packages it may import, in the index's order, with every name below
     /// their mentioned roots. `None` when it imports nothing from here.
     fn seen(&self, mentions: &Mentions) -> Option<String> {
+        let spelled = self.spelled.get_or_init(|| {
+            self.packages
+                .iter()
+                .map(|package| {
+                    package
+                        .import_roots
+                        .iter()
+                        .map(|root| Spelled::of(root))
+                        .collect()
+                })
+                .collect()
+        });
         let packages: Vec<Value> = self
             .packages
             .iter()
-            .filter_map(|package| {
+            .zip(spelled)
+            .filter_map(|(package, spelled)| {
                 let names: Vec<Value> = package
                     .import_roots
                     .iter()
-                    .filter(|root| mentions.reach(root))
-                    .map(|root| json!([root, self.names.get(&root_key(package.ecosystem, root))]))
+                    .zip(spelled)
+                    .filter(|(_, spelled)| mentions.reach(spelled))
+                    .map(|(root, _)| {
+                        json!([root, self.names.get(&root_key(package.ecosystem, root))])
+                    })
                     .collect();
                 (!names.is_empty()).then(|| json!([package, names]))
             })
@@ -246,23 +292,17 @@ impl Mentions {
     }
 
     /// Whether an import may reach a module at or below `root`.
-    fn reach(&self, root: &str) -> bool {
-        if self.all {
-            return true;
-        }
-        [root, package_part(root)].into_iter().any(|root| {
-            let root = plain(root);
-            if root.is_empty() {
-                return true;
-            }
-            let below = format!("{root}_");
-            self.names.contains(&root)
-                || self
-                    .names
-                    .range(below.clone()..)
-                    .next()
-                    .is_some_and(|name| name.starts_with(&below))
-        })
+    fn reach(&self, root: &Spelled) -> bool {
+        self.all
+            || root.0.iter().any(|(root, below)| {
+                root.is_empty()
+                    || self.names.contains(root)
+                    || self
+                        .names
+                        .range(below.clone()..)
+                        .next()
+                        .is_some_and(|name| name.starts_with(below))
+            })
     }
 }
 
@@ -497,15 +537,6 @@ fn stored_surface(db: &Connection, project: &Project) -> Result<Option<Surface>>
     )?
     .and_then(|row| serde_json::from_str::<Surface>(s(&row, "surface")).ok())
     .filter(|surface| surface.nested == project.nested))
-}
-
-fn stored_mentions(db: &Connection, project: &Project) -> Result<Option<Mentions>> {
-    Ok(one(
-        db,
-        "SELECT mentions FROM gf_cross_link_state WHERE repository_id=? AND episode=? AND format=?",
-        params![project.id, project.episode, LINK_STATE_FORMAT],
-    )?
-    .and_then(|row| serde_json::from_str(s(&row, "mentions")).ok()))
 }
 
 /// Store a project's index (`text`, as built from its graph) and surface.
@@ -814,57 +845,76 @@ fn pair(
     })
 }
 
-/// The counts of a project whose stored link holds and whose rows are at the
-/// current episodes already, or `None` when a project it links into moved.
-fn settled(db: &Connection, projects: &[Linked], at: usize) -> Result<Option<Counts>> {
+/// The live unresolved imports of one project that agree in what they were
+/// written for and in what they name.
+struct Unresolved {
+    source_episode: String,
+    exporter_episodes: String,
+    package: String,
+    candidates: Vec<String>,
+    imports: usize,
+}
+
+fn live_unresolved(db: &Connection, source: &str) -> Result<Vec<Unresolved>> {
+    Ok(rows(
+        db,
+        "SELECT source_episode,exporter_episodes,package,candidates,count(*) AS imports FROM gf_cross_unresolved \
+         WHERE source_repository_id=? AND valid_to_episode IS NULL \
+         GROUP BY source_episode,exporter_episodes,package,candidates",
+        [source],
+    )?
+    .iter()
+    .map(|row| Unresolved {
+        source_episode: s(row, "source_episode").to_string(),
+        exporter_episodes: s(row, "exporter_episodes").to_string(),
+        package: s(row, "package").to_string(),
+        candidates: serde_json::from_str(s(row, "candidates")).unwrap_or_default(),
+        imports: row["imports"].as_u64().unwrap_or(0) as usize,
+    })
+    .collect())
+}
+
+/// How many edges lead from project `at` into each of `projects`, when all its
+/// live rows are at the current episodes; `None` when a project they name
+/// moved.
+fn settled(
+    projects: &[Linked],
+    at: usize,
+    live: &Live,
+    unresolved: &[Unresolved],
+) -> Option<Vec<usize>> {
     let importer = &projects[at].at;
-    let live = live_edges(db, &importer.id)?;
-    let mut counts = Counts::default();
+    let mut edges = Vec::with_capacity(projects.len());
     for (other, exporter) in projects.iter().enumerate() {
-        if other == at {
-            continue;
-        }
-        let edges = match live.get(&exporter.at.id).map(Vec::as_slice) {
+        edges.push(match live.get(&exporter.at.id).map(Vec::as_slice) {
+            _ if other == at => 0,
             None => 0,
             Some([(source, target, edges)])
                 if *source == importer.episode && *target == exporter.at.episode =>
             {
                 *edges
             }
-            Some(_) => return Ok(None),
-        };
-        counts.edges += edges;
-        counts
-            .pairs
-            .push(pair(importer, &exporter.at, edges, 0, 0, true));
+            Some(_) => return None,
+        });
     }
-    let mut named = Vec::new();
-    let mut written = BTreeSet::new();
-    for row in rows(
-        db,
-        "SELECT source_episode,exporter_episodes,package,candidates,count(*) AS imports FROM gf_cross_unresolved \
-         WHERE source_repository_id=? AND valid_to_episode IS NULL \
-         GROUP BY source_episode,exporter_episodes,package,candidates",
-        [&importer.id],
-    )? {
-        if s(&row, "source_episode") != importer.episode {
-            return Ok(None);
-        }
-        counts.unresolved += row["imports"].as_u64().unwrap_or(0) as usize;
-        written.insert(s(&row, "exporter_episodes").to_string());
-        let candidates: Vec<String> =
-            serde_json::from_str(s(&row, "candidates")).unwrap_or_default();
-        named.push((s(&row, "package").to_string(), candidates));
+    if unresolved
+        .iter()
+        .any(|import| import.source_episode != importer.episode)
+    {
+        return None;
     }
     let expected = json!(named_episodes(
         projects,
         at,
-        named
+        unresolved
             .iter()
-            .map(|(package, candidates)| (package.as_str(), candidates.as_slice())),
+            .map(|import| (import.package.as_str(), import.candidates.as_slice())),
     ))
     .to_string();
-    Ok(written.iter().all(|map| *map == expected).then_some(counts))
+    unresolved
+        .iter()
+        .all(|import| import.exporter_episodes == expected)
+        .then_some(edges)
 }
 
 /// Write `report`, the link of project `at`: idempotent for unchanged episode
@@ -1080,25 +1130,6 @@ fn inputs(projects: &[Linked], at: usize, mentions: &Mentions) -> String {
     ]))
 }
 
-/// The live edges and unresolved imports of `repository` when its last link
-/// read `inputs` and its live rows are still the ones that link wrote. Rows
-/// are only ever closed or deleted, never edited, so their numbers tell.
-fn unchanged(db: &Connection, repository: &str, inputs: &str) -> Result<Option<(usize, usize)>> {
-    Ok(one(
-        db,
-        "SELECT edges,unresolved FROM gf_cross_link_state WHERE repository_id=?1 AND inputs=?2 \
-         AND edges=(SELECT count(*) FROM gf_cross_edges WHERE source_repository_id=?1 AND valid_to_episode IS NULL) \
-         AND unresolved=(SELECT count(*) FROM gf_cross_unresolved WHERE source_repository_id=?1 AND valid_to_episode IS NULL)",
-        params![repository, inputs],
-    )?
-    .map(|row| {
-        (
-            row["edges"].as_u64().unwrap_or(0) as usize,
-            row["unresolved"].as_u64().unwrap_or(0) as usize,
-        )
-    }))
-}
-
 // ---------------------------------------------------------------------------
 // The pass
 
@@ -1285,7 +1316,10 @@ pub fn linking(db: &Connection, p: &Principal) -> Result<Linking> {
     let (_, projects) = shadowed(projects, &scratch);
     if projects.len() >= 2 {
         for (at, project) in projects.iter().enumerate() {
-            if !matches!(stored_link(db, &projects, at)?, Some(Stored::Settled(_))) {
+            if !matches!(
+                stored_link(db, &projects, at)?,
+                Some(Stored::Settled { .. })
+            ) {
                 behind.insert(project.at.id.clone());
             }
         }
@@ -1361,18 +1395,38 @@ pub fn enqueue_when_behind(
         .transpose()
 }
 
-/// The stored link of project `at`, when it still holds.
+/// The stored link of project `at`, when it still holds: its last link read
+/// what a link would read now, and its live rows are still the ones that link
+/// wrote. Rows are only ever closed or deleted, never edited, so their numbers
+/// tell.
 fn stored_link(db: &Connection, projects: &[Linked], at: usize) -> Result<Option<Stored>> {
     let importer = &projects[at].at;
-    let Some(mentions) = stored_mentions(db, importer)? else {
+    let Some(row) = one(
+        db,
+        "SELECT mentions,inputs,edges,unresolved FROM gf_cross_link_state WHERE repository_id=? AND episode=? AND format=?",
+        params![importer.id, importer.episode, LINK_STATE_FORMAT],
+    )?
+    else {
+        return Ok(None);
+    };
+    let Ok(mentions) = serde_json::from_str::<Mentions>(s(&row, "mentions")) else {
         return Ok(None);
     };
     let inputs = inputs(projects, at, &mentions);
-    let Some((edges, unresolved)) = unchanged(db, &importer.id, &inputs)? else {
+    if row["inputs"].as_str() != Some(inputs.as_str()) {
         return Ok(None);
-    };
-    Ok(Some(match settled(db, projects, at)? {
-        Some(counts) => Stored::Settled(counts),
+    }
+    let live = live_edges(db, &importer.id)?;
+    let open = live_unresolved(db, &importer.id)?;
+    let edges: usize = live.values().flatten().map(|(_, _, edges)| edges).sum();
+    let unresolved: usize = open.iter().map(|import| import.imports).sum();
+    if row["edges"].as_u64() != Some(edges as u64)
+        || row["unresolved"].as_u64() != Some(unresolved as u64)
+    {
+        return Ok(None);
+    }
+    Ok(Some(match settled(projects, at, &live, &open) {
+        Some(edges) => Stored::Settled { edges, unresolved },
         None => Stored::Moved {
             edges,
             unresolved,
@@ -1475,7 +1529,19 @@ impl Pass<'_> {
             let counts = match stored {
                 // A restricted view reports the stored counts only: they are
                 // those of a link that read nothing outside the view.
-                Some(Stored::Settled(counts)) => Some(counts),
+                Some(Stored::Settled { edges, unresolved }) => Some(Counts {
+                    edges: edges.iter().sum(),
+                    unresolved,
+                    pairs: projects
+                        .iter()
+                        .zip(&edges)
+                        .enumerate()
+                        .filter(|(other, _)| *other != at)
+                        .map(|(_, (exporter, edges))| {
+                            pair(&importer.at, &exporter.at, *edges, 0, 0, true)
+                        })
+                        .collect(),
+                }),
                 Some(Stored::Moved {
                     edges, unresolved, ..
                 }) if !complete => Some(Counts {
@@ -1741,7 +1807,11 @@ impl Pass<'_> {
 /// A project's stored link that still holds.
 enum Stored {
     /// Its rows are at the current episodes: there is nothing to write.
-    Settled(Counts),
+    /// How many edges lead into each project, in their order.
+    Settled {
+        edges: Vec<usize>,
+        unresolved: usize,
+    },
     /// A project it links into, or names, has a new episode that exports the
     /// same names: its rows move to that episode, without its graph.
     Moved {
@@ -1818,24 +1888,24 @@ mod tests {
     #[test]
     fn an_import_reaches_its_root_in_every_spelling() {
         // The stub node's id for `from alib.core import x`.
-        assert!(mentions(&["alib_core"]).reach("alib"));
-        assert!(mentions(&["alib"]).reach("alib"));
-        assert!(mentions(&["google_cloud_storage"]).reach("google.cloud"));
+        assert!(mentions(&["alib_core"]).reach(&Spelled::of("alib")));
+        assert!(mentions(&["alib"]).reach(&Spelled::of("alib")));
+        assert!(mentions(&["google_cloud_storage"]).reach(&Spelled::of("google.cloud")));
         // Node: the stub names the package, the root may be scoped.
-        assert!(mentions(&["scope_ui"]).reach("@scope/ui"));
-        assert!(mentions(&["@scope/ui/button"]).reach("@scope/ui"));
+        assert!(mentions(&["scope_ui"]).reach(&Spelled::of("@scope/ui")));
+        assert!(mentions(&["@scope/ui/button"]).reach(&Spelled::of("@scope/ui")));
         // Go: `go_pkg_` and the path with `_` for every other character.
-        assert!(mentions(&["example_com_mod_store"]).reach("example.com/mod"));
-        assert!(!mentions(&["blib_core"]).reach("alib"));
-        assert!(!mentions(&["alibi"]).reach("alib"));
+        assert!(mentions(&["example_com_mod_store"]).reach(&Spelled::of("example.com/mod")));
+        assert!(!mentions(&["blib_core"]).reach(&Spelled::of("alib")));
+        assert!(!mentions(&["alibi"]).reach(&Spelled::of("alib")));
         // One too many, never one too few.
-        assert!(mentions(&["core_utils"]).reach("core"));
+        assert!(mentions(&["core_utils"]).reach(&Spelled::of("core")));
         assert!(
             Mentions {
                 all: true,
                 ..Mentions::default()
             }
-            .reach("anything")
+            .reach(&Spelled::of("anything"))
         );
     }
 
