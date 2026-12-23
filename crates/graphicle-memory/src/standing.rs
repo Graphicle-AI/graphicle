@@ -34,9 +34,10 @@ pub struct Statement {
 }
 
 /// A speaker label opening a line, optionally after a bracketed tag such as
-/// `[March-15-2024 | Turn 0]`.
+/// `[March-15-2024 | Turn 0]`. A chat role may have its speaker's name beside
+/// it: `user (Ana): `.
 static TURN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*(?:\[[^\]\n]{0,80}\][ \t]*)?([A-Za-z][A-Za-z .'_-]{0,40}?)[ \t]*:[ \t]")
+    Regex::new(r"(?m)^[ \t]*(?:\[[^\]\n]{0,80}\][ \t]*)?(?:((?i:user|human|me|assistant|ai|bot|model|system|tool|function|developer))[ \t]*\([^\n]{1,80}?\)|([A-Za-z][A-Za-z .'_-]{0,40}?))[ \t]*:[ \t]")
         .unwrap()
 });
 static INSTRUCTION: LazyLock<Regex> = LazyLock::new(|| {
@@ -61,7 +62,8 @@ fn user_turns(text: &str) -> Vec<(usize, usize)> {
         .captures_iter(text)
         .map(|c| {
             let whole = c.get(0).unwrap();
-            (whole.start(), whole.end(), user_label(&c[1]))
+            let label = c.get(1).or(c.get(2)).map_or("", |label| label.as_str());
+            (whole.start(), whole.end(), user_label(label))
         })
         .collect();
     labels

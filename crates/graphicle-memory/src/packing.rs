@@ -574,7 +574,14 @@ pub fn pack(request: &Value) -> Result<Value> {
                 serde_json::to_string(header).map_err(|e| e.to_string())?
             ));
         }
-        let slots = (hits.len() - position).clamp(1, 3);
+        // A hit past its source's share (`fill`, `rank`'s `origin_fill`)
+        // takes what the others leave: it does not make their shares smaller.
+        let filler = |hit: &Value| hit.get("fill") == Some(&json!(true));
+        let slots = hits[position..]
+            .iter()
+            .filter(|hit| filler(item) || !filler(hit))
+            .count()
+            .clamp(1, 3);
         let mut allowed_tokens = max_tokens
             .saturating_sub(text::count(&rendered) + 100)
             .min(source_tokens / slots);
@@ -685,16 +692,24 @@ pub fn pack(request: &Value) -> Result<Value> {
             .unwrap_or(0);
         let quote_end = quote_start + quote.len() as u64;
         let line = reference.get("line").and_then(Value::as_u64).unwrap_or(1);
+        // One clock for all: stamps with different offsets sort by the
+        // moment they name, not by their digits.
+        let recorded = crate::temporal::written_time(field(source, "recorded_at"));
         let order_fields = |payload: String, held: bool, index: usize| Placed {
-            date: crate::temporal::source_date(
-                source.get("recorded_at").and_then(Value::as_str),
-                source
-                    .get("source_context")
-                    .and_then(|v| v.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(if source_start == 0 { body } else { "" }),
+            date: recorded.map(|at| at.date()).or_else(|| {
+                crate::temporal::source_date(
+                    source.get("recorded_at").and_then(Value::as_str),
+                    source
+                        .get("source_context")
+                        .and_then(|v| v.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(if source_start == 0 { body } else { "" }),
+                )
+            }),
+            recorded: recorded.map_or_else(
+                || field(source, "recorded_at").to_owned(),
+                |at| at.format("%Y-%m-%dT%H:%M:%S%.9f").to_string(),
             ),
-            recorded: field(source, "recorded_at").to_owned(),
             path: field(source, "path").to_owned(),
             project: field(source, "repository_id").to_owned(),
             id: field(source, "id").to_owned(),

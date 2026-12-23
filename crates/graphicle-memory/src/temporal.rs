@@ -148,6 +148,47 @@ pub fn leading_date(value: &str) -> Option<NaiveDate> {
     )
 }
 
+/// The moment a value starting with a written date names, for ordering:
+/// `2024-05-01`, `2024/05/01`, `2023/05/20 (Sat) 02:21`, `2024-05-01 10:00`,
+/// `2024-05-01T10:00:00` with or without fractions, ` UTC`, `Z` or an offset.
+/// An offset is applied (the result is UTC); a time without one stays as
+/// written, and a date without a time is its midnight. `None` when anything
+/// else follows, so a sentence that opens with a date gives nothing.
+pub fn written_time(value: &str) -> Option<chrono::NaiveDateTime> {
+    use std::sync::OnceLock;
+    static FORM: OnceLock<regex::Regex> = OnceLock::new();
+    let value = value.trim();
+    if let Ok(at) = DateTime::parse_from_rfc3339(value) {
+        return Some(at.naive_utc());
+    }
+    let form = FORM.get_or_init(|| {
+        regex::Regex::new(
+            r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?: \([A-Za-z]{3,9}\))?(?:[T ](\d{1,2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?)(?: ?(?:UTC|Z)| ?([+-]\d{2}):?(\d{2}))?)?$",
+        )
+        .unwrap()
+    });
+    let found = form.captures(value)?;
+    let date = leading_date(value)?;
+    let time = match found.get(1) {
+        None => chrono::NaiveTime::MIN,
+        Some(time) => ["%H:%M", "%H:%M:%S%.f"]
+            .iter()
+            .find_map(|form| chrono::NaiveTime::parse_from_str(time.as_str(), form).ok())?,
+    };
+    let at = date.and_time(time);
+    let (Some(hours), Some(minutes)) = (found.get(2), found.get(3)) else {
+        return Some(at);
+    };
+    let sign = if hours.as_str().starts_with('-') {
+        -1
+    } else {
+        1
+    };
+    let hours: i64 = hours.as_str()[1..].parse().ok()?;
+    let minutes: i64 = minutes.as_str().parse().ok()?;
+    at.checked_sub_signed(Duration::minutes(sign * (60 * hours + minutes)))
+}
+
 /// The date a source was written: its recorded clock, else the date line an
 /// original header states (`Conversation date: …`, `Recorded: …`, `Date: …`).
 pub fn source_date(recorded_at: Option<&str>, content: &str) -> Option<NaiveDate> {
