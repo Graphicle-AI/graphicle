@@ -68,7 +68,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Changes when what this module writes, or how it reads it, changes.
-pub const FORMAT: &str = "graphicle.query_file.v3";
+pub const FORMAT: &str = "graphicle.query_file.v4";
 const MAGIC: &[u8; 8] = b"GQFILE\0\x03";
 /// Bytes of the body each checksum covers.
 pub const PAGE: usize = 4096;

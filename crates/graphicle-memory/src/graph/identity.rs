@@ -440,7 +440,13 @@ pub fn annotate(graph: &mut Graph, options: &IdentityOptions) -> Result<Identity
     }
     let mut next_start: Vec<Option<usize>> = vec![None; count];
     for members in per_file.values() {
-        let mut lines: Vec<usize> = members.iter().filter_map(|&i| starts[i]).collect();
+        // A docstring or a `NOTE:` comment has a node of its own but ends no
+        // symbol: it is part of the one it stands in.
+        let mut lines: Vec<usize> = members
+            .iter()
+            .filter(|&&i| kinds[i] != "rationale")
+            .filter_map(|&i| starts[i])
+            .collect();
         lines.sort_unstable();
         lines.dedup();
         for &member in members {
@@ -976,6 +982,31 @@ mod tests {
             attr(&graph, "client_get_dup", "stable_id")
         );
         assert_eq!(summary.disambiguated, 2);
+    }
+
+    /// A docstring or a `NOTE:` comment has a node of its own; the symbol it
+    /// stands in keeps the revision of its whole body.
+    #[test]
+    fn a_comment_node_does_not_cut_a_revision() {
+        let mut plain = sample();
+        annotate(&mut plain, &options()).unwrap();
+        let mut noted = sample();
+        noted
+            .add_node(
+                json!("client_limits_note"),
+                attributes([
+                    ("label", json!("NOTE: no limit")),
+                    ("file_type", json!("rationale")),
+                    ("source_file", json!("src/client.py")),
+                    ("source_location", json!("L9")),
+                ]),
+            )
+            .unwrap();
+        annotate(&mut noted, &options()).unwrap();
+        for id in ["client_limits_init", "client_limits", "client_timeout_init"] {
+            assert_eq!(attr(&noted, id, "revision"), attr(&plain, id, "revision"));
+        }
+        assert!(attr(&noted, "client_limits_note", "revision").is_string());
     }
 
     #[test]

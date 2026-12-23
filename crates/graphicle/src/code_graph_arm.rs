@@ -165,15 +165,24 @@ pub fn relpath(attributes: &impl graphicle::record::Properties) -> Option<String
         .map(|p| p.replace('\\', "/"))
 }
 
-/// Symbol start lines per file of an episode's graph (file nodes left out,
-/// as `identity` collects them): a node's range runs to the next symbol
-/// start in its file, the bytes its `revision` hashes
+/// Whether a node is a docstring or a `NOTE:` comment: a node of its own that
+/// is part of the symbol it stands in and ends none.
+fn comment(attributes: &impl graphicle::record::Properties) -> bool {
+    attr(attributes, "kind")
+        .or_else(|| attr(attributes, "file_type"))
+        .as_deref()
+        == Some("rationale")
+}
+
+/// Symbol start lines per file of an episode's graph (file and comment nodes
+/// left out, as `identity` collects them): a node's range runs to the next
+/// symbol start in its file, the bytes its `revision` hashes
 /// (`graphicle_memory::graph::span`). Shared by the arm and the unified
 /// server's graph tools, so both cite the same ranges.
 pub fn symbol_starts(graph: &Graph) -> HashMap<String, Vec<usize>> {
     let mut starts: HashMap<String, Vec<usize>> = HashMap::new();
     for node in graph.nodes() {
-        if attr(&node.attributes, "kind").as_deref() == Some("file") {
+        if attr(&node.attributes, "kind").as_deref() == Some("file") || comment(&node.attributes) {
             continue;
         }
         if let (Some(path), Some(line)) = (
@@ -434,8 +443,8 @@ pub(crate) fn locate_record(
     })
 }
 
-/// The symbols (non-file nodes with a start line) of `relpath` in `graph`,
-/// located in `documents`, in line order.
+/// The symbols (nodes with a start line that are no file and no comment) of
+/// `relpath` in `graph`, located in `documents`, in line order.
 pub fn symbols_in(
     graph: &Graph,
     starts: &HashMap<String, Vec<usize>>,
@@ -448,6 +457,7 @@ pub fn symbols_in(
         .enumerate()
         .filter(|(_, node)| {
             attr(&node.attributes, "kind").as_deref() != Some("file")
+                && !comment(&node.attributes)
                 && span::start_line(&node.attributes).is_some()
                 && self::relpath(&node.attributes).as_deref() == Some(relpath)
         })
@@ -1440,6 +1450,44 @@ mod tests {
         assert_eq!(lines(&attributes), Some((3, Some(9))));
         attributes.insert("source_location".into(), Value::Null);
         assert_eq!(lines(&attributes), None);
+    }
+
+    /// A docstring and a `NOTE:` comment have nodes of their own, but the
+    /// function they stand in keeps its whole body.
+    #[test]
+    fn a_comment_node_ends_no_symbol() {
+        let mut graph = Graph::new(true, false);
+        for (id, label, kind, line) in [
+            ("a", "a.py", "file", 1),
+            ("alpha", "alpha()", "code", 1),
+            ("alpha_doc", "Alpha.", "rationale", 2),
+            ("alpha_note", "NOTE: twice", "rationale", 3),
+            ("beta", "beta()", "code", 6),
+        ] {
+            let fields = json!({"label":label,"kind":kind,"relpath":"a.py","source_location":format!("L{line}")});
+            graph
+                .add_node(json!(id), fields.as_object().cloned().unwrap())
+                .unwrap();
+        }
+        let starts = symbol_starts(&graph);
+        assert_eq!(starts["a.py"], [1, 6]);
+        let content = "def alpha():\n    \"\"\"Alpha.\"\"\"\n    # NOTE: twice\n    return gamma()\n\ndef beta():\n    pass\n";
+        let document = json!({"id":"file:a.py","content":content});
+        let documents = HashMap::from([("file:a.py", &document)]);
+        let found: Vec<(String, usize, usize)> = symbols_in(&graph, &starts, "a.py", &documents)
+            .into_iter()
+            .map(|l| {
+                (
+                    l.facts["label"].as_str().unwrap().to_string(),
+                    l.line,
+                    l.end_line,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [("alpha()".to_string(), 1, 5), ("beta()".to_string(), 6, 8)]
+        );
     }
 
     /// YAML keys are code symbols of the graph, but a project with only YAML

@@ -54,6 +54,7 @@ mod fault_isolation;
 mod fix_command;
 mod forgetting;
 mod freshness;
+mod grammar_copies;
 mod graph_always;
 mod graph_command;
 mod graph_history;

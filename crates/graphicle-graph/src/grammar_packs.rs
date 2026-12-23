@@ -98,6 +98,164 @@ pub const PACKS: &[(&str, &str, usize, usize)] = &[
     ("commonlisp", "tree_sitter_commonlisp", 182, 4165),
 ];
 
+/// The grammars linked into every build, with the node-kind and parse-state
+/// counts of the engine's own copy (those of [`PACKS`] are listed there).
+const LINKED: &[(&str, usize, usize)] = &[
+    ("tree_sitter_json", 25, 32),
+    ("tree_sitter_python", 274, 2786),
+    ("tree_sitter_javascript", 265, 1870),
+    ("tree_sitter_typescript", 383, 5870),
+    ("tree_sitter_tsx", 400, 5986),
+    ("tree_sitter_java", 321, 1385),
+    ("tree_sitter_groovy", 348, 2928),
+    ("tree_sitter_kotlin", 289, 11432),
+    ("tree_sitter_php", 432, 3371),
+    ("tree_sitter_c", 363, 2015),
+    ("tree_sitter_cpp", 543, 8637),
+    ("tree_sitter_ruby", 351, 5989),
+    ("tree_sitter_c_sharp", 533, 8053),
+    ("tree_sitter_scala", 455, 18261),
+    ("tree_sitter_swift", 563, 10321),
+    ("tree_sitter_lua", 143, 282),
+    ("tree_sitter_bash", 280, 7571),
+    ("tree_sitter_go", 219, 1442),
+    ("tree_sitter_rust", 355, 3825),
+    ("tree_sitter_hcl", 121, 678),
+    ("tree_sitter_sql", 729, 17329),
+    ("tree_sitter_pascal", 371, 2776),
+    ("tree_sitter_vb_dotnet", 320, 12992),
+    ("tree_sitter_solidity", 531, 977),
+    ("tree_sitter_r", 135, 2072),
+    ("tree_sitter_erlang", 338, 1464),
+];
+
+/// The grammars of this program that are not the engine's own copy, one line
+/// each; empty when all are. Another library in the same program can define
+/// the same C function (`tree_sitter_python`), and the linker keeps one: the
+/// graph would then be read by a grammar the engine is not tested with.
+#[doc(hidden)]
+pub fn foreign_grammars() -> Vec<String> {
+    let mut linked: Vec<(&str, Language)> = vec![
+        ("tree_sitter_json", tree_sitter_json::LANGUAGE.into()),
+        ("tree_sitter_python", tree_sitter_python::LANGUAGE.into()),
+        (
+            "tree_sitter_javascript",
+            tree_sitter_javascript::LANGUAGE.into(),
+        ),
+        (
+            "tree_sitter_typescript",
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        ),
+        (
+            "tree_sitter_tsx",
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
+        ),
+        ("tree_sitter_java", tree_sitter_java::LANGUAGE.into()),
+        (
+            "tree_sitter_groovy",
+            graphicle_tree_sitter_groovy::LANGUAGE.into(),
+        ),
+        (
+            "tree_sitter_kotlin",
+            graphicle_tree_sitter_kotlin::LANGUAGE.into(),
+        ),
+        (
+            "tree_sitter_php",
+            graphicle_tree_sitter_php::LANGUAGE_PHP.into(),
+        ),
+        ("tree_sitter_c", tree_sitter_c::LANGUAGE.into()),
+        ("tree_sitter_cpp", tree_sitter_cpp::LANGUAGE.into()),
+        ("tree_sitter_ruby", tree_sitter_ruby::LANGUAGE.into()),
+        ("tree_sitter_c_sharp", tree_sitter_c_sharp::LANGUAGE.into()),
+        ("tree_sitter_scala", tree_sitter_scala::LANGUAGE.into()),
+        ("tree_sitter_swift", tree_sitter_swift::LANGUAGE.into()),
+        ("tree_sitter_lua", tree_sitter_lua::LANGUAGE.into()),
+        ("tree_sitter_bash", tree_sitter_bash::LANGUAGE.into()),
+        ("tree_sitter_go", tree_sitter_go::LANGUAGE.into()),
+        ("tree_sitter_rust", tree_sitter_rust::LANGUAGE.into()),
+        (
+            "tree_sitter_hcl",
+            graphicle_tree_sitter_hcl::LANGUAGE.into(),
+        ),
+        (
+            "tree_sitter_sql",
+            graphicle_tree_sitter_sql::LANGUAGE.into(),
+        ),
+        (
+            "tree_sitter_pascal",
+            graphicle_tree_sitter_pascal::LANGUAGE.into(),
+        ),
+        (
+            "tree_sitter_vb_dotnet",
+            graphicle_tree_sitter_vb_dotnet::LANGUAGE.into(),
+        ),
+        (
+            "tree_sitter_solidity",
+            graphicle_tree_sitter_solidity::LANGUAGE.into(),
+        ),
+        ("tree_sitter_r", graphicle_tree_sitter_r::LANGUAGE.into()),
+        (
+            "tree_sitter_erlang",
+            graphicle_tree_sitter_erlang::LANGUAGE.into(),
+        ),
+    ];
+    #[cfg(feature = "grammar-verilog")]
+    linked.push(("tree_sitter_verilog", tree_sitter_verilog::LANGUAGE.into()));
+    #[cfg(feature = "grammar-ocaml")]
+    linked.extend([
+        (
+            "tree_sitter_ocaml",
+            tree_sitter_ocaml::LANGUAGE_OCAML.into(),
+        ),
+        (
+            "tree_sitter_ocaml_interface",
+            tree_sitter_ocaml::LANGUAGE_OCAML_INTERFACE.into(),
+        ),
+    ]);
+    #[cfg(feature = "grammar-fortran")]
+    linked.push(("tree_sitter_fortran", tree_sitter_fortran::LANGUAGE.into()));
+    #[cfg(feature = "grammar-julia")]
+    linked.push(("tree_sitter_julia", tree_sitter_julia::LANGUAGE.into()));
+    #[cfg(feature = "grammar-objc")]
+    linked.push(("tree_sitter_objc", tree_sitter_objc::LANGUAGE.into()));
+    #[cfg(feature = "grammar-elixir")]
+    linked.push(("tree_sitter_elixir", tree_sitter_elixir::LANGUAGE.into()));
+    #[cfg(feature = "grammar-powershell")]
+    linked.push((
+        "tree_sitter_powershell",
+        tree_sitter_powershell::LANGUAGE.into(),
+    ));
+    #[cfg(feature = "grammar-zig")]
+    linked.push(("tree_sitter_zig", tree_sitter_zig::LANGUAGE.into()));
+    #[cfg(feature = "grammar-dm")]
+    linked.push(("tree_sitter_dm", tree_sitter_dm::LANGUAGE.into()));
+    #[cfg(feature = "grammar-commonlisp")]
+    linked.push((
+        "tree_sitter_commonlisp",
+        tree_sitter_commonlisp::LANGUAGE_COMMONLISP.into(),
+    ));
+    let own = |symbol: &str| {
+        LINKED
+            .iter()
+            .copied()
+            .chain(
+                PACKS
+                    .iter()
+                    .map(|&(_, s, kinds, states)| (s, kinds, states)),
+            )
+            .find(|(s, _, _)| *s == symbol)
+            .map(|(_, kinds, states)| (kinds, states))
+    };
+    linked
+        .iter()
+        .filter_map(|(symbol, language)| {
+            let found = (language.node_kind_count(), language.parse_state_count());
+            (own(symbol) != Some(found))
+                .then(|| format!("{symbol}: {found:?}, the engine's own {:?}", own(symbol)))
+        })
+        .collect()
+}
+
 fn extension() -> &'static str {
     if cfg!(target_os = "windows") {
         "dll"
@@ -250,6 +408,13 @@ fn linked(symbol: &str) -> bool {
 
 #[cfg(test)]
 mod verify_tests {
+    /// The engine alone links its own grammars; the counts are theirs.
+    #[test]
+    fn the_table_holds_the_counts_of_the_engines_own_grammars() {
+        let foreign = super::foreign_grammars();
+        assert!(foreign.is_empty(), "{}", foreign.join("\n"));
+    }
+
     #[test]
     fn packs_must_match_their_manifest_digest() {
         let dir = tempfile::tempdir().unwrap();

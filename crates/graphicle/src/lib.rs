@@ -1,3 +1,11 @@
+// The engine and the memory library's grammar pack define the same C functions
+// for about 50 grammars (`tree_sitter_python`), and the linker keeps the copy
+// of the library that comes first. rustc puts the libraries this crate names
+// later first, so naming the memory library here, before any module, puts the
+// engine's own grammars first: the ones its tests run with.
+// tests/it/grammar_copies.rs fails when another order links others.
+extern crate graphicle_memory as _;
+
 pub mod agent_detect;
 pub mod agent_files;
 pub mod agent_instructions;
