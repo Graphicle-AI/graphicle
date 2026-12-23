@@ -1,9 +1,10 @@
 """The conversation's own date and speaker labels: kept by update(), shown by search() and prompt()."""
 import unittest
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 
 from graphicle_sdk import Client, Memory, Project, render_messages
-from graphicle_sdk.memory import SCHEMA
+from graphicle_sdk.memory import SCHEMA, _session_time
 
 MEMORY_ID = "proj-1." + "a" * 32
 SOURCE_ID = f"connector:conn-1:{MEMORY_ID}"
@@ -120,6 +121,21 @@ class MemoryDatesTests(unittest.TestCase):
         [heading] = [line for line in prompt.split("\n") if line.startswith("[1]")]
         self.assertLess(len(heading), 250)
         self.assertNotIn("\u2028", heading)
+
+    def test_the_source_time_keeps_its_offset(self):
+        evening = datetime(2024, 6, 1, 23, 30, tzinfo=timezone(timedelta(hours=-8)))
+        self.assertEqual(_session_time(evening), ("2024-06-01T23:30:00-08:00",) * 2)
+        self.assertEqual(_session_time("2024-06-01T23:30:00-08:00")[1], "2024-06-01T23:30:00-08:00")
+        self.assertEqual(_session_time("2024-06-01T23:30:00Z"), ("2024-06-01T23:30:00Z",) * 2)
+        self.assertEqual(_session_time(0), ("1970-01-01T00:00:00+00:00", "1970-01-01T00:00:00Z"))
+        # RFC 3339 has no seconds in an offset, as old local mean times have.
+        mean = datetime(1890, 1, 1, 12, tzinfo=timezone(timedelta(minutes=19, seconds=32)))
+        self.assertEqual(_session_time(mean)[1], "1890-01-01T11:40:28Z")
+
+    def test_no_time_or_offset_is_invented(self):
+        self.assertEqual(_session_time("2024-05-01"), ("2024-05-01", None))
+        self.assertEqual(_session_time(date(2024, 5, 1)), ("2024-05-01", None))
+        self.assertEqual(_session_time(datetime(2024, 5, 1, 10)), ("2024-05-01T10:00:00", None))
 
 
 if __name__ == "__main__":

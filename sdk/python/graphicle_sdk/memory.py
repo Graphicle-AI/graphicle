@@ -111,7 +111,7 @@ import os
 import re
 import threading
 import weakref
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
 from .client import GraphicleError, GraphiclePermissionError, Client, Project, _clip
@@ -241,9 +241,14 @@ def _turns(messages: Any) -> List[Turn]:
 
 
 def _rfc3339(moment: datetime) -> Optional[str]:
-    if moment.tzinfo is None or moment.utcoffset() is None:
+    """The moment with its own offset, so that an evening session keeps its local day."""
+    offset = moment.utcoffset()
+    if offset is None:
         return None  # a naive time has no offset, and none is invented
-    return moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    if offset % timedelta(minutes=1):  # RFC 3339 offsets have no seconds
+        moment = moment.astimezone(timezone.utc)
+    text = moment.isoformat()
+    return text[:-6] + "Z" if text.endswith("+00:00") else text
 
 
 def _session_time(value: Any) -> Tuple[Optional[str], Optional[str]]:
@@ -644,7 +649,9 @@ class Memory:
         """Store the messages as one session document of the scope's project.
 
         ``timestamp`` (datetime, date, ISO 8601 text, other one-line date text or Unix time) becomes
-        the ``Conversation date:`` header; an offset-aware time is also recorded as the source time.
+        the ``Conversation date:`` header; an offset-aware time is also recorded as the source time,
+        with its offset, so that an evening session keeps its own day. A date alone, or a time
+        without an offset, stays text: no time or offset is invented.
         ``infer`` has no effect: no model is called. A session holds at most 512 KiB of text (a
         service limit). Returns ``{"results": [{"id", "memory", "event", ...}]}`` with event
         ``ADD``, ``NONE`` (this exact session is already stored) or ``UPDATE`` (the stored version
