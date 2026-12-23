@@ -65,7 +65,7 @@ EXISTS (
 /// The queries, `[SQLite, PostgreSQL]`.
 static READY_JOB_QUERY: LazyLock<[String; 2]> = LazyLock::new(|| {
     [SQLITE_RUNNING_CONFLICT, RUNNING_CONFLICT].map(|conflict| format!(
-        "SELECT kind FROM am_jobs j WHERE j.state IN ('queued','retry') AND j.not_before<=?1 AND NOT {conflict} ORDER BY j.priority DESC,j.created_at LIMIT 1"
+        "SELECT kind FROM am_jobs j WHERE j.state IN ('queued','retry') AND j.not_before<=?1 AND j.kind NOT IN (SELECT value FROM json_each(?2)) AND NOT {conflict} ORDER BY j.priority DESC,j.created_at LIMIT 1"
     ))
 });
 
@@ -300,6 +300,8 @@ pub fn enqueue_projection(
             // failure only leaves the table behind, which the symbol check
             // reads as `projection_pending`; the sync goes on.
             let _ = crate::symbols::ensure(db, repository, &episode);
+            // Nor does a projection then queue the workspace's links.
+            crate::import_links::enqueue_when_behind(db, repository, p, &episode)?;
             if grew {
                 // The episode already exists; attach the new labels directly.
                 for label in &labels {
@@ -650,7 +652,7 @@ pub fn run_link(store: &Store, job: &Job) -> Result<Value> {
 }
 
 /// The job still holds its lease (checked inside a write transaction).
-fn leased(db: &Connection, job: &Job) -> Result<()> {
+pub(crate) fn leased(db: &Connection, job: &Job) -> Result<()> {
     let row = one(
         db,
         "SELECT state,lease_token,lease_until FROM am_jobs WHERE id=?",
@@ -670,7 +672,7 @@ fn link_job(store: &Store, job: &Job) -> Result<Value> {
     // The document step runs whatever the import step did: a project whose
     // graph cannot be read fails the import step for the workspace, but
     // leaves the other projects' documents linking.
-    let imports = import_link_job(store, job);
+    let imports = crate::import_links::run(store, job);
     let documents =
         match crate::doc_links::relink(store, &job.workspace, &job.principal_hash, |db| {
             leased(db, job)
@@ -681,30 +683,6 @@ fn link_job(store: &Store, job: &Job) -> Result<Value> {
     let mut result = imports?;
     result["documents"] = documents;
     Ok(result)
-}
-
-fn import_link_job(store: &Store, job: &Job) -> Result<Value> {
-    store.transaction(|db| {
-        leased(db, job)?;
-        let p = authorize_hash(db, &job.workspace, &job.principal_hash, "read")?;
-        let summary = crate::graph_projection::link_workspace(db, &p)?;
-        let mut result = json!({
-            "edges": summary["edges"],
-            "unresolved": summary["unresolved"],
-            "pairs": summary["pairs"].as_array().map_or(0, Vec::len),
-            "repositories": summary["repositories"].as_array().map_or(0, Vec::len),
-            "hidden_repositories": summary["hidden_repositories"],
-            "unprojected_repositories": summary["unprojected_repositories"],
-            "relinked": summary["relinked"],
-            "reused": summary["reused"],
-            "trigger": job.payload["trigger"],
-            "episode": job.payload["episode"],
-        });
-        if let Some(skipped) = summary.get("skipped") {
-            result["skipped"] = skipped.clone();
-        }
-        Ok(result)
-    })
 }
 
 /// Run `repository`'s waiting graph work in this
@@ -1420,6 +1398,10 @@ impl Store {
     /// Kind of the job `lease_job` would offer next (priority order, honouring
     /// `not_before` and source/repository serialization), without leasing it.
     pub fn peek_ready_kind(&self) -> Result<Option<String>> {
+        self.peek_ready_kind_excluding(&[])
+    }
+    /// [`Store::peek_ready_kind`] past the jobs whose kind is in `excluded`.
+    pub fn peek_ready_kind_excluding(&self, excluded: &[&str]) -> Result<Option<String>> {
         let db = self.connect()?;
         let stamp = now();
         // A crashed worker may leave the only job running. Recover it before
@@ -1437,7 +1419,7 @@ impl Store {
         Ok(one(
             &db,
             &READY_JOB_QUERY[usize::from(db.engine() == crate::db::Engine::Postgres)],
-            [&stamp],
+            params![stamp, json!(excluded).to_string()],
         )?
         .map(|row| s(&row, "kind").to_string()))
     }
@@ -1521,14 +1503,19 @@ impl Worker {
         })
     }
     pub async fn once(&self) -> Result<bool> {
+        self.once_except(&[]).await
+    }
+    /// [`Worker::once`] that leaves the jobs whose kind is in `left` to
+    /// another process ([`crate::serve_jobs`]).
+    pub async fn once_except(&self, left: &[&'static str]) -> Result<bool> {
         let maintenance = crate::model::client_with_timeout(std::time::Duration::from_secs(30))?;
         let cleaned = crate::projection::once(&self.store, &maintenance).await?;
         // G08 admission: lease only work whose CPU/model permit is in hand, so
         // a job never spends its lease waiting behind another worker.
         let bounds = crate::ingestion::Bounds::from_config(&self.config);
         let limiter = crate::ingestion::Limiter::global(&bounds);
-        let (mut admission, excluded) = limiter.try_admit();
-        let Some(next) = self.store.peek_ready_kind()? else {
+        let (mut admission, mut excluded) = limiter.try_admit();
+        let Some(next) = self.store.peek_ready_kind_excluding(left)? else {
             return Ok(cleaned);
         };
         // Priority order is preserved: when the head job needs a permit another
@@ -1536,8 +1523,9 @@ impl Worker {
         let leased = if excluded.contains(&next.as_str()) {
             drop(admission);
             admission = limiter.admit().await;
-            self.store.lease_job()?
+            self.store.lease_job_excluding(left)?
         } else {
+            excluded.extend(left);
             self.store.lease_job_excluding(&excluded)?
         };
         let Some(job) = leased else {
