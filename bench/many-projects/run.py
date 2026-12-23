@@ -72,20 +72,18 @@ class Run:
             failed += done["exit"] != 0
         return {"seconds": round(time.time() - began, 1), "failed": failed}
 
-    def drain(self, data: Path, processes: dict[str, subprocess.Popen], extra=None) -> dict:
+    def drain(self, data: Path, processes: dict[str, subprocess.Popen]) -> dict:
         """Until no project or link job is left: when each kind was done, and
         each process's peak resident memory."""
         began = time.time()
         done: dict = {}
         while True:
             left = dict(self.sql(data, "SELECT kind,count(*) FROM am_jobs WHERE kind IN ('project','link') AND state IN ('queued','retry','running') GROUP BY kind"))
-            for kind in ("project", "link"):
-                if kind not in left and kind not in done:
-                    done[kind] = round(time.time() - began, 1)
-            linking = "project" in done and "link" in left
-            if extra and linking:
-                done["extra"] = extra()
-                extra = None
+            # The link job is queued by the first projection that ends.
+            if "project" not in left:
+                done.setdefault("project", round(time.time() - began, 1))
+            if not left:
+                done["link"] = round(time.time() - began, 1)
             if not left:
                 break
             exited = [name for name, process in processes.items() if process.poll() is not None]
@@ -169,7 +167,7 @@ class Run:
 
         # A sync of another project while the workspace is being linked.
         self.forget_links(data)
-        other = self.source / generate.name(20)
+        other = self.source / generate.name(args.projects // 2)
         page = other / "docs" / "page0.md"
         page.write_text(page.read_text() + "\nOne more line.\n")
         worker = self.spawn("second_sync", self.command(data, "worker", "--once"))
