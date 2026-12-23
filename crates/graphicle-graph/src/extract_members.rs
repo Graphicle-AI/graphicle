@@ -661,6 +661,10 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
     // fallback unless several members fold to it.
     let mut method_exact: BTreeMap<(&str, String), &str> = BTreeMap::new();
     let mut method_key_ambiguous: BTreeSet<(&str, String)> = BTreeSet::new();
+    // Swift: `bar` / `_bar` / `Bar` are separate members of one type that share
+    // the folded key; the exact spelling is tried first. `None`: several
+    // members are so named.
+    let mut swift_exact: FxHashMap<(&str, String), Option<&str>> = FxHashMap::default();
     for rel in if lang == "cpp" {
         vec!["defines", "method"]
     } else {
@@ -681,6 +685,16 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                     let exact = label.strip_suffix("()").unwrap_or(label);
                     let exact = exact.strip_prefix('.').unwrap_or(exact);
                     method_exact.insert((rs(e, "source"), exact.to_string()), rs(e, "target"));
+                }
+                if lang == "swift" {
+                    let label = s(n, "label");
+                    let exact = label.strip_suffix("()").unwrap_or(label);
+                    swift_exact
+                        .entry((rs(e, "source"), exact.trim_start_matches('.').to_string()))
+                        .and_modify(|found| {
+                            *found = found.filter(|old| *old == rs(e, "target"));
+                        })
+                        .or_insert(Some(rs(e, "target")));
                 }
                 methods.insert(folded, rs(e, "target"));
             }
@@ -783,7 +797,9 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                 let Some(ds) = defs.get(&key(ty, lang)).filter(|d| d.len() == 1) else {
                     continue;
                 };
-                let Some(ms) = methods.get(&(ds[0], key(method, lang))) else {
+                let exact = swift_exact.get(&(ds[0], method.to_string())).copied();
+                let folded = || methods.get(&(ds[0], key(method, lang))).copied();
+                let Some(ms) = exact.flatten().or_else(folded) else {
                     continue;
                 };
                 let Some(rs) = returns.get(ms).filter(|d| d.len() == 1) else {
@@ -1388,6 +1404,11 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
             continue;
         }
         let mut target = methods.get(&(owner, method_key(callee, lang))).copied();
+        if lang == "swift"
+            && let Some(Some(found)) = swift_exact.get(&(owner, callee.to_string()))
+        {
+            target = Some(*found);
+        }
         let mut exact_name = false;
         if lang == "typescript" {
             if let Some(found) = method_exact.get(&(owner, callee.to_string())) {
