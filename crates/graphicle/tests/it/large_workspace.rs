@@ -501,13 +501,14 @@ fn fill(f: &Fixture, projects: usize, edges: usize) {
     f.write(&format!("INSERT INTO am_claim_events(id,repository_id,claim_id,action,data,created_at) SELECT id||'-'||l.n,repository_id,id,'review','{{}}',{at} FROM am_claims CROSS JOIN (SELECT 1 AS n UNION ALL SELECT 2) l"));
     f.write(&format!("INSERT INTO am_entities(id,repository_id,name,kind,data,created_at) SELECT 'entity-'||l.n||id,repository_id,'n','k','{{}}',{at} FROM am_claims CROSS JOIN (SELECT 1 AS n UNION ALL SELECT 2) l"));
     f.write("INSERT INTO am_entity_links(repository_id,claim_id,subject_id,object_id) SELECT repository_id,id,'entity-1'||id,'entity-2'||id FROM am_claims");
+    // Three connectors a project (`GF_SCALE_CONNECTORS`), each with five originals.
     insert(
         "am_connectors",
         "id,repository_id,name,kind,config,state,created_at",
-        small,
+        projects * size("GF_SCALE_CONNECTORS", 3),
         &format!("'connector'||n.i,p.id,'c','files','{{}}','active',{at}"),
     );
-    f.write(&format!("INSERT INTO am_original_documents(repository_id,connector_id,source_id,sha256,name,parser,text_sha256,bytes,created_at) SELECT repository_id,id,id,'s','n','p','t',CAST('{}' AS BLOB),{at} FROM am_connectors", "z".repeat(2000)).replace("AS BLOB", if f.store.engine() == Engine::Sqlite { "AS BLOB" } else { "AS BYTEA" }));
+    f.write(&format!("INSERT INTO am_original_documents(repository_id,connector_id,source_id,sha256,name,parser,text_sha256,bytes,created_at) SELECT repository_id,id,id||l.n,'s','n','p','t',CAST('{}' AS BLOB),{at} FROM am_connectors CROSS JOIN (SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5) l", "z".repeat(2000)).replace("AS BLOB", if f.store.engine() == Engine::Sqlite { "AS BLOB" } else { "AS BYTEA" }));
     insert(
         "gf_doc_links",
         "repository_id,document_id,document_sha256,source_kind,byte_start,byte_end,mention,mark,state,candidates,target_repository_id,target_relpath,rung,producer,created_at",
