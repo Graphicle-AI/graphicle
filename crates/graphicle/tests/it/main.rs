@@ -63,6 +63,7 @@ mod grounded_v2;
 mod grounded_v3;
 mod invalidation;
 mod jobs_bounds;
+mod large_workspace;
 mod lean_replies;
 mod local_inference;
 mod long_context_cache;
