@@ -2325,8 +2325,17 @@ impl<'a, 't> Engine<'a, 't> {
                                 raw["_python_receiver_shadowed"] =
                                     json!(shadow.is_shadowed_with(n, root, self.source, true));
                             } else {
-                                raw["_python_receiver_shadowed"] =
-                                    json!(shadow.is_shadowed(n, receiver, self.source));
+                                let shadowed = shadow.is_shadowed(n, receiver, self.source);
+                                raw["_python_receiver_shadowed"] = json!(shadowed);
+                                // Graphicle: the caller's own parameter or
+                                // local, apart from a binding the guard only
+                                // cannot prove.
+                                if shadowed
+                                    && !receiver.is_empty()
+                                    && shadow.is_rebound_locally(n, receiver, self.source)
+                                {
+                                    raw["_python_receiver_rebound"] = json!(true);
+                                }
                             }
                         }
                         if python && call.member {

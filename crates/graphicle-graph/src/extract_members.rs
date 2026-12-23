@@ -4591,9 +4591,11 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                 .is_some_and(|t| !t.is_empty());
             // Graphicle: a receiver a local or parameter shadows, or an alias
             // two imports bind, is not the package (upstream binds both
-            // through the re-export).
+            // through the re-export). `_python_receiver_shadowed` is not
+            // that: it is also true in a file with a star import, a `global`
+            // statement or a syntax error, and for a function-local import.
             if via_reexport
-                && (raw.rec_get("_python_receiver_shadowed") == Some(&Value::Bool(true))
+                && (raw.rec_get("_python_receiver_rebound") == Some(&Value::Bool(true))
                     || alias_targets
                         .get(&(file, rkey.clone()))
                         .is_some_and(|t| t.len() > 1))

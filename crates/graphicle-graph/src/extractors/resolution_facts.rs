@@ -2658,7 +2658,10 @@ const PYTHON_TARGET_GROUPS: [&str; 10] = [
 ];
 /// `_python_target_names`: the plain names a target binds (`a` and `b` in
 /// `a, (b, x.y) = ...`); an attribute or subscript binds none.
-fn python_target_names(target: Option<tree_sitter::Node<'_>>, source: &[u8]) -> Vec<String> {
+pub(super) fn python_target_names(
+    target: Option<tree_sitter::Node<'_>>,
+    source: &[u8],
+) -> Vec<String> {
     let mut names = vec![];
     let mut pending: Vec<tree_sitter::Node<'_>> = target.into_iter().collect();
     while let Some(node) = pending.pop() {

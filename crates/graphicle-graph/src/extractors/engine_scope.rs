@@ -3104,9 +3104,15 @@ pub fn js_find_exported_objects(program: Node<'_>, source: &[u8]) -> BTreeSet<St
     exported
 }
 
-/// Names bound in one Python scope, module-root plain-import counts, and
-/// whether the scope binds names in ways the guard cannot follow.
-type ShadowFacts = (BTreeSet<String>, BTreeMap<String, usize>, bool);
+/// Names bound in one Python scope, module-root plain-import counts, whether
+/// the scope binds names in ways the guard cannot follow, and the names it
+/// binds other than by an import (parameters, assignments, definitions).
+type ShadowFacts = (
+    BTreeSet<String>,
+    BTreeMap<String, usize>,
+    bool,
+    BTreeSet<String>,
+);
 
 const PYTHON_DYNAMIC_NAMESPACE_NAMES: [&str; 7] = [
     "exec", "eval", "globals", "locals", "vars", "setattr", "delattr",
@@ -3188,7 +3194,7 @@ impl PythonReceiverShadow {
             ) {
                 let dynamic_binding = self.dynamic_binding;
                 let allowed = self.module_bindings.as_ref();
-                let (bound, plain_imports, unsafe_scope) =
+                let (bound, plain_imports, unsafe_scope, _) =
                     self.scopes.entry(current.id()).or_insert_with(|| {
                         python_shadow_facts(current, source, dynamic_binding, allowed)
                     });
@@ -3222,6 +3228,27 @@ impl PythonReceiverShadow {
         }
         !found_module
     }
+    /// Whether a function or lambda around `call` binds `receiver` itself, as
+    /// a parameter or by anything but an import. [`Self::is_shadowed`] is
+    /// also true wherever the binding cannot be proved: a star import, a
+    /// `global` statement, a function-local import, a syntax error.
+    pub fn is_rebound_locally(&mut self, call: Node<'_>, receiver: &str, source: &[u8]) -> bool {
+        let mut node = Some(call);
+        while let Some(current) = node {
+            if matches!(current.kind_name(), "function_definition" | "lambda") {
+                let dynamic_binding = self.dynamic_binding;
+                let allowed = self.module_bindings.as_ref();
+                let facts = self.scopes.entry(current.id()).or_insert_with(|| {
+                    python_shadow_facts(current, source, dynamic_binding, allowed)
+                });
+                if facts.3.contains(receiver) {
+                    return true;
+                }
+            }
+            node = current.parent();
+        }
+        false
+    }
 }
 
 fn python_shadow_facts(
@@ -3236,16 +3263,16 @@ fn python_shadow_facts(
         scope,
         allowed,
         bound: BTreeSet::new(),
+        rebound: BTreeSet::new(),
         plain_imports: BTreeMap::new(),
         unsafe_scope: scope.has_error()
             || scope.child_by_field_name("type_parameters").is_some()
             || (module && dynamic_binding),
     };
     if matches!(scope.kind_name(), "function_definition" | "lambda") {
-        scan.bound.extend(python_param_names(
-            scope.child_by_field_name("parameters"),
-            source,
-        ));
+        let params = python_param_names(scope.child_by_field_name("parameters"), source);
+        scan.rebound.extend(params.iter().cloned());
+        scan.bound.extend(params);
     }
     let body = if module {
         Some(scope)
@@ -3256,7 +3283,12 @@ fn python_shadow_facts(
         Some(body) => scan.walk(body),
         None => scan.unsafe_scope = true,
     }
-    (scan.bound, scan.plain_imports, scan.unsafe_scope)
+    (
+        scan.bound,
+        scan.plain_imports,
+        scan.unsafe_scope,
+        scan.rebound,
+    )
 }
 
 struct ShadowScan<'a, 't> {
@@ -3264,6 +3296,7 @@ struct ShadowScan<'a, 't> {
     scope: Node<'t>,
     allowed: Option<&'a BTreeMap<String, BTreeSet<usize>>>,
     bound: BTreeSet<String>,
+    rebound: BTreeSet<String>,
     plain_imports: BTreeMap<String, usize>,
     unsafe_scope: bool,
 }
@@ -3290,6 +3323,7 @@ impl ShadowScan<'_, '_> {
                     match child.child_by_field_name("name") {
                         Some(name) => {
                             let name = read_text(name, self.source);
+                            self.rebound.insert(name.clone());
                             self.bind_names(child, [name]);
                         }
                         None => self.unsafe_scope = true,
@@ -3326,6 +3360,12 @@ impl ShadowScan<'_, '_> {
                     ) {
                         self.unsafe_scope = true;
                     }
+                    // `pkg.debug = True` binds no name.
+                    self.rebound
+                        .extend(super::resolution_facts::python_target_names(
+                            child.child_by_field_name("left"),
+                            self.source,
+                        ));
                     self.bind_names(child, assigned);
                 }
                 "type_alias_statement" => {
@@ -3339,6 +3379,7 @@ impl ShadowScan<'_, '_> {
                         })
                         .unwrap_or_default();
                     if crate::extract_python::is_identifier(&name) {
+                        self.rebound.insert(name.clone());
                         self.bound.insert(name);
                     } else {
                         self.unsafe_scope = true;
@@ -3374,6 +3415,11 @@ impl ShadowScan<'_, '_> {
         if !python_target_names(target, self.source, &mut self.bound) {
             self.unsafe_scope = true;
         }
+        self.rebound
+            .extend(super::resolution_facts::python_target_names(
+                target,
+                self.source,
+            ));
     }
 }
 
