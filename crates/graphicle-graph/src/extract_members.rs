@@ -4383,15 +4383,20 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                 })
                 .collect::<Vec<_>>();
             // `import x.y as pkg` also binds `pkg`, to some other module.
-            let root = pkey(dotted.split('.').next().unwrap_or(""));
-            let root_aliased = caller_file.is_some_and(|f| {
-                aliases
-                    .iter()
-                    .any(|((src, _), alias)| *src == f && *alias == root)
-            });
+            // Only the caller's file's aliases are read, and only for a
+            // module it imports: `self.x.y()` is spelled like one too.
+            let root_aliased = || {
+                let root = pkey(dotted.split('.').next().unwrap_or(""));
+                caller_file.is_some_and(|f| {
+                    aliases
+                        .range((f, "")..)
+                        .take_while(|((src, _), _)| *src == f)
+                        .any(|(_, alias)| *alias == root)
+                })
+            };
             if raw.rec_get("_python_receiver_shadowed") == Some(&Value::Bool(false))
                 && mods.len() == 1
-                && !root_aliased
+                && !root_aliased()
             {
                 // The one definition `callee` names in the module (`_module_member`).
                 let found = children
