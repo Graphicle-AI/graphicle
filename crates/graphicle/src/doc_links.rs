@@ -1955,14 +1955,15 @@ enum View {
     Unavailable,
 }
 
-/// Open the resolution view of `project`'s episode once per job; one that
-/// cannot be read leaves the project out instead of failing the job.
+/// Open the resolution view of `project`'s episode, once for the documents of
+/// one project ([`compute`]); one that cannot be read leaves the project out
+/// instead of failing the job.
 fn open(db: &Connection, project: &Project, views: &mut HashMap<String, View>) {
     if views.contains_key(&project.id) {
         return;
     }
     let view = match &project.episode {
-        Some(episode) => match graph_projection::resident(db, &project.id, episode) {
+        Some(episode) => match graph_projection::passing(db, &project.id, episode) {
             Ok(graph) => View::Ready(Box::new(Index::new(&project.id, episode, graph))),
             Err(_) => View::Unavailable,
         },
@@ -1990,13 +1991,28 @@ struct Resolved {
 /// document's own project is opened when it has mentions; another project
 /// only when a mention found no candidate in its own and the other project
 /// defines that name at all (its labels, read without opening its graph).
+/// Views hold whole graphs, so they are closed after the last document of a
+/// project: a workspace's graphs are never all open at once, unless the
+/// documents of one project name symbols of every other.
 fn compute(db: &Connection, plan: &Plan) -> Resolved {
     let mut views: HashMap<String, View> = HashMap::new();
     let mut windows: HashMap<(String, String), Option<Window>> = HashMap::new();
     let mut files: Lines = HashMap::new();
     let mut out = Resolved::default();
+    let close = |views: &mut HashMap<String, View>, out: &mut Resolved| {
+        for (id, view) in views.drain() {
+            if matches!(view, View::Unavailable) {
+                out.unavailable.insert(id);
+            }
+        }
+    };
+    let mut open_for = "";
     for document in &plan.documents {
         let project = &plan.projects[plan.by_id[&document.project]];
+        if open_for != project.id {
+            close(&mut views, &mut out);
+            open_for = &project.id;
+        }
         match compute_one(
             db,
             plan,
@@ -2012,11 +2028,7 @@ fn compute(db: &Connection, plan: &Plan) -> Resolved {
                 .push((document.project.clone(), document.id.clone())),
         }
     }
-    out.unavailable = views
-        .iter()
-        .filter(|(_, view)| matches!(view, View::Unavailable))
-        .map(|(id, _)| id.clone())
-        .collect();
+    close(&mut views, &mut out);
     out
 }
 
@@ -2405,10 +2417,12 @@ pub fn relink(
     principal: &str,
     leased: impl Fn(&Connection) -> Result<()>,
 ) -> Result<Value> {
-    let (plan, resolved) = store.read(|db| {
-        let plan = plan(db, workspace)?;
-        let resolved = compute(db, &plan);
-        Ok((plan, resolved))
+    let (plan, resolved) = crate::phase::phase("link_documents", || {
+        store.read(|db| {
+            let plan = plan(db, workspace)?;
+            let resolved = compute(db, &plan);
+            Ok((plan, resolved))
+        })
     })?;
     write_all(store, workspace, principal, &leased, &plan, &resolved)
 }

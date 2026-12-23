@@ -1046,6 +1046,22 @@ pub fn resident(db: &Connection, repository: &str, episode: &str) -> Result<Grap
     Ok(handle)
 }
 
+/// A recorded episode's graph for one piece of work, such as linking, that
+/// reads many projects in turn: a graph a query left resident is shared, and
+/// one read here is not registered, so it is freed with its last use instead
+/// of taking a resident graph's place.
+pub(crate) fn passing(db: &Connection, repository: &str, episode: &str) -> Result<GraphHandle> {
+    if let Some(graph) = registry().peek(&graph_ref(repository, episode)) {
+        return Ok(graph);
+    }
+    if let Some((graph, _)) = crate::phase::phase("graph_saved_read", || {
+        crate::query_graph::read(db, repository, episode)
+    }) {
+        return Ok(GraphHandle::new(graph));
+    }
+    Ok(GraphHandle::new(load(db, repository, episode)?))
+}
+
 pub fn episodes(db: &Connection, repository: &str) -> Result<Vec<Value>> {
     let mut episodes = rows(
         db,

@@ -19,16 +19,12 @@
 //! [`link_full`] rebuilds and relinks everything. Both leave the same rows.
 use crate::db::{Connection, params};
 use crate::graph_projection::{
-    blob, episode_heads, graph_ref, linkable_episode, load, manifests, pr_scratch_projects,
-    repo_readable,
+    blob, episode_heads, linkable_episode, manifests, passing, pr_scratch_projects, repo_readable,
 };
 use crate::jobs::{self, Job};
 use crate::store::{Principal, Store, authorize_hash, one, rows, s};
 use crate::{Result, digest, now};
-use graphicle::{
-    graph::{Graph, Node},
-    session::{GraphHandle, registry},
-};
+use graphicle::graph::{Graph, Node};
 use graphicle_memory::graph::cross_repo_imports::{
     self as xrepo, Ecosystem, ExportIndex, PackageIdentity, PackageManifest,
 };
@@ -457,18 +453,6 @@ impl Readings {
 // ---------------------------------------------------------------------------
 // Graphs and export indexes
 
-/// A project's graph for this pass alone. A graph a query left resident is
-/// shared; one read here is not registered, so it goes with the last use.
-fn open_graph(db: &Connection, project: &Project) -> Result<GraphHandle> {
-    if let Some(graph) = registry().peek(&graph_ref(&project.id, &project.episode)) {
-        return Ok(graph);
-    }
-    if let Some((graph, _)) = crate::query_graph::read(db, &project.id, &project.episode) {
-        return Ok(GraphHandle::new(graph));
-    }
-    Ok(GraphHandle::new(load(db, &project.id, &project.episode)?))
-}
-
 /// The one place an export index is built: from the project's graph, its
 /// package manifests, and `_source_of`, the stored text of its own files at
 /// this episode. The resolver reads the graph and the manifests only, so the
@@ -491,7 +475,7 @@ fn index_from_graph(db: &Connection, project: &Project) -> Result<ExportIndex> {
         let source_of = |relpath: &str| -> Option<String> {
             blob(db, &project.id, heads.get(relpath)?).ok().flatten()
         };
-        let graph = open_graph(db, project)?;
+        let graph = passing(db, &project.id, &project.episode)?;
         Ok(build_index(&graph, project, &manifests, &source_of))
     })
 }
@@ -1529,7 +1513,7 @@ impl Pass<'_> {
                         }
                     }
                 }
-                let graph = open_graph(db, importer)?;
+                let graph = passing(db, &importer.id, &importer.episode)?;
                 let mentions = Mentions::of(&graph);
                 if self.incremental {
                     for (other, project) in projects.iter().enumerate() {
