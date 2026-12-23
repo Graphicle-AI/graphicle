@@ -310,9 +310,8 @@ pub fn spans_of(content: &str, characters: usize, tokens: usize) -> Result<Vec<c
             // this chunk. Do not discard whitespace or split a UTF-8 character.
             if quote.len() < remaining.len() {
                 let floor = quote.len() * 2 / 5;
-                let cut = quote
-                    .rfind("\n\n")
-                    .map(|x| x + 2)
+                let cut = text::last_blank_line(&quote)
+                    .map(|(_, after)| after)
                     .filter(|x| *x >= floor)
                     .or_else(|| quote.rfind('\n').map(|x| x + 1).filter(|x| *x >= floor));
                 if let Some(cut) = cut {

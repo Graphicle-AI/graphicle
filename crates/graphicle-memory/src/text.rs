@@ -162,17 +162,206 @@ pub fn prefix_counts(text: &str, ends: &[usize], segment: usize) -> Vec<usize> {
     ends.iter().map(|&end| counts.count(end)).collect()
 }
 
+/// Whether `c` is a letter of a script written without spaces between words:
+/// Chinese characters, Japanese kana, Thai, Lao, Khmer, Burmese and the other
+/// scripts Unicode breaks only with a dictionary (Line_Break=SA). Their
+/// decimal digits are not: a number is one word.
+fn spaceless(c: char) -> bool {
+    if c < '\u{e00}' {
+        return false;
+    }
+    match c {
+        // Thai, Lao, Myanmar, Khmer, Tai Le, New Tai Lue, Tai Tham.
+        '\u{e00}'..='\u{eff}'
+        | '\u{1000}'..='\u{109f}'
+        | '\u{1780}'..='\u{17ff}'
+        | '\u{1950}'..='\u{19df}'
+        | '\u{1a20}'..='\u{1aaf}'
+        // Myanmar Extended-B and -A, Tai Viet, Ahom.
+        | '\u{a9e0}'..='\u{a9ff}'
+        | '\u{aa60}'..='\u{aadf}'
+        | '\u{11700}'..='\u{1174f}' => !c.is_numeric(),
+        // Han with its iteration mark, zero and numerals, and kana.
+        '\u{3005}'..='\u{3007}'
+        | '\u{3021}'..='\u{3029}'
+        | '\u{3031}'..='\u{3035}'
+        | '\u{3038}'..='\u{303c}'
+        | '\u{3041}'..='\u{30ff}'
+        | '\u{31f0}'..='\u{31ff}'
+        | '\u{3400}'..='\u{4dbf}'
+        | '\u{4e00}'..='\u{9fff}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{ff66}'..='\u{ff9f}'
+        | '\u{1aff0}'..='\u{1b16f}'
+        | '\u{20000}'..='\u{3ffff}' => true,
+        _ => false,
+    }
+}
+
+/// A combining mark (\p{M}); no character below U+0300 is one.
+fn mark(c: char) -> bool {
+    static MARK: OnceLock<Regex> = OnceLock::new();
+    c >= '\u{300}'
+        // Kana, Han and Yi, the longest runs `cut` reads, hold none.
+        && !matches!(c, '\u{3041}'..='\u{3096}' | '\u{30a0}'..='\u{a48c}')
+        && MARK
+            .get_or_init(|| Regex::new(r"^\p{M}$").unwrap())
+            .is_match(c.encode_utf8(&mut [0; 4]))
+}
+
+/// Whether [`words`] may read `value` by the rules for combining marks and
+/// for scripts without spaces. Any other text gives the words it always gave,
+/// so what was counted of it before those rules still holds.
+pub fn has_script_rules(value: &str) -> bool {
+    !value.is_ascii() && (value.chars().any(spaceless) || marked().is_match(value))
+}
+
+/// A combining mark or a Hangul letter written in parts (conjoining jamo).
+fn marked() -> &'static Regex {
+    static MARKED: OnceLock<Regex> = OnceLock::new();
+    MARKED.get_or_init(|| {
+        Regex::new(r"[\p{M}\u{1100}-\u{11ff}\u{a960}-\u{a97c}\u{d7b0}-\u{d7fb}]").unwrap()
+    })
+}
+
+/// `value` with each letter and its combining marks in composed form (NFC),
+/// so that an accent written either way is the same word, and with the marks
+/// that do not belong to a word's spelling left out. Only the clusters that
+/// hold a mark change.
+fn compose(value: &str) -> std::borrow::Cow<'_, str> {
+    static CLUSTER: OnceLock<Regex> = OnceLock::new();
+    if value.is_ascii() || !marked().is_match(value) {
+        return value.into();
+    }
+    // A letter with its marks (and a joiner between them and the next
+    // letter, as Indic conjuncts are written), or a run of jamo.
+    let cluster = CLUSTER.get_or_init(|| {
+        Regex::new(
+            r"[\p{L}\p{N}]\p{M}+(?:[\u{200c}\u{200d}]\p{M}*)?|[\u{ac00}-\u{d7a3}]?[\u{1100}-\u{11ff}\u{a960}-\u{a97c}\u{d7b0}-\u{d7fb}]+",
+        )
+        .unwrap()
+    });
+    cluster.replace_all(value, |found: &regex::Captures<'_>| {
+        let mut out = String::new();
+        for c in graphicle::paths::nfc(&found[0]).chars() {
+            match c {
+                // Variation selectors choose a glyph, not a letter.
+                '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}' | '\u{180b}'..='\u{180f}' => {}
+                '\u{200c}' | '\u{200d}' => {}
+                // Hebrew and Arabic vowel points: optional, so a word is
+                // found with and without them.
+                '\u{591}'..='\u{5c7}'
+                | '\u{610}'..='\u{61a}'
+                | '\u{64b}'..='\u{65f}'
+                | '\u{670}'
+                | '\u{6d6}'..='\u{6ed}'
+                    if mark(c) => {}
+                // Enclosing marks (a keycap's square) end a word.
+                '\u{488}'
+                | '\u{489}'
+                | '\u{1abe}'
+                | '\u{a670}'..='\u{a672}'
+                | '\u{20d0}'..='\u{20ff}' => out.push(' '),
+                c => out.push(c),
+            }
+        }
+        out
+    })
+}
+
+/// The words of `value` that search counts and matches, in lower case and in
+/// order: runs of letters and digits with their combining marks, with
+/// `camelCase` split. A stretch of a script written without spaces gives its
+/// overlapping pairs of characters (each with its marks), as Lucene's
+/// CJKAnalyzer cuts Chinese and Japanese; a single character is itself.
+/// Pairs need no dictionary, and a question and a passage are always cut
+/// alike.
 pub fn words(value: &str) -> Vec<String> {
     static CAMEL: OnceLock<Regex> = OnceLock::new();
     static WORDS: OnceLock<Regex> = OnceLock::new();
-    let split = CAMEL
+    let composed = compose(value);
+    let mut lower = CAMEL
         .get_or_init(|| Regex::new(r"([a-z0-9])([A-Z])").unwrap())
-        .replace_all(value, "$1 $2");
-    WORDS
-        .get_or_init(|| Regex::new(r"[\p{L}\p{N}]+").unwrap())
-        .find_iter(&split.to_lowercase())
-        .map(|m| m.as_str().to_owned())
-        .collect()
+        .replace_all(&composed, "$1 $2")
+        .to_lowercase();
+    // The lower case of "\u{130}" is an `i` and a mark, which ends a word here
+    // whether the text wrote the mark or not.
+    if lower.contains('\u{307}') {
+        lower = lower.replace("i\u{307}", "i ");
+    }
+    let mut found = Vec::new();
+    for run in WORDS
+        .get_or_init(|| Regex::new(r"[\p{L}\p{N}][\p{L}\p{N}\p{M}]*").unwrap())
+        .find_iter(&lower)
+    {
+        let run = run.as_str();
+        if run.is_ascii() || !run.chars().any(spaceless) {
+            found.push(run.to_owned());
+        } else {
+            cut(run, &mut found);
+        }
+    }
+    found
+}
+
+/// The words of a run that holds letters of a script without spaces: each
+/// stretch of them as overlapping pairs, what stands between them whole.
+fn cut(run: &str, found: &mut Vec<String>) {
+    // Where each character (with its marks) starts, and whether its script
+    // has no spaces.
+    let mut starts: Vec<(usize, bool)> = Vec::new();
+    for (at, c) in run.char_indices() {
+        if starts.is_empty() || !mark(c) {
+            starts.push((at, spaceless(c)));
+        }
+    }
+    let end = |i: usize| starts.get(i).map_or(run.len(), |(at, _)| *at);
+    let mut from = 0;
+    while from < starts.len() {
+        let kind = starts[from].1;
+        let mut to = from + 1;
+        while to < starts.len() && starts[to].1 == kind {
+            to += 1;
+        }
+        if kind && to - from > 1 {
+            found.extend((from..to - 1).map(|i| run[end(i)..end(i + 2)].to_owned()));
+        } else {
+            found.push(run[end(from)..end(to)].to_owned());
+        }
+        from = to;
+    }
+}
+
+/// Whether a word of a question says enough to look for: `least` characters,
+/// or any word of a script without spaces, whose words here are pairs.
+pub fn telling(word: &str, least: usize) -> bool {
+    word.chars().take(least).count() == least || word.chars().any(spaceless)
+}
+
+/// Where the first blank line of `text` stands: the end of the text before it
+/// and the start of the text after it. Lines may end in `\n` or `\r\n`.
+pub fn blank_line(text: &str) -> Option<(usize, usize)> {
+    let unix = text.find("\n\n").map(|at| (at, at + 2));
+    let before = unix.map_or(text.len(), |(at, _)| at + 1);
+    let windows = text[..before].find("\n\r\n").map(|at| (at, at + 3));
+    let (at, after) = match (unix, windows) {
+        (Some(a), Some(b)) => a.min(b),
+        (a, b) => a.or(b)?,
+    };
+    Some((before_break(text, at), after))
+}
+
+/// [`blank_line`] for the last blank line of `text`.
+pub fn last_blank_line(text: &str) -> Option<(usize, usize)> {
+    let unix = text.rfind("\n\n").map(|at| (at, at + 2));
+    let windows = text.rfind("\n\r\n").map(|at| (at, at + 3));
+    let (at, after) = unix.max(windows)?;
+    Some((before_break(text, at), after))
+}
+
+/// The end of the line whose `\n` is at `at`, before its `\r` if it has one.
+fn before_break(text: &str, at: usize) -> usize {
+    at - usize::from(text[..at].ends_with('\r'))
 }
 
 pub fn sha256(value: &[u8]) -> String {

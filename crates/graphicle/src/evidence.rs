@@ -24,11 +24,10 @@ pub fn from_range(doc: &Value, start: usize, end: usize) -> Result<Value> {
         "total_bytes":content.len(),"next_byte":if end<content.len(){Some(end)}else{None}});
     // Keep a short original header beside later passages. It may contain a
     // conversation date, author or section title; it is not a typed event time.
-    let header_end = content
-        .find("\n\n")
-        .unwrap_or_else(|| content.find('\n').unwrap_or(0));
+    let header_end =
+        text::blank_line(content).map_or_else(|| content.find('\n').unwrap_or(0), |(end, _)| end);
     if header_end > 0 && header_end <= start {
-        let header = text::prefix(&content[..header_end], 128, 512);
+        let header = text::prefix(content[..header_end].trim_end_matches('\r'), 128, 512);
         if !header.trim().is_empty() {
             result["source_context"] = json!({"text":header,"byte_start":0,"byte_end":header.len(),"authority":"original_header"});
         }
@@ -120,16 +119,13 @@ pub fn source_hits(documents: &[Value], hits: &[Value], expand: bool) -> Result<
         if expand {
             // One neighbouring paragraph often contains a question, attribution,
             // condition or correction. Do not silently read the entire file.
-            let left = content[..a].trim_end_matches('\n');
-            let previous = left.rfind("\n\n").map_or(0, |n| n + 2);
+            let left = content[..a].trim_end_matches(['\r', '\n']);
+            let previous = text::last_blank_line(left).map_or(0, |(_, after)| after);
             if a - previous <= 1600 && text::count(&content[previous..a]) <= 256 {
                 a = previous;
             }
             let rest = &content[b..];
-            let next = rest
-                .find("\n\n")
-                .map(|n| b + n + 2)
-                .unwrap_or(content.len());
+            let next = text::blank_line(rest).map_or(content.len(), |(_, after)| b + after);
             if next - b <= 1600 && text::count(&content[b..next]) <= 256 {
                 b = next;
             }
@@ -163,8 +159,13 @@ pub fn source_hits(documents: &[Value], hits: &[Value], expand: bool) -> Result<
             item["source"][key] = reference[key].clone();
         }
         item["source"]["line"] = json!(content[..a].matches('\n').count() + 1);
-        item["source"]["end_line"] =
-            json!(content[..b].trim_end_matches('\n').matches('\n').count() + 1);
+        item["source"]["end_line"] = json!(
+            content[..b]
+                .trim_end_matches(['\r', '\n'])
+                .matches('\n')
+                .count()
+                + 1
+        );
         item["source"]["complete"] = json!(a == 0 && b == content.len());
         item["source"]["truncated"] = json!(b < content.len());
     }
@@ -260,4 +261,44 @@ pub fn pack(documents: &[Value], groups: &[Vec<Value>], max_tokens: usize) -> Re
         json!({"tokens":text::count(&json!(selected).to_string()),"max_tokens":max_tokens,
         "omitted_windows":candidates-selected.len(),"truncated_windows":truncated,"evidence":selected}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A document with Windows line ends gives the windows, headers and lines
+    /// the same document gives with `\n`.
+    #[test]
+    fn windows_line_ends_bound_paragraphs_as_unix_ones_do() {
+        let unix = "Conversation date: 2023/05/20\n\nuser: Which fish did I buy?\n\nassistant: Six neon tetras.\n\nuser: Thanks.\n";
+        let windows = unix.replace('\n', "\r\n");
+        let hits = |content: &str| {
+            let doc =
+                json!({"id":"d","sha256":"x","title":"t","recorded_at":null,"content":content});
+            let start = content.find("assistant").unwrap();
+            let end = start + "assistant: Six".len();
+            let hit = json!({"source":{"id":"d","sha256":"x","byte_start":start,"byte_end":end}});
+            source_hits(&[doc], &[hit], true).unwrap().remove(0)
+        };
+        let (a, b) = (hits(unix), hits(&windows));
+        assert_eq!(
+            s(&b, "text").replace("\r\n", "\n"),
+            "user: Which fish did I buy?\n\nassistant: Six neon tetras.\n\n"
+        );
+        assert_eq!(s(&a, "text"), s(&b, "text").replace("\r\n", "\n"));
+        for key in ["line", "end_line", "complete"] {
+            assert_eq!(a["source"][key], b["source"][key], "{key}");
+        }
+        for source in [&a["source"], &b["source"]] {
+            assert_eq!(
+                source["source_context"]["text"],
+                "Conversation date: 2023/05/20"
+            );
+        }
+        // Without a blank line the header is the first line, as it stands.
+        let doc = json!({"id":"d","sha256":"x","title":"t","content":"Notes\r\nOne\r\nTwo\r\n"});
+        let later = from_range(&doc, 7, 12).unwrap();
+        assert_eq!(later["source_context"]["text"], "Notes");
+    }
 }

@@ -39,9 +39,7 @@ fn focus_span(
     let mut paragraphs = Vec::new();
     let mut start = 0;
     while start < body.len() {
-        let end = body[start..]
-            .find("\n\n")
-            .map_or(body.len(), |i| start + i + 2);
+        let end = text::blank_line(&body[start..]).map_or(body.len(), |(_, after)| start + after);
         paragraphs.push((start, end));
         start = end;
     }
@@ -164,7 +162,7 @@ fn skipped_header(source: &Value, body: &str, offset: usize) -> Option<(usize, S
     if !starts_document || source.get("source_context").is_some_and(|v| !v.is_null()) {
         return None;
     }
-    let end = body.find("\n\n").filter(|&end| end > 0 && end <= offset)?;
+    let (end, _) = text::blank_line(body).filter(|&(end, _)| end > 0 && end <= offset)?;
     let header = text::prefix(&body[..end], 128, 512);
     (!header.trim().is_empty()).then_some((end, header))
 }
@@ -504,7 +502,7 @@ pub fn pack(request: &Value) -> Result<Value> {
     {
         let mut terms: Vec<String> = text::words(crate::string(request, "question").unwrap_or(""))
             .into_iter()
-            .filter(|w| w.chars().count() >= 3)
+            .filter(|w| text::telling(w, 3))
             .collect();
         for extra in request
             .get("focus_terms")
