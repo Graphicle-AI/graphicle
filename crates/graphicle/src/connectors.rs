@@ -458,6 +458,12 @@ impl Store {
                     for other in &namesakes {forgotten|=crate::deletion::forgotten(db,s(other,"id"),document)?;}
                 }
                 if forgotten {skipped+=1;continue;}
+                // A caller that read a document and writes a changed copy names the text it
+                // read, so that it cannot undo a write that came between.
+                if let Some(expected)=doc["expected_sha256"].as_str() {
+                    let stored=one(db,"SELECT sha256 FROM am_connector_docs WHERE connector_id=? AND id=? AND present=1",params![s(&connector,"id"),document])?;
+                    if stored.is_none_or(|row|row["sha256"]!=expected){return Err(Error::conflict("Source changed; read it again"));}
+                }
                 stage(db,&connector,&scan,doc)?;
             }
             let generation=activate(db,&connector,&scan,mode=="snapshot")?;
