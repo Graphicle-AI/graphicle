@@ -635,6 +635,59 @@ fn helper_files_do_not_use_up_the_import_limit() {
     assert!(f.id_of("CDN").contains(A));
 }
 
+/// Codex compresses older rollouts: they are read too, a helper thread's
+/// without counting, and only up to the transcript limit once decompressed.
+#[test]
+fn compressed_codex_rollouts_are_captured() {
+    let f = Fixture::new();
+    let folder = f.dir.path().join("codex/2026/10/05");
+    std::fs::create_dir_all(&folder).unwrap();
+    let write = |name: &str, id: &str, source: Value, answer: &str| {
+        let rollout = lines(&[
+            json!({"type":"session_meta","payload":{"id":id,"cwd":f.root,"source":source}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":"Move the CDN"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":answer}}),
+        ]);
+        let bytes = zstd::stream::encode_all(rollout.as_bytes(), 3).unwrap();
+        std::fs::write(folder.join(name), bytes).unwrap();
+    };
+    write("rollout-a.jsonl.zst", A, json!("cli"), "Moved.");
+    write(
+        "rollout-b.jsonl.zst",
+        B,
+        json!({"subagent":"review"}),
+        "Moved.",
+    );
+    std::fs::write(folder.join("notes.zst"), "not a rollout").unwrap();
+    let report = f.import_cli("codex", &f.dir.path().join("codex"), &[]);
+    assert_eq!(
+        (&report["transcripts"], &report["turns_imported"]),
+        (&json!(1), &json!(1)),
+        "{report:#}"
+    );
+    assert_eq!(f.texts(), ["user: Move the CDN\nassistant: Moved."]);
+
+    // Small on disk, over the limit once read.
+    write("rollout-c.jsonl.zst", C, json!("cli"), &"x".repeat(3 << 20));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_graphicle"));
+    let output = command
+        .env("GRAPHICLE_MAX_TRANSCRIPT_BYTES", "2MiB")
+        .arg("--data-dir")
+        .arg(f.store.directory.as_path())
+        .args(["sessions", "import", "--client", "codex", "--path"])
+        .arg(f.dir.path().join("codex"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["failed"], 1, "{report:#}");
+    assert!(
+        s(&report["errors"][0], "error").contains("exceeds"),
+        "{report:#}"
+    );
+    assert_eq!(f.turns().len(), 1);
+}
+
 fn parent() -> Vec<Value> {
     vec![
         asks(A, 1, "Move the region"),

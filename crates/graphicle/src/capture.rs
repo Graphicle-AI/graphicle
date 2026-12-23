@@ -2161,12 +2161,30 @@ pub fn skipped_folders(client: Client) -> &'static [&'static str] {
 fn is_transcript(client: Client, path: &std::path::Path) -> bool {
     // Cursor keeps other files in its projects' folders.
     let folder = client != Client::Cursor || path.iter().any(|part| part == "agent-transcripts");
-    folder && path.extension().is_some_and(|e| e == "jsonl")
+    folder && (path.extension().is_some_and(|e| e == "jsonl") || compressed(client, path))
 }
 
-/// Open a transcript file for reading its text.
+/// Whether a file is a rollout Codex compressed: it does so with those that
+/// were not used for a week (`rollout-….jsonl.zst`).
+fn compressed(client: Client, path: &std::path::Path) -> bool {
+    client == Client::Codex
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".jsonl.zst"))
+}
+
+/// Open a transcript file for reading its text. A compressed one is read as
+/// it is decompressed, within 128 MiB of memory: every reader bounds what it
+/// takes.
 fn open_transcript(path: &std::path::Path) -> std::io::Result<Box<dyn std::io::Read>> {
-    Ok(Box::new(std::fs::File::open(path)?))
+    let file = std::fs::File::open(path)?;
+    if !compressed(Client::Codex, path) {
+        return Ok(Box::new(file));
+    }
+    let mut text = zstd::stream::read::Decoder::new(file)?;
+    text.window_log_max(27)?;
+    Ok(Box::new(text))
 }
 
 /// A transcript file's text, within `limits.transcript_bytes`.
@@ -2210,7 +2228,8 @@ fn helper_file(client: Client, path: &std::path::Path) -> bool {
         })
 }
 
-/// A client's transcript files under `root` (`*.jsonl`), newest first, at
+/// A client's transcript files under `root` (`*.jsonl`, and Codex's
+/// compressed `*.jsonl.zst`), newest first, at
 /// most `limit`. Files that hold no session of a person's are left out
 /// ([`skipped_folders`], [`helper_file`]) and do not count.
 pub fn transcripts(
