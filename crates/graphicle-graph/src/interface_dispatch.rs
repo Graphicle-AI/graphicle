@@ -196,6 +196,12 @@ fn dispatch_edges<P: PerFile, E: Rec>(
             continue;
         }
         let score = dispatch_confidence(gated.len());
+        let label = method_label(interface_node);
+        let interface_name = label
+            .split('<')
+            .next()
+            .unwrap_or("")
+            .trim_matches(crate::dedup_strings::whitespace);
         for (implementation, impl_node) in gated {
             for (name, declared) in declared_names {
                 // Ambiguity is per implementer: one implementer overloading a
@@ -204,7 +210,9 @@ fn dispatch_edges<P: PerFile, E: Rec>(
                     .get(&implementation)
                     .and_then(|names| names.iter().find(|(n, _)| n == name))
                     .map_or(&[][..], |(_, v)| v.as_slice());
-                for (source, target) in overload_pairs(declared, candidates, &by_id, match_arity)? {
+                for (source, target) in
+                    implementing_pairs(declared, candidates, interface_name, &by_id, match_arity)?
+                {
                     let pair = (key(&source)?, key(&target)?);
                     if pair.0 == pair.1 || !pairs.insert(pair) {
                         continue;
@@ -216,6 +224,46 @@ fn dispatch_edges<P: PerFile, E: Rec>(
         }
     }
     Ok(())
+}
+/// `_implementing_pairs` (Graphify 0.9.109, #5193): a C# explicit
+/// implementation (`int IA.Get()`) implements a member of its own interface,
+/// where it wins over a public `Get()`, and never one of another interface.
+/// So the interface's methods are paired with the explicit implementations of
+/// this interface first, and those left over with the ordinary members. A
+/// language without explicit implementations sees one ordinary pass.
+fn implementing_pairs(
+    declared: &[Value],
+    candidates: &[Value],
+    interface_name: &str,
+    by_id: &BTreeMap<ScalarKey, &Value>,
+    match_arity: bool,
+) -> Result<Vec<(Value, Value)>> {
+    let (mut own, mut ordinary) = (vec![], vec![]);
+    for candidate in candidates {
+        let explicit = by_id
+            .get(&key(candidate)?)
+            .map(|n| &n["metadata"]["explicit_interface"])
+            .filter(|v| crate::build_normalize::truthy(v));
+        match explicit {
+            None => ordinary.push(candidate.clone()),
+            Some(name) if name == interface_name => own.push(candidate.clone()),
+            Some(_) => {}
+        }
+    }
+    let mut pairs = if own.is_empty() {
+        vec![]
+    } else {
+        overload_pairs(declared, &own, by_id, match_arity)?
+    };
+    let left: Vec<Value> = declared
+        .iter()
+        .filter(|d| !pairs.iter().any(|(source, _)| source == *d))
+        .cloned()
+        .collect();
+    if !left.is_empty() && !ordinary.is_empty() {
+        pairs.extend(overload_pairs(&left, &ordinary, by_id, match_arity)?);
+    }
+    Ok(pairs)
 }
 /// `_overload_pairs` (Graphify 0.9.95, #4584): an interface's methods of one
 /// name paired with an implementer's. One of each pairs as always. Otherwise
