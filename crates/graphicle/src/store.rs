@@ -642,7 +642,8 @@ fn run_migrations(db: &Connection) -> Result<()> {
             // Constant names, never a client's. SQLite serves
             // `IS NOT DISTINCT FROM` (its `IS`) from an index; PostgreSQL
             // cannot, so there the index would only cost every insert, and
-            // the queries filter by the parent's own index.
+            // the queries filter by the parent's own index
+            // ([`POSTGRES_PARENTS`] where the table's schema has none).
             db.execute_batch(&if sqlite {
                 format!(
                     "CREATE INDEX IF NOT EXISTS {table}_namespace_lookup ON {table}({parent},memory_namespace)"
@@ -651,6 +652,9 @@ fn run_migrations(db: &Connection) -> Result<()> {
                 format!("DROP INDEX IF EXISTS {table}_namespace_lookup")
             })?;
         }
+    }
+    if !sqlite {
+        db.execute_batch(POSTGRES_PARENTS)?;
     }
     crate::memory_scope::migrate(db)?;
     // Each folder's freshness record.
@@ -686,6 +690,16 @@ fn run_migrations(db: &Connection) -> Result<()> {
     crate::capture::redact_stored(db)?;
     Ok(())
 }
+
+/// The parent's index of the namespaced tables that have no other: removing
+/// a project or a job looks its rows up by it. On SQLite their
+/// `_namespace_lookup` index starts with the same column.
+const POSTGRES_PARENTS: &str = "
+    CREATE INDEX IF NOT EXISTS repo_events_project ON repo_events(repository_id);
+    CREATE INDEX IF NOT EXISTS am_model_calls_project ON am_model_calls(repository_id);
+    CREATE INDEX IF NOT EXISTS am_call_reservations_job ON am_call_reservations(job_id);
+    CREATE INDEX IF NOT EXISTS am_claim_events_project ON am_claim_events(repository_id);
+    CREATE INDEX IF NOT EXISTS am_entities_project ON am_entities(repository_id);";
 
 /// The FTS5 index of `repo_chunks` that SQLite stores keep.
 const SQLITE_SEARCH: &str = "
@@ -1723,6 +1737,7 @@ fn schema_digest() -> String {
         include_str!("projection_schema.sql"),
         include_str!("temporal_schema.sql"),
         include_str!("product_schema.sql"),
+        POSTGRES_PARENTS,
     ] {
         text.push_str(part);
     }

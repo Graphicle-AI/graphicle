@@ -116,3 +116,11 @@ CREATE TABLE IF NOT EXISTS am_deletion_receipts (
 CREATE TABLE IF NOT EXISTS am_forgotten_sources (
  connector_id TEXT NOT NULL REFERENCES am_connectors(id) ON DELETE CASCADE,
  id_hash TEXT NOT NULL, forgotten_at TEXT NOT NULL, PRIMARY KEY(connector_id,id_hash));
+-- What removing a project, a job, a memory, a claim or an entity looks up by
+-- its id: without these, each removed row reads the whole table.
+CREATE INDEX IF NOT EXISTS am_model_calls_job ON am_model_calls(job_id);
+CREATE INDEX IF NOT EXISTS am_claims_memory ON am_claims(memory_id);
+CREATE INDEX IF NOT EXISTS am_claim_events_claim ON am_claim_events(claim_id);
+CREATE INDEX IF NOT EXISTS am_entity_links_claim ON am_entity_links(claim_id);
+CREATE INDEX IF NOT EXISTS am_entity_links_subject ON am_entity_links(subject_id);
+CREATE INDEX IF NOT EXISTS am_entity_links_object ON am_entity_links(object_id);

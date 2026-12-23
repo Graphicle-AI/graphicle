@@ -100,8 +100,8 @@ CREATE TABLE IF NOT EXISTS gf_doc_links (
     rung TEXT NOT NULL, producer TEXT NOT NULL, created_at TEXT NOT NULL,
     stale TEXT, baseline TEXT);
 CREATE INDEX IF NOT EXISTS gf_doc_links_document ON gf_doc_links(repository_id,document_id);
-CREATE INDEX IF NOT EXISTS gf_doc_links_file ON gf_doc_links(target_repository_id,target_relpath)
-    WHERE state='linked';
+DROP INDEX IF EXISTS gf_doc_links_file;
+CREATE INDEX IF NOT EXISTS gf_doc_links_target ON gf_doc_links(target_repository_id,target_relpath);
 CREATE INDEX IF NOT EXISTS gf_doc_links_symbol ON gf_doc_links(target_repository_id,stable_id)
     WHERE state='linked';
 CREATE TABLE IF NOT EXISTS gf_doc_link_sources (

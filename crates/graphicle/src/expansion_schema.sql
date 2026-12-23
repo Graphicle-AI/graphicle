@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS am_original_documents (
  source_id TEXT NOT NULL, sha256 TEXT NOT NULL, name TEXT NOT NULL, parser TEXT NOT NULL,
  text_sha256 TEXT NOT NULL, bytes BLOB NOT NULL, created_at TEXT NOT NULL,
  PRIMARY KEY(repository_id,source_id,sha256));
+CREATE INDEX IF NOT EXISTS am_original_documents_connector ON am_original_documents(connector_id);
 CREATE TABLE IF NOT EXISTS am_secrets (
  id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
  name TEXT NOT NULL, ciphertext BLOB NOT NULL, nonce BLOB NOT NULL, updated_at TEXT NOT NULL);
