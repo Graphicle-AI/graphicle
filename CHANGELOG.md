@@ -3,7 +3,7 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
-## 0.1.28 - 2026-12-23
+## 0.1.28 - 2026-12-24
 
 Every crate is at 0.1.28, and `graphicle --version` prints
 `graphicle 0.1.28 (core)`. The Python and TypeScript SDKs are at 0.1.28 too.
@@ -83,8 +83,11 @@ cache schema 16).
   connector, so the same session is no longer stored twice, on one `Memory`
   object (#109, by @leninworld) and across objects and processes
   (`connector.add` takes `reuse`). `delete`, `update` and a repeated `add`
-  reach every copy an earlier version stored, and `get_all` and `search`
-  show such a session once (#108, reported by @Pybsama).
+  reach every copy an earlier version stored, and every read of `Memory`
+  shows such a session once (#108, reported by @Pybsama). When an older SDK
+  edited only one of two copies, these reads answer from the copy whose text
+  changed last, and `search` no longer returns the outdated text (#113,
+  reported by @Pybsama).
 - Graph engine: `update` and `watch` keep the node of a Go type that shares
   its name with its file (`data.go`, `Data`), and link Java annotations and
   C# enum members declared in unchanged files as a full build does.
