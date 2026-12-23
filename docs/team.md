@@ -101,7 +101,9 @@ Building a project's code graph (the `project` job) and linking the imports
 and documents of the workspace (the `link` job) read whole code graphs, and
 take far more memory than answering requests. By default the server runs these
 jobs too. Its memory then grows with them, and a server that runs out of memory
-takes the app down with it.
+takes the app down with it. How much the `link` job needs depends on the
+documents: when they name functions of many other projects, the code graphs of
+those projects are in memory together.
 
 To keep them apart, start the server so that it leaves the graph jobs, and run
 a worker beside it on the same data folder:
