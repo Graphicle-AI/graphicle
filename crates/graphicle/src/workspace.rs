@@ -380,8 +380,10 @@ pub fn context(
         packet[crate::untrusted::FIELD]["share"] = json!(cap.share());
     }
     // Each project's read applied it; a caller checks that it was.
-    if let Some(condition) = args.get("where").filter(|v| !v.is_null()) {
-        packet["filter"] = json!({"where":condition});
+    for name in ["where", "exclude"] {
+        if let Some(given) = args.get(name).filter(|v| !v.is_null()) {
+            packet["filter"][name] = given.clone();
+        }
     }
     let mut evidence = Vec::new();
     for source in packet["sources"].as_array().into_iter().flatten() {

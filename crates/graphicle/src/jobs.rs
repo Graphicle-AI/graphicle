@@ -982,9 +982,14 @@ pub fn check(args: &Value, config: &model::Config) -> Result<&'static str> {
                 "compose.notes applies only to context; an answer reads notes with observer_notes",
             ));
         }
-    } else if let Some(field) = ["where", crate::composition::FIELD, crate::untrusted::FIELD]
-        .into_iter()
-        .find(|field| args.get(*field).is_some_and(|v| !v.is_null()))
+    } else if let Some(field) = [
+        "where",
+        "exclude",
+        crate::composition::FIELD,
+        crate::untrusted::FIELD,
+    ]
+    .into_iter()
+    .find(|field| args.get(*field).is_some_and(|v| !v.is_null()))
     {
         // Refused rather than ignored: an answer over sources the caller
         // meant to leave out would look like a filtered one.

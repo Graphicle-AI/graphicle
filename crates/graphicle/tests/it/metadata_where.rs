@@ -185,4 +185,22 @@ fn excluded_sources_are_neither_ranked_nor_composed() {
         let error = f.ask(json!({"exclude":wrong})).unwrap_err();
         assert!(error.message.contains("exclude"), "{}", error.message);
     }
+    // A question to the workspace applies it in every project and says so.
+    let packet = f
+        .ask(json!({"scope":"workspace","metadata":{"user_id":"ben"},"exclude":left_out}))
+        .unwrap();
+    assert_eq!(packet["filter"], json!({"exclude":left_out}));
+    for id in left_out {
+        assert!(!packet["sources"].to_string().contains(&id.to_string()));
+    }
+    // Work that does not read the filter refuses it instead of ignoring it.
+    let config = graphicle_runtime::model::Config::default();
+    let error =
+        graphicle_runtime::jobs::check(&json!({"kind":"extract","exclude":left_out}), &config)
+            .unwrap_err();
+    assert!(
+        error.message.starts_with("exclude applies only"),
+        "{}",
+        error.message
+    );
 }
