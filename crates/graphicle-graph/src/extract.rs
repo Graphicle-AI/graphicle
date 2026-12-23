@@ -1864,7 +1864,6 @@ fn language_passes<P: PerFile>(
     let (idx, java, jp) = select(per, &exact(".java"));
     if !jp.is_empty() {
         types::resolve_java_type_references(&java[..], &jp, nodes, edges);
-        types::drop_java_lang_annotation_stubs(nodes, edges);
     }
     restore(per, idx, java);
     let (idx, go, gp) = select(per, &exact(".go"));
@@ -1969,6 +1968,9 @@ fn language_passes<P: PerFile>(
         let (idx, java, _) = select(per, &exact(".java"));
         edges.extend(types::cross_file_java_imports(&java[..], &jp));
         restore(per, idx, java);
+        // After the rewire, which binds a stub to an unchanged file's
+        // annotation of that name in an update.
+        types::drop_java_lang_annotation_stubs(nodes, edges);
     }
     if paths.iter().any(|p| dotnet(p)) {
         extractors::csharp::resolve_csharp_type_references(nodes, edges)?;
