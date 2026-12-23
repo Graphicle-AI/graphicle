@@ -3908,6 +3908,16 @@ pub fn sync_text(synced: &Value, style: Style) -> String {
     if !line.is_empty() {
         let _ = writeln!(out, "{line}");
     }
+    let links = &synced["links"];
+    if links["status"] == "linked" {
+        let _ = writeln!(
+            out,
+            "{} Imports linked across the workspace",
+            style.good("✓")
+        );
+    } else if links["status"] == "failed" {
+        let _ = writeln!(out, "{} {}", style.warn("!"), s(links, "error"));
+    }
     out.push_str("\nNext: graphicle ask \"how does this project work?\" · graphicle status");
     out
 }

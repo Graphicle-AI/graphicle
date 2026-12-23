@@ -1857,7 +1857,9 @@ pub fn sync_quiet(
         upgrade_index(store, &project);
         return Ok(());
     }
-    let synced = local::sync_folder(store, session, &folder, Some(&project))?;
+    let synced = crate::sync_wait::patiently(store, QUIET_WAIT, false, || {
+        local::sync_folder(store, session, &folder, Some(&project))
+    })?;
     drop(lock);
     let repository = s(&synced, "repository_id").to_string();
     if no_graph {
@@ -1904,6 +1906,8 @@ pub fn locked<T>(store: &Store, folder: &Path, mut sync: impl FnMut() -> Result<
         }
     }
     let _lock = held;
+    // A store another process is writing is waited for, as its graph is.
+    let mut sync = || crate::sync_wait::patiently(store, local::GRAPH_WAIT, true, &mut sync);
     match sync() {
         Err(error)
             if error.status == axum::http::StatusCode::CONFLICT

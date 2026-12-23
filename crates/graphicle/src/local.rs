@@ -1341,7 +1341,7 @@ pub fn code_symbols(store: &Store, session: &Session, repository: &str) -> Optio
 /// How long a foreground build waits for a projection another process holds
 /// (`graphicle serve`'s worker, a `graphicle mcp` or another sync) before it
 /// reports it as `running`.
-const GRAPH_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+pub(crate) const GRAPH_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Build `repository`'s code graph now, in
 /// the foreground, as `graphicle sync` does by default and `ask` and
