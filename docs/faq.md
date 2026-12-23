@@ -159,8 +159,9 @@ on macOS, `~/.local/share/graphicle` on Linux) and in `.graphicle/` in each
 project.
 
 - `graphicle sessions forget --client claude-code --session-id ID` forgets one
-  captured session, returns a hash-chained receipt and stops the capture of that
-  session's later turns.
+  captured session, with the copies of its turns in sessions forked from it,
+  returns a hash-chained receipt and stops the capture of that session's later
+  turns.
 - `graphicle call project.delete --arguments delete.json` deletes the current
   project and returns a hash-chained receipt. The file holds
   `{"expected_snapshot": "…"}`, the `repository.snapshot` that

@@ -98,6 +98,7 @@ mod scale_bounds;
 mod see;
 mod selective_integration;
 mod service_gaps;
+mod session_forget;
 mod source_lookup;
 mod sqlite_wal;
 mod stale_mentions;

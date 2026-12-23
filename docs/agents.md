@@ -409,7 +409,8 @@ connect muse --hooks` ([Muse Code](muse-code.md#session-memory)).
   sessions those agents keep on your computer, for the folders you synced. Run
   it again to add new ones.
 - `graphicle sessions forget --client claude-code --session-id ID` forgets one
-  session and returns a receipt.
+  session, with the copies of its turns in sessions forked from it, and returns
+  a receipt.
 
 ## After an upgrade
 

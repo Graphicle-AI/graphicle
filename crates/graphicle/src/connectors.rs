@@ -462,7 +462,7 @@ impl Store {
             for (index,doc) in documents.iter().enumerate() {
                 let document=string(doc,"id",500)?;
                 if !seen.insert(document){return Err(Error::bad("Duplicate imported document ID"));}
-                let mut forgotten=crate::deletion::forgotten(db,s(&connector,"id"),document)?;
+                let mut forgotten=crate::deletion::forgotten_document(db,s(&connector,"id"),doc)?;
                 if !forgotten && !namesakes.is_empty() && one(db,"SELECT id FROM am_connector_docs WHERE connector_id=? AND id=?",params![s(&connector,"id"),document])?.is_none() {
                     for other in &namesakes {forgotten|=crate::deletion::forgotten(db,s(other,"id"),document)?;}
                 }
@@ -584,7 +584,7 @@ pub(crate) fn prepare(doc: &Value) -> Result<Prepared<'_>> {
 }
 pub(crate) fn stage(db: &Connection, connector: &Value, scan: &str, doc: &Value) -> Result<()> {
     // A forgotten document stays forgotten, even if its provider still has it.
-    if crate::deletion::forgotten(db, s(connector, "id"), string(doc, "id", 500)?)? {
+    if crate::deletion::forgotten_document(db, s(connector, "id"), doc)? {
         return Ok(());
     }
     let Prepared {

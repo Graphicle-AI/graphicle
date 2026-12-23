@@ -253,7 +253,13 @@ graphicle sessions forget --client claude-code --session-id SESSION_ID
 ```
 
 `sessions forget` signs a deletion receipt and blocks the session's later
-turns. Deleting the connector forgets every captured turn, but transcripts
+turns. It also forgets the copies of the session's turns that sessions forked
+from it hold, which the receipt covers; the forks keep their own turns, and a
+session it was itself forked from keeps everything. When nothing stored shows
+which of two sessions was first (turns of earlier releases, imported after both
+had ended), the other session's turns stay and the reply names it under
+`same_turns_kept`; `session.forget` with `include_unproven: true` forgets those
+too. Deleting the connector forgets every captured turn, but transcripts
 still on disk are captured again while the hooks stay installed; pausing the
 connector stops capture. MCP clients get `session_timeline`. With
 `mcp --allow-learning` they also get `propose_memory`, which saves a draft only

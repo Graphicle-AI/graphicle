@@ -1917,55 +1917,12 @@ impl Store {
         })
     }
 
-    /// `session.forget`: forget every captured turn of a session through
-    /// certified deletion (one receipt per batch) and block its later turns.
+    /// `session.forget`: forget every captured turn of a session, and its
+    /// copies in sessions forked from it, through certified deletion (one
+    /// receipt per batch), and block its later turns
+    /// ([`crate::session_forget`]).
     pub fn forget_session(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        let repository = crate::string(args, "repository_id", 100)?.to_string();
-        let client = Client::parse(crate::string(args, "client", 30)?)?;
-        let session = crate::string(args, "session_id", 100)?;
-        if !valid_session_id(session) {
-            return Err(Error::bad("Invalid session id"));
-        }
-        let (connector, _) = self.agent_connector(workspace, token, &repository)?;
-        let prefix = format!("{}:{session}:", client.as_str());
-        let mut forgotten = 0;
-        let mut receipts = Vec::new();
-        // Imports check the session block inside their write transaction,
-        // including batches prepared before this call. Drain existing turns
-        // in bounded receipts after installing that block.
-        for round in 0..3 {
-            let ids: Vec<String> = self.authorized(workspace, token, "admin", |db, p| {
-                repo(db, p, &repository)?;
-                if round == 0 {
-                    crate::deletion::block(db, &connector, &session_marker(client, session))?;
-                }
-                Ok(rows(
-                    db,
-                    "SELECT id FROM am_connector_docs WHERE connector_id=? AND substr(id,1,length(?2))=?2 ORDER BY id",
-                    params![connector, prefix],
-                )?
-                .iter()
-                .map(|r| s(r, "id").to_string())
-                .collect())
-            })?;
-            if ids.is_empty() {
-                break;
-            }
-            for batch in ids.chunks(crate::deletion::MAX_SCOPE_DOCUMENTS) {
-                let result = self.maintain(
-                    workspace,
-                    token,
-                    "source.forget",
-                    &json!({"repository_id":repository,"connector_id":connector,"document_ids":batch}),
-                )?;
-                receipts.push(result["receipt"].clone());
-            }
-            forgotten += ids.len();
-        }
-        Ok(
-            json!({"forgotten_turns":forgotten,"session_id":session,"client":client.as_str(),
-            "later_turns_blocked":true,"receipt":receipts.last().cloned().unwrap_or(Value::Null),"receipts":receipts}),
-        )
+        crate::session_forget::forget(self, workspace, token, args)
     }
 
     /// `session.timeline` (read): the captured turns of a session (the latest

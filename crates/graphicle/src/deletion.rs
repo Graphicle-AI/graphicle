@@ -274,6 +274,17 @@ pub(crate) fn forgotten(db: &Connection, connector: &str, document: &str) -> Res
     .is_some())
 }
 
+/// Whether an incoming connector document must not be stored: it was
+/// forgotten itself, or it is a turn a forgotten session wrote.
+pub(crate) fn forgotten_document(
+    db: &Connection,
+    connector: &str,
+    document: &Value,
+) -> Result<bool> {
+    Ok(forgotten(db, connector, s(document, "id"))?
+        || crate::session_forget::blocked(db, connector, document)?)
+}
+
 /// Block a connector document id before it exists (the later turns of a
 /// forgotten agent session) with the same one-way tombstone a forgotten
 /// document leaves, so no identifier is kept.
