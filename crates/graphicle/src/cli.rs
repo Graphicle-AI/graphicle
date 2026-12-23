@@ -884,10 +884,11 @@ enum SessionsAction {
     /// goes to the synced project containing its working directory, and
     /// transcripts from other folders are skipped.
     Import {
-        /// claude-code, codex or muse (Muse Code).
+        /// claude-code, codex, muse (Muse Code), cursor or opencode.
         #[arg(long)]
         client: String,
-        /// A transcript (.jsonl) or a folder of them.
+        /// A transcript (.jsonl) or a folder of them; for opencode, its
+        /// database (opencode.db).
         #[arg(long)]
         path: Option<PathBuf>,
         /// Only transcripts modified within this many hours.
@@ -2675,14 +2676,17 @@ fn import_transcript(
     store: &Store,
     session: &local::Session,
     client: crate::capture::Client,
-    file: &std::path::Path,
+    transcript: &crate::capture::Transcript,
     project: Option<&str>,
     targets: &mut std::collections::BTreeMap<String, Option<String>>,
 ) -> Result<Imported> {
-    let text = crate::capture::read_transcript(file)?;
-    let Ok(parsed) = crate::capture::parse(client, &text) else {
+    let Some(mut parsed) = transcript.read(client)? else {
         return Ok(Imported::Unparsed);
     };
+    if client == crate::capture::Client::Cursor && parsed.cwd.is_none() {
+        parsed.cwd = crate::capture::cursor::folder_of(store, session, &transcript.path)?
+            .map(|folder| folder.to_string_lossy().into_owned());
+    }
     let target = match (project, &parsed.cwd) {
         (Some(project), _) => Some(project.to_string()),
         (None, Some(cwd)) => {
@@ -2741,6 +2745,10 @@ fn upgrade_stored_turns(
             // The session's id is in the path: the file's name (at its end
             // for Codex), or its folder's for Muse Code.
             let path = file.to_string_lossy();
+            let file = crate::capture::Transcript {
+                path: file.clone(),
+                session: None,
+            };
             if waiting.iter().any(|id| path.contains(id.as_str())) {
                 failed |= import_transcript(
                     store,
@@ -2783,13 +2791,7 @@ fn import_sessions(
             .checked_sub(std::time::Duration::from_secs(hours.saturating_mul(3600)))
             .unwrap_or(std::time::UNIX_EPOCH)
     });
-    let files = if root.is_file() {
-        vec![root]
-    } else if root.is_dir() {
-        capture::transcripts(client, &root, since, limit)
-    } else {
-        return Err(Error::bad("Transcript path not found"));
-    };
+    let files = capture::sessions_in(client, &root, since, limit)?;
     let mut targets = std::collections::BTreeMap::new();
     let (mut sessions, mut turns, mut outside, mut unparsed, mut empty) = (0, 0, 0, 0, 0);
     // Turns earlier releases stored by number, given their lasting ids.
@@ -2829,7 +2831,7 @@ fn import_sessions(
             Ok(Imported::OutsideProjects) => outside += 1,
             Err(error) => {
                 if errors.len() < 10 {
-                    errors.push(json!({"path":file,"error":error.message}));
+                    errors.push(json!({"path":file.path,"error":error.message}));
                 }
             }
         }
@@ -2983,6 +2985,8 @@ fn hook(
             // Muse Code names its session log by the session's id.
             let transcript = if muse {
                 crate::muse_code::session_log(&payload)
+            } else if client == crate::capture::Client::Cursor {
+                crate::capture::cursor::hook_transcript(&payload)
             } else {
                 payload["transcript_path"].as_str().map(PathBuf::from)
             };

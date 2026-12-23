@@ -247,7 +247,7 @@ turn the transcript no longer holds, and every session whose transcript is
 gone are kept as they are.
 
 ```sh
-graphicle sessions import --client claude-code   # or codex, muse; --path, --since-hours, --project
+graphicle sessions import --client claude-code   # or codex, muse, cursor, opencode; --path, --since-hours, --project
 graphicle sessions timeline
 graphicle sessions forget --client claude-code --session-id SESSION_ID
 ```
@@ -305,7 +305,7 @@ Use **Sources → Add documents**, sync a folder, or configure a source in
 | Jira Cloud | JQL-selected issues, paginated comments, attributed text from Atlassian Document Format and original timestamps; explicitly authorized copies |
 | Confluence Cloud | Selected spaces and paginated pages with title, body, author and source dates; explicitly authorized copies |
 | JSONL | Atomic snapshot/delta imports with stable IDs, source timestamps and tombstones |
-| Coding-agent sessions | Completed Claude Code and Codex turns through capture hooks or `graphicle sessions import`; private spans dropped and credentials redacted before storage |
+| Coding-agent sessions | Completed Claude Code and Codex turns through capture hooks or `graphicle sessions import`, which also reads Cursor's transcripts and OpenCode's database; private spans dropped and credentials redacted before storage |
 
 Binary originals and extracted text have separate hashes. **Read source →
 Download original** retrieves the current, authorized original and rejects a

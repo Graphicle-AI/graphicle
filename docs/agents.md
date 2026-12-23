@@ -405,6 +405,9 @@ connect muse --hooks` ([Muse Code](muse-code.md#session-memory)).
 - Only what a person typed starts a turn, including messages sent while the
   agent works. A forked session's copy of its parent is stored once. A prompt
   that is private in full is left out together with its answer.
+- `graphicle sessions import --client cursor` (or `opencode`) stores the
+  sessions those agents keep on your computer, for the folders you synced. Run
+  it again to add new ones.
 - `graphicle sessions forget --client claude-code --session-id ID` forgets one
   session and returns a receipt.
 

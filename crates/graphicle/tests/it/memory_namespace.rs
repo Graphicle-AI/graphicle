@@ -952,6 +952,12 @@ fn every_sql_statement_on_namespaced_tables_is_scoped() {
         ),
         ("auto_observe.rs", "am_jobs", 2, OWNER_ONLY),
         (
+            "capture/opencode.rs",
+            "<dynamic>",
+            2,
+            "reads OpenCode's own database, opened read-only, never the store",
+        ),
+        (
             "capture/redaction.rs",
             "<dynamic>",
             1,

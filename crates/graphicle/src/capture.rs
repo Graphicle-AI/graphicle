@@ -1,5 +1,6 @@
-//! Agent-session capture: completed turns of Claude Code, Codex and Muse
-//! Code transcripts become documents of a per-project "agent sessions" JSONL
+//! Agent-session capture: completed turns of Claude Code, Codex, Muse Code,
+//! Cursor and OpenCode sessions become documents of a per-project "agent
+//! sessions" JSONL
 //! connector through the ordinary delta import — originals that can be
 //! searched, cited and forgotten like any other source, never summaries.
 //!
@@ -43,6 +44,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod backup;
+pub mod cursor;
+pub mod opencode;
 mod redaction;
 mod released;
 mod upgrade;
@@ -65,6 +68,8 @@ pub enum Client {
     ClaudeCode,
     Codex,
     Muse,
+    Cursor,
+    OpenCode,
 }
 
 impl Client {
@@ -73,7 +78,11 @@ impl Client {
             "claude-code" | "claude_code" | "claude" => Ok(Self::ClaudeCode),
             "codex" => Ok(Self::Codex),
             "muse" | "muse-code" => Ok(Self::Muse),
-            _ => Err(Error::bad("Choose the claude-code, codex or muse client")),
+            "cursor" => Ok(Self::Cursor),
+            "opencode" => Ok(Self::OpenCode),
+            _ => Err(Error::bad(
+                "Choose the claude-code, codex, muse, cursor or opencode client",
+            )),
         }
     }
     pub fn as_str(self) -> &'static str {
@@ -81,6 +90,8 @@ impl Client {
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
             Self::Muse => "muse",
+            Self::Cursor => "cursor",
+            Self::OpenCode => "opencode",
         }
     }
     fn label(self) -> &'static str {
@@ -88,6 +99,8 @@ impl Client {
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
             Self::Muse => "Muse Code",
+            Self::Cursor => "Cursor",
+            Self::OpenCode => "OpenCode",
         }
     }
 }
@@ -1498,6 +1511,79 @@ pub fn parse(client: Client, text: &str) -> Result<Session> {
         Client::ClaudeCode => parse_claude_code(text),
         Client::Codex => parse_codex(text),
         Client::Muse => parse_muse(text),
+        // Neither is a text that names its session: see `sessions_in`.
+        Client::Cursor | Client::OpenCode => Err(Error::bad(
+            "This client's sessions are read from their file",
+        )),
+    }
+}
+
+/// One session to import: a transcript file, or a session of OpenCode's
+/// database.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transcript {
+    pub path: std::path::PathBuf,
+    pub session: Option<String>,
+}
+
+impl Transcript {
+    /// Read and parse it. `Ok(None)` when it is no transcript of `client`.
+    pub fn read(&self, client: Client) -> Result<Option<Session>> {
+        if let Some(session) = &self.session {
+            return opencode::read(&self.path, session).map(Some);
+        }
+        let text = read_transcript(&self.path)?;
+        Ok(match client {
+            Client::Cursor => {
+                let name = self.path.file_stem().and_then(|name| name.to_str());
+                cursor::parse(&text, name.unwrap_or("")).ok()
+            }
+            client => parse(client, &text).ok(),
+        })
+    }
+}
+
+/// The sessions of `client` at `root` (a file, or a folder of them), newest
+/// first, at most `limit`.
+pub fn sessions_in(
+    client: Client,
+    root: &std::path::Path,
+    since: Option<std::time::SystemTime>,
+    limit: usize,
+) -> Result<Vec<Transcript>> {
+    let file = |path| Transcript {
+        path,
+        session: None,
+    };
+    if client == Client::OpenCode {
+        let database = match root.is_dir() {
+            true => root.join("opencode.db"),
+            false => root.to_path_buf(),
+        };
+        if !database.is_file() {
+            return Err(Error::bad("Transcript path not found"));
+        }
+        let since = since.map(|at| {
+            at.duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |at| at.as_millis() as i64)
+        });
+        return Ok(opencode::sessions(&database, since, limit)?
+            .into_iter()
+            .map(|session| Transcript {
+                path: database.clone(),
+                session: Some(session),
+            })
+            .collect());
+    }
+    if root.is_file() {
+        Ok(vec![file(root.to_path_buf())])
+    } else if root.is_dir() {
+        Ok(transcripts(client, root, since, limit)
+            .into_iter()
+            .map(file)
+            .collect())
+    } else {
+        Err(Error::bad("Transcript path not found"))
     }
 }
 
@@ -2104,14 +2190,21 @@ pub fn project_for_cwd(
 }
 
 /// Folders under a client's transcript root that hold no session of a
-/// person's: the sub-agent logs of Claude Code (`<session>/subagents/…`) and
-/// Muse Code (`<session>/subagent/…`).
+/// person's: the sub-agent logs of Claude Code and Cursor
+/// (`<session>/subagents/…`) and Muse Code (`<session>/subagent/…`).
 pub fn skipped_folders(client: Client) -> &'static [&'static str] {
     match client {
-        Client::ClaudeCode => &["subagents"],
+        Client::ClaudeCode | Client::Cursor => &["subagents"],
         Client::Muse => &["subagent"],
-        Client::Codex => &[],
+        Client::Codex | Client::OpenCode => &[],
     }
+}
+
+/// Whether a file under a client's transcript root is a transcript.
+fn is_transcript(client: Client, path: &std::path::Path) -> bool {
+    // Cursor keeps other files in its projects' folders.
+    let folder = client != Client::Cursor || path.iter().any(|part| part == "agent-transcripts");
+    folder && path.extension().is_some_and(|e| e == "jsonl")
 }
 
 /// Open a transcript file for reading its text.
@@ -2190,7 +2283,7 @@ pub fn transcripts(
                     stack.push(path);
                 }
             } else if meta.is_file()
-                && path.extension().is_some_and(|e| e == "jsonl")
+                && is_transcript(client, &path)
                 && meta.len() <= crate::limits::current().transcript_bytes as u64
             {
                 let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
@@ -2221,13 +2314,17 @@ pub fn default_root(client: Client) -> Option<std::path::PathBuf> {
             .filter(|d| !d.is_empty())
             .map(|d| std::path::PathBuf::from(d).join("sessions"))
             .or_else(|| home.map(|h| h.join(".codex/sessions"))),
-        // Muse Code keeps its data under the XDG data folder on every
-        // platform.
-        Client::Muse => std::env::var_os("XDG_DATA_HOME")
+        // Muse Code and OpenCode keep their data under the XDG data folder on
+        // every platform.
+        Client::Muse | Client::OpenCode => std::env::var_os("XDG_DATA_HOME")
             .map(std::path::PathBuf::from)
             .filter(|d| d.is_absolute())
             .or_else(|| home.map(|h| h.join(".local/share")))
-            .map(|d| d.join("muse/sessions")),
+            .map(|d| match client {
+                Client::Muse => d.join("muse/sessions"),
+                _ => d.join("opencode/opencode.db"),
+            }),
+        Client::Cursor => home.map(|h| h.join(".cursor/projects")),
     }
 }
 
