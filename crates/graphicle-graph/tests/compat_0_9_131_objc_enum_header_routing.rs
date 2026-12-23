@@ -171,6 +171,9 @@ fn unterminated_block_comment_in_header_sample() {
         &[comment.as_slice(), typedef.as_slice()].concat(),
     );
     assert_eq!(get_extractor(&header).as_deref(), Some("c"));
+    // In a folder of its own: while another test's extraction runs in this
+    // process, a path read once is served from that run's cache.
+    let (_dir, root) = tmp();
     let header = write(
         &root,
         "Api.h",
