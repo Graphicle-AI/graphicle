@@ -671,8 +671,8 @@ OpenAI-compatible endpoint for a rephrased question, keyword queries and a
 short hypothetical answer, and saves them as variants.
 
 Recall and `basic` search only the documents a filter keeps, before anything
-is ranked: `include` (source ID prefixes), `metadata` (exact top-level values)
-and `where`, a condition on a document's metadata. An expression is
+is ranked: `include` (source ID prefixes), `exclude` (up to 1,000 source IDs to
+leave out), `metadata` (exact top-level values) and `where`, a condition on a document's metadata. An expression is
 `{"AND": [...]}`, `{"OR": [...]}`, `{"NOT": {...}}` or a leaf such as
 `{"path": ["author", "team"], "op": "in", "value": ["travel", "food"]}`,
 whose `path` lists the keys from the document's metadata down. `op` is

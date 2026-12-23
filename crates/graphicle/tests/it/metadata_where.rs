@@ -151,3 +151,38 @@ fn a_condition_joins_the_other_filters_and_a_wrong_one_is_refused() {
         .unwrap_err();
     assert!(error.message.starts_with("where: "), "{}", error.message);
 }
+
+#[test]
+fn excluded_sources_are_neither_ranked_nor_composed() {
+    let f = Fixture::new();
+    let all = f.ask(json!({"metadata":{"user_id":"ben"}})).unwrap();
+    let ids: Vec<Value> = all["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].clone())
+        .collect();
+    let left_out = &ids[..2];
+    let packet = f
+        .ask(json!({"metadata":{"user_id":"ben"},"exclude":left_out,"compose":true}))
+        .unwrap();
+    assert_eq!(packet["filter"]["documents_searched"], 28);
+    let mut named = left_out.to_vec();
+    named.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    assert_eq!(packet["filter"]["exclude"], json!(named));
+    assert!(!found(&packet).is_empty());
+    for id in left_out {
+        for part in ["evidence", "sources", "composition"] {
+            assert!(!packet[part].to_string().contains(&id.to_string()), "{id}");
+        }
+    }
+    for wrong in [
+        json!([]),
+        json!("ben-1"),
+        json!([7]),
+        json!(vec!["x"; 1001]),
+    ] {
+        let error = f.ask(json!({"exclude":wrong})).unwrap_err();
+        assert!(error.message.contains("exclude"), "{}", error.message);
+    }
+}

@@ -514,11 +514,13 @@ pub fn snapshot(db: &Connection, repository: &Value, p: &Principal) -> Result<Sn
 }
 /// Validated query filters: `include` (1–32 source-id prefixes, each 1–300
 /// bytes, e.g. `connector:<id>:` or `file:docs/`), `metadata` (at most 16
-/// exact values of a document's metadata, e.g. an SDK's `{"agent_id":"a"}`)
-/// and `where` (a condition on that metadata, [`crate::metadata_filter`]).
-/// A document must pass every one that is given.
+/// exact values of a document's metadata, e.g. an SDK's `{"agent_id":"a"}`),
+/// `where` (a condition on that metadata, [`crate::metadata_filter`]) and
+/// `exclude` (1–1,000 source ids to leave out, each 1–600 bytes). A document
+/// must pass every one that is given.
 pub struct Filter {
     include: Option<Vec<String>>,
+    exclude: Option<BTreeSet<String>>,
     metadata: Option<serde_json::Map<String, Value>>,
     condition: Option<Condition>,
 }
@@ -542,6 +544,25 @@ impl Filter {
                     .collect::<Result<Vec<_>>>()?,
             ),
         };
+        let exclude = match args.get("exclude") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_array()
+                    .filter(|v| !v.is_empty() && v.len() <= 1000)
+                    .ok_or_else(|| Error::bad("exclude must list 1–1,000 source IDs"))?
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .filter(|id| !id.trim().is_empty() && id.len() <= 600)
+                            .map(str::to_string)
+                            .ok_or_else(|| {
+                                Error::bad("Each excluded source ID must be 1–600 bytes")
+                            })
+                    })
+                    .collect::<Result<BTreeSet<_>>>()?,
+            ),
+        };
         let metadata = match args.get("metadata") {
             None | Some(Value::Null) => None,
             Some(Value::Object(fields)) if !fields.is_empty() && fields.len() <= 16 => {
@@ -558,11 +579,13 @@ impl Filter {
             Some(value) => Some(Condition::parse("where", value)?),
         };
         Ok(
-            (include.is_some() || metadata.is_some() || condition.is_some()).then_some(Self {
-                include,
-                metadata,
-                condition,
-            }),
+            (include.is_some() || exclude.is_some() || metadata.is_some() || condition.is_some())
+                .then_some(Self {
+                    include,
+                    exclude,
+                    metadata,
+                    condition,
+                }),
         )
     }
     pub(crate) fn keeps(&self, document: &Value) -> bool {
@@ -570,6 +593,7 @@ impl Filter {
         self.include
             .as_ref()
             .is_none_or(|prefixes| prefixes.iter().any(|p| id.starts_with(p.as_str())))
+            && self.exclude.as_ref().is_none_or(|ids| !ids.contains(id))
             && self.metadata.as_ref().is_none_or(|fields| {
                 fields
                     .iter()
@@ -616,6 +640,9 @@ pub fn restrict(snapshot: &mut Snapshot, filter: &Filter) -> Value {
         "memories_excluded":memories - snapshot.memories.len()});
     if let Some(condition) = &filter.condition {
         report["where"] = condition.source().clone();
+    }
+    if let Some(ids) = &filter.exclude {
+        report["exclude"] = json!(ids);
     }
     snapshot.state = digest(&json!({"base":snapshot.state,"filter":report}));
     report
