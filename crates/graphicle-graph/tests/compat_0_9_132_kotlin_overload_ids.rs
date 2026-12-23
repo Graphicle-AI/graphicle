@@ -342,3 +342,21 @@ fn trailing_lambda_skips_an_overload_whose_last_parameter_is_not_a_function() {
     assert!(has(&c, caller, &process[1]), "{c:?}");
     assert!(!has(&c, caller, &process[0]), "{c:?}");
 }
+
+// An enum constant and a method whose names differ only by case share an
+// id. The method then takes the constant's node, but a second overload is
+// still an overload: it keeps a node of its own, as upstream's does.
+#[test]
+fn an_overload_after_an_enum_constant_of_the_same_id_keeps_its_node() {
+    let c = Corpus::new();
+    let result = c.run(&[(
+        "Op.kt",
+        "package demo\nenum class Op {\n    SUB, ADD;\n    fun add(a: Int) {}\n    fun add(a: Int, b: Int) { note() }\n    fun note() {}\n}\n",
+    )]);
+    let add = node(&result, ".add()");
+    assert_eq!(add["source_location"], "L5");
+    assert_eq!(add["metadata"]["arity"], 2);
+    let id = add["id"].as_str().unwrap();
+    assert_ne!(id, id_of(&result, "ADD"));
+    assert!(targets_from(&result, id, "calls").contains(".note()"));
+}

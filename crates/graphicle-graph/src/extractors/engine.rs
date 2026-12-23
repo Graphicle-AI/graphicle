@@ -1794,8 +1794,22 @@ impl<'a, 't> Engine<'a, 't> {
             node["_ts_static_method"] = json!(true);
         }
         if let Some((plain, signature, meta)) = overload {
+            // Upstream keeps the node emitted last when it carries this id: the
+            // method's own, or, just before it, the member that already took
+            // the id (a Kotlin enum constant `ADD` before `fun add()`), whose
+            // metadata then stands for the method's.
+            let meta = if fresh {
+                Some(meta)
+            } else {
+                self.nodes
+                    .last()
+                    .filter(|v| v["id"] == id.as_str())
+                    .map(|v| v["metadata"].clone())
+            };
             let group = self.csharp_overloads.entry(plain).or_default();
-            if fresh && !group.iter().any(|(sig, _, _)| *sig == signature) {
+            if let Some(meta) = meta
+                && !group.iter().any(|(sig, _, _)| *sig == signature)
+            {
                 group.push((signature, id.clone(), meta));
                 if self.is("kotlin") {
                     self.kotlin_params
