@@ -18,7 +18,9 @@ use crate::{
 use graphicle::graph::Graph;
 use graphicle_memory::graph::{
     identity::docstring,
-    retrieval::{ExpandOptions, expand, expand_seeds, lexical_candidates, resident_index},
+    retrieval::{
+        ContextFilter, ExpandOptions, expand, expand_seeds, lexical_candidates, resident_index,
+    },
     span,
 };
 use serde_json::{Map, Value, json};
@@ -303,7 +305,7 @@ pub fn edge_files(attributes: &impl graphicle::record::Properties) -> Vec<String
 
 /// Under the lag fallback, the relation and derivation of
 /// an edge between `a` and `b`, in either direction, that the traversal view
-/// keeps (`filters`, matched against the edge's `context` as `expand` does)
+/// keeps (`filters`, matched as `expand` does, [`ContextFilter`])
 /// and that was read from a file whose bytes the episode recorded: that
 /// file still states the relationship. `None` when every connecting edge
 /// was read from a changed or removed file, or names no file: the
@@ -321,8 +323,10 @@ fn current_edge(
         .into_iter()
         .chain(graph.edges_between(&b, &a))
         .filter(|edge| {
-            filters.is_empty()
-                || filters.contains(&attr(&edge.attributes, "context").unwrap_or_default())
+            ContextFilter(filters).keeps(
+                attr(&edge.attributes, "context").as_deref(),
+                attr(&edge.attributes, "relation").as_deref(),
+            )
         })
         .find(|edge| {
             edge_files(&edge.attributes)
@@ -1024,9 +1028,8 @@ impl Episode for Saved {
             }
         }
         let (filters, _) = graphicle::serve_search::resolve_contexts(question, &[]);
-        let kept = |context: &Option<Value>| {
-            filters.is_empty() || filters.contains(&context.as_ref().map(text).unwrap_or_default())
-        };
+        let rule = ContextFilter(&filters);
+        let named = |value: &Option<Value>| value.as_ref().map(text);
         let seedset: BTreeSet<usize> = indices.iter().copied().collect();
         let mut visited = seedset.clone();
         let mut edges = Vec::new();
@@ -1052,19 +1055,21 @@ impl Episode for Saved {
                 }
                 let list = self.ok(file.edges(&ids)).unwrap_or_default();
                 // A plain graph's view keeps one merged entry per pair, kept
-                // when its last context passes; a multigraph's keeps every arc.
+                // when its last context and relation pass; a multigraph's
+                // keeps every arc.
                 let surviving = if file.multigraph {
                     list.into_iter()
-                        .filter(|edge| kept(&edge.context))
+                        .filter(|edge| {
+                            rule.keeps(
+                                named(&edge.context).as_deref(),
+                                named(&edge.relation).as_deref(),
+                            )
+                        })
                         .collect()
                 } else {
-                    let mut context = None;
-                    for edge in &list {
-                        if let Some(value) = &edge.context {
-                            context = Some(text(value));
-                        }
-                    }
-                    if filters.is_empty() || filters.contains(&context.unwrap_or_default()) {
+                    let context = list.iter().rev().find_map(|edge| named(&edge.context));
+                    let relation = list.iter().rev().find_map(|edge| named(&edge.relation));
+                    if rule.keeps(context.as_deref(), relation.as_deref()) {
                         list
                     } else {
                         Vec::new()
@@ -1105,8 +1110,10 @@ impl Episode for Saved {
         self.both_ways(a, b)?
             .into_iter()
             .filter(|edge| {
-                filters.is_empty()
-                    || filters.contains(&value_text(edge.context.as_ref()).unwrap_or_default())
+                ContextFilter(filters).keeps(
+                    value_text(edge.context.as_ref()).as_deref(),
+                    value_text(edge.relation.as_ref()).as_deref(),
+                )
             })
             .find(|edge| edge.files.iter().any(|file| unchanged.contains(file)))
             .map(|edge| {
