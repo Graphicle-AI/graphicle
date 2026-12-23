@@ -169,6 +169,8 @@
                     derivation TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(repository_id,edge_row_id));
                 CREATE INDEX IF NOT EXISTS gf_edge_sources_relpath ON gf_edge_sources(repository_id,relpath);
+                -- Deleting an edge looks its origin up by row id alone.
+                CREATE INDEX IF NOT EXISTS gf_edge_sources_edge_row ON gf_edge_sources(edge_row_id);
                 -- Contradiction markers (graphicle-memory temporal rule) for relations with
                 -- declared cardinality one: `subject` moved from `old_target` to
                 -- `new_target` in `episode`; the old edge row was closed by the same

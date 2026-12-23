@@ -648,6 +648,18 @@ mod tests {
     }
 
     #[test]
+    fn deleting_an_edge_finds_its_origin_through_an_index() {
+        let plan: String = db()
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM gf_edge_sources WHERE edge_row_id=1",
+                [],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("gf_edge_sources_edge_row"), "{plan}");
+    }
+
+    #[test]
     fn transitive_invalidation_marks_every_dependent_once() {
         let db = db();
         record_dependency(&db, "w", (CHUNK, "c1"), (FILE, "f")).unwrap();
