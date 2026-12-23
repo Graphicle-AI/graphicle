@@ -51,8 +51,9 @@ For async applications, `AsyncClient` makes the same public instance methods
 awaitable using worker threads. Construct it synchronously; for example,
 `AsyncClient.from_session(...)` is a synchronous local session-file factory.
 `LocalServer` manages a private native service for local use and tests; `Memory`
-offers the Memory facade (add, search, get, update, delete, history and reset
-over stored sessions), with its behaviour documented in its module. `Tools`
+offers the Memory facade (add, append, search, get, update, delete, history and
+reset over stored sessions, with filters and expiry), with its behaviour
+documented in its module. `Tools`
 adapts the service's MCP tools to model tool schemas.
 
 Requests do not follow credential-bearing redirects or automatically retry

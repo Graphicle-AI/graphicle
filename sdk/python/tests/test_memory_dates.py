@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 
 from graphicle_sdk import Client, Memory, Project, render_messages
-from graphicle_sdk.memory import SCHEMA, _session_time
+from graphicle_sdk.memory import SCHEMA, _digest, _session_time
 
 MEMORY_ID = "proj-1." + "a" * 32
 SOURCE_ID = f"connector:conn-1:{MEMORY_ID}"
@@ -136,6 +136,13 @@ class MemoryDatesTests(unittest.TestCase):
         self.assertEqual(_session_time("2024-05-01"), ("2024-05-01", None))
         self.assertEqual(_session_time(date(2024, 5, 1)), ("2024-05-01", None))
         self.assertEqual(_session_time(datetime(2024, 5, 1, 10)), ("2024-05-01T10:00:00", None))
+
+    def test_the_same_session_has_the_same_id_as_in_the_typescript_sdk(self):
+        # sdk/typescript/test/memory.test.js expects this digest for the same call.
+        messages = [{"role": "user", "name": "Zo\u00eb", "content": "Line \"one\"\n\ttab \\ and \x7f \u2028 \U0001f600"},
+                    {"role": "assistant", "content": "ok"}]
+        text = render_messages(messages, timestamp=1714557600.25)
+        self.assertEqual(_digest(Memory._scope(run_id=7, user_id=" ana "), text), "70b5217230ff9c3bb384a7edbc9c0583")
 
 
 if __name__ == "__main__":

@@ -689,6 +689,26 @@ def test_memory_facade_argument_shapes_and_unsupported_features(memory):
     assert rendered == "Conversation date: 2023/05/20 (Sat) 02:21\n\nsystem: Be brief.\n\nuser (Ana): Hi\n\n"
 
 
+def node_major():
+    """The major version of the Node that runs here, or 0 (some machines have a ``node`` that does not run)."""
+    try:
+        shown = subprocess.run(["node", "--version"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    major = shown.strip().lstrip("v").split(".")[0]
+    return int(major) if major.isdigit() else 0
+
+
+@pytest.mark.skipif(node_major() < 18, reason="needs Node 18 or newer")
+def test_the_typescript_memory_class_passes_its_tests_on_the_service(local):
+    environment = {**os.environ, "GRAPHICLE_TEST_URL": local.client.url,
+                   "GRAPHICLE_TEST_WORKSPACE": local.client.workspace,
+                   "GRAPHICLE_TEST_KEY": local.client._capability}
+    done = subprocess.run(["node", "--test", "test/memory.test.js"], cwd=ROOT.parents[1] / "sdk" / "typescript",
+                          env=environment, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stdout[-6000:] + done.stderr[-2000:]
+
+
 # Function calling and async use -------------------------------------------------------------
 
 def shipped_project(client, key):
