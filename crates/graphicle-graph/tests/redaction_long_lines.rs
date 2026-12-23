@@ -59,3 +59,18 @@ fn userinfo_reads_as_the_reference_pattern_does() {
         assert_eq!(redact_secrets(text), want, "{text}");
     }
 }
+
+#[test]
+fn a_very_long_line_without_credentials_is_kept() {
+    for unit in ["a", "word ", "\"k\":1,"] {
+        let doc = unit.repeat(400_000 / unit.len());
+        assert!(redact_secrets(&doc) == doc, "{unit}");
+    }
+    let key = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let doc = format!(
+        "{} {key} {}",
+        "word ".repeat(40_000),
+        "word ".repeat(40_000)
+    );
+    assert!(redact_secrets(&doc) == doc.replace(key, "[redacted]"));
+}

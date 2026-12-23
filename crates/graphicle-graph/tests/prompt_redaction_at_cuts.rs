@@ -131,3 +131,104 @@ fn an_empty_file_or_slice_is_not_called_redacted() {
         assert!(!out.contains("[redacted]"), "{out}");
     }
 }
+
+/// Every place a two-part cut can fall in a line with a credential: neither
+/// part shows any of it, also where the cut takes away only the `Bearer `,
+/// the `://` or the `@host` that gives it its shape.
+#[test]
+fn no_cut_of_a_line_shows_a_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for (name, text, secret) in [
+        (
+            "url.md",
+            "see https://admin:hunter2@example.com/x now\n",
+            "hunter2",
+        ),
+        (
+            "empty-user.md",
+            "see redis://:hunter2@é.example/0 now\n",
+            "hunter2",
+        ),
+        (
+            "bearer.md",
+            "Authorization: Bearer secrettoken1234567890 now\n",
+            "secrettoken1234567890",
+        ),
+    ] {
+        let path = root.join(name);
+        std::fs::write(&path, text).unwrap();
+        let length = text.chars().count() as i64;
+        for cut in 1..length {
+            for (start, end) in [(0, cut), (cut, length)] {
+                let out = prompt(
+                    &root,
+                    &[Unit::Slice(FileSlice::new(path.clone(), start, end, 0, 2))],
+                );
+                // Any four characters in a row of the credential count. The
+                // first line holds the path and a hash of the text.
+                let (_, body) = out.split_once('\n').unwrap();
+                let shown = secret
+                    .as_bytes()
+                    .windows(4)
+                    .any(|w| body.contains(std::str::from_utf8(w).unwrap()));
+                assert!(!shown, "{name} {start}..{end}: {out}");
+            }
+        }
+        let out = prompt(&root, &[Unit::Path(path)]);
+        assert!(out.contains("now") && !out.contains(secret), "{out}");
+    }
+}
+
+#[test]
+fn a_long_token_cut_in_its_middle_is_masked() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("token.md");
+    std::fs::write(&path, format!("Bearer {}\n", "Ab3".repeat(3_000))).unwrap();
+    let out = prompt(
+        &root,
+        &[Unit::Slice(FileSlice::new(path, 5_000, 6_000, 1, 3))],
+    );
+    assert!(!out.contains("Ab3Ab3"), "{out}");
+}
+
+#[test]
+fn a_cut_off_key_after_a_header_named_in_prose_is_masked() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let body = key_body();
+    let text = format!(
+        "Keys start with -----BEGIN RSA PRIVATE KEY----- here.\nSome prose.\n-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n",
+        body.join("\n")
+    );
+    let path = root.join("cut.md");
+    std::fs::write(&path, &text).unwrap();
+    let start = text.find(&body[2]).unwrap() as i64;
+    let out = prompt(
+        &root,
+        &[Unit::Slice(FileSlice::new(path, start, start + 400, 1, 3))],
+    );
+    assert!(!out.contains("Kq7mZx9wPb"), "{out}");
+}
+
+#[test]
+fn prose_between_a_named_key_header_and_a_certificate_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let text = "A header reads -----BEGIN PRIVATE KEY----- in full.\nNormal document text.\n-----END CERTIFICATE-----\nThe end.\n";
+    let path = root.join("certificate.md");
+    std::fs::write(&path, text).unwrap();
+    let start = text.find("Normal").unwrap() as i64;
+    let out = prompt(
+        &root,
+        &[Unit::Slice(FileSlice::new(
+            path,
+            start,
+            text.len() as i64,
+            1,
+            2,
+        ))],
+    );
+    assert!(out.contains("Normal document text."), "{out}");
+}

@@ -632,8 +632,14 @@ static SECRET_SHAPE: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
         .expect("verified credential pattern")
 });
 /// [`SECRET_SHAPE`] without URL userinfo, which [`Userinfo`] finds instead.
+/// Without that alternative the search takes a few steps per character, so a
+/// line of several megabytes stays under this limit; the default gives up on
+/// one of about 120 KB.
 static TOKEN_SHAPE: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
-    fancy_regex::Regex::new(&token_pattern()).expect("verified credential pattern")
+    fancy_regex::RegexBuilder::new(&token_pattern())
+        .backtrack_limit(100_000_000)
+        .build()
+        .expect("verified credential pattern")
 });
 fn token_pattern() -> String {
     let w = crate::regex_compat::word_class();
@@ -703,32 +709,65 @@ pub fn redact_secrets(text: &str) -> String {
 /// counts over its key lines only, so a header named in prose hides nothing
 /// after it.
 pub(crate) fn cut_secrets(text: &str, start: usize, end: usize) -> (usize, usize) {
-    // The widest look around a cut inside one line; no token is longer.
-    const REACH: usize = 4096;
+    // The widest look around a cut inside one line; a signed token with many
+    // claims is a few kilobytes long.
+    const REACH: usize = 16_384;
     let (mut head, mut tail) = (start, end);
-    let mut cross = |from: usize, to: usize| {
+    let mut keys: Vec<(usize, usize)> = vec![];
+    for block in PRIVATE_KEY_BLOCK.find_iter(text) {
+        let body = block.as_str();
+        let closed = body
+            .rfind("-----END ")
+            .is_some_and(|i| body[i..].contains("PRIVATE KEY") && body.ends_with("-----"));
+        if closed {
+            keys.push((block.start(), block.end()));
+            continue;
+        }
+        // A block that never ends runs to the end of the text: every header
+        // in it has key lines of its own.
+        for (i, _) in body.match_indices("-----BEGIN ") {
+            let rest = &body[i..];
+            if rest
+                .lines()
+                .next()
+                .is_some_and(|l| l.contains("PRIVATE KEY"))
+            {
+                keys.push((block.start() + i, block.start() + i + key_lines(rest)));
+            }
+        }
+    }
+    for (from, to) in keys {
         if from < start && start < to {
             head = head.max(to.min(end));
         }
         if from < end && end < to {
             tail = tail.min(from.max(start));
         }
-    };
-    for block in PRIVATE_KEY_BLOCK.find_iter(text) {
-        let to = if block.as_str().contains("-----END ") {
-            block.end()
-        } else {
-            block.start() + key_lines(block.as_str())
-        };
-        cross(block.start(), to);
     }
-    for at in [start, end] {
+    for (at, first) in [(start, true), (end, false)] {
         let from = text[..at].rfind('\n').map_or(0, |i| i + 1);
         let from = from.max(text.floor_char_boundary(at.saturating_sub(REACH)));
         let to = text[at..].find('\n').map_or(text.len(), |i| at + i);
         let to = to.min(text.ceil_char_boundary((at + REACH).min(text.len())));
         for found in line_secrets(&text[from..to]).unwrap_or_default() {
-            cross(from + found.start, from + found.end);
+            let (from, to) = (from + found.start, from + found.end);
+            // What the pattern only looks at, `Bearer ` or `://` before the
+            // credential and `@h` after URL userinfo, gives it its shape: a
+            // cut there leaves the credential whole and unrecognisable.
+            let before = ["Bearer ", "://"]
+                .into_iter()
+                .find(|p| text[..from].ends_with(p))
+                .map_or(0, str::len);
+            let after = text[to..]
+                .strip_prefix('@')
+                .filter(|_| before == 3)
+                .map_or(0, |host| 1 + host.chars().next().map_or(0, char::len_utf8));
+            if first && from - before < start && start < to {
+                head = head.max(to.min(end));
+            }
+            if !first && from < end && end < to + after {
+                tail = tail.min(from.max(start));
+            }
         }
     }
     (head, tail)
