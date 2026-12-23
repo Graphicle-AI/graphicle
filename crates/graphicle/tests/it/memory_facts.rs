@@ -414,3 +414,167 @@ fn a_todo_closes_by_its_id_and_a_reworded_name_says_that_it_closed_nothing() {
         assert!(s(&again, "text").chars().count() < 500, "{again}");
     }
 }
+
+/// A model that gives `replies` in order and keeps what it was asked.
+struct Mock {
+    config: model::Config,
+    asked: Arc<Mutex<Vec<Value>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+type Script = (Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<Value>>>);
+async fn reply(State((replies, asked)): State<Script>, Json(request): Json<Value>) -> Json<Value> {
+    asked
+        .lock()
+        .unwrap()
+        .push(serde_json::from_str(s(&request, "input")).unwrap());
+    let value = replies.lock().unwrap().remove(0);
+    Json(
+        json!({"status":"completed","model":"fixture","usage":{"input_tokens":50,"output_tokens":20},
+        "output":[{"type":"message","content":[{"type":"output_text","text":value.to_string()}]}]}),
+    )
+}
+async fn mock(replies: Vec<Value>) -> Mock {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v1/responses", post(reply))
+        .with_state((Arc::new(Mutex::new(replies)), asked.clone()));
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let config = serde_json::from_value(json!({"default_model":"fixture","models":{"fixture":{
+        "protocol":"responses","base_url":format!("http://{address}/v1"),"model":"fixture",
+        "input_limit":16000,"output_limit":2048}}}))
+    .unwrap();
+    Mock {
+        config,
+        asked,
+        task,
+    }
+}
+impl Fixture {
+    async fn run(&self, mock: &Mock, args: Value) -> Value {
+        let job = self
+            .store
+            .enqueue(&self.workspace, &self.key, &self.args(args), &mock.config)
+            .unwrap();
+        Worker::new(self.store.clone(), mock.config.clone())
+            .unwrap()
+            .once()
+            .await
+            .unwrap();
+        self.store
+            .job_status(
+                &self.workspace,
+                &self.key,
+                &self.args(json!({"job_id":job["id"]})),
+            )
+            .unwrap()
+    }
+    fn observed(&self, mock_args: Value) -> Value {
+        self.store
+            .authorized_read(&self.workspace, &self.key, "read", |db, p| {
+                let repo = graphicle_runtime::store::repo(db, p, &self.repo)?;
+                let documents = graphicle_runtime::memory::documents(db, &repo, p)?;
+                graphicle_runtime::observer::status(db, &self.repo, &documents, &mock_args)
+            })
+            .unwrap()
+    }
+}
+
+const SESSION: &str = "Conversation date: 2026-05-20\n\nuser: I adopted a cat called Luna.\nassistant: Congratulations.\n";
+
+fn noted() -> Value {
+    json!({"notes":[{"text":"User adopted a cat called Luna.","quotes":["I adopted a cat called Luna."]}]})
+}
+
+#[tokio::test]
+async fn an_empty_observer_reply_is_asked_again_and_not_recorded_as_observed() {
+    let f = Fixture::new(&[("session-1.txt", SESSION)]);
+    let include = json!({"include":["file:session-"]});
+    let args = json!({"kind":"observer_notes","include":["file:session-"],"max_calls":1});
+    // One call a round. The first reply is empty, the second quotes nothing
+    // that was said, the third is usable.
+    let unusable = json!({"notes":[{"text":"Something else.","quotes":["never said"]}]});
+    let m = mock(vec![json!({"notes":[]}), unusable, noted()]).await;
+    for replies in [1, 2] {
+        let round = f.run(&m, args.clone()).await;
+        assert_eq!(round["state"], "complete", "{round}");
+        assert_eq!(round["result"]["complete"], false, "{round}");
+        assert_eq!(round["result"]["next"], "resume_observer_notes");
+        assert_eq!(m.asked.lock().unwrap().len(), replies);
+        let status = f.observed(include.clone());
+        assert_eq!(status["current"], 0, "{status}");
+        assert_eq!(status["missing"], 1, "{status}");
+    }
+    let last = f.run(&m, args.clone()).await;
+    assert_eq!(last["result"]["complete"], true, "{last}");
+    assert_eq!(last["result"]["units"]["processed_now"], 1, "{last}");
+    assert_eq!(f.observed(include)["notes"], 1);
+    let asked = m.asked.lock().unwrap();
+    assert!(asked[0].get("correction").is_none(), "{}", asked[0]);
+    // Each later ask differs, so none is answered from the model cache.
+    assert_eq!(asked[1]["correction"]["replies_without_a_usable_note"], 1);
+    assert_eq!(asked[2]["correction"]["replies_without_a_usable_note"], 2);
+}
+
+#[tokio::test]
+async fn a_session_with_only_empty_replies_is_given_up_after_three() {
+    let f = Fixture::new(&[("session-1.txt", SESSION)]);
+    let empty = json!({"notes":[]});
+    let m = mock(vec![empty.clone(), empty.clone(), empty.clone(), noted()]).await;
+    let args = json!({"kind":"observer_notes","include":["file:session-"],"max_calls":4});
+    let round = f.run(&m, args.clone()).await;
+    assert_eq!(round["result"]["complete"], true, "{round}");
+    assert_eq!(round["result"]["units"]["without_notes"], 1, "{round}");
+    assert_eq!(round["result"]["units"]["processed_now"], 0, "{round}");
+    assert_eq!(m.asked.lock().unwrap().len(), 3);
+    let again = f.run(&m, args).await;
+    assert_eq!(again["result"]["units"]["reused"], 1, "{again}");
+    assert_eq!(m.asked.lock().unwrap().len(), 3, "no fourth ask");
+}
+
+#[tokio::test]
+async fn an_empty_reply_under_a_new_recipe_keeps_the_notes_that_were_there() {
+    let f = Fixture::new(&[("session-1.txt", SESSION)]);
+    let empty = json!({"notes":[]});
+    let m = mock(vec![noted(), empty.clone(), empty.clone(), empty]).await;
+    let mut args = json!({"kind":"observer_notes","include":["file:session-"],"max_calls":4});
+    f.run(&m, args.clone()).await;
+    args["max_notes"] = json!(3);
+    let round = f.run(&m, args).await;
+    assert_eq!(round["result"]["units"]["without_notes"], 1, "{round}");
+    let status = f.observed(json!({"include":["file:session-"]}));
+    assert_eq!(
+        (&status["current"], &status["notes"]),
+        (&json!(1), &json!(1))
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_leaves_no_room_to_ask_again_is_given_up() {
+    let long = format!("{SESSION}user: {}\n", "word ".repeat(2_000));
+    let f = Fixture::new(&[("session-1.txt", &long)]);
+    let mut m = mock(vec![json!({"notes":[]}), noted()]).await;
+    let input = json!({"source_id":"file:session-1.txt","title":"session-1.txt","recorded_at":null,
+        "session_date":"2026-05-20","session":long});
+    let tokens = model::request_tokens(
+        graphicle_runtime::observer::INSTRUCTIONS,
+        &input,
+        &graphicle_runtime::observer::schema(40),
+    );
+    m.config.models.get_mut("fixture").unwrap().input_limit = tokens + 10;
+    let args = json!({"kind":"observer_notes","include":["file:session-"],"max_calls":4});
+    let round = f.run(&m, args.clone()).await;
+    assert_eq!(round["result"]["complete"], true, "{round}");
+    assert_eq!(round["result"]["units"]["without_notes"], 1, "{round}");
+    let again = f.run(&m, args).await;
+    assert_eq!(again["result"]["units"]["reused"], 1, "{again}");
+    assert_eq!(m.asked.lock().unwrap().len(), 1);
+}

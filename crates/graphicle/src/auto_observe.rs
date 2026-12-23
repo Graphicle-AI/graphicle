@@ -205,7 +205,7 @@ fn decide(db: &Connection, connector: &Value, config: &model::Config) -> Result<
         .filter(|d| {
             observed
                 .get(s(d, "id"))
-                .is_none_or(|key| *key != recipe.key(d))
+                .is_none_or(|stored| !observer::settled(stored, &recipe.key(d)))
         })
         .map(|d| graphicle_memory::text::count(s(d, "content")))
         .sum();

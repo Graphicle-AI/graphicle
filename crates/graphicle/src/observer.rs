@@ -41,6 +41,9 @@ pub const NOTE: &str = "observer_note";
 pub const AUTHORITY: &str = "unreviewed_model_observation";
 /// Shortest accepted supporting quote, in bytes.
 const MIN_QUOTE: usize = 3;
+/// Replies without a usable note after which a unit counts as observed with
+/// nothing to note.
+const EMPTY_REPLIES: usize = 3;
 const DEFAULT_NOTES: usize = 40;
 const MAX_NOTES: usize = 60;
 
@@ -251,6 +254,96 @@ impl Recipe {
     }
 }
 
+/// The step key of a unit whose replies held no usable note so far.
+fn empty_step(key: &str, replies: usize) -> String {
+    format!("{key}:empty:{replies}")
+}
+
+/// How many replies without a usable note the stored step says the unit had
+/// under this recipe (`key`).
+fn empty_replies(stored: &str, key: &str) -> usize {
+    stored
+        .strip_prefix(key)
+        .and_then(|rest| rest.strip_prefix(":empty:"))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Whether the stored step needs no further call under this recipe: its
+/// notes were kept, or [`EMPTY_REPLIES`] replies held none.
+pub(crate) fn settled(stored: &str, key: &str) -> bool {
+    stored == key || empty_replies(stored, key) >= EMPTY_REPLIES
+}
+
+/// Whether a stored step says that its unit is still to be asked again.
+fn awaiting(stored: &str) -> bool {
+    stored
+        .rsplit_once(":empty:")
+        .and_then(|(_, n)| n.parse::<usize>().ok())
+        .is_some_and(|n| n < EMPTY_REPLIES)
+}
+
+/// What the next ask adds after `replies` replies without a usable note. The
+/// same input would be answered from the model cache with the same reply.
+fn empty_correction(replies: usize) -> Value {
+    json!({"replies_without_a_usable_note":replies,
+        "instruction":"Your previous reply held no note with an exact quote from this session. Every session needs at least one note. If nothing in it is worth remembering, write a single note naming the topic, with one short quote copied character for character."})
+}
+
+/// Record that a unit's reply held no usable note: only the count, so the
+/// unit stays unobserved. Notes an earlier recipe wrote for the same version
+/// of the source stay.
+fn record_empty(
+    db: &Connection,
+    p: &crate::store::Principal,
+    job: &Job,
+    doc: &Value,
+    key: &str,
+    replies: usize,
+    profile: &model::Profile,
+) -> Result<()> {
+    let kept = db.execute(
+        "UPDATE am_observer_notes SET step_key=?,created_at=? WHERE repository_id=? AND source_id=? AND source_sha256=? AND source_version=?",
+        params![empty_step(key, replies), now(), job.repository, s(doc, "id"), s(doc, "sha256"), s(doc, "version")],
+    )?;
+    if kept == 0 {
+        write_notes(db, p, job, doc, &empty_step(key, replies), profile, &[], 0)?;
+    }
+    Ok(())
+}
+
+/// Store a unit's notes, in place of what was stored for its source.
+#[allow(clippy::too_many_arguments)]
+fn write_notes(
+    db: &Connection,
+    p: &crate::store::Principal,
+    job: &Job,
+    doc: &Value,
+    step: &str,
+    profile: &model::Profile,
+    notes: &[Value],
+    lost: usize,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO am_observer_notes(repository_id,source_id,source_sha256,source_version,step_key,model_key,principal_hash,job_id,source_order,session_date,notes,dropped,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(repository_id,source_id) DO UPDATE SET source_sha256=excluded.source_sha256,source_version=excluded.source_version,step_key=excluded.step_key,model_key=excluded.model_key,principal_hash=excluded.principal_hash,job_id=excluded.job_id,source_order=excluded.source_order,session_date=excluded.session_date,notes=excluded.notes,dropped=excluded.dropped,created_at=excluded.created_at",
+        params![job.repository, s(doc, "id"), s(doc, "sha256"), s(doc, "version"), step,
+            model::key(profile), job.principal_hash, job.id,
+            episode_order(doc).unwrap_or_default(), session_date(doc),
+            json!(notes).to_string(), lost as i64, now()],
+    )?;
+    let artifact = artifact_id(&job.repository, s(doc, "id"));
+    invalidation::forget_dependent(db, &p.workspace, (NOTE, artifact.as_str()))?;
+    invalidation::record_document_dependencies(
+        db,
+        &p.workspace,
+        &job.repository,
+        (NOTE, artifact.as_str()),
+        [s(doc, "id")],
+    )?;
+    invalidation::clear_stale(db, &p.workspace, NOTE, &artifact)?;
+    Ok(())
+}
+
 pub async fn execute(worker: &Worker, original: &Job) -> Result<Value> {
     let job = original.clone();
     validate_args(&job.payload)?;
@@ -268,67 +361,77 @@ pub async fn execute(worker: &Worker, original: &Job) -> Result<Value> {
     })?;
     let selected = units(&documents, &prefixes);
     let (mut processed, mut reused, mut too_long) = (0usize, 0usize, 0usize);
+    // Units given up after EMPTY_REPLIES replies without a usable note.
+    let mut without_notes = 0usize;
     let (mut kept, mut dropped) = (0usize, 0usize);
     let mut budget_exhausted = false;
-    for doc in &selected {
+    'units: for doc in &selected {
         let key = recipe.key(doc);
-        let current = jobs::guarded_read(&worker.store, &job, |db, _, _| {
-            Ok(one(
+        let stored = jobs::guarded_read(&worker.store, &job, |db, _, _| {
+            one(
                 db,
-                "SELECT 1 AS present FROM am_observer_notes WHERE repository_id=? AND source_id=? AND step_key=? AND source_sha256=?",
-                params![job.repository, s(doc, "id"), key, s(doc, "sha256")],
-            )?
-            .is_some())
+                "SELECT step_key FROM am_observer_notes WHERE repository_id=? AND source_id=? AND source_sha256=?",
+                params![job.repository, s(doc, "id"), s(doc, "sha256")],
+            )
         })?;
-        if current {
+        let stored = stored.as_ref().map_or("", |row| s(row, "step_key"));
+        if settled(stored, &key) {
             reused += 1;
             continue;
         }
-        let input = json!({"source_id":doc["id"],"title":crate::prompt_context::title(&doc["title"]),"recorded_at":doc["recorded_at"],
+        let mut empty = empty_replies(stored, &key);
+        let mut input = json!({"source_id":doc["id"],"title":crate::prompt_context::title(&doc["title"]),"recorded_at":doc["recorded_at"],
             "session_date":session_date(doc),"session":doc["content"]});
-        let tokens = model::request_tokens(instructions, &input, schema);
-        if tokens > profile.input_limit {
-            too_long += 1;
-            continue;
-        }
-        // Stop cleanly on any budget (calls, input or output tokens); the next
-        // round resumes from the first unobserved unit.
-        if !worker.fits(&job, tokens)? {
-            budget_exhausted = true;
+        loop {
+            if empty > 0 {
+                input["correction"] = empty_correction(empty);
+            }
+            let tokens = model::request_tokens(instructions, &input, schema);
+            if tokens > profile.input_limit {
+                if empty == 0 {
+                    too_long += 1;
+                } else {
+                    // Asking again does not fit, now or in a later round.
+                    jobs::guarded(&worker.store, &job, |db, p, _| {
+                        record_empty(db, p, &job, doc, &key, EMPTY_REPLIES, profile)
+                    })?;
+                    without_notes += 1;
+                }
+                break;
+            }
+            // Stop cleanly on any budget (calls, input or output tokens); the
+            // next round resumes from the first unobserved unit.
+            if !worker.fits(&job, tokens)? {
+                budget_exhausted = true;
+                break 'units;
+            }
+            let result = worker.infer(&job, instructions, &input, schema).await?;
+            let (notes, lost) = locate(&result, s(doc, "content"));
+            dropped += lost;
+            if notes.is_empty() {
+                empty += 1;
+                jobs::guarded(&worker.store, &job, |db, p, _| {
+                    record_empty(db, p, &job, doc, &key, empty, profile)
+                })?;
+                if empty < EMPTY_REPLIES {
+                    continue;
+                }
+                without_notes += 1;
+                break;
+            }
+            kept += notes.len();
+            jobs::guarded(&worker.store, &job, |db, p, _| {
+                write_notes(db, p, &job, doc, &key, profile, &notes, lost)
+            })?;
+            processed += 1;
             break;
         }
-        let result = worker.infer(&job, instructions, &input, schema).await?;
-        let (notes, lost) = locate(&result, s(doc, "content"));
-        kept += notes.len();
-        dropped += lost;
-        let data = json!(notes);
-        jobs::guarded(&worker.store, &job, |db, p, _| {
-            db.execute(
-                "INSERT INTO am_observer_notes(repository_id,source_id,source_sha256,source_version,step_key,model_key,principal_hash,job_id,source_order,session_date,notes,dropped,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(repository_id,source_id) DO UPDATE SET source_sha256=excluded.source_sha256,source_version=excluded.source_version,step_key=excluded.step_key,model_key=excluded.model_key,principal_hash=excluded.principal_hash,job_id=excluded.job_id,source_order=excluded.source_order,session_date=excluded.session_date,notes=excluded.notes,dropped=excluded.dropped,created_at=excluded.created_at",
-                params![job.repository, s(doc, "id"), s(doc, "sha256"), s(doc, "version"), key,
-                    model::key(profile), job.principal_hash, job.id,
-                    episode_order(doc).unwrap_or_default(), session_date(doc),
-                    data.to_string(), lost as i64, now()],
-            )?;
-            let artifact = artifact_id(&job.repository, s(doc, "id"));
-            invalidation::forget_dependent(db, &p.workspace, (NOTE, artifact.as_str()))?;
-            invalidation::record_document_dependencies(
-                db,
-                &p.workspace,
-                &job.repository,
-                (NOTE, artifact.as_str()),
-                [s(doc, "id")],
-            )?;
-            invalidation::clear_stale(db, &p.workspace, NOTE, &artifact)?;
-            Ok(())
-        })?;
-        processed += 1;
     }
-    let complete = processed + reused + too_long == selected.len();
+    let complete = processed + reused + too_long + without_notes == selected.len();
     Ok(json!({
         "contract":CONTRACT,"kind":KIND,"complete":complete,
         "profile":job.payload.get("profile").cloned().unwrap_or(json!("conversation")),
-        "units":{"total":selected.len(),"processed_now":processed,"reused":reused,"too_long":too_long},
+        "units":{"total":selected.len(),"processed_now":processed,"reused":reused,"too_long":too_long,"without_notes":without_notes},
         "notes":{"kept_now":kept,"dropped_without_exact_quote":dropped},
         "budget_exhausted":budget_exhausted,
         "next":if complete {"ready"} else {"resume_observer_notes"},
@@ -1110,13 +1213,18 @@ pub fn status(
     for doc in &selected {
         match one(
             db,
-            "SELECT source_sha256,notes FROM am_observer_notes WHERE repository_id=? AND source_id=?",
+            "SELECT source_sha256,step_key,notes FROM am_observer_notes WHERE repository_id=? AND source_id=?",
             params![repository, s(doc, "id")],
         )? {
             Some(mut row) if row["source_sha256"] == doc["sha256"] => {
                 decode(&mut row, "notes")?;
+                let held = row["notes"].as_array().map_or(0, Vec::len);
+                // Asked, but no reply had a usable note yet.
+                if held == 0 && awaiting(s(&row, "step_key")) {
+                    continue;
+                }
                 current += 1;
-                notes += row["notes"].as_array().map_or(0, Vec::len);
+                notes += held;
             }
             Some(_) => stale += 1,
             None => {}
