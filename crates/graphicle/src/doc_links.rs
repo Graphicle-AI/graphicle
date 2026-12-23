@@ -1955,6 +1955,12 @@ enum View {
     Unavailable,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many views this thread has opened.
+    static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Open the resolution view of `project`'s episode, once for the documents of
 /// one project ([`compute`]); one that cannot be read leaves the project out
 /// instead of failing the job.
@@ -1962,6 +1968,8 @@ fn open(db: &Connection, project: &Project, views: &mut HashMap<String, View>) {
     if views.contains_key(&project.id) {
         return;
     }
+    #[cfg(test)]
+    OPENED.with(|opened| opened.set(opened.get() + 1));
     let view = match &project.episode {
         Some(episode) => match graph_projection::passing(db, &project.id, episode) {
             Ok(graph) => View::Ready(Box::new(Index::new(&project.id, episode, graph))),
@@ -1991,26 +1999,28 @@ struct Resolved {
 /// document's own project is opened when it has mentions; another project
 /// only when a mention found no candidate in its own and the other project
 /// defines that name at all (its labels, read without opening its graph).
-/// Views hold whole graphs, so they are closed after the last document of a
-/// project: a workspace's graphs are never all open at once, unless the
-/// documents of one project name symbols of every other.
+/// Views hold whole graphs, so a project's own is closed after its last
+/// document. One that another project's documents were looked up in stays open:
+/// a name that many projects define is looked up in all of them for every
+/// project, and opening them each time took far longer than the rest of the
+/// job. So a graph is opened at most twice, and the graphs of a workspace are
+/// all open at once only when its documents name symbols of all projects.
 fn compute(db: &Connection, plan: &Plan) -> Resolved {
     let mut views: HashMap<String, View> = HashMap::new();
     let mut windows: HashMap<(String, String), Option<Window>> = HashMap::new();
     let mut files: Lines = HashMap::new();
     let mut out = Resolved::default();
-    let close = |views: &mut HashMap<String, View>, out: &mut Resolved| {
-        for (id, view) in views.drain() {
-            if matches!(view, View::Unavailable) {
-                out.unavailable.insert(id);
-            }
-        }
-    };
+    let mut shared: HashSet<String> = HashSet::new();
     let mut open_for = "";
     for document in &plan.documents {
         let project = &plan.projects[plan.by_id[&document.project]];
         if open_for != project.id {
-            close(&mut views, &mut out);
+            shared.extend(views.keys().filter(|id| *id != open_for).cloned());
+            if !shared.contains(open_for)
+                && let Some(View::Unavailable) = views.remove(open_for)
+            {
+                out.unavailable.insert(open_for.to_string());
+            }
             open_for = &project.id;
         }
         match compute_one(
@@ -2028,7 +2038,12 @@ fn compute(db: &Connection, plan: &Plan) -> Resolved {
                 .push((document.project.clone(), document.id.clone())),
         }
     }
-    close(&mut views, &mut out);
+    out.unavailable.extend(
+        views
+            .into_iter()
+            .filter(|(_, view)| matches!(view, View::Unavailable))
+            .map(|(id, _)| id),
+    );
     out
 }
 
@@ -4206,6 +4221,59 @@ mod tests {
                 })
                 .unwrap()
         }
+    }
+
+    /// A name that every project defines is looked up in all of them for each
+    /// project's documents. Their graphs are opened for the first and stay
+    /// open, instead of all of them once for every project.
+    #[test]
+    fn graphs_that_several_projects_name_are_opened_at_most_twice() {
+        const PROJECTS: usize = 6;
+        let mut unit = Unit::new();
+        for n in 0..PROJECTS {
+            if n > 0 {
+                let name = format!("unit-{n}");
+                let registered = unit
+                    .store
+                    .register(
+                        &unit.workspace,
+                        &unit.key,
+                        &json!({"project_key":name,"name":name}),
+                    )
+                    .unwrap();
+                unit.repo = s(&registered, "id").to_string();
+            }
+            let (module, page) = (
+                format!("p{n}/wire.py"),
+                format!("# P\n\nSee `p{}.wire.parse`.\n", (n + 1) % PROJECTS),
+            );
+            unit.sync(&[
+                (module.as_str(), "def parse(line):\n    return line\n"),
+                ("docs/a.md", page.as_str()),
+            ]);
+            unit.project();
+        }
+        let before = OPENED.with(std::cell::Cell::get);
+        let resolved = unit
+            .store
+            .read(|db| {
+                let planned = plan(db, &unit.workspace)?;
+                Ok(compute(db, &planned))
+            })
+            .unwrap();
+        let opened = OPENED.with(std::cell::Cell::get) - before;
+        assert_eq!(resolved.computed.len(), PROJECTS);
+        assert!(
+            resolved
+                .computed
+                .iter()
+                .all(|document| document.counts["cross_project"] == 1),
+            "every page links into the next project"
+        );
+        assert!(
+            (PROJECTS..=2 * PROJECTS).contains(&opened),
+            "{opened} graphs were opened for {PROJECTS} projects"
+        );
     }
 
     /// Rows planned against an episode
