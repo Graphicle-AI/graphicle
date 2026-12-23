@@ -688,6 +688,62 @@ pub fn redact_secrets(text: &str) -> String {
     out.push_str(&redact_lines(&text[last..]));
     out
 }
+/// The bytes `start..end` of `text` without the parts of credentials that
+/// either cut splits, as the range `(head, tail)` left between them (empty or
+/// reversed when nothing is left). A private-key block without its END line
+/// counts over its key lines only, so a header named in prose hides nothing
+/// after it.
+pub(crate) fn cut_secrets(text: &str, start: usize, end: usize) -> (usize, usize) {
+    // The widest look around a cut inside one line; no token is longer.
+    const REACH: usize = 4096;
+    let (mut head, mut tail) = (start, end);
+    let mut cross = |from: usize, to: usize| {
+        if from < start && start < to {
+            head = head.max(to.min(end));
+        }
+        if from < end && end < to {
+            tail = tail.min(from.max(start));
+        }
+    };
+    for block in PRIVATE_KEY_BLOCK.find_iter(text) {
+        let to = if block.as_str().contains("-----END ") {
+            block.end()
+        } else {
+            block.start() + key_lines(block.as_str())
+        };
+        cross(block.start(), to);
+    }
+    for at in [start, end] {
+        let from = text[..at].rfind('\n').map_or(0, |i| i + 1);
+        let from = from.max(text.floor_char_boundary(at.saturating_sub(REACH)));
+        let to = text[at..].find('\n').map_or(text.len(), |i| at + i);
+        let to = to.min(text.ceil_char_boundary((at + REACH).min(text.len())));
+        for found in SECRET_SHAPE.find_iter(&text[from..to]) {
+            let Ok(found) = found else { break };
+            cross(from + found.start(), from + found.end());
+        }
+    }
+    (head, tail)
+}
+/// The length of a cut-off private-key block from its header over the lines
+/// that can be its body: base64, `Name: value` headers and blank lines.
+fn key_lines(block: &str) -> usize {
+    let mut length = 0;
+    for (i, line) in block.split_inclusive('\n').enumerate() {
+        let body = line.trim();
+        let header = body.split_once(": ").is_some_and(|(name, _)| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+        let base64 = body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+        if i > 0 && !header && !base64 {
+            break;
+        }
+        length += line.len();
+    }
+    length
+}
 /// [`redact_secrets`] without the PEM blocks, one line at a time.
 fn redact_lines(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

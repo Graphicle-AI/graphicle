@@ -63,6 +63,12 @@ impl FileSlice {
     pub fn total(&self) -> i64 {
         self.total
     }
+    /// The slice's range in a text of `len` characters, as Python's slicing
+    /// reads its offsets.
+    pub(crate) fn bounds(&self, len: usize) -> (usize, usize) {
+        let start = adjusted(self.start, len);
+        (start, adjusted(self.end, len).max(start))
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]

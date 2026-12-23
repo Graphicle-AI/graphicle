@@ -93,16 +93,50 @@ pub fn neutralise_sentinels(text: &str) -> String {
     })
     .into_owned()
 }
+/// `_wrap_untrusted`: one source's text in the delimiter block the system
+/// prompt declares inert.
 ///
 /// Credential-shaped text is redacted from what reaches the backend; the
 /// hash still covers the original bytes, so it matches the file on disk
 /// (Graphify 0.9.131, #6087).
 pub fn wrap_untrusted(rel: &str, content: &str) -> String {
+    wrap_excerpt(rel, content, content)
+}
+/// [`wrap_untrusted`] of an excerpt whose text without the credentials its
+/// cut splits is `shown`; the hash covers `content`.
+fn wrap_excerpt(rel: &str, content: &str, shown: &str) -> String {
     format!(
         "<untrusted_source path=\"{rel}\" sha256=\"{:x}\">\n{}\n</untrusted_source>",
         Sha256::digest(content.as_bytes()),
-        neutralise_sentinels(&crate::security::redact_secrets(content))
+        neutralise_sentinels(&crate::security::redact_secrets(shown))
     )
+}
+/// The characters `start..end` of `full`, and the same text with the parts of
+/// credentials that a cut splits masked: the rest of a private key whose
+/// header is in the slice before, or the first half of a token at the
+/// character cap, has no shape of its own for `redact_secrets` to see.
+fn excerpt(full: &str, start: usize, end: usize) -> (&str, String) {
+    let at = |n: usize| full.char_indices().nth(n).map_or(full.len(), |(i, _)| i);
+    let (start, end) = (at(start), at(end));
+    let (head, tail) = crate::security::cut_secrets(full, start, end);
+    let mark = |masked: bool| {
+        if masked {
+            crate::security::REDACTED_MARKER
+        } else {
+            ""
+        }
+    };
+    let shown = if head >= tail {
+        mark(true).to_owned()
+    } else {
+        format!(
+            "{}{}{}",
+            mark(head > start),
+            &full[head..tail],
+            mark(tail < end)
+        )
+    };
+    (&full[start..end], shown)
 }
 /// Upstream keeps the warn-once flag (#3773) in a module global; here it lives in
 /// the runtime's [`TokenPacker`], so one run (one CLI process, or the process-wide
@@ -123,19 +157,26 @@ pub fn read_files(
             ));
             continue;
         };
-        let text = match unit {
-            Unit::Slice(s) => packer.source.read_slice_text(s),
-            Unit::Path(_) => file_to_text(&mut packer.source, &safe, Some(&mut *d)),
+        // The whole text and the characters of it that are shown.
+        let text: Result<(std::sync::Arc<str>, usize, usize)> = match unit {
+            Unit::Slice(s) => packer.source.unit_source_text(&s.path).map(|text| {
+                let (start, end) = s.bounds(text.chars().count());
+                (text, start, end)
+            }),
+            Unit::Path(_) => file_to_text(&mut packer.source, &safe, Some(&mut *d))
+                .map(|text| (text.into(), 0, usize::MAX)),
         };
-        if let Ok(text) = text {
+        if let Ok((text, start, end)) = text {
             let rel = relative(p, root);
-            if text.chars().nth(FILE_CHAR_CAP).is_some() && !packer.truncation_warned {
+            let capped = start.saturating_add(FILE_CHAR_CAP);
+            if end > capped && text.chars().nth(capped).is_some() && !packer.truncation_warned {
                 packer.truncation_warned = true;
                 d.stderr.push(format!(
                     "[graphicle] WARNING: file {rel} exceeds {FILE_CHAR_CAP} characters and was truncated"
                 ));
             }
-            parts.push(wrap_untrusted(&rel, &cap(&text, FILE_CHAR_CAP)))
+            let (content, shown) = excerpt(&text, start, end.min(capped));
+            parts.push(wrap_excerpt(&rel, content, &shown))
         }
     }
     parts.join("\n\n")
