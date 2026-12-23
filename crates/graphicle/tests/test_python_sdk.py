@@ -320,6 +320,142 @@ def test_delete_all_forgets_every_session_of_the_scope(memory):
         memory.delete_all()
 
 
+def test_delete_all_by_run_or_agent_covers_every_owner(memory):
+    memory.add("Ana ran on Mondays.", user_id="ana", agent_id="coach", run_id="s1")
+    memory.add("Ana swam on Tuesdays.", user_id="ana", run_id="s2")
+    memory.add("Ben cycled on Fridays.", user_id="ben", run_id="s1")
+    memory.add("The coach planned intervals.", agent_id="coach", run_id="s1")
+    memory.add("The coach planned a rest week.", agent_id="coach", run_id="s2")
+    memory.add("A run without an owner.", run_id="s1")
+
+    by_run = memory.delete_all(run_id="s1")
+    assert by_run["deleted"] == 4 and len(by_run["receipts"]) == 4
+    assert all(r["verified_local"] for r in by_run["receipts"])
+    assert texts(memory.get_all(user_id="ana")) == [render_messages("Ana swam on Tuesdays.")]
+    assert memory.get_all(user_id="ben") == {"results": []}
+    assert memory.get_all(run_id="s1") == {"results": []}
+    assert texts(memory.get_all(agent_id="coach")) == [render_messages("The coach planned a rest week.")]
+
+    memory.add("Ana asked the coach about shoes.", user_id="ana", agent_id="coach", run_id="s3")
+    narrowed = memory.delete_all(agent_id="coach", run_id="s3")
+    assert narrowed["deleted"] == 1
+    by_agent = memory.delete_all(agent_id="coach")
+    assert by_agent["deleted"] == 1
+    assert texts(memory.get_all(user_id="ana")) == [render_messages("Ana swam on Tuesdays.")]
+    assert memory.delete_all(run_id="never-used") == {
+        "message": "Memories deleted successfully!", "deleted": 0, "receipts": []}
+
+
+def test_delete_all_by_run_leaves_other_namespaces_alone(local, memory):
+    other = Memory(local.client, namespace=f"o{uuid.uuid4().hex[:10]}")
+    other.add(CAT, user_id="ana", run_id="s1")
+    memory.add(BIKE, user_id="ana", run_id="s1")
+    assert memory.delete_all(run_id="s1")["deleted"] == 1
+    assert len(other.get_all(user_id="ana")["results"]) == 1
+
+
+def test_separate_memories_agree_on_one_session_connector(local, memory):
+    for round_ in range(6):
+        user = f"user-{round_}"
+        project = memory.project_for(user_id=user, create=True)
+        start = threading.Barrier(6)
+        added, errors = [], []
+
+        def add():
+            try:
+                mine = Memory(local.client, namespace=memory.namespace)
+                start.wait(timeout=30)
+                added.append(mine.add(CAT, user_id=user)["results"][0]["id"])
+            except BaseException as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=add) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        assert errors == [] and len(added) == 6 and len(set(added)) == 1
+        assert [c["name"] for c in project.connectors()] == [memory.connector_name]
+        assert len(memory.get_all(user_id=user)["results"]) == 1
+
+
+def test_a_session_stored_twice_reads_once_and_is_updated_and_deleted_everywhere(memory):
+    [session] = memory.add("The shed padlock code is 4417.", user_id="dave")["results"]
+    project = memory.project_for(user_id="dave")
+    first = memory.connector_id(project)
+    # Two connectors of one name, as concurrent first calls left them before 0.1.28.
+    second = project.command("connector.add", kind="jsonl", name=memory.connector_name,
+                             config={"acl": {"workspace_readers": True, "credentials": []}})["id"]
+    assert second != first
+    original = project.read_document(f"connector:{first}:{session['id']}")
+    project.import_documents(second, [{key: original[key] for key in ("title", "content", "metadata")}
+                                      | {"id": session["id"]}])
+    fresh = Memory(memory.client, namespace=memory.namespace)
+
+    assert [item["id"] for item in fresh.get_all(user_id="dave")["results"]] == [session["id"]]
+    assert len(fresh.search("shed padlock code", filters={"user_id": "dave"})["results"]) == 1
+    assert fresh.add("The shed padlock code is 4417.", user_id="dave")["results"][0]["event"] == "NONE"
+
+    memory.update(session["id"], text="The shed padlock code is 5528.")  # its cache knows one connector
+    for connector in (first, second):
+        assert "5528" in project.read_document(f"connector:{connector}:{session['id']}")["content"]
+
+    deleted = memory.delete(session["id"])
+    assert len(deleted["receipts"]) == 2 and deleted["receipt"] == deleted["receipts"][0]
+    assert all(project.verify(r["id"])["verified_local"] for r in deleted["receipts"])
+    assert fresh.get_all(user_id="dave") == {"results": []}
+    assert fresh.search("shed padlock code", filters={"user_id": "dave"}) == {"results": []}
+    assert fresh.get(session["id"]) is None
+
+
+def test_a_session_only_in_the_second_connector_is_found_by_add(memory):
+    [session] = memory.add(BIKE, user_id="gil")["results"]
+    project = memory.project_for(user_id="gil")
+    first = memory.connector_id(project)
+    second = project.command("connector.add", kind="jsonl", name=memory.connector_name,
+                             config={"acl": {"workspace_readers": True, "credentials": []}})["id"]
+    fresh = Memory(memory.client, namespace=memory.namespace)
+    [other] = fresh.add(CAT, user_id="gil")["results"]
+    document = project.read_document(f"connector:{first}:{other['id']}")
+    project.import_documents(second, [{key: document[key] for key in ("title", "content", "metadata")}
+                                      | {"id": other["id"]}])
+    project.forget(first, other["id"])
+    assert fresh.add(CAT, user_id="gil")["results"][0]["event"] == "NONE"
+    assert len(memory.get_all(user_id="gil")["results"]) == 2 and memory.get(session["id"]) is not None
+
+
+def test_adding_again_with_other_metadata_updates_every_copy(memory):
+    [session] = memory.add(BIKE, user_id="ida", metadata={"status": "open"})["results"]
+    project = memory.project_for(user_id="ida")
+    first = memory.connector_id(project)
+    second = project.command("connector.add", kind="jsonl", name=memory.connector_name,
+                             config={"acl": {"workspace_readers": True, "credentials": []}})["id"]
+    original = project.read_document(f"connector:{first}:{session['id']}")
+    project.import_documents(second, [{key: original[key] for key in ("title", "content", "metadata")}
+                                      | {"id": session["id"]}])
+    fresh = Memory(memory.client, namespace=memory.namespace)
+    assert fresh.add(BIKE, user_id="ida", metadata={"status": "closed"})["results"][0]["event"] == "UPDATE"
+    assert fresh.get_all(user_id="ida", filters={"status": "open"}) == {"results": []}
+    assert fresh.search("teal bike", filters={"user_id": "ida", "status": "open"}) == {"results": []}
+    assert len(fresh.search("teal bike", filters={"user_id": "ida", "status": "closed"})["results"]) == 1
+
+
+def test_a_session_forgotten_in_the_second_connector_stays_forgotten(memory):
+    project = memory.project_for(user_id="jo", create=True)
+    policy = {"acl": {"workspace_readers": True, "credentials": []}}
+    first = project.command("connector.add", kind="jsonl", name=memory.connector_name, config=policy)["id"]
+    [session] = memory.add(CAT, user_id="jo")["results"]
+    second = project.command("connector.add", kind="jsonl", name=memory.connector_name, config=policy)["id"]
+    original = project.read_document(f"connector:{first}:{session['id']}")
+    other_id = f"{project.id}.{'0123456789abcdef' * 2}"
+    document = {key: original[key] for key in ("title", "content", "metadata")} | {"id": other_id}
+    project.import_documents(second, [document])  # only the second connector ever held it
+    fresh = Memory(memory.client, namespace=memory.namespace)
+    assert len(fresh.delete(other_id)["receipts"]) == 1
+    assert project.import_documents(first, [document])["forgotten_skipped"] == 1
+    assert fresh.get(other_id) is None
+
+
 def test_memory_enumeration_ignores_other_connectors_with_memory_shaped_ids(memory):
     [session] = memory.add("I keep this session.", user_id="erin")["results"]
     project = memory.project_for(user_id="erin")

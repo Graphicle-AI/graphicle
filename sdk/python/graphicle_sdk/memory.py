@@ -73,6 +73,7 @@ Behaviour notes (read before migrating)
    provider, exports). A forgotten session stays forgotten: adding the identical session to the
    same scope again is skipped and returns ``{"results": [], "forgotten_skipped": 1}``.
    delete_all() forgets every matching session (one receipt per connector and 1,000 sessions);
+   without a ``user_id`` it covers every session stored with the given ids, whoever owns it.
    reset() deletes every project of this namespace, with receipts.
 5. update() stores a new version of the session document under the same id (the service's normal
    source-update path, which drops notes derived from the old text). Metadata is merged: given
@@ -84,6 +85,7 @@ Behaviour notes (read before migrating)
    as ``DELETE`` history entries: a forgotten session's versions are erased with it.
 7. Scopes resolve by owner, not as a global filter: ``search(filters={"agent_id": "a"})`` searches
    agent ``a``'s own project, not the sessions stored for users together with ``agent_id="a"``.
+   Only delete_all() looks at every user's sessions (see 4).
 8. Not supported (ValueError): ``expiration_date``, ``memory_type``, add()'s ``prompt`` argument,
    ``reference_date``, advanced filter operators (AND/OR/NOT, eq, in, gt, contains ...) and
    ``actor_id`` filters. Metadata filters match values exactly, or ``"*"`` for "key present".
@@ -464,6 +466,23 @@ class Memory:
                 return None
             raise
 
+    def _copies(self, memory_id: Any) -> Tuple[Optional[Project], List[str]]:
+        """(project, evidence ids) of every stored copy of a session.
+
+        Concurrent first calls could create two session connectors before 0.1.28, and both can hold
+        the same session. The connectors are listed again, because another process may have added one.
+        """
+        if isinstance(memory_id, str):
+            self._connectors.pop(memory_id.rpartition(".")[0], None)
+        found = self._locate(memory_id)
+        if found is None:
+            return None, []
+        project, first = found
+        # The list _locate used, not the shared cache: another thread may drop that meanwhile.
+        others = (f"connector:{connector}:{memory_id}" for connector in getattr(project, "session_connectors", ()))
+        return project, [first, *(source_id for source_id in others if source_id != first
+                                  and self._optional_read(project, source_id, line_count=1) is not None)]
+
     def _locate(self, memory_id: Any) -> Optional[Tuple[Project, str]]:
         """(project, evidence id) of a stored session, or ``None``."""
         if not isinstance(memory_id, str):
@@ -496,6 +515,7 @@ class Memory:
             for connector in connectors:
                 source_id = f"connector:{connector}:{memory_id}"
                 if self._optional_read(project, source_id, line_count=1) is not None:
+                    project.session_connectors = connectors  # type: ignore[attr-defined]
                     return project, source_id
         return None
 
@@ -587,23 +607,31 @@ class Memory:
             assert project is not None  # created on demand
             connector = self._writable_connector(project)
             memory_id = f"{project.id}.{digest}"
-            existing = self._optional_read(project, f"connector:{connector}:{memory_id}", line_count=1)
+            copies = {}  # by connector; more than one only where two session connectors exist: see _copies
+            for candidate in dict.fromkeys([connector, *(self._connectors.get(project.id) or [])]):
+                stored = self._optional_read(project, f"connector:{candidate}:{memory_id}", line_count=1)
+                if stored is not None:
+                    copies[candidate] = stored
+            existing = next(iter(copies.values()), None)
             previous = (existing or {}).get("metadata") or {}
             record: Dict[str, Any] = {"schema": SCHEMA, **scope,
                                       "created_at": previous.get("created_at") or _now()}
             if extra:
                 record["metadata"] = extra
             result = {"id": memory_id, "memory": text, "metadata": extra or None, **scope}
-            if (existing is not None and existing.get("sha256") == sha256
-                    and _json_equal(previous.get("metadata") or {}, extra)):
+            if copies and all(
+                    copy.get("sha256") == sha256
+                    and _json_equal((copy.get("metadata") or {}).get("metadata") or {}, extra)
+                    for copy in copies.values()):
                 return {"results": [dict(result, event="NONE")]}
             document = {"id": memory_id, "title": _clip(f"Conversation {header}" if header else "Conversation", 1000),
                         "content": text, "metadata": record}
             if source_time:
                 document["source_timestamp"] = source_time
-            imported = project.import_documents(connector, [document])
-            if imported.get("forgotten_skipped"):
-                return {"results": [], "forgotten_skipped": imported["forgotten_skipped"]}
+            for target in copies or [connector]:
+                imported = project.import_documents(target, [document])
+                if imported.get("forgotten_skipped"):
+                    return {"results": [], "forgotten_skipped": imported["forgotten_skipped"]}
             return {"results": [dict(result, event="UPDATE" if existing is not None else "ADD")]}
 
         return self._in_scope(scope, True, action)
@@ -650,6 +678,7 @@ class Memory:
             packet = project.context(question, **options)
             sources = {source.get("id"): source for source in packet.get("sources") or []}
             results: List[Dict[str, Any]] = []
+            seen = set()
             for position, excerpt in enumerate(packet.get("evidence") or [], 1):
                 memory_id = self._session_id(project, str(excerpt.get("id", "")))
                 if memory_id is None:
@@ -657,6 +686,10 @@ class Memory:
                 source = sources.get(excerpt["id"]) or {}
                 if not self._matches(source.get("metadata") or {}, scope, conditions):
                     continue
+                span = (memory_id, excerpt.get("sha256"), excerpt.get("byte_start"), excerpt.get("byte_end"))
+                if span in seen:  # the same words from a second copy of the session
+                    continue
+                seen.add(span)
                 item = self._item(dict(source, sha256=excerpt.get("sha256")), memory_id, excerpt["text"],
                                   score=None, rank=len(results) + 1, source_id=excerpt["id"],
                                   byte_start=excerpt.get("byte_start"), byte_end=excerpt.get("byte_end"),
@@ -703,7 +736,11 @@ class Memory:
             results: List[Dict[str, Any]] = []
             if project is None or wanted == 0:
                 return {"results": results}
+            seen = set()
             for source_id in self._sessions(project):
+                memory_id = source_id.split(":", 2)[2]
+                if memory_id in seen:  # a second copy of the session
+                    continue
                 try:
                     document = project.read_document(source_id)
                 except GraphiclePermissionError:
@@ -714,8 +751,9 @@ class Memory:
                     raise
                 if not self._is_session_document(document):
                     continue
+                seen.add(memory_id)
                 if self._matches(document.get("metadata") or {}, scope, conditions):
-                    results.append(self._item(document, source_id.split(":", 2)[2], document["content"]))
+                    results.append(self._item(document, memory_id, document["content"]))
                     if len(results) >= wanted:
                         break
             return {"results": results}
@@ -751,11 +789,10 @@ class Memory:
         if text is not None and (not isinstance(text, str) or not text.strip()):
             raise ValueError("text must be a non-empty string")
         clean_metadata = _clean_metadata(metadata) if metadata is not None else None
-        located = self._locate(memory_id)
-        if located is None:
+        project, copies = self._copies(memory_id)
+        if project is None:
             raise ValueError(f"Memory with id {memory_id} not found. Please provide a valid 'memory_id'")
-        project, source_id = located
-        document = project.read_document(source_id)
+        document = project.read_document(copies[0])
         record = dict(document.get("metadata") or {})
         if clean_metadata is not None:
             merged = dict(record.get("metadata") or {})
@@ -768,47 +805,85 @@ class Memory:
                        "content": document["content"] if text is None else text, "metadata": record}
         if document.get("recorded_at"):
             replacement["source_timestamp"] = document["recorded_at"]
-        imported = project.import_documents(source_id.split(":", 2)[1], [replacement])
-        if imported.get("forgotten_skipped"):
-            raise ValueError(f"Memory with id {memory_id} was forgotten")
+        for source_id in copies:
+            imported = project.import_documents(source_id.split(":", 2)[1], [replacement])
+            if imported.get("forgotten_skipped"):
+                raise ValueError(f"Memory with id {memory_id} was forgotten")
         return {"message": "Memory updated successfully!"}
 
     def delete(self, memory_id: str) -> Dict[str, Any]:
-        """Forget one stored session; returns ``{"message", "receipt"}``."""
-        located = self._locate(memory_id)
-        if located is None:
+        """Forget one stored session; returns ``{"message", "receipt", "receipts"}``.
+
+        ``receipts`` has one receipt per stored copy (more than one only where two session
+        connectors held the session); ``receipt`` is the first of them.
+        """
+        project, copies = self._copies(memory_id)
+        if project is None:
             raise ValueError(f"Memory with id {memory_id} not found")
-        project, source_id = located
-        receipt = project.forget(source_id.split(":", 2)[1], [memory_id])
-        return {"message": "Memory deleted successfully!", "receipt": receipt}
+        receipts = [project.forget(source_id.split(":", 2)[1], [memory_id]) for source_id in copies]
+        return {"message": "Memory deleted successfully!", "receipt": receipts[0], "receipts": receipts}
 
     def delete_all(self, user_id: Any = None, agent_id: Any = None, run_id: Any = None) -> Dict[str, Any]:
-        """Forget every stored session of the scope; returns ``{"message", "deleted", "receipts"}``."""
+        """Forget every stored session of the scope; returns ``{"message", "deleted", "receipts"}``.
+
+        Without a ``user_id`` this covers every session stored with the given ``agent_id`` and
+        ``run_id``, whichever user or agent owns it, as in Mem0: each session of the namespace is
+        then checked, in every project the capability may read. ``deleted`` counts the sessions that
+        were forgotten.
+        """
         scope = self._scope(user_id, agent_id, run_id)
         if not scope:
             raise ValueError("At least one filter is required to delete all memories. "
                              "If you want to delete all memories, use the `reset()` method.")
+        deleted = set()
+        receipts: List[Dict[str, Any]] = []
 
-        def action(project: Optional[Project]) -> Dict[str, Any]:
-            receipts: List[Dict[str, Any]] = []
+        def action(project: Optional[Project]) -> None:
+            if project is None:
+                return
             chosen: Dict[str, List[str]] = {}
-            if project is not None:
-                for source_id in self._sessions(project):
-                    window = self._optional_read(project, source_id, line_count=1)
-                    if window is None or not self._is_session_document(window):
+            for source_id in self._sessions(project):
+                window = self._optional_read(project, source_id, line_count=1)
+                if window is None or not self._is_session_document(window):
+                    continue
+                if not self._matches(window.get("metadata") or {}, scope, {}):
+                    continue
+                _, connector, memory_id = source_id.split(":", 2)
+                chosen.setdefault(connector, []).append(memory_id)
+            for connector, ids in chosen.items():
+                for start in range(0, len(ids), _FORGET_BATCH):
+                    batch = ids[start:start + _FORGET_BATCH]
+                    try:
+                        receipts.append(project.forget(connector, batch))
+                    except GraphicleError as error:
+                        # 400 when the connector holds none of them: another caller forgot them first.
+                        if error.status != 400 or any(
+                                self._optional_read(project, f"connector:{connector}:{memory_id}", line_count=1)
+                                is not None for memory_id in batch):
+                            raise
                         continue
-                    if len(scope) > 1:  # narrower than the project: check each session's scope
-                        if not self._matches(window.get("metadata") or {}, scope, {}):
-                            continue
-                    _, connector, memory_id = source_id.split(":", 2)
-                    chosen.setdefault(connector, []).append(memory_id)
-                for connector, ids in chosen.items():
-                    for start in range(0, len(ids), _FORGET_BATCH):
-                        receipts.append(project.forget(connector, ids[start:start + _FORGET_BATCH]))
-            return {"message": "Memories deleted successfully!",
-                    "deleted": sum(len(ids) for ids in chosen.values()), "receipts": receipts}
+                    deleted.update(batch)
 
-        return self._in_scope(scope, False, action)
+        self._in_scope(scope, False, action)
+        for project in self._wider_projects(scope):
+            try:
+                action(project)
+            except GraphicleError:
+                if any(row["id"] == project.id for row in self.client.projects()):
+                    raise
+                # The project was deleted since it was listed, and its sessions with it.
+        return {"message": "Memories deleted successfully!", "deleted": len(deleted), "receipts": receipts}
+
+    def _wider_projects(self, scope: Mapping[str, str]) -> List[Project]:
+        """Projects of the ids that own sessions before this scope's own: every user's for an
+        ``agent_id``, every user's and agent's for a ``run_id``, none for a ``user_id``."""
+        owners = SCOPES[:next(n for n, key in enumerate(SCOPES) if key in scope)]
+        prefixes = tuple(f"{self.namespace}:{owner}{mark}" for owner in owners for mark in ":#")
+        if not prefixes:
+            return []
+        return [Project(self.client, row["id"], key=str(row["project_key"]))
+                for row in self.client.projects()
+                if str(row.get("project_key") or "").startswith(prefixes)]
 
     def history(self, memory_id: str) -> List[Dict[str, Any]]:
         """Every stored version of a session, oldest first, as history entries.
