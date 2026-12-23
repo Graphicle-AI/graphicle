@@ -16,6 +16,69 @@ pub fn documents(db: &Connection, repository: &Value, p: &Principal) -> Result<V
     Ok(output)
 }
 
+/// The one source of [`documents`] whose id is `identifier`, or `None` when
+/// the project has no such source or `p` may not read it. It is found by its
+/// key and passes the same gate and the same integrity check, so the project's
+/// other sources are neither read nor hashed.
+pub fn document(
+    db: &Connection,
+    repository: &Value,
+    p: &Principal,
+    identifier: &str,
+) -> Result<Option<Value>> {
+    let found = if let Some(path) = identifier.strip_prefix("file:") {
+        repository_documents_in(db, repository, Some(path), true)?.pop()
+    } else if let Some((connector, document)) = identifier
+        .strip_prefix("connector:")
+        .and_then(|key| key.split_once(':'))
+    {
+        connector_documents_in(db, repository, p, Some((connector, document)), true)?.pop()
+    } else {
+        None
+    };
+    if let Some(found) = &found
+        && graphicle_memory::text::sha256(s(found, "content").as_bytes()) != s(found, "sha256")
+    {
+        return Err(Error::bad("Source integrity check failed"));
+    }
+    Ok(found)
+}
+
+/// [`documents`] without connector text, for a caller that compares ids and
+/// versions ([`state`], [`reviewed_state_scoped_of`]) or lists sources, and
+/// quotes nothing; `bytes` is each source's length. The text of the project's
+/// files is read, and checked, only when the project has memory: symbol links
+/// of changed files are judged on it.
+pub fn listing(db: &Connection, repository: &Value, p: &Principal) -> Result<Vec<Value>> {
+    let remembered = one(
+        db,
+        "SELECT 1 AS yes FROM repo_memories WHERE repository_id=? LIMIT 1",
+        [s(repository, "id")],
+    )?
+    .is_some();
+    let mut output = repository_documents(db, repository, remembered)?;
+    if remembered {
+        for doc in &output {
+            if graphicle_memory::text::sha256(s(doc, "content").as_bytes()) != s(doc, "sha256") {
+                return Err(Error::bad("Source integrity check failed"));
+            }
+        }
+    }
+    output.extend(connector_documents_in(db, repository, p, None, false)?);
+    let mut sizes = BTreeMap::new();
+    for row in rows(
+        db,
+        "SELECT 'file:' || h.path AS id,octet_length(o.content) AS bytes FROM repo_heads h JOIN repo_objects o ON o.repository_id=h.repository_id AND o.sha256=h.sha256 WHERE h.repository_id=?1 UNION ALL SELECT 'connector:' || d.connector_id || ':' || d.id,octet_length(d.content) FROM am_connector_docs d JOIN am_connectors c ON c.id=d.connector_id WHERE c.repository_id=?1 AND d.present=1",
+        [s(repository, "id")],
+    )? {
+        sizes.insert(s(&row, "id").to_string(), row["bytes"].clone());
+    }
+    for doc in &mut output {
+        doc["bytes"] = sizes.remove(s(doc, "id")).unwrap_or(Value::Null);
+    }
+    Ok(output)
+}
+
 /// The project's files as [`documents`] lists them, in path order; with
 /// `content` false each one's `content` is empty, for a caller that reads
 /// the text of a few files only ([`load_contents`]).
@@ -24,14 +87,32 @@ pub fn repository_documents(
     repository: &Value,
     content: bool,
 ) -> Result<Vec<Value>> {
+    repository_documents_in(db, repository, None, content)
+}
+
+/// [`repository_documents`], or the file at `only` alone.
+fn repository_documents_in(
+    db: &Connection,
+    repository: &Value,
+    only: Option<&str>,
+    content: bool,
+) -> Result<Vec<Value>> {
     let identifier = s(repository, "id");
     let mut output = Vec::new();
-    let sql = if content {
-        "SELECT h.path,h.sha256,o.content,b.original_sha,b.parser FROM repo_heads h JOIN repo_objects o ON o.repository_id=h.repository_id AND o.sha256=h.sha256 LEFT JOIN am_binary_heads b ON b.repository_id=h.repository_id AND b.path=h.path AND b.source_sha=h.sha256 WHERE h.repository_id=? ORDER BY h.path"
+    let text = if content {
+        "o.content"
     } else {
-        "SELECT h.path,h.sha256,'' AS content,b.original_sha,b.parser FROM repo_heads h JOIN repo_objects o ON o.repository_id=h.repository_id AND o.sha256=h.sha256 LEFT JOIN am_binary_heads b ON b.repository_id=h.repository_id AND b.path=h.path AND b.source_sha=h.sha256 WHERE h.repository_id=? ORDER BY h.path"
+        "'' AS content"
     };
-    for row in rows(db, sql, [identifier])? {
+    let one_file = if only.is_some() { " AND h.path=?" } else { "" };
+    let sql = format!(
+        "SELECT h.path,h.sha256,{text},b.original_sha,b.parser FROM repo_heads h JOIN repo_objects o ON o.repository_id=h.repository_id AND o.sha256=h.sha256 LEFT JOIN am_binary_heads b ON b.repository_id=h.repository_id AND b.path=h.path AND b.source_sha=h.sha256 WHERE h.repository_id=?{one_file} ORDER BY h.path"
+    );
+    let listed = match only {
+        Some(path) => rows(db, &sql, params![identifier, path])?,
+        None => rows(db, &sql, [identifier])?,
+    };
+    for row in listed {
         let path = s(&row, "path");
         output.push(json!({"id":format!("file:{path}"),"path":path,"title":path,"source_kind":"repository_file",
             "sha256":row["sha256"],"snapshot":repository["snapshot"],"version":row["sha256"],
@@ -77,16 +158,42 @@ pub fn connector_documents(
     repository: &Value,
     p: &Principal,
 ) -> Result<Vec<Value>> {
+    connector_documents_in(db, repository, p, None, true)
+}
+
+/// The one gate every connector document passes: `only` narrows the listing
+/// to one document (`(connector, document)`) and `content` false leaves each
+/// `content` empty; neither changes who may read what.
+fn connector_documents_in(
+    db: &Connection,
+    repository: &Value,
+    p: &Principal,
+    only: Option<(&str, &str)>,
+    content: bool,
+) -> Result<Vec<Value>> {
     let identifier = s(repository, "id");
     let mut output = Vec::new();
+    let text = if content {
+        "d.content"
+    } else {
+        "'' AS content"
+    };
+    let one_document = if only.is_some() {
+        " AND d.connector_id=? AND d.id=?"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT d.connector_id,d.id,{text},d.sha256,d.metadata,d.acl,d.generation,c.name AS connector_name,c.kind,c.config,c.last_sync,c.credential_env,p.principals AS synced_principals,p.checked_at AS permission_checked_at,p.complete AS permission_complete,p.generation AS permission_generation FROM am_connector_docs d JOIN am_connectors c ON c.id=d.connector_id LEFT JOIN am_source_permissions p ON p.connector_id=d.connector_id AND p.source_id=d.id WHERE c.repository_id=? AND c.state='active' AND d.present=1{one_document} ORDER BY d.connector_id,d.id"
+    );
+    let listed = match only {
+        Some((connector, document)) => rows(db, &sql, params![identifier, connector, document])?,
+        None => rows(db, &sql, [identifier])?,
+    };
     // The Python host's workspace-source links
     // (`repo_evidence_links` over `sources`) are no longer read; nothing in
     // this program writes them. Their tables stay.
-    for mut row in rows(
-        db,
-        "SELECT d.*,c.name AS connector_name,c.kind,c.config,c.last_sync,c.credential_env,p.principals AS synced_principals,p.checked_at AS permission_checked_at,p.complete AS permission_complete,p.generation AS permission_generation FROM am_connector_docs d JOIN am_connectors c ON c.id=d.connector_id LEFT JOIN am_source_permissions p ON p.connector_id=d.connector_id AND p.source_id=d.id WHERE c.repository_id=? AND c.state='active' AND d.present=1 ORDER BY d.connector_id,d.id",
-        [identifier],
-    )? {
+    for mut row in listed {
         decode(&mut row, "acl")?;
         decode(&mut row, "metadata")?;
         decode(&mut row, "config")?;
