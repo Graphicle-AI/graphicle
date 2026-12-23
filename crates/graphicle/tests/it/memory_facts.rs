@@ -558,6 +558,61 @@ async fn an_empty_reply_under_a_new_recipe_keeps_the_notes_that_were_there() {
 }
 
 #[tokio::test]
+async fn sessions_with_a_date_alone_are_in_order() {
+    let day = |date: &str, line: &str| format!("Conversation date: {date}\n\nuser: {line}\n");
+    let files = [
+        ("session-a.txt", day("2026-05-03", "Third entry here.")),
+        ("session-b.txt", day("2026/05/02", "Second entry here.")),
+        (
+            "session-c.txt",
+            day("2026-05-01T10:00:00.250", "First entry here."),
+        ),
+        (
+            "session-d.txt",
+            day("2026-05-04T01:00:00+09:00", "Fourth entry here."),
+        ),
+    ];
+    let named: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    let f = Fixture::new(&named);
+    let line = |text: &str| json!({"notes":[{"text":text,"quotes":[text]}]});
+    // Asked in date order.
+    let m = mock(vec![
+        line("First entry here."),
+        line("Second entry here."),
+        line("Third entry here."),
+        line("Fourth entry here."),
+    ])
+    .await;
+    let round = f
+        .run(
+            &m,
+            json!({"kind":"observer_notes","include":["file:session-"]}),
+        )
+        .await;
+    assert_eq!(round["result"]["units"]["processed_now"], 4, "{round}");
+    let read = || -> Vec<String> {
+        f.store
+            .authorized_read(&f.workspace, &f.key, "read", |db, p| {
+                let repo = graphicle_runtime::store::repo(db, p, &f.repo)?;
+                let documents = graphicle_runtime::memory::documents(db, &repo, p)?;
+                graphicle_runtime::observer::notes_for(db, &f.repo, &documents)
+            })
+            .unwrap()
+            .iter()
+            .map(|note| s(note, "text").split(' ').next().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(read(), ["First", "Second", "Third", "Fourth"]);
+    // Notes written when such dates gave no order are in order as well.
+    f.store
+        .connect()
+        .unwrap()
+        .execute("UPDATE am_observer_notes SET source_order=''", [])
+        .unwrap();
+    assert_eq!(read(), ["First", "Second", "Third", "Fourth"]);
+}
+
+#[tokio::test]
 async fn a_session_that_leaves_no_room_to_ask_again_is_given_up() {
     let long = format!("{SESSION}user: {}\n", "word ".repeat(2_000));
     let f = Fixture::new(&[("session-1.txt", &long)]);

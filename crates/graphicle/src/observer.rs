@@ -168,18 +168,28 @@ pub(crate) fn episode_order(doc: &Value) -> Option<String> {
     let line = s(doc, "content").lines().next()?;
     let header = line
         .strip_prefix("Conversation date: ")
-        .or_else(|| line.strip_prefix("Recorded: "))?;
+        .or_else(|| line.strip_prefix("Recorded: "))?
+        .trim();
+    if let Ok(stamp) = chrono::DateTime::parse_from_rfc3339(header) {
+        return Some(stamp.to_utc().format("%Y-%m-%d %H:%M:%S").to_string());
+    }
     for pattern in [
         "%Y/%m/%d (%a) %H:%M",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%SZ",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.fZ",
         "%Y-%m-%d %H:%M UTC",
     ] {
         if let Ok(stamp) = chrono::NaiveDateTime::parse_from_str(header, pattern) {
             return Some(stamp.format("%Y-%m-%d %H:%M:%S").to_string());
         }
     }
-    None
+    // A date alone orders as the start of its day.
+    ["%Y-%m-%d", "%Y/%m/%d"].iter().find_map(|pattern| {
+        chrono::NaiveDate::parse_from_str(header, pattern)
+            .ok()
+            .map(|day| day.format("%Y-%m-%d 00:00:00").to_string())
+    })
 }
 
 /// Selected units in episode order (recorded clock or date header, then id).
@@ -445,11 +455,25 @@ pub async fn execute(worker: &Worker, original: &Job) -> Result<Value> {
 pub fn notes_for(db: &Connection, repository: &str, documents: &[Value]) -> Result<Vec<Value>> {
     let current: BTreeMap<&str, &Value> = documents.iter().map(|d| (s(d, "id"), d)).collect();
     let mut out = Vec::new();
-    for mut row in rows(
+    let mut stored = rows(
         db,
         "SELECT source_id,source_sha256,source_version,source_order,session_date,notes FROM am_observer_notes WHERE repository_id=? ORDER BY source_order,source_id",
         [repository],
-    )? {
+    )?;
+    // Read from the source, not from the row: rows written before a date
+    // form was understood have no order.
+    for row in &mut stored {
+        if let Some(order) = current
+            .get(s(row, "source_id"))
+            .and_then(|doc| episode_order(doc))
+        {
+            row["source_order"] = json!(order);
+        }
+    }
+    stored.sort_by(|a, b| {
+        (s(a, "source_order"), s(a, "source_id")).cmp(&(s(b, "source_order"), s(b, "source_id")))
+    });
+    for mut row in stored {
         let Some(doc) = current.get(s(&row, "source_id")) else {
             continue;
         };
