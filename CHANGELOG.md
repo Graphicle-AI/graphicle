@@ -3,8 +3,10 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
-## Unreleased
+## 0.1.28 - 2026-12-23
 
+Every crate is at 0.1.28, and `graphicle --version` prints
+`graphicle 0.1.28 (core)`. The Python and TypeScript SDKs are at 0.1.28 too.
 The engine follows Graphify 0.9.132 (0.1.27 followed 0.9.128) and reports
 it. Each file is extracted again once: the extraction output changed (AST
 cache schema 16).
@@ -18,13 +20,26 @@ cache schema 16).
   touches it, from Graphify.
 - A Markdown wikilink with a declared predicate (`is_a:: [[Note]]`) keeps
   it on the page's reference edge (`declared_predicates`), from Graphify.
-
 - Arduino sketches (`.ino`) are extracted as C++, from Graphify.
 - Markdown image embeds (`![alt](diagram.png)`) cite the image file and the
   nodes extracted from it, from Graphify.
 
 ### Changed
 
+- The `openai` backend and pull request triage default to `gpt-6-luna`
+  instead of `gpt-4.1-mini`, which OpenAI shuts down on 14 January 2027. The
+  request turns the model's reasoning off on OpenAI's own host and for
+  gateway names such as `openai/gpt-6-luna`; a model or setting you
+  configured is kept (#107, by @leninworld).
+- Python SDK: `import_documents` raises `ValueError` before it sends
+  anything when one call holds a document id twice. Before, a duplicate in
+  another batch replaced the first document, and one in the same batch came
+  back as a `GraphicleError` with status 400 (#106, by @leninworld; #105,
+  reported by @Pybsama).
+- Python SDK: `Memory.delete_all` with an `agent_id` or `run_id` and no
+  `user_id` forgets every session stored with that id, whoever owns it.
+  Before, it looked only at sessions stored without a user and reported
+  success with nothing deleted.
 - Graphify 0.9.132's resolver fixes: Go calls on composite literals and on
   receivers a factory call returns, method values stored in handler
   tables, and an exported `Service` kept apart from an unexported
@@ -62,6 +77,34 @@ cache schema 16).
 
 ### Fixed
 
+- `fix` works in a repository whose folder ends in a space, or whose project
+  folder starts with one (#104, by @leninworld).
+- Python SDK: concurrent first calls to `Memory.add` create one session
+  connector, so the same session is no longer stored twice, on one `Memory`
+  object (#109, by @leninworld) and across objects and processes
+  (`connector.add` takes `reuse`). `delete`, `update` and a repeated `add`
+  reach every copy an earlier version stored, and `get_all` and `search`
+  show such a session once (#108, reported by @Pybsama).
+- Graph engine: `update` and `watch` keep the node of a Go type that shares
+  its name with its file (`data.go`, `Data`), and link Java annotations and
+  C# enum members declared in unchanged files as a full build does.
+- Graph engine: calls to Lombok getters of fields of every type, to the
+  Swift method spelled exactly like the call, to explicit C# interface
+  implementations and to a component declared in the same function (JSX)
+  are linked.
+- Graph engine: a long Python function with many calls is read in linear
+  time, and a function under a second `@overload` group keeps its own line.
+- Graph engine: a function that calls one method of another file thousands of
+  times is linked in seconds.
+- Security: one crafted request of a few kilobytes, without a credential,
+  could stop a running service, because its JSON got past the parser's
+  nesting limit and used up the stack (RUSTSEC-2026-0650). `serde_json` is
+  updated from 1.0.151 to 1.0.157, which also fixes RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0659. Update any service that others can reach.
+- Security, graph engine: a private key or token that the edge of an excerpt
+  cuts in two is masked before the text goes to an LLM backend, a long
+  document on one line is checked like any other, and the error of a failed
+  download no longer repeats its URL.
 - `update` and `watch` match a full build when a Go file adds or drops a
   declaration its package's other files use, and when a Python package's
   `__init__.py` changes what it exports, from Graphify.
@@ -87,7 +130,6 @@ cache schema 16).
   Graphify.
 - LLM-extracted edges are not marked as extracted from the syntax tree,
   and rationale stubs are dropped, from Graphify.
-
 
 ## 0.1.27 - 2026-12-19
 
