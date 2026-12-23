@@ -21,13 +21,18 @@
 //!    (`\u0026`);
 //! 5. URL userinfo (`scheme://user:password@host`, and `scheme://TOKEN@host`
 //!    unless the name is a short plain user name such as `git`);
-//! 6. token formats: AWS key ids, GitHub tokens (also the installation token
+//! 6. cookies: the values of a `Cookie` header, the first value of a
+//!    `Set-Cookie` header, and those of a cookie passed to `curl`
+//!    ([`mask_cookies`]);
+//! 7. token formats: AWS key ids, GitHub tokens (also the installation token
 //!    with a JWT, `ghs_<id>_<jwt>`, and `ghr_`), GitHub fine-grained tokens,
 //!    OpenAI and Anthropic keys, Slack, Stripe, Google API keys, GitLab, JWTs
 //!    (also with a tiny payload), Voyage `pa-`, Resend `re_` and Supabase
-//!    `sb_secret_` keys;
-//! 7. base64 runs of 80 or more characters, also when wrapped over lines;
-//! 8. the code graph's shape rule ([`graphicle::security::redact_secrets`]) as
+//!    `sb_secret_` keys, the vendors of [`PREFIXED`] (npm, Hugging Face,
+//!    Docker, Groq, Databricks, Slack app tokens and others) and Slack and
+//!    Discord webhook URLs;
+//! 8. base64 runs of 80 or more characters, also when wrapped over lines;
+//! 9. the code graph's shape rule ([`graphicle::security::redact_secrets`]) as
 //!    a final net, whose marker is `[redacted]`, on lines up to 32 KiB.
 //!
 //! A boundary is any character that is not a letter or digit, or a
@@ -53,7 +58,7 @@ const NET_MARKER: &str = graphicle::security::REDACTED_MARKER;
 /// (`capture_policy.redaction_rules`). Stored turns without it are cleaned
 /// again when the store is opened ([`redact_stored`]); a change to the rules
 /// that should reach stored turns changes it.
-pub const REDACTION_RULES: &str = "2026-12-01";
+pub const REDACTION_RULES: &str = "2026-12-23";
 /// How the policy describes what it does with credentials.
 pub const CREDENTIALS_POLICY: &str =
     "masked where they match known credential shapes (best effort, not a guarantee)";
@@ -171,6 +176,213 @@ static VENDOR: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+/// Vendor tokens whose prefix and length are published or fixed by the
+/// vendor (the list was compared with claude-mem's
+/// `src/utils/redaction.ts`). Each alternative names the characters and the
+/// least length of what follows the prefix, so an identifier that only
+/// starts the same way (`npm_config_cache`, `hf_hub_download`,
+/// `gsk_render_node_unref`) is not one: its words are cut by `_`. What is
+/// left to chance is decided by [`prefixed_token`].
+static PREFIXED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?:^|\\[nrt]|[^A-Za-z0-9])(?P<v>",
+        // Package registries, model hubs and inference providers.
+        r"npm_[A-Za-z0-9]{36,}|pypi-AgE[A-Za-z0-9_-]{50,}|hf_[A-Za-z0-9]{30,}",
+        r"|gsk_[A-Za-z0-9]{48,}|xai-[A-Za-z0-9_]{70,}|pplx-[A-Za-z0-9]{48,}",
+        r"|nvapi-[A-Za-z0-9_-]{32,}|r8_[A-Za-z0-9]{37,}",
+        // Slack app-level tokens; Docker Hub personal and organization tokens.
+        r"|xapp-[0-9]-[A-Z0-9]{8,}-[0-9]{8,}-[a-f0-9]{32,}",
+        r"|dckr_(?:pat|oat)_[A-Za-z0-9_-]{27,}",
+        // Databricks personal access tokens and OAuth secrets.
+        r"|(?:dapi|dose)[a-f0-9]{32}(?:-[0-9]{1,2})?",
+        // GitLab deploy, runner and other tokens (`glpat-` is in `TOKENS`).
+        r"|gl(?:dt|rt|ptt|cbt|ft|imt|oas|soat|agent)-[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*",
+        // Hosting, storage and secrets.
+        r"|do[opr]_v1_[a-f0-9]{64}|HRKU-AA[A-Za-z0-9_-]{50,}|pul-[a-f0-9]{40}",
+        r"|hv[sbr]\.[A-Za-z0-9_-]{24,}|dp\.(?:pt|st|ct|sa|scim|audit)\.(?:[a-z0-9_-]+\.)?[A-Za-z0-9]{40,}",
+        r"|sbp_[a-f0-9]{40}|tskey-[a-z]+-[A-Za-z0-9]{8,}-[A-Za-z0-9]{20,}|AGE-SECRET-KEY-1[0-9A-Z]{58}",
+        // Work tools, mail, payments and monitoring.
+        r"|lin_api_[A-Za-z0-9]{40,}|ntn_[A-Za-z0-9]{40,}|figd_[A-Za-z0-9_-]{36,}",
+        r"|pat[A-Za-z0-9]{14}\.[a-f0-9]{64}|ATATT3[A-Za-z0-9_=-]{100,}|PMAK-[a-f0-9]{24}-[a-f0-9]{34}",
+        r"|SG\.[A-Za-z0-9_-]{20,24}\.[A-Za-z0-9_-]{40,}|shp(?:at|ca|pa|ss|ua)_[a-fA-F0-9]{32}",
+        r"|whsec_[A-Za-z0-9+/]{32,}={0,2}",
+        r"|sntryu_[a-f0-9]{64}|sntrys_[A-Za-z0-9+/]{20,}={0,2}_[A-Za-z0-9+/]{40,}",
+        r"|glsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}|glc_[A-Za-z0-9+/]{32,}={0,2}",
+        // Google OAuth access tokens.
+        r"|ya29\.[A-Za-z0-9_.-]{20,})",
+    ))
+    .unwrap()
+});
+
+/// Whether a [`PREFIXED`] match was generated rather than written. A written
+/// name is lower-case words joined by `-`, `_` or `.`
+/// (`nvapi-v2-compatible-endpoint`), or words with a capital each
+/// (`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`): generated text has a digit, or,
+/// in the formats that may hold none, capitals side by side in several places.
+fn prefixed_token(token: &str) -> bool {
+    // The digit of these prefixes says nothing about what follows.
+    if token.starts_with("r8_") || token.starts_with("ya29.") {
+        return token
+            .split_once(['_', '.'])
+            .is_some_and(|(_, body)| generated_key(body));
+    }
+    let word = |part: &str| {
+        part.len() >= 4
+            && part.bytes().all(|b| b.is_ascii_lowercase())
+            && !part.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    if !has_upper(token)
+        && token.split(['-', '_', '.', '/']).skip(1).any(word)
+        && !token.starts_with("lin_api_")
+    {
+        return false;
+    }
+    has_digit(token)
+        || (has_lower(token)
+            && token
+                .as_bytes()
+                .windows(2)
+                .filter(|pair| pair.iter().all(u8::is_ascii_uppercase))
+                .count()
+                >= 3)
+}
+
+/// The secret part of a Slack or Discord webhook URL: whoever holds it may
+/// post to the channel.
+static WEBHOOK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i:hooks\.slack\.com)/(?:services|workflows|triggers)/[TE][A-Z0-9]+/[A-Z0-9]+/(?:[0-9]+/)?(?P<v>[A-Za-z0-9]{20,})",
+        r"|(?i:discord(?:app)?\.com)/api/(?:v[0-9]+/)?webhooks/[0-9]{15,20}/(?P<q>[A-Za-z0-9_-]{50,})",
+    ))
+    .unwrap()
+});
+
+/// What a cookie list follows: a `Cookie` or `Set-Cookie` header, as text,
+/// as a JSON or code field, or escaped inside either.
+static COOKIE_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)(?:^|\\[nrt]|[^A-Za-z0-9_-])(?:(?P<set>set-cookie2?)|cookie)(?:\\*["'])?"#,
+        r#"[ \t]*:[ \t]*(?P<list>\[\s*)?(?:\\*["'`])?"#,
+    ))
+    .unwrap()
+});
+
+/// The same for a cookie passed to `curl` (`-b`, `--cookie`), on the
+/// command's own line.
+static COOKIE_OPTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\bcurl(?:[^\r\n\\]|\\[^nr\r\n])*?[ \t](?:-b[ \t]*|--cookie[ \t=]+)(?:\\*["'`])?"#)
+        .unwrap()
+});
+
+/// A cookie's name and `=` (RFC 6265: a token).
+fn cookie_name(text: &str) -> Option<usize> {
+    let end = text.find(|c: char| {
+        !(c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '!' | '#' | '%' | '*' | '+' | '-' | '.' | '^' | '_' | '|' | '~'
+            ))
+    })?;
+    (end > 0 && text[end..].starts_with('=')).then_some(end + 1)
+}
+
+/// A cookie value that says nothing secret: an attribute's (`Max-Age=3600`)
+/// or a flag's (`present=false` in a log line).
+fn plain_cookie(value: &str) -> bool {
+    ["true", "false", "none", "null"].contains(&value)
+        || (value.len() <= 6 && value.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The value at the start of `rest`: where it begins (after an opening quote)
+/// and ends, and where the text goes on after it. It ends at `;`, white space,
+/// a quote or a backslash; one in quotes ends at its closing quote.
+fn cookie_value(rest: &str) -> (usize, usize, usize) {
+    let ends = |c: char| matches!(c, ';' | '\\' | '"' | '\'' | '`') || c.is_whitespace();
+    if let Some(quoted) = rest.strip_prefix('"')
+        && let Some(end) = quoted.find(ends)
+        && end > 0
+        && quoted[end..].starts_with('"')
+    {
+        return (1, end + 1, end + 2);
+    }
+    let end = if rest.starts_with(MARKER) {
+        MARKER.len()
+    } else {
+        rest.find(ends).unwrap_or(rest.len())
+    };
+    (0, end, end)
+}
+
+/// Mask cookie values after `rule` ([`COOKIE_HEADER`], [`COOKIE_OPTION`]):
+/// every `name=value` of a `Cookie` list, the first of a `Set-Cookie` (its
+/// attributes stay), and the same in each string of a JSON list of them.
+/// Names stay. A value that begins as a template does (`$SID`, `${sid}`,
+/// `{sid}`, `<sid>`, `%s`) stays, and so does anything after the header that
+/// is no `name=value` (`cookie: string`, `Cookie: none`).
+fn mask_cookies(text: &str, rule: &Regex, masked: &mut Vec<String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut last, mut from) = (0, 0);
+    while let Some(found) = rule.captures_at(text, from) {
+        let whole = found.get(0).expect("the whole match");
+        if whole.as_str().starts_with("curl")
+            && [" && ", " || ", " | ", "; "]
+                .iter()
+                .any(|next| whole.as_str().contains(next))
+        {
+            // The option is another command's.
+            from = whole.start() + "curl".len();
+            continue;
+        }
+        let single = found.name("set").is_some();
+        let mut at = whole.end();
+        loop {
+            while let Some(name) = cookie_name(&text[at..]) {
+                let value = at + name;
+                let rest = &text[value..];
+                let (start, end, next) = cookie_value(rest);
+                let held = &rest[start..end];
+                let template = held.starts_with(['{', '<', '[', '='])
+                    || held.starts_with("%s")
+                    || held
+                        .strip_prefix('$')
+                        .is_some_and(|name| !name.starts_with(|c: char| c.is_ascii_digit()));
+                if !held.is_empty() && !template && !plain_cookie(held) {
+                    out.push_str(&text[last..value + start]);
+                    out.push_str(MARKER);
+                    last = value + end;
+                    masked.push(held.to_string());
+                }
+                at = value + next;
+                if single || !text[at..].starts_with(';') {
+                    break;
+                }
+                at += 1;
+                at += text[at..]
+                    .bytes()
+                    .take_while(|b| matches!(b, b' ' | b'\t'))
+                    .count();
+            }
+            // The next string of a JSON list.
+            let next = found.name("list").and_then(|_| {
+                let rest = &text[at..];
+                let close = rest
+                    .find(['"', '\n', ']'])
+                    .filter(|i| rest[*i..].starts_with('"'))?;
+                let comma = rest[close + 1..].trim_start().strip_prefix(',')?;
+                let open = comma.trim_start().strip_prefix('"')?;
+                Some(text.len() - open.len())
+            });
+            match next {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        from = at.max(whole.end());
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// A base64 run: one line of 80 or more characters, or lines of at least 40
 /// (as `base64` wraps them, also JSON-escaped `\n`) and the last line
 /// ([`mask_base64`] decides what of it is base64). A JSON escape before it
@@ -197,7 +409,7 @@ fn has_lower(text: &str) -> bool {
 /// Replace the value group (`v`, `q`, `s`, `d`, `e` or `t`) of every match of `rule` that
 /// `accept` takes, keeping the rest of the match; a value that is already a
 /// marker is left alone.
-fn mask(text: &str, rule: &Regex, accept: fn(&str) -> bool, count: &mut usize) -> String {
+fn mask(text: &str, rule: &Regex, accept: fn(&str) -> bool, masked: &mut Vec<String>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for found in rule.captures_iter(text) {
@@ -211,7 +423,7 @@ fn mask(text: &str, rule: &Regex, accept: fn(&str) -> bool, count: &mut usize) -
         out.push_str(&text[last..value.start()]);
         out.push_str(MARKER);
         last = value.end();
-        *count += 1;
+        masked.push(value.as_str().to_string());
     }
     out.push_str(&text[last..]);
     out
@@ -255,8 +467,29 @@ fn quoted_end(text: &str, from: usize, quote: u8, escapes: usize) -> usize {
 /// Mask the values of [`KEYED`]: a quoted value through its own closing
 /// quote ([`quoted_end`], so an escaped quote inside, at any level of
 /// escaping, does not end it), a bare value as matched. A bare scheme word
-/// alone (`Bearer $TOKEN`, where the token is a template) stays.
-fn mask_keyed(text: &str, count: &mut usize) -> String {
+/// alone (`Bearer $TOKEN`, where the token is a template) stays, and for a
+/// model so does a value that is code or a word ([`credential_value`]).
+fn mask_keyed(text: &str, reader: Reader, masked: &mut Vec<String>) -> String {
+    // A match never leaves its line, and most lines name no credential: only
+    // those that do are searched, so that a request of several megabytes is
+    // cleaned quickly.
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if KEY_NAME.is_match(line) {
+            out.push_str(&mask_keyed_line(line, reader, masked));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// What every key name of [`KEYED`] holds.
+static KEY_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)key|passw|credential|dsn|secret|token").unwrap());
+
+/// [`mask_keyed`] of one line, with its line break.
+fn mask_keyed_line(text: &str, reader: Reader, masked: &mut Vec<String>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     let mut pos = 0;
@@ -305,11 +538,21 @@ fn mask_keyed(text: &str, count: &mut usize) -> String {
             }
             closing.max(value.end())
         };
+        if reader == Reader::Model
+            && !credential_value(
+                &text[whole.start()..value.start()],
+                &text[value.start()..end],
+                found.name("v").is_none(),
+                &text[end..],
+            )
+        {
+            continue;
+        }
         out.push_str(&text[last..value.start()]);
         out.push_str(MARKER);
+        masked.push(text[value.start()..end].to_string());
         last = end;
         pos = pos.max(end);
-        *count += 1;
     }
     out.push_str(&text[last..]);
     out
@@ -388,7 +631,7 @@ fn pem_body(text: &str, from: usize) -> usize {
 /// it (code that names it) loses the header only. Text between a header
 /// and an END line that holds code (`{ } ( ) ;`) is not a key block: code
 /// that names both lines keeps what lies between them.
-fn mask_pem(text: &str, count: &mut usize) -> String {
+fn mask_pem(text: &str, masked: &mut Vec<String>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     while let Some(begin) = PEM_BEGIN.find_at(text, last) {
@@ -400,7 +643,7 @@ fn mask_pem(text: &str, count: &mut usize) -> String {
         };
         out.push_str(&text[last..begin.start()]);
         out.push_str(MARKER);
-        *count += 1;
+        masked.push(text[begin.start()..end].to_string());
         last = end;
     }
     out.push_str(&text[last..]);
@@ -439,7 +682,7 @@ fn prose_word(text: &str) -> bool {
 /// a value), so the first word of a following line (`INFO:`, `2026-…`) is
 /// never taken, and a last line that is a word of prose (`Done`, `ok`) is
 /// not part of the run. A line of 80 or more is a run of its own.
-fn mask_base64(text: &str, count: &mut usize) -> String {
+fn mask_base64(text: &str, masked: &mut Vec<String>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for found in BASE64.captures_iter(text) {
@@ -450,7 +693,7 @@ fn mask_base64(text: &str, count: &mut usize) -> String {
         let lines = run_lines(run);
         let width = |k: usize| lines[k].1 - lines[k].0;
         let whole = |k: usize| k + 1 < lines.len() || key_line_ends(&text[value.end()..]);
-        let mut masked: Vec<(usize, usize)> = Vec::new();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut first = 0;
         while first < lines.len() {
             let wrap = width(first);
@@ -478,8 +721,8 @@ fn mask_base64(text: &str, count: &mut usize) -> String {
                 }
             }
             let (start, end) = (lines[first].0, lines[next - 1].1);
-            if base64_run(&run[start..end]) {
-                masked.push((start, end));
+            if base64_run(&run[start..end]) && !(start == 0 && integrity(&text[..value.start()])) {
+                ranges.push((start, end));
                 first = next;
             } else if tail {
                 // The last line may begin a run of its own.
@@ -488,11 +731,11 @@ fn mask_base64(text: &str, count: &mut usize) -> String {
                 first = next;
             }
         }
-        for (start, end) in masked {
+        for (start, end) in ranges {
             out.push_str(&text[last..value.start() + start]);
             out.push_str(MARKER);
+            masked.push(run[start..end].to_string());
             last = value.start() + end;
-            *count += 1;
         }
     }
     out.push_str(&text[last..]);
@@ -535,10 +778,29 @@ fn base64_run(run: &str) -> bool {
         && !body().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Whether what precedes a base64 run says that it is a subresource
+/// integrity digest (`sha512-…` in a lock file): public, not a credential.
+fn integrity(before: &str) -> bool {
+    ["sha256-", "sha384-", "sha512-"]
+        .iter()
+        .any(|algorithm| before.ends_with(algorithm))
+}
+
 /// Longest line the code graph's rule is applied to. Its engine backtracks,
 /// and a line it cannot finish comes back redacted whole; longer lines (a
 /// large tool output on one line) keep the rules above only.
 const NET_LINE_MAX: usize = 32 * 1024;
+
+/// What every shape of the code graph's rule holds. Its engine is slow (two
+/// seconds a megabyte), so a line without any of these is not given to it; a
+/// shape added to that rule needs its literal here
+/// (`the_net_sees_every_shape_of_the_graphs_rule`).
+static NET_HINT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"AKIA|ASIA|gh[pousr]_|github_pat_|xox[abeoprs]-|[sr]k_(?:live|test)_|sk-|AIza|eyJ|Bearer |://|PRIVATE KEY",
+    )
+    .unwrap()
+});
 
 /// [`graphicle::security::redact_secrets`] on each line up to
 /// [`NET_LINE_MAX`] bytes. A JSON-escaped line break (`\\n`) ends a line
@@ -547,7 +809,7 @@ const NET_LINE_MAX: usize = 32 * 1024;
 fn net(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut push = |line: &str| {
-        if line.len() <= NET_LINE_MAX {
+        if line.len() <= NET_LINE_MAX && NET_HINT.is_match(line) {
             out.push_str(&graphicle::security::redact_secrets(line));
         } else {
             out.push_str(line);
@@ -572,35 +834,155 @@ fn net(text: &str) -> String {
     out
 }
 
+/// Who reads the masked text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reader {
+    /// The store: a captured turn, where a value after a credential's name is
+    /// masked whatever it is.
+    Store,
+    /// A model that is asked about code: `let token = next(input);` must stay
+    /// code ([`credential_value`]).
+    Model,
+}
+
+/// Values that name or describe a credential instead of being one: types,
+/// words of a form and placeholders (`password: string`, `type="password"`,
+/// `client_secret`, `credentials: "same-origin"`, `xxxx`).
+static DESCRIBED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)^(?:(?:[a-z]+[_. -])*(?:pass(?:word|wd)|token|secret|key|credential|string|str|text|bytes",
+        r"|bytearray|number|int|integer|bool|boolean|any|object|none|null|nil|undefined|true|false",
+        r"|required|optional|hidden|include|omit|same-origin|bearer|basic|env)s?|[x*.•-]+)$",
+    ))
+    .unwrap()
+});
+
+/// Words joined by `.`, `/`, `_` or `:` (`auth.token.invalid`,
+/// `settings.SECRET_KEY`, `vault/path`): a name, not a value. Not by `-`, as passphrases are.
+static WORDS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^_*[A-Za-z]+(?:[._/:]+[A-Za-z]+)+$").unwrap());
+
+/// Names of algorithms and types that hold digits (`base64UrlEncoded`,
+/// `EMPTY_SHA256_DIGEST`, `Uint8Array`), which say nothing of a value.
+static NUMBERED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:base|sha|md|utf|u?int|float|hex|aes|rsa|hs|es)_?[0-9]+").unwrap()
+});
+
+/// Whether the value after a credential's name is written out, for
+/// [`Reader::Model`]. `before` is the match up to the value, `after` the text
+/// behind it.
+/// * Quoted: yes, unless it is a template, prose or a description.
+/// * `NAME=value`, as an environment file or a shell has it: yes.
+/// * `name: value` or `name=value` alone on its line, as YAML and INI files
+///   have it: unless it is a type.
+/// * Any other bare value is an expression of code unless it looks generated.
+fn credential_value(before: &str, value: &str, quoted: bool, after: &str) -> bool {
+    let dollar = value
+        .strip_prefix('$')
+        .is_some_and(|name| !name.starts_with(|c: char| c.is_ascii_digit()));
+    let template = dollar
+        || value.starts_with(['{', '<', '%'])
+        || value.contains("${")
+        || value.contains("{{");
+    if template || value.len() < 4 {
+        return false;
+    }
+    let spaced = value.contains(char::is_whitespace);
+    if quoted {
+        return !(DESCRIBED.is_match(value)
+            || WORDS.is_match(value)
+            || (spaced && (!has_digit(value) || value.split_whitespace().count() >= 4)));
+    }
+    if spaced {
+        // `Bearer <token>`: the scheme's own rule decides.
+        return value
+            .split_whitespace()
+            .last()
+            .is_some_and(|token| bearer_token(token) || basic_credentials(token));
+    }
+    let written = value;
+    let value = value.trim_end_matches([',', ';', ')', ']', '}', '`', '.']);
+    // A closing bracket belongs to a call around it.
+    let inside = written[value.len()..].contains([')', ']', '}']);
+    if value.len() < 4
+        || value.contains(['(', '[', '{', '<', '>', '|', '`'])
+        || value.contains("::")
+        || value.contains("->")
+        || DESCRIBED.is_match(value)
+        || (value.len() < 8 && value.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let name = before.trim_end_matches(['=', ':', ' ', '\t', '"', '\'', '\\']);
+    let name = name
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+    if before.ends_with('=') && has_upper(name) && !has_lower(name) && !inside {
+        return true;
+    }
+    let plain = NUMBERED.replace_all(value, "");
+    let digits = plain.bytes().filter(u8::is_ascii_digit).count();
+    let line_ends = !inside && (after.is_empty() || line_break(after) > 0);
+    if line_ends && (before.trim_end().ends_with(':') || before.ends_with('=')) {
+        // A type's name: letters only, with a capital (`SecretStr`).
+        return !(WORDS.is_match(value)
+            || (has_upper(value)
+                && value.bytes().all(|b| b.is_ascii_alphanumeric())
+                && digits == 0));
+    }
+    let member = value.contains('.') || (value.contains('_') && !has_upper(value));
+    digits >= 2 && !member && ((has_upper(value) && has_lower(value)) || value.len() >= 16)
+}
+
 /// Mask credential-shaped text; returns the text and how many credentials
 /// were masked.
 pub(crate) fn redact(text: &str) -> (String, usize) {
-    let mut count = 0;
-    let out = mask_pem(text, &mut count);
+    let mut masked = Vec::new();
+    let out = redact_into(text, Reader::Store, &mut masked);
+    (out, masked.len())
+}
+
+/// [`redact`] for `reader`, with what was masked, in the order the rules
+/// found it.
+pub(crate) fn redact_into(text: &str, reader: Reader, masked: &mut Vec<String>) -> String {
+    let out = mask_pem(text, masked);
+    // Before the keyed values: a cookie named `session_token` is one value of
+    // its list, which goes on after it.
+    let out = mask_cookies(&out, &COOKIE_HEADER, masked);
+    let out = mask_cookies(&out, &COOKIE_OPTION, masked);
     // A keyed match can end where the next key begins (an empty value
     // escaped twice): masking again until nothing changes catches that key.
-    let mut out = mask_keyed(&out, &mut count);
+    let mut out = mask_keyed(&out, reader, masked);
     for _ in 0..4 {
-        let again = mask_keyed(&out, &mut count);
+        let again = mask_keyed(&out, reader, masked);
         if again == out {
             break;
         }
         out = again;
     }
-    let out = mask(&out, &BEARER, bearer_token, &mut count);
-    let out = mask(&out, &BASIC, basic_credentials, &mut count);
-    let out = mask(&out, &PRESIGNED, any, &mut count);
-    let out = mask(&out, &USERINFO, credential_userinfo, &mut count);
-    let out = mask(&out, &GITHUB, github_token, &mut count);
-    let out = mask(&out, &TOKENS, token_shape, &mut count);
-    let out = mask(&out, &VENDOR, generated_key, &mut count);
-    let out = mask_base64(&out, &mut count);
+    let out = mask(&out, &BEARER, bearer_token, masked);
+    let out = mask(&out, &BASIC, basic_credentials, masked);
+    let out = mask(&out, &PRESIGNED, any, masked);
+    let out = mask(&out, &USERINFO, credential_userinfo, masked);
+    let out = mask(&out, &GITHUB, github_token, masked);
+    let out = mask(&out, &TOKENS, token_shape, masked);
+    let out = mask(&out, &VENDOR, generated_key, masked);
+    let out = mask(&out, &PREFIXED, prefixed_token, masked);
+    let out = mask(&out, &WEBHOOK, any, masked);
+    let out = mask_base64(&out, masked);
     let last = net(&out);
-    count += last
+    let found = last
         .matches(NET_MARKER)
         .count()
         .saturating_sub(out.matches(NET_MARKER).count());
-    (last, count)
+    // The net says what it left, not what it took.
+    masked.extend(std::iter::repeat_n(String::new(), found));
+    if reader == Reader::Model && found > 0 && !text.contains(NET_MARKER) {
+        // One marker, which `fix` refuses to write into a file.
+        return last.replace(NET_MARKER, MARKER);
+    }
+    last
 }
 
 /// [`redact`] on every string of a JSON value; returns how many credentials
@@ -679,10 +1061,10 @@ fn capture_connectors(db: &Connection) -> Result<Vec<Value>> {
 }
 
 /// Captured turns of a connector table not yet under these rules: document
-/// ids of a client's turns (`claude-code:`, `codex:`, `muse:`) whose metadata
-/// records no [`REDACTION_RULES`].
+/// ids of a client's turns (`claude-code:`, `codex:`, `muse:`, `cursor:`,
+/// `opencode:`) whose metadata records no [`REDACTION_RULES`].
 fn pending_filter() -> &'static str {
-    "(id LIKE 'claude-code:%' OR id LIKE 'codex:%' OR id LIKE 'muse:%') AND metadata NOT LIKE ?"
+    "(id LIKE 'claude-code:%' OR id LIKE 'codex:%' OR id LIKE 'muse:%' OR id LIKE 'cursor:%' OR id LIKE 'opencode:%') AND metadata NOT LIKE ?"
 }
 
 fn rules_pattern() -> String {
@@ -824,7 +1206,8 @@ fn redact_versions(db: &Connection, connector: &str, document: &str) -> Result<(
         params![connector, document],
     )? {
         let old = s(&row, "sha256");
-        let Some((content, metadata, _)) = rework(s(&row, "content"), s(&row, "metadata")) else {
+        let Some((content, metadata, changed)) = rework(s(&row, "content"), s(&row, "metadata"))
+        else {
             continue;
         };
         let sha = graphicle_memory::text::sha256(content.as_bytes());
@@ -1347,6 +1730,368 @@ mod tests {
         assert!(out.starts_with(path), "{out}");
         for line in lines {
             assert!(!out.contains(line), "{out}");
+        }
+    }
+
+    /// A run of `length` characters drawn from `alphabet` in a fixed, mixed
+    /// order: a stand-in for what a vendor generates.
+    fn run(alphabet: &str, length: usize) -> String {
+        let letters: Vec<char> = alphabet.chars().collect();
+        (0..length)
+            .map(|i| letters[(i * 17 + i / 3 + 5) % letters.len()])
+            .collect()
+    }
+    const MIXED: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    const HEX: &str = "0123456789abcdef";
+
+    /// Every vendor's token alone in text, as a tool prints it: no key name
+    /// before it.
+    #[test]
+    fn vendor_tokens_are_masked_without_a_key_name() {
+        let tokens = [
+            format!("npm_{}", run(MIXED, 36)),
+            format!("pypi-AgE{}", run(MIXED, 60)),
+            format!("hf_{}", run(MIXED, 34)),
+            // Older Hugging Face tokens hold letters only.
+            format!("hf_{}", run(LETTERS, 34)),
+            format!("gsk_{}", run(MIXED, 52)),
+            format!("xai-{}", run(MIXED, 78)),
+            format!("pplx-{}", run(MIXED, 48)),
+            format!("nvapi-{}", run(MIXED, 64)),
+            format!("r8_{}", run(MIXED, 37)),
+            format!(
+                "xapp-1-A0{}-{}-{}",
+                "7K2M9Q4XZ",
+                "6081234567890",
+                run(HEX, 64)
+            ),
+            format!("dckr_pat_{}", run(MIXED, 27)),
+            format!("dckr_oat_{}", run(MIXED, 32)),
+            format!("dapi{}", run(HEX, 32)),
+            format!("dapi{}-3", run(HEX, 32)),
+            format!("dose{}", run(HEX, 32)),
+            format!("gldt-{}", run(MIXED, 20)),
+            format!("glrt-t3_{}", run(MIXED, 24)),
+            format!("dop_v1_{}", run(HEX, 64)),
+            format!("HRKU-AA{}", run(MIXED, 58)),
+            format!("pul-{}", run(HEX, 40)),
+            format!("hvs.{}", run(MIXED, 90)),
+            format!("dp.pt.{}", run(MIXED, 43)),
+            format!("dp.st.prd.{}", run(MIXED, 43)),
+            format!("sbp_{}", run(HEX, 40)),
+            format!("tskey-auth-{}-{}", run(MIXED, 12), run(MIXED, 32)),
+            format!(
+                "AGE-SECRET-KEY-1{}",
+                run("0123456789ACDEFGHJKLMNPQRSTUVWXYZ", 58)
+            ),
+            format!("lin_api_{}", run(MIXED, 40)),
+            format!("ntn_{}", run(MIXED, 46)),
+            format!("figd_{}", run(MIXED, 40)),
+            format!("pat{}.{}", run(MIXED, 14), run(HEX, 64)),
+            format!("ATATT3{}", run(MIXED, 180)),
+            format!("PMAK-{}-{}", run(HEX, 24), run(HEX, 34)),
+            format!("SG.{}.{}", run(MIXED, 22), run(MIXED, 43)),
+            format!("shpat_{}", run(HEX, 32)),
+            format!("whsec_{}", run(MIXED, 32)),
+            format!("sntryu_{}", run(HEX, 64)),
+            format!("glsa_{}_{}", run(MIXED, 32), run(HEX, 8)),
+            format!("glc_{}", run(MIXED, 60)),
+            format!("ya29.{}", run(MIXED, 120)),
+        ];
+        for token in &tokens {
+            for text in [
+                format!("output: {token} end"),
+                token.clone(),
+                format!("(\"{token}\")."),
+                format!(r#"{{"stdout":"done\n{token}\nnext"}}"#),
+            ] {
+                let out = check(&text, &[token.as_str()], &[]);
+                assert_eq!(out.matches(MARKER).count(), 1, "{text} -> {out}");
+            }
+        }
+        let slack = run(MIXED, 24);
+        let discord = run(MIXED, 68);
+        assert_eq!(
+            check(
+                &format!("curl https://hooks.slack.com/services/T0A1B2C3D/B0A1B2C3D/{slack} -d x"),
+                &[slack.as_str()],
+                &[]
+            ),
+            "curl https://hooks.slack.com/services/T0A1B2C3D/B0A1B2C3D/[credential redacted] -d x"
+        );
+        check(
+            &format!("https://discord.com/api/webhooks/123456789012345678/{discord}"),
+            &[discord.as_str()],
+            &["webhooks/123456789012345678/"],
+        );
+    }
+
+    /// Cookie values go, names and a `Set-Cookie`'s attributes stay.
+    #[test]
+    fn cookie_values_are_masked_in_headers_and_curl_calls() {
+        let (one, two) = ("s3cr3tSess", "Zx81qw");
+        for (text, expected) in [
+            (
+                format!("> Cookie: sessionid={one}; csrftoken={two}; theme=dark"),
+                "> Cookie: sessionid=[credential redacted]; csrftoken=[credential redacted]; theme=[credential redacted]",
+            ),
+            (
+                format!("< Set-Cookie: sid={one}; Path=/; HttpOnly; Max-Age=3600"),
+                "< Set-Cookie: sid=[credential redacted]; Path=/; HttpOnly; Max-Age=3600",
+            ),
+            (
+                format!("curl -s -H 'Cookie: session_token={one}; a={two}' https://h/x"),
+                "curl -s -H 'Cookie: session_token=[credential redacted]; a=[credential redacted]' https://h/x",
+            ),
+            (
+                format!(r#"{{"headers":{{"cookie":"sid={one}","accept":"*/*"}}}}"#),
+                r#"{"headers":{"cookie":"sid=[credential redacted]","accept":"*/*"}}"#,
+            ),
+            (
+                format!(r#"{{"set-cookie": ["sid={one}; Secure"]}}"#),
+                r#"{"set-cookie": ["sid=[credential redacted]; Secure"]}"#,
+            ),
+            (
+                format!(r#"{{"cmd":"curl -H \"Cookie: sid={one}\" https://h\nls"}}"#),
+                r#"{"cmd":"curl -H \"Cookie: sid=[credential redacted]\" https://h\nls"}"#,
+            ),
+            (
+                format!("curl https://h/x -b 'sid={one}; b={two}' -o out"),
+                "curl https://h/x -b 'sid=[credential redacted]; b=[credential redacted]' -o out",
+            ),
+            (
+                format!("curl --cookie sid={one} https://h/x"),
+                "curl --cookie sid=[credential redacted] https://h/x",
+            ),
+            (
+                format!("curl -H 'Cookie: a={one}' -b \"b={two}\" https://h/x"),
+                "curl -H 'Cookie: a=[credential redacted]' -b \"b=[credential redacted]\" https://h/x",
+            ),
+            (
+                format!("Cookie: sid=\"{one}\";\tb={two}"),
+                "Cookie: sid=\"[credential redacted]\";\tb=[credential redacted]",
+            ),
+            (
+                format!("\"Set-Cookie\": [\n  \"sid={one}; HttpOnly\",\n  \"b={two}; Secure\"\n]"),
+                "\"Set-Cookie\": [\n  \"sid=[credential redacted]; HttpOnly\",\n  \"b=[credential redacted]; Secure\"\n]",
+            ),
+            (
+                format!("Cookie: auth=$2b$12${one}"),
+                "Cookie: auth=[credential redacted]",
+            ),
+            (
+                format!("fetch(url, {{ headers: {{ Cookie: `sid={one}` }} }})"),
+                "fetch(url, { headers: { Cookie: `sid=[credential redacted]` } })",
+            ),
+        ] {
+            assert_eq!(check(&text, &[one, two], &[]), expected);
+        }
+    }
+
+    /// What code, logs and prose hold that begins like a token or a cookie:
+    /// identifiers, hashes, ids, paths and templates. Nothing of it changes.
+    #[test]
+    fn ordinary_code_hashes_and_ids_are_not_vendor_tokens() {
+        let sha1 = run(HEX, 40);
+        let sha256 = run(HEX, 64);
+        let mut texts: Vec<String> = [
+            "npm_config_cache=/tmp/npm npm_package_name npm_lifecycle_event",
+            "process.env.npm_config_registry_with_a_very_long_name_indeed_here",
+            "from huggingface_hub import hf_hub_download, hf_hub_url",
+            "class hf_TokenizerFastConfigurationLoaderUtils: pass",
+            "gsk_render_node_unref (node); gsk_gl_shader_args_builder_set_float (b, 1);",
+            "GskRenderNodeTypeAndOtherVeryLongIdentifiersWithoutDigitsInsideThem",
+            "xai-compatible-endpoint and nvapi-compatible-endpoint-configuration-for-tests",
+            "pplx-embed-context-v1 and pplx-70b-online",
+            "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(name)",
+            "void r8_synthesizeLambdaClassForInterfaceCall() {}",
+            "git checkout nvapi-v2-compatible-endpoint-configuration",
+            "glagent-worker-node-01.cluster.local",
+            "/opt/glc_v2/linux/amd64/bin/collector/server",
+            "nvapi-cuda12-driver-compatibility-layer",
+            "ya29.some-long-hostname.example.com",
+            "INFO request done cookie: present=false status=200",
+            "const cfg = { cookie: secure!==false };",
+            "Note on cookie: max-age=3600",
+            "curl -fsSL https://example.test/ok && make -b MODE=release",
+            "import xapp; xapp-applet-window-list; org.x.xapp-status",
+            "dapi_client = DapiClient(); dapibus dapi-server-port",
+            "the dose dosed doses; dosebadge",
+            "docker pull dckr/pat:latest; dckr_pat_example",
+            "glrt-statistic-for-the-model and gldt-files",
+            "SG.Tables.Rows sg.a.b System.SG.Window",
+            "hvs.enabled=true hvs.component-registry-configuration-loader",
+            "dp.pt.x dp.st.staging dp.ct",
+            "re_compile sbp_reading pul-request lin_api_client ntn_model figd_theme",
+            "pattern.replace(patches) pathological.example",
+            "ya29.com ya29.example.org",
+            "whsec_ is the prefix of a signing secret",
+            "whsec_placeholder_value_goes_here_in_docs",
+            "https://hooks.slack.com/services/ is where webhooks live",
+            "https://discord.com/api/webhooks/{id}/{token}",
+            "PMAK-xxxxxxxx AGE-SECRET-KEY-1 HRKU-AA",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "arn:aws:iam::123456789012:role/deploy",
+            "sha512-q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeA==",
+            // Cookies in code, types, templates and prose.
+            "cookie: string; cookies: Record<string, string>",
+            "Cookie: none was sent, so the login failed.",
+            "const header = { Cookie: `sid=${sid}` };",
+            "curl -H \"Cookie: sid=$SID\" https://h/x",
+            "'Cookie': f'sid={sid}'",
+            "Set-Cookie: <name>=<value>; Path=/",
+            "setCookie(name, value); getCookie('theme=dark')",
+            "document.cookie.split('; ').find(row => row.startsWith('sid='))",
+            "git checkout -b feature/a=b",
+            r#"{"command":"curl https://h/x\ngit checkout -b fix=1"}"#,
+            "curl -b cookies.txt -c cookies.txt --cookie-jar a=b https://h/x",
+            "The cookie jar: a=b holds in both.",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        texts.extend([
+            format!("commit {sha1}"),
+            format!("sha256:{sha256}"),
+            format!("image@sha256:{sha256} index-{sha1}.js"),
+            format!("\"integrity\": \"{sha256}\""),
+            format!("api{sha1} adapi{sha1} pul_{sha1}"),
+            format!(
+                "/nix/store/{}-npm-10.8.2",
+                run("0123456789abcdfghijklmnpqrsvwxyz", 32)
+            ),
+        ]);
+        for text in &texts {
+            let (out, count) = redact(text);
+            assert_eq!((out.as_str(), count), (text.as_str(), 0), "{text}");
+        }
+    }
+
+    /// A stored turn that an earlier rules version already cleaned is still
+    /// cleaned by this one.
+    #[test]
+    fn a_turn_marked_with_earlier_rules_is_reworked() {
+        let token = format!("npm_{}", run(MIXED, 36));
+        let stored = serde_json::json!({"title":"T","provider_metadata":{
+            "capture_policy":{"redaction_rules":"2026-12-01","credentials_redacted":2}}});
+        let (content, metadata, changed) =
+            rework(&format!("tool Bash output: {token}"), &stored.to_string()).unwrap();
+        assert!(changed && !content.contains(&token), "{content}");
+        assert!(
+            metadata.contains("\"credentials_redacted\":3")
+                && metadata.contains(&format!("\"redaction_rules\":\"{REDACTION_RULES}\"")),
+            "{metadata}"
+        );
+    }
+
+    fn sent(text: &str) -> String {
+        redact_into(text, Reader::Model, &mut Vec::new())
+    }
+
+    /// Code about credentials stays code for a model; credentials written out
+    /// in code, configuration and shell lines go.
+    #[test]
+    fn a_model_reads_code_but_no_written_out_credential() {
+        for code in [
+            "let token = next_token(input)?;",
+            "const token = localStorage.getItem('session');",
+            "token = self.tokens[index]",
+            "fn login(user: &str, password: &str, token: Option<Token>) -> Result<()> {",
+            "password: string;",
+            "  password: SecretStr",
+            "    token: bytes",
+            "class Settings:\n    api_key: str\n    secret: SecretStr\n",
+            "<input name=\"pw\" type=\"password\" password=\"true\">",
+            "fetch(url, { credentials: \"same-origin\" })",
+            "error(token: \"auth.token.invalid\")",
+            "if password == other.password { return Ok(token) }",
+            "label = { password: \"Enter your password\", token: \"${TOKEN}\" }",
+            "MAX_TOKEN=4096",
+            "password: \"Must be at least 8 characters\"",
+            "const token = base64UrlEncoded;",
+            "let secret = EMPTY_SHA256_DIGEST;",
+            "connect(PASSWORD=user_input)",
+            "token: Uint8Array",
+            "client(\n    token=self._token,\n    secret=settings.SECRET_KEY,\n    api_key=api_key,\n)",
+            "secret = os.environ[\"CLIENT_SECRET\"]",
+            "token = base64_decode2(value)",
+            "\"integrity\": \"sha512-cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ffAAzz==\"",
+        ] {
+            assert_eq!(sent(code), code);
+        }
+        for (text, secret) in [
+            ("DB_PASSWORD=letmein", "letmein"),
+            ("export API_TOKEN=abcd1234", "abcd1234"),
+            ("password: letmein\nuser: app", "letmein"),
+            ("db:\n  password: Hunter2x\n", "Hunter2x"),
+            ("password = \"hunter2\"", "hunter2"),
+            (
+                "password = \"correct-horse-battery-staple\"",
+                "correct-horse",
+            ),
+            ("password = \"$9kL2mP8qR4vW7xZ\"", "9kL2mP8qR4vW7xZ"),
+            ("[db]\npassword=MyS3cretPass\n", "MyS3cretPass"),
+            ("{\"client_secret\":\"q8Zr42LmX\"}", "q8Zr42LmX"),
+            ("connect(password='correcthorse')", "correcthorse"),
+            ("api_key = Ab12Cd34Ef56", "Ab12Cd34Ef56"),
+            (
+                "Authorization: Bearer abcdefghijklmnop0123",
+                "abcdefghijklmnop0123",
+            ),
+            ("redis://:s3cret@cache/0", "s3cret"),
+        ] {
+            let out = sent(text);
+            assert!(
+                !out.contains(secret) && out.contains(MARKER),
+                "{text} -> {out}"
+            );
+            assert_eq!(sent(&out), out, "{text}");
+        }
+        // Every credential the store's rules know by its own shape is masked for
+        // a model too, with one marker.
+        for token in [
+            format!("ghp_{}", "a1B2".repeat(9)),
+            format!("npm_{}", run(MIXED, 36)),
+            format!("sk-ant-api03-{}", run(MIXED, 40)),
+            jwt(),
+        ] {
+            assert_eq!(
+                sent(&format!("see {token} here")),
+                format!("see {MARKER} here")
+            );
+        }
+    }
+
+    /// Each alternative of the code graph's rule, alone in a line that no other
+    /// rule here has touched, still reaches it.
+    #[test]
+    fn the_net_sees_every_shape_of_the_graphs_rule() {
+        let long = run(MIXED, 44);
+        for secret in [
+            format!("AKIA{}", run("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", 16)),
+            format!("ASIA{}", run("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", 16)),
+            format!("ghp_{long}"),
+            format!("gho_{long}"),
+            format!("ghu_{long}"),
+            format!("ghs_{long}"),
+            format!("ghr_{long}"),
+            format!("github_pat_{long}"),
+            format!("xoxb-{long}"),
+            format!("xoxe-{long}"),
+            format!("sk_live_{long}"),
+            format!("rk_test_{long}"),
+            format!("sk-ant-{long}"),
+            format!("sk-{long}"),
+            format!("AIza{}", run(MIXED, 35)),
+            jwt(),
+            format!("Bearer {long}"),
+            "https://user:Fake9Pass@host/x".to_string(),
+            "-----BEGIN PRIVATE KEY-----".to_string(),
+        ] {
+            let line = format!("see {secret} here");
+            let whole = graphicle::security::redact_secrets(&line);
+            assert_ne!(whole, line, "no shape of the rule: {secret}");
+            assert_eq!(net(&line), whole);
         }
     }
 }

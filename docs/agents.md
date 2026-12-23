@@ -398,8 +398,8 @@ connect muse --hooks` ([Muse Code](muse-code.md#session-memory)).
   memories and the latest turns, at most 8,000 characters. Reviewed memories
   are decisions, procedures and notes that a person approved in the app.
 - Text inside `<private>…</private>` is dropped, and credentials that match
-  known shapes (keys, tokens, URL credentials, presigned-URL signatures,
-  long base64 runs) are masked, before anything is stored. This is best
+  known shapes (keys, tokens, cookies, URL credentials, presigned-URL
+  signatures, long base64 runs) are masked, before anything is stored. This is best
   effort, not a guarantee: keep secrets inside `<private>` when it matters.
   No model is called.
 - Only what a person typed starts a turn, including messages sent while the
