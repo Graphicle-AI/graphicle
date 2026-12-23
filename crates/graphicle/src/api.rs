@@ -36,6 +36,8 @@ pub struct App {
     /// that `graphicle open` signs in only to the server of its own data
     /// folder, which keeps the secret in `server.json`.
     pub instance_secret: Option<Arc<String>>,
+    /// The background jobs this server's own worker runs.
+    pub jobs: crate::serve_jobs::ServeJobs,
 }
 impl App {
     pub fn new(store: Store, config: model::Config, hosts: Vec<String>) -> Result<Self> {
@@ -48,6 +50,7 @@ impl App {
             public_origin: None,
             local_session: Arc::new(Mutex::new(None)),
             instance_secret: None,
+            jobs: Default::default(),
         })
     }
     pub fn hosted(mut self, origin: &str) -> Result<Self> {
@@ -1411,7 +1414,9 @@ pub(crate) fn dispatch(
         "learning.review" => store.review_memory(workspace, capability, args),
         "claim.history" => store.claim_history(workspace, capability, args),
         "workflow.enqueue" => store.enqueue(workspace, capability, args, &app.worker.config),
-        "workflow.status" => store.job_status(workspace, capability, args),
+        "workflow.status" => store
+            .job_status(workspace, capability, args)
+            .map(|status| app.jobs.explain(status)),
         // Change impact and execution coverage, which an installed
         // extension serves (above); without one: 501 after authorization.
         "impact.report" | "coverage.upload" | "graph.impact" => {

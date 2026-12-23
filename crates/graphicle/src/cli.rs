@@ -271,6 +271,12 @@ enum Command {
         /// HTTPS origin of a reverse proxy. Public workspace creation is disabled.
         #[arg(long)]
         public_origin: Option<String>,
+        /// The background jobs this server runs itself: all, no-graph (all
+        /// but project and link, which build and link code graphs) or none.
+        /// `graphicle worker` runs the others [default: all, or
+        /// GRAPHICLE_SERVE_JOBS].
+        #[arg(long, value_enum, value_name = "WHICH", hide_possible_values = true)]
+        jobs: Option<crate::serve_jobs::ServeJobs>,
     },
     /// Import or update a project, respecting .gitignore and source limits,
     /// then build its code graph, with a line of progress on standard error.
@@ -289,6 +295,11 @@ enum Command {
         /// `ask` and the next sync build it.
         #[arg(long)]
         no_graph: bool,
+        /// Return only when the code graph is built and the workspace's
+        /// imports are linked with it, here or by another process; fail when
+        /// either fails.
+        #[arg(long, conflicts_with_all = ["background", "no_graph", "quiet"])]
+        wait: bool,
         /// Print JSON (the default when the output is not a terminal).
         #[arg(long)]
         json: bool,
@@ -1673,6 +1684,7 @@ where
             project,
             background,
             no_graph,
+            wait,
             json,
             quiet,
         } => {
@@ -1720,7 +1732,13 @@ where
             } else {
                 local::sync_graph(&store, &session, &repository, true)?
             };
-            crate::terminal::emit(&synced, json, crate::terminal::sync_text)
+            let waited = if wait {
+                crate::sync_wait::complete(&store, &session, &repository, &mut synced)
+            } else {
+                Ok(())
+            };
+            crate::terminal::emit(&synced, json, crate::terminal::sync_text)?;
+            waited
         }
         Command::BuildGraph { project } => {
             let session = local::session(&store, false)?;
@@ -1756,6 +1774,7 @@ where
                     work_state: false,
                     mcp: api::McpOptions::default(),
                     public_origin: None,
+                    jobs: crate::serve_jobs::ServeJobs::chosen(None)?,
                     session,
                 },
             )
@@ -1770,6 +1789,7 @@ where
             mcp_tools,
             mcp_set,
             public_origin,
+            jobs,
         } => {
             // The HTTP route: no pull-request tools, and `repo` names no
             // folder of this machine.
@@ -1790,6 +1810,7 @@ where
                     work_state: mcp_work_state,
                     mcp,
                     public_origin,
+                    jobs: crate::serve_jobs::ServeJobs::chosen(jobs)?,
                     session,
                 },
             )
@@ -1800,7 +1821,7 @@ where
             if once {
                 print(&json!({"processed":worker.once().await?}))
             } else {
-                worker_loop(worker).await
+                worker_loop(worker, &[]).await
             }
         }
         Command::Mcp {
@@ -3129,7 +3150,7 @@ async fn wait_job_value(
         }
     }
 }
-async fn worker_loop(worker: Worker) -> Result<()> {
+async fn worker_loop(worker: Worker, left: &'static [&'static str]) -> Result<()> {
     let mut last_schedule = std::time::Instant::now() - std::time::Duration::from_secs(60);
     loop {
         if last_schedule.elapsed() >= std::time::Duration::from_secs(60) {
@@ -3143,7 +3164,7 @@ async fn worker_loop(worker: Worker) -> Result<()> {
         }
         // Drain ready work back to back; when idle, wait for a newly queued
         // job or the next poll (retries, schedules and other processes).
-        match worker.once().await {
+        match worker.once_except(left).await {
             Ok(true) => continue,
             Ok(false) => {}
             Err(error) => eprintln!("graphicle worker: {}", error.message),
@@ -3162,6 +3183,7 @@ struct ServeOptions {
     work_state: bool,
     mcp: api::McpOptions,
     public_origin: Option<String>,
+    jobs: crate::serve_jobs::ServeJobs,
     session: local::Session,
 }
 /// Host values the local server accepts for `address`. The socket always
@@ -3188,6 +3210,7 @@ async fn serve(store: Store, config: model::Config, options: ServeOptions) -> Re
         work_state,
         mcp,
         public_origin,
+        jobs,
         session,
     } = options;
 
@@ -3231,6 +3254,7 @@ async fn serve(store: Store, config: model::Config, options: ServeOptions) -> Re
     app.mcp_learning = learning;
     app.mcp_work_state = work_state;
     app.mcp = mcp;
+    app.jobs = jobs;
     // Install handlers before announcing readiness. A service manager can send
     // SIGTERM immediately after that announcement, before Axum polls its future.
     let shutdown = shutdown_signal()?;
@@ -3243,10 +3267,17 @@ async fn serve(store: Store, config: model::Config, options: ServeOptions) -> Re
         eprintln!("graphicle: the app runs here until you press Ctrl-C");
     }
     let mut workers = Vec::new();
-    for _ in 0..app.worker.config.worker_concurrency {
-        workers.push(tokio::spawn(worker_loop(app.worker.clone())));
+    if jobs != crate::serve_jobs::ServeJobs::None {
+        for _ in 0..app.worker.config.worker_concurrency {
+            workers.push(tokio::spawn(worker_loop(app.worker.clone(), jobs.left())));
+        }
     }
     let mut background = Vec::new();
+    if let Some(line) = jobs.starting() {
+        eprintln!("{line}");
+        let store = app.worker.store.clone();
+        background.push(tokio::spawn(crate::serve_jobs::watch(store, jobs)));
+    }
     for task in extension_tasks {
         background.push(tokio::spawn(task));
     }
