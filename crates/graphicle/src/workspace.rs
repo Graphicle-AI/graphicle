@@ -2,7 +2,7 @@
 //!
 //! `scope: "workspace"` asks one question of the projects of a workspace that
 //! the caller may read: the named project first (when the call names one),
-//! then the others in creation order, as `graph_projection::link_workspace`
+//! then the others in creation order, as `import_links::link`
 //! enumerates them, without PR scratch projects, at most [`FANOUT`] of them
 //! by default.
 //!
