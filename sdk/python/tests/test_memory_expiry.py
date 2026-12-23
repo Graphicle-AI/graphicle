@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 
 from graphicle_sdk import Client, Memory, Project
-from graphicle_sdk.memory import SCHEMA, _expiration, _expired
+from graphicle_sdk.memory import SCHEMA, _expiration, _holds, _unexpired
 
 TODAY = datetime.now(timezone.utc).date()
 YESTERDAY, TOMORROW = TODAY - timedelta(days=1), TODAY + timedelta(days=1)
@@ -28,10 +28,10 @@ class MemoryExpiryTests(unittest.TestCase):
                 _expiration(bad)
 
     def test_a_session_is_shown_through_its_last_day(self):
-        self.assertTrue(_expired({"expiration_date": YESTERDAY.isoformat()}))
-        self.assertFalse(_expired({"expiration_date": TODAY.isoformat()}))
-        self.assertFalse(_expired({"expiration_date": TOMORROW.isoformat()}))
-        self.assertFalse(_expired({}))
+        self.assertFalse(_holds(_unexpired(), {"expiration_date": YESTERDAY.isoformat()}))
+        self.assertTrue(_holds(_unexpired(), {"expiration_date": TODAY.isoformat()}))
+        self.assertTrue(_holds(_unexpired(), {"expiration_date": TOMORROW.isoformat()}))
+        self.assertTrue(_holds(_unexpired(), {}))
 
     def test_expired_hits_of_an_older_service_do_not_take_the_places_of_others(self):
         # Two expired sessions outrank the live one; this service ignores `where`.

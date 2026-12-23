@@ -351,6 +351,27 @@ def test_expired_sessions_do_not_crowd_out_the_others(memory):
     assert [hit["id"] for hit in found] == [live["id"]]
 
 
+def test_filter_operators_narrow_before_ranking(memory):
+    for number in range(50):  # they outrank the one session the filter keeps
+        memory.add(f"Budget review {number}. The budget review is done.", user_id="rae",
+                   metadata={"rank": number, "area": "Office"})
+    [target] = memory.add("Notes on the budget.", user_id="rae", agent_id="cook",
+                          metadata={"rank": 99, "tags": ["Home"]})["results"]
+
+    def found(filters):
+        hits = memory.search("budget review", filters={"user_id": "rae", **filters}, top_k=5)["results"]
+        listed = memory.get_all(filters={"user_id": "rae", **filters}, top_k=100)["results"]
+        assert {hit["id"] for hit in hits} <= {item["id"] for item in listed}
+        return [hit["id"] for hit in hits], len(listed)
+
+    for filters in ({"rank": {"gt": 49}}, {"rank": {"in": [99, 100]}}, {"area": {"ne": "Office"}},
+                    {"tags": {"contains": "Home"}}, {"NOT": [{"area": "*"}]}, {"rank": 99},
+                    {"OR": [{"agent_id": "cook"}, {"area": {"icontains": "KITCHEN"}}]},
+                    {"AND": [{"rank": {"gte": 50}}, {"rank": {"lt": 100}}]}):
+        assert found(filters) == ([target["id"]], 1), filters
+    assert found({"rank": {"lt": 3}})[1] == 3
+
+
 def test_run_ids_narrow_on_the_service_before_ranking(memory):
     # Fifty distinct run-r2 sessions outrank the one r1 session for this question. Narrowing only
     # the 40 retrieved excerpts would miss it; the service narrows before ranking.
@@ -656,7 +677,7 @@ def test_memory_facade_argument_shapes_and_unsupported_features(memory):
         with pytest.raises(ValueError):
             memory.add("hello", user_id="u", **unsupported)
     with pytest.raises(ValueError, match="Unsupported filter"):
-        memory.search("x", filters={"user_id": "u", "score": {"gt": 1}})
+        memory.search("x", filters={"user_id": "u", "score": {"near": 1}})
     with pytest.raises(TypeError):
         memory.search("x", filters={"user_id": "u"}, colour="red")
     assert memory.history("anything") == []
