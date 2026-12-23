@@ -999,7 +999,8 @@ this version of Graphicle extracted from it.
 that `graphicle setup` adds run it in the background after each commit, merge
 and checkout. When several commits follow each other while the store is busy,
 one of these syncs runs, one waits for it and syncs what all of them changed,
-and the others end at once.
+and the others end at once. A sync that is done with the files makes way for
+the next one while it still builds the graph or links.
 
 ## Background jobs
 
