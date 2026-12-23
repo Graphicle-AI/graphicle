@@ -68,6 +68,7 @@ mod large_workspace;
 mod lean_replies;
 mod local_inference;
 mod long_context_cache;
+mod many_projects;
 mod memory_facts;
 mod memory_handoffs;
 mod memory_namespace;
