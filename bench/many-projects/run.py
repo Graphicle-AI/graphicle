@@ -134,7 +134,12 @@ class Run:
         found = json.loads(text[0][0]) if text else {}
         return {"relinked": len(found.get("relinked") or []), "reused": len(found.get("reused") or [])}
 
-    def change(self, data: Path, stage: str, project: int, edit) -> None:
+    def repeat(self, stage: str, once) -> None:
+        """`once(n)` `--repeats` times; every result is saved as it comes."""
+        for n in range(1, self.args.repeats + 1):
+            self.save(f"{stage}_{n}", once(n))
+
+    def change(self, data: Path, stage: str, project: int, edit) -> dict:
         path = self.source / generate.name(project) / generate.name(project) / "m000.py"
         path.write_text(edit(path.read_text()))
         value = {"sync": self.child("sync", self.command(data, "sync", str(self.source / generate.name(project)), "--no-graph", "--json"))}
@@ -143,11 +148,11 @@ class Run:
         value.update(self.link_result(data))
         value["jobs"] = self.jobs(data)
         value["counts"] = self.counts(data)
-        self.save(stage, value)
+        return value
 
     def all(self) -> None:
         args = self.args
-        modules = generate.write(self.source, args.projects, args.nodes)
+        modules = generate.write(self.source, args.projects, args.nodes, not args.own_names_only)
         data = args.work / "data"
         self.save("fill", {"projects": args.projects, "modules_each": modules, **self.fill(data)})
 
@@ -158,12 +163,18 @@ class Run:
         self.save("serve_alone", {**value, "counts": self.counts(data)})
 
         # The link job alone, from nothing, in a process of its own.
-        self.forget_links(data)
-        self.save("first_link", {**self.child("first_link", self.command(data, "worker", "--once")),
-                                 **self.link_result(data), "jobs": self.jobs(data), "counts": self.counts(data)})
-        self.change(data, "comment", 0, lambda text: "# A remark.\n" + text)
-        self.change(data, "export", 0, lambda text: text + "\n\ndef added(value):\n    return value\n")
-        self.change(data, "leaf", args.projects - 1, lambda text: "# A remark.\n" + text)
+        def first(_: int) -> dict:
+            self.forget_links(data)
+            return {**self.child("first_link", self.command(data, "worker", "--once")),
+                    **self.link_result(data), "jobs": self.jobs(data), "counts": self.counts(data)}
+
+        def remark(n: int):
+            return lambda text: f"# Remark {n}.\n" + text
+
+        self.repeat("first_link", first)
+        self.repeat("comment", lambda n: self.change(data, "comment", 0, remark(n)))
+        self.repeat("export", lambda n: self.change(data, "export", 0, lambda text: text + f"\n\ndef added{n}(value):\n    return value\n"))
+        self.repeat("leaf", lambda n: self.change(data, "leaf", args.projects - 1, remark(n)))
 
         # A sync of another project while the workspace is being linked.
         self.forget_links(data)
@@ -199,5 +210,7 @@ if __name__ == "__main__":
     parser.add_argument("--psql", default="psql")
     parser.add_argument("--projects", type=int, default=45)
     parser.add_argument("--nodes", type=int, default=730_000)
+    parser.add_argument("--repeats", type=int, default=3, help="runs of each stage in a process of its own")
+    parser.add_argument("--own-names-only", action="store_true", help="pages name no other project's functions")
     parser.add_argument("--limit", type=int, default=2400, help="seconds a stage may take")
     Run(parser.parse_args()).all()

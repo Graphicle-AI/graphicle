@@ -25,6 +25,11 @@ python3 bench/many-projects/run.py --bin target/release/graphicle \
   --database-url "host=/var/run/postgresql dbname=graphicle user=graphicle"
 ```
 
+The four stages after `serve_alone` run `--repeats` times each (3 by default);
+the others run once. With `--own-names-only` the pages name no function of
+another project, which leaves the search for such names out of the measured
+`link` jobs.
+
 `<out>/<label>.json` holds every number, written after each stage. Memory is
 the peak resident set the kernel recorded: `VmHWM` for the server and the
 worker, `ru_maxrss` for a process that ran to its end. The logs beside it have

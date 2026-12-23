@@ -5,7 +5,7 @@ Every project is one package with the same number of modules. `lib00` is
 imported by the ten projects after it and the last project by none; every
 project also imports from one or two others and from packages no project
 exports. Each has Markdown pages that name
-its own functions and some of `lib00`'s. The files are the same on every run.
+its own functions and, unless told otherwise, some of `lib00`'s. The files are the same on every run.
 """
 from __future__ import annotations
 
@@ -50,17 +50,17 @@ def module(project: int, at: int, modules: int, projects: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-def page(project: int, at: int, modules: int) -> str:
+def page(project: int, at: int, modules: int, across: bool) -> str:
     own = name(project)
     lines = [f"# {own}, page {at}", ""]
     for n in range(20):
         lines.append(f"Call `{own}.m{(at * 5 + n) % modules:03d}.f{n}` or `C{n % CLASSES}` for step {n}.")
-    for n in range(5):
+    for n in range(5 if across else 0):
         lines.append(f"It wraps `lib00.m{(at + n) % modules:03d}.f{n}`.")
     return "\n".join(lines) + "\n"
 
 
-def write(root: Path, projects: int, nodes: int) -> int:
+def write(root: Path, projects: int, nodes: int, across: bool = True) -> int:
     modules = max(2, round(nodes / projects / NODES_PER_MODULE))
     for project in range(projects):
         own = name(project)
@@ -76,7 +76,7 @@ def write(root: Path, projects: int, nodes: int) -> int:
         docs = root / own / "docs"
         docs.mkdir(exist_ok=True)
         for at in range(10):
-            (docs / f"page{at}.md").write_text(page(project, at, modules))
+            (docs / f"page{at}.md").write_text(page(project, at, modules, across))
     return modules
 
 
@@ -85,5 +85,6 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("--projects", type=int, default=45)
     parser.add_argument("--nodes", type=int, default=730_000)
+    parser.add_argument("--own-names-only", action="store_true", help="pages name no other project's functions")
     args = parser.parse_args()
-    print(write(args.root, args.projects, args.nodes), "modules per project")
+    print(write(args.root, args.projects, args.nodes, not args.own_names_only), "modules per project")
