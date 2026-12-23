@@ -459,6 +459,12 @@ pub fn pack(request: &Value) -> Result<Value> {
     if guidance {
         rendered.push_str(READING_GUIDANCE);
     }
+    // Text the caller composed (statements of earlier conversations), before
+    // the excerpts and inside the same budget.
+    match request.get("preface") {
+        None | Some(Value::Null) => {}
+        Some(value) => rendered.push_str(value.as_str().ok_or("preface must be a text")?),
+    }
     let header = rendered.clone();
     let header_tokens = text::count(&rendered);
     let header_chars = chars(&rendered);
@@ -519,6 +525,7 @@ pub fn pack(request: &Value) -> Result<Value> {
     } else {
         Vec::new()
     };
+    let mut capped = Capped::parse(request)?;
     let mut delivered = Vec::new();
     let mut placed: Vec<Placed> = Vec::new();
     let mut held_references = Vec::new();
@@ -570,12 +577,19 @@ pub fn pack(request: &Value) -> Result<Value> {
             ));
         }
         let slots = (hits.len() - position).clamp(1, 3);
-        let allowed_tokens = max_tokens
+        let mut allowed_tokens = max_tokens
             .saturating_sub(text::count(&rendered) + 100)
             .min(source_tokens / slots);
-        let allowed_chars = max_chars
+        let mut allowed_chars = max_chars
             .saturating_sub(chars(&rendered) + 350)
             .min(source_chars / slots);
+        let within = capped
+            .as_mut()
+            .filter(|_| item.get("untrusted") == Some(&json!(true)));
+        if let Some(capped) = &within {
+            allowed_tokens = allowed_tokens.min(capped.tokens - capped.used_tokens);
+            allowed_chars = allowed_chars.min(capped.chars - capped.used_chars);
+        }
         // Reserve room for the fences and, unless compact, the excerpt and
         // continuation lines that follow the quote.
         let (tail_tokens, tail_chars) = if compact { (12, 40) } else { (35, 150) };
@@ -619,6 +633,9 @@ pub fn pack(request: &Value) -> Result<Value> {
         }
         if quote.trim().is_empty() {
             omitted_sources += 1;
+            if let Some(capped) = within {
+                capped.omitted += 1;
+            }
             continue;
         }
         if offset > 0 {
@@ -763,14 +780,25 @@ pub fn pack(request: &Value) -> Result<Value> {
             let next_line = line + quote.matches('\n').count() as u64;
             payload.push_str(&reader.continuation(source, next, next_line));
         }
-        if !append_if_fits(
-            &mut rendered,
-            &payload,
-            max_tokens.saturating_sub(100),
-            max_chars.saturating_sub(350),
-        ) {
+        let over = within
+            .as_ref()
+            .is_some_and(|capped| !capped.takes(&payload));
+        if over
+            || !append_if_fits(
+                &mut rendered,
+                &payload,
+                max_tokens.saturating_sub(100),
+                max_chars.saturating_sub(350),
+            )
+        {
             omitted_sources += 1;
+            if let Some(capped) = within {
+                capped.omitted += 1;
+            }
             continue;
+        }
+        if let Some(capped) = within {
+            capped.add(&payload);
         }
         source_tokens = source_tokens.saturating_sub(text::count(&payload));
         source_chars = source_chars.saturating_sub(chars(&payload));
@@ -1002,7 +1030,55 @@ pub fn pack(request: &Value) -> Result<Value> {
     if next.limit > 0 {
         result["next_files"] = json!(listed);
     }
+    if let Some(capped) = capped {
+        result["untrusted"] = json!({"max_tokens":capped.tokens,"tokens":capped.used_tokens,
+            "sources":capped.sources,"omitted":capped.omitted});
+    }
     Ok(result)
+}
+
+/// Opt-in `untrusted`: `{"tokens": n, "chars": n}`, the most of the packet
+/// that the excerpts of the hits marked `untrusted: true` may fill together,
+/// citation lines included.
+struct Capped {
+    tokens: usize,
+    chars: usize,
+    used_tokens: usize,
+    used_chars: usize,
+    sources: usize,
+    omitted: usize,
+}
+
+impl Capped {
+    fn parse(request: &Value) -> Result<Option<Self>> {
+        let Some(value) = request.get("untrusted").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let bound = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("untrusted must be an object of tokens and chars")
+        };
+        Ok(Some(Self {
+            tokens: bound("tokens")?,
+            chars: bound("chars")?,
+            used_tokens: 0,
+            used_chars: 0,
+            sources: 0,
+            omitted: 0,
+        }))
+    }
+    fn takes(&self, payload: &str) -> bool {
+        self.used_tokens + text::count(payload) <= self.tokens
+            && self.used_chars + chars(payload) <= self.chars
+    }
+    fn add(&mut self, payload: &str) {
+        self.used_tokens += text::count(payload);
+        self.used_chars += chars(payload);
+        self.sources += 1;
+    }
 }
 
 /// Most `next_files` one packet lists.
