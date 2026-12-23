@@ -6,8 +6,13 @@ use crate::{
     memory, model,
     store::{self, Store, decode, one, repo, rows, s},
 };
+use axum::http::StatusCode;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod scan;
+pub(crate) use scan::revision;
+pub use scan::sync;
 
 /// Why a connector in `permission_mode: provider` cannot sync in this
 /// program: no installed extension syncs provider permissions. Its documents
@@ -267,9 +272,14 @@ impl Store {
                 let waiting=connector["cursor"].as_str().is_some_and(|s|s!="null");
                 if let Some(recent)=&recent {
                     if ["queued","running","retry"].contains(&s(recent,"state")){continue;}
-                    let since=chrono::DateTime::parse_from_rfc3339(s(recent,"updated_at")).map(|t|chrono::Utc::now().signed_duration_since(t).num_seconds()).unwrap_or(i64::MAX);
-                    let backoff=if waiting && recent["state"]=="complete" {60} else {interval};
-                    if since<backoff {continue;}
+                    if let Some(at)=scan::retry_at(&connector) {
+                        // A failed scan says when it may go on.
+                        if at>chrono::Utc::now() {continue;}
+                    } else {
+                        let since=chrono::DateTime::parse_from_rfc3339(s(recent,"updated_at")).map(|t|chrono::Utc::now().signed_duration_since(t).num_seconds()).unwrap_or(i64::MAX);
+                        let backoff=match s(recent,"state") {"complete" if waiting=>60,"failed"=>interval.min(300),_=>interval};
+                        if since<backoff {continue;}
+                    }
                 }
                 if !waiting && connector["last_sync"].as_str().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).is_some_and(|t|chrono::Utc::now().signed_duration_since(t).num_seconds()<interval){continue;}
                 let queued:i64=db.query_row("SELECT count(*) FROM am_jobs WHERE repository_id=? AND state IN ('queued','retry','running')",[s(&connector,"repository_id")],|r|r.get(0))?;
@@ -340,7 +350,9 @@ impl Store {
     pub fn connector_list(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
         self.authorized_read(workspace,token,"admin",|db,p| {
             let repository=repo(db,p,string(args,"repository_id",100)?)?;let mut values=rows(db,"SELECT id,name,kind,state,config,cursor,generation,last_sync,error FROM am_connectors WHERE repository_id=? ORDER BY name,created_at,id",[s(&repository,"id")])?;
-            for value in &mut values {decode(value,"config")?;let cursor:Value=value["cursor"].as_str().map(serde_json::from_str).transpose()?.unwrap_or(Value::Null);value["pending_scan"]=json!(!cursor.is_null());value["cursor"]=cursor.get("index").cloned().unwrap_or(Value::Null);
+            for value in &mut values {decode(value,"config")?;let cursor:Value=value["cursor"].as_str().map(serde_json::from_str).transpose()?.unwrap_or(Value::Null);value["pending_scan"]=json!(!cursor.is_null());
+                if value["error"].is_null() {value["error"]=cursor.get("error").cloned().unwrap_or(Value::Null);value["retry_at"]=cursor.get("retry_at").cloned().unwrap_or(Value::Null);}
+                value["cursor"]=cursor.get("index").cloned().unwrap_or(Value::Null);
                 let max_age=value["config"]["max_age_seconds"].as_i64().unwrap_or(86400).max(60);
                 value["source_snapshot_expired"]=json!(value["kind"]!="jsonl" && value["last_sync"].as_str().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).is_none_or(|t|chrono::Utc::now().signed_duration_since(t).num_seconds()>max_age));
                 let max_permission_age=value["config"]["permission_max_age_seconds"].as_i64().unwrap_or(300);
@@ -462,10 +474,10 @@ impl Store {
                     if stored.is_none_or(|row|row["sha256"]!=expected){return Err(Error::conflict("Source changed; read it again"));}
                 }
                 stage(db,&connector,&scan,doc)?;
-                if index%ROOM_EVERY==ROOM_EVERY-1 {snapshot_room(db,&connector)?;}
+                if index%ROOM_EVERY==ROOM_EVERY-1 {snapshot_room(db,&connector,&scan)?;}
             }
-            snapshot_room(db,&connector)?;
-            let generation=activate(db,&connector,&scan,mode=="snapshot")?;
+            snapshot_room(db,&connector,&scan)?;
+            let generation=activate(db,&connector,&scan,mode=="snapshot",&BTreeSet::new())?;
             let mut hidden=0;
             if let Some(removed)=args["deleted_ids"].as_array(){for doc in removed {let doc=doc.as_str().ok_or_else(||Error::bad("Invalid deleted source ID"))?;hidden+=db.execute("UPDATE am_connector_docs SET present=0 WHERE connector_id=? AND id=?",params![s(&connector,"id"),doc])?;
                 crate::invalidation::document_changed(db,workspace,&crate::invalidation::connector_document_id(s(&connector,"id"),doc),"connector_document_deleted")?;
@@ -516,12 +528,15 @@ fn item_label(item: &Value) -> Value {
     Value::Null
 }
 
-pub(crate) fn stage(db: &Connection, connector: &Value, scan: &str, doc: &Value) -> Result<()> {
+/// A connector document that passed every check of its own: what is wrong
+/// with it can be told before the store is touched.
+pub(crate) struct Prepared<'a> {
+    identifier: &'a str,
+    content: &'a str,
+    metadata: Value,
+}
+pub(crate) fn prepare(doc: &Value) -> Result<Prepared<'_>> {
     let identifier = string(doc, "id", 500)?;
-    // A forgotten document stays forgotten, even if its provider still has it.
-    if crate::deletion::forgotten(db, s(connector, "id"), identifier)? {
-        return Ok(());
-    }
     let content = doc["content"]
         .as_str()
         .filter(|v| !v.contains('\0'))
@@ -548,7 +563,6 @@ pub(crate) fn stage(db: &Connection, connector: &Value, scan: &str, doc: &Value)
             return Err(Error::bad("Source URLs must use HTTP(S)"));
         }
     }
-    let sha = graphicle_memory::text::sha256(content.as_bytes());
     let mut metadata = json!({"title":title,"source_timestamp":timestamp,"url":url,"observed_at":now(),"provider_metadata":doc.get("metadata").cloned().unwrap_or(json!({})),"provider_permissions":doc.get("provider_permissions").cloned().unwrap_or(Value::Null)});
     // Inline-code spans of the converted text, as
     // byte offsets beside it. The text itself, its sha256 and the source's
@@ -562,6 +576,23 @@ pub(crate) fn stage(db: &Connection, connector: &Value, scan: &str, doc: &Value)
     if metadata.to_string().len() > 64000 {
         return Err(Error::bad("Source metadata is too large"));
     }
+    Ok(Prepared {
+        identifier,
+        content,
+        metadata,
+    })
+}
+pub(crate) fn stage(db: &Connection, connector: &Value, scan: &str, doc: &Value) -> Result<()> {
+    // A forgotten document stays forgotten, even if its provider still has it.
+    if crate::deletion::forgotten(db, s(connector, "id"), string(doc, "id", 500)?)? {
+        return Ok(());
+    }
+    let Prepared {
+        identifier,
+        content,
+        metadata,
+    } = prepare(doc)?;
+    let sha = graphicle_memory::text::sha256(content.as_bytes());
     db.execute(
         "INSERT INTO am_connector_stage VALUES(?,?,?,?,?,?,?) ON CONFLICT(connector_id,scan_id,id) DO UPDATE SET content=excluded.content,sha256=excluded.sha256,metadata=excluded.metadata,acl=excluded.acl",
         params![
@@ -580,10 +611,11 @@ pub(crate) fn stage(db: &Connection, connector: &Value, scan: &str, doc: &Value)
 /// size of its snapshot: the sum reads every staged document.
 const ROOM_EVERY: usize = 64;
 /// Refuse a scan whose staged documents exceed the connector snapshot limit.
-pub(crate) fn snapshot_room(db: &Connection, connector: &Value) -> Result<()> {
+/// What it has listed and not read yet (`scan::shelf`) is not part of them.
+pub(crate) fn snapshot_room(db: &Connection, connector: &Value, scan: &str) -> Result<()> {
     let bytes: i64 = db.query_row(
-        "SELECT coalesce(sum(octet_length(content)),0) FROM am_connector_stage WHERE connector_id=?",
-        [s(connector, "id")],
+        "SELECT coalesce(sum(octet_length(content)),0) FROM am_connector_stage WHERE connector_id=? AND scan_id!=?",
+        params![s(connector, "id"), scan::shelf(scan)],
         |r| r.get(0),
     )?;
     // Earlier builds: 64 MiB.
@@ -597,7 +629,16 @@ pub(crate) fn snapshot_room(db: &Connection, connector: &Value) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn activate(db: &Connection, connector: &Value, scan: &str, full: bool) -> Result<i64> {
+/// Make a finished scan the connector's current documents. `full`: the scan
+/// saw the whole source, so a document it does not hold is gone, except the
+/// ones in `kept`, which the provider has but could not be read this time.
+pub(crate) fn activate(
+    db: &Connection,
+    connector: &Value,
+    scan: &str,
+    full: bool,
+    kept: &BTreeSet<String>,
+) -> Result<i64> {
     let identifier = s(connector, "id");
     let generation = connector["generation"].as_i64().unwrap_or(0) + 1;
     let current: i64 = db.query_row(
@@ -663,37 +704,274 @@ pub(crate) fn activate(db: &Connection, connector: &Value, scan: &str, full: boo
             "SELECT id FROM am_connector_docs WHERE connector_id=? AND generation!=? AND present=1",
             params![identifier, generation],
         )? {
-            crate::invalidation::document_changed(
-                db,
-                &workspace,
-                &crate::invalidation::connector_document_id(identifier, s(&row, "id")),
-                "connector_document_removed",
-            )?;
-            crate::observer::forget_document(
-                db,
-                &workspace,
-                &crate::invalidation::connector_document_id(identifier, s(&row, "id")),
-            )?;
+            if !kept.contains(s(&row, "id")) {
+                withdraw(
+                    db,
+                    &workspace,
+                    identifier,
+                    s(&row, "id"),
+                    "connector_document_removed",
+                )?;
+            }
         }
-        db.execute(
-            "UPDATE am_connector_docs SET present=0 WHERE connector_id=? AND generation!=?",
-            params![identifier, generation],
-        )?;
     }
     db.execute(
         "UPDATE am_connectors SET cursor=NULL,last_sync=?,generation=?,error=NULL WHERE id=?",
         params![now(), generation, identifier],
     )?;
     db.execute(
-        "DELETE FROM am_connector_stage WHERE connector_id=? AND scan_id=?",
-        params![identifier, scan],
+        "DELETE FROM am_connector_stage WHERE connector_id=? AND scan_id IN (?,?)",
+        params![identifier, scan, scan::shelf(scan)],
     )?;
+    forget_answers(db, s(connector, "repository_id"))?;
+    Ok(generation)
+}
+
+/// Drop what was computed from a project's documents: cached model input and
+/// output may quote one that changed or that nobody may read any more.
+fn forget_answers(db: &Connection, repository: &str) -> Result<()> {
     db.execute(
         "DELETE FROM am_model_cache WHERE repository_id=?",
-        [s(connector, "repository_id")],
+        [repository],
     )?;
-    store::invalidate(db, s(connector, "repository_id"))?;
-    Ok(generation)
+    store::invalidate(db, repository)
+}
+
+/// Take one stored document out of what anybody can read, with everything
+/// derived from it. Its versions stay, as a removed document's do.
+fn withdraw(
+    db: &Connection,
+    workspace: &str,
+    connector: &str,
+    document: &str,
+    reason: &str,
+) -> Result<()> {
+    let source = crate::invalidation::connector_document_id(connector, document);
+    crate::invalidation::document_changed(db, workspace, &source, reason)?;
+    crate::observer::forget_document(db, workspace, &source)?;
+    db.execute(
+        "UPDATE am_connector_docs SET present=0 WHERE connector_id=? AND id=?",
+        params![connector, document],
+    )?;
+    Ok(())
+}
+
+/// Withhold every document of a connector until its next complete sync.
+fn withhold(worker: &Worker, job: &Job, connector: &Value) -> Result<()> {
+    worker.store.transaction(|db| {
+        db.execute(
+            "UPDATE am_connectors SET last_sync=NULL WHERE id=?",
+            [s(connector, "id")],
+        )?;
+        store::invalidate(db, &job.repository)
+    })
+}
+
+/// The status of an error that is not about one item: the job lost its lease
+/// or its budget, or this machine's store or the saved credential failed.
+const LOCAL: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+/// The status of a failure that may be over at the next request: no
+/// connection, a broken reply, HTTP 408, 425 or 5xx.
+const TEMPORARY: StatusCode = StatusCode::BAD_GATEWAY;
+/// How the refusal of a request past the job's budget starts.
+const BUDGET: &str = "Connector request budget reached";
+/// Slack's refusal of a request in a reply of HTTP 200.
+const SLACK_DECLINED: &str = "Slack declined the source request; check channel access and scopes";
+/// The bytes of a refused request's body that are read for its reason.
+const REFUSAL_BYTES: usize = 65536;
+
+fn with_status(status: StatusCode, message: impl std::fmt::Display) -> Error {
+    Error {
+        status,
+        ..Error::bad(message)
+    }
+}
+fn local(error: Error) -> Error {
+    if error.status == StatusCode::BAD_REQUEST {
+        with_status(LOCAL, error.message)
+    } else {
+        error
+    }
+}
+/// A rate limit is reported, never slept on: a worker is not pinned by a
+/// server's delay. The scheduler waits ([`scan::reported_wait`]).
+fn rate_limited(seconds: u64) -> Error {
+    with_status(
+        StatusCode::TOO_MANY_REQUESTS,
+        format!("Source rate limited this sync; retry after {seconds} seconds"),
+    )
+}
+/// The HTTP status a provider refused a request with.
+fn provider_status(error: &Error) -> Option<u16> {
+    error
+        .message
+        .strip_prefix("Provider returned HTTP ")?
+        .parse()
+        .ok()
+}
+/// The wait a refused request's headers name, in seconds: `retry-after`, or
+/// the reset of a limit that is used up. GitHub sends that reset with every
+/// reply, also when another, shorter limit refused the request.
+fn header_wait(headers: &reqwest::header::HeaderMap, exhausted: bool) -> Option<u64> {
+    let text = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+    };
+    let until = |at: i64| (at - chrono::Utc::now().timestamp()).max(0) as u64;
+    text("retry-after")
+        .and_then(|v| {
+            v.parse::<u64>().ok().or_else(|| {
+                let at = chrono::DateTime::parse_from_rfc2822(v).ok()?;
+                Some(until(at.timestamp()))
+            })
+        })
+        .or_else(|| {
+            let reset: i64 = text("x-ratelimit-reset")
+                .filter(|_| exhausted)?
+                .parse()
+                .ok()?;
+            // Some send the seconds left instead of a time.
+            Some(match u64::try_from(reset) {
+                Ok(left) if left < 1_000_000_000 => left,
+                _ => until(reset),
+            })
+        })
+}
+/// Why a provider refused a request. An exhausted rate limit says nothing
+/// about access, so it must not withhold what is stored the way a denial
+/// does. GitHub reports one as 403 (or 429) with `x-ratelimit-remaining: 0`,
+/// or names a secondary limit in its message; Google sends 403 with a reason
+/// in the body; others send `retry-after`. Every GitHub reply carries the
+/// rate headers, so only an exhausted count counts.
+async fn refusal(kind: &str, mut response: reqwest::Response) -> Error {
+    let status = response.status();
+    let headers = response.headers();
+    let named = headers.contains_key("retry-after");
+    let exhausted = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        == Some("0");
+    let wait = header_wait(headers, exhausted);
+    if status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN && (named || exhausted))
+        || (status == StatusCode::SERVICE_UNAVAILABLE && named)
+    {
+        return rate_limited(wait.unwrap_or(60));
+    }
+    if status == StatusCode::FORBIDDEN {
+        let mut body = Vec::new();
+        while body.len() < REFUSAL_BYTES {
+            match response.chunk().await {
+                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                Ok(None) => break,
+                // Without its reason this may be a rate limit.
+                Err(_) => return with_status(TEMPORARY, "Source response interrupted"),
+            }
+        }
+        let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if let Some(error) = no_denial(kind, &body) {
+            return error;
+        }
+    }
+    let message = format!("Provider returned HTTP {}", status.as_u16());
+    // Notion's 409 is an edit under way.
+    if status.is_server_error() || [408, 409, 425].contains(&status.as_u16()) {
+        with_status(TEMPORARY, message)
+    } else {
+        Error::bad(message)
+    }
+}
+/// What a 403 says, by the reason in its body, when it is not about access.
+fn no_denial(kind: &str, body: &Value) -> Option<Error> {
+    match kind {
+        "gdrive" => {
+            let error = &body["error"];
+            let reasons: Vec<&str> = [&error["errors"], &error["details"]]
+                .into_iter()
+                .filter_map(Value::as_array)
+                .flatten()
+                .map(|detail| s(detail, "reason"))
+                .collect();
+            let given = |names: &[&str]| reasons.iter().any(|reason| names.contains(reason));
+            if error["status"] == "RESOURCE_EXHAUSTED"
+                || given(&[
+                    "rateLimitExceeded",
+                    "userRateLimitExceeded",
+                    "dailyLimitExceeded",
+                    "quotaExceeded",
+                    "RATE_LIMIT_EXCEEDED",
+                ])
+            {
+                return Some(rate_limited(60));
+            }
+            if given(&["exportSizeLimitExceeded"]) {
+                return Some(Error::bad(format!(
+                    "{TOO_LARGE}: Google Drive does not export a file of this size"
+                )));
+            }
+            given(&["fileNotDownloadable", "cannotDownloadAbusiveFile"])
+                .then(|| Error::bad("Google Drive does not offer this file for download"))
+        }
+        "github" => {
+            let message = s(body, "message").to_lowercase();
+            if ["secondary rate limit", "abuse detection"]
+                .iter()
+                .any(|limit| message.contains(limit))
+            {
+                return Some(rate_limited(60));
+            }
+            body["errors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|error| error["code"] == "too_large")
+                .then(|| {
+                    Error::bad(format!(
+                        "{TOO_LARGE}: GitHub does not return a file of this size"
+                    ))
+                })
+        }
+        _ => None,
+    }
+}
+/// The address of the next page in a `Link` header (RFC 8288).
+fn next_link(header: &str) -> Option<String> {
+    let mut rest = header;
+    while let Some((_, after)) = rest.split_once('<') {
+        let (address, after) = after.split_once('>')?;
+        let parameters = after.split('<').next().unwrap_or("");
+        if parameters.split([';', ',']).any(|parameter| {
+            parameter
+                .trim()
+                .strip_prefix("rel=")
+                .is_some_and(|rel| rel.trim_matches('"').split(' ').any(|rel| rel == "next"))
+        }) {
+            return Some(address.to_string());
+        }
+        rest = after;
+    }
+    None
+}
+/// Slack refuses in a reply of HTTP 200.
+fn slack_refusal(reply: &Value) -> Error {
+    match s(reply, "error") {
+        "ratelimited" | "rate_limited" => rate_limited(60),
+        "invalid_auth" | "not_authed" | "token_revoked" | "token_expired" | "account_inactive" => {
+            with_status(StatusCode::UNAUTHORIZED, SLACK_DECLINED)
+        }
+        "thread_not_found" | "message_not_found" | "user_not_found" | "user_not_visible" => {
+            with_status(StatusCode::GONE, "Slack no longer has this item")
+        }
+        "internal_error"
+        | "fatal_error"
+        | "service_unavailable"
+        | "request_timeout"
+        | "migration_in_progress"
+        | "team_added_to_org" => with_status(TEMPORARY, SLACK_DECLINED),
+        _ => Error::bad(SLACK_DECLINED),
+    }
 }
 
 /// One connector job's view of its provider: the API base, the request
@@ -708,24 +986,26 @@ pub struct Remote<'a> {
     pub permissions: BTreeMap<String, Value>,
 }
 impl Remote<'_> {
-    /// One provider request within the job's budget, with the connector's
-    /// credential; a JSON reply. 401 and 403 withhold the connector's
-    /// documents until its next complete sync; rate limits are reported.
-    pub async fn request(
+    /// Send one provider request within the job's budget, with the
+    /// connector's credential. Any reply but a success is an error
+    /// ([`refusal`]).
+    async fn send(
         &mut self,
         method: reqwest::Method,
         path: &str,
         query: &[(String, String)],
         body: Option<Value>,
-    ) -> Result<Value> {
+    ) -> Result<reqwest::Response> {
         if self.calls >= self.limit {
-            return Err(Error::bad(
-                "Connector request budget reached; staged progress can be resumed",
+            return Err(with_status(
+                LOCAL,
+                format!("{BUDGET}; staged progress can be resumed"),
             ));
         }
         jobs::guarded(&self.worker.store, self.job, |db, _, _| {
             jobs::renew(db, self.job)
-        })?;
+        })
+        .map_err(local)?;
         self.calls += 1;
         let secret = crate::oauth::for_connector(
             &self.worker.store,
@@ -733,7 +1013,9 @@ impl Remote<'_> {
             self.job,
             s(self.connector, "credential_env"),
         )
-        .await?;
+        .await
+        .map_err(local)?;
+        let kind = s(self.connector, "kind");
         let endpoint = format!(
             "{}/{}",
             self.base.trim_end_matches('/'),
@@ -745,23 +1027,26 @@ impl Remote<'_> {
             .request(method, endpoint)
             .header("User-Agent", "Graphicle/0.4")
             .query(query);
-        if ["jira", "confluence"].contains(&s(self.connector, "kind"))
+        if ["jira", "confluence"].contains(&kind)
             && self.connector["config"]["auth_type"] == "basic"
         {
             let credentials: Value = serde_json::from_str(&secret).map_err(|_| {
-                Error::bad("Atlassian API tokens require a saved username/password credential")
+                with_status(
+                    LOCAL,
+                    "Atlassian API tokens require a saved username/password credential",
+                )
             })?;
             request = request.basic_auth(
-                string(&credentials, "username", 254)?,
-                Some(string(&credentials, "password", 32768)?),
+                string(&credentials, "username", 254).map_err(local)?,
+                Some(string(&credentials, "password", 32768).map_err(local)?),
             );
         } else {
             request = request.bearer_auth(secret);
         }
-        if self.connector["kind"] == "notion" {
+        if kind == "notion" {
             request = request.header("Notion-Version", "2025-09-03");
         }
-        if self.connector["kind"] == "github" {
+        if kind == "github" {
             request = request
                 .header("X-GitHub-Api-Version", "2022-11-28")
                 .header("Accept", "application/vnd.github+json");
@@ -772,64 +1057,78 @@ impl Remote<'_> {
         let response = request
             .send()
             .await
-            .map_err(|_| Error::bad("Source request failed or timed out"))?;
-        let status = response.status();
-        let headers = response.headers();
-        // An exhausted rate limit says nothing about access, so it must not
-        // withhold the synced documents the way a denial does. GitHub reports
-        // one as 403 (or 429) with `x-ratelimit-remaining: 0`; others send
-        // `retry-after`. Every GitHub reply carries the rate headers, so only
-        // an exhausted count counts.
-        let rate_limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || (status == reqwest::StatusCode::FORBIDDEN
-                && (headers.contains_key("retry-after")
-                    || headers
-                        .get("x-ratelimit-remaining")
-                        .and_then(|v| v.to_str().ok())
-                        == Some("0")));
-        if rate_limited {
-            // Reported, never slept on: a worker is not pinned by a server's delay.
-            let wait = headers
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .or_else(|| {
-                    headers
-                        .get("x-ratelimit-reset")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.trim().parse::<i64>().ok())
-                        .map(|reset| (reset - chrono::Utc::now().timestamp()).max(0) as u64)
-                })
-                .unwrap_or(60);
-            return Err(Error::bad(format!(
-                "Source rate limited this sync; retry after {wait} seconds"
-            )));
+            .map_err(|_| with_status(TEMPORARY, "Source request failed or timed out"))?;
+        if response.status().is_success() {
+            return Ok(response);
         }
-        if [
-            reqwest::StatusCode::UNAUTHORIZED,
-            reqwest::StatusCode::FORBIDDEN,
-        ]
-        .contains(&status)
-        {
-            self.worker.store.transaction(|db| {
-                db.execute(
-                    "UPDATE am_connectors SET last_sync=NULL WHERE id=?",
-                    [s(self.connector, "id")],
-                )?;
-                store::invalidate(db, &self.job.repository)?;
-                Ok(())
-            })?;
+        let error = refusal(kind, response).await;
+        if [Some(401), Some(403), Some(451)].contains(&provider_status(&error)) {
+            self.denied()?;
         }
-        let response = model::bounded_json(response).await?;
-        if self.connector["kind"] == "slack" && response["ok"] != true {
-            return Err(Error::bad(
-                "Slack declined the source request; check channel access and scopes",
-            ));
+        Err(error)
+    }
+    /// The provider refused the connector's account. A scan judges for
+    /// itself whether that concerns one document or all of them; any other
+    /// job withholds the connector's documents until its next complete sync.
+    fn denied(&self) -> Result<()> {
+        if self.job.kind == "connector" {
+            return Ok(());
         }
-        Ok(response)
+        withhold(self.worker, self.job, self.connector)
+    }
+    /// The JSON of a reply; a Slack reply must also say `ok`.
+    async fn json(&self, response: reqwest::Response) -> Result<Value> {
+        let reply = model::bounded_json(response).await.map_err(|error| {
+            // Too long a reply is the item's own; a broken one may be whole
+            // the next time.
+            if error.message.contains("exceeds") {
+                error
+            } else {
+                with_status(TEMPORARY, error.message)
+            }
+        })?;
+        if self.connector["kind"] == "slack" && reply["ok"] != true {
+            let error = slack_refusal(&reply);
+            if error.status == StatusCode::UNAUTHORIZED {
+                self.denied()?;
+            }
+            return Err(error);
+        }
+        Ok(reply)
+    }
+    /// One provider request within the job's budget, with the connector's
+    /// credential; a JSON reply. 401 and 403 withhold the connector's
+    /// documents until its next complete sync, except that in a scan a 403 on
+    /// one item withholds that item only; rate limits are reported.
+    pub async fn request(
+        &mut self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(String, String)],
+        body: Option<Value>,
+    ) -> Result<Value> {
+        let response = self.send(method, path, query, body).await?;
+        self.json(response).await
     }
     pub async fn get(&mut self, path: &str, query: Vec<(String, String)>) -> Result<Value> {
         self.request(reqwest::Method::GET, path, &query, None).await
+    }
+    /// One page of a list, and what its `Link` header says of the next:
+    /// `None` without that header, `Some(None)` on the last page.
+    async fn page(
+        &mut self,
+        path: &str,
+        query: &[(String, String)],
+    ) -> Result<(Value, Option<Option<String>>)> {
+        let response = self.send(reqwest::Method::GET, path, query, None).await?;
+        let links: Vec<_> = response
+            .headers()
+            .get_all("link")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        let link = (!links.is_empty()).then(|| next_link(&links.join(", ")));
+        Ok((self.json(response).await?, link))
     }
     async fn binary(
         &mut self,
@@ -837,61 +1136,12 @@ impl Remote<'_> {
         query: Vec<(String, String)>,
         limit: usize,
     ) -> Result<Vec<u8>> {
-        if self.calls >= self.limit {
-            return Err(Error::bad(
-                "Connector request budget reached; resume the staged sync",
-            ));
-        }
-        jobs::guarded(&self.worker.store, self.job, |db, _, _| {
-            jobs::renew(db, self.job)
-        })?;
-        self.calls += 1;
-        let token = crate::oauth::for_connector(
-            &self.worker.store,
-            &self.worker.client,
-            self.job,
-            s(self.connector, "credential_env"),
-        )
-        .await?;
-        let mut response = self
-            .worker
-            .client
-            .get(format!(
-                "{}/{}",
-                self.base.trim_end_matches('/'),
-                path.trim_start_matches('/')
-            ))
-            .bearer_auth(token)
-            .query(&query)
-            .send()
-            .await
-            .map_err(|_| Error::bad("Source text request failed"))?;
-        if [
-            reqwest::StatusCode::UNAUTHORIZED,
-            reqwest::StatusCode::FORBIDDEN,
-        ]
-        .contains(&response.status())
-        {
-            self.worker.store.transaction(|db| {
-                db.execute(
-                    "UPDATE am_connectors SET last_sync=NULL WHERE id=?",
-                    [s(self.connector, "id")],
-                )?;
-                store::invalidate(db, &self.job.repository)?;
-                Ok(())
-            })?;
-        }
-        if !response.status().is_success() {
-            return Err(Error::bad(format!(
-                "Source returned HTTP {}",
-                response.status().as_u16()
-            )));
-        }
+        let mut response = self.send(reqwest::Method::GET, path, &query, None).await?;
         let mut out = Vec::new();
         while let Some(bytes) = response
             .chunk()
             .await
-            .map_err(|_| Error::bad("Source response interrupted"))?
+            .map_err(|_| with_status(TEMPORARY, "Source response interrupted"))?
         {
             if out.len() + bytes.len() > limit {
                 return Err(Error::bad(format!(
@@ -1124,162 +1374,6 @@ pub async fn probe(worker: &Worker, job: &Job) -> Result<Value> {
     )
 }
 
-pub async fn sync(worker: &Worker, job: &Job) -> Result<Value> {
-    let mut connector = jobs::guarded(&worker.store, job, |db, _, _| {
-        one(
-            db,
-            "SELECT * FROM am_connectors WHERE repository_id=? AND id=? AND state='active'",
-            params![job.repository, string(&job.payload, "connector_id", 100)?],
-        )?
-        .ok_or_else(|| Error::bad("Connector unavailable"))
-    })?;
-    decode(&mut connector, "config")?;
-    decode(&mut connector, "cursor")?;
-    let kind = s(&connector, "kind");
-    if kind == "jsonl" {
-        return Err(Error::bad("Use document import for JSONL sources"));
-    }
-    if connector["config"]["permission_mode"] == "provider" && !provider_permission_sync() {
-        return Err(Error::bad(PROVIDER_SYNC_UNAVAILABLE));
-    }
-    let default = match kind {
-        "github" => "https://api.github.com".to_string(),
-        "slack" => "https://slack.com/api".to_string(),
-        "notion" => "https://api.notion.com/v1".to_string(),
-        "gdrive" => "https://www.googleapis.com/drive/v3".to_string(),
-        "jira" | "confluence" => string(&connector["config"], "base_url", 2000)?.to_string(),
-        _ => match crate::extension::installed().source(kind) {
-            Some(source) => source.base_url(&connector["config"])?,
-            None => return Err(Error::bad("Unknown source connector")),
-        },
-    };
-    let base = worker
-        .config
-        .connector_endpoints
-        .get(kind)
-        .cloned()
-        .unwrap_or(default);
-    model::checked_url(&base)?;
-    let mut remote = Remote {
-        worker,
-        job,
-        connector: &connector,
-        base,
-        calls: 0,
-        limit: integer(&job.payload, "max_requests", 64, 256)?.max(1),
-        permissions: BTreeMap::new(),
-    };
-    let mut cursor = if connector["cursor"].is_object() {
-        connector["cursor"].clone()
-    } else {
-        json!({"scan_id":id(),"config_hash":digest(&connector["config"]),"items":[],"list_cursor":null,"listed":false,"index":0})
-    };
-    if cursor["config_hash"] != digest(&connector["config"]) {
-        return Err(Error::conflict(
-            "Source configuration changed; reset the pending scan",
-        ));
-    }
-    while cursor["listed"] != true && remote.calls < remote.limit {
-        let (items, next) = listing(&mut remote, &cursor["list_cursor"]).await?;
-        cursor["items"].as_array_mut().unwrap().extend(items);
-        let cap = crate::limits::current().connector_documents;
-        if cursor["items"].as_array().unwrap().len() > cap {
-            return Err(Error::bad(format!(
-                "Source listing exceeds {} documents; narrow the source's scope, or raise the limit with {}",
-                crate::limits::grouped(cap),
-                crate::limits::raise("connector_documents")
-            )));
-        }
-        cursor["listed"] = json!(next.is_null());
-        cursor["list_cursor"] = next;
-        save_cursor(worker, job, &connector, &cursor)?;
-    }
-    while cursor["listed"] == true
-        && (cursor["index"].as_u64().unwrap_or(0) as usize)
-            < cursor["items"].as_array().unwrap().len()
-        && remote.calls < remote.limit
-    {
-        let index = cursor["index"].as_u64().unwrap() as usize;
-        let item = cursor["items"][index].clone();
-        // A document past a size or structure limit is listed under
-        // `skipped` with the reason, and the scan goes on without it.
-        let mut document = match fetch_document(&mut remote, &item).await {
-            Ok(Some(doc))
-                if doc["content"]
-                    .as_str()
-                    .is_some_and(|text| text.len() > crate::documents::max_text()) =>
-            {
-                let bytes = doc["content"].as_str().map_or(0, str::len);
-                skip(&mut cursor, &item, &text_too_large("the document", bytes));
-                None
-            }
-            Ok(document) => document,
-            Err(error) if error.message.starts_with(TOO_LARGE) => {
-                skip(&mut cursor, &item, &error);
-                None
-            }
-            Err(error) => return Err(error),
-        };
-        if connector["config"]["permission_mode"] == "provider"
-            && let Some(doc) = document.as_mut()
-        {
-            let permissions = match crate::extension::installed()
-                .source_permissions(&mut remote, &item, doc)
-                .await
-            {
-                Some(fetched) => fetched?,
-                None => return Err(Error::bad(PROVIDER_SYNC_UNAVAILABLE)),
-            };
-            doc["provider_permissions"] = permissions;
-        }
-        jobs::guarded(&worker.store, job, |db, _, _| {
-            ensure_connector(db, &connector)?;
-            if let Some(doc) = &document {
-                stage(db, &connector, s(&cursor, "scan_id"), doc)?;
-                if index % ROOM_EVERY == ROOM_EVERY - 1 {
-                    snapshot_room(db, &connector)?;
-                }
-            }
-            Ok(())
-        })?;
-        cursor["index"] = json!(index + 1);
-        save_cursor(worker, job, &connector, &cursor)?;
-    }
-    let complete = cursor["listed"] == true
-        && cursor["index"].as_u64().unwrap_or(0) as usize
-            == cursor["items"].as_array().unwrap().len();
-    let generation = if complete {
-        Some(jobs::guarded(&worker.store, job, |db, p, _| {
-            ensure_connector(db, &connector)?;
-            snapshot_room(db, &connector)?;
-            let generation = activate(db, &connector, s(&cursor, "scan_id"), true)?;
-            crate::doc_links::after_sync(db, &job.repository, s(&connector, "id"), p)?;
-            Ok(generation)
-        })?)
-    } else {
-        None
-    };
-    let mut result = json!({"connector_id":connector["id"],"complete":complete,"staged_documents":cursor["index"],"listed_documents":cursor["items"].as_array().unwrap().len(),"requests":remote.calls,"generation":generation,"provider_permissions_synced":complete&&connector["config"]["permission_mode"]=="provider"});
-    if cursor["skipped_count"].as_u64().unwrap_or(0) > 0 {
-        result["skipped"] = cursor["skipped"].clone();
-        result["skipped_count"] = cursor["skipped_count"].clone();
-    }
-    Ok(result)
-}
-
-/// Record a listed document left out of this scan, with the reason: the
-/// first 1,000 are listed, all are counted.
-fn skip(cursor: &mut Value, item: &Value, error: &Error) {
-    let count = cursor["skipped_count"].as_u64().unwrap_or(0);
-    cursor["skipped_count"] = json!(count + 1);
-    if !cursor["skipped"].is_array() {
-        cursor["skipped"] = json!([]);
-    }
-    let listed = cursor["skipped"].as_array_mut().expect("an array");
-    if listed.len() < 1000 {
-        listed.push(json!({"item":item_label(item),"reason":error.message}));
-    }
-}
 pub fn ensure_connector(db: &Connection, connector: &Value) -> Result<()> {
     let current = one(
         db,
@@ -1295,16 +1389,6 @@ pub fn ensure_connector(db: &Connection, connector: &Value) -> Result<()> {
     }
     Ok(())
 }
-fn save_cursor(worker: &Worker, job: &Job, connector: &Value, cursor: &Value) -> Result<()> {
-    jobs::guarded(&worker.store, job, |db, _, _| {
-        ensure_connector(db, connector)?;
-        db.execute(
-            "UPDATE am_connectors SET cursor=? WHERE id=?",
-            params![cursor.to_string(), s(connector, "id")],
-        )?;
-        Ok(())
-    })
-}
 pub fn segment(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
@@ -1316,26 +1400,43 @@ async fn listing(remote: &mut Remote<'_>, cursor: &Value) -> Result<(Vec<Value>,
             let repository = s(&config, "repository");
             let stage = cursor["stage"].as_str().unwrap_or("issues");
             if stage == "issues" && config["include_issues"] != false {
-                let page = cursor["page"].as_u64().unwrap_or(1);
-                let values = remote
-                    .get(
-                        &format!("repos/{repository}/issues"),
+                // GitHub refuses `page` past 99 on a long list and names the
+                // next page itself, with a cursor. A scan that an earlier
+                // version left past there goes back to the last page it gives.
+                let page = cursor["page"].as_u64().unwrap_or(1).min(99);
+                let (path, query) = match cursor["next"].as_str() {
+                    Some(next) => crate::atlassian::next_page(&remote.base, next)?,
+                    None => (
+                        format!("repos/{repository}/issues"),
                         vec![
                             pair("state", "all"),
                             pair("per_page", 100),
                             pair("page", page),
                         ],
-                    )
-                    .await?;
+                    ),
+                };
+                let (values, link) = remote.page(&path, &query).await?;
                 let items = values
                     .as_array()
                     .ok_or_else(|| Error::bad("Invalid GitHub issue list"))?;
-                let next = if items.len() == 100 {
-                    json!({"stage":"issues","page":page+1})
-                } else if config["include_files"] != false {
-                    json!({"stage":"files"})
-                } else {
-                    Value::Null
+                let next = match link {
+                    Some(Some(next)) => {
+                        if cursor["next"] == next.as_str() {
+                            return Err(Error::bad("GitHub repeated a continuation URL"));
+                        }
+                        crate::atlassian::next_page(&remote.base, &next)?;
+                        json!({"stage":"issues","next":next})
+                    }
+                    None if items.len() == 100 && page < 99 && cursor["next"].is_null() => {
+                        json!({"stage":"issues","page":page+1})
+                    }
+                    None if items.len() == 100 && cursor["next"].is_null() => {
+                        return Err(Error::bad(
+                            "GitHub did not name the next page of a long issue list",
+                        ));
+                    }
+                    _ if config["include_files"] != false => json!({"stage":"files"}),
+                    _ => Value::Null,
                 };
                 Ok((
                     items
@@ -1456,7 +1557,7 @@ async fn listing(remote: &mut Remote<'_>, cursor: &Value) -> Result<(Vec<Value>,
                 pair("pageSize", 100),
                 pair(
                     "fields",
-                    "nextPageToken,files(id,name,mimeType,modifiedTime,webViewLink,trashed)",
+                    "nextPageToken,files(id,name,mimeType,modifiedTime,webViewLink,trashed,version,md5Checksum,capabilities(canDownload))",
                 ),
                 pair("supportsAllDrives", "true"),
                 pair("includeItemsFromAllDrives", "true"),
@@ -1550,18 +1651,35 @@ fn indexable(path: &str) -> bool {
         ]
         .contains(&name.as_str())
 }
-async fn fetch_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option<Value>> {
+/// The document of one listed item; `None` when its provider has it no more.
+/// `stored` is the copy the store holds (`scan::Stored`), which is returned
+/// again when the provider's own mark of its version is unchanged.
+async fn fetch_document(
+    remote: &mut Remote<'_>,
+    item: &Value,
+    stored: Option<&scan::Stored>,
+) -> Result<Option<Value>> {
+    if let Some(document) = stored.and_then(|stored| stored.unchanged(remote.connector, item)) {
+        return Ok(Some(document));
+    }
     match s(remote.connector, "kind") {
         "github" => github_document(remote, item).await,
         "slack" => slack_document(remote, item).await,
-        "notion" => notion_document(remote, item).await,
-        "gdrive" => drive_document(remote, item).await,
+        "notion" => notion_document(remote, item, stored).await,
+        "gdrive" => drive_document(remote, item, stored).await,
         "jira" | "confluence" => crate::atlassian::document(remote, item).await,
         kind => match crate::extension::installed().source(kind) {
             Some(source) => source.document(remote, item).await,
             None => Err(Error::bad("Unsupported connector document")),
         },
     }
+}
+fn github_file_url(repository: &str, item: &Value) -> String {
+    format!(
+        "https://github.com/{repository}/blob/{}/{}",
+        s(item, "commit"),
+        s(&item["value"], "path")
+    )
 }
 async fn github_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option<Value>> {
     let repository = s(&remote.connector["config"], "repository").to_string();
@@ -1590,7 +1708,7 @@ async fn github_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option
         let text =
             String::from_utf8(bytes).map_err(|_| Error::bad("GitHub source is not UTF-8"))?;
         return Ok(Some(
-            json!({"id":format!("{repository}:file:{}",s(value,"path")),"title":format!("{repository}/{}",s(value,"path")),"content":text,"url":format!("https://github.com/{repository}/blob/{}/{}",s(item,"commit"),s(value,"path")),"source_timestamp":null,"metadata":{"git_blob":value["sha"],"git_commit":item["commit"]}}),
+            json!({"id":format!("{repository}:file:{}",s(value,"path")),"title":format!("{repository}/{}",s(value,"path")),"content":text,"url":github_file_url(&repository,item),"source_timestamp":null,"metadata":{"git_blob":value["sha"],"git_commit":item["commit"],"revision":scan::revision("github",item)}}),
         ));
     }
     let number = value["number"]
@@ -1605,15 +1723,15 @@ async fn github_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option
         s(value, "state"),
         s(value, "body")
     );
-    let mut page = 1;
     if value["comments"].as_u64().unwrap_or(0) > 0 {
+        let first = format!("repos/{repository}/issues/{number}/comments");
+        let mut page = 1;
+        let mut next = (
+            first.clone(),
+            vec![pair("per_page", 100), pair("page", page)],
+        );
         loop {
-            let response = remote
-                .get(
-                    &format!("repos/{repository}/issues/{number}/comments"),
-                    vec![pair("per_page", 100), pair("page", page)],
-                )
-                .await?;
+            let (response, link) = remote.page(&next.0, &next.1).await?;
             let comments = response
                 .as_array()
                 .ok_or_else(|| Error::bad("Invalid GitHub comments"))?;
@@ -1632,14 +1750,22 @@ async fn github_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option
                     text.len(),
                 ));
             }
-            if comments.len() < 100 {
-                break;
-            }
-            page += 1;
+            // As in the issue list, a `Link` header knows better than the count.
+            next = match link {
+                Some(Some(address)) => crate::atlassian::next_page(&remote.base, &address)?,
+                None if comments.len() == 100 => {
+                    page += 1;
+                    (
+                        first.clone(),
+                        vec![pair("per_page", 100), pair("page", page)],
+                    )
+                }
+                _ => break,
+            };
         }
     }
     Ok(Some(
-        json!({"id":format!("{repository}:issue:{number}"),"title":value["title"],"content":text,"url":value["html_url"],"source_timestamp":null,"metadata":{"type":if value["pull_request"].is_object(){"pull_request"}else{"issue"},"created_at":value["created_at"],"updated_at":value["updated_at"]}}),
+        json!({"id":format!("{repository}:issue:{number}"),"title":value["title"],"content":text,"url":value["html_url"],"source_timestamp":null,"metadata":{"type":if value["pull_request"].is_object(){"pull_request"}else{"issue"},"created_at":value["created_at"],"updated_at":value["updated_at"],"revision":scan::revision("github",item)}}),
     ))
 }
 async fn slack_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option<Value>> {
@@ -1712,7 +1838,11 @@ async fn slack_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option<
         json!({"id":format!("{channel}:{timestamp}"),"title":format!("Slack {channel} · {timestamp}"),"content":content,"url":null,"source_timestamp":null,"metadata":{"channel_id":channel,"thread_ts":timestamp,"messages":messages.len(),"files_downloaded":false}}),
     ))
 }
-async fn notion_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option<Value>> {
+async fn notion_document(
+    remote: &mut Remote<'_>,
+    item: &Value,
+    stored: Option<&scan::Stored>,
+) -> Result<Option<Value>> {
     let page_id = string(item, "id", 200)?;
     let page = remote
         .get(&format!("pages/{}", segment(page_id)), vec![])
@@ -1720,6 +1850,25 @@ async fn notion_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option
     if page["archived"] == true || page["in_trash"] == true {
         return Ok(None);
     }
+    // Notion dates an edit to the minute, so a page read within that minute
+    // may have changed since without another date.
+    let edited = page["last_edited_time"].as_str().filter(|edited| {
+        chrono::DateTime::parse_from_rfc3339(edited).is_ok_and(|edited| {
+            chrono::Utc::now().signed_duration_since(edited) > chrono::Duration::minutes(2)
+        })
+    });
+    let revision = edited.map(|edited| format!("1:{edited}"));
+    if let Some(stored) = stored
+        && revision.is_some()
+        && stored.revision() == revision.as_deref()
+    {
+        let mut document = stored.document();
+        document["url"] = page["url"].clone();
+        return Ok(Some(document));
+    }
+    // Text that belongs to another page or person shows here without this
+    // page being edited when it changes.
+    let mut borrowed = false;
     let titled = page["properties"]
         .as_object()
         .into_iter()
@@ -1784,6 +1933,8 @@ async fn notion_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option
                 }
                 let kind = s(&block, "type");
                 let value = &block[kind];
+                borrowed |= ["child_page", "child_database", "synced_block"].contains(&kind)
+                    || value.to_string().contains("\"type\":\"mention\"");
                 let (mut text, mut spans) = rich_spans(&value["rich_text"]);
                 if kind == "table_row" {
                     let mut row = String::new();
@@ -1832,6 +1983,9 @@ async fn notion_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option
     }
     let (content, spans) = notion_text(&titled, &blocks);
     let mut document = json!({"id":page_id,"title":title,"content":content,"url":page["url"],"source_timestamp":null,"metadata":{"created_at":page["created_time"],"updated_at":page["last_edited_time"],"unsupported_block_types":unsupported,"provider_order":"page blocks with explicit tree indentation"}});
+    if !borrowed && let Some(revision) = revision {
+        document["metadata"]["revision"] = json!(revision);
+    }
     if let Some(spans) = crate::doc_links::spans_json(&spans) {
         document["code_spans"] = spans;
     }
@@ -1881,6 +2035,7 @@ pub fn keep_original(
     bytes: &[u8],
 ) -> Result<()> {
     let source = format!("connector:{}:{document}", s(remote.connector, "id"));
+    // No room is about this document; any other failure here is the store's.
     jobs::guarded(&remote.worker.store, remote.job, |db, _, _| {
         let room = original_room(
             db,
@@ -1908,17 +2063,48 @@ pub fn keep_original(
             ],
         )?;
         Ok(Ok(()))
-    })?
+    })
+    .map_err(local)?
 }
-async fn drive_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option<Value>> {
+/// Why a Drive file of this type and name cannot be read as text, before it
+/// is downloaded.
+fn drive_unreadable(mime: &str, name: &str) -> Option<Error> {
+    if mime.is_empty()
+        || mime.starts_with("text/")
+        || [
+            "application/json",
+            "application/xml",
+            "application/vnd.google-apps.document",
+            "application/vnd.google-apps.spreadsheet",
+            "application/vnd.google-apps.presentation",
+        ]
+        .contains(&mime)
+    {
+        return None;
+    }
+    if mime.starts_with("application/vnd.google-apps.") || !crate::documents::supported(name) {
+        return Some(Error::bad(format!(
+            "Drive format {mime} is not supported by an installed document parser"
+        )));
+    }
+    crate::documents::helper_missing(name)
+}
+async fn drive_document(
+    remote: &mut Remote<'_>,
+    item: &Value,
+    stored: Option<&scan::Stored>,
+) -> Result<Option<Value>> {
     let file_id = string(item, "id", 200)?;
+    if let Some(error) = drive_unreadable(s(item, "mimeType"), s(item, "name")) {
+        return Err(error);
+    }
     let metadata = remote
         .get(
             &format!("files/{}", segment(file_id)),
             vec![
                 pair(
                     "fields",
-                    "id,name,mimeType,modifiedTime,webViewLink,trashed,size",
+                    "id,name,mimeType,modifiedTime,webViewLink,trashed,size,version,md5Checksum,capabilities(canDownload)",
                 ),
                 pair("supportsAllDrives", "true"),
             ],
@@ -1927,7 +2113,14 @@ async fn drive_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option<
     if metadata["trashed"] == true {
         return Ok(None);
     }
+    if let Some(document) = stored.and_then(|stored| stored.unchanged(remote.connector, &metadata))
+    {
+        return Ok(Some(document));
+    }
     let mime = s(&metadata, "mimeType");
+    if let Some(error) = drive_unreadable(mime, s(&metadata, "name")) {
+        return Err(error);
+    }
     let mut parsing = Value::Null;
     let content = if mime == "application/vnd.google-apps.document" {
         remote
@@ -1954,14 +2147,115 @@ async fn drive_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option<
         keep_original(remote, file_id, &name, &parsing, &bytes)?;
         s(&parsing, "text").to_string()
     };
-    Ok(Some(
-        json!({"id":file_id,"title":metadata["name"],"content":content,"url":metadata["webViewLink"],"source_timestamp":null,"metadata":{"updated_at":metadata["modifiedTime"],"mime_type":mime,"original_sha256":parsing["original_sha256"],"parser":parsing["parser"]}}),
-    ))
+    let mut document = json!({"id":file_id,"title":metadata["name"],"content":content,"url":metadata["webViewLink"],"source_timestamp":null,"metadata":{"updated_at":metadata["modifiedTime"],"mime_type":mime,"original_sha256":parsing["original_sha256"],"parser":parsing["parser"],"revision":scan::revision("gdrive",&metadata)}});
+    if parsing["unreadable_pages"].is_array() {
+        document["metadata"]["unreadable_pages"] = parsing["unreadable_pages"].clone();
+    }
+    Ok(Some(document))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_header_names_the_next_page_or_none() {
+        let next = "https://api.example.test/repositories/7/issues?labels=a,b&page=2&after=x%3D";
+        for header in [
+            format!("<{next}>; rel=\"next\""),
+            format!("<https://api.example.test/first>; rel=\"prev\", <{next}>; rel=\"next\""),
+            format!("<{next}>; title=\"more\"; rel=\"next last\", <https://x.test/>; rel=first"),
+            format!("<{next}>;rel=next"),
+        ] {
+            assert_eq!(next_link(&header).as_deref(), Some(next), "{header}");
+        }
+        for header in [
+            "",
+            "<https://x.test/a>; rel=\"prev\"",
+            "<https://x.test/next",
+            "next",
+        ] {
+            assert_eq!(next_link(header), None, "{header}");
+        }
+    }
+
+    /// Replies of HTTP 403 as the providers send them.
+    #[test]
+    fn a_403_is_a_denial_only_when_its_reason_is_access() {
+        let google = |reason: &str| json!({"error":{"code":403,"errors":[{"domain":"usageLimits","reason":reason}]}});
+        let limited = |kind: &str, body: Value| {
+            no_denial(kind, &body).is_some_and(|e| e.status == StatusCode::TOO_MANY_REQUESTS)
+        };
+        for reason in [
+            "userRateLimitExceeded",
+            "rateLimitExceeded",
+            "dailyLimitExceeded",
+        ] {
+            assert!(limited("gdrive", google(reason)), "{reason}");
+        }
+        assert!(limited(
+            "gdrive",
+            json!({"error":{"status":"RESOURCE_EXHAUSTED","details":[]}})
+        ));
+        assert!(limited(
+            "gdrive",
+            json!({"error":{"details":[{"reason":"RATE_LIMIT_EXCEEDED"}]}})
+        ));
+        for message in [
+            "You have exceeded a secondary rate limit. Please wait a few minutes.",
+            "You have triggered an abuse detection mechanism.",
+        ] {
+            assert!(limited("github", json!({"message":message})), "{message}");
+        }
+        // About this file, and not about access to it.
+        for (kind, body) in [
+            ("gdrive", google("exportSizeLimitExceeded")),
+            ("gdrive", google("cannotDownloadAbusiveFile")),
+            ("github", json!({"errors":[{"code":"too_large"}]})),
+        ] {
+            let error = no_denial(kind, &body).unwrap();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert!(provider_status(&error).is_none(), "{error}");
+        }
+        for (kind, body) in [
+            ("gdrive", google("insufficientFilePermissions")),
+            ("gdrive", google("accessNotConfigured")),
+            (
+                "github",
+                json!({"message":"Must have admin rights to Repository."}),
+            ),
+            ("jira", json!({"message":"rateLimitExceeded"})),
+            ("gdrive", Value::Null),
+        ] {
+            assert!(no_denial(kind, &body).is_none(), "{kind} {body}");
+        }
+    }
+
+    #[test]
+    fn a_wait_is_read_from_the_headers_that_mean_one() {
+        let wait = |exhausted: bool, headers: &[(&'static str, String)]| {
+            let mut map = reqwest::header::HeaderMap::new();
+            for (name, value) in headers {
+                map.insert(*name, value.parse().unwrap());
+            }
+            header_wait(&map, exhausted)
+        };
+        let later = chrono::Utc::now() + chrono::Duration::seconds(600);
+        let reset = ("x-ratelimit-reset", later.timestamp().to_string());
+        assert_eq!(wait(false, &[("retry-after", "30".into())]), Some(30));
+        assert_eq!(
+            wait(true, &[("retry-after", "30".into()), reset.clone()]),
+            Some(30)
+        );
+        let date = wait(false, &[("retry-after", later.to_rfc2822())]).unwrap();
+        assert!((590..=600).contains(&date), "{date}");
+        let left = wait(true, std::slice::from_ref(&reset)).unwrap();
+        assert!((590..=600).contains(&left), "{left}");
+        // The hourly limit is not used up, so its reset is not the wait.
+        assert_eq!(wait(false, &[reset]), None);
+        assert_eq!(wait(true, &[("x-ratelimit-reset", "45".into())]), Some(45));
+        assert_eq!(wait(true, &[]), None);
+    }
 
     /// The bytes a re-sync brings back are already counted.
     #[test]

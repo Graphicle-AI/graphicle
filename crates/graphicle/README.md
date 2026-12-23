@@ -384,7 +384,12 @@ authorization and default to owner-only access.
 
 Use **Check connection** for a bounded account and access diagnostic without a
 model call. Authentication failures withhold the connector snapshot and
-invalidate its derivatives. A successful probe is not a complete permission
+invalidate its derivatives; a refusal of one document during a sync withholds
+that document. A rate limit withholds nothing. A scheduled sync that fails
+goes on after the wait the provider reports, else after one minute, then two,
+four and so on up to its interval; `connector.list` shows the error and
+`retry_at`. A document whose version the provider reports as unchanged is not
+fetched again. A successful probe is not a complete permission
 audit. Atlassian OAuth includes an authorized-site selector; API-token setup
 accepts the account email and site URL. SharePoint, Salesforce and other
 connectors are not implemented, nor are Jira attachments and Confluence

@@ -526,6 +526,15 @@ pub(crate) fn helper_installed() -> bool {
     helper().is_some()
 }
 
+/// Why a document named `name` cannot be converted here, when only the
+/// helper converts its format and the helper is not installed.
+pub(crate) fn helper_missing(name: &str) -> Option<Error> {
+    (helper_only(name) && helper().is_none()).then(no_helper)
+}
+fn no_helper() -> Error {
+    Error::bad("OCR/legacy document helper is not installed; use the Mac app build")
+}
+
 /// The pause between two looks at a conversion process: 1 ms, doubling up
 /// to 20 ms, so a quick conversion is not held for a fixed tick.
 fn next_pause(pause: std::time::Duration) -> std::time::Duration {
@@ -702,9 +711,7 @@ fn pdf_text(bytes: &[u8]) -> Option<(String, Vec<u32>)> {
     Some((text.replace('\0', "\u{FFFD}"), unreadable))
 }
 fn native_document(name: &str, bytes: &[u8]) -> Result<Value> {
-    let executable = helper().ok_or_else(|| {
-        Error::bad("OCR/legacy document helper is not installed; use the Mac app build")
-    })?;
+    let executable = helper().ok_or_else(no_helper)?;
     let directory = tempfile::tempdir()?;
     let path = directory.path().join(format!("source.{}", extension(name)));
     std::fs::write(&path, bytes)?;
@@ -779,8 +786,8 @@ impl Store {
             crate::connectors::original_room(db,s(&repository,"id"),&full_id,s(&parsed,"original_sha256"),bytes.len(),self.limits()?.retained_original_bytes)?;
             let scan=id();
             crate::connectors::stage(db,&connector,&scan,&json!({"id":source_id,"title":name,"content":parsed["text"],"source_timestamp":args["source_timestamp"],"metadata":{"original_sha256":parsed["original_sha256"],"parser":parsed["parser"],"original_bytes":bytes.len(),"coordinates":parsed["coordinates"]}}))?;
-            crate::connectors::snapshot_room(db,&connector)?;
-            crate::connectors::activate(db,&connector,&scan,false)?;
+            crate::connectors::snapshot_room(db,&connector,&scan)?;
+            crate::connectors::activate(db,&connector,&scan,false,&std::collections::BTreeSet::new())?;
             crate::doc_links::after_sync(db,s(&repository,"id"),s(&connector,"id"),p)?;
             db.execute("INSERT INTO am_original_documents VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",params![s(&repository,"id"),s(&connector,"id"),full_id,s(&parsed,"original_sha256"),name,s(&parsed,"parser"),s(&parsed,"text_sha256"),bytes,now()])?;
             Ok(json!({"source_id":full_id,"original_sha256":parsed["original_sha256"],"text_sha256":parsed["text_sha256"],"parser":parsed["parser"],"unreadable_pages":parsed["unreadable_pages"],"original_retained":true}))

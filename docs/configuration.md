@@ -851,9 +851,13 @@ again the files that were limited or skipped by analysis, and only those.
 Files analysed in full are not analysed again, so a lowered limit applies to
 them when they change.
 
-A connector sync works the same way: a document past a size limit is listed
-under `skipped` in the sync's result, with its reason, and the sync goes on
-with the next document.
+A connector sync works the same way: a document that is past a size limit, or
+that cannot be read as text, is listed under `skipped` in the sync's result,
+with its reason, and the sync goes on with the next document. `stored_copy`
+says what became of the copy from an earlier sync: `kept` (the document was
+not readable this time, or the provider failed on it twice), `withheld` (the
+provider refuses this document to the connected account) or `removed` (the
+provider no longer has it).
 
 **What one question reads.** A question to a project with a passage index
 (see [The passage index](#the-passage-index)) ranks every passage of every

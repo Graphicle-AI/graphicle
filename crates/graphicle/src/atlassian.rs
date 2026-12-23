@@ -117,11 +117,8 @@ pub(crate) async fn listing(
         };
         (
             format!("wiki/api/v2/spaces/{}/pages", segment(&space)),
-            vec![
-                pair("limit", 100),
-                pair("status", "current"),
-                pair("body-format", "storage"),
-            ],
+            // Each page's body is read with the page itself.
+            vec![pair("limit", 100), pair("status", "current")],
         )
     };
     let result = remote.get(&path, query).await?;
@@ -315,7 +312,7 @@ pub(crate) async fn document(remote: &mut Remote<'_>, item: &Value) -> Result<Op
             .and_then(|v| url::Url::parse(site).ok()?.join(v).ok())
             .map(|u| u.to_string());
         return Ok(Some(
-            json!({"id":id,"title":page["title"],"content":content,"url":web,"source_timestamp":null,"metadata":{"version":page["version"],"created_at":page["createdAt"],"format":"storage_html","attachments_fetched":false,"macros_expanded":false}}),
+            json!({"id":id,"title":page["title"],"content":content,"url":web,"source_timestamp":null,"metadata":{"version":page["version"],"created_at":page["createdAt"],"format":"storage_html","attachments_fetched":false,"macros_expanded":false,"revision":crate::connectors::revision("confluence",&page)}}),
         ));
     }
     let key = string(item, "key", 100)?;
@@ -399,7 +396,7 @@ pub(crate) async fn document(remote: &mut Remote<'_>, item: &Value) -> Result<Op
     let web = remote.connector["config"]["site_url"]
         .as_str()
         .map(|base| format!("{}/browse/{key}", base.trim_end_matches('/')));
-    let mut document = json!({"id":key,"title":format!("{key}: {}",s(fields,"summary")),"content":text,"url":web,"source_timestamp":null,"metadata":{"created_at":fields["created"],"updated_at":fields["updated"],"comments":comments,"format":"atlassian_document_format","attachments_fetched":false}});
+    let mut document = json!({"id":key,"title":format!("{key}: {}",s(fields,"summary")),"content":text,"url":web,"source_timestamp":null,"metadata":{"created_at":fields["created"],"updated_at":fields["updated"],"comments":comments,"format":"atlassian_document_format","attachments_fetched":false,"revision":crate::connectors::revision("jira",item)}});
     if let Some(spans) = crate::doc_links::spans_json(&spans) {
         document["code_spans"] = spans;
     }

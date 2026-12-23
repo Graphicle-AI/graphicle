@@ -429,6 +429,14 @@ pub trait Source: Send + Sync + 'static {
         remote: &'a mut Remote<'_>,
         cursor: &'a Value,
     ) -> BoxFuture<'a, Result<(Vec<Value>, Value)>>;
+    /// The `id` that the document of a listed item has, when the item tells
+    /// it. It lets a scan keep the stored copy of an item it could not read,
+    /// or withhold that copy alone when the provider refuses it. Without it,
+    /// a scan that skipped such an item removes no document at all, and a
+    /// refused item withholds the whole connector.
+    fn document_id(&self, _item: &Value) -> Option<String> {
+        None
+    }
     /// The document of one listed item (`id`, `title`, `content`, `url`,
     /// `source_timestamp`, `metadata`); `None` when it is gone.
     fn document<'a>(
