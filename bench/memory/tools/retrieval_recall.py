@@ -156,9 +156,11 @@ for prefix, budget in (('api', {'max_tokens': 3000, 'limit': 8}), ('l12', {'max_
 # excerpts lose to them. Pair each with `basic-8k` or `api-lexf`.
 for base in ('basic-8k', 'api-lexf'):
     for name, parts in (('standing', {'standing': True}), ('conflicts', {'conflicts': True}),
-                        ('outline', {'outline': True}),
+                        ('said', {'standing': True, 'conflicts': True}), ('outline', {'outline': True}),
                         ('parts', {'standing': True, 'conflicts': True, 'outline': True})):
         VARIANTS[f'{base}-{name}'] = {**VARIANTS[base], 'compose': parts}
+# Observer notes as keys of the passages they quote; needs a store with notes.
+VARIANTS['basic-8k-notekeys'] = {**VARIANTS['basic-8k'], 'note_keys': 'merge'}
 # Options a binary may default when unset (query.rs `recipe_defaults`). On such
 # a binary every variant sends the ones it leaves unset as off, so a name means
 # the same request before and after a default changes; `-server` variants send

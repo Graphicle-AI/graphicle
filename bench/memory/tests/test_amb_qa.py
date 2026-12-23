@@ -319,3 +319,11 @@ def test_end_to_end_on_a_fake_amb_package(tmp_path):
                            text=True, timeout=600, env=env)
     assert other.returncode == 0, other.stderr[-2000:]
     assert json.loads((tmp_path / "qa2" / "SUMMARY.json").read_text())["by_variant"] == summary["by_variant"]
+    # The packet's own text, with its citations, instead of one document per excerpt.
+    whole = subprocess.run(command[:-1] + [str(tmp_path / "qa3"), "--packet-text"], capture_output=True,
+                           text=True, timeout=600, env=env)
+    assert whole.returncode == 0, whole.stderr[-2000:]
+    frozen = json.loads((tmp_path / "qa3" / "PROTOCOL.json").read_text())
+    assert frozen["inputs"]["packet_text"] is True and frozen["context_layout"] == "the packet's own text"
+    longer = json.loads((tmp_path / "qa3" / "cases" / "conv-b_q0.json").read_text())["variants"]["l12@1k"]
+    assert longer["context_chars"] > case["variants"]["l12@1k"]["context_chars"]

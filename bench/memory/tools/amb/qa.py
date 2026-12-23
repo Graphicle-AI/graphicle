@@ -422,6 +422,10 @@ def parse_args(argv):
     p.add_argument('--max-new-tokens', type=int, default=1024, help='per MLX reply')
     p.add_argument('--out', type=Path, help='default: <run>/qa/<reader>')
     p.add_argument('--resume', action='store_true', help='continue an existing --out with the same inputs')
+    p.add_argument('--packet-text', action='store_true',
+                   help="give the reader each packet's own text (`markdown`: composed parts, citations and "
+                        'excerpts) instead of the excerpts as separate documents; the only way a `compose` '
+                        'variant differs in more than its excerpts')
     return p.parse_args(argv)
 
 
@@ -460,7 +464,8 @@ def main(argv=None):
               'provider_sha256': retrieval_recall.digest(HERE / 'graphicle_provider.py'),
               'data_sha256': frozen['data_sha256'], 'amb': source, 'variants': {v: variants[v] for v in chosen},
               'pairs': pairs, 'reader': a.reader, 'judge': a.judge or a.reader,
-              'max_new_tokens': a.max_new_tokens, 'batch': a.batch, 'block': a.block, 'questions': order}
+              'max_new_tokens': a.max_new_tokens, 'batch': a.batch, 'block': a.block, 'questions': order,
+              **({'packet_text': True} if a.packet_text else {})}
     protocol_path = out / 'PROTOCOL.json'
     if protocol_path.exists():
         if not a.resume:
@@ -476,7 +481,8 @@ def main(argv=None):
             'contract': CONTRACT, 'inputs': inputs,
             'frozen_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
             'reader': describe(reader_engine), 'judge': describe(judge_engine),
-            'context_layout': "RAGMode's: '## Memory <n>' over each document, blank-line separated",
+            'context_layout': "the packet's own text" if a.packet_text else
+                              "RAGMode's: '## Memory <n>' over each document, blank-line separated",
             'batching': f'answers go in blocks of {a.block}, the prompts of a block to a model together, in batches '
                         f'of {a.batch} shortest first; identical prompts share one reply; replies are kept in '
                         'replies-<role>.jsonl, so a resumed run batches as an unbroken one does; with two '
@@ -515,8 +521,10 @@ def main(argv=None):
         row = {}
         try:
             folder = provider._unit(q.user_id)[0]
-            docs = amb.documents(packet(folder, variants[name], q), provider._index(folder), q.user_id)
-            context = '\n\n'.join(f'## Memory {i + 1}\n{doc.content}' for i, doc in enumerate(docs))
+            found = packet(folder, variants[name], q)
+            docs = amb.documents(found, provider._index(folder), q.user_id)
+            context = (found['markdown'] if a.packet_text else
+                       '\n\n'.join(f'## Memory {i + 1}\n{doc.content}' for i, doc in enumerate(docs)))
             meta = {**q.meta, '_prompt_fn': prompt}
             screen = getattr(dataset, 'retrieval_filter', None)
             if callable(screen) and screen(q) is not None:
