@@ -52,8 +52,8 @@ pub fn document(
 pub fn listing(db: &Connection, repository: &Value, p: &Principal) -> Result<Vec<Value>> {
     let remembered = one(
         db,
-        "SELECT 1 AS yes FROM repo_memories WHERE repository_id=? LIMIT 1",
-        [s(repository, "id")],
+        "SELECT 1 AS yes FROM repo_memories WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? LIMIT 1",
+        params![s(repository, "id"), p.memory_scope().bind()],
     )?
     .is_some();
     let mut output = repository_documents(db, repository, remembered)?;
