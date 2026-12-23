@@ -1216,11 +1216,21 @@ fn context_impl(
         Some(Value::Bool(on)) => *on,
         Some(_) => return Err(Error::bad("source_age must be true or false")),
     };
+    // `untrusted`: a cap on what untrusted sources fill. Without one of
+    // them in the project nothing changes.
+    let cap = crate::untrusted::Cap::parse(args)?;
+    let untrusted = cap
+        .as_ref()
+        .map(|cap| cap.sources(&snapshot.documents))
+        .unwrap_or_default();
     // Past the call's limit, `rank` offers EXTRA_SOURCES more sources, so
     // the windows [`crate::notes_first::one_per_file`] drops (a second window
     // of a file, a copy of another file) are replaced from the fused order.
     let rank_limit = if rescoring {
         rerank_depth.min(graphicle_memory::retrieval::MAX_RANK_LIMIT)
+    } else if !untrusted.is_empty() {
+        // Places a capped source gives up are filled from further down.
+        graphicle_memory::retrieval::MAX_RANK_LIMIT
     } else if as_ranked {
         limit
     } else {
@@ -1617,10 +1627,16 @@ fn context_impl(
             "rrf" => rerank_rrf_order(scores),
             _ => rerank_order(scores, mode == "blend"),
         };
+        // Capped sources give up places below, so all are kept until then.
+        let take = if untrusted.is_empty() {
+            limit
+        } else {
+            order.len()
+        };
         ranked["sources"] = json!(
             order
                 .into_iter()
-                .take(limit)
+                .take(take)
                 .map(|i| ids[i].clone())
                 .collect::<Vec<_>>()
         );
@@ -1657,8 +1673,19 @@ fn context_impl(
         );
         notes_report = report;
         if let Some(order) = order {
-            ranked["sources"] = json!(order.into_iter().take(limit).collect::<Vec<_>>());
+            let take = if untrusted.is_empty() {
+                limit
+            } else {
+                order.len()
+            };
+            ranked["sources"] = json!(order.into_iter().take(take).collect::<Vec<_>>());
         }
+    }
+    // The deeper list is for the sources; memories keep the call's limit.
+    if !untrusted.is_empty()
+        && let Some(memories) = ranked["memories"].as_array_mut()
+    {
+        memories.truncate(limit);
     }
     let selected = |key: &str| {
         ranked[key]
@@ -1677,6 +1704,11 @@ fn context_impl(
     } else {
         crate::notes_first::one_per_file(&mut sources, &snapshot.documents)
     };
+    if let Some(cap) = cap.as_ref().filter(|_| !untrusted.is_empty()) {
+        sources = cap.places(sources, limit, |row| {
+            untrusted.contains(s(&row["source"], "id"))
+        });
+    }
     sources.truncate(limit);
     for source in &mut sources {
         if let Some(facts) = code_graph_facts.get(s(source, "identity")) {
@@ -1872,6 +1904,9 @@ fn context_impl(
         if filled.contains(s(hit, "identity")) {
             hit["fill"] = json!(true);
         }
+        if untrusted.contains(s(&hit["source"], "id")) {
+            hit[crate::untrusted::FIELD] = json!(true);
+        }
     }
     // Each excerpt's age, when dated: its file's last change in the
     // citation, and code it names whose file changed since. Reads files and
@@ -1927,6 +1962,10 @@ fn context_impl(
             pack_request[option] = value.clone();
         }
     }
+    if let Some(cap) = &cap {
+        pack_request[crate::untrusted::FIELD] =
+            json!({"tokens":cap.part(max_tokens),"chars":cap.part(max_chars)});
+    }
     // How the packet says to read on past an excerpt: `read_project_source`
     // (the MCP tool), or the file's line for a packet read outside MCP
     // (`continue_with: "file"`: `graphicle context` and the prompt hook).
@@ -1951,6 +1990,9 @@ fn context_impl(
     }
     let mut packet = crate::phase::phase("assemble_pack", || native("pack", pack_request))?;
     packet["question"] = json!(question);
+    if let Some(cap) = &cap {
+        packet[crate::untrusted::FIELD]["share"] = json!(cap.share());
+    }
     // The fused order's project-file passages, as `graphicle pack` ranks
     // them: [path, first line, last line] each, best first.
     if args[PACK_RANKING] == true {
@@ -2425,6 +2467,9 @@ impl Store {
                 if args.get("max_projects").is_some() {
                     return Err(Error::bad("max_projects applies only with scope workspace"));
                 }
+                // Checked here, so that a wrong one is refused whichever
+                // path answers.
+                crate::untrusted::Cap::parse(args)?;
                 let repository = repo(db, p, string(args, "repository_id", 100)?)?;
                 // An identifier, or a question that only asks where named
                 // identifiers are defined or used: their definitions and

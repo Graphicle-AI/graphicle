@@ -301,8 +301,20 @@ async fn basic_inner(worker: &Worker, job: &Job) -> Result<Value> {
         available = Some(notes);
     }
     let filter = query::Filter::parse(&job.payload)?.map(|f| query::restrict(&mut snap, &f));
+    // A note repeats what its source says, in words no excerpt cap counts: the
+    // notes of capped sources are left out.
+    let cap = crate::untrusted::Cap::parse(&job.payload)?;
+    let untrusted = cap
+        .as_ref()
+        .map(|cap| cap.sources(&snap.documents))
+        .unwrap_or_default();
     if let Some(notes) = available.as_mut() {
-        let kept: BTreeSet<&str> = snap.documents.iter().map(|d| s(d, "id")).collect();
+        let kept: BTreeSet<&str> = snap
+            .documents
+            .iter()
+            .map(|d| s(d, "id"))
+            .filter(|id| !untrusted.contains(*id))
+            .collect();
         notes.retain(|note| kept.contains(s(note, "source_id")));
     }
     let question = string(&job.payload, "question", 8000)?;
@@ -461,18 +473,27 @@ async fn basic_inner(worker: &Worker, job: &Job) -> Result<Value> {
             ));
         }
     }
-    let packed = crate::evidence::pack(
+    let excerpt_tokens = if v3 {
+        tokens
+    } else {
+        tokens.saturating_sub(notes_tokens)
+    };
+    let mut packed = crate::evidence::pack(
         &snap.documents,
         &[
             packet["evidence"].as_array().cloned().unwrap_or_default(),
             support.clone(),
         ],
-        if v3 {
-            tokens
-        } else {
-            tokens.saturating_sub(notes_tokens)
-        },
+        excerpt_tokens,
     )?;
+    if let Some(cap) = &cap
+        && let Some(windows) = packed["evidence"].as_array_mut()
+    {
+        packet[crate::untrusted::FIELD] = cap.trim(windows, &untrusted, excerpt_tokens);
+        packed["tokens"] = json!(graphicle_memory::text::count(
+            &packed["evidence"].to_string()
+        ));
+    }
     packet["evidence"] = packed["evidence"].clone();
     packet["evidence_tokens"] = packed["tokens"].clone();
     if let Some(filter) = filter {

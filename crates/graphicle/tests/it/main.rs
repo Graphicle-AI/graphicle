@@ -29,6 +29,7 @@ mod backends;
 mod cache_review;
 mod capture;
 mod code_relationships;
+mod composition;
 mod connector_reuse;
 mod core_limits;
 mod cross_repo;

@@ -359,7 +359,30 @@ pub fn context(
             request[option] = value.clone();
         }
     }
+    // A cap on untrusted sources holds for the packet over every project.
+    let untrusted = crate::untrusted::Cap::parse(args)?;
+    if let Some(cap) = &untrusted {
+        for hit in request["hits"].as_array_mut().into_iter().flatten() {
+            let marked = reads
+                .iter()
+                .find(|read| read.id() == s(&hit["source"], "repository_id"))
+                .and_then(|read| read.document(s(&hit["source"], "id")))
+                .is_some_and(|document| cap.marks(document));
+            if marked {
+                hit[crate::untrusted::FIELD] = json!(true);
+            }
+        }
+        request[crate::untrusted::FIELD] =
+            json!({"tokens":cap.part(max_tokens),"chars":cap.part(max_chars)});
+    }
     let mut packet = native("pack", request)?;
+    if let Some(cap) = &untrusted {
+        packet[crate::untrusted::FIELD]["share"] = json!(cap.share());
+    }
+    // Each project's read applied it; a caller checks that it was.
+    if let Some(condition) = args.get("where").filter(|v| !v.is_null()) {
+        packet["filter"] = json!({"where":condition});
+    }
     let mut evidence = Vec::new();
     for source in packet["sources"].as_array().into_iter().flatten() {
         let read = reads

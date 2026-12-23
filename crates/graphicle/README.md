@@ -599,6 +599,27 @@ The benchmark kit's
 OpenAI-compatible endpoint for a rephrased question, keyword queries and a
 short hypothetical answer, and saves them as variants.
 
+Recall and `basic` search only the documents a filter keeps, before anything
+is ranked: `include` (source ID prefixes), `metadata` (exact top-level values)
+and `where`, a condition on a document's metadata. An expression is
+`{"AND": [...]}`, `{"OR": [...]}`, `{"NOT": {...}}` or a leaf such as
+`{"path": ["author", "team"], "op": "in", "value": ["travel", "food"]}`,
+whose `path` lists the keys from the document's metadata down. `op` is
+`exists`, `eq`, `ne`, `in`, `nin`, `gt`, `gte`, `lt`, `lte`, `contains` (a text
+holds the value, or a list has it) or `icontains` (without case); `eq` and `in`
+compare the whole value, so ask for one tag of a list with `contains`. A missing
+key satisfies only `ne`, `nin` and `exists: false`, types are never converted,
+and an expression has at most 64 parts, 8 levels and 16 KiB. The packet's
+`filter` repeats what was applied.
+
+`untrusted` (opt-in) caps what untrusted sources may fill of a packet, so that
+a page anyone can write cannot take every place by repeating a question's
+words: `{"share": 0.25, "include": ["connector:<id>:"], "where": {...}}`. A
+source is untrusted when it was imported with `"trust": "untrusted"` in its
+metadata, or when `include` or `where` names it. The packet's `untrusted` says
+how many of its tokens they took. It limits their room; it does not judge
+their text.
+
 Setting `GRAPHICLE_EMBEDDING_CACHE` to a file path lets indexing reuse passage
 vectors across stores and workspaces. Entries are keyed by the embedding model
 key and the SHA-256 of the exact passage text. A local embedder runs each text

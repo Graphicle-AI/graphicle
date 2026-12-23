@@ -96,6 +96,7 @@ pub mod symbol_links;
 pub mod symbols;
 pub mod temporal_graph;
 pub mod terminal;
+pub mod untrusted;
 pub mod update_notice;
 pub mod vault;
 pub mod vector;

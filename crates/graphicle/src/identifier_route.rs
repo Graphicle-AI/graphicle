@@ -713,6 +713,10 @@ pub fn answer(db: &Connection, p: &Principal, repository: &Value, args: &Value) 
     {
         return retrieval("needs", &names);
     }
+    // Definitions and references keep to no cap.
+    if crate::untrusted::Cap::parse(args)?.is_some() {
+        return retrieval(crate::untrusted::FIELD, &names);
+    }
     if args["graph_retrieval"] == false {
         return retrieval("graph_retrieval_off", &names);
     }
