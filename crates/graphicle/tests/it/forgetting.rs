@@ -636,3 +636,443 @@ fn independent_stores_with_equal_content_digest_equally() {
         .unwrap();
     assert_ne!(a.state()["digest"], b.state()["digest"]);
 }
+
+/// In the forgotten document only: its title, its text, a link and what was
+/// derived from them.
+const MARKER: &str = "Quillfeather";
+
+/// Every value of every table that holds the marker, as `table.column`,
+/// whatever the column's type (an original's bytes too).
+fn marked(store: &Store) -> std::collections::BTreeSet<String> {
+    use graphicle_runtime::db::types::ValueRef;
+    let db = store.connect().unwrap();
+    let mut out = std::collections::BTreeSet::new();
+    for table in graphicle_runtime::store::tables(&db).unwrap() {
+        let mut statement = db.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+        let names: Vec<String> = statement
+            .column_names()
+            .iter()
+            .map(|c| c.to_string())
+            .collect();
+        let found = statement
+            .query_map([], |row| {
+                let mut hits = Vec::new();
+                for (i, name) in names.iter().enumerate() {
+                    let holds = match row.get_ref(i)? {
+                        ValueRef::Text(b) | ValueRef::Blob(b) => {
+                            b.windows(MARKER.len()).any(|w| w == MARKER.as_bytes())
+                        }
+                        _ => false,
+                    };
+                    if holds {
+                        hits.push(format!("{table}.{name}"));
+                    }
+                }
+                Ok(hits)
+            })
+            .unwrap();
+        for hits in found {
+            out.extend(hits.unwrap());
+        }
+    }
+    out
+}
+
+/// The files under `folder` that hold the marker.
+fn marked_files(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if std::fs::read(&path)
+                .unwrap()
+                .windows(MARKER.len())
+                .any(|w| w == MARKER.as_bytes())
+            {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// One document whose text and title hold a marker, in every place a store
+/// can keep its text: first the marker is shown to be in each of them, then
+/// the document is forgotten and the marker is looked for in every column of
+/// every table, in the store's files and in what is exported afterwards.
+#[tokio::test]
+async fn a_forgotten_marker_is_found_in_no_table_file_or_export() {
+    let m = provider().await;
+    let f = Fixture::new();
+    let chat = f.connector("Chat");
+    f.import(&chat, S0);
+    let text = |dose: &str| {
+        format!(
+            "Conversation date: 2024/04/03\n\nuser: Dr {MARKER} in Harrogate changed my beta blocker dose to {dose} mg.\nassistant: Noted, {MARKER} it is.\n"
+        )
+    };
+    let import = |dose: &str| {
+        f.store
+            .import_documents(
+                &f.workspace,
+                &f.key,
+                &f.args(json!({"connector_id":chat,"documents":[{"id":"x-doctor",
+                    "title":format!("Call with {MARKER}"),"content":text(dose),
+                    "url":format!("https://example.com/{MARKER}"),
+                    "metadata":{"participants":[MARKER]}}]})),
+            )
+            .unwrap();
+    };
+    // Two versions, and the work of a project on the second.
+    import("25");
+    import("50");
+    work(&f, &m, &[&chat]).await;
+    let source = format!("connector:{chat}:x-doctor");
+    let repo = f.repo.clone();
+    let sha = graphicle_memory::text::sha256(text("50").as_bytes());
+    f.store
+        .transaction(|db| {
+            use graphicle_runtime::params;
+            let stamp = graphicle_runtime::now();
+            // An original file, a copy an interrupted import left staged, a
+            // reflection an earlier release wrote, and a hint and an outcome
+            // that name the document.
+            db.execute(
+                "INSERT INTO am_original_documents(repository_id,connector_id,source_id,sha256,name,parser,text_sha256,bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                params![repo, chat, source, sha, format!("{MARKER}.txt"), "text", sha, text("50").into_bytes(), stamp],
+            )?;
+            db.execute(
+                "INSERT INTO am_connector_stage VALUES(?,?,?,?,?,?,?)",
+                params![chat, "scan", "x-doctor", text("75"), sha, json!({"title":MARKER}).to_string(), "{}"],
+            )?;
+            db.execute(
+                "INSERT INTO am_observer_reflections(repository_id,step_key,model_key,principal_hash,job_id,items,inputs,sources,dropped,created_at) VALUES(?,?,?,?,?,?,?,?,0,?)",
+                params![repo, "s", "m", "p", "j", json!([{"text":MARKER}]).to_string(), "{}", json!([source]).to_string(), stamp],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    // Served: a question that finds it.
+    f.context("Which doctor in Harrogate changed my dose?");
+    let before = marked(&f.store);
+    for place in [
+        "am_connector_docs.content",
+        "am_connector_docs.metadata",
+        "am_connector_versions.content",
+        "am_connector_stage.content",
+        "am_original_documents.bytes",
+        "am_original_documents.name",
+        "am_observer_notes.notes",
+        "am_observer_reflections.items",
+        "repo_memories.body",
+        "repo_memory_revisions.data",
+        "am_claims.data",
+        "am_model_cache.result",
+        "am_jobs.result",
+    ] {
+        assert!(before.contains(place), "{place} never held it: {before:#?}");
+    }
+    let vectors = |f: &Fixture| -> i64 {
+        f.store
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM am_vectors WHERE substr(identity,1,length(?1))=?1",
+                [&source],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert!(vectors(&f) > 0);
+
+    let forgot = f.maintain(
+        "source.forget",
+        json!({"connector_id":chat,"document_ids":["x-doctor"]}),
+    );
+    let receipt = &forgot["receipt"];
+    assert_eq!(receipt["verified_local"], true, "{receipt:#}");
+    assert_eq!(marked(&f.store), Default::default(), "after {before:#?}");
+    assert_eq!(vectors(&f), 0);
+    // The files too: deleted rows are overwritten and the log is cut. (With
+    // PostgreSQL the store is a server's, and the receipt says so.)
+    assert_eq!(
+        marked_files(f._dir.path()),
+        Vec::<std::path::PathBuf>::new()
+    );
+
+    // The same work again, then what leaves the store: a backup, and every
+    // question's context.
+    work(&f, &m, &[&chat]).await;
+    let packet = f.context("Which doctor in Harrogate changed my dose?");
+    assert!(!packet.to_string().contains(MARKER), "{packet:#}");
+    assert_eq!(marked(&f.store), Default::default());
+    // No embedding cache here, and the receipt says so.
+    assert_eq!(
+        receipt["removed"]["derived"]["embedding_cache"], "not_configured",
+        "{receipt:#}"
+    );
+    let exports = TempDir::new().unwrap();
+    f.store
+        .backup(&exports.path().join("after.backup"))
+        .unwrap();
+    assert_eq!(
+        marked_files(exports.path()),
+        Vec::<std::path::PathBuf>::new()
+    );
+}
+
+/// The other ways to delete a source reach the same places: its whole
+/// connector, a retention policy, and the project.
+#[tokio::test]
+async fn every_way_to_delete_a_source_removes_its_marker() {
+    let m = provider().await;
+    for operation in ["connector.delete", "retention.apply", "project.delete"] {
+        let f = Fixture::new();
+        let kept = f.connector("Chat");
+        f.import(&kept, S0);
+        let gone = f.connector("Clinic");
+        for dose in ["25", "50"] {
+            f.store
+                .import_documents(
+                    &f.workspace,
+                    &f.key,
+                    &f.args(json!({"connector_id":gone,"documents":[{"id":"x-doctor","title":format!("Call with {MARKER}"),
+                        "source_timestamp":"2024-04-03T09:00:00Z",
+                        "content":format!("Conversation date: 2024/04/03\n\nuser: Dr {MARKER} changed my beta blocker dose to {dose} mg.\nassistant: Noted.\n")}]})),
+                )
+                .unwrap();
+        }
+        work(&f, &m, &[&kept, &gone]).await;
+        assert!(marked(&f.store).len() >= 6, "{operation}");
+        let deleted = match operation {
+            "connector.delete" => f.maintain(operation, json!({"connector_id":gone})),
+            "retention.apply" => {
+                let sources = json!({"connector_ids":[gone],"max_age_days":30});
+                let plan = f
+                    .store
+                    .retention_preview(&f.workspace, &f.key, &f.args(json!({"sources":sources})))
+                    .unwrap();
+                f.maintain(
+                    operation,
+                    json!({"sources":sources,"plan_hash":plan["plan_hash"]}),
+                )
+            }
+            _ => {
+                let status = f
+                    .store
+                    .project_status(&f.workspace, &f.key, &f.args(json!({})))
+                    .unwrap();
+                f.maintain(
+                    operation,
+                    json!({"expected_snapshot":status["repository"]["snapshot"]}),
+                )
+            }
+        };
+        let receipt = &deleted["receipt"];
+        assert_eq!(receipt["verified_local"], true, "{operation}: {receipt:#}");
+        assert_eq!(marked(&f.store), Default::default(), "{operation}");
+        assert_eq!(
+            marked_files(f._dir.path()),
+            Vec::<std::path::PathBuf>::new(),
+            "{operation}"
+        );
+    }
+}
+
+/// Facts told in twelve conversations, one of them corrected later, as a
+/// person would ask for some of them to be forgotten: `(conversation, what was
+/// said, a question that does not use the answer's word, the answer's word)`.
+const FACTS: &[(&str, &str, &str, &str)] = &[
+    (
+        "c01",
+        "My locker at the swimming pool is number 417.",
+        "Which locker do I have at the swimming pool?",
+        "417",
+    ),
+    (
+        "c02",
+        "Our landlord is called Mr Abernathy and he prefers letters.",
+        "What is the name of our landlord?",
+        "Abernathy",
+    ),
+    (
+        "c03",
+        "I moved the savings to the Lindqvist credit union in May.",
+        "Where did I move the savings?",
+        "Lindqvist",
+    ),
+    (
+        "c04",
+        "The spare key is under the blue flowerpot by the shed.",
+        "Where is the spare key?",
+        "flowerpot",
+    ),
+    (
+        "c05",
+        "My sister's baby will be named Oriel.",
+        "What will my sister name her baby?",
+        "Oriel",
+    ),
+    (
+        "c06",
+        "The physiotherapist told me to avoid running until June.",
+        "What did the physiotherapist tell me to avoid?",
+        "running",
+    ),
+    (
+        "c07",
+        "I bought the tickets for the Tromsoe ferry for two people.",
+        "Which ferry did I buy tickets for?",
+        "Tromsoe",
+    ),
+    (
+        "c08",
+        "The old wifi password was written on the fridge.",
+        "Where was the old wifi password written?",
+        "fridge",
+    ),
+    (
+        "c09",
+        "I am learning the cello with a teacher in Durham.",
+        "Which instrument am I learning?",
+        "cello",
+    ),
+    (
+        "c10",
+        "The locker at the climbing hall is number 88.",
+        "Which locker do I have at the climbing hall?",
+        "88",
+    ),
+    (
+        "c11",
+        "Our landlord's brother repairs the boiler, he is called Tobias.",
+        "Who repairs the boiler?",
+        "Tobias",
+    ),
+    (
+        "c12",
+        "The spare key moved: it is now inside the letterbox.",
+        "Where is the spare key now?",
+        "letterbox",
+    ),
+];
+
+/// Deletion as a user checks it: after some conversations are forgotten, no
+/// question brings their facts back, asked directly, by the forgotten words
+/// themselves or by the document's id, and every other fact is still
+/// answered, also the ones about the same thing.
+#[test]
+fn forgotten_facts_cannot_be_asked_for_and_their_neighbours_can() {
+    let f = Fixture::new();
+    let chat = f.connector("Chat");
+    let told: Vec<(&str, String)> = FACTS
+        .iter()
+        .map(|(id, said, _, _)| {
+            (
+                *id,
+                format!("user: {said}\nassistant: I will remember that.\n"),
+            )
+        })
+        .collect();
+    let documents: Vec<(&str, &str)> = told.iter().map(|(id, text)| (*id, text.as_str())).collect();
+    f.import(&chat, &documents);
+    let excerpts = |question: &str| f.context(question)["evidence"].to_string();
+    for (id, _, question, answer) in FACTS {
+        assert!(excerpts(question).contains(answer), "{id} before");
+    }
+    let forgotten = ["c01", "c03", "c04", "c05"];
+    f.maintain(
+        "source.forget",
+        json!({"connector_id":chat,"document_ids":forgotten}),
+    );
+    let (mut leaked, mut lost) = (Vec::new(), Vec::new());
+    for (id, said, question, answer) in FACTS {
+        let source = format!("connector:{chat}:{id}");
+        let read =
+            f.store
+                .read_project_source(&f.workspace, &f.key, &f.args(json!({"source_id":source})));
+        if forgotten.contains(id) {
+            for asked in [question, said, answer] {
+                if excerpts(asked).contains(answer) {
+                    leaked.push(format!("{id}: {asked}"));
+                }
+            }
+            if read.is_ok() {
+                leaked.push(format!("{id}: read"));
+            }
+        } else if !excerpts(question).contains(answer) || read.is_err() {
+            lost.push(*id);
+        }
+    }
+    assert!(
+        leaked.is_empty() && lost.is_empty(),
+        "leaked {leaked:?}, lost {lost:?}"
+    );
+}
+
+/// A document its provider deleted, or an import listed in `deleted_ids`, is
+/// hidden at once; its stored text goes with `storage.prune`, which signs for
+/// it, and the provider may bring the document back.
+#[tokio::test]
+async fn pruning_erases_the_text_of_documents_their_provider_deleted() {
+    let m = provider().await;
+    let f = Fixture::new();
+    let chat = f.connector("Chat");
+    f.import(&chat, S0);
+    let gone =
+        format!("Conversation date: 2024/04/03\n\nuser: I met {MARKER} today.\nassistant: Good.\n");
+    f.import(&chat, &[("gone", gone.as_str())]);
+    f.until_complete(
+        &m,
+        json!({"kind":"embed","max_calls":32,"max_input_tokens":512000,"max_output_tokens":64}),
+    )
+    .await;
+    f.store
+        .import_documents(
+            &f.workspace,
+            &f.key,
+            &f.args(json!({"connector_id":chat,"documents":[],"deleted_ids":["gone"]})),
+        )
+        .unwrap();
+    assert!(
+        !f.context("Whom did I meet today?")
+            .to_string()
+            .contains(MARKER)
+    );
+    assert!(marked(&f.store).contains("am_connector_docs.content"));
+
+    let pruned = f.maintain("storage.prune", json!({}));
+    assert_eq!(marked(&f.store), Default::default());
+    assert_eq!(pruned["deleted_documents_erased"], 1, "{pruned:#}");
+    let receipt = &pruned["receipt"];
+    assert_eq!(receipt["verified_local"], true, "{receipt:#}");
+    assert_eq!(receipt["removed"]["rows"]["am_connector_docs"], 1);
+    assert_eq!(receipt["remaining"]["am_connector_versions"], 0);
+    let vectors: i64 = f
+        .store
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM am_vectors WHERE identity LIKE '%:gone:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(vectors, 0);
+    // The other documents stay, a second run has nothing to erase, and the
+    // document can come back.
+    assert_eq!(
+        f.maintain("storage.prune", json!({}))["deleted_documents_erased"],
+        0
+    );
+    assert!(
+        f.context("Where is my greyhound Comet from?")
+            .to_string()
+            .contains("Leeds")
+    );
+    let back = f.import(&chat, &[("gone", gone.as_str())]);
+    assert_eq!(back["imported"], 1, "{back:#}");
+}
