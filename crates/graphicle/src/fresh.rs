@@ -131,6 +131,12 @@ pub fn allow_background_builds() {
     BACKGROUND_BUILDS.store(true, Ordering::Relaxed);
 }
 
+/// Undoes [`allow_background_builds`], for a server that leaves the graph jobs
+/// to another process: a refreshed project's graph then waits for that one.
+pub fn leave_background_builds() {
+    BACKGROUND_BUILDS.store(false, Ordering::Relaxed);
+}
+
 /// What the next check compares with, taken when a sync starts reading its
 /// folder ([`mark`]) and stored when it completes ([`record`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

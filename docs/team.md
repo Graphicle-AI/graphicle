@@ -40,7 +40,8 @@ graphicle --data-dir /var/lib/graphicle serve --port 8854 \
 ```
 
 - `serve` runs the app, the HTTP API, the MCP endpoint for agents and the
-  background jobs, in one process.
+  background jobs, in one process. With many projects, give the graph jobs a
+  process of their own: see [Many projects](#many-projects).
 - It listens on 127.0.0.1, so only programs on the same machine reach it.
   Keep it there, and let the reverse proxy of the next step serve your team.
 - `--public-origin` is the HTTPS address your team uses. The server checks
@@ -93,6 +94,54 @@ The server reads repositories in two ways:
   schedule. A quiet sync that finds nothing new returns at once.
 - **From GitHub.** In the app, add a GitHub connection under **Connections**.
   It imports one repository's code, issues and comments.
+
+## Many projects
+
+Building a project's code graph (the `project` job) and linking the imports
+and documents of the workspace (the `link` job) read whole code graphs, and
+take far more memory than answering requests. By default the server runs these
+jobs too. Its memory then grows with them, and a server that runs out of memory
+takes the app down with it.
+
+To keep them apart, start the server so that it leaves the graph jobs, and run
+a worker beside it on the same data folder:
+
+```sh
+graphicle --data-dir /var/lib/graphicle serve --port 8854 \
+  --public-origin https://memory.example.com --jobs no-graph
+graphicle --data-dir /var/lib/graphicle worker
+```
+
+- Give each its own memory limit, as two containers or two services. When the
+  worker is stopped in the middle of a job, the server goes on. The job starts
+  again once its lease has expired, within four minutes, and a `link` job goes
+  on from the last project it finished.
+- `GRAPHICLE_SERVE_JOBS=no-graph` does the same as `--jobs no-graph`.
+  `--jobs none` leaves every job to the worker, model calls and connector
+  syncs included.
+- `graphicle sync` also runs the graph jobs of the project it syncs, in its own
+  process. Without a worker, a server started with `--jobs no-graph` depends
+  on that.
+- When graph jobs have waited for a minute and no process runs them, the
+  server says so on standard error, with the command that runs them. The
+  status of such a job says what it waits for (`waiting_for`).
+
+A sync returns when the project's own graph is built. Another process may
+still be linking the workspace then. To go on only when the links are done as
+well, for example in a script that asks questions next, add `--wait`:
+
+```sh
+graphicle --data-dir /var/lib/graphicle sync /srv/repos/app --wait
+```
+
+It fails when the graph or the links could not be built.
+
+Syncs of several projects may overlap. One that finds the store being written
+says who is writing, waits for up to five minutes, and goes on.
+
+After a change, only the projects it can affect are linked again: the changed
+project, and, when the names it exports changed, the projects that import that
+package. An edited comment links no other project again.
 
 ## Connect the agents
 

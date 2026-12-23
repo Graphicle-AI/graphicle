@@ -177,7 +177,11 @@ at a time; reads use a snapshot and never wait for writers. The
 per-request usage counters are the exception: they lock only their own
 row, so requests are not held up behind a long write such as indexing. A
 writer that waits more than 10 seconds for the lock fails with "database
-is locked". A project's status (`graphicle status --json`, the
+is locked", except `graphicle sync`, `setup`, `open` and `doctor --fix`,
+which name the process that holds the lock and try again for up to five
+minutes (`sync --quiet`: two minutes, without a message). Linking the
+imports of a workspace takes the lock once per project, not for the whole
+link. A project's status (`graphicle status --json`, the
 `repository_status` tool) reports, to a credential that may administer
 the workspace, the answering process's use of the lock under
 `write_lock`: holds and waits of 2 seconds or more in the
@@ -994,6 +998,33 @@ this version of Graphicle extracted from it.
 `graphicle sync --quiet` returns at once when nothing changed. The Git hooks
 that `graphicle setup` adds run it in the background after each commit, merge
 and checkout.
+
+## Background jobs
+
+`graphicle serve` runs the jobs that syncs, connectors and requests queue. To
+run some of them in another process, start the server with `--jobs`, or set
+`GRAPHICLE_SERVE_JOBS` (the option wins; an unknown value is refused):
+
+| Value | The server runs | `graphicle worker` runs |
+| --- | --- | --- |
+| `all` (default) | Every job | Nothing is left for it; it may help |
+| `no-graph` | Every job but `project` (build a project's code graph) and `link` (link the workspace's imports and documents) | Those two, and it may help with the others |
+| `none` | No job, and no connector schedule | Every job and the schedules |
+
+`graphicle worker` works on the same data folder and runs until it is stopped;
+`graphicle worker --once` runs one job. `graphicle sync` runs the graph jobs of
+the project it syncs whatever the setting says. A `POST …/graph/link` request
+and the `graph_link` tool link in the process that answers them.
+
+A server that leaves jobs says so when it starts, and again on standard error
+when such a job has been ready for a minute while no process runs one.
+[team.md](team.md#many-projects) shows the setup for many projects.
+
+A `link` job holds one project's code graph at a time while it links imports,
+and stores each project's result when it has it. It links a project again when
+the project's own files changed, or when the names exported by a package it
+imports did. `graphicle sync --wait` returns when the project's graph and the
+workspace's links are done.
 
 ## Terminal output
 
