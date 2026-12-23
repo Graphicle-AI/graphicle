@@ -3275,6 +3275,7 @@ async fn serve(store: Store, config: model::Config, options: ServeOptions) -> Re
     let mut background = Vec::new();
     if let Some(line) = jobs.starting() {
         eprintln!("{line}");
+        crate::fresh::leave_background_builds();
         let store = app.worker.store.clone();
         background.push(tokio::spawn(crate::serve_jobs::watch(store, jobs)));
     }
