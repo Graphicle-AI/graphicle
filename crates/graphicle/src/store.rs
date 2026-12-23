@@ -669,6 +669,8 @@ fn run_migrations(db: &Connection) -> Result<()> {
         "exporter_episodes",
         "TEXT NOT NULL DEFAULT '{}'",
     )?;
+    ensure_column(db, "gf_cross_link_state", "surface", "TEXT")?;
+    ensure_column(db, "gf_cross_link_state", "mentions", "TEXT")?;
     // Coverage rows carry the granularity of the upload that produced
     // them (`test` or `file`); rows written before the column existed
     // were all per-test.
