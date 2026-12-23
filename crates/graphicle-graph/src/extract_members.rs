@@ -5812,6 +5812,8 @@ pub fn rust_associated_fn_calls<P: PerFile, E: Rec>(
         .map(|e| rs(e, "target"))
         .collect::<FxHashSet<_>>();
     type CrateKey = (Option<String>, String);
+    // Each file's crate is looked up on disk once, not once per node or call.
+    let mut roots: FxHashMap<&str, Option<String>> = FxHashMap::default();
     let mut crate_nodes: FxHashMap<CrateKey, Vec<&str>> = FxHashMap::default();
     let mut crate_decls: FxHashMap<CrateKey, Vec<&str>> = FxHashMap::default();
     let mut nid_to_file: FxHashMap<&str, &str> = FxHashMap::default();
@@ -5826,7 +5828,10 @@ pub fn rust_associated_fn_calls<P: PerFile, E: Rec>(
         }
         nid_to_file.insert(id, file);
         let key = (
-            crate::symbol_resolution::rust_crate_root(file),
+            roots
+                .entry(file)
+                .or_insert_with(|| crate::symbol_resolution::rust_crate_root(file))
+                .clone(),
             s(n, "label").to_string(),
         );
         crate_nodes.entry(key.clone()).or_default().push(id);
@@ -5880,7 +5885,10 @@ pub fn rust_associated_fn_calls<P: PerFile, E: Rec>(
         }
         let caller_file = rs(rc, "source_file");
         let key = (
-            crate::symbol_resolution::rust_crate_root(caller_file),
+            roots
+                .entry(caller_file)
+                .or_insert_with(|| crate::symbol_resolution::rust_crate_root(caller_file))
+                .clone(),
             type_name.to_string(),
         );
         let decls = crate_decls.get(&key).unwrap_or(&empty);
