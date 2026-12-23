@@ -99,6 +99,16 @@ class ProjectImportDocumentsTests(unittest.TestCase):
         self.client = Client("http://127.0.0.1:8854", "workspace-1", "capability")
         self.project = Project(self.client, "project-1")
 
+    def test_connector_asks_the_service_to_reuse_a_connector_of_that_name(self) -> None:
+        with patch.object(self.project, "command", side_effect=[{"connectors": []}, {"id": "conn-9"}]) as command_mock:
+            self.assertEqual(self.project.connector("notes"), "conn-9")
+            self.assertEqual(self.project.connector("notes"), "conn-9")
+
+        self.assertEqual(command_mock.call_count, 2)
+        command_mock.assert_called_with(
+            "connector.add", kind="jsonl", name="notes",
+            config={"acl": {"workspace_readers": True, "credentials": []}}, reuse=True)
+
     def test_duplicate_ids_across_batches_rejected_before_sending(self) -> None:
         documents = [
             {"id": "duplicate", "content": "first"},

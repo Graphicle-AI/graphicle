@@ -313,6 +313,11 @@ impl Store {
             Ok(json!({"connector_id":connector["id"],"automatic_model_calls":policy.is_some(),"observe":policy}))
         })
     }
+    /// `reuse: true` (JSONL sources only) returns the project's oldest source
+    /// of this name instead of adding another one. The lookup and the insert
+    /// share one write transaction, so concurrent callers agree on one source.
+    /// Its sharing policy and state stay as they are: `config` applies only to
+    /// a source this call creates.
     pub fn connector_add(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
         self.authorized(workspace,token,"admin",|db,p| {
             let repository=repo(db,p,string(args,"repository_id",100)?)?;let kind=string(args,"kind",30)?;let name=string(args,"name",150)?;
@@ -322,13 +327,19 @@ impl Store {
             if credential.is_some_and(|v|v.is_empty() || v.len()>100 || !v.bytes().all(|b|b.is_ascii_alphanumeric() || b"_:-".contains(&b))) {return Err(Error::bad("Invalid credential reference"));}
             if let Some(reference)=credential.filter(|v|v.starts_with("secret:"))&& one(db,"SELECT id FROM am_secrets WHERE workspace_id=? AND id=?",params![workspace,&reference[7..]])?.is_none(){return Err(Error::denied());}
             if let Some(reference)=credential.filter(|v|v.starts_with("oauth:")) {let provider=identity_provider(kind);if one(db,"SELECT id FROM am_oauth_accounts WHERE workspace_id=? AND id=? AND provider=? AND state='active'",params![workspace,&reference[6..],provider])?.is_none(){return Err(Error::denied());}}
+            if args["reuse"]==true {
+                if kind!="jsonl" {return Err(Error::bad("Only a JSONL source can be reused by name"));}
+                if let Some(row)=one(db,"SELECT id,state FROM am_connectors WHERE repository_id=? AND kind='jsonl' AND name=? ORDER BY created_at,id LIMIT 1",params![s(&repository,"id"),name])? {
+                    return Ok(json!({"id":row["id"],"name":name,"kind":kind,"state":row["state"],"sharing":"explicit_workspace_policy","provider_permissions_synced":false,"reused":true}));
+                }
+            }
             let identifier=id();db.execute("INSERT INTO am_connectors(id,repository_id,name,kind,config,credential_env,state,created_at) VALUES(?,?,?,?,?,?,'active',?)",params![identifier,s(&repository,"id"),name,kind,config.to_string(),credential,now()])?;
             Ok(json!({"id":identifier,"name":name,"kind":kind,"state":"active","sharing":"explicit_workspace_policy","provider_permissions_synced":false}))
         })
     }
     pub fn connector_list(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
         self.authorized_read(workspace,token,"admin",|db,p| {
-            let repository=repo(db,p,string(args,"repository_id",100)?)?;let mut values=rows(db,"SELECT id,name,kind,state,config,cursor,generation,last_sync,error FROM am_connectors WHERE repository_id=? ORDER BY name",[s(&repository,"id")])?;
+            let repository=repo(db,p,string(args,"repository_id",100)?)?;let mut values=rows(db,"SELECT id,name,kind,state,config,cursor,generation,last_sync,error FROM am_connectors WHERE repository_id=? ORDER BY name,created_at,id",[s(&repository,"id")])?;
             for value in &mut values {decode(value,"config")?;let cursor:Value=value["cursor"].as_str().map(serde_json::from_str).transpose()?.unwrap_or(Value::Null);value["pending_scan"]=json!(!cursor.is_null());value["cursor"]=cursor.get("index").cloned().unwrap_or(Value::Null);
                 let max_age=value["config"]["max_age_seconds"].as_i64().unwrap_or(86400).max(60);
                 value["source_snapshot_expired"]=json!(value["kind"]!="jsonl" && value["last_sync"].as_str().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).is_none_or(|t|chrono::Utc::now().signed_duration_since(t).num_seconds()>max_age));
@@ -435,9 +446,18 @@ impl Store {
             let documents=args["documents"].as_array().filter(|v|v.len()<=5000).ok_or_else(||Error::bad("Expected at most 5,000 documents"))?;
             let mode=args["mode"].as_str().unwrap_or("delta");if !["delta","snapshot"].contains(&mode){return Err(Error::bad("Use delta or snapshot import mode"));}
             let scan=id();let mut seen=BTreeSet::new();let mut skipped=0;
+            // Sources of one name are one source to the callers that look it up by
+            // name (`reuse`): what was forgotten in one is not stored again by another
+            // that does not hold it.
+            let namesakes=rows(db,"SELECT id FROM am_connectors WHERE repository_id=? AND kind='jsonl' AND name=? AND id!=?",params![s(&repository,"id"),s(&connector,"name"),s(&connector,"id")])?;
             for doc in documents {
-                if !seen.insert(string(doc,"id",500)?){return Err(Error::bad("Duplicate imported document ID"));}
-                if crate::deletion::forgotten(db,s(&connector,"id"),string(doc,"id",500)?)? {skipped+=1;continue;}
+                let document=string(doc,"id",500)?;
+                if !seen.insert(document){return Err(Error::bad("Duplicate imported document ID"));}
+                let mut forgotten=crate::deletion::forgotten(db,s(&connector,"id"),document)?;
+                if !forgotten && !namesakes.is_empty() && one(db,"SELECT id FROM am_connector_docs WHERE connector_id=? AND id=?",params![s(&connector,"id"),document])?.is_none() {
+                    for other in &namesakes {forgotten|=crate::deletion::forgotten(db,s(other,"id"),document)?;}
+                }
+                if forgotten {skipped+=1;continue;}
                 stage(db,&connector,&scan,doc)?;
             }
             let generation=activate(db,&connector,&scan,mode=="snapshot")?;

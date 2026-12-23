@@ -455,7 +455,10 @@ class Project:
                       if row.get("name") == name and row.get("kind") == "jsonl"), None)
         if found is None:
             policy = dict(acl) if acl is not None else {"workspace_readers": True, "credentials": []}
-            found = self.command("connector.add", kind="jsonl", name=name, config={"acl": policy})["id"]
+            # reuse: another caller may have created it since the listing. A service older than
+            # 0.1.28 ignores the option and adds a second connector in that case.
+            found = self.command("connector.add", kind="jsonl", name=name, config={"acl": policy},
+                                 reuse=True)["id"]
         self._connector_ids[name] = found
         return found
 
