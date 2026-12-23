@@ -177,9 +177,9 @@ at a time; reads use a snapshot and never wait for writers. The
 per-request usage counters are the exception: they lock only their own
 row, so requests are not held up behind a long write such as indexing. A
 writer that waits more than 10 seconds for the lock fails with "database
-is locked", except `graphicle sync`, `setup`, `open` and `doctor --fix`,
-which name the process that holds the lock and try again for up to five
-minutes (`sync --quiet`: two minutes, without a message). Linking the
+is locked", except `graphicle sync`, which names the process that holds the
+lock and tries again for up to five minutes (`sync --quiet`: two minutes,
+without a message). Linking the
 imports of a workspace takes the lock once per project, not for the whole
 link. A project's status (`graphicle status --json`, the
 `repository_status` tool) reports, to a credential that may administer

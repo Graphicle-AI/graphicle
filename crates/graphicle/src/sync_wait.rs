@@ -7,6 +7,7 @@ use crate::store::{Store, one, rows, s};
 use crate::{Error, Result, jobs, now};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 const PAUSE: Duration = Duration::from_millis(500);
@@ -78,6 +79,28 @@ pub fn patiently<T>(
     store: &Store,
     limit: Duration,
     say: bool,
+    work: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    retry(|| holder(store), limit, say, work)
+}
+
+/// [`Store::open`] for a sync, waited for as [`patiently`] waits: opening a
+/// SQLite store takes its write lock for a moment to bring it up to date.
+/// `quiet`: the sync of a Git hook, which waits less and says nothing.
+pub fn open(directory: &Path, quiet: bool) -> Result<Store> {
+    let limit = if quiet {
+        crate::fresh::QUIET_WAIT
+    } else {
+        local::GRAPH_WAIT
+    };
+    let holder = || "another graphicle process".to_string();
+    retry(holder, limit, !quiet, || Store::open(directory))
+}
+
+fn retry<T>(
+    holder: impl Fn() -> String,
+    limit: Duration,
+    say: bool,
     mut work: impl FnMut() -> Result<T>,
 ) -> Result<T> {
     let started = Instant::now();
@@ -87,7 +110,7 @@ pub fn patiently<T>(
             Err(error) if jobs::busy(&error) => error,
             done => return done,
         };
-        let holder = holder(store);
+        let holder = holder();
         if started.elapsed() >= limit {
             return Err(Error {
                 status: axum::http::StatusCode::CONFLICT,

@@ -72,7 +72,7 @@ const MARGIN_NS: i64 = 20_000_000;
 /// `graphicle sync --quiet` waits this long for another process syncing the
 /// same folder before it leaves the work to that process; a foreground sync
 /// waits as long before it syncs anyway ([`locked`]).
-const QUIET_WAIT: Duration = Duration::from_secs(120);
+pub(crate) const QUIET_WAIT: Duration = Duration::from_secs(120);
 /// A folder whose last sync predates the record of its sync time is
 /// refreshed before an answer only up to this many synced files; a larger
 /// one gets the stale note until a sync records its time.

@@ -400,11 +400,11 @@ fn a_link_that_stops_keeps_the_projects_it_finished() {
     let store = desk.store();
     let db = store.connect().unwrap();
     project_jobs(&store);
-    let two = names(&db)
+    let ids: BTreeMap<String, String> = names(&db)
         .into_iter()
-        .find_map(|(id, name)| (name == "two").then_some(id))
-        .unwrap();
-    refuse_links_of(&db, &two);
+        .map(|(id, name)| (name, id))
+        .collect();
+    refuse_links_of(&db, &ids["two"]);
     let error = link(&store).unwrap_err();
     assert!(error.contains("stopped here"), "{error}");
     assert_eq!(
@@ -412,7 +412,8 @@ fn a_link_that_stops_keeps_the_projects_it_finished() {
         BTreeSet::from(["one".into()]),
         "what the link finished before it stopped"
     );
-    // The next attempt does what is left.
+    // The next attempt does what is left: the project it stopped at, and the
+    // one after it, which it never reached.
     allow_links(&db);
     db.execute(
         "UPDATE am_jobs SET not_before=? WHERE kind='link' AND state='retry'",
@@ -420,7 +421,14 @@ fn a_link_that_stops_keeps_the_projects_it_finished() {
     )
     .unwrap();
     let result = link(&store).unwrap();
-    assert_eq!(result["relinked"], serde_json::json!([two]), "{result}");
+    assert_eq!(
+        (&result["relinked"], &result["reused"]),
+        (
+            &serde_json::json!([ids["two"], ids["apart"]]),
+            &serde_json::json!([ids["lib"], ids["one"]])
+        ),
+        "{result}"
+    );
     assert_eq!(linked(&db), BTreeSet::from(["one".into(), "two".into()]));
 }
 
