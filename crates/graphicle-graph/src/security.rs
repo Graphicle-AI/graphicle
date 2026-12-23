@@ -314,6 +314,8 @@ pub struct PinnedHttpTransport;
 
 fn http_error(error: reqwest::Error) -> String {
     use std::error::Error;
+    // The URL may be a redirect target with a signed query.
+    let error = error.without_url();
     let mut details = vec![error.to_string()];
     let mut cause = error.source();
     while let Some(error) = cause {
