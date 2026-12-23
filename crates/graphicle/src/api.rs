@@ -36,6 +36,8 @@ pub struct App {
     /// that `graphicle open` signs in only to the server of its own data
     /// folder, which keeps the secret in `server.json`.
     pub instance_secret: Option<Arc<String>>,
+    /// The background jobs this server's own worker runs.
+    pub jobs: crate::serve_jobs::ServeJobs,
 }
 impl App {
     pub fn new(store: Store, config: model::Config, hosts: Vec<String>) -> Result<Self> {
@@ -48,6 +50,7 @@ impl App {
             public_origin: None,
             local_session: Arc::new(Mutex::new(None)),
             instance_secret: None,
+            jobs: Default::default(),
         })
     }
     pub fn hosted(mut self, origin: &str) -> Result<Self> {
@@ -1228,6 +1231,8 @@ pub const CORE_OPERATIONS: &[&str] = &[
     "connector.sharing",
     "connector.state",
     "context",
+    "conversation.delete",
+    "conversation.store",
     "coverage.upload",
     "credential.list",
     "credential.remove",
@@ -1260,8 +1265,10 @@ pub const CORE_OPERATIONS: &[&str] = &[
     "impact.report",
     "interpretation.prepare",
     "interpretation.propose",
+    "learning.confirm",
     "learning.refresh.prepare",
     "learning.refresh.propose",
+    "learning.relink",
     "learning.review",
     "memories",
     "memory.delete",
@@ -1293,6 +1300,7 @@ pub const CORE_OPERATIONS: &[&str] = &[
     "retention.apply",
     "retention.preview",
     "runtime.status",
+    "session.commits",
     "session.forget",
     "session.timeline",
     "source.forget",
@@ -1401,10 +1409,14 @@ pub(crate) fn dispatch(
         }
         "memory.search" => store.memory_search(workspace, capability, args),
         "learning.refresh.prepare" => store.refresh_context(workspace, capability, args),
+        "learning.confirm" => store.confirm_memory(workspace, capability, args),
+        "learning.relink" => store.relink_memories(workspace, capability, args),
         "learning.review" => store.review_memory(workspace, capability, args),
         "claim.history" => store.claim_history(workspace, capability, args),
         "workflow.enqueue" => store.enqueue(workspace, capability, args, &app.worker.config),
-        "workflow.status" => store.job_status(workspace, capability, args),
+        "workflow.status" => store
+            .job_status(workspace, capability, args)
+            .map(|status| app.jobs.explain(status)),
         // Change impact and execution coverage, which an installed
         // extension serves (above); without one: 501 after authorization.
         "impact.report" | "coverage.upload" | "graph.impact" => {
@@ -1441,6 +1453,7 @@ pub(crate) fn dispatch(
         "graph.navigate" => crate::graph_tools::call(store, workspace, capability, args),
         "retention.preview" => store.retention_preview(workspace, capability, args),
         // Captured agent sessions (connector documents): browse and forget.
+        "session.commits" => store.session_commits(workspace, capability, args),
         "session.timeline" => store.session_timeline(workspace, capability, args),
         "session.forget" => store.forget_session(workspace, capability, args),
         "work_state.write" => store.work_state_write(workspace, capability, args),
@@ -1518,6 +1531,8 @@ pub(crate) fn dispatch(
             string(args, "account_id", 100)?,
         ),
         "connector.schedule" => store.connector_schedule(workspace, capability, args),
+        "conversation.store" => store.conversation_store(workspace, capability, args),
+        "conversation.delete" => store.conversation_delete(workspace, capability, args),
         "connector.state" | "connector.delete" | "source.forget" | "project.delete"
         | "storage.prune" | "retention.apply" => store.maintain(workspace, capability, operation, args),
         "files" | "memories" | "memory.history" | "memory.export" | "memory.template"
@@ -1742,7 +1757,8 @@ pub fn core_mcp_tools(learning: bool, work_state: bool) -> Vec<McpTool> {
             tool(
                 "prepare_memory_refresh",
                 "Prepare exact current evidence and a stable document delta contract. No model call or memory write.",
-                json!({"memory_id":{"type":"string"}}),
+                json!({"memory_id":{"type":"string"},
+                    "sources":{"type":"array","maxItems":12,"items":{"type":"string"},"description":"current source ids to read beside those the memory cites, such as the file a deleted one's text moved to; both calls need the same list"}}),
                 &["memory_id"],
                 false,
             ),
@@ -1819,7 +1835,7 @@ pub fn core_mcp_tools(learning: bool, work_state: bool) -> Vec<McpTool> {
         &[],
         false,
     ), "graph.stats", true));
-    tools.push(McpTool::new(tool("prepare_observations","Prepare current source excerpts, existing claim targets and the interpretation contract. Use your own model; no provider call.",json!({"source_id":{"type":"string"},"start_byte":{"type":"integer"},"limit":{"type":"integer"}}),&[],false), "interpretation.prepare", false));
+    tools.push(McpTool::new(tool("prepare_observations","Prepare current source excerpts, existing claim targets and the interpretation contract. Use your own model; no provider call.",json!({"source_id":{"type":"string"},"start_byte":{"type":"integer"},"limit":{"type":"integer"},"prompt_rules":{"type":"string","enum":["v2"]}}),&[],false), "interpretation.prepare", false));
     tools.push(McpTool::new(tool(
         "session_timeline",
         "Browse captured coding-agent turns (Claude Code, Codex) of this project: the latest session by default, or the session of an anchor turn, with turns before and after it and the recent sessions. Returns titles, times and source ids; read_project_source returns a whole turn.",
@@ -1829,7 +1845,7 @@ pub fn core_mcp_tools(learning: bool, work_state: bool) -> Vec<McpTool> {
     ), "session.timeline", false));
     if learning {
         tools.push(McpTool::new(tool("propose_observations","Validate source citations and save proposed facts, corrections or retractions as drafts. Separate review is required.",json!({"source_id":{"type":"string"},"start_byte":{"type":"integer"},"limit":{"type":"integer"},"context_sha256":{"type":"string"},"claims":graphicle_memory::semantic::schema()}),&["context_sha256","claims"],true), "interpretation.propose", false));
-        tools.push(McpTool::new(tool("propose_memory_refresh","Save a source-checked draft. A separate maintainer reviews it. Cannot approve or execute.",json!({"memory_id":{"type":"string"},"context_sha256":{"type":"string"},"operations":crate::native("document.contract",json!({})).unwrap_or(json!({})),"evidence":crate::workflows::evidence_schema()}),&["memory_id","context_sha256","operations","evidence"],true), "learning.refresh.propose", false));
+        tools.push(McpTool::new(tool("propose_memory_refresh","Save a source-checked draft. A separate maintainer reviews it. Cannot approve or execute.",json!({"memory_id":{"type":"string"},"context_sha256":{"type":"string"},"operations":crate::native("document.contract",json!({})).unwrap_or(json!({})),"evidence":crate::workflows::evidence_schema(),"sources":{"type":"array","maxItems":12,"items":{"type":"string"},"description":"current source ids to read beside those the memory cites, such as the file a deleted one's text moved to; both calls need the same list"}}),&["memory_id","context_sha256","operations","evidence"],true), "learning.refresh.propose", false));
         tools.push(McpTool::new(tool(
             "propose_memory",
             "Propose a decision, preference, procedure, task state or note as a draft memory. Every evidence quote must appear verbatim in a current source (for example a captured turn or a file). A quote that lies inside one code symbol anchors the memory to that symbol: an edit elsewhere in the file leaves the memory current, an edit inside the symbol withholds it. symbols names code symbols the memory is about; files are whole-file dependencies (any change to them withholds the memory). A member reviews the draft; it is never served as reviewed memory before that. Reusing the idempotency key with the same proposal replays it.",
@@ -1841,10 +1857,11 @@ pub fn core_mcp_tools(learning: bool, work_state: bool) -> Vec<McpTool> {
     if work_state {
         let mut write = tool(
             "work_state_write",
-            "Record progress on a to-do list or other tracked work in this project. Name the list and only the fields that change: with a \"task\" field the write updates that item (\"status\": \"todo\", \"doing\", \"done\" or \"dropped\", plus any details), otherwise the list's own state. The latest value of each key wins and null clears it; \"done\" or \"dropped\" closes the item or the list. Open items are shown at the start of later sessions. String values are stored with private spans dropped and credentials redacted.",
+            "Record progress on a to-do list or other tracked work in this project. Name the list and only the fields that change: with a \"task\" field the write updates that item (\"status\": \"todo\", \"doing\", \"done\" or \"dropped\", plus any details), otherwise the list's own state. The latest value of each key wins and null clears it; \"done\" or \"dropped\" closes the item or the list. To close an item, send its #id as close_task_id: \"done\" under a reworded name is another item and closes nothing. Open items are shown at the start of later sessions. String values are stored with private spans dropped and credentials redacted.",
             json!({"list":{"type":"string","minLength":1,"maxLength":crate::work_state::MAX_LIST_CHARS},
-                "fields":{"type":"object","minProperties":1,"additionalProperties":{"type":["string","number","boolean","null"]}}}),
-            &["list", "fields"],
+                "fields":{"type":"object","minProperties":1,"additionalProperties":{"type":["string","number","boolean","null"]}},
+                "close_task_id":{"type":"integer","minimum":1,"description":"close the item with this #id, whatever words name it now; fields may add details"}}),
+            &["list"],
             true,
         );
         // Each write appends an entry; repeating one refreshes its time.
@@ -1857,6 +1874,27 @@ pub fn core_mcp_tools(learning: bool, work_state: bool) -> Vec<McpTool> {
             &[],
             false,
         ), "work_state.read", false));
+        let mut store = tool(
+            "store_conversation",
+            "Store a conversation word for word as a source of this project, which recall can then quote. Leave conversation_id out to store a new one, with the date it took place if you know it; give the id of a stored conversation to add these messages to its end, sending only the new ones. The same conversation again is stored once. Private spans are dropped and credentials redacted. It is a source, not a reviewed memory. Store only what the user asked you to keep.",
+            json!({"messages":{"type":"array","minItems":1,"maxItems":crate::conversations::MAX_MESSAGES,"items":{"type":"object","properties":{"role":{"type":"string","minLength":1,"maxLength":60,"description":"who speaks: user, assistant, ..."},"name":{"type":"string","maxLength":200,"description":"the speaker's name"},"content":{"type":"string"}},"required":["role","content"],"additionalProperties":false}},
+                "date":{"type":"string","maxLength":100,"description":"when the conversation took place, for example 2026-05-01 or 2026-05-01T18:30:00-07:00"},
+                "conversation_id":{"type":"string","maxLength":300,"description":"add the messages to this stored conversation"}}),
+            &["messages"],
+            true,
+        );
+        // Adding the same messages to a conversation twice stores them twice.
+        store["annotations"]["idempotentHint"] = json!(false);
+        tools.push(McpTool::new(store, "conversation.store", false));
+        let mut delete = tool(
+            "delete_conversation",
+            "Delete one conversation that store_conversation stored, by its conversation_id, with everything derived from it. It cannot be undone, and the same conversation is not stored again. Other sources and captured sessions cannot be deleted here. Only when the user asks for it.",
+            json!({"conversation_id":{"type":"string","maxLength":300,"description":"the conversation_id that store_conversation returned, or the source ID recall cites it by"}}),
+            &["conversation_id"],
+            true,
+        );
+        delete["annotations"]["destructiveHint"] = json!(true);
+        tools.push(McpTool::new(delete, "conversation.delete", false));
     }
     tools.extend(crate::graph_tools::tools(false));
     // After the tools of 0.1.0's one server, which keep their order.

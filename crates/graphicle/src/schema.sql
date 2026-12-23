@@ -84,7 +84,14 @@
                 -- (`repo_search`, filled by triggers). Nothing queried it:
                 -- passage search is `indexed_query` and the passage index.
                 -- PostgreSQL stores have none.
-                CREATE INDEX IF NOT EXISTS repo_chunks_lookup ON repo_chunks(repository_id,path,sha256);
+                -- Removing a source text removes its chunks, parses and head by
+                -- (repository_id,sha256). Replaces `repo_chunks_lookup`, a prefix
+                -- of the table's own unique index.
+                DROP INDEX IF EXISTS repo_chunks_lookup;
+                CREATE INDEX IF NOT EXISTS repo_chunks_object ON repo_chunks(repository_id,sha256);
+                CREATE INDEX IF NOT EXISTS repo_parses_object ON repo_parses(repository_id,sha256);
+                CREATE INDEX IF NOT EXISTS repo_heads_object ON repo_heads(repository_id,sha256);
+                CREATE INDEX IF NOT EXISTS repo_syncs_project ON repo_syncs(repository_id);
                 -- Sizes without reading content: a sync's missing-object check
                 -- and the retained-sources total (the Core limits).
                 CREATE INDEX IF NOT EXISTS repo_objects_size ON repo_objects(repository_id,sha256,bytes);
@@ -169,6 +176,8 @@
                     derivation TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(repository_id,edge_row_id));
                 CREATE INDEX IF NOT EXISTS gf_edge_sources_relpath ON gf_edge_sources(repository_id,relpath);
+                -- Removing an edge removes its source by the edge's id alone.
+                CREATE INDEX IF NOT EXISTS gf_edge_sources_edge ON gf_edge_sources(edge_row_id);
                 -- Contradiction markers (graphicle-memory temporal rule) for relations with
                 -- declared cardinality one: `subject` moved from `old_target` to
                 -- `new_target` in `episode`; the old edge row was closed by the same
@@ -313,15 +322,18 @@
                     episode TEXT NOT NULL, ecosystem TEXT NOT NULL, name TEXT NOT NULL, version TEXT,
                     created_at TEXT NOT NULL,
                     PRIMARY KEY(repository_id,episode,ecosystem,name));
-                -- Incremental cross-repository linking: per project, the
-                -- export index of the episode it last took part with, and
-                -- the digest of what its own imports were last linked
-                -- against, with the live row counts that link left.
+                -- Incremental cross-repository linking (import_links.rs):
+                -- per project, the export index of the episode it last took
+                -- part with and that index in short (`surface`), the names
+                -- its own imports mention (`mentions`), and the digest of
+                -- what they were last linked against, with the live row
+                -- counts that link left.
                 CREATE TABLE IF NOT EXISTS gf_cross_link_state (
                     repository_id TEXT PRIMARY KEY REFERENCES repo_projects(id) ON DELETE CASCADE,
                     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
                     episode TEXT NOT NULL, format TEXT NOT NULL, export_index TEXT NOT NULL,
-                    inputs TEXT, edges INTEGER, unresolved INTEGER, created_at TEXT NOT NULL);
+                    inputs TEXT, edges INTEGER, unresolved INTEGER, created_at TEXT NOT NULL,
+                    surface TEXT, mentions TEXT);
                 CREATE TABLE IF NOT EXISTS gf_repo_access (
                     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
                     repository_id TEXT NOT NULL REFERENCES repo_projects(id) ON DELETE CASCADE,
@@ -394,6 +406,7 @@
                     created_at TEXT NOT NULL, pinned_at TEXT,
                     PRIMARY KEY(repository_id,memory_id,relpath,sha256,byte_start,byte_end));
                 CREATE INDEX IF NOT EXISTS gf_symbol_pins_state ON gf_symbol_pins(repository_id,state);
+                CREATE INDEX IF NOT EXISTS gf_symbol_pins_memory ON gf_symbol_pins(memory_id);
 
 -- pr_report.rs: execution coverage per test at a recorded episode (coverage.py
 -- contexts or the simple test → file → line-range map), joined against changed

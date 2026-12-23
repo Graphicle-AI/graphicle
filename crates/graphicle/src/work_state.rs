@@ -6,7 +6,9 @@
 //! winning, so a write names only what changed. An entry with a `task` field
 //! updates that item; any other entry updates the list's own state. A status
 //! of "done" or "dropped" (any case) closes an item, or the whole list; null
-//! clears a key from what is shown.
+//! clears a key from what is shown. An item keeps the id of its first entry,
+//! shown as `#id`; `close_task_id` closes the item with that id, whatever
+//! words the agent uses for it now.
 //!
 //! Graphicle's additions: string values pass the capture policy (`<private>`
 //! spans dropped, credentials redacted) before they are stored; control
@@ -62,6 +64,8 @@ pub struct Folded {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Task {
+    /// The id of the item's first entry: it never changes.
+    pub id: i64,
     pub name: String,
     pub fields: Map<String, Value>,
     pub at_ms: i64,
@@ -84,6 +88,7 @@ pub fn fold<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Folded {
         } else {
             index.insert(name.clone(), folded.tasks.len());
             folded.tasks.push(Task {
+                id: entry.id,
                 name,
                 fields: entry.fields.clone(),
                 at_ms: entry.at_ms,
@@ -164,6 +169,17 @@ fn ago(at_ms: i64, now_ms: i64) -> String {
 /// Lines for one list. A closed list hides its state line but still shows
 /// any item left open in it; `include_closed` shows everything.
 pub fn render_list(list: &str, folded: &Folded, now_ms: i64, include_closed: bool) -> Vec<String> {
+    list_lines(list, folded, now_ms, include_closed, false)
+}
+
+/// [`render_list`], with each item's `#id` when `ids`.
+fn list_lines(
+    list: &str,
+    folded: &Folded,
+    now_ms: i64,
+    include_closed: bool,
+    ids: bool,
+) -> Vec<String> {
     let tasks: Vec<String> = folded
         .tasks
         .iter()
@@ -179,8 +195,13 @@ pub fn render_list(list: &str, folded: &Folded, now_ms: i64, include_closed: boo
             } else {
                 format!(" ({details})")
             };
+            let id = if ids {
+                format!(" (#{})", task.id)
+            } else {
+                String::new()
+            };
             format!(
-                "  - {status}{}{details}, {}",
+                "  - {status}{}{details}, {}{id}",
                 one_line(&task.name),
                 ago(task.at_ms, now_ms)
             )
@@ -203,6 +224,16 @@ pub fn render_list(list: &str, folded: &Folded, now_ms: i64, include_closed: boo
 /// Lines for every list in `entries` (oldest first), the most recently
 /// written list first.
 pub fn render(entries: &[Entry], now_ms: i64, include_closed: bool) -> Vec<String> {
+    lines(entries, now_ms, include_closed, false)
+}
+
+/// [`render`] as an agent reads it: every item with the `#id` that
+/// `close_task_id` takes.
+fn shown(entries: &[Entry], now_ms: i64, include_closed: bool) -> Vec<String> {
+    lines(entries, now_ms, include_closed, true)
+}
+
+fn lines(entries: &[Entry], now_ms: i64, include_closed: bool, ids: bool) -> Vec<String> {
     let mut lists: Vec<(&str, Vec<&Entry>)> = Vec::new();
     let mut index: HashMap<&str, usize> = HashMap::new();
     for entry in entries {
@@ -217,7 +248,13 @@ pub fn render(entries: &[Entry], now_ms: i64, include_closed: bool) -> Vec<Strin
     lists
         .iter()
         .flat_map(|(list, group)| {
-            render_list(list, &fold(group.iter().copied()), now_ms, include_closed)
+            list_lines(
+                list,
+                &fold(group.iter().copied()),
+                now_ms,
+                include_closed,
+                ids,
+            )
         })
         .collect()
 }
@@ -268,6 +305,40 @@ fn list_name(args: &Value) -> Result<Option<String>> {
         )));
     }
     Ok(Some(name.to_string()))
+}
+
+/// `close_task_id`: the `#id` of the item a write closes.
+fn close_task_id(args: &Value) -> Result<Option<i64>> {
+    match args.get("close_task_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .filter(|id| *id > 0)
+            .map(Some)
+            .ok_or_else(|| Error::bad("close_task_id must be an item's #id")),
+    }
+}
+
+/// The fields that close `task` by its id: its own name, a closing status
+/// (`done` unless the write says otherwise) and the write's other fields.
+fn closing(task: &Task, mut fields: Map<String, Value>) -> Result<Map<String, Value>> {
+    if fields.contains_key("task") {
+        return Err(Error::bad(
+            "close_task_id already names the item; leave \"task\" out of fields",
+        ));
+    }
+    if fields.get("status").is_some_and(|v| !v.is_null()) {
+        if !closed(fields.get("status")) {
+            return Err(Error::bad(
+                "close_task_id closes an item: its status is \"done\" or \"dropped\"",
+            ));
+        }
+    } else {
+        fields.insert("status".into(), Value::from("done"));
+    }
+    let name = task.fields.get("task").cloned().unwrap_or(Value::Null);
+    fields.insert("task".into(), name);
+    Ok(fields)
 }
 
 fn json_chars(fields: &Map<String, Value>) -> Result<usize> {
@@ -363,10 +434,10 @@ pub(crate) fn start_section(
     now_ms: i64,
     scope: &crate::memory_scope::MemoryScope,
 ) -> Result<Option<String>> {
-    let lines = render(&entries(db, repository, None, scope)?, now_ms, false);
+    let lines = shown(&entries(db, repository, None, scope)?, now_ms, false);
     Ok((!lines.is_empty()).then(|| {
         fit(
-            "Open work an agent recorded (work_state_write; not reviewed). Status \"done\" or \"dropped\" closes an item or list:",
+            "Open work an agent recorded (work_state_write; not reviewed). Status \"done\" or \"dropped\" closes an item or list; close_task_id closes the item with that #id:",
             &lines,
             SECTION_CHARS,
         )
@@ -374,15 +445,25 @@ pub(crate) fn start_section(
 }
 
 /// How an agent uses the tools, for the MCP server's instructions.
-pub const INSTRUCTIONS: &str = "Track to-do lists and multi-step work with work_state_write: one list per to-do list or tracked topic. An item is fields {\"task\": name, \"status\": \"todo\", \"doing\", \"done\" or \"dropped\", plus any details}; fields without a task set the list's own state. Each write names only what changed: the latest value of each key wins and null clears it. Whatever is still open is shown at the start of later sessions; work_state_read with include_closed shows closed items too.";
+pub const INSTRUCTIONS: &str = "Track to-do lists and multi-step work with work_state_write: one list per to-do list or tracked topic. An item is fields {\"task\": name, \"status\": \"todo\", \"doing\", \"done\" or \"dropped\", plus any details}; fields without a task set the list's own state. Each write names only what changed: the latest value of each key wins and null clears it. To close an item, send close_task_id with the #id shown beside it: a status of \"done\" under a reworded name is another item and closes nothing. Whatever is still open is shown at the start of later sessions; work_state_read with include_closed shows closed items too.";
 
 impl Store {
     /// `work_state.write` (propose): append one entry to a list of the
     /// repository. The reply shows what is still open in that list.
+    /// `close_task_id` closes the list's item with that `#id`. A closing
+    /// status for a name the list does not hold closes no other item: it is
+    /// recorded as an item of its own, and the reply says so.
     pub fn work_state_write(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
         let list = list_name(args)?.ok_or_else(|| Error::bad("list must name a list"))?;
-        let (fields, applied) = write_fields(args)?;
-        let encoded = serde_json::to_string(&fields)?;
+        let close = close_task_id(args)?;
+        let given = args.get("fields").is_some_and(|fields| {
+            !fields.is_null() && fields.as_object().is_none_or(|fields| !fields.is_empty())
+        });
+        let (fields, applied) = if close.is_some() && !given {
+            (Map::new(), Applied::default())
+        } else {
+            write_fields(args)?
+        };
         self.authorized(workspace, token, "propose", |db, p| {
             let repository = repo(db, p, crate::string(args, "repository_id", 100)?)?;
             let repository = s(&repository, "id");
@@ -396,6 +477,29 @@ impl Store {
                     "This project's work state is full ({MAX_ENTRIES} entries)"
                 )));
             }
+            let before = fold(&entries(db, repository, Some(&list), p.memory_scope())?);
+            let fields = match close {
+                Some(id) => {
+                    let task = before.tasks.iter().find(|task| task.id == id).ok_or_else(|| {
+                        Error::bad(format!(
+                            "No item #{id} in \"{}\"; work_state_read shows each item's #id",
+                            one_line(&list)
+                        ))
+                    })?;
+                    closing(task, fields)?
+                }
+                None => fields,
+            };
+            // A closing status by name, with no open item of that name.
+            let closed_nothing = task_name(&fields).filter(|name| {
+                close.is_none()
+                    && closed(fields.get("status"))
+                    && !before
+                        .tasks
+                        .iter()
+                        .any(|t| t.name == *name && !closed(t.fields.get("status")))
+            });
+            let encoded = serde_json::to_string(&fields)?;
             let at = chrono::Utc::now();
             let now_ms = at.timestamp_millis();
             let entry: i64 = db.query_row(
@@ -409,15 +513,28 @@ impl Store {
                 ],
                 |row| row.get(0),
             )?;
-            let lines = render(&entries(db, repository, Some(&list), p.memory_scope())?, now_ms, false);
-            let saved = format!("Saved to \"{}\".", one_line(&list));
+            let lines = shown(&entries(db, repository, Some(&list), p.memory_scope())?, now_ms, false);
+            let mut saved = format!("Saved to \"{}\".", one_line(&list));
+            if let Some(name) = &closed_nothing {
+                let name: String = one_line(name).chars().take(80).collect();
+                saved.push_str(&format!(
+                    " No open item was closed: the list holds none named \"{name}\". To close an open item, send close_task_id with its #id."
+                ));
+            }
             let text = if lines.is_empty() {
                 format!("{saved} Nothing in it is open now.")
             } else {
                 fit(&format!("{saved} Open in it:"), &lines, SECTION_CHARS)
             };
-            Ok(json!({"saved":true,"entry_id":entry,"list":list,"text":text,
-                "policy":{"private_spans_dropped":applied.private_spans,"credentials_redacted":applied.credentials}}))
+            let mut reply = json!({"saved":true,"entry_id":entry,"list":list,"text":text,
+                "policy":{"private_spans_dropped":applied.private_spans,"credentials_redacted":applied.credentials}});
+            if let Some(id) = close {
+                reply["closed_task_id"] = json!(id);
+            }
+            if closed_nothing.is_some() {
+                reply["closed_no_open_item"] = json!(true);
+            }
+            Ok(reply)
         })
     }
 
@@ -435,7 +552,7 @@ impl Store {
         self.authorized_read(workspace, token, "read", |db, p| {
             let repository = repo(db, p, crate::string(args, "repository_id", 100)?)?;
             let now_ms = chrono::Utc::now().timestamp_millis();
-            let lines = render(
+            let lines = shown(
                 &entries(db, s(&repository, "id"), list.as_deref(), p.memory_scope())?,
                 now_ms,
                 include_closed,

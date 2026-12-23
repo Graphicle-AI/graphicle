@@ -218,27 +218,53 @@ characters and never drafts. A resumed Claude Code conversation already holds
 that context, so its start receives none; new hooks match only `startup`,
 `clear` and `compact`. Hooks never block the client and always exit 0.
 
-A turn is one prompt with everything that answered it. The prompts Codex sends
-for its own helper threads (naming a task, consolidating its memories,
-suggesting what to try) are not a person's and are not captured. Nor are the
-instruction, skill and plugin preambles Codex sends ahead of the first prompt,
-or a message that is only a `<task-notification>` block (sent when a
-background task ends). A turn is stored verbatim except that
-`<private>…</private>` spans are dropped, credentials are redacted, tool input
-or output over 16 KiB becomes its size and SHA-256, and model reasoning is
-never stored; the applied policy is recorded on each document. Captured turns
-are ordinary sources: searchable, citable and covered by certified forgetting.
+A turn is one prompt with everything that answered it; a message typed while a
+turn runs is a turn too. What no person typed starts none: the prompts of the
+threads Codex starts itself (a sub-agent, naming a task, consolidating its
+memories), the `AGENTS.md`, skill and plugin preambles Codex sends ahead of the
+first prompt, the summary after a compaction, an interrupt notice, what a
+command run by the client printed, a raw API row in the transcript, and a
+message that is only a `<task-notification>` block. A slash command is a turn
+when the model answered it. A turn is stored verbatim except that
+`<private>…</private>` spans are dropped (a prompt that is private in full
+takes its whole turn with it), credentials are redacted, tool input or output
+over 16 KiB becomes its size and SHA-256, what Graphicle's own memory tools
+returned is left out, and model reasoning is never stored; the applied policy
+is recorded on each document. Captured turns are ordinary sources: searchable,
+citable and covered by certified forgetting.
+
+A turn's source id is made from the id the client gave its prompt, so it stays
+the same whatever comes before it. A forked session's file repeats its parent's
+turns: they are stored once, under the parent. Releases up to 0.1.28 numbered
+the turns instead (`…:0001`), stored the rows above and stored a fork's copies
+again. The next time such a session's transcript is read (by the capture hook,
+which goes through the project's older sessions once, or by `graphicle sessions
+import`) its turns get their lasting ids, and memories that cite them follow.
+A copy of the store is made first, once, in the data folder's `backups`
+(`graphicle-before-turn-upgrade`). Rows of those kinds and repeated copies are
+removed once their text is in the turn it belongs to; a row a memory quotes, a
+turn the transcript no longer holds, and every session whose transcript is
+gone are kept as they are.
 
 ```sh
-graphicle sessions import --client claude-code   # or codex; --path, --since-hours, --project
+graphicle sessions import --client claude-code   # or codex, muse, cursor, opencode; --path, --since-hours, --project
 graphicle sessions timeline
 graphicle sessions forget --client claude-code --session-id SESSION_ID
 ```
 
 `sessions forget` signs a deletion receipt and blocks the session's later
-turns. Deleting the connector forgets every captured turn, but transcripts
+turns. It also forgets the copies of the session's turns that sessions forked
+from it hold, which the receipt covers; the forks keep their own turns, and a
+session it was itself forked from keeps everything. When nothing stored shows
+which of two sessions was first (turns of earlier releases, imported after both
+had ended), the other session's turns stay and the reply names it under
+`same_turns_kept`; `session.forget` with `include_unproven: true` forgets those
+too. Deleting the connector forgets every captured turn, but transcripts
 still on disk are captured again while the hooks stay installed; pausing the
-connector stops capture. MCP clients get `session_timeline`. With
+connector stops capture. MCP clients get `session_timeline`.
+`session.commits` lists the commits git reported in captured turns, and with
+`commit` finds the turn behind one; the links are read from the turns, stored
+nowhere, and gone when a session is forgotten. With
 `mcp --allow-learning` they also get `propose_memory`, which saves a draft only
 when every quote appears verbatim in a current source. Such a draft needs
 member review before recall uses it, and it is removed when a source it cites
@@ -254,7 +280,10 @@ changed. With a `task` field it updates that item (usually its `status`:
 `todo`, `doing`, `done` or `dropped`, plus details); without one it updates
 the list's own state. Entries are append-only and replayed in order, so the
 latest value of each key wins and `null` clears it; `done` or `dropped`, in any
-case, closes an item or the list. Whatever is still open leads the
+case, closes an item or the list. Each item is shown with an id (`(#12)`):
+`close_task_id` closes the item with that id, whatever its words are now, while
+`done` under a name the list does not hold closes nothing, and the reply says
+so. Whatever is still open leads the
 session-start context, at most 3,000 characters and labelled as not reviewed,
 until it is closed; `graphicle work-state` (with `--list`, `--include-closed`
 or `--json`) shows the lists.
@@ -282,13 +311,13 @@ Use **Sources → Add documents**, sync a folder, or configure a source in
 | Documents | PDF, DOCX, PPTX, XLS/XLSX/XLSB, ODS/ODT/ODP, EPUB in spine order, HTML and UTF-8 text |
 | Mac document helper | Scanned PDF and image OCR through Vision; legacy DOC/RTF through the OS document reader |
 | GitHub | Code/text files, issues and issue comments from one selected repository; full returned tree; truncated trees fail explicitly |
-| Slack | Selected channels, paginated history and full threads, with user IDs and timestamps |
+| Slack | Selected channels, paginated history and full threads, with user IDs and timestamps, members' names when the account may read them (`users:read`), and a link to the message |
 | Notion | Selected pages and nested blocks in document order; explicit sharing only |
 | Google Drive | Selected files or a folder with recursive subfolders; Google Docs, Sheets and Slides export; supported binary documents |
 | Jira Cloud | JQL-selected issues, paginated comments, attributed text from Atlassian Document Format and original timestamps; explicitly authorized copies |
 | Confluence Cloud | Selected spaces and paginated pages with title, body, author and source dates; explicitly authorized copies |
 | JSONL | Atomic snapshot/delta imports with stable IDs, source timestamps and tombstones |
-| Coding-agent sessions | Completed Claude Code and Codex turns through capture hooks or `graphicle sessions import`; private spans dropped and credentials redacted before storage |
+| Coding-agent sessions | Completed Claude Code and Codex turns through capture hooks or `graphicle sessions import`, which also reads Cursor's transcripts and OpenCode's database; private spans dropped and credentials redacted before storage |
 
 Binary originals and extracted text have separate hashes. **Read source →
 Download original** retrieves the current, authorized original and rejects a
@@ -384,7 +413,12 @@ authorization and default to owner-only access.
 
 Use **Check connection** for a bounded account and access diagnostic without a
 model call. Authentication failures withhold the connector snapshot and
-invalidate its derivatives. A successful probe is not a complete permission
+invalidate its derivatives; a refusal of one document during a sync withholds
+that document. A rate limit withholds nothing. A scheduled sync that fails
+goes on after the wait the provider reports, else after one minute, then two,
+four and so on up to its interval; `connector.list` shows the error and
+`retry_at`. A document whose version the provider reports as unchanged is not
+fetched again. A successful probe is not a complete permission
 audit. Atlassian OAuth includes an authorized-site selector; API-token setup
 accepts the account email and site URL. SharePoint, Salesforce and other
 connectors are not implemented, nor are Jira attachments and Confluence
@@ -516,6 +550,38 @@ time stay separate, with immutable revision history. Model-created drafts and
 entity links require review before normal recall uses them. A valid quotation
 does not prove that every conclusion follows from it.
 
+A claim that supersedes another must begin after it: approving one that does
+not is refused, and a claim that had already ended keeps its end. Releases up
+to 0.1.28 did not compare the dates. `claim.history` lists the intervals they
+stored wrong under `interval_problems`, with the end each claim was approved
+with, and changes none of them. An interpretation is offered the claims of its
+own sources and, up to 2,000 tokens, those of other sources whose subject,
+object or words the text names, so a later session can revise an earlier one.
+
+`extract`, `refresh`, `observer_notes` and `interpretation.prepare` take
+`prompt_rules: "v2"`, which adds rules to the model's instructions: progress
+does not replace a role, a plan holds from when it was stated, notes keep the
+language of their source, and a refresh corrects an old value in every block.
+They are off by default, because their effect has not been measured.
+
+### Memory whose source is gone
+
+A reviewed memory that cites a file is withheld when the file is deleted. To
+keep it, a member with approve permission names every missing source:
+
+- `learning.confirm` (`memory_id`, `expected_revision`, `missing_sources`,
+  `maintainer`, `reason`) states that the text still holds. It is refused when
+  the memory is withheld for any other reason, such as a changed file.
+- `learning.refresh.prepare`, `learning.refresh.propose` and the `refresh`
+  workflow take `sources`, up to 12 current source ids to read beside those
+  the memory cites, such as the file the text moved to. Approving a draft that
+  keeps statements from a missing source needs `confirm_missing_sources` in
+  `learning.review`.
+
+The source's id, its last hash, who confirmed and why stay with the memory. A
+refresh that cites current sources and changes nothing gives a draft with the
+same text, and approving it makes the memory current again.
+
 ### Memory anchored to code symbols
 
 A memory's quote in a code file is linked to the code symbols (functions,
@@ -537,6 +603,11 @@ symbols can still be reordered or pulled apart), a file without code symbols
 symbol picker. `memory.import` re-grounds the links in the target project by
 their path, qualified name, kind and ordinal, and marks the ones it cannot
 match. Observer notes are not linked to symbols.
+
+When a linked symbol is gone because it was renamed, `learning.relink` writes a
+draft with the new link for review: only when the old code with its name
+replaced is exactly the code of one new symbol of the same file, and never by itself. The
+memory stays withheld until a member approves the draft.
 
 **Reuse across clients.** `memory.template` exports a project's reviewed
 procedures and decisions as an engagement template (`graphicle.template.v1`).
@@ -599,6 +670,28 @@ The benchmark kit's
 OpenAI-compatible endpoint for a rephrased question, keyword queries and a
 short hypothetical answer, and saves them as variants.
 
+Recall and `basic` search only the documents a filter keeps, before anything
+is ranked: `include` (source ID prefixes), `exclude` (up to 1,000 source IDs to
+leave out), `metadata` (exact top-level values) and `where`, a condition on a
+document's metadata. An expression is
+`{"AND": [...]}`, `{"OR": [...]}`, `{"NOT": {...}}` or a leaf such as
+`{"path": ["author", "team"], "op": "in", "value": ["travel", "food"]}`,
+whose `path` lists the keys from the document's metadata down. `op` is
+`exists`, `eq`, `ne`, `in`, `nin`, `gt`, `gte`, `lt`, `lte`, `contains` (a text
+holds the value, or a list has it) or `icontains` (without case); `eq` and `in`
+compare the whole value, so ask for one tag of a list with `contains`. A missing
+key satisfies only `ne`, `nin` and `exists: false`, types are never converted,
+and an expression has at most 64 parts, 8 levels and 16 KiB. The packet's
+`filter` repeats what was applied.
+
+`untrusted` (opt-in) caps what untrusted sources may fill of a packet, so that
+a page anyone can write cannot take every place by repeating a question's
+words: `{"share": 0.25, "include": ["connector:<id>:"], "where": {...}}`. A
+source is untrusted when it was imported with `"trust": "untrusted"` in its
+metadata, or when `include` or `where` names it. The packet's `untrusted` says
+how many of its tokens they took. It limits their room; it does not judge
+their text.
+
 Setting `GRAPHICLE_EMBEDDING_CACHE` to a file path lets indexing reuse passage
 vectors across stores and workspaces. Entries are keyed by the embedding model
 key and the SHA-256 of the exact passage text. A local embedder runs each text
@@ -606,7 +699,10 @@ on its own, never in a batch, so a vector does not depend on what was embedded
 beside it. Share a cache only within one trust domain: it holds vectors derived
 from private text, and a hit shows that the same text was embedded before. On
 Unix the database and its sidecar files are restricted to the owner and opened
-without following file symlinks. The cache is off by default.
+without following file symlinks. Forgetting a source removes the vectors of its
+stored text, in every version, from the cache the program was given, and the
+receipt counts them (`removed.derived.embedding_cache`). The cache is off by
+default.
 
 ### Observer notes
 
@@ -630,11 +726,28 @@ benchmark's, the notes in rank order and the original words behind them. All
 of its options are off by default: `ranked_tokens` (the notes most relevant to
 the question, best first, with their verbatim quotes), `local_embedding_profile`
 (dense note ranking), `question_time` (notes from the period the question names
-first, with resolved event dates), `standing: true` (the user's standing
+first, with resolved event dates), `dates: true` (with it, more ways to name a
+period: written days, weekdays, quarters, `since` and `before`; English
+only), `standing: true` (the user's standing
 instructions and preferences), `outline_items` (opening sentences of related
 user turns) and `conflicts: true` (the user's "I've never …" sentence beside
 their other sentences on the subject, for a yes/no question about their own
 past). No model is called.
+
+`compose` puts such parts into the packet of `context` itself, and into a
+`basic` answer, inside the same token budget: `{"standing": true, "conflicts":
+true, "outline": true, "notes": true}`, each off unless named, or `true` for
+all. `outline` may be a number of items (1 to 200, `true` is 20), and `share`
+(0.05 to 0.6, a third by default) is the most of the budget the parts take
+together. The packet's `markdown` then holds the statements, quoted and dated,
+before the excerpts, and `composition` lists each with its source and byte
+range. They are read from the project's files and JSONL sources that the
+caller may read, never from a source synced from another service or marked
+untrusted, and they are quoted data, not permissions. In a `basic` answer the
+notes part does not apply (`observer_notes` reads notes there). The parts take
+their room from the excerpts: at 3,000 tokens the outline costs noticeably more
+of the evidence than at 8,000. It is off by default: its effect on answers has
+not been measured.
 
 **Recommended recipe for a fixed-prompt reader.** Give the reader the plain
 excerpts of `context` beside `observer.context` with `ranked_tokens`,
@@ -652,7 +765,11 @@ minute, the service counts the tokens of the connector's sources that have no
 current note, and once they reach `threshold_tokens` (default 30,000) it queues
 an `observer_notes` round over those sources as the workspace owner, within the
 policy's model, profile and budget, up to `max_rounds` (default 8) per import
-or sync.
+or sync. With the default `max_calls` (4) that is at most 32 sessions; the
+reply counts what is left (`unobserved_sources`,
+`left_for_next_import_at_least`), and the next import or sync goes on with it.
+A model reply without a usable note is asked again, at most twice, and the
+session counts as observed only after that.
 
 The answer check uses the same model and is recorded separately; it is not
 independent proof. Invalid or failed checking keeps a previously grounded
@@ -778,7 +895,9 @@ providers and explicitly resume cleanup after restore. Source snapshots,
 reviewed memory and history remain available. Access keys are not recovered
 from their database hashes. `connector.delete`, `project.delete` and
 `storage.prune` remove their tracked local derivatives while keeping required
-source versions; separate backups and external services have their own
+source versions. A document that its provider deleted, or that an import lists
+in `deleted_ids`, is hidden from recall at once; `storage.prune` erases its
+stored text and versions, or `source.forget` does so by name. Separate backups and external services have their own
 retention.
 
 `graphicle update` verifies an Ed25519-signed, expiring release manifest, its

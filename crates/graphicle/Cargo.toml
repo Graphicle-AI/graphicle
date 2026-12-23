@@ -64,6 +64,8 @@ tokenizers = { version = "=0.22.2", default-features = false, features = ["fancy
 quick-xml = { version = "0.41", features = ["encoding"] }
 # zip 9.0.5 is the first release with every published zip advisory fixed.
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+# Codex compresses older rollouts. In the program already, through the graph engine.
+zstd = { version = "0.13", default-features = false }
 calamine = "0.39"
 pdf-extract = "0.12"
 html2text = "0.15"

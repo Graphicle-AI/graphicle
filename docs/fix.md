@@ -127,7 +127,9 @@ symbolic link or a file in a linked folder, which the sync does not read
 either, and never one outside the project. It is read from the worktree as
 it is now, so that a search text can be copied from it, and shown as the
 pack shows a file: its path, its line range, why it is there, and numbered
-lines. A round adds at most 6 files and 24,000 tokens, counted as the pack
+lines. A credential written in a file reaches the model as
+`[credential redacted]`; an edit that would write that marker into a file is
+refused and the model is told to change the lines around it. A round adds at most 6 files and 24,000 tokens, counted as the pack
 counts them, and 12,000 tokens of one file. Without `--budget`, it also adds
 no more than the room its request has left after the pack, the issue, the
 plan, the output and the diff, so that the round is sent with the same pack

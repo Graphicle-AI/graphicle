@@ -526,6 +526,15 @@ pub(crate) fn helper_installed() -> bool {
     helper().is_some()
 }
 
+/// Why a document named `name` cannot be converted here, when only the
+/// helper converts its format and the helper is not installed.
+pub(crate) fn helper_missing(name: &str) -> Option<Error> {
+    (helper_only(name) && helper().is_none()).then(no_helper)
+}
+fn no_helper() -> Error {
+    Error::bad("OCR/legacy document helper is not installed; use the Mac app build")
+}
+
 /// The pause between two looks at a conversion process: 1 ms, doubling up
 /// to 20 ms, so a quick conversion is not held for a fixed tick.
 fn next_pause(pause: std::time::Duration) -> std::time::Duration {
@@ -627,6 +636,7 @@ pub fn extract_in_process(name: &str, bytes: &[u8]) -> Result<Value> {
         return Err(document_size());
     }
     let ext = extension(name);
+    let mut unreadable = Vec::new();
     let (text, parser) = match ext.as_str() {
         "docx" | "pptx" | "odt" | "odp" | "epub" => (zip_text(bytes, &ext)?, "rust-office-xml"),
         "xls" | "xlsx" | "xlsb" | "ods" => (sheets(bytes)?, "calamine"),
@@ -635,10 +645,9 @@ pub fn extract_in_process(name: &str, bytes: &[u8]) -> Result<Value> {
             if !bytes.starts_with(b"%PDF-") {
                 return Err(Error::bad("Invalid PDF signature"));
             }
-            let text = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(bytes))
-                .ok()
-                .and_then(std::result::Result::ok);
-            if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+            let text = std::panic::catch_unwind(|| pdf_text(bytes)).ok().flatten();
+            if let Some((text, pages)) = text.filter(|(text, _)| !text.trim().is_empty()) {
+                unreadable = pages;
                 (bounded(text)?, "pdf-extract")
             } else {
                 return native_document(name, bytes);
@@ -655,14 +664,54 @@ pub fn extract_in_process(name: &str, bytes: &[u8]) -> Result<Value> {
             "utf8",
         ),
     };
-    Ok(
-        json!({"text":text,"original_sha256":graphicle_memory::text::sha256(bytes),"text_sha256":graphicle_memory::text::sha256(text.as_bytes()),"parser":parser,"bytes":bytes.len(),"ocr":false,"coordinates":"extracted text; original object is retained separately"}),
-    )
+    let mut parsed = json!({"text":text,"original_sha256":graphicle_memory::text::sha256(bytes),"text_sha256":graphicle_memory::text::sha256(text.as_bytes()),"parser":parser,"bytes":bytes.len(),"ocr":false,"coordinates":"extracted text; original object is retained separately"});
+    if !unreadable.is_empty() {
+        parsed["unreadable_pages"] = json!(unreadable);
+    }
+    Ok(parsed)
+}
+/// The text of a PDF, and the numbers of the pages left out of it because
+/// most of their characters name no letter: a font without a Unicode map
+/// gives private-use code points or NULs, which nobody can search or read. A
+/// stray symbol on a readable page stays, a NUL as U+FFFD (the store refuses
+/// text with one). `None` for a PDF that cannot be read.
+fn pdf_text(bytes: &[u8]) -> Option<(String, Vec<u32>)> {
+    let unnamed = |c: char| matches!(c, '\0' | '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}');
+    let text = pdf_extract::extract_text_from_mem(bytes).ok()?;
+    if !text.contains(unnamed) {
+        return Some((text, Vec::new()));
+    }
+    let mut document = pdf_extract::Document::load_mem(bytes).ok()?;
+    if document.is_encrypted() {
+        document.decrypt("").ok()?;
+    }
+    let mut kept = String::new();
+    let mut unreadable = Vec::new();
+    for page in document.get_pages().into_keys() {
+        let mut content = String::new();
+        pdf_extract::output_doc_page(
+            &document,
+            &mut pdf_extract::PlainTextOutput::new(&mut content),
+            page,
+        )
+        .ok()?;
+        let (mut seen, mut nameless) = (0usize, 0usize);
+        for c in content.chars().filter(|c| !c.is_whitespace()) {
+            seen += 1;
+            nameless += usize::from(unnamed(c));
+        }
+        if nameless * 2 > seen {
+            unreadable.push(page);
+        } else {
+            kept.push_str(&content);
+        }
+    }
+    // Without a page to leave out, the text is the whole document's own.
+    let text = if unreadable.is_empty() { text } else { kept };
+    Some((text.replace('\0', "\u{FFFD}"), unreadable))
 }
 fn native_document(name: &str, bytes: &[u8]) -> Result<Value> {
-    let executable = helper().ok_or_else(|| {
-        Error::bad("OCR/legacy document helper is not installed; use the Mac app build")
-    })?;
+    let executable = helper().ok_or_else(no_helper)?;
     let directory = tempfile::tempdir()?;
     let path = directory.path().join(format!("source.{}", extension(name)));
     std::fs::write(&path, bytes)?;
@@ -734,15 +783,14 @@ impl Store {
             let source_id=args["source_id"].as_str().unwrap_or(name);
             if source_id.is_empty()||source_id.len()>500{return Err(Error::bad("Invalid document source ID"));}
             let full_id=format!("connector:{}:{source_id}",s(&connector,"id"));
-            let used:i64=db.query_row("SELECT coalesce(sum(length(bytes)),0) FROM am_original_documents WHERE repository_id=?",[s(&repository,"id")],|r|r.get(0))?;
-            let exists=one(db,"SELECT sha256 FROM am_original_documents WHERE repository_id=? AND source_id=? AND sha256=?",params![s(&repository,"id"),full_id,s(&parsed,"original_sha256")])?.is_some();
-            let cap=self.limits()?.retained_original_bytes;if usize::try_from(used+if exists{0}else{bytes.len() as i64}).unwrap_or(usize::MAX)>cap{return Err(Error::bad(format!("Original document storage exceeds {}; prune retained versions, or raise the limit with {}",crate::limits::size(cap),crate::limits::raise("retained_original_bytes"))));}
+            crate::connectors::original_room(db,s(&repository,"id"),&full_id,s(&parsed,"original_sha256"),bytes.len(),self.limits()?.retained_original_bytes)?;
             let scan=id();
             crate::connectors::stage(db,&connector,&scan,&json!({"id":source_id,"title":name,"content":parsed["text"],"source_timestamp":args["source_timestamp"],"metadata":{"original_sha256":parsed["original_sha256"],"parser":parsed["parser"],"original_bytes":bytes.len(),"coordinates":parsed["coordinates"]}}))?;
-            crate::connectors::activate(db,&connector,&scan,false)?;
+            crate::connectors::snapshot_room(db,&connector,&scan)?;
+            crate::connectors::activate(db,&connector,&scan,false,&std::collections::BTreeSet::new())?;
             crate::doc_links::after_sync(db,s(&repository,"id"),s(&connector,"id"),p)?;
             db.execute("INSERT INTO am_original_documents VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",params![s(&repository,"id"),s(&connector,"id"),full_id,s(&parsed,"original_sha256"),name,s(&parsed,"parser"),s(&parsed,"text_sha256"),bytes,now()])?;
-            Ok(json!({"source_id":full_id,"original_sha256":parsed["original_sha256"],"text_sha256":parsed["text_sha256"],"parser":parsed["parser"],"original_retained":true}))
+            Ok(json!({"source_id":full_id,"original_sha256":parsed["original_sha256"],"text_sha256":parsed["text_sha256"],"parser":parsed["parser"],"unreadable_pages":parsed["unreadable_pages"],"original_retained":true}))
         })
     }
     pub fn original_document(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {

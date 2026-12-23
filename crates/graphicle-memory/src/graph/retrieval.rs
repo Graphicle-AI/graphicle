@@ -184,6 +184,28 @@ pub fn lexical_candidates(
     }
 }
 
+/// Which edges resolved context filters keep, as the engine's
+/// `filtered_contexts` decides it: by the edge's context, and by its relation
+/// for heritage (which some languages record without a context) and for
+/// `calls` under the filter `call` (a call into another project has the
+/// context `cross_repo`).
+/// Every reader of a neighbourhood asks this one rule.
+#[derive(Clone, Copy, Debug)]
+pub struct ContextFilter<'a>(pub &'a [String]);
+
+impl ContextFilter<'_> {
+    pub fn keeps(&self, context: Option<&str>, relation: Option<&str>) -> bool {
+        let filter = |name: &str| self.0.iter().any(|f| f == name);
+        self.0.is_empty()
+            || context.is_some_and(filter)
+            || match relation {
+                Some(heritage @ ("inherits" | "implements" | "extends")) => filter(heritage),
+                Some("calls") => filter("call"),
+                _ => false,
+            }
+    }
+}
+
 /// The undirected, context-filtered traversal view as adjacency lists, built
 /// without copying node or edge attributes. Neighbour order and degrees are
 /// those of `filter_contexts(traversal_view(graph))`, so traversal results
@@ -228,9 +250,8 @@ impl View {
                 entry.2 = Some(text(confidence));
             }
         }
-        let kept = |attrs: &Attrs| {
-            filters.is_empty() || filters.contains(&attrs.0.clone().unwrap_or_default())
-        };
+        let rule = ContextFilter(filters);
+        let kept = |attrs: &Attrs| rule.keeps(attrs.0.as_deref(), attrs.1.as_deref());
         let mut adjacency: Vec<Vec<usize>> = vec![vec![]; count];
         let mut degree = vec![0usize; count];
         let mut labels = HashMap::new();
@@ -497,9 +518,13 @@ pub fn expand_seeds(graph: &Graph, seed_ids: &[Value], question: &str) -> Result
         }
     }
     let (filters, _) = resolve_contexts(question, &[]);
+    let rule = ContextFilter(&filters);
+    let named = |edge: &graphicle::graph::Edge, key: &str| edge.attributes.get(key).map(text);
     let kept = |edge: &graphicle::graph::Edge| {
-        filters.is_empty()
-            || filters.contains(&edge.attributes.get("context").map(text).unwrap_or_default())
+        rule.keeps(
+            named(edge, "context").as_deref(),
+            named(edge, "relation").as_deref(),
+        )
     };
     let seedset: BTreeSet<usize> = seeds.iter().copied().collect();
     let mut visited = seedset.clone();
@@ -521,17 +546,13 @@ pub fn expand_seeds(graph: &Graph, seed_ids: &[Value], question: &str) -> Result
                 list.extend(graph.edges_between(b, a));
             }
             // A plain graph's view keeps one merged entry per pair, kept when
-            // its last context passes; a multigraph's keeps every arc.
+            // its last context and relation pass; a multigraph's keeps every
+            // arc.
             let surviving: Vec<&graphicle::graph::Edge> = if graph.is_multigraph() {
                 list.into_iter().filter(|edge| kept(edge)).collect()
             } else {
-                let mut context = None;
-                for edge in &list {
-                    if let Some(value) = edge.attributes.get("context") {
-                        context = Some(text(value));
-                    }
-                }
-                if filters.is_empty() || filters.contains(&context.unwrap_or_default()) {
+                let last = |key: &str| list.iter().rev().find_map(|edge| named(edge, key));
+                if rule.keeps(last("context").as_deref(), last("relation").as_deref()) {
                     list
                 } else {
                     Vec::new()
@@ -853,6 +874,78 @@ mod tests {
                             .any(|n| n.seed && n.node_id == "handler")
                     );
                 }
+            }
+        }
+    }
+
+    /// The filter `call` keeps every `calls` edge whatever its context, and a
+    /// heritage filter its relation, as in the engine.
+    #[test]
+    fn a_filter_keeps_calls_and_heritage_by_relation() {
+        for multigraph in [false, true] {
+            let mut graph = Graph::new(true, multigraph);
+            for id in ["a", "b", "c", "d", "e", "f"] {
+                graph
+                    .add_node(json!(id), attributes([("label", json!(id))]))
+                    .unwrap();
+            }
+            for (target, relation, context) in [
+                ("b", "calls", Some("call")),
+                ("c", "calls", None),
+                ("d", "calls", Some("cross_repo")),
+                ("e", "inherits", None),
+                ("f", "references", None),
+            ] {
+                let mut fields = vec![
+                    ("relation", json!(relation)),
+                    ("confidence", json!("EXTRACTED")),
+                ];
+                fields.extend(context.map(|context| ("context", json!(context))));
+                graph
+                    .add_edge(
+                        json!("a"),
+                        json!(target),
+                        multigraph.then(|| json!(0)),
+                        fields
+                            .into_iter()
+                            .map(|(key, value)| (key.to_string(), value))
+                            .collect::<serde_json::Map<_, _>>(),
+                    )
+                    .unwrap();
+            }
+            for (filter, reached) in [("call", ["b", "c", "d"].as_slice()), ("inherits", &["e"])] {
+                let filters = vec![filter.to_string()];
+                let engine = filter_contexts(&traversal_view(&graph).unwrap(), &filters).unwrap();
+                let expected: Vec<usize> = engine.neighbor_indices(0, false).collect();
+                // From the callee's side too.
+                let view = View::new(&graph, &filters);
+                for node in 1..graph.nodes().len() {
+                    let callers: Vec<usize> = engine.neighbor_indices(node, false).collect();
+                    assert_eq!(view.adjacency[node], callers, "{filter} {node}");
+                }
+                assert_eq!(
+                    View::new(&graph, &filters).adjacency[0],
+                    expected,
+                    "{filter}"
+                );
+                assert_eq!(expected.len(), reached.len(), "{filter}");
+            }
+            // "calls" in a question infers the filter.
+            let found = expand_seeds(&graph, &[json!("a")], "what calls does a make").unwrap();
+            assert_eq!(found.filters, ["call"]);
+            let mut nodes: Vec<&str> = found
+                .nodes
+                .iter()
+                .filter(|node| !node.seed)
+                .map(|node| node.node_id.as_str())
+                .collect();
+            nodes.sort_unstable();
+            assert_eq!(nodes, ["b", "c", "d"], "multigraph {multigraph}");
+            for (callee, callers) in [("b", 1), ("c", 1), ("d", 1), ("e", 0), ("f", 0)] {
+                let found = expand_seeds(&graph, &[json!(callee)], "who calls it").unwrap();
+                assert_eq!(found.filters, ["call"]);
+                let reached = found.nodes.iter().filter(|node| !node.seed).count();
+                assert_eq!(reached, callers, "{callee}, multigraph {multigraph}");
             }
         }
     }

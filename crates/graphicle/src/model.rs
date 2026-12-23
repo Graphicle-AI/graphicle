@@ -139,15 +139,15 @@ pub async fn count_input_tokens(
         return Err(Error::bad("Only a Responses API profile counts tokens"));
     }
     let (_, body) = completion_body(p, system, user, schema, p.output_limit, None)?;
-    let mut request = serde_json::Map::new();
+    let mut counted = serde_json::Map::new();
     for field in ["model", "instructions", "input", "text", "reasoning"] {
         if let Some(value) = body.get(field) {
-            request.insert(field.into(), value.clone());
+            counted.insert(field.into(), value.clone());
         }
     }
     let client = client_with_timeout(COUNT_TIMEOUT)?;
-    let response = authenticated(&client, p, "responses/input_tokens", credential)?
-        .json(&Value::Object(request))
+    let counted = Value::Object(counted);
+    let response = request(&client, p, "responses/input_tokens", credential, &counted)?
         .send()
         .await
         .map_err(|error| Error::bad(request_failure("The token count request failed", &error)))?;
@@ -231,6 +231,23 @@ pub struct Config {
     /// `graphicle fix`'s settings ([`FixSettings`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix: Option<FixSettings>,
+    /// What Claude Code's hooks add from the project's memory
+    /// ([`SessionMemorySettings`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_memory: Option<SessionMemorySettings>,
+}
+
+/// `session_memory.*` in the configuration file, each off unless `true`
+/// ([`crate::session_memory`]).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SessionMemorySettings {
+    /// The prompt hook also answers questions about earlier decisions.
+    pub decisions_in_prompts: bool,
+    /// After a compaction: the session's own first and latest request.
+    pub after_compaction: bool,
+    /// Before an edit: the reviewed decisions linked to the file.
+    pub decisions_before_edits: bool,
 }
 
 /// `graphicle fix`'s settings (`fix.*` in the configuration file).
@@ -290,6 +307,7 @@ impl Default for Config {
             sync: None,
             prompt_context: None,
             fix: None,
+            session_memory: None,
         }
     }
 }
@@ -863,11 +881,18 @@ impl Reply {
         Ok(value)
     }
 }
-fn authenticated(
+/// The one request this program sends to a model provider: `body` to the
+/// profile's endpoint `suffix`, with its key `credential` in the provider's
+/// own header. The text in the body goes without credentials
+/// ([`crate::outgoing::body`]); the key's header is not text. Every call below
+/// is made here, so no feature can send around it
+/// (tests/it/outgoing.rs reads the sources for that).
+fn request(
     client: &reqwest::Client,
     p: &Profile,
     suffix: &str,
     credential: Option<&str>,
+    body: &Value,
 ) -> Result<reqwest::RequestBuilder> {
     let endpoint = format!(
         "{}/{}",
@@ -889,7 +914,14 @@ fn authenticated(
     if p.protocol == "anthropic" {
         request = request.header("anthropic-version", "2023-06-01");
     }
-    Ok(request)
+    // Fields a profile adds to its requests are configuration.
+    let own = |name: &str| {
+        !OWNED_CHAT_FIELDS.contains(&name)
+            && p.extra_body
+                .as_ref()
+                .is_some_and(|extra| extra.contains_key(name))
+    };
+    Ok(request.json(&crate::outgoing::body(body, own, credential)))
 }
 pub fn request_tokens(instructions: &str, input: &Value, schema: &Value) -> usize {
     // A reference estimate, not the configured provider's tokenizer.
@@ -995,8 +1027,7 @@ pub async fn generate_with_credential(
     let (suffix, body) = request_body(p, instructions, input, schema, output_limit)?;
     let start = Instant::now();
     // No hidden HTTP retries: the durable job's attempt and call budget own them.
-    let response = authenticated(client, p, &suffix, credential)?
-        .json(&body)
+    let response = request(client, p, &suffix, credential, &body)?
         .send()
         .await
         .map_err(|error| {
@@ -1181,8 +1212,7 @@ pub async fn post_json(
 ) -> Result<Value> {
     let credential = environment_credential(p)?;
     let client = client_with_timeout(timeout)?;
-    let response = authenticated(&client, p, suffix, credential.as_deref())?
-        .json(body)
+    let response = request(&client, p, suffix, credential.as_deref(), body)?
         .send()
         .await
         .map_err(|error| {
@@ -1219,10 +1249,9 @@ async fn complete_with(
     }
     let start = Instant::now();
     let send = |body: &Value| {
-        let request = authenticated(&client, p, &suffix, credential);
-        let body = body.clone();
+        let request = request(&client, p, &suffix, credential, body);
         async move {
-            request?.json(&body).send().await.map_err(|error| {
+            request?.send().await.map_err(|error| {
                 let what = if error.is_timeout() {
                     "Provider request timed out; usage may be unknown"
                 } else if error.is_connect() {
@@ -1795,7 +1824,9 @@ pub async fn embed_with_credential(
     embed_role(client, p, texts, credential, false).await
 }
 /// `query` selects the retrieval-question role; only local manifests with a
-/// `query_prefix` treat it differently from indexed passages.
+/// `query_prefix` treat it differently from indexed passages. The vectors are
+/// of the texts without credentials ([`crate::outgoing::texts`]), wherever the
+/// model runs.
 pub async fn embed_role(
     client: &reqwest::Client,
     p: &Profile,
@@ -1815,6 +1846,7 @@ pub async fn embed_role(
             "Embedding request exceeds the model input budget",
         ));
     }
+    let texts = &crate::outgoing::texts(texts);
     if p.protocol == "local_onnx" {
         let profile = p.clone();
         let texts = texts.to_vec();
@@ -1880,8 +1912,7 @@ pub async fn embed_role(
         )
     };
     let value = provider_json(
-        authenticated(client, p, suffix, credential)?
-            .json(&body)
+        request(client, p, suffix, credential, &body)?
             .send()
             .await
             .map_err(|error| {

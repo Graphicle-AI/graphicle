@@ -95,6 +95,12 @@ pub fn run(directory: &Path, payload: &Value) {
     use std::io::Write;
     let started = Instant::now();
     let Some(question) = question(payload) else {
+        // Not about code: a question about an earlier decision, when that
+        // setting is on.
+        let wait = budget(None).saturating_sub(started.elapsed());
+        if let Some(note) = crate::session_memory::answer(directory, payload, wait) {
+            let _ = writeln!(std::io::stdout(), "{}", output(&note));
+        }
         return;
     };
     let Some(cwd) = payload["cwd"]
@@ -184,7 +190,7 @@ enum Answer {
 /// `note` for the person, unless this session (`session`, Claude Code's
 /// `session_id`) already had one of this `kind`: recorded in the data folder
 /// (`hooks/prompt-context-notes.json`, the sessions of the last 7 days).
-fn note_once(directory: &Path, session: &str, kind: &str, note: &str) -> Option<String> {
+pub(crate) fn note_once(directory: &Path, session: &str, kind: &str, note: &str) -> Option<String> {
     if session.is_empty() {
         return Some(note.to_string());
     }

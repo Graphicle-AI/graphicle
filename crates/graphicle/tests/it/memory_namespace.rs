@@ -936,6 +936,7 @@ fn every_sql_statement_on_namespaced_tables_is_scoped() {
     const OWNER_ONLY: &str = "owner/admin operations over every namespace (maintenance, usage, metering, revocation, connectors, vault); a namespaced credential cannot call them";
     const WHOLE_PROJECT: &str = "removes a project's caches or jobs wholesale on a source, permission or project change: every namespace's rows go, which is what a shared change requires";
     const FORGET_SOURCE: &str = "certified forgetting of a source: every namespace's memory and derivations citing the forgotten documents go, and the receipt counts them all";
+    const SOURCE_RENAMED: &str = "a captured turn, a shared source, gets its lasting id: what names it follows in every namespace at once, by the turn's id only, and the caller learns none of it";
     const SCOPED_PARENT: &str =
         "updates a row by the id a namespace-scoped query of the same transaction just returned";
     // In deletion.rs "memory.delete" statements count, delete and check for
@@ -951,12 +952,40 @@ fn every_sql_statement_on_namespaced_tables_is_scoped() {
         ),
         ("auto_observe.rs", "am_jobs", 2, OWNER_ONLY),
         (
+            "capture/opencode.rs",
+            "<dynamic>",
+            2,
+            "reads OpenCode's own database, opened read-only, never the store",
+        ),
+        (
             "capture/redaction.rs",
             "<dynamic>",
             1,
             "redaction_pending checks only shared connector tables (`am_connector_docs`, `am_connector_stage`)",
         ),
         ("capture/redaction.rs", "am_model_cache", 1, WHOLE_PROJECT),
+        ("capture/upgrade.rs", "<dynamic>", 3, SOURCE_RENAMED),
+        ("capture/upgrade.rs", "am_document_reads", 2, SOURCE_RENAMED),
+        ("capture/upgrade.rs", "am_model_cache", 1, WHOLE_PROJECT),
+        ("capture/upgrade.rs", "am_vectors", 4, SOURCE_RENAMED),
+        ("capture/upgrade.rs", "repo_memories", 1, SOURCE_RENAMED),
+        ("cached_texts.rs", "<dynamic>", 1, FORGET_SOURCE),
+        ("cached_texts.rs", "am_vectors", 1, FORGET_SOURCE),
+        (
+            "cached_texts.rs",
+            "repo_memories",
+            1,
+            "project.delete: every namespace's memory of the project goes with it",
+        ),
+        (
+            "cached_texts.rs",
+            "repo_memory_revisions",
+            1,
+            "the revisions of a memory that the same transaction is deleting, by its id",
+        ),
+        ("deletion/by_name.rs", "<dynamic>", 1, FORGET_SOURCE),
+        ("deletion/by_name.rs", "am_model_cache", 1, WHOLE_PROJECT),
+        ("deletion/by_name.rs", "am_vectors", 2, FORGET_SOURCE),
         ("claims.rs", "am_claims", 3, SCOPED_PARENT),
         ("connectors.rs", "am_jobs", 3, OWNER_ONLY),
         ("connectors.rs", "am_model_cache", 2, WHOLE_PROJECT),
@@ -1093,11 +1122,29 @@ fn every_sql_statement_on_namespaced_tables_is_scoped() {
             2,
             "shared source passage-index table cleanup (not namespaced)",
         ),
+        (
+            "private_turns.rs",
+            "repo_memories",
+            1,
+            "a clean-up when the store opens: turns that any namespace's reviewed memory cites are kept",
+        ),
+        (
+            "private_turns.rs",
+            "repo_memory_revisions",
+            1,
+            "a clean-up when the store opens: turns that any namespace's reviewed memory cites are kept",
+        ),
         ("product.rs", "am_call_reservations", 1, OWNER_ONLY),
         ("product.rs", "am_jobs", 2, OWNER_ONLY),
         ("product.rs", "am_model_calls", 1, OWNER_ONLY),
         ("search.rs", "am_call_reservations", 1, JOB_QUEUE),
         ("retention.rs", "<dynamic>", 1, OWNER_ONLY),
+        (
+            "serve_jobs.rs",
+            "am_jobs",
+            2,
+            "the server's own notice, on its standard error, that jobs wait and nothing runs them: kinds, a count and a time over the whole queue, never an id or content; no request reaches it",
+        ),
         (
             "retention.rs",
             "repo_memories",

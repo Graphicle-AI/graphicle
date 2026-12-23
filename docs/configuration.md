@@ -177,7 +177,11 @@ at a time; reads use a snapshot and never wait for writers. The
 per-request usage counters are the exception: they lock only their own
 row, so requests are not held up behind a long write such as indexing. A
 writer that waits more than 10 seconds for the lock fails with "database
-is locked". A project's status (`graphicle status --json`, the
+is locked", except `graphicle sync`, which names the process that holds the
+lock and tries again for up to five minutes (`sync --quiet` does so without a
+message). Linking the
+imports of a workspace takes the lock once per project, not for the whole
+link. A project's status (`graphicle status --json`, the
 `repository_status` tool) reports, to a credential that may administer
 the workspace, the answering process's use of the lock under
 `write_lock`: holds and waits of 2 seconds or more in the
@@ -832,7 +836,7 @@ command with a message that names the setting and the values it takes.
 
 The source text a project keeps, earlier versions included, is four times the
 text per project limit, at least 2 GiB; `storage.prune` removes earlier
-versions.
+versions, and the stored text of documents their provider deleted.
 
 **No single file stops a sync.** A file past a per-file limit is analysed as
 far as the limit allows, and its text is still indexed and searchable. A text
@@ -851,9 +855,13 @@ again the files that were limited or skipped by analysis, and only those.
 Files analysed in full are not analysed again, so a lowered limit applies to
 them when they change.
 
-A connector sync works the same way: a document past a size limit is listed
-under `skipped` in the sync's result, with its reason, and the sync goes on
-with the next document.
+A connector sync works the same way: a document that is past a size limit, or
+that cannot be read as text, is listed under `skipped` in the sync's result,
+with its reason, and the sync goes on with the next document. `stored_copy`
+says what became of the copy from an earlier sync: `kept` (the document was
+not readable this time, or the provider failed on it twice), `withheld` (the
+provider refuses this document to the connected account) or `removed` (the
+provider no longer has it).
 
 **What one question reads.** A question to a project with a passage index
 (see [The passage index](#the-passage-index)) ranks every passage of every
@@ -942,13 +950,22 @@ and of the one synced before it, are kept.
 `graphicle context`, the memory server's `recall_project` and the prompt hook
 then look a question up in the index. The ranking is the one the full path
 gives over every passage of the project. These read the project the full way
-instead: a call with `include` or `metadata`, `stem: false`, a `speaker` list,
+instead: a call with `include`, `metadata`, `where` or `compose`, `stem: false`, a `speaker` list,
 `query_variants`, `key_expansion`, `note_keys`, `doc_links: true`,
 `symbol_links: true`, `source_age: true`, `notes_first: true`,
 `graph_retrieval: true` or a local model profile, and a project with reviewed
 memory. So does a project whose index is missing (a store from an earlier
 version builds it at its next sync) or lacks more than 2,000 of its current
 files.
+
+Words are runs of letters and digits with their accents and vowel signs, in
+lower case; an accent counts the same written as one character or as two.
+Chinese, Japanese, Thai, Lao, Khmer and Burmese are written without spaces
+between words, so each stretch of them is indexed as its overlapping pairs of
+characters, and a question is cut the same way. An index built before version
+0.1.29 is brought up to date by itself, once, at the next sync or question:
+Graphicle reads each file once and indexes again only those the new rules
+read differently. Questions are answered meanwhile, by the full path.
 
 `graphicle doctor` says, under Questions, whether the index, the saved graph
 and the query file are ready, and `graphicle setup` says so when they are
@@ -980,7 +997,41 @@ this version of Graphicle extracted from it.
 
 `graphicle sync --quiet` returns at once when nothing changed. The Git hooks
 that `graphicle setup` adds run it in the background after each commit, merge
-and checkout.
+and checkout. When several commits follow each other while the store is busy,
+one of these syncs runs, one waits for it and syncs what all of them changed,
+and the others end at once. A sync that is done with the files makes way for
+the next one while it still builds the graph or links.
+
+## Background jobs
+
+`graphicle serve` runs the jobs that syncs, connectors and requests queue. To
+run some of them in another process, start the server with `--jobs`, or set
+`GRAPHICLE_SERVE_JOBS` (the option wins; an unknown value is refused):
+
+| Value | The server runs | `graphicle worker` runs |
+| --- | --- | --- |
+| `all` (default) | Every job | Nothing is left for it; it may help |
+| `no-graph` | Every job but `project` (build a project's code graph) and `link` (link the workspace's imports and documents) | Those two, and it may help with the others |
+| `none` | No job, and no connector schedule | Every job and the schedules |
+
+`graphicle worker` works on the same data folder and runs until it is stopped;
+`graphicle worker --once` runs one job. `graphicle sync` runs the graph jobs of
+the project it syncs whatever the setting says. A `POST …/graph/link` request
+and the `graph_link` tool link in the process that answers them.
+
+A server that leaves jobs says so when it starts, and again on standard error
+when such a job has been ready for a minute while no process runs one.
+[team.md](team.md#many-projects) shows the setup for many projects.
+
+A `link` job holds one project's code graph at a time while it links imports,
+and stores each project's result when it has it. While it links documents, the
+graphs of the projects whose functions other projects' documents name are open
+together. While it runs, an answer can combine projects that are linked already
+with projects that are not yet. It links a project again when the project's own
+files changed, or when the names exported by a package it imports did.
+`graphicle sync --wait` returns when the project's graph and the workspace's
+links are done. `graphicle status` has a line `Links` while they are not, which
+names the projects that are behind.
 
 ## Terminal output
 

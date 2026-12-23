@@ -282,6 +282,44 @@ impl Loader<'_> {
     }
 }
 
+/// Whether node `index` is the docstring of a Python class or function: a
+/// node of its own that is part of its owner and does not end it, so the
+/// owner keeps its whole body, and a memory anchored to it its revision. A
+/// `NOTE:` comment belongs to the file ("rationale_for" its file node) and
+/// ends the symbol before it, as in every release; so does a comment node of
+/// another language, whose revisions stay as they were stored.
+pub fn docstring(graph: &Graph, index: usize) -> bool {
+    let Some(node) = graph.nodes().get(index) else {
+        return false;
+    };
+    let kind = text(&node.attributes, "file_type").or_else(|| text(&node.attributes, "kind"));
+    if kind.as_deref() != Some("rationale") {
+        return false;
+    }
+    let path = text(&node.attributes, "source_file").unwrap_or_default();
+    if !(path.ends_with(".py") || path.ends_with(".pyi")) {
+        return false;
+    }
+    let owner = |other: usize, edge: &graphicle::graph::Edge| {
+        let attributes = &graph.nodes()[other].attributes;
+        text(&edge.attributes, "relation").as_deref() == Some("rationale_for")
+            && text(attributes, "kind").as_deref() != Some("file")
+            && !is_file_node(
+                attributes,
+                &relpath(&text(attributes, "source_file").unwrap_or_default(), None),
+            )
+    };
+    // A graph read back without directions keeps the edge on either side.
+    graph
+        .out_edges(index)
+        .iter()
+        .any(|(_, other, edge)| owner(*other, edge))
+        || graph
+            .in_edges(index)
+            .iter()
+            .any(|(other, _, edge)| owner(*other, edge))
+}
+
 /// Annotate `graph` in place and report what was derived.
 pub fn annotate(graph: &mut Graph, options: &IdentityOptions) -> Result<IdentitySummary> {
     let count = graph.node_count();
@@ -440,7 +478,11 @@ pub fn annotate(graph: &mut Graph, options: &IdentityOptions) -> Result<Identity
     }
     let mut next_start: Vec<Option<usize>> = vec![None; count];
     for members in per_file.values() {
-        let mut lines: Vec<usize> = members.iter().filter_map(|&i| starts[i]).collect();
+        let mut lines: Vec<usize> = members
+            .iter()
+            .filter(|&&i| !docstring(graph, i))
+            .filter_map(|&i| starts[i])
+            .collect();
         lines.sort_unstable();
         lines.dedup();
         for &member in members {
@@ -976,6 +1018,46 @@ mod tests {
             attr(&graph, "client_get_dup", "stable_id")
         );
         assert_eq!(summary.disambiguated, 2);
+    }
+
+    /// A docstring has a node of its own; its owner keeps the revision of its
+    /// whole body. A `NOTE:` comment belongs to the file and ends the symbol
+    /// before it.
+    #[test]
+    fn a_docstring_does_not_cut_its_owners_revision() {
+        let mut plain = sample();
+        annotate(&mut plain, &options()).unwrap();
+        let revision = |owner: &str| {
+            let mut graph = sample();
+            graph
+                .add_node(
+                    json!("client_rationale_9"),
+                    attributes([
+                        ("label", json!("The connection limits.")),
+                        ("file_type", json!("rationale")),
+                        ("source_file", json!("src/client.py")),
+                        ("source_location", json!("L9")),
+                    ]),
+                )
+                .unwrap();
+            graph
+                .add_edge(
+                    json!("client_rationale_9"),
+                    json!(owner),
+                    None,
+                    attributes([
+                        ("relation", json!("rationale_for")),
+                        ("source_file", json!("src/client.py")),
+                    ]),
+                )
+                .unwrap();
+            annotate(&mut graph, &options()).unwrap();
+            assert!(attr(&graph, "client_rationale_9", "revision").is_string());
+            attr(&graph, "client_limits_init", "revision")
+        };
+        let whole = attr(&plain, "client_limits_init", "revision");
+        assert_eq!(revision("client_limits_init"), whole);
+        assert_ne!(revision("client"), whole);
     }
 
     #[test]

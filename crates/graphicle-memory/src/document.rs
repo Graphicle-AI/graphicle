@@ -342,6 +342,29 @@ fn section_anchor(doc: &Document, added: &BTreeMap<String, String>, anchor: &str
         .or_else(|| doc.sections.iter().position(|s| s.heading == anchor))
 }
 
+/// Where a section added after `doc.sections[anchor]` goes: past the sections
+/// this batch already put after it, and after those, so that sections sent
+/// with one anchor keep the order they were sent in (Hindsight 3f0792309,
+/// #7303; MIT). `placed` maps each section added with an anchor to it.
+fn section_place(doc: &Document, placed: &BTreeMap<String, String>, anchor: usize) -> usize {
+    let start = &doc.sections[anchor].id;
+    let follows = |id: &str| {
+        let mut id = id;
+        while let Some(before) = placed.get(id) {
+            if before == start {
+                return true;
+            }
+            id = before;
+        }
+        false
+    };
+    let added = doc.sections[anchor + 1..]
+        .iter()
+        .take_while(|section| follows(&section.id))
+        .count();
+    anchor + 1 + added
+}
+
 pub fn delta(request: &Value) -> Result<Value> {
     let mut doc: Document = serde_json::from_value(
         request
@@ -369,6 +392,7 @@ pub fn delta(request: &Value) -> Result<Value> {
     // collision-safe id it is assigned, so later operations in the same
     // batch may name it by heading or by the `new_id` it asked for.
     let mut added: BTreeMap<String, String> = BTreeMap::new();
+    let mut placed: BTreeMap<String, String> = BTreeMap::new();
     for (index, operation) in operations.iter().enumerate() {
         let mut apply = || -> Result<Value> {
             let op = string(operation, "op")?;
@@ -399,15 +423,20 @@ pub fn delta(request: &Value) -> Result<Value> {
                 return Err("Unexpected document operation field".into());
             }
             if op == "add_section" {
-                let position = match operation.get("after_section_id").filter(|x| !x.is_null()) {
-                    None => doc.sections.len(),
+                let anchor = match operation.get("after_section_id").filter(|x| !x.is_null()) {
+                    None => None,
                     Some(anchor) => {
                         let anchor = anchor.as_str().ok_or("Invalid after_section_id")?;
-                        section_anchor(&doc, &added, anchor)
-                            .ok_or_else(|| format!("unknown after_section_id: {anchor}"))?
-                            + 1
+                        Some(
+                            section_anchor(&doc, &added, anchor)
+                                .ok_or_else(|| format!("unknown after_section_id: {anchor}"))?,
+                        )
                     }
                 };
+                let position = anchor.map_or(doc.sections.len(), |anchor| {
+                    section_place(&doc, &placed, anchor)
+                });
+                let after = anchor.map(|anchor| doc.sections[anchor].id.clone());
                 let heading = validate_heading(string(operation, "heading")?)?;
                 let level = match operation.get("level") {
                     None | Some(Value::Null) => 2,
@@ -443,6 +472,9 @@ pub fn delta(request: &Value) -> Result<Value> {
                         blocks,
                     },
                 );
+                if let Some(after) = after {
+                    placed.insert(id.clone(), after);
+                }
                 added.insert(heading.to_owned(), id.clone());
                 if let Some(requested) = requested_id {
                     added.insert(requested.to_owned(), id.clone());
@@ -524,6 +556,17 @@ pub fn delta(request: &Value) -> Result<Value> {
                 }
                 "remove_section" => {
                     doc.sections.remove(position);
+                    // What was put after it now follows what it was put
+                    // after. Its id may be given again, placed elsewhere.
+                    let before = placed.remove(section_id);
+                    placed.retain(|_, after| {
+                        if after == section_id
+                            && let Some(before) = &before
+                        {
+                            after.clone_from(before);
+                        }
+                        after != section_id
+                    });
                 }
                 "replace_section_blocks" => {
                     section.blocks = texts(operation.get("blocks").ok_or("Expected blocks")?)?

@@ -92,6 +92,23 @@ The prompt hook is off unless you ask for it with `graphicle setup
   leaves the hook as an earlier setup left it; `graphicle disconnect
   claude-code` removes it with the other hooks.
 
+Three additions from the project's memory are off unless you turn them on.
+Each shows only memories a member reviewed whose sources have not changed, at
+most three, or the conversation's own words; when nothing fits, it adds
+nothing.
+
+- `graphicle config set session_memory.decisions_in_prompts true`: with the
+  prompt hook installed, a prompt that asks about an earlier decision ("what
+  did we decide about caching?", in English) gets the reviewed memories that
+  say so.
+- `graphicle config set session_memory.after_compaction true`: with the
+  capture hooks installed, the start after a compaction quotes the
+  conversation's own first and latest request from its transcript, without
+  private spans and credentials. Nothing is stored.
+- `graphicle config set session_memory.decisions_before_edits true`, then
+  `graphicle connect claude-code --hooks --replace`: before a file is edited, the agent sees the reviewed decisions
+  linked to that file, each once a session. The edit is never blocked.
+
 A plain `graphicle connect <agent>` writes the entry without `--allow-learning`
 and adds no guard hooks; run after setup (0.1.0's too, or `setup --tools
 all`), it keeps setup's entry as it is.
@@ -190,8 +207,14 @@ project.
 | What | Where | Written by |
 |---|---|---|
 | MCP server `graphicle-<project>` | `~/.cursor/mcp.json` | setup, `connect cursor` |
+| Session capture hook | `~/.cursor/hooks.json` | `connect cursor --hooks` only |
 
-- Undo: `graphicle disconnect cursor`, or delete the entry by hand.
+- The capture hook is off unless you ask for it: setup and `connect --all`
+  do not add it. After each answer it stores the finished turns of
+  conversations in folders you synced. It serves every project, so it goes
+  with the last Cursor connection. Your own entries in the file stay.
+- Undo: `graphicle disconnect cursor`, or delete the entry, and the hook whose
+  command contains `hook cursor`, by hand.
 
 ## VS Code
 
@@ -398,12 +421,20 @@ connect muse --hooks` ([Muse Code](muse-code.md#session-memory)).
   memories and the latest turns, at most 8,000 characters. Reviewed memories
   are decisions, procedures and notes that a person approved in the app.
 - Text inside `<private>…</private>` is dropped, and credentials that match
-  known shapes (keys, tokens, URL credentials, presigned-URL signatures,
-  long base64 runs) are masked, before anything is stored. This is best
+  known shapes (keys, tokens, cookies, URL credentials, presigned-URL
+  signatures, long base64 runs) are masked, before anything is stored. This is best
   effort, not a guarantee: keep secrets inside `<private>` when it matters.
   No model is called.
+- Only what a person typed starts a turn, including messages sent while the
+  agent works. A forked session's copy of its parent is stored once. A prompt
+  that is private in full is left out together with its answer.
+- Cursor's capture hook is opt-in: `graphicle connect cursor --hooks`.
+- `graphicle sessions import --client cursor` (or `opencode`) stores the
+  sessions those agents keep on your computer, for the folders you synced. Run
+  it again to add new ones.
 - `graphicle sessions forget --client claude-code --session-id ID` forgets one
-  session and returns a receipt.
+  session, with the copies of its turns in sessions forked from it, and returns
+  a receipt.
 
 ## After an upgrade
 

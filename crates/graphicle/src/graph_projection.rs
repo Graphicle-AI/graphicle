@@ -1046,6 +1046,22 @@ pub fn resident(db: &Connection, repository: &str, episode: &str) -> Result<Grap
     Ok(handle)
 }
 
+/// A recorded episode's graph for one piece of work, such as linking, that
+/// reads many projects in turn: a graph a query left resident is shared, and
+/// one read here is not registered, so it is freed with its last use instead
+/// of taking a resident graph's place.
+pub(crate) fn passing(db: &Connection, repository: &str, episode: &str) -> Result<GraphHandle> {
+    if let Some(graph) = registry().peek(&graph_ref(repository, episode)) {
+        return Ok(graph);
+    }
+    if let Some((graph, _)) = crate::phase::phase("graph_saved_read", || {
+        crate::query_graph::read(db, repository, episode)
+    }) {
+        return Ok(GraphHandle::new(graph));
+    }
+    Ok(GraphHandle::new(load(db, repository, episode)?))
+}
+
 pub fn episodes(db: &Connection, repository: &str) -> Result<Vec<Value>> {
     let mut episodes = rows(
         db,
@@ -1582,12 +1598,13 @@ impl Store {
 
 // ---------------------------------------------------------------------------
 // Cross-repository import linkage. Every repository of the
-// workspace is indexed on its own; `link_workspace` resolves imports between
-// the resident graphs by package identity and persists the result with both
+// workspace is indexed on its own; `crate::import_links` resolves imports
+// between them by package identity and persists the result with both
 // episodes in `gf_cross_edges` / `gf_cross_unresolved`.
 // ---------------------------------------------------------------------------
 
-use graphicle_memory::graph::cross_repo_imports::{self as xrepo, ExportIndex, PackageManifest};
+pub use crate::import_links::LINK_STATE_FORMAT;
+use graphicle_memory::graph::cross_repo_imports::PackageManifest;
 
 /// `via` marker on cross-repository report items.
 pub const VIA_CROSS_REPO_IMPORT: &str = "cross_repo_import";
@@ -1653,7 +1670,8 @@ pub fn set_repo_access(
     Ok(())
 }
 
-fn blob(db: &Connection, repository: &str, sha: &str) -> Result<Option<String>> {
+/// The stored text of the file version `sha`.
+pub(crate) fn blob(db: &Connection, repository: &str, sha: &str) -> Result<Option<String>> {
     Ok(one(
         db,
         "SELECT content FROM repo_objects WHERE repository_id=? AND sha256=?",
@@ -1691,7 +1709,10 @@ pub fn manifests(
 /// The episode a repository takes part in linking with: the current head
 /// set when it is recorded, else the latest recorded episode. `None` when
 /// the repository has never been projected.
-fn linkable_episode(db: &Connection, repository: &str) -> Result<Option<(String, bool)>> {
+pub(crate) fn linkable_episode(
+    db: &Connection,
+    repository: &str,
+) -> Result<Option<(String, bool)>> {
     let current = current_episode(db, repository)?;
     if episode_row(db, repository, &current)?.is_some() {
         return Ok(Some((current, true)));
@@ -1702,760 +1723,6 @@ fn linkable_episode(db: &Connection, repository: &str) -> Result<Option<(String,
         [repository],
     )?
     .map(|row| (s(&row, "episode").to_string(), false)))
-}
-
-struct Linkable {
-    id: String,
-    name: String,
-    episode: String,
-    /// Whether `episode` is the current head set (sources then match the graph).
-    current: bool,
-    /// The resident graph, once this pass needed it: to build the export
-    /// index, or to link the project's own imports.
-    graph: Option<GraphHandle>,
-    heads: BTreeMap<String, String>,
-    manifests: Vec<PackageManifest>,
-    index: ExportIndex,
-    /// The export index as built from the graph, before the nested-project
-    /// filter, when this pass built it (it is then stored for later passes).
-    built: Option<String>,
-}
-
-/// Version of the stored link state (`gf_cross_link_state`). Another value,
-/// as after an upgrade, rebuilds every export index and relinks every
-/// project once.
-pub const LINK_STATE_FORMAT: &str = concat!("xrepo-link-1/", env!("CARGO_PKG_VERSION"));
-
-/// The export index stored for `repository` at `episode`, if any.
-fn stored_export_index(
-    db: &Connection,
-    repository: &str,
-    episode: &str,
-) -> Result<Option<ExportIndex>> {
-    let Some(row) = one(
-        db,
-        "SELECT export_index FROM gf_cross_link_state WHERE repository_id=? AND episode=? AND format=?",
-        params![repository, episode, LINK_STATE_FORMAT],
-    )?
-    else {
-        return Ok(None);
-    };
-    Ok(serde_json::from_str(s(&row, "export_index")).ok())
-}
-
-/// What other projects can import from `index`: its digest without the
-/// episode, so a new episode that exports the same modules and symbols
-/// (same node ids) has the same surface.
-fn export_surface(index: &ExportIndex) -> String {
-    let mut value = json!(index);
-    if let Some(map) = value.as_object_mut() {
-        map.remove("episode");
-    }
-    digest(&value)
-}
-
-/// The live link rows of `repository` as its import report: what its last
-/// link wrote. Only the persisted fields are filled; the persistence of
-/// [`link_workspace`] reads nothing else.
-fn previous_report(db: &Connection, repository: &str, episode: &str) -> Result<xrepo::LinkReport> {
-    let text = |row: &Value, field: &str| row[field].as_str().map(str::to_string);
-    let line = |row: &Value| row["line"].as_u64().map(|line| line as usize);
-    let edges = rows(
-        db,
-        "SELECT * FROM gf_cross_edges WHERE source_repository_id=? AND valid_to_episode IS NULL ORDER BY id",
-        [repository],
-    )?
-    .iter()
-    .map(|row| xrepo::CrossEdge {
-        source: xrepo::EdgeEnd {
-            repo: repository.to_string(),
-            node_id: s(row, "source_node_id").to_string(),
-            stable_id: text(row, "source_stable_id"),
-            ..Default::default()
-        },
-        target: xrepo::EdgeEnd {
-            repo: s(row, "target_repository_id").to_string(),
-            node_id: s(row, "target_node_id").to_string(),
-            stable_id: text(row, "target_stable_id"),
-            ..Default::default()
-        },
-        relation: s(row, "relation").to_string(),
-        confidence: s(row, "confidence").to_string(),
-        derivation: s(row, "derivation").to_string(),
-        module_path: s(row, "module_path").to_string(),
-        symbol: text(row, "symbol"),
-        version_constraint: text(row, "version_constraint"),
-        exporter_version: text(row, "exporter_version"),
-        version_status: s(row, "version_status").to_string(),
-        line: line(row),
-    })
-    .collect();
-    let unresolved = rows(
-        db,
-        "SELECT * FROM gf_cross_unresolved WHERE source_repository_id=? AND valid_to_episode IS NULL ORDER BY id",
-        [repository],
-    )?
-    .iter()
-    .map(|row| {
-        let relpath = text(row, "relpath");
-        xrepo::UnresolvedImport {
-            repo: repository.to_string(),
-            node_id: s(row, "source_node_id").to_string(),
-            stable_id: text(row, "source_stable_id"),
-            // Not stored; the persistence does not read it.
-            ecosystem: relpath
-                .as_deref()
-                .and_then(xrepo::Ecosystem::of_file)
-                .unwrap_or(xrepo::Ecosystem::Python),
-            relpath,
-            module_path: s(row, "module_path").to_string(),
-            symbol: text(row, "symbol"),
-            package: s(row, "package").to_string(),
-            reason: s(row, "reason").to_string(),
-            candidates: serde_json::from_str(s(row, "candidates")).unwrap_or_default(),
-            version_constraint: text(row, "version_constraint"),
-            exporter_version: text(row, "exporter_version"),
-            line: line(row),
-        }
-    })
-    .collect();
-    Ok(xrepo::LinkReport {
-        repo: repository.to_string(),
-        episode: Some(episode.to_string()),
-        edges,
-        unresolved,
-        ..Default::default()
-    })
-}
-
-fn live_pair_episodes(
-    db: &Connection,
-    source: &str,
-    target: &str,
-) -> Result<Vec<(String, String)>> {
-    Ok(rows(
-        db,
-        "SELECT DISTINCT source_episode,target_episode FROM gf_cross_edges \
-         WHERE source_repository_id=? AND target_repository_id=? AND valid_to_episode IS NULL",
-        params![source, target],
-    )?
-    .iter()
-    .map(|r| {
-        (
-            s(r, "source_episode").to_string(),
-            s(r, "target_episode").to_string(),
-        )
-    })
-    .collect())
-}
-
-fn same_cross_edges(
-    db: &Connection,
-    source: &str,
-    target: &str,
-    edges: &[&xrepo::CrossEdge],
-) -> Result<bool> {
-    const FIELDS: &[&str] = &[
-        "source_node_id",
-        "source_stable_id",
-        "target_node_id",
-        "target_stable_id",
-        "relation",
-        "confidence",
-        "derivation",
-        "module_path",
-        "symbol",
-        "line",
-        "version_constraint",
-        "exporter_version",
-        "version_status",
-    ];
-    let mut previous: Vec<String> = rows(db,
-        "SELECT source_node_id,source_stable_id,target_node_id,target_stable_id,relation,confidence,derivation,\
-         module_path,symbol,line,version_constraint,exporter_version,version_status FROM gf_cross_edges \
-         WHERE source_repository_id=? AND target_repository_id=? AND valid_to_episode IS NULL",
-        params![source, target],
-    )?.iter().map(|row| json!(FIELDS.iter().map(|field| &row[*field]).collect::<Vec<_>>()).to_string()).collect();
-    let mut next: Vec<String> = edges
-        .iter()
-        .map(|edge| {
-            json!([
-                edge.source.node_id,
-                edge.source.stable_id,
-                edge.target.node_id,
-                edge.target.stable_id,
-                edge.relation,
-                edge.confidence,
-                edge.derivation,
-                edge.module_path,
-                edge.symbol,
-                edge.line,
-                edge.version_constraint,
-                edge.exporter_version,
-                edge.version_status,
-            ])
-            .to_string()
-        })
-        .collect();
-    previous.sort_unstable();
-    next.sort_unstable();
-    Ok(previous == next)
-}
-
-fn record_packages(db: &Connection, workspace: &str, repo: &Linkable) -> Result<()> {
-    for package in &repo.index.packages {
-        db.execute(
-            "INSERT INTO gf_cross_packages(workspace_id,repository_id,episode,ecosystem,name,version,created_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(repository_id,episode,ecosystem,name) DO UPDATE SET workspace_id=excluded.workspace_id,version=excluded.version,created_at=excluded.created_at",
-            params![
-                workspace,
-                repo.id,
-                repo.episode,
-                package.ecosystem.as_str(),
-                package.name,
-                package.version,
-                now()
-            ],
-        )?;
-    }
-    Ok(())
-}
-
-/// Export indexes by `(repository, episode)`: an episode's graph never
-/// changes, so its index is computed once per process and reused by every
-/// later link run (a small bounded map; the newest entries win).
-fn export_index(
-    graph: &Graph,
-    repository: &str,
-    episode: &str,
-    manifests: &[PackageManifest],
-) -> ExportIndex {
-    static INDEXES: Mutex<Option<HashMap<(String, String), ExportIndex>>> = Mutex::new(None);
-    const CAPACITY: usize = 64;
-    let key = (repository.to_string(), episode.to_string());
-    if let Some(index) = INDEXES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .and_then(|cache| cache.get(&key))
-    {
-        return index.clone();
-    }
-    let index = xrepo::exports(graph, repository, Some(episode), manifests);
-    let mut guard = INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
-    let cache = guard.get_or_insert_with(HashMap::new);
-    if cache.len() >= CAPACITY {
-        cache.clear();
-    }
-    cache.insert(key, index.clone());
-    index
-}
-
-/// Link the readable, projected repositories of the principal's workspace
-/// against each other and persist the result. A `pr_scratch` project (a PR
-/// copy of a checkout, [`PR_SCRATCH`]) takes part only while no other
-/// linkable project, and no newer `pr_scratch` project, exports one of its
-/// import roots; when one does, the copy is skipped, its live cross rows are
-/// closed, and the summary lists it under `pr_scratch_skipped`. A project
-/// synced from a folder inside another project's folder owns the packages
-/// under it. Idempotent for unchanged episode pairs; when either
-/// side moved to a new episode the stale rows are closed with
-/// `valid_to_episode` (the new episode of the side that changed) and the pair
-/// is re-linked.
-///
-/// The pass is incremental. A project's own imports are linked again only
-/// when its episode, the export surface of another taking part (what it
-/// exports, without the episode) or the set of projects taking part changed
-/// since its last link, or when it no longer has as many live rows as that
-/// link left (rows are only ever closed or deleted, never edited in place);
-/// otherwise its live rows stand for the link and go through
-/// the same persistence, so the rows are those of a full pass
-/// ([`link_workspace_full`]). Export indexes are stored per project
-/// (`gf_cross_link_state`), so an unchanged project's graph is not loaded.
-/// The summary lists the projects linked again (`relinked`) and those whose
-/// links were reused (`reused`).
-pub fn link_workspace(db: &Connection, p: &Principal) -> Result<Value> {
-    link_workspace_with(db, p, true)
-}
-
-/// [`link_workspace`] that rebuilds every export index from the graphs and
-/// links every project's imports again, whatever changed.
-pub fn link_workspace_full(db: &Connection, p: &Principal) -> Result<Value> {
-    link_workspace_with(db, p, false)
-}
-
-fn link_workspace_with(db: &Connection, p: &Principal, incremental: bool) -> Result<Value> {
-    let workspace = p.workspace.as_str();
-    let mut hidden = 0usize;
-    let mut unprojected = Vec::new();
-    let mut candidates: Vec<(String, String, String, bool)> = Vec::new();
-    for row in rows(
-        db,
-        "SELECT id,name FROM repo_projects WHERE workspace_id=? ORDER BY created_at,id",
-        [workspace],
-    )? {
-        let id = s(&row, "id").to_string();
-        if !repo_readable(db, p, &id)? {
-            hidden += 1;
-            continue;
-        }
-        let Some((episode, current)) = linkable_episode(db, &id)? else {
-            unprojected.push(id);
-            continue;
-        };
-        candidates.push((id, s(&row, "name").to_string(), episode, current));
-    }
-    // Cross-repository linkage needs two sides: with fewer than two linkable
-    // repositories there is no pair to link and nothing is recorded.
-    if candidates.len() < 2 {
-        return Ok(json!({
-            "repositories": candidates.iter().map(|(id, name, episode, current)| json!({
-                "id": id, "name": name, "episode": episode, "current": current,
-                "packages": [], "exported_modules": 0,
-            })).collect::<Vec<_>>(),
-            "pairs": [],
-            "edges": 0,
-            "unresolved": 0,
-            "hidden_repositories": hidden,
-            "persisted": hidden == 0,
-            "unprojected_repositories": unprojected,
-            "skipped": "fewer_than_two_repositories",
-        }));
-    }
-    let mut repos: Vec<Linkable> = Vec::new();
-    for (id, name, episode, current) in candidates {
-        let heads = episode_heads(db, &id, &episode)?.unwrap_or_default();
-        let manifests = manifests(db, &id, &heads)?;
-        let stored = if incremental {
-            stored_export_index(db, &id, &episode)?
-        } else {
-            None
-        };
-        let (graph, index, built) = match stored {
-            Some(index) => (None, index, None),
-            None => {
-                let graph = resident(db, &id, &episode)?;
-                let index = export_index(&graph, &id, &episode, &manifests);
-                let built = json!(index).to_string();
-                (Some(graph), index, Some(built))
-            }
-        };
-        repos.push(Linkable {
-            id,
-            name,
-            episode,
-            current,
-            graph,
-            heads,
-            manifests,
-            index,
-            built,
-        });
-    }
-    // Nested projects: a project synced from a folder inside
-    // another linkable project's folder owns the packages and modules under
-    // it, so the outer project stops exporting them and the two never export
-    // the same import root (which made every import of it ambiguous).
-    let nested = nested_prefixes(db, &repos)?;
-    for repo in &mut repos {
-        if let Some(prefixes) = nested.get(&repo.id) {
-            let mut index = repo.index.clone();
-            index
-                .packages
-                .retain(|package| !prefixes.iter().any(|prefix| below(&package.root, prefix)));
-            index
-                .modules
-                .retain(|_, module| !prefixes.iter().any(|prefix| below(&module.relpath, prefix)));
-            repo.index = index;
-        }
-    }
-    // PR scratch copies: a `pr_scratch` project takes part only
-    // while no other linkable project exports one of its import roots. A
-    // second exporter of the same package would make every import of it from
-    // a third project unresolved as `ambiguous_exporters`. A skipped scratch
-    // project's live cross rows are closed at its episode (never deleted).
-    let scratch = pr_scratch_projects(db, workspace)?;
-    let roots = |repo: &Linkable| -> Vec<(xrepo::Ecosystem, String)> {
-        repo.index
-            .packages
-            .iter()
-            .flat_map(|package| {
-                package
-                    .import_roots
-                    .iter()
-                    .map(|root| (package.ecosystem, root.clone()))
-            })
-            .collect()
-    };
-    let mut claimed: BTreeSet<(xrepo::Ecosystem, String)> = repos
-        .iter()
-        .filter(|repo| !scratch.contains(&repo.id))
-        .flat_map(roots)
-        .collect();
-    // Among PR scratch copies of one package, the newest one exports it
-    //: `graphicle pr` keeps a scratch project per folder
-    // project now, beside any `git:` copy an earlier run registered.
-    // `repos` is in creation order. As with the PR scratch rule, the skip is per
-    // project: an older copy that shares any import root with a newer one
-    // is skipped whole, its other roots included.
-    let mut skipped: BTreeSet<String> = BTreeSet::new();
-    for repo in repos.iter().rev().filter(|repo| scratch.contains(&repo.id)) {
-        let own = roots(repo);
-        if own.iter().any(|root| claimed.contains(root)) {
-            skipped.insert(repo.id.clone());
-        } else {
-            claimed.extend(own);
-        }
-    }
-    let (shadowed, repos): (Vec<Linkable>, Vec<Linkable>) = repos
-        .into_iter()
-        .partition(|repo| skipped.contains(&repo.id));
-    if hidden == 0 {
-        for copy in &shadowed {
-            db.execute(
-                "UPDATE gf_cross_edges SET valid_to_episode=?1,valid_to_repository_id=?2 \
-                 WHERE (source_repository_id=?2 OR target_repository_id=?2) AND valid_to_episode IS NULL",
-                params![copy.episode, copy.id],
-            )?;
-            db.execute(
-                "UPDATE gf_cross_unresolved SET valid_to_episode=?1,valid_to_repository_id=?2 \
-                 WHERE source_repository_id=?2 AND valid_to_episode IS NULL",
-                params![copy.episode, copy.id],
-            )?;
-            // Its rows no longer describe its last link.
-            db.execute(
-                "UPDATE gf_cross_link_state SET inputs=NULL WHERE repository_id=?",
-                [&copy.id],
-            )?;
-        }
-    }
-    let skipped_scratch: Vec<&str> = shadowed.iter().map(|copy| copy.id.as_str()).collect();
-    if repos.len() < 2 {
-        let mut summary = json!({
-            "repositories": repos.iter().map(|r| json!({
-                "id": r.id, "name": r.name, "episode": r.episode, "current": r.current,
-                "packages": [], "exported_modules": 0,
-            })).collect::<Vec<_>>(),
-            "pairs": [],
-            "edges": 0,
-            "unresolved": 0,
-            "hidden_repositories": hidden,
-            "persisted": hidden == 0,
-            "unprojected_repositories": unprojected,
-            "skipped": "fewer_than_two_repositories",
-        });
-        summary["pr_scratch_skipped"] = json!(skipped_scratch);
-        return Ok(summary);
-    }
-    for repo in &repos {
-        if hidden == 0 {
-            record_packages(db, workspace, repo)?;
-        }
-    }
-    // Link state is stored only from a complete view of a workspace with
-    // something to link: a workspace whose projects export nothing (one of
-    // conversations only, for example) gains no rows.
-    let keep_state = hidden == 0
-        && repos
-            .iter()
-            .any(|repo| !repo.index.packages.is_empty() || !repo.index.modules.is_empty());
-    if keep_state {
-        for repo in &repos {
-            if let Some(built) = &repo.built {
-                db.execute(
-                    "INSERT INTO gf_cross_link_state(repository_id,workspace_id,episode,format,export_index,created_at) \
-                     VALUES(?,?,?,?,?,?) ON CONFLICT(repository_id) DO UPDATE SET workspace_id=excluded.workspace_id,\
-                     episode=excluded.episode,format=excluded.format,export_index=excluded.export_index,\
-                     created_at=excluded.created_at",
-                    params![repo.id, workspace, repo.episode, LINK_STATE_FORMAT, built, now()],
-                )?;
-            }
-        }
-    }
-    let surfaces: Vec<String> = repos
-        .iter()
-        .map(|repo| export_surface(&repo.index))
-        .collect();
-    let stamp = now();
-    let mut pairs = Vec::new();
-    let mut edges_total = 0usize;
-    let mut unresolved_total = 0usize;
-    let mut relinked = Vec::new();
-    let mut reused = Vec::new();
-    for (i, importer) in repos.iter().enumerate() {
-        // Everything the importer's link reads besides its own episode: the
-        // other projects taking part, in order, with their export surfaces.
-        let inputs = digest(&json!([
-            LINK_STATE_FORMAT,
-            importer.id,
-            importer.episode,
-            repos
-                .iter()
-                .zip(&surfaces)
-                .enumerate()
-                .filter(|(j, _)| *j != i)
-                .map(|(_, (repo, surface))| json!([repo.id, surface]))
-                .collect::<Vec<_>>(),
-        ]));
-        let reuse = incremental && keep_state && unchanged_link(db, &importer.id, &inputs)?;
-        let report = if reuse {
-            reused.push(importer.id.as_str());
-            previous_report(db, &importer.id, &importer.episode)?
-        } else {
-            relinked.push(importer.id.as_str());
-            let others: Vec<ExportIndex> = repos
-                .iter()
-                .enumerate()
-                .filter(|(j, _)| *j != i)
-                .map(|(_, r)| r.index.clone())
-                .collect();
-            let graph = match &importer.graph {
-                Some(graph) => graph.clone(),
-                None => resident(db, &importer.id, &importer.episode)?,
-            };
-            let loader = |relpath: &str| -> Option<String> {
-                let sha = importer.heads.get(relpath)?;
-                blob(db, &importer.id, sha).ok().flatten()
-            };
-            xrepo::link(
-                &graph,
-                &importer.id,
-                Some(&importer.episode),
-                &importer.manifests,
-                &others,
-                &loader,
-            )
-        };
-        if hidden > 0 {
-            // A restricted view cannot establish workspace-wide uniqueness of
-            // an exporter. It must not overwrite shared links or unresolved
-            // evidence produced with the complete workspace view.
-            edges_total += report.edges.len();
-            unresolved_total += report.unresolved.len();
-            continue;
-        }
-        let exporter_episodes = json!(
-            repos
-                .iter()
-                .enumerate()
-                .filter(|(j, _)| *j != i)
-                .map(|(_, other)| (other.index.repo.clone(), other.index.episode.clone()))
-                .collect::<BTreeMap<_, _>>()
-        )
-        .to_string();
-        let mut rewritten_any = false;
-        for (j, exporter) in repos.iter().enumerate() {
-            if j == i {
-                continue;
-            }
-            let live = live_pair_episodes(db, &importer.id, &exporter.id)?;
-            let current_pair = (importer.episode.clone(), exporter.episode.clone());
-            let edges: Vec<&xrepo::CrossEdge> = report
-                .edges
-                .iter()
-                .filter(|e| e.target.repo == exporter.id)
-                .collect();
-            let unchanged = live.len() == 1
-                && live[0] == current_pair
-                && same_cross_edges(db, &importer.id, &exporter.id, &edges)?;
-            let nothing_recorded = live.is_empty();
-            if unchanged || (nothing_recorded && edges.is_empty()) {
-                pairs.push(json!({
-                    "source": importer.id, "target": exporter.id,
-                    "source_episode": importer.episode, "target_episode": exporter.episode,
-                    "edges": edges.len(), "inserted": 0, "closed": 0, "unchanged": true,
-                }));
-                edges_total += edges.len();
-                continue;
-            }
-            let mut closed = 0usize;
-            for (source_episode, _) in &live {
-                let (to_repo, to_episode) = if source_episode != &importer.episode {
-                    (&importer.id, &importer.episode)
-                } else {
-                    (&exporter.id, &exporter.episode)
-                };
-                closed += db.execute(
-                    "UPDATE gf_cross_edges SET valid_to_episode=?,valid_to_repository_id=? \
-                     WHERE source_repository_id=? AND target_repository_id=? AND source_episode=? AND valid_to_episode IS NULL",
-                    params![to_episode, to_repo, importer.id, exporter.id, source_episode],
-                )?;
-            }
-            // In multi-row statements: a large importer has tens of
-            // thousands of edges.
-            let mut insert = db.batch(
-                "INSERT INTO gf_cross_edges(workspace_id,source_repository_id,source_episode,source_node_id,source_stable_id,\
-                 target_repository_id,target_episode,target_node_id,target_stable_id,relation,confidence,derivation,\
-                 module_path,symbol,line,version_constraint,exporter_version,version_status,created_at) VALUES",
-                19,
-                "",
-            );
-            for edge in &edges {
-                insert.push(params![
-                    workspace,
-                    importer.id,
-                    importer.episode,
-                    edge.source.node_id,
-                    edge.source.stable_id,
-                    exporter.id,
-                    exporter.episode,
-                    edge.target.node_id,
-                    edge.target.stable_id,
-                    edge.relation,
-                    edge.confidence,
-                    edge.derivation,
-                    edge.module_path,
-                    edge.symbol,
-                    edge.line.map(|l| l as i64),
-                    edge.version_constraint,
-                    edge.exporter_version,
-                    edge.version_status,
-                    stamp
-                ])?;
-            }
-            insert.flush()?;
-            rewritten_any = true;
-            edges_total += edges.len();
-            pairs.push(json!({
-                "source": importer.id, "target": exporter.id,
-                "source_episode": importer.episode, "target_episode": exporter.episode,
-                "edges": edges.len(), "inserted": edges.len(), "closed": closed, "unchanged": false,
-            }));
-        }
-        // Unresolved imports are per importing repository; rewrite them when
-        // the importer moved or any partner pair was re-linked.
-        let live_unresolved = rows(
-            db,
-            "SELECT DISTINCT source_episode,exporter_episodes FROM gf_cross_unresolved WHERE source_repository_id=? AND valid_to_episode IS NULL",
-            [&importer.id],
-        )?;
-        let stale = live_unresolved.iter().any(|r| {
-            s(r, "source_episode") != importer.episode
-                || s(r, "exporter_episodes") != exporter_episodes
-        });
-        let first_time = live_unresolved.is_empty();
-        if rewritten_any || stale || (first_time && !report.unresolved.is_empty()) {
-            db.execute(
-                "UPDATE gf_cross_unresolved SET valid_to_episode=?,valid_to_repository_id=? \
-                 WHERE source_repository_id=? AND valid_to_episode IS NULL",
-                params![importer.episode, importer.id, importer.id],
-            )?;
-            let mut insert = db.batch(
-                "INSERT INTO gf_cross_unresolved(workspace_id,source_repository_id,source_episode,source_node_id,source_stable_id,\
-                 relpath,line,module_path,symbol,package,reason,candidates,exporter_episodes,version_constraint,exporter_version,created_at) VALUES",
-                16,
-                "",
-            );
-            for u in &report.unresolved {
-                insert.push(params![
-                    workspace,
-                    importer.id,
-                    importer.episode,
-                    u.node_id,
-                    u.stable_id,
-                    u.relpath,
-                    u.line.map(|l| l as i64),
-                    u.module_path,
-                    u.symbol,
-                    u.package,
-                    u.reason,
-                    json!(u.candidates).to_string(),
-                    exporter_episodes,
-                    u.version_constraint,
-                    u.exporter_version,
-                    stamp
-                ])?;
-            }
-            insert.flush()?;
-        }
-        // What this link read and wrote, for the next pass to compare. It
-        // updates a stored row only, so a workspace without one gains none.
-        db.execute(
-            "UPDATE gf_cross_link_state SET inputs=?1,\
-             edges=(SELECT count(*) FROM gf_cross_edges WHERE source_repository_id=?2 AND valid_to_episode IS NULL),\
-             unresolved=(SELECT count(*) FROM gf_cross_unresolved WHERE source_repository_id=?2 AND valid_to_episode IS NULL) \
-             WHERE repository_id=?2",
-            params![inputs, importer.id],
-        )?;
-        unresolved_total += report.unresolved.len();
-    }
-    let mut summary = json!({
-        "repositories": repos.iter().map(|r| json!({
-            "id": r.id, "name": r.name, "episode": r.episode, "current": r.current,
-            "packages": r.index.packages.iter().map(|p| json!({
-                "ecosystem": p.ecosystem.as_str(), "name": p.name, "version": p.version,
-            })).collect::<Vec<_>>(),
-            "exported_modules": r.index.modules.len(),
-        })).collect::<Vec<_>>(),
-        "pairs": pairs,
-        "edges": edges_total,
-        "unresolved": unresolved_total,
-        "hidden_repositories": hidden,
-        "persisted": hidden == 0,
-        "unprojected_repositories": unprojected,
-        "incremental": incremental,
-        "relinked": relinked,
-        "reused": reused,
-    });
-    if !skipped_scratch.is_empty() {
-        summary["pr_scratch_skipped"] = json!(skipped_scratch);
-    }
-    Ok(summary)
-}
-
-/// Whether `repository`'s last link read `inputs` and its live rows are
-/// still the ones that link wrote (as many edges and unresolved imports).
-fn unchanged_link(db: &Connection, repository: &str, inputs: &str) -> Result<bool> {
-    Ok(one(
-        db,
-        "SELECT 1 AS same FROM gf_cross_link_state WHERE repository_id=?1 AND inputs=?2 \
-         AND edges=(SELECT count(*) FROM gf_cross_edges WHERE source_repository_id=?1 AND valid_to_episode IS NULL) \
-         AND unresolved=(SELECT count(*) FROM gf_cross_unresolved WHERE source_repository_id=?1 AND valid_to_episode IS NULL)",
-        params![repository, inputs],
-    )?
-    .is_some())
-}
-
-/// Whether the repository-relative `path` is `prefix` or lies under it.
-fn below(path: &str, prefix: &str) -> bool {
-    path == prefix
-        || path
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
-/// For each linkable project, the current folders of the other linkable
-/// projects that lie inside its own current folder, relative to it
-/// (`sub/dir`): the nested-project rule. A project's current
-/// folder is the one it was last synced from
-/// ([`crate::folders::current_folder`]); its older aliases (a moved
-/// folder's old path, or a folder whose content a later `--project` sync of
-/// another folder replaced) do not describe its files and take no part,
-/// nor do projects without recorded folders (synced by an earlier build,
-/// or over HTTP).
-fn nested_prefixes(db: &Connection, repos: &[Linkable]) -> Result<HashMap<String, Vec<String>>> {
-    let mut folders: Vec<(&str, PathBuf)> = Vec::with_capacity(repos.len());
-    for repo in repos {
-        if let Some(folder) = crate::folders::current_folder(db, &repo.id)? {
-            folders.push((repo.id.as_str(), folder));
-        }
-    }
-    let mut nested: HashMap<String, Vec<String>> = HashMap::new();
-    for (outer, outer_folder) in &folders {
-        for (inner, inner_folder) in &folders {
-            if outer == inner {
-                continue;
-            }
-            if let Ok(relative) = inner_folder.strip_prefix(outer_folder)
-                && !relative.as_os_str().is_empty()
-            {
-                nested
-                    .entry(outer.to_string())
-                    .or_default()
-                    .push(relative.to_string_lossy().replace('\\', "/"));
-            }
-        }
-    }
-    Ok(nested)
 }
 
 /// Project role that marks a PR scratch project: the projects
@@ -2477,9 +1744,6 @@ pub fn pr_scratch_projects(db: &Connection, workspace: &str) -> Result<BTreeSet<
     .collect())
 }
 
-/// Mark the projects earlier `graphicle pr` runs registered as `pr_scratch`:
-/// their key is `git:` and the sha256 of the checkout path. Idempotent; no
-/// other data changes.
 /// Close the live rows `ids` of `table` in `episode` (set their
 /// `valid_to_episode` and `expired_at`), a thousand per statement.
 fn close_rows(db: &Connection, table: &str, episode: &str, stamp: &str, ids: &[i64]) -> Result<()> {
@@ -2533,6 +1797,9 @@ fn legacy_pattern(db: &Connection) -> (&'static str, String) {
     }
 }
 
+/// Mark the projects earlier `graphicle pr` runs registered as `pr_scratch`:
+/// their key is `git:` and the sha256 of the checkout path. Idempotent; no
+/// other data changes.
 pub fn mark_legacy_pr_projects(db: &Connection) -> Result<usize> {
     let (operator, pattern) = legacy_pattern(db);
     Ok(db.execute(
@@ -2684,28 +1951,27 @@ pub fn cross_unresolved_toward(
     Ok(out)
 }
 
+/// A pass of [`crate::import_links`].
+type LinkPass = fn(&Store, &str, &str, &dyn Fn(&Connection) -> Result<()>) -> Result<Value>;
+
 impl Store {
     /// Link imports across all repositories of the workspace (`graph.link`),
     /// then run the `link` job's document step now
     /// ([`crate::doc_links::relink`]): its summary, or its error, is the
     /// result's `documents`.
     pub fn graph_link(&self, workspace: &str, token: &str) -> Result<Value> {
-        self.graph_link_with(workspace, token, link_workspace)
+        self.graph_link_with(workspace, token, crate::import_links::link)
     }
-    /// [`Store::graph_link`] with a full pass ([`link_workspace_full`]):
-    /// every project's imports are linked again, whatever changed.
+    /// [`Store::graph_link`] with a full pass
+    /// ([`crate::import_links::link_full`]): every project's imports are
+    /// linked again, whatever changed.
     pub fn graph_link_full(&self, workspace: &str, token: &str) -> Result<Value> {
-        self.graph_link_with(workspace, token, link_workspace_full)
+        self.graph_link_with(workspace, token, crate::import_links::link_full)
     }
-    fn graph_link_with(
-        &self,
-        workspace: &str,
-        token: &str,
-        pass: fn(&Connection, &Principal) -> Result<Value>,
-    ) -> Result<Value> {
-        let (mut result, principal) = self.authorized(workspace, token, "read", |db, p| {
-            Ok((pass(db, p)?, p.hash.clone()))
-        })?;
+    fn graph_link_with(&self, workspace: &str, token: &str, pass: LinkPass) -> Result<Value> {
+        let principal =
+            self.authorized_read(workspace, token, "read", |_, p| Ok(p.hash.clone()))?;
+        let mut result = pass(self, workspace, &principal, &|_| Ok(()))?;
         result["documents"] =
             match crate::doc_links::relink(self, workspace, &principal, |_| Ok(())) {
                 Ok(summary) => summary,

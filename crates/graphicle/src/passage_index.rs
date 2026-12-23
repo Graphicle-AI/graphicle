@@ -23,6 +23,13 @@
 //! reads these tables, and the files it syncs are checked against the index
 //! by path and SHA-256 when a question is asked ([`Index::open`]).
 //!
+//! **A new format.** Format 2 cuts words of scripts without spaces, joins
+//! combining marks to their letters and ends passages at the blank lines of
+//! Windows text. Most files count the same as in format 1, so an index of
+//! that format is not built again: the next update reads each file once and
+//! counts only those that can differ ([`upgrade`]). Until then a question
+//! takes the full path, which needs no index.
+//!
 //! **Exactness.** The statistics a question reads (the number of passages,
 //! each term's passages and the average length) are those of the whole
 //! catalogue, as when every passage is chunked and scored, so a question
@@ -30,13 +37,15 @@
 //! reads every passage instead of the ones its words selected.
 use crate::db::{Connection, OptionalExtension, params};
 use crate::{Error, Result, now};
-use graphicle_memory::{cache, ingest, retrieval, stem::Stemmer};
+use graphicle_memory::{cache, ingest, retrieval, stem::Stemmer, text};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The layout and counting rules a segment was built with; a segment of
 /// another format is rebuilt by the next sync and never read.
-pub const FORMAT: i64 = 1;
+pub const FORMAT: i64 = 2;
+/// The format [`upgrade`] keeps the unaffected files of.
+const FORMAT_BEFORE: i64 = 1;
 /// Characters and tokens of one passage, as `query::passages` lays them out.
 pub const CHARACTERS: usize = 2600;
 pub const TOKENS: usize = 640;
@@ -406,6 +415,7 @@ pub fn clear(db: &Connection, repository: &str) -> Result<()> {
 pub fn update(store: &crate::store::Store, repository: &str, full: bool) -> Result<Updated> {
     let started = std::time::Instant::now();
     let mut updated = Updated::default();
+    upgrade(store, repository)?;
     // What the index holds against the current files.
     let (heads, indexed, existing) = store.read(|db| {
         let heads = crate::store::heads(db, repository)?;
@@ -432,11 +442,15 @@ pub fn update(store: &crate::store::Store, repository: &str, full: bool) -> Resu
         return Ok(updated);
     }
     let rebuild = stale_format;
-    let needed: Vec<(String, String)> = heads
+    let mut needed: Vec<(String, String)> = heads
         .iter()
         .filter(|(path, sha)| rebuild || indexed.get(*path).is_none_or(|(had, _)| had != *sha))
         .map(|(path, sha)| (path.clone(), sha.clone()))
         .collect();
+    if !full {
+        // An answer waits for no more than this; the next update goes on.
+        needed.truncate(crate::indexed_query::MAX_MISSING);
+    }
     let dropped: Vec<String> = indexed
         .iter()
         .filter(|(path, (sha, _))| rebuild || heads.get(*path) != Some(sha))
@@ -517,6 +531,77 @@ pub fn update(store: &crate::store::Store, repository: &str, full: bool) -> Resu
     }
     updated.seconds = started.elapsed().as_secs_f64();
     Ok(updated)
+}
+
+/// Whether the project's index is one an [`update`] brings to this program's
+/// format without building it again.
+pub fn upgradable(db: &Connection, repository: &str) -> Result<bool> {
+    let segments = segments(db, repository)?;
+    Ok(!segments.is_empty()
+        && segments
+            .iter()
+            .all(|(_, format, ..)| *format == FORMAT_BEFORE))
+}
+
+/// Whether a file of [`FORMAT_BEFORE`] counts the same in [`FORMAT`]: its
+/// path and text hold no letter the new word rules read differently, and it
+/// has no blank line with a Windows line end, where a passage may now end.
+fn counts_as_before(path: &str, content: &str) -> bool {
+    !text::has_script_rules(path) && !text::has_script_rules(content) && !content.contains("\n\r\n")
+}
+
+/// Bring an index of [`FORMAT_BEFORE`] to [`FORMAT`]: read each indexed file
+/// once, keep the entries of those that count the same and drop the others,
+/// which the caller then lays out again like changed files. One transaction
+/// drops and marks, so a stop before it leaves the index as it was and the
+/// next update starts over. Nothing to do for any other index.
+fn upgrade(store: &crate::store::Store, repository: &str) -> Result<()> {
+    if !store.read(|db| upgradable(db, repository))? {
+        return Ok(());
+    }
+    let files: Vec<(String, String)> = store.read(|db| {
+        Ok(rows_files(db, repository)?
+            .into_iter()
+            .map(|(path, sha, ..)| (path, sha))
+            .collect())
+    })?;
+    let mut kept: BTreeSet<(String, String)> = BTreeSet::new();
+    // In groups, so a large project's text is never all held.
+    for group in files.chunks(2_000) {
+        store.read(|db| {
+            let mut load = db.prepare_cached(
+                "SELECT content FROM repo_objects WHERE repository_id=? AND sha256=?",
+            )?;
+            for (path, sha) in group {
+                let content: Option<String> = load
+                    .query_row(params![repository, sha], |r| r.get(0))
+                    .optional()?;
+                if content.is_some_and(|content| counts_as_before(path, &content)) {
+                    kept.insert((path.clone(), sha.clone()));
+                }
+            }
+            Ok(())
+        })?;
+    }
+    store.transaction(|db| {
+        // Another process may have been here first.
+        if !upgradable(db, repository)? {
+            return Ok(());
+        }
+        let mut drop_file =
+            db.prepare_cached("DELETE FROM am_passage_files WHERE repository_id=? AND path=?")?;
+        for (path, sha, ..) in rows_files(db, repository)? {
+            let file = (path, sha);
+            if !kept.contains(&file) {
+                drop_file.execute(params![repository, file.0])?;
+            }
+        }
+        db.execute(
+            "UPDATE am_passage_segments SET format=? WHERE repository_id=?",
+            params![FORMAT, repository],
+        )?;
+        Ok(())
+    })
 }
 
 /// Lay out and count `files` (path, sha256), reading their text from the

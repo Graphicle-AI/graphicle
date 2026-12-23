@@ -536,6 +536,24 @@
           ],
           "adaptation": "Nothing to port now: #5237's temporal spreading was ported into the opt-in temporal arm, which was archived before the open-source release. document() (src/document.rs line 216) is serde-typed and texts() (line 273) never stores a repr, and the core has no observation-expansion query or delta reply to replay.",
           "full_application_port": false
+        },
+        {
+          "commit": "3f0792309cf32b0114750930c9ce398d8705fac0",
+          "committed_at": "2026-12-15T18:02:42+01:00",
+          "review": "Reviewed 2026-12-23 against the latest default branch; read only, nothing executed.",
+          "url": "https://github.com/vectorize-io/hindsight/tree/3f0792309cf32b0114750930c9ce398d8705fac0",
+          "selected_files": [
+            {
+              "path": "hindsight-api-slim/hindsight_api/engine/reflect/delta_ops.py",
+              "sha256": "0270f234c1cbb13a51f3a8400b0d9a017c6e98c5548e3e3b1b12de155984bf12",
+              "inspection": "apply_operations: an add_section steps past the sections the batch already put after its anchor, so sections sent with one anchor keep their order (#7303)."
+            }
+          ],
+          "rust_files": [
+            "src/document.rs"
+          ],
+          "adaptation": "document.delta steps past only the sections put after that anchor, and after those (section_place), not past every section the batch added; an id that is removed and given again starts over.",
+          "full_application_port": false
         }
       ]
     }

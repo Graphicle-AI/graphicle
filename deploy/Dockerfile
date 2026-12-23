@@ -8,13 +8,13 @@ FROM rust:1.95.0-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends clang cmake python3 && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 # The engine library and its vendored crates (path dependencies of both crates).
-COPY crates/graphicle-graph/Cargo.toml crates/graphicle-graph/build.rs crates/graphicle-graph/
+COPY crates/graphicle-graph/Cargo.toml crates/graphicle-graph/Cargo.lock crates/graphicle-graph/build.rs crates/graphicle-graph/
 COPY crates/graphicle-graph/src crates/graphicle-graph/src
 COPY crates/graphicle-graph/vendor crates/graphicle-graph/vendor
-COPY crates/graphicle-memory/Cargo.toml crates/graphicle-memory/Cargo.lock crates/graphicle-memory/
+COPY crates/graphicle-memory/Cargo.toml crates/graphicle-memory/Cargo.lock crates/graphicle-memory/build.rs crates/graphicle-memory/
 COPY crates/graphicle-memory/src crates/graphicle-memory/src
 COPY crates/graphicle-memory/.cargo crates/graphicle-memory/.cargo
-COPY crates/graphicle/Cargo.toml crates/graphicle/Cargo.lock crates/graphicle/
+COPY crates/graphicle/Cargo.toml crates/graphicle/Cargo.lock crates/graphicle/build.rs crates/graphicle/
 COPY crates/graphicle/.cargo crates/graphicle/.cargo
 COPY crates/graphicle/.vendor crates/graphicle/.vendor
 COPY deploy/.offline /build/grammar-cache

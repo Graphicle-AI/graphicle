@@ -156,12 +156,19 @@ fn entry_tools(entry: &Value) -> ToolSet {
 /// Whether `client` takes session-capture hooks: Muse Code's come in
 /// Graphicle's plugin ([`crate::muse_code`]).
 pub fn has_hooks(client: &str) -> bool {
-    matches!(client, "claude-code" | "codex" | "muse")
+    matches!(client, "claude-code" | "codex" | "cursor" | "muse")
+}
+
+/// Whether `client` reads its hooks from one file of the user's, for every
+/// project, rather than from the project's folder.
+pub(crate) fn user_hooks(client: &str) -> bool {
+    matches!(client, "codex" | "cursor")
 }
 
 /// Whether setup gives `client` its capture hooks. Muse Code's plugin is
 /// opt-in (`connect muse --hooks`) until it has passed a live check with
-/// Muse Code: setup keeps Muse Code's settings entry as before.
+/// Muse Code: setup keeps Muse Code's settings entry as before. So is
+/// Cursor's hook (`connect cursor --hooks`).
 pub fn setup_hooks(client: &str) -> bool {
     matches!(client, "claude-code" | "codex")
 }
@@ -423,7 +430,7 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
     }
     if options.hooks && !has_hooks(client) {
         return Err(Error::bad(
-            "Session-capture hooks are available for claude-code, codex and muse",
+            "Session-capture hooks are available for claude-code, codex, cursor and muse",
         ));
     }
     let session = local::session(store, false)?;
@@ -629,7 +636,7 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
                 &directory,
                 replace_hooks,
                 options.cwd,
-                &hook_specs(client, true, false),
+                &hook_specs(client, true, false, &directory),
             )?)
         } else {
             None
@@ -960,7 +967,7 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
             &directory,
             replace_hooks,
             options.cwd,
-            &hook_specs(client, options.hooks, guards),
+            &hook_specs(client, options.hooks, guards, &directory),
         )?;
         if drop_guards {
             plan.drop_guards(&directory);
@@ -1293,13 +1300,15 @@ fn hook_prefix(client: &str, program: &Path, directory: &Path) -> String {
 
 /// Windows: Claude Code runs a hook command through Git Bash when Git for
 /// Windows is installed and through PowerShell otherwise (its hooks
-/// reference, "shell form"). The program is written as [`claude_program`]
-/// spells it and the data folder single-quoted, which both shells take
-/// literally. Codex's hooks keep [`quote`]'s form.
+/// reference, "shell form"), and Cursor's desktop app through PowerShell
+/// (its hooks reference). The program is written as [`claude_program`]
+/// spells it, for Cursor as [`cursor_program`] does, and the data folder
+/// single-quoted, which both shells take literally. Codex's hooks keep
+/// [`quote`]'s form.
 #[cfg(windows)]
 fn hook_prefix(client: &str, program: &Path, directory: &Path) -> String {
     let (spelled, directory) = (program.to_string_lossy(), directory.to_string_lossy());
-    if client == "claude-code" {
+    if matches!(client, "claude-code" | "cursor") {
         let on_path = || {
             std::env::current_exe()
                 .ok()
@@ -1308,9 +1317,13 @@ fn hook_prefix(client: &str, program: &Path, directory: &Path) -> String {
                     command_name(program, &executable).as_os_str() == "graphicle"
                 })
         };
+        let program = if client == "cursor" {
+            cursor_program(&spelled, on_path)
+        } else {
+            claude_program(&spelled, on_path)
+        };
         format!(
-            "{} --data-dir {} hook {client} ",
-            claude_program(&spelled, on_path),
+            "{program} --data-dir {} hook {client} ",
             single_quoted(&directory)
         )
     } else {
@@ -1333,6 +1346,19 @@ fn claude_program(program: &str, on_path: impl FnOnce() -> bool) -> String {
     let spelled = bare_or_quoted(program);
     if spelled.starts_with('"') && on_path() {
         "graphicle".to_string()
+    } else {
+        spelled
+    }
+}
+
+/// The program of a Cursor hook on Windows: as [`claude_program`], but a
+/// quoted path is called with PowerShell's `&`, since Cursor uses no other
+/// shell and PowerShell alone would take the path as a value.
+#[cfg(any(windows, test))]
+fn cursor_program(program: &str, on_path: impl FnOnce() -> bool) -> String {
+    let spelled = claude_program(program, on_path);
+    if spelled.starts_with('"') {
+        format!("& {spelled}")
     } else {
         spelled
     }
@@ -1413,6 +1439,15 @@ const CLAUDE_CODE_CAPTURE: [HookSpec; 4] = [
     capture("SessionEnd", "session-end", 10),
 ];
 
+/// Claude Code's hook before a file is edited, installed with the capture
+/// hooks while `session_memory.decisions_before_edits` is on
+/// ([`crate::session_memory::before_edit`], which stays silent once it is off
+/// again).
+const CLAUDE_CODE_BEFORE_EDIT: HookSpec = HookSpec {
+    matcher: Some(crate::session_memory::EDIT_TOOLS),
+    ..capture("PreToolUse", "before-edit", 10)
+};
+
 /// Codex's capture hooks, user-level: Codex loads them regardless of project
 /// trust. SessionEnd hooks may run for at most 3 seconds.
 const CODEX_CAPTURE: [HookSpec; 3] = [
@@ -1420,6 +1455,16 @@ const CODEX_CAPTURE: [HookSpec; 3] = [
     capture("Stop", "stop", 10),
     capture("SessionEnd", "session-end", 3),
 ];
+
+/// Cursor's capture hook, in the user's `~/.cursor/hooks.json`: after each
+/// answer, `graphicle hook cursor stop` finds the conversation's transcript
+/// and imports it in a process of its own. The file's shape is that of
+/// Cursor's hooks reference (<https://cursor.com/docs/hooks>, which leads to
+/// <https://docs.grok.com/build/agents-window/hooks>, read 23 December 2026):
+/// `version` 1, and under each event in `hooks` the entries themselves,
+/// without Claude Code's groups; `type` is left at its default, `command`,
+/// and `timeout` at the client's own.
+const CURSOR_CAPTURE: [HookSpec; 1] = [capture("stop", "stop", 0)];
 
 /// Claude Code's guard hooks of `setup --guards` and `connect --guards`: before
 /// a search (Bash, Grep) or a source read (Read, Glob), `graphicle hook
@@ -1461,15 +1506,24 @@ const CLAUDE_CODE_PROMPT_CONTEXT: HookSpec = HookSpec {
 };
 
 /// The hooks `connect` installs for `client`: the capture hooks with
-/// `capture`, and with `guards` the guard hooks (Claude Code only).
-fn hook_specs(client: &str, capture: bool, guards: bool) -> Vec<HookSpec> {
+/// `capture` (and Claude Code's hook before an edit, when the settings of the
+/// data folder `directory` turn it on), and with `guards` the guard hooks
+/// (Claude Code only).
+fn hook_specs(client: &str, capture: bool, guards: bool, directory: &Path) -> Vec<HookSpec> {
     let mut specs = Vec::new();
     if capture {
         specs.extend(match client {
             "claude-code" => CLAUDE_CODE_CAPTURE.to_vec(),
             "codex" => CODEX_CAPTURE.to_vec(),
+            "cursor" => CURSOR_CAPTURE.to_vec(),
             _ => Vec::new(),
         });
+    }
+    if capture
+        && client == "claude-code"
+        && crate::session_memory::settings(directory).decisions_before_edits
+    {
+        specs.push(CLAUDE_CODE_BEFORE_EDIT);
     }
     if guards && client == "claude-code" {
         specs.extend(CLAUDE_CODE_GUARDS);
@@ -1490,6 +1544,9 @@ fn hook_file(client: &str, cwd: &Path) -> Result<PathBuf> {
                 .ok_or_else(|| Error::bad("Home directory unavailable"))?;
             Ok(home.join("hooks.json"))
         }
+        "cursor" => crate::platform::home_dir()
+            .map(|home| home.join(".cursor/hooks.json"))
+            .ok_or_else(|| Error::bad("Home directory unavailable")),
         _ => Err(Error::bad(
             "Session-capture hooks are available for claude-code and codex",
         )),
@@ -1537,6 +1594,11 @@ fn plan_hooks(
 ) -> Result<HookPlan> {
     let destination = hook_file(client, cwd)?;
     let (mut document, original) = read_config(&destination, "hook")?;
+    let flat = client == "cursor";
+    // One that is there keeps the version it states.
+    if flat && document.get("version").is_none() {
+        document["version"] = json!(1);
+    }
     if document.get("hooks").is_none() {
         document["hooks"] = json!({});
     }
@@ -1547,6 +1609,9 @@ fn plan_hooks(
     let mut outcomes = Vec::new();
     for spec in specs {
         let mut handler = json!({"type":"command","command":format!("{prefix}{}", spec.argument),"timeout":spec.timeout});
+        if flat {
+            handler = json!({"command":handler["command"]});
+        }
         if client == "codex" && spec.event == "SessionStart" {
             handler["statusMessage"] = json!("Loading Graphicle memory");
         }
@@ -1562,7 +1627,15 @@ fn plan_hooks(
         let ours = format!(" hook {client} {}", spec.argument);
         let mut found = false;
         for group in groups.iter_mut() {
-            for existing in group["hooks"].as_array_mut().into_iter().flatten() {
+            let handlers = if flat {
+                std::slice::from_mut(group)
+            } else {
+                group["hooks"]
+                    .as_array_mut()
+                    .map(Vec::as_mut_slice)
+                    .unwrap_or_default()
+            };
+            for existing in handlers {
                 // This store's hook for the event; another data folder's
                 // hooks stay as they are.
                 if !existing["command"]
@@ -1587,7 +1660,11 @@ fn plan_hooks(
             }
         }
         if !found {
-            let mut group = json!({"hooks":[handler]});
+            let mut group = if flat {
+                handler
+            } else {
+                json!({"hooks":[handler]})
+            };
             if let Some(matcher) = spec.matcher {
                 group["matcher"] = json!(matcher);
             }
@@ -1640,7 +1717,7 @@ pub fn refresh_hooks(store: &Store, client: &str, cwd: &Path) -> Result<Value> {
     let prompt = client == "claude-code"
         && read_config(&hook_file(client, cwd)?, "hook")
             .is_ok_and(|(document, _)| holds_prompt_hooks(&document, client, &directory));
-    let mut specs = hook_specs(client, capture, guards);
+    let mut specs = hook_specs(client, capture, guards, &directory);
     if prompt {
         specs.push(CLAUDE_CODE_PROMPT_CONTEXT);
     }
@@ -1754,9 +1831,9 @@ fn write_hooks(
             path: std::path::absolute(&plan.destination)?,
             kind: "hooks".into(),
             client: Some(plan.client.clone()),
-            // Codex's hooks are the user's, for every project.
-            folder: (plan.client != "codex").then(|| folder.to_path_buf()),
-            project: (plan.client != "codex").then(|| project.to_string()),
+            // Codex's and Cursor's hooks are the user's, for every project.
+            folder: (!user_hooks(&plan.client)).then(|| folder.to_path_buf()),
+            project: (!user_hooks(&plan.client)).then(|| project.to_string()),
             created: !existed,
             ..Default::default()
         },
@@ -1775,15 +1852,20 @@ fn write_hooks(
             .map(|(spec, _)| spec.event)
             .collect()
     };
-    let next = if plan.client == "codex" {
-        "Review and trust the new hooks in Codex before they run"
+    let next = match plan.client.as_str() {
+        "codex" => "Review and trust the new hooks in Codex before they run",
+        "cursor" => "Restart Cursor",
+        _ => "Keep .claude/settings.local.json out of version control; restart Claude Code",
+    };
+    let captured = if plan.client == "cursor" {
+        "completed turns after each answer; private spans dropped, credentials redacted"
     } else {
-        "Keep .claude/settings.local.json out of version control; restart Claude Code"
+        "completed turns after each answer; reviewed memory at session start; private spans dropped, credentials redacted"
     };
     // A capture hook is named by its event, a guard hook by its argument.
     Ok(Ok(json!({
         "capture": {"configuration":plan.destination,"installed":listed(false, true),"unchanged":listed(false, false),
-            "capture":"completed turns after each answer; reviewed memory at session start; private spans dropped, credentials redacted",
+            "capture":captured,
             "next":next},
         "guard": {"configuration":plan.destination,"installed":listed(true, true),"unchanged":listed(true, false),
             "removed":plan.removed,
@@ -1796,7 +1878,13 @@ fn write_hooks(
 }
 
 /// The arguments of the capture hooks `connect --hooks` installs.
-const HOOK_ARGUMENTS: [&str; 4] = ["session-start", "stop", "pre-compact", "session-end"];
+const HOOK_ARGUMENTS: [&str; 5] = [
+    "session-start",
+    "stop",
+    "pre-compact",
+    "session-end",
+    "before-edit",
+];
 
 /// The arguments of the guard hooks `--guards` (setup, `connect`) installs
 /// for Claude Code.
@@ -1833,6 +1921,16 @@ pub fn is_prompt_hook(handler: &Value, client: &str) -> bool {
     is_hook(handler, client, &PROMPT_ARGUMENTS)
 }
 
+/// The hook handlers of one item under an event: those of a group, or, in
+/// Cursor's file, the item itself.
+pub(crate) fn handlers(item: &Value) -> impl Iterator<Item = &Value> {
+    item["hooks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(item["command"].is_string().then_some(item))
+}
+
 /// Whether a hooks document holds one of the hooks `arguments` name for
 /// `client` that opens the data folder `data`.
 fn holds_hooks(document: &Value, client: &str, data: &Path, arguments: &[&str]) -> bool {
@@ -1842,8 +1940,7 @@ fn holds_hooks(document: &Value, client: &str, data: &Path, arguments: &[&str]) 
         .flat_map(|table| table.values())
         .filter_map(Value::as_array)
         .flatten()
-        .filter_map(|group| group["hooks"].as_array())
-        .flatten()
+        .flat_map(handlers)
         .any(|handler| {
             is_hook(handler, client, arguments)
                 && handler["command"]
@@ -1896,17 +1993,23 @@ fn remove_matching(document: &mut Value, data: &Path, ours: &dyn Fn(&Value) -> b
             continue;
         };
         let mut emptied = false;
+        let named = |handler: &Value| {
+            ours(handler)
+                && handler["command"]
+                    .as_str()
+                    .is_some_and(|command| hook_uses_store(command, data))
+        };
         groups.retain_mut(|group| {
+            if named(group) {
+                removed = true;
+                emptied = true;
+                return false;
+            }
             let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
                 return true;
             };
             let before = handlers.len();
-            handlers.retain(|handler| {
-                !(ours(handler)
-                    && handler["command"]
-                        .as_str()
-                        .is_some_and(|command| hook_uses_store(command, data)))
-            });
+            handlers.retain(|handler| !named(handler));
             if handlers.len() == before {
                 return true;
             }
@@ -2404,6 +2507,33 @@ mod tests {
             claude_program(r"D:\Profiles\Jo Smith\bin\graphicle.exe", || false),
             "\"D:/Profiles/Jo Smith/bin/graphicle.exe\""
         );
+    }
+
+    /// Cursor runs hooks through PowerShell only: a quoted program needs the
+    /// call operator, and the command still reads back as ours.
+    #[test]
+    fn a_quoted_cursor_program_is_called_in_powershell() {
+        let program = r"D:\Profiles\Jo Smith\bin\graphicle.exe";
+        assert_eq!(
+            cursor_program(r"C:\bin\graphicle.exe", || false),
+            "C:/bin/graphicle.exe"
+        );
+        assert_eq!(cursor_program(program, || true), "graphicle");
+        let called = cursor_program(program, || false);
+        assert_eq!(called, "& \"D:/Profiles/Jo Smith/bin/graphicle.exe\"");
+        let command = format!("{called} --data-dir 'C:/a b' hook cursor stop");
+        assert_eq!(
+            crate::terminal::words(&command),
+            [
+                "D:/Profiles/Jo Smith/bin/graphicle.exe",
+                "--data-dir",
+                "C:/a b",
+                "hook",
+                "cursor",
+                "stop"
+            ]
+        );
+        assert!(is_capture_hook(&json!({"command":command}), "cursor"));
     }
 
     #[cfg(windows)]

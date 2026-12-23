@@ -185,7 +185,8 @@ fn relpath(attributes: &impl graphicle::record::Properties) -> Option<String> {
 
 /// The code symbols of `graph` (restricted to the files in `owners`), with
 /// each file's sha256 from `heads`. The slice ends where `identity` ends it:
-/// at the next start line of any node of the file other than the file node.
+/// at the next start line of any node of the file other than the file node
+/// and Python docstrings.
 fn rows_of(
     graph: &Graph,
     heads: &BTreeMap<String, String>,
@@ -193,8 +194,10 @@ fn rows_of(
 ) -> Vec<Live> {
     let identities = graphicle_memory::graph::identity::logical_identities(graph);
     let mut starts: HashMap<String, Vec<usize>> = HashMap::new();
-    for node in graph.nodes() {
-        if attr(&node.attributes, "kind").as_deref() == Some("file") {
+    for (index, node) in graph.nodes().iter().enumerate() {
+        if attr(&node.attributes, "kind").as_deref() == Some("file")
+            || graphicle_memory::graph::identity::docstring(graph, index)
+        {
             continue;
         }
         if let (Some(path), Some(line)) = (
@@ -967,6 +970,15 @@ pub fn carry(data: &mut Value, old: &Value, paths: &BTreeSet<String>) {
         }
     }
     tidy(data);
+}
+
+/// Drop the links and rules of the files `paths`, which the memory no longer
+/// depends on.
+pub fn release(data: &mut Value, paths: &BTreeSet<String>) {
+    if let Some(list) = data.get_mut("symbols").and_then(Value::as_array_mut) {
+        list.retain(|entry| !paths.contains(entry_path(entry)));
+        tidy(data);
+    }
 }
 
 /// After `memory::save` wrote a revision: queue its pending quote

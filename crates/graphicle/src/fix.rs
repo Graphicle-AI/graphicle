@@ -458,6 +458,17 @@ pub fn apply(root: &Path, reply: &Value) -> std::result::Result<Applied, Vec<Str
                 continue;
             }
         };
+        // A credential in a file reaches the model as a marker, which must not
+        // come back in its place.
+        if replace.contains(crate::outgoing::REDACTED)
+            && !current.contains(crate::outgoing::REDACTED)
+        {
+            problems.push(format!(
+                "{path}: the replacement holds {}, which stands for a credential in the file; edit the lines around it only",
+                crate::outgoing::REDACTED
+            ));
+            continue;
+        }
         let text = current.replacen(&search, &replace, 1);
         if text.len() > MAX_FILE_BYTES {
             problems.push(format!("{path}: the edited file is too large"));
@@ -506,6 +517,13 @@ pub fn apply(root: &Path, reply: &Value) -> std::result::Result<Applied, Vec<Str
         }
         if content.len() > MAX_FILE_BYTES {
             problems.push(format!("{path}: the new file is too large"));
+            continue;
+        }
+        if content.contains(crate::outgoing::REDACTED) {
+            problems.push(format!(
+                "{path}: the new file holds {}, which stands for a credential; read it from the environment instead",
+                crate::outgoing::REDACTED
+            ));
             continue;
         }
         new_paths.insert(fold_path(&path));

@@ -371,6 +371,9 @@ mod cpu {
         if texts.is_empty() || texts.len() > 32 || texts.iter().any(|t| t.len() > 32000) {
             return Err(Error::bad("Embed 1–32 bounded texts"));
         }
+        // The model runs in this program and sends nothing on, but a text has
+        // one vector wherever it is embedded, and no model reads a credential.
+        let texts = &crate::outgoing::texts(texts);
         let shared = checked_load(profile)?;
         let mut model = shared
             .lock()
@@ -407,6 +410,7 @@ mod cpu {
         if texts.is_empty() {
             return Ok((vec![], 0));
         }
+        let (query, texts) = (crate::outgoing::text(query), &crate::outgoing::texts(texts));
         let shared = checked_load(profile)?;
         let mut model = shared
             .lock()
@@ -418,7 +422,7 @@ mod cpu {
             &mut model,
             texts
                 .iter()
-                .map(|s| EncodeInput::Dual(query.into(), s.as_str().into()))
+                .map(|s| EncodeInput::Dual(query.as_ref().into(), s.as_str().into()))
                 .collect(),
         )?;
         Ok((scores.into_iter().map(|v| v[0]).collect(), tokens))

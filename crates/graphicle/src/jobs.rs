@@ -6,6 +6,7 @@ use crate::{
     store::{self, Principal, Store, authorize_hash, decode, one, repo, rows, s},
 };
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::{
     Arc, LazyLock,
     atomic::{AtomicBool, Ordering},
@@ -64,7 +65,7 @@ EXISTS (
 /// The queries, `[SQLite, PostgreSQL]`.
 static READY_JOB_QUERY: LazyLock<[String; 2]> = LazyLock::new(|| {
     [SQLITE_RUNNING_CONFLICT, RUNNING_CONFLICT].map(|conflict| format!(
-        "SELECT kind FROM am_jobs j WHERE j.state IN ('queued','retry') AND j.not_before<=?1 AND NOT {conflict} ORDER BY j.priority DESC,j.created_at LIMIT 1"
+        "SELECT kind FROM am_jobs j WHERE j.state IN ('queued','retry') AND j.not_before<=?1 AND j.kind NOT IN (SELECT value FROM json_each(?2)) AND NOT {conflict} ORDER BY j.priority DESC,j.created_at LIMIT 1"
     ))
 });
 
@@ -299,6 +300,8 @@ pub fn enqueue_projection(
             // failure only leaves the table behind, which the symbol check
             // reads as `projection_pending`; the sync goes on.
             let _ = crate::symbols::ensure(db, repository, &episode);
+            // Nor does a projection then queue the workspace's links.
+            crate::import_links::enqueue_when_behind(db, repository, p, &episode)?;
             if grew {
                 // The episode already exists; attach the new labels directly.
                 for label in &labels {
@@ -649,7 +652,7 @@ pub fn run_link(store: &Store, job: &Job) -> Result<Value> {
 }
 
 /// The job still holds its lease (checked inside a write transaction).
-fn leased(db: &Connection, job: &Job) -> Result<()> {
+pub(crate) fn leased(db: &Connection, job: &Job) -> Result<()> {
     let row = one(
         db,
         "SELECT state,lease_token,lease_until FROM am_jobs WHERE id=?",
@@ -669,7 +672,7 @@ fn link_job(store: &Store, job: &Job) -> Result<Value> {
     // The document step runs whatever the import step did: a project whose
     // graph cannot be read fails the import step for the workspace, but
     // leaves the other projects' documents linking.
-    let imports = import_link_job(store, job);
+    let imports = crate::import_links::run(store, job);
     let documents =
         match crate::doc_links::relink(store, &job.workspace, &job.principal_hash, |db| {
             leased(db, job)
@@ -680,30 +683,6 @@ fn link_job(store: &Store, job: &Job) -> Result<Value> {
     let mut result = imports?;
     result["documents"] = documents;
     Ok(result)
-}
-
-fn import_link_job(store: &Store, job: &Job) -> Result<Value> {
-    store.transaction(|db| {
-        leased(db, job)?;
-        let p = authorize_hash(db, &job.workspace, &job.principal_hash, "read")?;
-        let summary = crate::graph_projection::link_workspace(db, &p)?;
-        let mut result = json!({
-            "edges": summary["edges"],
-            "unresolved": summary["unresolved"],
-            "pairs": summary["pairs"].as_array().map_or(0, Vec::len),
-            "repositories": summary["repositories"].as_array().map_or(0, Vec::len),
-            "hidden_repositories": summary["hidden_repositories"],
-            "unprojected_repositories": summary["unprojected_repositories"],
-            "relinked": summary["relinked"],
-            "reused": summary["reused"],
-            "trigger": job.payload["trigger"],
-            "episode": job.payload["episode"],
-        });
-        if let Some(skipped) = summary.get("skipped") {
-            result["skipped"] = skipped.clone();
-        }
-        Ok(result)
-    })
 }
 
 /// Run `repository`'s waiting graph work in this
@@ -943,8 +922,9 @@ fn still_valid(db: &Connection, job: &Job) -> Result<(Principal, Value)> {
     )?;
     let repository = repo(db, &p, &job.repository)?;
     if !source_task(&job.kind) {
-        // One read of the sources serves both checks.
-        let documents = memory::documents(db, &repository, &p)?;
+        // One listing of the sources serves both checks. A job runs them at
+        // every step, so the text of the sources is not read again.
+        let documents = memory::listing(db, &repository, &p)?;
         if memory::state(&documents) != s(&job.payload, "source_state") {
             return Err(Error::conflict(
                 "Sources or source access changed during the job",
@@ -980,6 +960,13 @@ pub fn check(args: &Value, config: &model::Config) -> Result<&'static str> {
     if kind == crate::observer::KIND {
         crate::observer::validate_args(args)?;
     }
+    if crate::prompt_rules::on(args)?
+        && !["extract", "refresh", crate::observer::KIND].contains(&kind)
+    {
+        return Err(Error::bad(
+            "prompt_rules applies only to extract, refresh and observer_notes",
+        ));
+    }
     if kind != crate::observer::KIND && args.get("parallel_sources").is_some() {
         return Err(Error::bad(
             "parallel_sources applies only to observer_notes",
@@ -987,6 +974,28 @@ pub fn check(args: &Value, config: &model::Config) -> Result<&'static str> {
     }
     if kind == "basic" {
         crate::query::Filter::parse(args)?;
+        crate::untrusted::Cap::parse(args)?;
+        if crate::composition::Parts::parse(args)?.is_some_and(|parts| parts.notes)
+            && args[crate::composition::FIELD] != true
+        {
+            return Err(Error::bad(
+                "compose.notes applies only to context; an answer reads notes with observer_notes",
+            ));
+        }
+    } else if let Some(field) = [
+        "where",
+        "exclude",
+        crate::composition::FIELD,
+        crate::untrusted::FIELD,
+    ]
+    .into_iter()
+    .find(|field| args.get(*field).is_some_and(|v| !v.is_null()))
+    {
+        // Refused rather than ignored: an answer over sources the caller
+        // meant to leave out would look like a filtered one.
+        return Err(Error::bad(format!(
+            "{field} applies only to context and basic question answering"
+        )));
     }
     // An answer job reads one project. Workspace scope is a
     // recall over several (`context`, MCP `recall_project`); an answer over
@@ -1052,6 +1061,7 @@ pub fn check(args: &Value, config: &model::Config) -> Result<&'static str> {
         "notes_first",
         "observer_notes",
         "verify_answer",
+        "question_dates",
     ] {
         if args.get(field).is_some_and(|v| !v.is_boolean()) {
             return Err(Error::bad(format!("{field} must be true or false")));
@@ -1393,6 +1403,10 @@ impl Store {
     /// Kind of the job `lease_job` would offer next (priority order, honouring
     /// `not_before` and source/repository serialization), without leasing it.
     pub fn peek_ready_kind(&self) -> Result<Option<String>> {
+        self.peek_ready_kind_excluding(&[])
+    }
+    /// [`Store::peek_ready_kind`] past the jobs whose kind is in `excluded`.
+    pub fn peek_ready_kind_excluding(&self, excluded: &[&str]) -> Result<Option<String>> {
         let db = self.connect()?;
         let stamp = now();
         // A crashed worker may leave the only job running. Recover it before
@@ -1410,7 +1424,7 @@ impl Store {
         Ok(one(
             &db,
             &READY_JOB_QUERY[usize::from(db.engine() == crate::db::Engine::Postgres)],
-            [&stamp],
+            params![stamp, json!(excluded).to_string()],
         )?
         .map(|row| s(&row, "kind").to_string()))
     }
@@ -1494,14 +1508,19 @@ impl Worker {
         })
     }
     pub async fn once(&self) -> Result<bool> {
+        self.once_except(&[]).await
+    }
+    /// [`Worker::once`] that leaves the jobs whose kind is in `left` to
+    /// another process ([`crate::serve_jobs`]).
+    pub async fn once_except(&self, left: &[&'static str]) -> Result<bool> {
         let maintenance = crate::model::client_with_timeout(std::time::Duration::from_secs(30))?;
         let cleaned = crate::projection::once(&self.store, &maintenance).await?;
         // G08 admission: lease only work whose CPU/model permit is in hand, so
         // a job never spends its lease waiting behind another worker.
         let bounds = crate::ingestion::Bounds::from_config(&self.config);
         let limiter = crate::ingestion::Limiter::global(&bounds);
-        let (mut admission, excluded) = limiter.try_admit();
-        let Some(next) = self.store.peek_ready_kind()? else {
+        let (mut admission, mut excluded) = limiter.try_admit();
+        let Some(next) = self.store.peek_ready_kind_excluding(left)? else {
             return Ok(cleaned);
         };
         // Priority order is preserved: when the head job needs a permit another
@@ -1509,8 +1528,9 @@ impl Worker {
         let leased = if excluded.contains(&next.as_str()) {
             drop(admission);
             admission = limiter.admit().await;
-            self.store.lease_job()?
+            self.store.lease_job_excluding(left)?
         } else {
+            excluded.extend(left);
             self.store.lease_job_excluding(&excluded)?
         };
         let Some(job) = leased else {
@@ -1551,6 +1571,27 @@ impl Worker {
             )
         })
     }
+    /// `input` as a model may read it: without credentials, and without the
+    /// pieces of credentials that the edges of its excerpts cut off from the
+    /// sources it names.
+    fn outgoing(&self, job: &Job, input: &Value) -> Result<Value> {
+        let mut names = BTreeSet::new();
+        source_names(input, &mut names);
+        let mut secrets = crate::outgoing::Secrets::default();
+        if !names.is_empty() {
+            guarded_read(&self.store, job, |db, p, repository| {
+                for name in &names {
+                    if let Some(source) = memory::document(db, repository, p, name)? {
+                        secrets.read(s(&source, "content"));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        let mut input = input.clone();
+        secrets.mask_value(&mut input);
+        Ok(crate::outgoing::value(&input))
+    }
     pub async fn infer(
         &self,
         job: &Job,
@@ -1577,6 +1618,10 @@ impl Worker {
         schema: &Value,
         capped: &[&str],
     ) -> Result<(Value, Value)> {
+        // Cleaned here as well as on the way out: the reply is cached under the
+        // request that is sent (one without credentials keeps its key), and
+        // only here is it known which sources the excerpts were cut from.
+        let input = &self.outgoing(job, input)?;
         let config = crate::settings::configuration(&self.store, &job.workspace, &self.config)?;
         let (_, profile) = config.profile(job.payload["model"].as_str())?;
         if s(&job.payload, "model_key") != model::key(profile) {
@@ -1835,6 +1880,27 @@ impl Worker {
         let (vectors, _, _) = result?;
         guarded_read(&self.store, job, |_, _, _| Ok(()))?;
         Ok(vectors)
+    }
+}
+/// The ids of sources that `input` names: strings that are one, a passage's
+/// (`<source>:<offset>`) without its offset.
+fn source_names(input: &Value, out: &mut BTreeSet<String>) {
+    match input {
+        Value::String(name)
+            if name.len() <= 1500
+                && (name.starts_with("file:") || name.starts_with("connector:")) =>
+        {
+            if let Some((source, offset)) = name.rsplit_once(':')
+                && !offset.is_empty()
+                && offset.bytes().all(|b| b.is_ascii_digit())
+            {
+                out.insert(source.to_string());
+            }
+            out.insert(name.clone());
+        }
+        Value::Array(items) => items.iter().for_each(|item| source_names(item, out)),
+        Value::Object(fields) => fields.values().for_each(|held| source_names(held, out)),
+        _ => {}
     }
 }
 /// How a reply that fails its output schema is reported (see `validate_output`).

@@ -2463,3 +2463,83 @@ fn shown_spans_and_gap_markers_keep_the_projects_of_a_workspace_apart() {
     assert!(markdown.find("Alpha runs").unwrap() < beta);
     assert!(beta < beta_gap && beta_gap < markdown.find("Beta runs").unwrap());
 }
+
+/// Sections sent with one `after_section_id` land in the order sent, a
+/// section sent after one of them beside it (Hindsight #7303).
+#[test]
+fn sections_added_after_one_anchor_keep_their_order() {
+    let document = json!({"version":2,"sections":[
+        {"id":"members","heading":"Members","level":2,"blocks":[]},
+        {"id":"history","heading":"History","level":2,"blocks":[]}]});
+    let add = |heading: &str, after: &str| json!({"op":"add_section","heading":heading,"blocks":[],"after_section_id":after});
+    let ids = |operations: Value| -> Vec<String> {
+        let result = dispatch(
+            json!({"operation":"document.delta","document":document,"operations":operations}),
+        )
+        .unwrap();
+        result["document"]["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        ids(json!([
+            add("Tools", "members"),
+            add("Budget", "members"),
+            add("Risks", "members")
+        ])),
+        ["members", "tools", "budget", "risks", "history"]
+    );
+    assert_eq!(
+        ids(json!([
+            add("Tools", "members"),
+            add("Tools Detail", "Tools"),
+            add("Budget", "members"),
+            add("Early", "history"),
+            add("Tools More", "Tools")
+        ])),
+        [
+            "members",
+            "tools",
+            "tools-detail",
+            "tools-more",
+            "budget",
+            "history",
+            "early"
+        ]
+    );
+    // A section that is removed and added again starts over.
+    assert_eq!(
+        ids(json!([
+            add("Tools", "members"),
+            {"op":"remove_section","section_id":"tools"},
+            add("Budget", "members"),
+            add("Tools", "history")
+        ])),
+        ["members", "budget", "history", "tools"]
+    );
+    assert_eq!(
+        ids(json!([
+            add("Tools", "members"),
+            add("Budget", "tools"),
+            {"op":"remove_section","section_id":"tools"},
+            add("Tools", "budget"),
+            add("Risks", "tools"),
+            add("Early", "members")
+        ])),
+        ["members", "budget", "tools", "risks", "early", "history"]
+    );
+    // What followed a removed section keeps its place among the others.
+    assert_eq!(
+        ids(json!([
+            add("Tools", "members"),
+            add("Tools Detail", "tools"),
+            add("Budget", "members"),
+            {"op":"remove_section","section_id":"tools"},
+            add("Risks", "members")
+        ])),
+        ["members", "tools-detail", "budget", "risks", "history"]
+    );
+}

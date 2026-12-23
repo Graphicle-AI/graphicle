@@ -1,5 +1,6 @@
 use crate::db::{Connection, params};
 use crate::memory;
+use crate::metadata_filter::Condition;
 use crate::store::{Principal, Store, decode, one, repo, rows, s};
 use crate::{Error, Result, digest, graph_projection, integer, native, string};
 use graphicle::graph::Graph;
@@ -512,11 +513,16 @@ pub fn snapshot(db: &Connection, repository: &Value, p: &Principal) -> Result<Sn
     })
 }
 /// Validated query filters: `include` (1–32 source-id prefixes, each 1–300
-/// bytes, e.g. `connector:<id>:` or `file:docs/`) and `metadata` (at most 16
-/// exact values of a document's metadata, e.g. an SDK's `{"agent_id":"a"}`).
+/// bytes, e.g. `connector:<id>:` or `file:docs/`), `metadata` (at most 16
+/// exact values of a document's metadata, e.g. an SDK's `{"agent_id":"a"}`),
+/// `where` (a condition on that metadata, [`crate::metadata_filter`]) and
+/// `exclude` (1–1,000 source ids to leave out, each 1–600 bytes). A document
+/// must pass every one that is given.
 pub struct Filter {
     include: Option<Vec<String>>,
+    exclude: Option<BTreeSet<String>>,
     metadata: Option<serde_json::Map<String, Value>>,
+    condition: Option<Condition>,
 }
 
 impl Filter {
@@ -538,6 +544,25 @@ impl Filter {
                     .collect::<Result<Vec<_>>>()?,
             ),
         };
+        let exclude = match args.get("exclude") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_array()
+                    .filter(|v| !v.is_empty() && v.len() <= 1000)
+                    .ok_or_else(|| Error::bad("exclude must list 1–1,000 source IDs"))?
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .filter(|id| !id.trim().is_empty() && id.len() <= 600)
+                            .map(str::to_string)
+                            .ok_or_else(|| {
+                                Error::bad("Each excluded source ID must be 1–600 bytes")
+                            })
+                    })
+                    .collect::<Result<BTreeSet<_>>>()?,
+            ),
+        };
         let metadata = match args.get("metadata") {
             None | Some(Value::Null) => None,
             Some(Value::Object(fields)) if !fields.is_empty() && fields.len() <= 16 => {
@@ -549,18 +574,35 @@ impl Filter {
                 ));
             }
         };
-        Ok((include.is_some() || metadata.is_some()).then_some(Self { include, metadata }))
+        let condition = match args.get("where") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(Condition::parse("where", value)?),
+        };
+        Ok(
+            (include.is_some() || exclude.is_some() || metadata.is_some() || condition.is_some())
+                .then_some(Self {
+                    include,
+                    exclude,
+                    metadata,
+                    condition,
+                }),
+        )
     }
     pub(crate) fn keeps(&self, document: &Value) -> bool {
         let id = s(document, "id");
         self.include
             .as_ref()
             .is_none_or(|prefixes| prefixes.iter().any(|p| id.starts_with(p.as_str())))
+            && self.exclude.as_ref().is_none_or(|ids| !ids.contains(id))
             && self.metadata.as_ref().is_none_or(|fields| {
                 fields
                     .iter()
                     .all(|(key, value)| document["metadata"].get(key) == Some(value))
             })
+            && self
+                .condition
+                .as_ref()
+                .is_none_or(|condition| condition.holds(&document["metadata"]))
     }
 }
 
@@ -593,9 +635,15 @@ pub fn restrict(snapshot: &mut Snapshot, filter: &Filter) -> Value {
         let cited = cited_sources(&m["data"]);
         !cited.is_empty() && cited.iter().all(|c| kept.contains(c.as_str()))
     });
-    let report = json!({"include":filter.include,"metadata":filter.metadata,
+    let mut report = json!({"include":filter.include,"metadata":filter.metadata,
         "documents_searched":snapshot.documents.len(),"documents_excluded":before - snapshot.documents.len(),
         "memories_excluded":memories - snapshot.memories.len()});
+    if let Some(condition) = &filter.condition {
+        report["where"] = condition.source().clone();
+    }
+    if let Some(ids) = &filter.exclude {
+        report["exclude"] = json!(ids);
+    }
     snapshot.state = digest(&json!({"base":snapshot.state,"filter":report}));
     report
 }
@@ -675,7 +723,8 @@ const SELECTION_TERMS: usize = 64;
 /// at least three characters, without common words, each once, at most
 /// [`SELECTION_TERMS`]: words written as code (with `_`, a digit or a
 /// capital inside) first, then the others in the question's order. The
-/// scores weigh each by how few documents hold it.
+/// scores weigh each by how few documents hold it. A question in a script
+/// written without spaces gives the words the search itself reads.
 fn question_terms(question: &str) -> Vec<String> {
     const COMMON: [&str; 40] = [
         "the", "and", "for", "with", "what", "which", "where", "when", "does", "how", "why", "who",
@@ -690,9 +739,18 @@ fn question_terms(question: &str) -> Vec<String> {
     };
     let mut code = Vec::new();
     let mut plain = Vec::new();
-    for word in question.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+    let read;
+    let words: Vec<&str> = if graphicle_memory::text::has_script_rules(question) {
+        read = graphicle_memory::text::words(question);
+        read.iter().map(String::as_str).collect()
+    } else {
+        question
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .collect()
+    };
+    for word in words {
         let lower = word.to_lowercase();
-        if lower.chars().count() < 3
+        if !graphicle_memory::text::telling(&lower, 3)
             || COMMON.contains(&lower.as_str())
             || code.contains(&lower)
             || plain.contains(&lower)
@@ -1110,6 +1168,11 @@ fn context_impl(
         .and_then(|m| m.shift_remove(crate::code_question::DEFINING))
         .and_then(|files| serde_json::from_value(files).ok())
         .unwrap_or_default();
+    // The composed parts (`compose`), passed beside the rankings by the
+    // caller that made them; never fused.
+    let composed = extra_rankings
+        .as_object_mut()
+        .and_then(|m| m.shift_remove(crate::composition::REPORT));
     let graph_enabled = args["graph_retrieval"] != false;
     if !graph_enabled && let Some(rankings) = extra_rankings.as_object_mut() {
         // A precomputed property-graph arm must obey the same switch as the
@@ -1195,11 +1258,21 @@ fn context_impl(
         Some(Value::Bool(on)) => *on,
         Some(_) => return Err(Error::bad("source_age must be true or false")),
     };
+    // `untrusted`: a cap on what untrusted sources fill. Without one of
+    // them in the project nothing changes.
+    let cap = crate::untrusted::Cap::parse(args)?;
+    let untrusted = cap
+        .as_ref()
+        .map(|cap| cap.sources(&snapshot.documents))
+        .unwrap_or_default();
     // Past the call's limit, `rank` offers EXTRA_SOURCES more sources, so
     // the windows [`crate::notes_first::one_per_file`] drops (a second window
     // of a file, a copy of another file) are replaced from the fused order.
     let rank_limit = if rescoring {
         rerank_depth.min(graphicle_memory::retrieval::MAX_RANK_LIMIT)
+    } else if !untrusted.is_empty() {
+        // Places a capped source gives up are filled from further down.
+        graphicle_memory::retrieval::MAX_RANK_LIMIT
     } else if as_ranked {
         limit
     } else {
@@ -1354,6 +1427,8 @@ fn context_impl(
         "stem",
         "speaker",
         "query_variants",
+        "speaker_names",
+        "origin_fill",
     ] {
         match args.get(key).filter(|v| !v.is_null()) {
             // `rank` reads any origin_quota as a gradient; omitting it keeps
@@ -1594,10 +1669,16 @@ fn context_impl(
             "rrf" => rerank_rrf_order(scores),
             _ => rerank_order(scores, mode == "blend"),
         };
+        // Capped sources give up places below, so all are kept until then.
+        let take = if untrusted.is_empty() {
+            limit
+        } else {
+            order.len()
+        };
         ranked["sources"] = json!(
             order
                 .into_iter()
-                .take(limit)
+                .take(take)
                 .map(|i| ids[i].clone())
                 .collect::<Vec<_>>()
         );
@@ -1634,8 +1715,19 @@ fn context_impl(
         );
         notes_report = report;
         if let Some(order) = order {
-            ranked["sources"] = json!(order.into_iter().take(limit).collect::<Vec<_>>());
+            let take = if untrusted.is_empty() {
+                limit
+            } else {
+                order.len()
+            };
+            ranked["sources"] = json!(order.into_iter().take(take).collect::<Vec<_>>());
         }
+    }
+    // The deeper list is for the sources; memories keep the call's limit.
+    if !untrusted.is_empty()
+        && let Some(memories) = ranked["memories"].as_array_mut()
+    {
+        memories.truncate(limit);
     }
     let selected = |key: &str| {
         ranked[key]
@@ -1654,6 +1746,11 @@ fn context_impl(
     } else {
         crate::notes_first::one_per_file(&mut sources, &snapshot.documents)
     };
+    if let Some(cap) = cap.as_ref().filter(|_| !untrusted.is_empty()) {
+        sources = cap.places(sources, limit, |row| {
+            untrusted.contains(s(&row["source"], "id"))
+        });
+    }
     sources.truncate(limit);
     for source in &mut sources {
         if let Some(facts) = code_graph_facts.get(s(source, "identity")) {
@@ -1837,6 +1934,22 @@ fn context_impl(
     if demote {
         mark_test_files_last(&mut hits);
     }
+    // `origin_fill`: excerpts past their source's share, which take only the
+    // room the others leave.
+    let filled: BTreeSet<&str> = ranked["filled"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    for hit in &mut hits {
+        if filled.contains(s(hit, "identity")) {
+            hit["fill"] = json!(true);
+        }
+        if untrusted.contains(s(&hit["source"], "id")) {
+            hit[crate::untrusted::FIELD] = json!(true);
+        }
+    }
     // Each excerpt's age, when dated: its file's last change in the
     // citation, and code it names whose file changed since. Reads files and
     // Git only; the order stays the ranking's.
@@ -1891,6 +2004,13 @@ fn context_impl(
             pack_request[option] = value.clone();
         }
     }
+    if let Some(composed) = &composed {
+        pack_request["preface"] = composed["text"].clone();
+    }
+    if let Some(cap) = &cap {
+        pack_request[crate::untrusted::FIELD] =
+            json!({"tokens":cap.part(max_tokens),"chars":cap.part(max_chars)});
+    }
     // How the packet says to read on past an excerpt: `read_project_source`
     // (the MCP tool), or the file's line for a packet read outside MCP
     // (`continue_with: "file"`: `graphicle context` and the prompt hook).
@@ -1915,6 +2035,12 @@ fn context_impl(
     }
     let mut packet = crate::phase::phase("assemble_pack", || native("pack", pack_request))?;
     packet["question"] = json!(question);
+    if let Some(mut composed) = composed {
+        packet[crate::composition::REPORT] = composed["report"].take();
+    }
+    if let Some(cap) = &cap {
+        packet[crate::untrusted::FIELD]["share"] = json!(cap.share());
+    }
     // The fused order's project-file passages, as `graphicle pack` ranks
     // them: [path, first line, last line] each, best first.
     if args[PACK_RANKING] == true {
@@ -2389,6 +2515,10 @@ impl Store {
                 if args.get("max_projects").is_some() {
                     return Err(Error::bad("max_projects applies only with scope workspace"));
                 }
+                // Checked here, so that a wrong one is refused whichever
+                // path answers.
+                crate::composition::Parts::parse(args)?;
+                crate::untrusted::Cap::parse(args)?;
                 let repository = repo(db, p, string(args, "repository_id", 100)?)?;
                 // An identifier, or a question that only asks where named
                 // identifiers are defined or used: their definitions and
@@ -2411,6 +2541,11 @@ impl Store {
             // read as this project is above; the identifier route answers
             // one project's questions only.
             crate::workspace::Scope::Workspace => {
+                if crate::composition::Parts::parse(args)?.is_some() {
+                    return Err(Error::bad(
+                        "compose applies to one project, not to scope workspace",
+                    ));
+                }
                 let (on, defaulted) = crate::identifier_route::switch(args)?;
                 let mut packet = crate::workspace::context(db, p, args, embedding, reranker)?;
                 let mut route =
@@ -2425,6 +2560,47 @@ impl Store {
         }
         Ok(packet)
     }
+}
+
+/// The parts `compose` asks for, over what the snapshot holds: within their
+/// share of the call's budget, and never so much that the packet falls under
+/// its smallest budget.
+fn compose_for(
+    db: &Connection,
+    repository: &str,
+    snapshot: &Snapshot,
+    args: &Value,
+    question: &str,
+    parts: &crate::composition::Parts,
+) -> Result<crate::composition::Composition> {
+    let share = |budget: usize, least: usize| {
+        ((budget as f64 * parts.share) as usize).min(budget.saturating_sub(least))
+    };
+    let tokens = share(integer(args, "max_tokens", 3000, 16000)?.max(256), 512);
+    let characters = share(integer(args, "max_chars", 12000, 64000)?.max(2000), 2500);
+    let question_time = match args.get("question_time") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(string(args, "question_time", 100)?),
+    };
+    let untrusted = crate::untrusted::Cap::parse(args)?
+        .map(|cap| cap.sources(&snapshot.documents))
+        .unwrap_or_default();
+    let documents =
+        crate::composition::conversations(db, repository, &snapshot.documents, &untrusted)?;
+    let notes = if parts.notes {
+        crate::observer::notes_for(db, repository, &documents)?
+    } else {
+        Vec::new()
+    };
+    Ok(crate::composition::compose(
+        parts,
+        &documents,
+        &notes,
+        question,
+        question_time,
+        tokens,
+        characters,
+    ))
 }
 
 /// One project's `context` packet for `p` (who may read `repository`): its
@@ -2618,6 +2794,13 @@ pub fn project_packet(
             &snap.documents
         )?);
     }
+    if let Some(parts) = crate::composition::Parts::parse(args)? {
+        let composed = crate::phase::phase("context_compose", || {
+            compose_for(db, s(repository, "id"), &snap, args, question, &parts)
+        })?;
+        rankings[crate::composition::REPORT] =
+            json!({"text":composed.text,"report":composed.report});
+    }
     let mut packet = crate::phase::phase("context_assemble", || {
         context_on(
             &snap,
@@ -2671,7 +2854,6 @@ impl Store {
     pub fn read_project_source(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
         self.authorized_read(workspace, token, "read", |db, p| {
             let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-            let docs = memory::documents(db, &repository, p)?;
             let identifier = args["source_id"]
                 .as_str()
                 .map(str::to_string)
@@ -2688,9 +2870,7 @@ impl Store {
                 let doc=json!({"id":identifier,"path":path,"title":path,"sha256":sha,"version":sha,"snapshot":snapshot,"source_kind":"repository_file","content":original["content"],"recorded_at":null,"observed_at":saved["created_at"],"authority":"historical_original_source"});
                 return memory::read_source(&doc,args);
             }
-            let source = docs
-                .iter()
-                .find(|d| s(d, "id") == identifier)
+            let source = memory::document(db, &repository, p, &identifier)?
                 .ok_or_else(|| Error::bad("Source unavailable"))?;
             if args
                 .get("sha256")
@@ -2700,7 +2880,7 @@ impl Store {
                     "Source changed; retrieve its current reference",
                 ));
             }
-            memory::read_source(source, args)
+            memory::read_source(&source, args)
         })
     }
 }

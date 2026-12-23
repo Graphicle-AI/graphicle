@@ -121,6 +121,27 @@ fn speaker_roles(value: &Value, question: &str) -> Result<Option<BTreeSet<String
 /// is a person's name, any name of up to three capitalized words. Text before
 /// the first turn is not attributed.
 pub fn speaker_text(text: &str, keep: &BTreeSet<String>) -> String {
+    speaker_text_with(text, keep, false)
+}
+
+/// A turn's label that names its speaker beside the role, as the Python
+/// SDK's `Memory` writes a message with a `name`: `user (Ana): text`. The
+/// role, the name (both in lower case) and the text after the label.
+fn named_label(line: &str) -> Option<(String, String, &str)> {
+    let (role, rest) = line.split_once('(')?;
+    let role = role.trim().to_lowercase();
+    if !SPEAKER_ROLES.contains(&role.as_str()) {
+        return None;
+    }
+    let (name, content) = rest.split_once("):")?;
+    let name = name.trim().to_lowercase();
+    (!name.is_empty() && name.chars().count() <= 80).then_some((role, name, content))
+}
+
+/// [`speaker_text`], reading with `names` also labels that name the speaker
+/// beside the role ([`named_label`]): the turn is kept for its role or for
+/// its name, and ends the turn before it either way.
+pub fn speaker_text_with(text: &str, keep: &BTreeSet<String>, names: bool) -> String {
     let named = keep.iter().any(|r| !SPEAKER_ROLES.contains(&r.as_str()));
     let is_name = |label: &str| {
         let words: Vec<&str> = label.split_whitespace().collect();
@@ -134,7 +155,10 @@ pub fn speaker_text(text: &str, keep: &BTreeSet<String>) -> String {
     let mut keeping = false;
     for line in text.lines() {
         let mut content = line;
-        if let Some((raw, rest)) = line.split_once(':') {
+        if let Some((role, name, rest)) = names.then(|| named_label(line)).flatten() {
+            keeping = keep.contains(&role) || keep.contains(&name);
+            content = rest;
+        } else if let Some((raw, rest)) = line.split_once(':') {
             let label = raw.trim().to_lowercase();
             if keep.contains(&label)
                 || SPEAKER_ROLES.contains(&label.as_str())
@@ -420,6 +444,11 @@ pub fn rank(request: &Value) -> Result<Value> {
     let speaker_option = request.get("speaker").unwrap_or(&Value::Null);
     let auto_side = (speaker_option.as_str() == Some("auto")).then(|| auto_speaker(question));
     let speaker = speaker_roles(speaker_option, question)?;
+    // Opt-in `speaker_names`: the speaker arm also reads `user (Ana):`.
+    let speaker_names = flag(request, "speaker_names")?;
+    // Opt-in `origin_fill`: when no origin may give another source and slots
+    // remain, the next best passages take them, whatever their origin.
+    let origin_fill = flag(request, "origin_fill")?;
     // Opt-in `key_expansion: "merge"`: LongMemEval's key expansion
     // (xiaowu0162/LongMemEval@9e0b455f: `resolve_expansion`, join mode
     // `merge`, in `src/retrieval/index_expansion_utils.py`; MIT). A row's
@@ -552,7 +581,9 @@ pub fn rank(request: &Value) -> Result<Value> {
         _ => None,
     };
     if let Some(keep) = &speaker
-        && let Some(given) = given_speaker.as_ref().filter(|given| &given.keep == keep)
+        && let Some(given) = given_speaker
+            .as_ref()
+            .filter(|given| &given.keep == keep && !speaker_names)
     {
         let ranking = &given.ranking;
         speaker_report = json!({"keep":keep,"rows":given.rows,"ranked":given.ranked});
@@ -566,7 +597,8 @@ pub fn rank(request: &Value) -> Result<Value> {
     } else if let Some(keep) = &speaker {
         let mut bags = Vec::new();
         let spoken = cache::par_map(rows, crate::stem::Stemmer::default, |stemmer, row| {
-            let spoken = speaker_text(row["text"].as_str().unwrap_or(""), keep);
+            let text = row["text"].as_str().unwrap_or("");
+            let spoken = speaker_text_with(text, keep, speaker_names);
             if stem {
                 cache::stemmed_features(scope, &spoken, stemmer)
             } else {
@@ -943,6 +975,8 @@ pub fn rank(request: &Value) -> Result<Value> {
     let mut memories = Vec::new();
     let mut origins: BTreeMap<String, usize> = BTreeMap::new();
     let mut content_seen = BTreeSet::new();
+    // The sources `origin_fill` added, past their origins' shares.
+    let mut filled = Vec::new();
     while !remaining.is_empty() {
         let mut best = None;
         for (position, (id, score)) in remaining.iter().enumerate() {
@@ -995,12 +1029,21 @@ pub fn rank(request: &Value) -> Result<Value> {
                 best = Some((position, utility));
             }
         }
+        let mut fill = false;
         let best = best.map(|(position, _)| position).or_else(|| {
-            // Leftover polling: with quotas, unfilled source slots go to the
-            // remaining candidate of the earliest origin.
-            if quota.is_none() || sources.len() >= limit {
+            if sources.len() >= limit {
                 return None;
             }
+            // Quotas fill every slot themselves, below.
+            if origin_fill && quota.is_none() {
+                fill = true;
+                return remaining
+                    .iter()
+                    .position(|(id, _)| rows[ids[id]]["kind"] != "memory");
+            }
+            // Leftover polling: with quotas, unfilled source slots go to the
+            // remaining candidate of the earliest origin.
+            quota?;
             remaining
                 .iter()
                 .enumerate()
@@ -1047,6 +1090,9 @@ pub fn rank(request: &Value) -> Result<Value> {
             *origins
                 .entry(row["origin"].as_str().unwrap_or("").to_owned())
                 .or_default() += 1;
+            if fill {
+                filled.push(id.clone());
+            }
             sources.push(id);
         }
         selected.push(i);
@@ -1065,6 +1111,9 @@ pub fn rank(request: &Value) -> Result<Value> {
             "limit":limit}});
     if debug_fused > 0 {
         output["fused"] = json!(fused);
+    }
+    if origin_fill {
+        output["filled"] = json!(filled);
     }
     if quota.is_some() {
         output["origin_quota"] = json!({"origins":origin_count});
@@ -1102,6 +1151,15 @@ pub fn rank(request: &Value) -> Result<Value> {
         );
     }
     Ok(output)
+}
+
+/// An opt-in switch of a request: `true`, or absent, `null` or `false`.
+fn flag(request: &Value, name: &str) -> Result<bool> {
+    match request.get(name) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("{name} must be a boolean").into()),
+    }
 }
 
 /// A caller's speaker arm (`speaker_ranked`, see [`rank`]).

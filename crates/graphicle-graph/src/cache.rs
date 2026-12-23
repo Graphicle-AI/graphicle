@@ -102,7 +102,12 @@ use std::{
 /// nullsafe calls, scoped receiver types and closure scopes; Markdown
 /// comment headings and wikilink predicates; and partial-extraction
 /// records.
-pub const AST_CACHE_SCHEMA: i64 = 16;
+///
+/// 17 changes no rule of the engine: the `graphicle` program read some
+/// languages with another library's copy of their grammar until then
+/// ([`crate::grammar_packs::foreign_grammars`]), and what it kept is read
+/// again.
+pub const AST_CACHE_SCHEMA: i64 = 17;
 /// Where an AST entry lists the `target_file` stamps that named an existing
 /// file when it was written; a hit whose target is gone is a miss (#4185).
 pub const CACHED_TARGETS_KEY: &str = "_cached_target_files";

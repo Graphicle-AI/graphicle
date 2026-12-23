@@ -17,7 +17,10 @@ use crate::{
 };
 use graphicle::graph::Graph;
 use graphicle_memory::graph::{
-    retrieval::{ExpandOptions, expand, expand_seeds, lexical_candidates, resident_index},
+    identity::docstring,
+    retrieval::{
+        ContextFilter, ExpandOptions, expand, expand_seeds, lexical_candidates, resident_index,
+    },
     span,
 };
 use serde_json::{Map, Value, json};
@@ -165,15 +168,15 @@ pub fn relpath(attributes: &impl graphicle::record::Properties) -> Option<String
         .map(|p| p.replace('\\', "/"))
 }
 
-/// Symbol start lines per file of an episode's graph (file nodes left out,
-/// as `identity` collects them): a node's range runs to the next symbol
-/// start in its file, the bytes its `revision` hashes
+/// Symbol start lines per file of an episode's graph (file nodes and Python
+/// docstrings left out, as `identity` collects them): a node's range runs to
+/// the next symbol start in its file, the bytes its `revision` hashes
 /// (`graphicle_memory::graph::span`). Shared by the arm and the unified
 /// server's graph tools, so both cite the same ranges.
 pub fn symbol_starts(graph: &Graph) -> HashMap<String, Vec<usize>> {
     let mut starts: HashMap<String, Vec<usize>> = HashMap::new();
-    for node in graph.nodes() {
-        if attr(&node.attributes, "kind").as_deref() == Some("file") {
+    for (index, node) in graph.nodes().iter().enumerate() {
+        if attr(&node.attributes, "kind").as_deref() == Some("file") || docstring(graph, index) {
             continue;
         }
         if let (Some(path), Some(line)) = (
@@ -302,7 +305,7 @@ pub fn edge_files(attributes: &impl graphicle::record::Properties) -> Vec<String
 
 /// Under the lag fallback, the relation and derivation of
 /// an edge between `a` and `b`, in either direction, that the traversal view
-/// keeps (`filters`, matched against the edge's `context` as `expand` does)
+/// keeps (`filters`, matched as `expand` does, [`ContextFilter`])
 /// and that was read from a file whose bytes the episode recorded: that
 /// file still states the relationship. `None` when every connecting edge
 /// was read from a changed or removed file, or names no file: the
@@ -320,8 +323,10 @@ fn current_edge(
         .into_iter()
         .chain(graph.edges_between(&b, &a))
         .filter(|edge| {
-            filters.is_empty()
-                || filters.contains(&attr(&edge.attributes, "context").unwrap_or_default())
+            ContextFilter(filters).keeps(
+                attr(&edge.attributes, "context").as_deref(),
+                attr(&edge.attributes, "relation").as_deref(),
+            )
         })
         .find(|edge| {
             edge_files(&edge.attributes)
@@ -434,8 +439,8 @@ pub(crate) fn locate_record(
     })
 }
 
-/// The symbols (non-file nodes with a start line) of `relpath` in `graph`,
-/// located in `documents`, in line order.
+/// The symbols (nodes with a start line that are no file and no docstring) of
+/// `relpath` in `graph`, located in `documents`, in line order.
 pub fn symbols_in(
     graph: &Graph,
     starts: &HashMap<String, Vec<usize>>,
@@ -446,8 +451,9 @@ pub fn symbols_in(
         .nodes()
         .iter()
         .enumerate()
-        .filter(|(_, node)| {
+        .filter(|(index, node)| {
             attr(&node.attributes, "kind").as_deref() != Some("file")
+                && !docstring(graph, *index)
                 && span::start_line(&node.attributes).is_some()
                 && self::relpath(&node.attributes).as_deref() == Some(relpath)
         })
@@ -1022,9 +1028,8 @@ impl Episode for Saved {
             }
         }
         let (filters, _) = graphicle::serve_search::resolve_contexts(question, &[]);
-        let kept = |context: &Option<Value>| {
-            filters.is_empty() || filters.contains(&context.as_ref().map(text).unwrap_or_default())
-        };
+        let rule = ContextFilter(&filters);
+        let named = |value: &Option<Value>| value.as_ref().map(text);
         let seedset: BTreeSet<usize> = indices.iter().copied().collect();
         let mut visited = seedset.clone();
         let mut edges = Vec::new();
@@ -1050,19 +1055,21 @@ impl Episode for Saved {
                 }
                 let list = self.ok(file.edges(&ids)).unwrap_or_default();
                 // A plain graph's view keeps one merged entry per pair, kept
-                // when its last context passes; a multigraph's keeps every arc.
+                // when its last context and relation pass; a multigraph's
+                // keeps every arc.
                 let surviving = if file.multigraph {
                     list.into_iter()
-                        .filter(|edge| kept(&edge.context))
+                        .filter(|edge| {
+                            rule.keeps(
+                                named(&edge.context).as_deref(),
+                                named(&edge.relation).as_deref(),
+                            )
+                        })
                         .collect()
                 } else {
-                    let mut context = None;
-                    for edge in &list {
-                        if let Some(value) = &edge.context {
-                            context = Some(text(value));
-                        }
-                    }
-                    if filters.is_empty() || filters.contains(&context.unwrap_or_default()) {
+                    let context = list.iter().rev().find_map(|edge| named(&edge.context));
+                    let relation = list.iter().rev().find_map(|edge| named(&edge.relation));
+                    if rule.keeps(context.as_deref(), relation.as_deref()) {
                         list
                     } else {
                         Vec::new()
@@ -1103,8 +1110,10 @@ impl Episode for Saved {
         self.both_ways(a, b)?
             .into_iter()
             .filter(|edge| {
-                filters.is_empty()
-                    || filters.contains(&value_text(edge.context.as_ref()).unwrap_or_default())
+                ContextFilter(filters).keeps(
+                    value_text(edge.context.as_ref()).as_deref(),
+                    value_text(edge.relation.as_ref()).as_deref(),
+                )
             })
             .find(|edge| edge.files.iter().any(|file| unchanged.contains(file)))
             .map(|edge| {
@@ -1440,6 +1449,60 @@ mod tests {
         assert_eq!(lines(&attributes), Some((3, Some(9))));
         attributes.insert("source_location".into(), Value::Null);
         assert_eq!(lines(&attributes), None);
+    }
+
+    /// A docstring has a node of its own, but its function keeps its whole
+    /// body; a `NOTE:` comment belongs to the file and ends the function
+    /// before it.
+    #[test]
+    fn a_docstring_does_not_end_its_function() {
+        let mut graph = Graph::new(true, false);
+        for (id, label, kind, line) in [
+            ("a", "a.py", "file", 1),
+            ("alpha", "alpha()", "code", 1),
+            ("alpha_doc", "Alpha.", "rationale", 2),
+            ("beta_note", "NOTE: pure", "rationale", 5),
+            ("beta", "beta()", "code", 6),
+        ] {
+            let fields = json!({"label":label,"kind":kind,"relpath":"a.py","source_file":"a.py","source_location":format!("L{line}")});
+            graph
+                .add_node(json!(id), fields.as_object().cloned().unwrap())
+                .unwrap();
+        }
+        for (comment, of) in [("alpha_doc", "alpha"), ("beta_note", "a")] {
+            let fields = json!({"relation":"rationale_for","source_file":"a.py"});
+            graph
+                .add_edge(
+                    json!(comment),
+                    json!(of),
+                    None,
+                    fields.as_object().cloned().unwrap(),
+                )
+                .unwrap();
+        }
+        let starts = symbol_starts(&graph);
+        assert_eq!(starts["a.py"], [1, 5, 6]);
+        let content = "def alpha():\n    \"\"\"Alpha.\"\"\"\n    return gamma()\n\n# NOTE: pure\ndef beta():\n    pass\n";
+        let document = json!({"id":"file:a.py","content":content});
+        let documents = HashMap::from([("file:a.py", &document)]);
+        let found: Vec<(String, usize, usize)> = symbols_in(&graph, &starts, "a.py", &documents)
+            .into_iter()
+            .map(|l| {
+                (
+                    l.facts["label"].as_str().unwrap().to_string(),
+                    l.line,
+                    l.end_line,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("alpha()".to_string(), 1, 4),
+                ("NOTE: pure".to_string(), 5, 5),
+                ("beta()".to_string(), 6, 8)
+            ]
+        );
     }
 
     /// YAML keys are code symbols of the graph, but a project with only YAML

@@ -9,6 +9,8 @@ answer evaluations use.
 | Tool | What it measures | Model calls |
 |---|---|---|
 | `tools/retrieval_recall.py` | LongMemEval-S/M retrieval recall. Each question's sessions are synced into a fresh store, and the `context` packet is scored against the dataset's support labels: session recall, all-sessions recall, turn coverage and tokens, with McNemar tests for `--paired` variants | None; dense and reranked variants run local ONNX models |
+| `tools/outdated_facts.py` | How often the first results of a question hold an outdated value of a fact that changed, over the saved packets of a `retrieval_recall.py` run (LongMemEval's knowledge-update questions, whose dates order the labelled sessions) | None |
+| `tools/session_scale.py` | The time of one add, read, listing, search and deletion, and of one step of an observer job, as the stored sessions grow | None; a stub on the same machine answers the job |
 | `tools/qualify_longmemeval.py` | The frozen LongMemEval-S screen (`freeze`, `run`, `packets`, `score`), and the coverage scorer `retrieval_recall.py` and `amb/recall.py` use | Its `run` phase calls the configured answering model |
 | `tools/amb/graphicle_provider.py` | A `graphicle` provider for an unmodified [Agent Memory Benchmark](https://github.com/vectorize-io/agent-memory-benchmark) (AMB) install, whose loaders, prompts, models and judging stay AMB's | AMB's reader and judge |
 | `tools/amb/recall.py` | Retrieval recall on the documents AMB's loaders produce, per variant and AMB category | None |

@@ -1074,6 +1074,31 @@
           ],
           "adaptation": "Nothing to port. A model profile with structured_output false already sends the schema in the instructions and drops response_format, text, tools, responseJsonSchema and format (src/model.rs lines 512-540), which covers #5261. embed_role (src/model.rs line 739) refuses texts over 32,000 characters, more than 32 texts or over the input budget instead of truncating them, so there is no token cap to recount. refresh_correction (src/workflows.rs line 352) quotes the previous operations inside one JSON user input (line 384) instead of replaying a parsed reply. The service keeps no proof counts, multi-model chains, observation tags or agentic reflect tool loop with aliases.",
           "full_application_port": false
+        },
+        {
+          "commit": "605f5a9b51ca84a01efe8785b1323ee8170b7ba4",
+          "committed_at": "2026-12-22T23:18:57+01:00",
+          "review": "Reviewed 2026-12-23 against the latest default branch; read only, nothing executed.",
+          "url": "https://github.com/vectorize-io/hindsight/tree/605f5a9b51ca84a01efe8785b1323ee8170b7ba4",
+          "selected_files": [
+            {
+              "path": "hindsight-integrations/coding-agents/src/core/transcript.ts",
+              "sha256": "d65608dbf5169b89fb6e0ff83b2316c392ebfbb89076cd3bfe454ce844186e36",
+              "inspection": "Messages typed while a turn runs are stored only as queued_command attachments of human origin (#6480); rows a fork copied from its parent are marked by requestSessionId or forkedFrom (#6642, #7605)."
+            },
+            {
+              "path": "hindsight-integrations/coding-agents/src/core/transcript-cursor.ts",
+              "sha256": "5e012f0c1c13c125d3f5c5721f10824c5b660009746680bb834358aba59ff0be",
+              "inspection": "The record shapes of a Cursor transcript."
+            }
+          ],
+          "rust_files": [
+            "src/capture.rs",
+            "src/capture/cursor.rs",
+            "tests/it/capture_turns.rs"
+          ],
+          "adaptation": "Such a message starts a turn of its own. A fork's copied turns are not dropped by position but stored once under an id made from the client's own, whichever session is read first, and forgetting the parent reaches them.",
+          "full_application_port": false
         }
       ]
     },
@@ -1650,6 +1675,31 @@
             "tests/it/capture.rs"
           ],
           "adaptation": "Nothing to port. Graphicle capture keeps no offsets and no pending state outside the store. Every Stop, PreCompact and SessionEnd hook hands the whole transcript to a detached graphicle sessions import (src/cli.rs line 1069), which parses the file again and stores each completed turn that is not stored yet, once, under <client>:<session>:<turn> (src/capture.rs lines 17-18). A turn still waiting on a tool result is not complete and is read again on the next pass, and a pass that fails leaves its turns for the next one, so nothing depends on a saved position: restarts lose nothing, a replaced file is simply parsed as it now is, and no tool input is written anywhere but the store. graphicle sessions import --since-hours (import_sessions, src/cli.rs line 924) catches up transcripts whose last hook could not reach the store. claude_code_turns_are_captured_once_under_the_policy (tests/it/capture.rs line 208) pins the incomplete-then-complete turn and the once-only import.",
+          "full_application_port": false
+        },
+        {
+          "commit": "992dbfba958ea4c29fe4c3ee61e126858ce28869",
+          "committed_at": "2026-12-22T23:18:43-08:00",
+          "review": "Reviewed 2026-12-23 against the latest default branch; read only, nothing executed.",
+          "url": "https://github.com/thedotmack/claude-mem/tree/992dbfba958ea4c29fe4c3ee61e126858ce28869",
+          "selected_files": [
+            {
+              "path": "src/cli/adapters/cursor.ts",
+              "sha256": "7571050d7f30149d847b1c6409c98a6b3bae1c65fe11741d011f4618f69b5d9b",
+              "inspection": "deriveCursorTranscriptPath: where Cursor keeps a conversation's transcript and how it names a project's folder; the stop hook's input gives the conversation id and the workspace folders, not the transcript's path."
+            },
+            {
+              "path": "src/services/prompt-import/readers.ts",
+              "sha256": "08ca0aa693e74568d7ebd734c10c8fdba6e077f0c3d2d4cdb6c4a51b82a86cba",
+              "inspection": "openCodeHistoryLayout and readOpenCodeMessages: the tables and message shapes of OpenCode's database in its first and second versions, sub-agent sessions, synthetic parts, and copies in a fork told by their times."
+            }
+          ],
+          "rust_files": [
+            "src/capture/cursor.rs",
+            "src/capture/opencode.rs",
+            "tests/it/capture_clients.rs"
+          ],
+          "adaptation": "Cursor transcripts and OpenCode's database become captured turns under the same policy. A fork's copy of an OpenCode message is followed to the message it was typed as, so that it is stored once.",
           "full_application_port": false
         }
       ]

@@ -170,3 +170,37 @@ fn an_id_forgotten_in_one_source_is_skipped_by_its_namesakes() {
     assert_eq!(import(&one, "b", "Held by both sources, now changed."), 0);
     assert_eq!(import(&notes, "a", "Another source, another document."), 0);
 }
+
+/// `deleted_ids` hides a document and keeps its text, and the reply says so.
+#[test]
+fn an_import_that_deletes_says_what_becomes_of_the_text() {
+    let (_dir, store, w, key, r) = project();
+    let added = store
+        .connector_add(&w, &key, &source(&r, "notes", false))
+        .unwrap();
+    let import = |documents: Value, deleted: Value| {
+        store
+            .import_documents(
+                &w,
+                &key,
+                &json!({"repository_id":r,"connector_id":added["id"],
+                    "documents":documents,"deleted_ids":deleted}),
+            )
+            .unwrap()
+    };
+    let first = import(
+        json!([{"id":"a","title":"Note","content":"One note."}]),
+        json!([]),
+    );
+    assert!(first.get("deleted_text").is_none(), "{first}");
+    assert!(
+        import(json!([]), json!(["unknown"]))
+            .get("deleted_text")
+            .is_none()
+    );
+    let reply = import(json!([]), json!(["a"]));
+    assert!(
+        s(&reply, "deleted_text").contains("source.forget"),
+        "{reply}"
+    );
+}

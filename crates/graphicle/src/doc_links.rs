@@ -58,7 +58,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::{Arc, LazyLock, Mutex, PoisonError},
+    sync::{Arc, LazyLock},
 };
 
 /// The packet field and the evidence facts of the links followed.
@@ -100,8 +100,8 @@ CREATE TABLE IF NOT EXISTS gf_doc_links (
     rung TEXT NOT NULL, producer TEXT NOT NULL, created_at TEXT NOT NULL,
     stale TEXT, baseline TEXT);
 CREATE INDEX IF NOT EXISTS gf_doc_links_document ON gf_doc_links(repository_id,document_id);
-CREATE INDEX IF NOT EXISTS gf_doc_links_file ON gf_doc_links(target_repository_id,target_relpath)
-    WHERE state='linked';
+DROP INDEX IF EXISTS gf_doc_links_file;
+CREATE INDEX IF NOT EXISTS gf_doc_links_target ON gf_doc_links(target_repository_id,target_relpath);
 CREATE INDEX IF NOT EXISTS gf_doc_links_symbol ON gf_doc_links(target_repository_id,stable_id)
     WHERE state='linked';
 CREATE TABLE IF NOT EXISTS gf_doc_link_sources (
@@ -112,7 +112,7 @@ CREATE TABLE IF NOT EXISTS gf_doc_link_sources (
     PRIMARY KEY(repository_id,document_id));
 CREATE TABLE IF NOT EXISTS gf_doc_link_checkpoints (
     repository_id TEXT PRIMARY KEY REFERENCES repo_projects(id) ON DELETE CASCADE,
-    episode TEXT, updated_at TEXT NOT NULL);
+    episode TEXT, updated_at TEXT NOT NULL, names BLOB);
 CREATE TABLE IF NOT EXISTS gf_doc_link_state (
     workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
     rules TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -122,7 +122,8 @@ CREATE TABLE IF NOT EXISTS gf_doc_link_state (
 /// (`gf_doc_links`), one per document read (`gf_doc_link_sources`: what its
 /// rows were computed from, what they depend on and their counts), the
 /// episode of each project that the workspace's rows were last checked
-/// against (`gf_doc_link_checkpoints`) and the rules each workspace's rows
+/// against, with the names it defines ([`Names`]; `gf_doc_link_checkpoints`),
+/// and the rules each workspace's rows
 /// were computed under (`gf_doc_link_state`). They go with their project or
 /// workspace, and a link row with the project it targets.
 ///
@@ -155,6 +156,7 @@ pub fn migrate(db: &Connection) -> Result<()> {
         "dependencies",
         "TEXT NOT NULL DEFAULT '{}'",
     )?;
+    crate::store::ensure_column(db, "gf_doc_link_checkpoints", "names", "BLOB")?;
     // Stale mentions: each row's flag and the baseline it was judged
     // against, and the baselines themselves.
     crate::store::ensure_column(db, "gf_doc_links", "stale", "TEXT")?;
@@ -767,6 +769,7 @@ impl Index {
         for (index, node) in view.nodes().iter().enumerate() {
             let a = &node.attributes;
             if node_text(a, "kind") != "file"
+                && !graphicle_memory::graph::identity::docstring(view, index)
                 && let Some(line) = span::start_line(a)
             {
                 let path = node_relpath(a);
@@ -1093,6 +1096,8 @@ enum Changed {
     /// The labels, and the files' base names, of the definitions whose
     /// recorded rows changed.
     Names(Arc<HashSet<String>>),
+    /// The project was never read before: every name its episode defines.
+    Defines(Arc<Names>),
 }
 
 impl Changed {
@@ -1101,6 +1106,9 @@ impl Changed {
             Self::Nothing => false,
             Self::All => true,
             Self::Names(changed) => names.iter().any(|name| changed.contains(name)),
+            Self::Defines(defined) => names.iter().any(|name| {
+                defined.contains(name_key(DEFINED, name)) || defined.contains(name_key(FILE, name))
+            }),
         }
     }
 }
@@ -1119,6 +1127,12 @@ fn note_row(found: &mut HashSet<String>, label: crate::db::types::ValueRef<'_>, 
     }
 }
 
+/// About the bytes a set of names takes: a name's record and its text, which
+/// is counted at 40 bytes.
+fn held(names: &HashSet<String>) -> usize {
+    names.len() * (size_of::<String>() + 40)
+}
+
 /// `project`'s recorded episodes and their sequence numbers.
 fn sequences(db: &Connection, project: &str) -> Result<HashMap<String, i64>> {
     let mut select =
@@ -1131,20 +1145,112 @@ fn sequences(db: &Connection, project: &str) -> Result<HashMap<String, i64>> {
     Ok(found)
 }
 
-/// The labels, and files' base names, of every node of `project`'s
-/// `episode`. Episodes never change once recorded, so a few are kept per
-/// process.
-fn labels_at(db: &Connection, project: &str, episode: &str) -> Result<Arc<HashSet<String>>> {
-    static KEPT: LazyLock<Mutex<HashMap<String, Arc<HashSet<String>>>>> =
-        LazyLock::new(Default::default);
-    let key = graph_projection::graph_ref(project, episode);
-    if let Some(found) = KEPT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&key)
-    {
-        return Ok(found.clone());
+/// Kinds of name a project defines, as a mention can look them up: a callable
+/// definition's label (a plain name), any code definition's label (a name in
+/// a cited file) and the base name of a file with definitions.
+const CALLABLE: u8 = 1;
+const DEFINED: u8 = 2;
+const FILE: u8 = 3;
+/// Entries the [`Directory`] of one job holds, 8 bytes each (64 MB).
+const DIRECTORY_ENTRIES: usize = 8 << 20;
+/// Bytes of changed names one job holds; a project whose names no longer fit
+/// counts as wholly changed.
+const CHANGED_BYTES: usize = 32 << 20;
+/// The format of the stored [`Names`].
+const NAMES_FORMAT: u8 = 1;
+/// The bits of an entry below the name's hash: the project, in a directory.
+const PLACE_BITS: u64 = 0xffff;
+
+/// The hash of `name` as `kind`, its lowest 16 bits zero: 64-bit FNV-1a with
+/// a final mix. It is stored ([`Names::encode`]), so it never changes without
+/// [`NAMES_FORMAT`]. Two names of one hash only cost opening a project that
+/// has no candidate.
+fn name_key(kind: u8, name: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in std::iter::once(kind).chain(name.bytes()) {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
     }
+    hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (hash ^ (hash >> 31)) & !PLACE_BITS
+}
+
+/// The names one episode defines, as sorted [`name_key`]s: what tells
+/// whether a mention can have a candidate there without opening its graph.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Names(Vec<u64>);
+
+impl Names {
+    fn new(mut keys: Vec<u64>) -> Self {
+        keys.sort_unstable();
+        keys.dedup();
+        keys.shrink_to_fit();
+        Self(keys)
+    }
+    fn contains(&self, key: u64) -> bool {
+        self.0.binary_search(&key).is_ok()
+    }
+    /// The format's number, then each key's upper six bytes, in order.
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + self.0.len() * 6);
+        out.push(NAMES_FORMAT);
+        for key in &self.0 {
+            out.extend_from_slice(&key.to_be_bytes()[..6]);
+        }
+        out
+    }
+    /// `None` for another format, or bytes [`Names::encode`] never writes.
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let (&NAMES_FORMAT, keys) = bytes.split_first()? else {
+            return None;
+        };
+        let (keys, rest) = keys.as_chunks::<6>();
+        let keys: Vec<u64> = keys
+            .iter()
+            .map(|&[a, b, c, d, e, f]| u64::from_be_bytes([a, b, c, d, e, f, 0, 0]))
+            .collect();
+        (rest.is_empty() && keys.is_sorted_by(|a, b| a < b)).then_some(Self(keys))
+    }
+}
+
+/// The attributes of a stored node that decide what a mention can find.
+#[derive(Deserialize)]
+struct Defined {
+    #[serde(default)]
+    label: Value,
+    #[serde(default)]
+    source_file: Value,
+    #[serde(default)]
+    file_type: Value,
+    #[serde(default, rename = "_callable")]
+    callable: Value,
+}
+
+impl Defined {
+    /// The names [`Index::new`] files this node under.
+    fn note(&self, found: &mut Vec<u64>) {
+        let text = |value: &Value| value.as_str().unwrap_or("").to_string();
+        let (label, source) = (text(&self.label), text(&self.source_file));
+        let file_node = !source.is_empty() && label == source.rsplit('/').next().unwrap_or("");
+        if self.file_type != "code" || file_node {
+            return;
+        }
+        let label = symbol_label(&label);
+        if label.is_empty() {
+            return;
+        }
+        found.push(name_key(DEFINED, label));
+        if truthy(Some(&self.callable)) {
+            found.push(name_key(CALLABLE, label));
+        }
+        if let Some(base) = posix(&source).rsplit('/').next().filter(|b| !b.is_empty()) {
+            found.push(name_key(FILE, base));
+        }
+    }
+}
+
+/// The names `project`'s `episode` defines, read from its node rows.
+fn defined_names(db: &Connection, project: &str, episode: &str) -> Result<Names> {
     let known = sequences(db, project)?;
     let at = *known
         .get(episode)
@@ -1152,40 +1258,216 @@ fn labels_at(db: &Connection, project: &str, episode: &str) -> Result<Arc<HashSe
     // The latest episode's nodes are the live rows; an older one's are
     // read as of it, as `graph_projection::load` reads them.
     let sql = if known.values().all(|&sequence| sequence <= at) {
-        "SELECT json_extract(attributes,'$.label'),owner,valid_from_episode,valid_to_episode \
+        "SELECT attributes,valid_from_episode,valid_to_episode \
          FROM gf_nodes WHERE repository_id=? AND valid_to_episode IS NULL"
     } else {
-        "SELECT json_extract(attributes,'$.label'),owner,valid_from_episode,valid_to_episode \
+        "SELECT attributes,valid_from_episode,valid_to_episode \
          FROM gf_nodes WHERE repository_id=?"
     };
     let mut select = db.prepare_cached(sql)?;
     let mut listed = select.query([project])?;
-    let mut found = HashSet::new();
+    let mut found = Vec::new();
+    // Names repeat: a large project is reduced on the way.
+    let mut full = 1 << 20;
     while let Some(row) = listed.next()? {
-        let from: String = row.get(2)?;
-        let to: Option<String> = row.get(3)?;
+        if found.len() >= full {
+            found = Names::new(found).0;
+            full = full.max(found.len() * 2);
+        }
+        let from: String = row.get(1)?;
+        let to: Option<String> = row.get(2)?;
         let live = known.get(&from).is_some_and(|&f| f <= at)
             && to.is_none_or(|to| known.get(&to).is_some_and(|&t| t > at));
         if live {
-            note_row(&mut found, row.get_ref(0)?, &row.get::<_, String>(1)?);
+            serde_json::from_str::<Defined>(&row.get::<_, String>(0)?)?.note(&mut found);
         }
     }
-    let found = Arc::new(found);
-    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-    if kept.len() >= 32 {
-        kept.clear();
+    Ok(Names::new(found))
+}
+
+/// What a mention left without a candidate in its own project looks up in
+/// the others: its name, and the base name of the file it cites.
+struct Wanted {
+    name: u64,
+    file: Option<u64>,
+}
+
+impl Wanted {
+    /// `None` for a mention that has no candidate anywhere.
+    fn of(mention: &Mention) -> Option<Self> {
+        let name = strip(mention.names.last()?);
+        if name.is_empty() {
+            return None;
+        }
+        Some(match &mention.path {
+            None => Self {
+                name: name_key(CALLABLE, name),
+                file: None,
+            },
+            // A path that ends in a dot segment is left to the resolver.
+            Some(path) => Self {
+                name: name_key(DEFINED, name),
+                file: posix(path)
+                    .rsplit('/')
+                    .next()
+                    .filter(|base| !["", ".", ".."].contains(base))
+                    .map(|base| name_key(FILE, base)),
+            },
+        })
     }
-    kept.insert(key, found.clone());
-    Ok(found)
+    fn within(&self, contains: impl Fn(u64) -> bool) -> bool {
+        contains(self.name) && self.file.is_none_or(contains)
+    }
+}
+
+/// Which projects of the workspace define a name, for one job.
+///
+/// Every project's [`Names`] are merged into one sorted list, each entry the
+/// name's hash and the project's place, so a name costs one search however
+/// many projects there are. It is built once, when a mention first needs
+/// another project: each set comes from the project's checkpoint, where the
+/// job that read that episode left it, and only a project that moved since
+/// has its nodes read. The list holds at most `capacity` entries, and as many
+/// again are held of the sets read from node rows until they are stored. The
+/// sets of projects past that are read again, one at a time, for each document
+/// that looks a name up, which links the same and only takes longer.
+struct Directory {
+    capacity: usize,
+    places: std::cell::OnceCell<Places>,
+    /// Sets read from node rows in this job, by project with their episode,
+    /// for the checkpoints ([`write_all`]); at most `capacity` entries.
+    read: std::cell::RefCell<BTreeMap<String, (String, Arc<Names>)>>,
+}
+
+#[derive(Default)]
+struct Places {
+    /// Sorted: a name's hash, its lowest 16 bits the project's index.
+    entries: Vec<u64>,
+    /// Projects whose sets did not fit.
+    beyond: Vec<usize>,
+    /// Projects whose names cannot be read: they are opened to find out.
+    unreadable: Vec<usize>,
+}
+
+impl Directory {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            places: Default::default(),
+            read: Default::default(),
+        }
+    }
+
+    /// The names `project`'s `episode` defines: this job's reading, else the
+    /// checkpoint's when it is of that episode, else the node rows'.
+    fn names(&self, db: &Connection, project: &str, episode: &str) -> Result<Arc<Names>> {
+        if let Some((_, names)) = self
+            .read
+            .borrow()
+            .get(project)
+            .filter(|(read, _)| read == episode)
+        {
+            return Ok(names.clone());
+        }
+        let mut select = db.prepare_cached(
+            "SELECT names FROM gf_doc_link_checkpoints WHERE repository_id=? AND episode=? AND names IS NOT NULL",
+        )?;
+        let mut kept = select.query(params![project, episode])?;
+        if let Some(row) = kept.next()?
+            && let Some(names) = Names::decode(&row.get::<_, Vec<u8>>(0)?)
+        {
+            return Ok(Arc::new(names));
+        }
+        let names = Arc::new(defined_names(db, project, episode)?);
+        let mut read = self.read.borrow_mut();
+        let held: usize = read.values().map(|(_, names)| names.0.len()).sum();
+        if held + names.0.len() <= self.capacity {
+            read.insert(project.to_string(), (episode.to_string(), names.clone()));
+        }
+        Ok(names)
+    }
+
+    fn places(&self, db: &Connection, projects: &[Project]) -> &Places {
+        self.places.get_or_init(|| {
+            let mut places = Places::default();
+            for (index, project) in projects.iter().enumerate() {
+                let Some(episode) = project.episode.as_deref() else {
+                    continue;
+                };
+                match self.names(db, &project.id, episode) {
+                    Ok(names)
+                        if index as u64 <= PLACE_BITS
+                            && places.entries.len() + names.0.len() <= self.capacity =>
+                    {
+                        places.entries.reserve_exact(names.0.len());
+                        places
+                            .entries
+                            .extend(names.0.iter().map(|key| key | index as u64));
+                    }
+                    Ok(_) => places.beyond.push(index),
+                    Err(_) => places.unreadable.push(index),
+                }
+            }
+            places.entries.sort();
+            places
+        })
+    }
+
+    /// The projects, except `own`, that may hold a candidate for one of
+    /// `wanted`: every one that does, and one that does not only when two
+    /// names share a hash or its names cannot be read.
+    fn defining(
+        &self,
+        db: &Connection,
+        projects: &[Project],
+        wanted: &[Wanted],
+        own: usize,
+    ) -> BTreeSet<usize> {
+        if wanted.is_empty() {
+            return BTreeSet::new();
+        }
+        let places = self.places(db, projects);
+        let entries = &places.entries;
+        let mut found: BTreeSet<usize> = places.unreadable.iter().copied().collect();
+        for name in wanted {
+            let first = entries.partition_point(|&entry| entry < name.name);
+            for entry in entries[first..]
+                .iter()
+                .take_while(|&&entry| entry & !PLACE_BITS == name.name)
+            {
+                let place = entry & PLACE_BITS;
+                if name
+                    .file
+                    .is_none_or(|file| entries.binary_search(&(file | place)).is_ok())
+                {
+                    found.insert(place as usize);
+                }
+            }
+        }
+        for &index in &places.beyond {
+            let project = &projects[index];
+            let episode = project.episode.as_deref().unwrap_or_default();
+            if self.names(db, &project.id, episode).map_or(true, |names| {
+                wanted.iter().any(|w| w.within(|key| names.contains(key)))
+            }) {
+                found.insert(index);
+            }
+        }
+        found.remove(&own);
+        found
+    }
 }
 
 /// What changed in `project` between episode `from` (its checkpoint) and
 /// `to` (its reading now): the names of every node row that the episodes
 /// recorded between them opened or closed. That covers any difference
 /// between the two, whichever way the reading moved. A first reading counts
-/// everything it defines as new.
+/// everything it defines as new. Names that take more than `room` bytes are
+/// not held: the project counts as wholly changed.
 fn changed(
     db: &Connection,
+    directory: &Directory,
+    room: usize,
     project: &str,
     from: Option<&str>,
     to: Option<&str>,
@@ -1193,7 +1475,14 @@ fn changed(
     let (from, to) = match (from, to) {
         (from, to) if from == to => return Ok(Changed::Nothing),
         (_, None) => return Ok(Changed::All),
-        (None, Some(to)) => return Ok(Changed::Names(labels_at(db, project, to)?)),
+        (None, Some(to)) => {
+            let names = directory.names(db, project, to)?;
+            return Ok(if names.0.len() * 8 <= room {
+                Changed::Defines(names)
+            } else {
+                Changed::All
+            });
+        }
         (Some(from), Some(to)) => (from, to),
     };
     let known = sequences(db, project)?;
@@ -1209,6 +1498,9 @@ fn changed(
     let mut found = HashSet::new();
     while let Some(row) = listed.next()? {
         note_row(&mut found, row.get_ref(0)?, &row.get::<_, String>(1)?);
+        if held(&found) > room {
+            return Ok(Changed::All);
+        }
     }
     Ok(Changed::Names(Arc::new(found)))
 }
@@ -1284,6 +1576,8 @@ struct Plan {
     rules_current: bool,
     /// [`fingerprint`] as the plan read it.
     fingerprint: Value,
+    /// Which projects define a name.
+    directory: Directory,
 }
 
 fn object(db: &Connection, repository: &str, sha: &str) -> Result<Option<String>> {
@@ -1450,6 +1744,9 @@ struct Checker<'a> {
     projects: &'a [Project],
     by_id: &'a HashMap<String, usize>,
     checkpoints: &'a HashMap<String, Option<String>>,
+    directory: &'a Directory,
+    /// Bytes of changed names this job may still hold.
+    room: usize,
     retired: bool,
     changes: HashMap<usize, Changed>,
     manifests: HashMap<usize, Option<BTreeMap<String, String>>>,
@@ -1464,11 +1761,18 @@ impl Checker<'_> {
             let from = self.checkpoints.get(&project.id).cloned().flatten();
             let found = changed(
                 self.db,
+                self.directory,
+                self.room,
                 &project.id,
                 from.as_deref(),
                 project.episode.as_deref(),
             )
             .unwrap_or(Changed::All);
+            self.room -= match &found {
+                Changed::Names(names) => held(names),
+                Changed::Defines(names) => names.0.len() * 8,
+                Changed::Nothing | Changed::All => 0,
+            };
             self.changes.insert(index, found);
         }
         &self.changes[&index]
@@ -1569,11 +1873,14 @@ fn plan(db: &Connection, workspace: &str) -> Result<Plan> {
         params![workspace, RULES],
     )?
     .is_some();
+    let directory = Directory::new(DIRECTORY_ENTRIES);
     let mut checker = Checker {
         db,
         projects: &projects,
         by_id: &by_id,
         checkpoints: &checkpoints,
+        directory: &directory,
+        room: CHANGED_BYTES,
         retired: !retired.is_empty(),
         changes: HashMap::new(),
         manifests: HashMap::new(),
@@ -1634,6 +1941,7 @@ fn plan(db: &Connection, workspace: &str) -> Result<Plan> {
         retired,
         rules_current,
         fingerprint,
+        directory,
     })
 }
 
@@ -1647,14 +1955,23 @@ enum View {
     Unavailable,
 }
 
-/// Open the resolution view of `project`'s episode once per job; one that
-/// cannot be read leaves the project out instead of failing the job.
+#[cfg(test)]
+thread_local! {
+    /// How many views this thread has opened.
+    static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Open the resolution view of `project`'s episode, once for the documents of
+/// one project ([`compute`]); one that cannot be read leaves the project out
+/// instead of failing the job.
 fn open(db: &Connection, project: &Project, views: &mut HashMap<String, View>) {
     if views.contains_key(&project.id) {
         return;
     }
+    #[cfg(test)]
+    OPENED.with(|opened| opened.set(opened.get() + 1));
     let view = match &project.episode {
-        Some(episode) => match graph_projection::resident(db, &project.id, episode) {
+        Some(episode) => match graph_projection::passing(db, &project.id, episode) {
             Ok(graph) => View::Ready(Box::new(Index::new(&project.id, episode, graph))),
             Err(_) => View::Unavailable,
         },
@@ -1682,13 +1999,30 @@ struct Resolved {
 /// document's own project is opened when it has mentions; another project
 /// only when a mention found no candidate in its own and the other project
 /// defines that name at all (its labels, read without opening its graph).
+/// Views hold whole graphs, so a project's own is closed after its last
+/// document. One that another project's documents were looked up in stays open:
+/// a name that many projects define is looked up in all of them for every
+/// project, and opening them each time took far longer than the rest of the
+/// job. So a graph is opened at most twice, and the graphs of a workspace are
+/// all open at once only when its documents name symbols of all projects.
 fn compute(db: &Connection, plan: &Plan) -> Resolved {
     let mut views: HashMap<String, View> = HashMap::new();
     let mut windows: HashMap<(String, String), Option<Window>> = HashMap::new();
     let mut files: Lines = HashMap::new();
     let mut out = Resolved::default();
+    let mut shared: HashSet<String> = HashSet::new();
+    let mut open_for = "";
     for document in &plan.documents {
         let project = &plan.projects[plan.by_id[&document.project]];
+        if open_for != project.id {
+            shared.extend(views.keys().filter(|id| *id != open_for).cloned());
+            if !shared.contains(open_for)
+                && let Some(View::Unavailable) = views.remove(open_for)
+            {
+                out.unavailable.insert(open_for.to_string());
+            }
+            open_for = &project.id;
+        }
         match compute_one(
             db,
             plan,
@@ -1704,11 +2038,12 @@ fn compute(db: &Connection, plan: &Plan) -> Resolved {
                 .push((document.project.clone(), document.id.clone())),
         }
     }
-    out.unavailable = views
-        .iter()
-        .filter(|(_, view)| matches!(view, View::Unavailable))
-        .map(|(id, _)| id.clone())
-        .collect();
+    out.unavailable.extend(
+        views
+            .into_iter()
+            .filter(|(_, view)| matches!(view, View::Unavailable))
+            .map(|(id, _)| id),
+    );
     out
 }
 
@@ -1764,29 +2099,16 @@ fn compute_one(
             .collect(),
     };
     // Then the other projects that define a name left without a candidate.
-    let mut needed: BTreeSet<usize> = BTreeSet::new();
+    let mut wanted: Vec<Wanted> = Vec::new();
     for (mention, outcome) in mentions.iter().zip(&own) {
-        if outcome.is_some() {
-            continue;
-        }
-        dependencies.elsewhere.extend(mention_names(mention));
-        let Some(name) = mention.names.last().map(|name| strip(name)) else {
-            continue;
-        };
-        for (index, other) in plan.projects.iter().enumerate() {
-            let Some(episode) = other.episode.as_deref().filter(|_| other.id != project.id) else {
-                continue;
-            };
-            // A project whose labels cannot be read is opened to find out.
-            let defines = match labels_at(db, &other.id, episode) {
-                Ok(labels) => labels.contains(name),
-                Err(_) => true,
-            };
-            if defines {
-                needed.insert(index);
-            }
+        if outcome.is_none() {
+            dependencies.elsewhere.extend(mention_names(mention));
+            wanted.extend(Wanted::of(mention));
         }
     }
+    let needed = plan
+        .directory
+        .defining(db, &plan.projects, &wanted, plan.by_id[&project.id]);
     for &index in &needed {
         open(db, &plan.projects[index], views);
     }
@@ -2110,10 +2432,12 @@ pub fn relink(
     principal: &str,
     leased: impl Fn(&Connection) -> Result<()>,
 ) -> Result<Value> {
-    let (plan, resolved) = store.read(|db| {
-        let plan = plan(db, workspace)?;
-        let resolved = compute(db, &plan);
-        Ok((plan, resolved))
+    let (plan, resolved) = crate::phase::phase("link_documents", || {
+        store.read(|db| {
+            let plan = plan(db, workspace)?;
+            let resolved = compute(db, &plan);
+            Ok((plan, resolved))
+        })
     })?;
     write_all(store, workspace, principal, &leased, &plan, &resolved)
 }
@@ -2273,8 +2597,15 @@ fn write_all(
             for (project, episode) in &advance {
                 db.execute(
                     "INSERT INTO gf_doc_link_checkpoints(repository_id,episode,updated_at) VALUES(?,?,?) \
-                     ON CONFLICT(repository_id) DO UPDATE SET episode=excluded.episode,updated_at=excluded.updated_at",
+                     ON CONFLICT(repository_id) DO UPDATE SET episode=excluded.episode,updated_at=excluded.updated_at,names=NULL",
                     params![project, episode, stamp],
+                )?;
+            }
+            // The names read from node rows, for the jobs to come.
+            for (project, (episode, names)) in plan.directory.read.borrow().iter() {
+                db.execute(
+                    "UPDATE gf_doc_link_checkpoints SET names=? WHERE repository_id=? AND episode=?",
+                    params![names.encode(), project, episode],
                 )?;
             }
             for project in &plan.retired {
@@ -2663,14 +2994,15 @@ pub(crate) fn window_with(
 /// The paragraph around `[a, b)` (between blank lines), at most
 /// [`PARAGRAPH_BYTES`] on each side of the mention.
 fn paragraph(content: &str, a: usize, b: usize) -> (usize, usize) {
-    let mut start = content[..a].rfind("\n\n").map_or(0, |n| n + 2);
+    use graphicle_memory::text::{blank_line, last_blank_line};
+    let mut start = last_blank_line(&content[..a]).map_or(0, |(_, after)| after);
     if a - start > PARAGRAPH_BYTES {
         start = a - PARAGRAPH_BYTES;
         while !content.is_char_boundary(start) {
             start += 1;
         }
     }
-    let mut end = content[b..].find("\n\n").map_or(content.len(), |n| b + n);
+    let mut end = blank_line(&content[b..]).map_or(content.len(), |(end, _)| b + end);
     if end - b > PARAGRAPH_BYTES {
         end = b + PARAGRAPH_BYTES;
         while !content.is_char_boundary(end) {
@@ -3891,6 +4223,59 @@ mod tests {
         }
     }
 
+    /// A name that every project defines is looked up in all of them for each
+    /// project's documents. Their graphs are opened for the first and stay
+    /// open, instead of all of them once for every project.
+    #[test]
+    fn graphs_that_several_projects_name_are_opened_at_most_twice() {
+        const PROJECTS: usize = 6;
+        let mut unit = Unit::new();
+        for n in 0..PROJECTS {
+            if n > 0 {
+                let name = format!("unit-{n}");
+                let registered = unit
+                    .store
+                    .register(
+                        &unit.workspace,
+                        &unit.key,
+                        &json!({"project_key":name,"name":name}),
+                    )
+                    .unwrap();
+                unit.repo = s(&registered, "id").to_string();
+            }
+            let (module, page) = (
+                format!("p{n}/wire.py"),
+                format!("# P\n\nSee `p{}.wire.parse`.\n", (n + 1) % PROJECTS),
+            );
+            unit.sync(&[
+                (module.as_str(), "def parse(line):\n    return line\n"),
+                ("docs/a.md", page.as_str()),
+            ]);
+            unit.project();
+        }
+        let before = OPENED.with(std::cell::Cell::get);
+        let resolved = unit
+            .store
+            .read(|db| {
+                let planned = plan(db, &unit.workspace)?;
+                Ok(compute(db, &planned))
+            })
+            .unwrap();
+        let opened = OPENED.with(std::cell::Cell::get) - before;
+        assert_eq!(resolved.computed.len(), PROJECTS);
+        assert!(
+            resolved
+                .computed
+                .iter()
+                .all(|document| document.counts["cross_project"] == 1),
+            "every page links into the next project"
+        );
+        assert!(
+            (PROJECTS..=2 * PROJECTS).contains(&opened),
+            "{opened} graphs were opened for {PROJECTS} projects"
+        );
+    }
+
     /// Rows planned against an episode
     /// that a projection has replaced by the time they would be written are
     /// not written; another `link` job is queued, which reads the new one.
@@ -3967,6 +4352,149 @@ mod tests {
             )),
             2
         );
+    }
+
+    #[test]
+    fn stored_names_read_back_and_their_hashes_never_change() {
+        // Stored by earlier jobs: another value needs another `NAMES_FORMAT`.
+        assert_eq!(name_key(CALLABLE, "parse_header"), 0x69b2_94df_80fd_0000);
+        assert_eq!(name_key(DEFINED, "parse_header"), 0x669d_5956_e6da_0000);
+        assert_eq!(name_key(FILE, "wire.py"), 0x5746_5098_c74f_0000);
+        let keys = |names: &[&str]| names.iter().map(|n| name_key(DEFINED, n)).collect();
+        let names = Names::new(keys(&["b", "a", "c", "a"]));
+        assert_eq!(names.0.len(), 3);
+        let stored = names.encode();
+        assert_eq!(stored.len(), 1 + 3 * 6);
+        assert_eq!(Names::decode(&stored).as_ref(), Some(&names));
+        assert_eq!(
+            Names::decode(&Names::default().encode()),
+            Some(Names::default())
+        );
+        assert_eq!(Names::decode(&[]), None);
+        assert_eq!(Names::decode(&stored[..stored.len() - 1]), None);
+        let mut other = stored;
+        other[0] = NAMES_FORMAT + 1;
+        assert_eq!(Names::decode(&other), None);
+    }
+
+    #[test]
+    fn a_node_is_named_as_the_resolver_files_it() {
+        let noted = |attributes: Value| {
+            let mut found = Vec::new();
+            serde_json::from_str::<Defined>(&attributes.to_string())
+                .unwrap()
+                .note(&mut found);
+            Names::new(found)
+        };
+        let method = json!({"label":".read()","source_file":"src\\wire.py","file_type":"code","_callable":true,"more":[1]});
+        assert_eq!(
+            noted(method.clone()),
+            Names::new(vec![
+                name_key(CALLABLE, "read"),
+                name_key(DEFINED, "read"),
+                name_key(FILE, "wire.py")
+            ])
+        );
+        let mut class = method.clone();
+        class["_callable"] = json!(false);
+        assert!(!noted(class).contains(name_key(CALLABLE, "read")));
+        for (key, value) in [
+            ("file_type", json!("document")),
+            ("label", json!("()")),
+            ("label", json!(null)),
+        ] {
+            let mut other = method.clone();
+            other[key] = value;
+            assert_eq!(noted(other), Names::default());
+        }
+        let file = json!({"label":"wire.py","source_file":"src/wire.py","file_type":"code"});
+        assert_eq!(noted(file), Names::default());
+    }
+
+    /// A directory that holds nothing reads each project's names from the
+    /// store and finds the same projects; the job after one that read a
+    /// project's nodes finds its names beside the checkpoint.
+    #[test]
+    fn a_directory_past_its_capacity_finds_the_same_projects() {
+        let mut unit = Unit::new();
+        let page =
+            "# A\n\n`only_b`, `both`, `src/c.py::only_c`, `src/b.py::only_c` and `nowhere`.\n";
+        unit.sync(&[("docs/a.md", page), ("a.py", "def own():\n    return 0\n")]);
+        crate::jobs::drain_projection(&unit.store, &unit.repo).unwrap();
+        for (key, path, text) in [
+            (
+                "b",
+                "src/b.py",
+                "def only_b():\n    return 0\n\n\ndef both():\n    return 0\n",
+            ),
+            (
+                "c",
+                "src/c.py",
+                "def only_c():\n    return 0\n\n\ndef both():\n    return 0\n",
+            ),
+            ("d", "src/d.py", "def other():\n    return 0\n"),
+        ] {
+            let args = json!({"project_key":key,"name":key});
+            let registered = unit
+                .store
+                .register(&unit.workspace, &unit.key, &args)
+                .unwrap();
+            unit.repo = s(&registered, "id").to_string();
+            unit.sync(&[(path, text)]);
+            crate::jobs::drain_projection(&unit.store, &unit.repo).unwrap();
+        }
+        // The page's names were looked up in every project, and kept.
+        unit.store
+            .transaction(|db| Ok(db.execute("DELETE FROM gf_doc_link_sources", [])?))
+            .unwrap();
+        unit.store
+            .read(|db| {
+                let mut planned = plan(db, &unit.workspace)?;
+                assert_eq!(planned.documents.len(), 1);
+                let outcomes = |planned: &Plan| -> Vec<Outcome> {
+                    let resolved = compute(db, planned);
+                    assert!(resolved.failed.is_empty() && resolved.unavailable.is_empty());
+                    let rows = &resolved.computed[0].rows;
+                    rows.iter().map(|row| row.outcome.clone()).collect()
+                };
+                let found = outcomes(&planned);
+                assert!(matches!(&found[0], Outcome::Linked(target, "workspace") if target.relpath == "src/b.py"));
+                assert_eq!(found[1], Outcome::Ambiguous(2, "workspace"));
+                assert!(matches!(&found[2], Outcome::Linked(target, "workspace") if target.relpath == "src/c.py"));
+                assert_eq!(found[3..], [Outcome::Unresolved, Outcome::Unresolved]);
+                let wanted: Vec<Wanted> = markdown(page).iter().filter_map(Wanted::of).collect();
+                let both = BTreeSet::from(["src/b.py".to_string(), "src/c.py".to_string()]);
+                let look = |planned: &Plan| {
+                    let projects = &planned.projects;
+                    let own = planned.by_id[&planned.documents[0].project];
+                    let near = planned.directory.defining(db, projects, &wanted, own);
+                    let ids = near.iter().map(|&i| {
+                        projects[i].heads.keys().next().cloned().unwrap_or_default()
+                    });
+                    ids.collect::<BTreeSet<_>>()
+                };
+                assert_eq!(look(&planned), both);
+                planned.directory = Directory::new(0);
+                assert_eq!(look(&planned), both);
+                assert!(planned.directory.places(db, &planned.projects).entries.is_empty());
+                assert_eq!(outcomes(&planned), found);
+                Ok(())
+            })
+            .unwrap();
+        // The job stores what it read, and the next one reads no node row.
+        crate::doc_links::relink(&unit.store, &unit.workspace, &unit.owner(), |_| Ok(())).unwrap();
+        unit.store
+            .read(|db| {
+                let planned = plan(db, &unit.workspace)?;
+                for project in &planned.projects {
+                    let episode = project.episode.as_deref().unwrap();
+                    let names = planned.directory.names(db, &project.id, episode)?;
+                    assert_eq!(*names, defined_names(db, &project.id, episode)?);
+                }
+                assert!(planned.directory.read.borrow().is_empty());
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

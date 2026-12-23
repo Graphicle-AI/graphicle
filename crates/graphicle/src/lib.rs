@@ -1,3 +1,11 @@
+// The engine and the memory library's grammar pack define the same C functions
+// for about 50 grammars (`tree_sitter_python`), and the linker keeps the copy
+// of the library that comes first. rustc puts the libraries this crate names
+// later first, so naming the memory library here, before any module, puts the
+// engine's own grammars first: the ones its tests run with.
+// tests/it/grammar_copies.rs fails when another order links others.
+extern crate graphicle_memory as _;
+
 pub mod agent_detect;
 pub mod agent_files;
 pub mod agent_instructions;
@@ -8,15 +16,19 @@ pub mod archive;
 pub mod archived;
 pub mod atlassian;
 pub mod auto_observe;
+mod cached_texts;
 pub mod capture;
+pub mod claim_targets;
 pub mod claims;
 pub mod cli;
 pub mod code_graph_arm;
 pub mod code_pack;
 pub mod code_question;
 pub mod codex_config;
+pub mod composition;
 pub mod computer;
 pub mod connectors;
+pub mod conversations;
 pub mod core_capabilities;
 pub mod db;
 pub mod db_tls;
@@ -41,6 +53,7 @@ pub mod graph_projection;
 pub mod graph_tools;
 pub mod identifier_arm;
 pub mod identifier_route;
+pub mod import_links;
 pub mod import_sqlite;
 pub mod indexed_query;
 pub mod ingestion;
@@ -56,7 +69,9 @@ pub mod memory;
 pub mod memory_evidence;
 /// The memory namespace of a request; built only inside [`store`].
 pub use store::scope as memory_scope;
+pub mod metadata_filter;
 pub mod metering;
+pub mod missing_sources;
 pub mod model;
 pub mod muse_code;
 pub mod namespace_owner;
@@ -65,17 +80,20 @@ pub mod oauth;
 pub mod observer;
 pub mod offboard;
 pub mod operations;
+pub mod outgoing;
 pub mod packs;
 pub mod passage_index;
 pub mod permissions;
 pub mod phase;
 pub mod pixel;
 pub mod platform;
+mod private_turns;
 pub mod product;
 pub mod project_wiki;
 pub mod projection;
 pub mod prompt_context;
 pub mod prompt_hook;
+pub mod prompt_rules;
 pub mod query;
 pub mod query_file;
 pub mod query_graph;
@@ -84,6 +102,10 @@ pub mod request_tally;
 pub mod retention;
 pub mod review;
 pub mod search;
+pub mod serve_jobs;
+pub mod session_commits;
+mod session_forget;
+pub mod session_memory;
 pub mod settings;
 pub mod setup;
 pub mod source_age;
@@ -92,9 +114,12 @@ pub mod store;
 pub mod store_compat;
 pub mod structured_memory;
 pub mod symbol_links;
+pub mod symbol_renames;
 pub mod symbols;
+pub mod sync_wait;
 pub mod temporal_graph;
 pub mod terminal;
+pub mod untrusted;
 pub mod update_notice;
 pub mod vault;
 pub mod vector;

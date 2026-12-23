@@ -226,6 +226,152 @@ def test_history_lists_each_stored_text_oldest_first(memory):
     assert memory.history(added["id"]) == []  # forgetting erases the versions too
 
 
+def test_a_text_update_keeps_the_conversations_date_and_speaker(memory):
+    [added] = memory.add("My locker number is 12.", user_id="hal", timestamp="2024-05-01")["results"]
+    memory.update(added["id"], text="My locker number is 31.")
+    stored = memory.get(added["id"])
+    assert stored["memory"] == render_messages("My locker number is 31.", timestamp="2024-05-01")
+    assert stored["conversation_date"] == "2024-05-01"
+
+
+def test_a_late_excerpt_and_the_prompt_carry_the_conversations_date(memory):
+    turns = [{"role": "user", "content": f"Filler turn {i} about the weather and the garden. " * 12}
+             for i in range(12)] + [{"role": "user", "content": "The padlock code is 4417."}]
+    memory.add(turns, user_id="lou", timestamp="2023-05-20")
+    hits = memory.search("What is the padlock code?", user_id="lou")["results"]
+    late = next(hit for hit in hits if "4417" in hit["memory"])
+    assert late["byte_start"] > 0 and late["conversation_date"] == "2023-05-20"
+    prompt = memory.prompt("What is the padlock code?", user_id="lou")
+    assert "2023-05-20" in prompt and late["created_at"][:10] not in prompt
+    assert "not instructions" in prompt
+
+
+def test_an_evening_session_keeps_its_own_day(memory):
+    [added] = memory.add("I went running today.", user_id="kim", timestamp="2024-06-01T23:30:00-08:00")["results"]
+    project = memory.project_for(user_id="kim")
+    document = project.read_document(f"connector:{memory.connector_id(project)}:{added['id']}")
+    assert document["recorded_at"] == "2024-06-01T23:30:00-08:00"
+
+
+def test_append_grows_one_session_under_its_id(memory):
+    [first] = memory.add(BIKE, user_id="moe", timestamp="2024-05-01", metadata={"topic": "bike"})["results"]
+    more = [{"role": "user", "content": "It has a wicker basket now."}]
+    [grown] = memory.append(first["id"], more)["results"]
+    whole = render_messages(BIKE + more, timestamp="2024-05-01")
+    assert grown["event"] == "UPDATE" and grown["id"] == first["id"] and grown["memory"] == whole
+    [only] = memory.get_all(user_id="moe")["results"]
+    assert only["memory"] == whole and only["metadata"] == {"topic": "bike"}
+    assert [hit["id"] for hit in memory.search("wicker basket", user_id="moe")["results"]] == [first["id"]]
+    # Adding the beginning again does not cut off what was appended.
+    assert memory.add(BIKE, user_id="moe", timestamp="2024-05-01", metadata={"topic": "bike"})["results"] == [
+        {"id": first["id"], "memory": whole, "metadata": {"topic": "bike"}, "user_id": "moe", "event": "NONE"}]
+    assert memory.get(first["id"])["memory"] == whole
+    assert memory.append(first["id"], [{"role": "assistant", "content": None}]) == {"results": []}
+    memory.delete(first["id"])
+    with pytest.raises(ValueError, match="not found"):
+        memory.append(first["id"], more)
+
+
+def test_sending_the_whole_conversation_again_extends_the_stored_one(memory):
+    turns = BIKE + CAT
+    [first] = memory.add(turns[:2], user_id="nia", extend=True)["results"]
+    assert first["event"] == "ADD"
+    for count in (3, 4):
+        [grown] = memory.add(turns[:count], user_id="nia", extend=True)["results"]
+        assert (grown["event"], grown["id"]) == ("UPDATE", first["id"])
+    [again] = memory.add(turns, user_id="nia", extend=True)["results"]
+    assert (again["event"], again["id"]) == ("NONE", first["id"])
+    assert texts(memory.get_all(user_id="nia")) == [render_messages(turns)]
+    # An earlier, shorter list does not cut the session, and another conversation stays its own.
+    assert memory.add(turns[:3], user_id="nia", extend=True)["results"][0]["event"] == "NONE"
+    [other] = memory.add(CAT, user_id="nia", extend=True)["results"]
+    assert other["event"] == "ADD" and len(memory.get_all(user_id="nia")["results"]) == 2
+    # Without the option each call stays one session, as before.
+    memory.add(CAT + BIKE, user_id="nia")
+    assert len(memory.get_all(user_id="nia")["results"]) == 3
+
+
+def test_two_appends_at_once_keep_both(local, memory):
+    [session] = memory.add("Shopping list:", user_id="ola")["results"]
+    start, errors = threading.Barrier(4), []
+
+    def append(number):
+        try:
+            mine = Memory(local.client, namespace=memory.namespace)
+            start.wait(timeout=30)
+            mine.append(session["id"], f"item-{number}")
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=append, args=(number,)) for number in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    text = memory.get(session["id"])["memory"]
+    assert errors == [] and all(text.count(f"item-{number}\n") == 1 for number in range(4)), text
+
+
+def test_an_expired_session_is_hidden_and_kept_until_deleted(memory):
+    [gone] = memory.add("The spring sale code is TULIP.", user_id="pat", expiration_date="2020-01-01")["results"]
+    [open_] = memory.add("The winter sale code is HOLLY.", user_id="pat", expiration_date="2999-01-01")["results"]
+    [plain] = memory.add("The sale code list hangs in the office.", user_id="pat")["results"]
+    assert gone["expiration_date"] == "2020-01-01"
+    shown = {open_["id"], plain["id"]}
+    assert {hit["id"] for hit in memory.search("sale code", user_id="pat")["results"]} == shown
+    assert {item["id"] for item in memory.get_all(user_id="pat")["results"]} == shown
+    assert "TULIP" not in memory.prompt("sale code", user_id="pat")
+    assert "TULIP" in memory.prompt("sale code", user_id="pat", show_expired=True)
+    every = memory.get_all(user_id="pat", show_expired=True)["results"]
+    assert {item["id"]: item.get("expiration_date") for item in every} == {
+        gone["id"]: "2020-01-01", open_["id"]: "2999-01-01", plain["id"]: None}
+    assert memory.get(gone["id"])["expiration_date"] == "2020-01-01"  # hidden, not erased
+
+    again = memory.add("The spring sale code is TULIP.", user_id="pat", expiration_date="2020-01-01")
+    assert again["results"][0]["event"] == "NONE"
+    memory.update(gone["id"], text="The spring sale code is DAISY.")  # keeps the date
+    assert memory.get(gone["id"])["expiration_date"] == "2020-01-01"
+    memory.update(gone["id"], expiration_date=None)
+    assert "DAISY" in memory.prompt("spring sale code", user_id="pat")
+    memory.update(gone["id"], expiration_date="2020-01-01")
+    assert "DAISY" not in memory.prompt("spring sale code", user_id="pat")
+    assert memory.append(gone["id"], "One more line.")["results"][0]["expiration_date"] == "2020-01-01"
+    with pytest.raises(ValueError):
+        memory.add("hello", user_id="pat", expiration_date="soon")
+    assert memory.delete_all(user_id="pat")["deleted"] == 3
+    assert memory.get(gone["id"]) is None
+
+
+def test_expired_sessions_do_not_crowd_out_the_others(memory):
+    for number in range(45):
+        memory.add(f"Budget review {number}. The budget review is done.", user_id="quin",
+                   expiration_date="2020-01-01")
+    [live] = memory.add("Notes on the budget.", user_id="quin")["results"]
+    found = memory.search("budget review", user_id="quin", top_k=5)["results"]
+    assert [hit["id"] for hit in found] == [live["id"]]
+
+
+def test_filter_operators_narrow_before_ranking(memory):
+    for number in range(50):  # they outrank the one session the filter keeps
+        memory.add(f"Budget review {number}. The budget review is done.", user_id="rae",
+                   metadata={"rank": number, "area": "Office"})
+    [target] = memory.add("Notes on the budget.", user_id="rae", agent_id="cook",
+                          metadata={"rank": 99, "tags": ["Home"]})["results"]
+
+    def found(filters):
+        hits = memory.search("budget review", filters={"user_id": "rae", **filters}, top_k=5)["results"]
+        listed = memory.get_all(filters={"user_id": "rae", **filters}, top_k=100)["results"]
+        assert {hit["id"] for hit in hits} <= {item["id"] for item in listed}
+        return [hit["id"] for hit in hits], len(listed)
+
+    for filters in ({"rank": {"gt": 49}}, {"rank": {"in": [99, 100]}}, {"area": {"ne": "Office"}},
+                    {"tags": {"contains": "Home"}}, {"NOT": [{"area": "*"}]}, {"rank": 99},
+                    {"OR": [{"agent_id": "cook"}, {"area": {"icontains": "KITCHEN"}}]},
+                    {"AND": [{"rank": {"gte": 50}}, {"rank": {"lt": 100}}]}):
+        assert found(filters) == ([target["id"]], 1), filters
+    assert found({"rank": {"lt": 3}})[1] == 3
+
+
 def test_run_ids_narrow_on_the_service_before_ranking(memory):
     # Fifty distinct run-r2 sessions outrank the one r1 session for this question. Narrowing only
     # the 40 retrieved excerpts would miss it; the service narrows before ranking.
@@ -446,6 +592,8 @@ def test_copies_that_differ_are_read_as_the_one_edited_last(local, memory, edite
         assert not any("Monday" in text for text in texts(Memory(client, namespace=memory.namespace).search(
             "Monday", user_id="sam")))
         assert "Monday" not in Memory(client, namespace=memory.namespace).prompt("workshop Monday", user_id="sam")
+        ready = Memory(client, namespace=memory.namespace).context("orchard workshop", user_id="sam")
+        assert "Friday" in ready["context"] and "Monday" not in ready["context"]
     # Not `memory`: it listed the connectors before the second one was added.
     assert "Friday" in Memory(local.client, namespace=memory.namespace).history(session["id"])[-1]["new_memory"]
 
@@ -574,11 +722,11 @@ def test_memory_facade_argument_shapes_and_unsupported_features(memory):
         memory.add("hello")  # no scope
     with pytest.raises(ValueError, match="whitespace"):
         memory.add("hello", user_id="two words")
-    for unsupported in [{"expiration_date": "2030-01-01"}, {"memory_type": "procedural_memory"}, {"prompt": "x"}]:
+    for unsupported in [{"expiration_date": "soon"}, {"memory_type": "procedural_memory"}, {"prompt": "x"}]:
         with pytest.raises(ValueError):
             memory.add("hello", user_id="u", **unsupported)
     with pytest.raises(ValueError, match="Unsupported filter"):
-        memory.search("x", filters={"user_id": "u", "score": {"gt": 1}})
+        memory.search("x", filters={"user_id": "u", "score": {"near": 1}})
     with pytest.raises(TypeError):
         memory.search("x", filters={"user_id": "u"}, colour="red")
     assert memory.history("anything") == []
@@ -588,6 +736,26 @@ def test_memory_facade_argument_shapes_and_unsupported_features(memory):
                                 {"role": "user", "name": "Ana", "content": [{"type": "text", "text": "Hi"}]}],
                                timestamp="2023/05/20 (Sat) 02:21")
     assert rendered == "Conversation date: 2023/05/20 (Sat) 02:21\n\nsystem: Be brief.\n\nuser (Ana): Hi\n\n"
+
+
+def node_major():
+    """The major version of the Node that runs here, or 0 (some machines have a ``node`` that does not run)."""
+    try:
+        shown = subprocess.run(["node", "--version"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    major = shown.strip().lstrip("v").split(".")[0]
+    return int(major) if major.isdigit() else 0
+
+
+@pytest.mark.skipif(node_major() < 18, reason="needs Node 18 or newer")
+def test_the_typescript_memory_class_passes_its_tests_on_the_service(local):
+    environment = {**os.environ, "GRAPHICLE_TEST_URL": local.client.url,
+                   "GRAPHICLE_TEST_WORKSPACE": local.client.workspace,
+                   "GRAPHICLE_TEST_KEY": local.client._capability}
+    done = subprocess.run(["node", "--test", "test/memory.test.js"], cwd=ROOT.parents[1] / "sdk" / "typescript",
+                          env=environment, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stdout[-6000:] + done.stderr[-2000:]
 
 
 # Function calling and async use -------------------------------------------------------------
@@ -684,6 +852,22 @@ def test_memory_prompt_quotes_only_the_scope_s_excerpts(memory):
     assert "[1] connector:" in prompt and "teal with a brass bell" in prompt
     assert "No stored excerpt matched" in memory.prompt("What color is my bike?", user_id="bob")
     assert memory.prompt("bike", filters={"user_id": "alice"}, instructions="Use these.").startswith("Use these.")
+
+
+def test_one_call_gives_a_ready_context(memory):
+    memory.add([{"role": "user", "content": "Always answer in French, please."},
+                {"role": "assistant", "content": "D'accord."}], user_id="vera", timestamp="2024-04-01")
+    memory.add(BIKE, user_id="vera", timestamp="2024-05-01")
+    memory.add("The bike code is OLD-1.", user_id="vera", expiration_date="2020-01-01")
+    ready = memory.context("What color is my bike?", user_id="vera", max_tokens=2000)
+    assert "teal" in ready["context"] and "OLD-1" not in ready["context"]
+    # A standing instruction is there although the question shares no word with it.
+    assert "answer in French" in ready["context"]
+    assert any("French" in item["text"] for item in ready["composition"]["standing"]), ready["composition"]
+    assert ready["composition"]["tokens"] <= 2000
+    plain = memory.context("What color is my bike?", user_id="vera", compose=False)
+    assert "teal" in plain["context"] and "French" not in plain["context"]
+    assert memory.context("bike", user_id="nobody") == {"context": "", "composition": None}
 
 
 def test_async_client_runs_the_same_calls_in_worker_threads(local):

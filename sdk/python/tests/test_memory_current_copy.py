@@ -90,7 +90,9 @@ class FakeService:
                                  "total_bytes": len(self.docs[key]["content"].encode())})
                 start += len(text.encode())
         rows = rows[:arguments["limit"]]
-        return {"evidence": rows,
+        applied = {name: arguments[name] for name in ("where", "exclude") if arguments.get(name)}
+        return {"filter": applied, "composition": {"tokens": 0} if arguments.get("compose") else None,
+                "markdown": "\n".join(row["text"] for row in rows), "evidence": rows,
                 "sources": [{"id": key, "metadata": self.docs[key]["metadata"],
                              "observed_at": self.docs[key]["observed_at"]} for key in {row["id"] for row in rows}]}
 
@@ -244,6 +246,44 @@ class CurrentCopyTests(unittest.TestCase):
         self.assertEqual({row["content"] for row in self.service.docs.values()}, {"user: The workshop is Friday\n\n"})
         self.assertEqual([row["metadata"]["metadata"] for row in self.service.docs.values()],
                          [{"room": "2", "status": "open"}] * 2)
+
+    def test_an_append_starts_from_the_current_copy_and_brings_both_in_line(self):
+        self.copy()
+        self.store(self.second, "user: The workshop is Friday\n\n")
+        [grown] = Memory(self.client).append(self.id, "Bring chairs")["results"]
+        whole = "user: The workshop is Friday\n\nuser: Bring chairs\n\n"
+        self.assertEqual(grown["memory"], whole)
+        self.assertEqual({row["content"] for row in self.service.docs.values()}, {whole})
+
+    def test_a_repeated_add_and_an_extension_start_from_the_current_copy(self):
+        begin = "user: The workshop is Monday\n\n"
+        self.copy()
+        self.store(self.second, begin + "user: Bring chairs\n\n")  # grown in one copy only
+        [again] = Memory(self.client).add("The workshop is Monday", user_id="sam")["results"]
+        self.assertEqual((again["event"], again["memory"]), ("UPDATE", begin + "user: Bring chairs\n\n"))
+        self.assertEqual({row["content"] for row in self.service.docs.values()}, {again["memory"]})
+        self.store(self.second, begin + "user: Bring chairs\n\nuser: And tables\n\n")
+        turns = [{"role": "user", "content": text}
+                 for text in ("The workshop is Monday", "Bring chairs", "And tables", "And lamps")]
+        [grown] = Memory(self.client).add(turns, user_id="sam", extend=True)["results"]
+        self.assertEqual((grown["event"], grown["id"]), ("UPDATE", self.id))
+        self.assertEqual({row["content"] for row in self.service.docs.values()}, {grown["memory"]})
+        # An edited text that is current is not taken for the beginning the other copy still holds.
+        self.store(self.first, "user: The workshop is Friday\n\n")
+        [added] = Memory(self.client).add(turns, user_id="sam", extend=True)["results"]
+        self.assertEqual(added["event"], "ADD")
+
+    def test_a_ready_context_leaves_the_other_copies_out(self):
+        reader = Memory(self.client)
+        self.assertIn("Monday", reader.context("workshop", user_id="sam")["context"])
+        self.assertEqual(self.count(lambda: reader.context("workshop", user_id="sam")), ["context"])
+        self.copy()
+        self.store(self.first, "user: The workshop is Friday\n\n")
+        reader = Memory(self.client)
+        ready = reader.context("workshop", user_id="sam")["context"]
+        self.assertTrue("Friday" in ready and "Monday" not in ready, ready)
+        self.assertEqual(self.count(lambda: reader.context("workshop", user_id="sam")),
+                         ["files", "read", "read", "document.versions", "document.versions", "context"])
 
     def test_reads_write_nothing(self):
         self.copy()

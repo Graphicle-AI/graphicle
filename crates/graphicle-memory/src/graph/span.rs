@@ -3,6 +3,8 @@
 //!
 //! A symbol's source runs from its start line up to the line before the next
 //! symbol that starts in the same file (a file node covers its whole file).
+//! The docstring of a Python class or function has a node of its own and does
+//! not end its owner ([`super::identity::docstring`]).
 //! `identity` hashes exactly these bytes into `revision`, and the runtime's
 //! code-graph arm cites them, so a window and the `revision` next to it
 //! describe the same text. The engine's `retrieve` keeps its own copy

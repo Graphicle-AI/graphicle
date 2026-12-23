@@ -192,10 +192,13 @@ pub async fn execute(worker: &Worker, job: &Job) -> Result<Value> {
     }
 }
 pub async fn extract(worker: &Worker, job: &Job) -> Result<Value> {
-    let instructions = format!(
-        "Extract concrete, reusable observations from the primary excerpt into the claims array. Include explicitly stated preferences, requirements, events and conditions. Each independent fact should be an atomic statement with its attribution and exact source quote. An empty prior_claims list means use ADD for new observations; it does not mean the source lacks facts. Unknown dates may stay null. Return an empty array only when the primary excerpt contains no supported reusable information. {}",
-        graphicle_memory::semantic::INSTRUCTIONS
-    );
+    let instructions = crate::prompt_rules::claims(
+        &job.payload,
+        &format!(
+            "Extract concrete, reusable observations from the primary excerpt into the claims array. Include explicitly stated preferences, requirements, events and conditions. Each independent fact should be an atomic statement with its attribution and exact source quote. An empty prior_claims list means use ADD for new observations; it does not mean the source lacks facts. Unknown dates may stay null. Return an empty array only when the primary excerpt contains no supported reusable information. {}",
+            graphicle_memory::semantic::INSTRUCTIONS
+        ),
+    )?;
     let (snapshot, targets) = jobs::guarded_read(&worker.store, job, |db, p, repo| {
         Ok((query::snapshot(db, repo, p)?, claims::current(db, repo, p)?))
     })?;
@@ -252,22 +255,10 @@ pub async fn extract(worker: &Worker, job: &Job) -> Result<Value> {
         ];
         // Prior observations are context, and only the current page can supply a
         // new assertion. Select relevant ones instead of taking the first N.
-        let query_words: BTreeSet<_> = graphicle_memory::text::words(s(chunk, "text"))
+        let mut selected: Vec<Value> = crate::claim_targets::relevant(&targets, s(chunk, "text"))
             .into_iter()
-            .collect();
-        let mut relevant: Vec<_> = targets
-            .iter()
-            .map(|t| {
-                let words = graphicle_memory::text::words(s(&t["data"], "statement"));
-                (t, words.iter().filter(|w| query_words.contains(*w)).count())
-            })
-            .filter(|(_, n)| *n > 0)
-            .collect();
-        relevant.sort_by(|(a, x), (b, y)| y.cmp(x).then(s(a, "id").cmp(s(b, "id"))));
-        let mut selected: Vec<Value> = relevant
-            .into_iter()
-            .take(12)
-            .map(|(t, _)| t.clone())
+            .take(crate::claim_targets::MAX_TARGETS)
+            .cloned()
             .collect();
         let sources = crate::evidence::claim_context(
             &base_sources,
@@ -479,17 +470,30 @@ fn refresh_correction(document: &Value, operations: &Value, skipped: &[Value]) -
 
 pub async fn refresh(worker: &Worker, job: &Job) -> Result<Value> {
     let prepared = jobs::guarded_read(&worker.store, job, |db, p, repo| {
-        memory::prepare_refresh(db, repo, p, string(&job.payload, "memory_id", 100)?)
+        memory::prepare_refresh(db, repo, p, &job.payload)
     })?;
+    // Nothing current to read or to cite: a model could only guess.
+    if prepared["context"]["sources"]
+        .as_array()
+        .is_none_or(Vec::is_empty)
+        && prepared["missing_sources"].is_array()
+    {
+        return Ok(
+            json!({"drafts":[],"changed":false,"missing_sources":prepared["missing_sources"],
+            "next":"The project no longer has the sources of this memory. Confirm that it still holds (learning.confirm), or refresh it with sources naming where the text is now."}),
+        );
+    }
     let contract = native("document.contract", json!({}))?;
     let schema = object(json!({"operations":contract,"evidence":evidence_schema()}));
     let context = &prepared["context"];
+    let mut asked = context.clone();
+    crate::prompt_rules::refresh(&job.payload, &mut asked)?;
     // Hindsight `request_delta_operations` (#4443, #4206, #4829): a reply that
     // misses the contract, or names a section or block the document lacks,
     // gets exactly one more ask. Re-sending the same input reproduces the same
     // reply, so the second input quotes what was refused and lists the real
     // ids. Past that the job fails and the memory is left as it was.
-    let (first, correction) = match worker.infer(job, REFRESH, context, &schema).await {
+    let (first, correction) = match worker.infer(job, REFRESH, &asked, &schema).await {
         Ok(result) => {
             let preview = native(
                 "document.delta",
@@ -509,7 +513,7 @@ pub async fn refresh(worker: &Worker, job: &Job) -> Result<Value> {
     };
     let result = match correction {
         Some(correction) => {
-            let mut input = context.clone();
+            let mut input = asked.clone();
             input["correction"] = correction;
             if worker.fits(job, model::request_tokens(REFRESH, &input, &schema))? {
                 worker.infer(job, REFRESH, &input, &schema).await?
@@ -524,7 +528,7 @@ pub async fn refresh(worker: &Worker, job: &Job) -> Result<Value> {
             db,
             repo,
             p,
-            &json!({"memory_id":job.payload["memory_id"],"context_sha256":context["sha256"],"operations":result["operations"],"evidence":result["evidence"]}),
+            &json!({"memory_id":job.payload["memory_id"],"sources":job.payload["sources"],"context_sha256":context["sha256"],"operations":result["operations"],"evidence":result["evidence"]}),
         )
     })
 }
@@ -1134,7 +1138,27 @@ pub async fn embed(worker: &Worker, job: &Job) -> Result<Value> {
         })
         .collect();
     let reused = candidates.len() - pending.len();
-    let passage = |row: &Value| format!("{}\n{}", s(row, "title"), s(row, "text"));
+    // What the model reads, which also names a vector in the shared cache:
+    // the passage without credentials, and without the piece of one that the
+    // passage's edge cut off.
+    let mut secrets: BTreeMap<&str, crate::outgoing::Secrets> = BTreeMap::new();
+    let origins: BTreeSet<&str> = pending.iter().map(|row| s(row, "origin")).collect();
+    for source in &snap.documents {
+        if origins.contains(s(source, "id")) {
+            secrets
+                .entry(s(source, "id"))
+                .or_default()
+                .read(s(source, "content"));
+        }
+    }
+    let passage = |row: &Value| {
+        let whole = format!("{}\n{}", s(row, "title"), s(row, "text"));
+        let whole = match secrets.get(s(row, "origin")) {
+            Some(secrets) => secrets.mask(&whole).into_owned(),
+            None => whole,
+        };
+        crate::outgoing::text(&whole).into_owned()
+    };
     // A memory passage is cached in its scope's key space, a source passage
     // in the shared one.
     let owner = |row: &Value| (row["kind"] == "memory").then_some(&scope);
@@ -1212,6 +1236,16 @@ pub async fn embed(worker: &Worker, job: &Job) -> Result<Value> {
                 cache.put_in(Some(&scope), memory_entries)?;
                 // An erase may have committed after the check above.
                 jobs::forget_cached_if_erased(&worker.store, job, &scope, cache)?;
+            }
+            // A source or memory forgotten since its vector was stored above:
+            // the deletion cleaned the cache before these entries were written.
+            if let Err(error) = jobs::guarded_read(&worker.store, job, |_, _, _| Ok(())) {
+                let texts = batch
+                    .iter()
+                    .map(|text| crate::embedding_cache::text_key(text))
+                    .collect();
+                cache.forget_texts(&texts)?;
+                return Err(error);
             }
         }
         done += batch.len();

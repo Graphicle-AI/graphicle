@@ -41,6 +41,7 @@ const OPTIONS: &[&str] = &[
     "more_files",
     "mode",
     "needs",
+    crate::untrusted::FIELD,
 ];
 
 pub(crate) fn arguments(payload: &Value, mut bounded: Value) -> Value {

@@ -1579,6 +1579,89 @@ async fn connector_kinds_an_extension_adds_run_through_the_core() {
     server.abort();
 }
 
+/// The probe source does not say which document an item becomes. A scan that
+/// could not read one of its items then removes no document, and a refused
+/// item withholds the connector.
+#[tokio::test]
+async fn an_unread_item_of_a_source_without_document_ids_removes_nothing() {
+    let f = Fixture::new();
+    let credential = f
+        .store
+        .put_credential(
+            &f.workspace,
+            &f.owner,
+            &json!({"name":"Probe token","value":"fixture-only-access"}),
+        )
+        .unwrap();
+    let connector = f
+        .store
+        .connector_add(
+            &f.workspace,
+            &f.owner,
+            &json!({"repository_id":f.repo,"name":"Docs","kind":"probe_docs",
+                "credential_ref":credential["credential_ref"],
+                "config":{"topic":"probes","acl":{"workspace_readers":true,"credentials":[]}}}),
+        )
+        .unwrap();
+    let answer = Arc::new(Mutex::new(200u16));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let status = answer.clone();
+    let router = Router::new().route(
+        "/docs/{id}",
+        get(move |Path(id): Path<String>| {
+            let status = if id == "d1" { *status.lock().unwrap() } else { 200 };
+            async move {
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    Json(json!({"title":format!("Doc {id}"),"text":format!("Document {id}, {status}.")})),
+                )
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut config = model::Config::default();
+    config.connector_endpoints.insert("probe_docs".into(), base);
+    let worker = Worker::new(f.store.clone(), config.clone()).unwrap();
+    for (status, state, readable) in [
+        (200, "complete", 2),
+        (500, "complete", 2),
+        (403, "failed", 0),
+        (200, "complete", 2),
+        (404, "complete", 1),
+    ] {
+        *answer.lock().unwrap() = status;
+        let job = f
+            .store
+            .enqueue(
+                &f.workspace,
+                &f.owner,
+                &json!({"repository_id":f.repo,"kind":"connector","connector_id":connector["id"]}),
+                &config,
+            )
+            .unwrap();
+        assert!(worker.once().await.unwrap());
+        let done = f
+            .store
+            .job_status(
+                &f.workspace,
+                &f.owner,
+                &json!({"repository_id":f.repo,"job_id":job["id"]}),
+            )
+            .unwrap();
+        assert_eq!(done["state"], state, "{status}: {done}");
+        let seen = f
+            .store
+            .authorized(&f.workspace, &f.owner, "read", |db, p| {
+                let repository = graphicle_runtime::store::repo(db, p, &f.repo)?;
+                Ok(graphicle_runtime::memory::documents(db, &repository, p)?.len())
+            })
+            .unwrap();
+        assert_eq!(seen, readable, "{status}: {done}");
+    }
+    server.abort();
+}
+
 fn args(items: &[&std::ffi::OsStr]) -> Vec<OsString> {
     items.iter().map(|item| item.to_os_string()).collect()
 }

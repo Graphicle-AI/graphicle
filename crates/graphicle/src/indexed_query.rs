@@ -49,6 +49,10 @@ pub fn ineligible(args: &Value) -> Result<Option<&'static str>> {
     if query::Filter::parse(args)?.is_some() {
         return Ok(Some("filter"));
     }
+    // The composed parts read every conversation.
+    if crate::composition::Parts::parse(args)?.is_some() {
+        return Ok(Some(crate::composition::FIELD));
+    }
     let set = |key: &str| args.get(key).filter(|v| !v.is_null());
     if set("stem").is_some_and(|v| v != &json!(true)) {
         return Ok(Some("stem"));
@@ -65,7 +69,13 @@ pub fn ineligible(args: &Value) -> Result<Option<&'static str>> {
     if set("note_keys").is_some() {
         return Ok(Some("note_keys"));
     }
-    for key in ["doc_links", "symbol_links", "source_age"] {
+    for key in [
+        "doc_links",
+        "symbol_links",
+        "source_age",
+        "speaker_names",
+        "origin_fill",
+    ] {
         if set(key) == Some(&json!(true)) {
             return Ok(Some(key));
         }

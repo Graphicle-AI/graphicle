@@ -40,6 +40,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const CONTRACT: &str = "graphicle.deletion.v1";
 pub const STATE_CONTRACT: &str = "graphicle.state.v2";
+mod by_name;
+pub(crate) use by_name::{erase_absent, forget_naming};
+
 const RECEIPTS: &str = "am_deletion_receipts";
 const TOMBSTONES: &str = "am_forgotten_sources";
 /// Whether a row's key or text belongs to the scope being forgotten.
@@ -65,6 +68,7 @@ const NOT_COVERED: &[&str] = &[
     "model-provider retention of requests already sent",
     "copies exported from Graphicle before the deletion",
     "wiki files written to project folders on users' computers (.graphicle/wiki/)",
+    "vectors in a shared embedding cache (GRAPHICLE_EMBEDDING_CACHE) that this process was not given, or of text that was no longer stored",
 ];
 /// Records of work and access rather than memory. They are excluded from
 /// state equality; residue scans still read them. Installed extensions add
@@ -202,6 +206,10 @@ impl Scope {
     fn whole(&self) -> bool {
         self.documents.is_none()
     }
+    /// The connector whose documents these are.
+    pub(crate) fn connector_id(&self) -> &str {
+        &self.connector
+    }
     fn prefix(&self) -> String {
         format!("connector:{}:", self.connector)
     }
@@ -264,6 +272,17 @@ pub(crate) fn forgotten(db: &Connection, connector: &str, document: &str) -> Res
         params![connector, tombstone(connector, document), session],
     )?
     .is_some())
+}
+
+/// Whether an incoming connector document must not be stored: it was
+/// forgotten itself, or it is a turn a forgotten session wrote.
+pub(crate) fn forgotten_document(
+    db: &Connection,
+    connector: &str,
+    document: &Value,
+) -> Result<bool> {
+    Ok(forgotten(db, connector, s(document, "id"))?
+        || crate::session_forget::blocked(db, connector, document)?)
 }
 
 /// Block a connector document id before it exists (the later turns of a
@@ -560,12 +579,7 @@ fn document_references(
             continue;
         }
         scanned += 1;
-        let joined = table
-            .text
-            .iter()
-            .map(|c| format!("coalesce(CAST({} AS TEXT),'')", quote(c)))
-            .collect::<Vec<_>>()
-            .join("||chr(10)||");
+        let joined = joined_text(table);
         let scope = match filter(table, repository, workspace) {
             Some((col, val)) => ScanScope::Column(col, val),
             None => ScanScope::None,
@@ -955,6 +969,14 @@ impl Plan {
     pub fn sources(&self) -> usize {
         self.sources
     }
+    /// Cover only the records that name the documents ([`forget_naming`]),
+    /// not every record made while they were visible.
+    pub(crate) fn by_name(&mut self) {
+        self.since = None;
+        for rows in self.visible_since.values_mut() {
+            *rows = 0;
+        }
+    }
     /// Rows forgetting would remove, per table (originals and single-source artifacts).
     pub fn rows(&self) -> &BTreeMap<&'static str, usize> {
         &self.rows
@@ -1053,6 +1075,7 @@ fn forget_memories(
     repository: &str,
     scope: &Scope,
     since: Option<&str>,
+    mut cached: Option<&mut crate::cached_texts::Texts>,
 ) -> Result<BTreeSet<String>> {
     use crate::invalidation::{self, EMBEDDING, MEMORY};
     let mut records = rows(
@@ -1101,6 +1124,9 @@ fn forget_memories(
         }
     }
     for identifier in &removed {
+        if let Some(cached) = cached.as_deref_mut() {
+            cached.memory(db, identifier)?;
+        }
         db.execute(
             "DELETE FROM repo_memories WHERE repository_id=? AND id=?",
             params![repository, identifier],
@@ -1161,7 +1187,17 @@ pub fn delete_memories(
         }
     }
     let keys: Vec<String> = removed.iter().cloned().collect();
+    let mut cache_entries = 0;
+    if let Some(mut cached) = crate::cached_texts::Texts::when_cached() {
+        for identifier in &keys {
+            cached.memory(db, identifier)?;
+        }
+        cache_entries = cached.remove()?["entries_removed"].as_u64().unwrap_or(0) as usize;
+    }
     let mut counts = BTreeMap::new();
+    if cache_entries > 0 {
+        counts.insert("am_embedding_cache".to_string(), cache_entries);
+    }
     let mut revisions = 0usize;
     let mut claims = 0usize;
     let mut vectors = 0usize;
@@ -1338,7 +1374,12 @@ pub fn forget(
         )
     };
     let pins_before = pins()?;
-    let memories = forget_memories(db, workspace, repository, scope, since)?;
+    // Before anything is deleted: the texts whose vectors a shared cache holds.
+    let mut cached = crate::cached_texts::Texts::when_cached();
+    if let Some(cached) = &mut cached {
+        cached.sources(db, repository, scope)?;
+    }
+    let memories = forget_memories(db, workspace, repository, scope, since, cached.as_mut())?;
     // The forgotten memories' symbol pins went with them.
     let symbol_pins = pins_before.saturating_sub(pins()?);
     let lost: Vec<String> = claims_before
@@ -1519,32 +1560,46 @@ pub fn forget(
     crate::store::invalidate(db, repository)?;
     let mut removed = json!({"memories":memories.len(),"observer_notes":notes,"observer_reflections":reflections,"vectors":vectors,"document_reads":reads,
         "since_visible":visible_since,"anchors":anchors,"hints":hints,"doc_links":doc_links,"served_records":stripped["gf_served"],
-        "outcome_records":stripped["gf_outcomes"],"dependency_edges":edges,"stale_markers":markers});
+        "outcome_records":stripped["gf_outcomes"],"dependency_edges":edges,"stale_markers":markers,
+        "embedding_cache":crate::cached_texts::report(cached.as_ref())?});
     if symbol_pins > 0 {
         removed["symbol_pins"] = json!(symbol_pins);
     }
     Ok(removed)
 }
 
-/// Remove the originals in scope. Forgotten documents keep a one-way
-/// tombstone so a later sync or import skips them.
-pub fn erase(db: &Connection, repository: &str, scope: &Scope) -> Result<Value> {
-    let connector = scope.connector.as_str();
-    if scope.whole() {
-        let n = db.execute("DELETE FROM am_connectors WHERE id=?", [connector])?;
-        return Ok(json!({"connector":n}));
-    }
+/// Every text column of a table's row as one text.
+fn joined_text(table: &Table) -> String {
+    table
+        .text
+        .iter()
+        .map(|c| format!("coalesce(CAST({} AS TEXT),'')", quote(c)))
+        .collect::<Vec<_>>()
+        .join("||chr(10)||")
+}
+
+/// The scope's rows of the tables that hold a connector document's text and
+/// what a sync recorded of it, each with the column that names the document.
+const DOCUMENT_ROWS: [(&str, &str, &str); 4] = [
+    ("documents", "am_connector_docs", "id"),
+    ("versions", "am_connector_versions", "id"),
+    ("staged", "am_connector_stage", "id"),
+    ("permissions", "am_source_permissions", "source_id"),
+];
+
+/// Remove the documents in `scope` themselves: every version of their text,
+/// staged copies and original files.
+fn erase_rows(
+    db: &Connection,
+    repository: &str,
+    scope: &Scope,
+) -> Result<BTreeMap<&'static str, usize>> {
     let mut out = BTreeMap::new();
-    for (name, table, column) in [
-        ("documents", "am_connector_docs", "id"),
-        ("versions", "am_connector_versions", "id"),
-        ("staged", "am_connector_stage", "id"),
-        ("permissions", "am_source_permissions", "source_id"),
-    ] {
+    for (name, table, column) in DOCUMENT_ROWS {
         let found = select_rowids(
             db,
             &format!("SELECT rowid,{column} FROM {table} WHERE connector_id=?"),
-            [connector],
+            [&scope.connector],
             |v| scope.document(v),
         )?;
         out.insert(name, delete_rowids(db, table, &found)?);
@@ -1559,6 +1614,18 @@ pub fn erase(db: &Connection, repository: &str, scope: &Scope) -> Result<Value> 
         "originals",
         delete_rowids(db, "am_original_documents", &originals)?,
     );
+    Ok(out)
+}
+
+/// Remove the originals in scope. Forgotten documents keep a one-way
+/// tombstone so a later sync or import skips them.
+pub fn erase(db: &Connection, repository: &str, scope: &Scope) -> Result<Value> {
+    let connector = scope.connector.as_str();
+    if scope.whole() {
+        let n = db.execute("DELETE FROM am_connectors WHERE id=?", [connector])?;
+        return Ok(json!({"connector":n}));
+    }
+    let out = erase_rows(db, repository, scope)?;
     let stamp = now();
     for hash in scope.hashes() {
         db.execute(
@@ -1628,7 +1695,7 @@ pub fn policy_receipt(
         document_references(db, &catalog, scope, &existing, (identifier, &p.workspace))?
     };
     let text = verbatim(db, &catalog, &plan.fingerprints, identifier)?;
-    let visible = crate::memory::documents(db, repository, p)?
+    let visible = crate::memory::listing(db, repository, p)?
         .iter()
         .filter(|d| scope.source(s(d, "id")))
         .count();
@@ -2017,15 +2084,32 @@ pub fn forget_project_references(
     repository: &str,
     connectors: &[String],
 ) -> Result<Value> {
-    let mut edges = 0;
-    let mut stale = 0;
-    for prefix in project_patterns(repository, connectors) {
-        edges += db.execute("DELETE FROM gf_dependencies WHERE workspace=?1 AND (substr(source_id,1,length(?2))=?2 OR substr(dependent_id,1,length(?2))=?2)", params![workspace, prefix])?;
-        stale += db.execute(
-            "DELETE FROM gf_stale WHERE workspace=?1 AND substr(id,1,length(?2))=?2",
-            params![workspace, prefix],
-        )?;
-    }
+    // One pass over each table, however many connectors the project had: an
+    // id's owner is its text up to the first colon, or the second after
+    // `connector:` (project and connector ids hold none).
+    let owner = |column: &str| {
+        format!(
+            "CASE WHEN substr({column},1,10)='connector:' \
+             THEN substr({column},1,10+CAST(instr(substr({column},11),':') AS INTEGER)) \
+             ELSE substr({column},1,CAST(instr({column},':') AS INTEGER)) END IN (SELECT value FROM json_each(?2))"
+        )
+    };
+    let owners = json!(project_patterns(repository, connectors)).to_string();
+    let edges = db.execute(
+        &format!(
+            "DELETE FROM gf_dependencies WHERE workspace=?1 AND ({} OR {})",
+            owner("source_id"),
+            owner("dependent_id")
+        ),
+        params![workspace, owners],
+    )?;
+    let stale = db.execute(
+        &format!(
+            "DELETE FROM gf_stale WHERE workspace=?1 AND {}",
+            owner("id")
+        ),
+        params![workspace, owners],
+    )?;
     // The names (commit, snapshot) of its recorded episodes (every
     // projected project has them, and they named its id).
     let labels = db.execute(
@@ -2261,7 +2345,7 @@ pub fn verify(store: &Store, workspace: &str, token: &str, args: &Value) -> Resu
                 // sources' own rows and references are re-checked.
                 let visible = match &project {
                     Some(project) => Some(
-                        crate::memory::documents(db, project, p)?
+                        crate::memory::listing(db, project, p)?
                             .iter()
                             .filter(|d| scope.source(s(d, "id")))
                             .count(),

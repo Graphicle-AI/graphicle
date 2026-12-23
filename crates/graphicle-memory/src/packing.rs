@@ -39,9 +39,7 @@ fn focus_span(
     let mut paragraphs = Vec::new();
     let mut start = 0;
     while start < body.len() {
-        let end = body[start..]
-            .find("\n\n")
-            .map_or(body.len(), |i| start + i + 2);
+        let end = text::blank_line(&body[start..]).map_or(body.len(), |(_, after)| start + after);
         paragraphs.push((start, end));
         start = end;
     }
@@ -164,7 +162,7 @@ fn skipped_header(source: &Value, body: &str, offset: usize) -> Option<(usize, S
     if !starts_document || source.get("source_context").is_some_and(|v| !v.is_null()) {
         return None;
     }
-    let end = body.find("\n\n").filter(|&end| end > 0 && end <= offset)?;
+    let (end, _) = text::blank_line(body).filter(|&(end, _)| end > 0 && end <= offset)?;
     let header = text::prefix(&body[..end], 128, 512);
     (!header.trim().is_empty()).then_some((end, header))
 }
@@ -336,13 +334,31 @@ fn project_line(item: &Value, compact: bool) -> String {
         _ => String::new(),
     }
 }
+/// A field of a source as a packet prints it outside the fence. A connector's
+/// title, id or link comes from outside and may hold line breaks, which would
+/// end its line and let the rest read as the packet's own words: then its
+/// white space is collapsed to single spaces. Any other value is as it was.
+fn line_of<'a>(value: &'a Value, name: &str) -> std::borrow::Cow<'a, str> {
+    let text = field(value, name);
+    // Every character some reader ends a line at (Python's `splitlines`).
+    let breaks = |c: char| matches!(c, '\n'..='\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}');
+    if text.contains(breaks) {
+        text.split(|c: char| c.is_whitespace() || breaks(c))
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .into()
+    } else {
+        text.into()
+    }
+}
 /// An excerpt's citation line: `Source [<kind>]: <path>:<line>`, and the
 /// date its file last changed when the caller dated it (`changed`).
 fn citation(source: &Value, line: u64) -> String {
     let mut text = format!(
         "\nSource [{}]: {}:{line}",
-        field(source, "source_kind"),
-        field(source, "path")
+        line_of(source, "source_kind"),
+        line_of(source, "path")
     );
     if let Some(changed) = source
         .get("changed")
@@ -401,9 +417,9 @@ impl Reader {
             Self::Tool(name) => format!("Continue at byte {next} with {name}.\n"),
             Self::File if field(source, "source_kind") == "repository_file" => format!(
                 "Continue at line {next_line} of {}.\n",
-                field(source, "path")
+                line_of(source, "path")
             ),
-            Self::File => format!("Continue at byte {next} of {}.\n", field(source, "id")),
+            Self::File => format!("Continue at byte {next} of {}.\n", line_of(source, "id")),
         }
     }
     /// How to read text a packet leaves out between two excerpts.
@@ -459,6 +475,12 @@ pub fn pack(request: &Value) -> Result<Value> {
     if guidance {
         rendered.push_str(READING_GUIDANCE);
     }
+    // Text the caller composed (statements of earlier conversations), before
+    // the excerpts and inside the same budget.
+    match request.get("preface") {
+        None | Some(Value::Null) => {}
+        Some(value) => rendered.push_str(value.as_str().ok_or("preface must be a text")?),
+    }
     let header = rendered.clone();
     let header_tokens = text::count(&rendered);
     let header_chars = chars(&rendered);
@@ -498,7 +520,7 @@ pub fn pack(request: &Value) -> Result<Value> {
     {
         let mut terms: Vec<String> = text::words(crate::string(request, "question").unwrap_or(""))
             .into_iter()
-            .filter(|w| w.chars().count() >= 3)
+            .filter(|w| text::telling(w, 3))
             .collect();
         for extra in request
             .get("focus_terms")
@@ -519,6 +541,7 @@ pub fn pack(request: &Value) -> Result<Value> {
     } else {
         Vec::new()
     };
+    let mut capped = Capped::parse(request)?;
     let mut delivered = Vec::new();
     let mut placed: Vec<Placed> = Vec::new();
     let mut held_references = Vec::new();
@@ -549,14 +572,13 @@ pub fn pack(request: &Value) -> Result<Value> {
         intro.push_str(&age_lines(source));
         intro.push_str(&project_line(source, compact));
         if !compact || field(source, "id") != format!("file:{}", field(source, "path")) {
-            intro.push_str(&format!("ID: {}\n", field(source, "id")));
+            intro.push_str(&format!("ID: {}\n", line_of(source, "id")));
         }
         if !compact {
             intro.push_str(&format!("SHA-256: {}\n", field(source, "sha256")));
         }
-        if let Some(url) = source.get("url").and_then(Value::as_str)
-            && !url.is_empty()
-        {
+        let url = line_of(source, "url");
+        if !url.is_empty() {
             intro.push_str(&format!("URL: {url}\n"));
         }
         if let Some(header) = source
@@ -569,13 +591,27 @@ pub fn pack(request: &Value) -> Result<Value> {
                 serde_json::to_string(header).map_err(|e| e.to_string())?
             ));
         }
-        let slots = (hits.len() - position).clamp(1, 3);
-        let allowed_tokens = max_tokens
+        // A hit past its source's share (`fill`, `rank`'s `origin_fill`)
+        // takes what the others leave: it does not make their shares smaller.
+        let filler = |hit: &Value| hit.get("fill") == Some(&json!(true));
+        let slots = hits[position..]
+            .iter()
+            .filter(|hit| filler(item) || !filler(hit))
+            .count()
+            .clamp(1, 3);
+        let mut allowed_tokens = max_tokens
             .saturating_sub(text::count(&rendered) + 100)
             .min(source_tokens / slots);
-        let allowed_chars = max_chars
+        let mut allowed_chars = max_chars
             .saturating_sub(chars(&rendered) + 350)
             .min(source_chars / slots);
+        let within = capped
+            .as_mut()
+            .filter(|_| item.get("untrusted") == Some(&json!(true)));
+        if let Some(capped) = &within {
+            allowed_tokens = allowed_tokens.min(capped.tokens - capped.used_tokens);
+            allowed_chars = allowed_chars.min(capped.chars - capped.used_chars);
+        }
         // Reserve room for the fences and, unless compact, the excerpt and
         // continuation lines that follow the quote.
         let (tail_tokens, tail_chars) = if compact { (12, 40) } else { (35, 150) };
@@ -619,6 +655,9 @@ pub fn pack(request: &Value) -> Result<Value> {
         }
         if quote.trim().is_empty() {
             omitted_sources += 1;
+            if let Some(capped) = within {
+                capped.omitted += 1;
+            }
             continue;
         }
         if offset > 0 {
@@ -670,16 +709,24 @@ pub fn pack(request: &Value) -> Result<Value> {
             .unwrap_or(0);
         let quote_end = quote_start + quote.len() as u64;
         let line = reference.get("line").and_then(Value::as_u64).unwrap_or(1);
+        // One clock for all: stamps with different offsets sort by the
+        // moment they name, not by their digits.
+        let recorded = crate::temporal::written_time(field(source, "recorded_at"));
         let order_fields = |payload: String, held: bool, index: usize| Placed {
-            date: crate::temporal::source_date(
-                source.get("recorded_at").and_then(Value::as_str),
-                source
-                    .get("source_context")
-                    .and_then(|v| v.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(if source_start == 0 { body } else { "" }),
+            date: recorded.map(|at| at.date()).or_else(|| {
+                crate::temporal::source_date(
+                    source.get("recorded_at").and_then(Value::as_str),
+                    source
+                        .get("source_context")
+                        .and_then(|v| v.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(if source_start == 0 { body } else { "" }),
+                )
+            }),
+            recorded: recorded.map_or_else(
+                || field(source, "recorded_at").to_owned(),
+                |at| at.format("%Y-%m-%dT%H:%M:%S%.9f").to_string(),
             ),
-            recorded: field(source, "recorded_at").to_owned(),
             path: field(source, "path").to_owned(),
             project: field(source, "repository_id").to_owned(),
             id: field(source, "id").to_owned(),
@@ -713,7 +760,7 @@ pub fn pack(request: &Value) -> Result<Value> {
             let mut payload = citation(source, line);
             payload.push_str(&project_line(source, compact));
             if !compact || field(source, "id") != format!("file:{}", field(source, "path")) {
-                payload.push_str(&format!("ID: {}\n", field(source, "id")));
+                payload.push_str(&format!("ID: {}\n", line_of(source, "id")));
             }
             payload.push_str(&format!(
                 "Already in context: bytes {quote_start}–{quote_end} were quoted to you earlier and are not repeated.\n"
@@ -763,14 +810,25 @@ pub fn pack(request: &Value) -> Result<Value> {
             let next_line = line + quote.matches('\n').count() as u64;
             payload.push_str(&reader.continuation(source, next, next_line));
         }
-        if !append_if_fits(
-            &mut rendered,
-            &payload,
-            max_tokens.saturating_sub(100),
-            max_chars.saturating_sub(350),
-        ) {
+        let over = within
+            .as_ref()
+            .is_some_and(|capped| !capped.takes(&payload));
+        if over
+            || !append_if_fits(
+                &mut rendered,
+                &payload,
+                max_tokens.saturating_sub(100),
+                max_chars.saturating_sub(350),
+            )
+        {
             omitted_sources += 1;
+            if let Some(capped) = within {
+                capped.omitted += 1;
+            }
             continue;
+        }
+        if let Some(capped) = within {
+            capped.add(&payload);
         }
         source_tokens = source_tokens.saturating_sub(text::count(&payload));
         source_chars = source_chars.saturating_sub(chars(&payload));
@@ -1002,7 +1060,55 @@ pub fn pack(request: &Value) -> Result<Value> {
     if next.limit > 0 {
         result["next_files"] = json!(listed);
     }
+    if let Some(capped) = capped {
+        result["untrusted"] = json!({"max_tokens":capped.tokens,"tokens":capped.used_tokens,
+            "sources":capped.sources,"omitted":capped.omitted});
+    }
     Ok(result)
+}
+
+/// Opt-in `untrusted`: `{"tokens": n, "chars": n}`, the most of the packet
+/// that the excerpts of the hits marked `untrusted: true` may fill together,
+/// citation lines included.
+struct Capped {
+    tokens: usize,
+    chars: usize,
+    used_tokens: usize,
+    used_chars: usize,
+    sources: usize,
+    omitted: usize,
+}
+
+impl Capped {
+    fn parse(request: &Value) -> Result<Option<Self>> {
+        let Some(value) = request.get("untrusted").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let bound = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("untrusted must be an object of tokens and chars")
+        };
+        Ok(Some(Self {
+            tokens: bound("tokens")?,
+            chars: bound("chars")?,
+            used_tokens: 0,
+            used_chars: 0,
+            sources: 0,
+            omitted: 0,
+        }))
+    }
+    fn takes(&self, payload: &str) -> bool {
+        self.used_tokens + text::count(payload) <= self.tokens
+            && self.used_chars + chars(payload) <= self.chars
+    }
+    fn add(&mut self, payload: &str) {
+        self.used_tokens += text::count(payload);
+        self.used_chars += chars(payload);
+        self.sources += 1;
+    }
 }
 
 /// Most `next_files` one packet lists.

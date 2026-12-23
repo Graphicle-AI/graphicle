@@ -13,7 +13,7 @@ stays as the graph-only server that matches Graphify, for a `graph.json` file.
 | Best for | Code, documents and decisions together, with citations; how the code fits together | How the code fits together, matching Graphify |
 | Transport | stdio; HTTP through `graphicle serve` | stdio; HTTP with `--transport http` |
 | Set up with | `graphicle setup`, or `graphicle connect <client>` | The client's MCP settings (below) |
-| Changes memory | Drafts for a person to review with `--allow-learning`, which `graphicle setup` and `connect --graph` turn on for every client but Claude Code; the agent's own to-do lists with `--work-state` | Never |
+| Changes memory | Drafts for a person to review with `--allow-learning`, which `graphicle setup` and `connect --graph` turn on for every client but Claude Code; the agent's own to-do lists, and conversations it stores, with `--work-state` | Never |
 
 Neither server calls a model. The agent's own model reads what they return.
 
@@ -71,7 +71,9 @@ these options:
   `~/.codex/hooks.json`. Codex asks you to trust them first.
 - `--work-state` adds `work_state_write` and `work_state_read`: to-do lists the
   agent keeps for itself. Open items appear at session start, labelled as not
-  reviewed, and `graphicle work-state` shows them.
+  reviewed, and `graphicle work-state` shows them. It also adds
+  `store_conversation` and `delete_conversation`
+  ([below](#storing-conversations)), except with `--tools essentials`.
 - `--allow-learning` adds the tools that propose memory drafts (below).
 - `--tools SET` chooses the tools the entry publishes (as `graphicle mcp
   --tools`, below). Without it, Claude Code gets `essentials` and the other
@@ -401,6 +403,23 @@ which are whole-file dependencies; a path that is not in the project is
 refused. With `--work-state`, `work_state_write` and `work_state_read` are added
 to project connections; a workspace connection has no project to keep them
 in.
+
+<a id="storing-conversations"></a>
+`--work-state` is the switch for writes that nobody reviews first, so it also
+adds two tools for conversations (not with `--tools essentials`):
+
+- `store_conversation` stores the messages it is given word for word as a source
+  of the project, or adds them to the end of a conversation it stored before.
+  Recall can then quote them; they are not reviewed memory. Private spans are
+  dropped and credentials masked, as in captured sessions. The conversations lie
+  in the project's source "stored conversations", which only the workspace owner
+  reads until its sharing is changed.
+- `delete_conversation` deletes one of these conversations and what was derived
+  from it, and returns the deletion receipt. It reaches no other source: not
+  files, not captured sessions, not the conversations an SDK stored.
+
+Both need the workspace owner's session; a `reader` or `agent` key gets an
+error.
 
 With `--tools essentials` (what setup gives Claude Code), `recall_project`
 answers with the packet's Markdown, which cites every excerpt, in at most

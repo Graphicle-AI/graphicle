@@ -1,4 +1,7 @@
 /** Dependency-free client. Requests never follow redirects or retry mutations. */
+import {clipUtf8} from "./text.js";
+export {Memory, renderMessages} from "./memory.js";
+
 export class GraphicleError extends Error {
   constructor(message, {status = 0, body, retryAfterSeconds, cause} = {}) {
     super(message, {cause});
@@ -17,16 +20,6 @@ const identifier = value => {
 function plainObject(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError("Arguments must be an object");
   return value;
-}
-
-// At most `limit` UTF-8 bytes of `text`, cut on a character boundary (the
-// Python client's _clip). A project's name is at most 150 bytes, its key 200.
-function clipUtf8(text, limit) {
-  const bytes = new TextEncoder().encode(text);
-  if (bytes.length <= limit) return text;
-  let end = limit;
-  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
-  return new TextDecoder().decode(bytes.subarray(0, end));
 }
 
 function parseRetryAfter(header) {
@@ -81,12 +74,16 @@ export class Graphicle {
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) throw new TypeError("timeoutMs must be positive and finite");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error("Request deadline exceeded")), timeoutMs);
+    // Not AbortSignal.any(), which Node 18 lacks.
+    const cancel = () => controller.abort(signal.reason);
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener("abort", cancel, {once: true});
     try {
       const response = await this.#fetch(target.href, {
         method, redirect: "error", credentials: "omit",
         headers: {"Accept": "application/json", "Content-Type": "application/json", "X-Workspace-Capability": this.#capability},
         ...(body === undefined ? {} : {body: JSON.stringify(body)}),
-        signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
+        signal: controller.signal
       });
       if (response.status === 204 || response.status === 202 && response.headers.get("content-length") === "0") return null;
       const raw = await response.text();
@@ -113,7 +110,10 @@ export class Graphicle {
       throw new GraphicleError(controller.signal.aborted
         ? "Request timed out. A submitted write may have completed; inspect state before retrying."
         : "Unable to complete the request. Submitted writes are not retried automatically.", {cause: error});
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
+    }
   }
   project(id) { return new Project(this, id); }
   health(options) { return this.request("GET", "/health", undefined, options); }

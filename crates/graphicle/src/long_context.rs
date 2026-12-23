@@ -12,7 +12,7 @@ use crate::local::Session;
 use crate::store::Store;
 use crate::{Error, Result, model};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -395,6 +395,51 @@ pub(crate) struct Request<'a> {
     pub schema: Option<&'a Value>,
 }
 
+/// The text of `request` with `pack`, without the pieces of credentials that
+/// the pack's cuts left behind: a part of a file may begin or end inside one,
+/// where no rule knows it by its shape ([`crate::outgoing`] masks the whole
+/// ones on the way out).
+fn user_text(run: &Run<'_>, request: &Request<'_>, pack: &Value) -> String {
+    let text = (request.user_of)(pack);
+    let paths: BTreeSet<&str> = pack["sections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|section| section["chunks"].as_array().into_iter().flatten())
+        .filter(|chunk| chunk["whole"] != true)
+        .filter_map(|chunk| chunk["path"].as_str())
+        .collect();
+    if paths.is_empty() {
+        return text;
+    }
+    let mut secrets = crate::outgoing::Secrets::default();
+    // A file the store does not hold is read from the working tree.
+    let read = run.store.authorized_read(
+        &run.session.workspace,
+        &run.session.capability,
+        "read",
+        |db, p| {
+            let repository = crate::store::repo(db, p, &run.project)?;
+            let mut missing = Vec::new();
+            for path in &paths {
+                match crate::memory::document(db, &repository, p, &format!("file:{path}"))? {
+                    Some(source) => secrets.read(crate::store::s(&source, "content")),
+                    None => missing.push(*path),
+                }
+            }
+            Ok(missing)
+        },
+    );
+    for path in read.unwrap_or_else(|_| paths.into_iter().collect()) {
+        if let Some(folder) = &run.folder
+            && let Ok(source) = std::fs::read_to_string(folder.join(path))
+        {
+            secrets.read(&source);
+        }
+    }
+    secrets.mask(&text).into_owned()
+}
+
 /// Send `request` with `pack`: the caps reserve its worst case first
 /// ([`crate::spend::reserve`]: the provider's count, else the estimate
 /// with the calibration `ratio` and a margin), the spend log records it, and
@@ -423,7 +468,7 @@ pub(crate) async fn send(
         crate::spend::worst_input(estimate, counted, ratio),
         chrono::Utc::now(),
     )?;
-    let user = (request.user_of)(pack);
+    let user = user_text(run, request, pack);
     let result = match credential(run, profile) {
         Ok(secret) => {
             model::complete(
@@ -562,7 +607,7 @@ pub(crate) async fn fit_with(
                         profile,
                         secret.as_deref(),
                         request.instructions,
-                        &(request.user_of)(&pack),
+                        &user_text(run, request, &pack),
                         request.schema,
                     )
                     .await

@@ -131,6 +131,12 @@ pub fn allow_background_builds() {
     BACKGROUND_BUILDS.store(true, Ordering::Relaxed);
 }
 
+/// Undoes [`allow_background_builds`], for a server that leaves the graph jobs
+/// to another process: a refreshed project's graph then waits for that one.
+pub fn leave_background_builds() {
+    BACKGROUND_BUILDS.store(false, Ordering::Relaxed);
+}
+
 /// What the next check compares with, taken when a sync starts reading its
 /// folder ([`mark`]) and stored when it completes ([`record`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1588,6 +1594,9 @@ fn refresh(store: &Store, session: &Session, project: &str, options: Options) ->
     let started = Instant::now();
     let first = check(store, session, project)?;
     let Some(folder) = refreshable(&first) else {
+        if first.state == State::Fresh {
+            upgrade_index(store, project);
+        }
         return Ok(Outcome::default());
     };
     if let Some(stale) = too_much(&first) {
@@ -1638,6 +1647,15 @@ fn refresh(store: &Store, session: &Session, project: &str, options: Options) ->
             "graph":graph,"sample":check.sample,"note":note}),
         ),
     })
+}
+
+/// Bring a passage index an older program built to this program's format,
+/// for a project whose files have not changed since: no sync would. Once; an
+/// error leaves the index as it was, and questions read the files themselves.
+fn upgrade_index(store: &Store, project: &str) {
+    if let Ok(true) = store.read(|db| crate::passage_index::upgradable(db, project)) {
+        let _ = crate::passage_index::update(store, project, false);
+    }
 }
 
 /// The folder to refresh when `check` found changes.
@@ -1766,6 +1784,16 @@ fn graph_within(store: &Store, session: &Session, project: &str, wait: Duration)
 /// process ends), waiting up to `wait`; `None` when another process holds
 /// it all that time.
 fn lock(store: &Path, folder: &Path, wait: Duration) -> Result<Option<std::fs::File>> {
+    lock_as(store, folder, "lock", wait)
+}
+
+/// [`lock`] by another name for the same folder (`fresh/<digest>.<name>`).
+fn lock_as(
+    store: &Path,
+    folder: &Path,
+    name: &str,
+    wait: Duration,
+) -> Result<Option<std::fs::File>> {
     let directory = store.join("fresh");
     std::fs::create_dir_all(&directory)?;
     #[cfg(unix)]
@@ -1774,7 +1802,7 @@ fn lock(store: &Path, folder: &Path, wait: Duration) -> Result<Option<std::fs::F
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
     }
     let digest = crate::digest(&json!(folder.to_string_lossy()));
-    let path = directory.join(format!("{}.lock", &digest[..32]));
+    let path = directory.join(format!("{}.{name}", &digest[..32]));
     if path
         .symlink_metadata()
         .is_ok_and(|meta| meta.file_type().is_symlink())
@@ -1799,6 +1827,50 @@ fn lock(store: &Path, folder: &Path, wait: Duration) -> Result<Option<std::fs::F
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// This process's turn among the quiet syncs of its folder ([`quiet_turn`]).
+static TURN: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+/// Whether this quiet sync of `path` should go on, asked before it opens the
+/// store. Every commit starts one, and while the store is busy each would
+/// wait to do the same. So one runs, one waits for it (at most as long as a
+/// sync waits for the store), and any other leaves at once: the one that
+/// waits looks at the folder only after its turn has come, and then finds
+/// what every commit before that changed. The turn ends when the folder is
+/// synced, before its graph is built, or with the process.
+pub fn quiet_turn(directory: &Path, path: Option<&Path>) -> bool {
+    let folder = path.unwrap_or(Path::new("."));
+    // What cannot be told here is left to the sync itself.
+    if crate::db::read_only() || refuse_folder_leading_away(folder).is_err() {
+        return true;
+    }
+    let Ok(folder) = folder.canonical() else {
+        return true;
+    };
+    let slot = |name: &str, wait: Duration| lock_as(directory, &folder, name, wait);
+    let turn = match slot("turn", Duration::ZERO) {
+        Ok(Some(turn)) => turn,
+        Err(_) => return true,
+        Ok(None) => {
+            let next = match slot("next", Duration::ZERO) {
+                Ok(Some(next)) => next,
+                Err(_) => return true,
+                Ok(None) => return false,
+            };
+            let turn = match slot("turn", local::GRAPH_WAIT) {
+                Ok(Some(turn)) => turn,
+                Err(_) => return true,
+                Ok(None) => return false,
+            };
+            // Before this process looks at the folder: a commit from here
+            // on finds the place free.
+            drop(next);
+            turn
+        }
+    };
+    *TURN.lock().unwrap_or_else(PoisonError::into_inner) = Some(turn);
+    true
 }
 
 /// `graphicle sync PATH --quiet`, which the git hooks run: nothing when the
@@ -1842,10 +1914,14 @@ pub fn sync_quiet(
     let check = check_folder(store, session, &project, &folder)?;
     if check.state == State::Fresh {
         rebaseline(store, session, &folder, &check)?;
+        upgrade_index(store, &project);
         return Ok(());
     }
-    let synced = local::sync_folder(store, session, &folder, Some(&project))?;
+    let synced = crate::sync_wait::patiently(store, local::GRAPH_WAIT, false, || {
+        local::sync_folder(store, session, &folder, Some(&project))
+    })?;
     drop(lock);
+    TURN.lock().unwrap_or_else(PoisonError::into_inner).take();
     let repository = s(&synced, "repository_id").to_string();
     if no_graph {
         return Ok(());
@@ -1891,6 +1967,8 @@ pub fn locked<T>(store: &Store, folder: &Path, mut sync: impl FnMut() -> Result<
         }
     }
     let _lock = held;
+    // A store another process is writing is waited for, as its graph is.
+    let mut sync = || crate::sync_wait::patiently(store, local::GRAPH_WAIT, true, &mut sync);
     match sync() {
         Err(error)
             if error.status == axum::http::StatusCode::CONFLICT

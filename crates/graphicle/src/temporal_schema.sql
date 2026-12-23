@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS gf_timeline (
  FOREIGN KEY(repository_id,episode) REFERENCES gf_episodes(repository_id,episode) ON DELETE CASCADE,
  UNIQUE(repository_id,branch,episode,valid_us,recorded_us));
 CREATE INDEX IF NOT EXISTS gf_timeline_at ON gf_timeline(repository_id,branch,valid_us,recorded_us);
+CREATE INDEX IF NOT EXISTS gf_timeline_episode ON gf_timeline(repository_id,episode);
 CREATE TABLE IF NOT EXISTS gf_aliases (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  repository_id TEXT NOT NULL REFERENCES repo_projects(id) ON DELETE CASCADE,

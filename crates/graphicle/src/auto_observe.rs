@@ -13,7 +13,9 @@
 //! Sources stay searchable while unobserved, so the threshold only batches
 //! model calls. Each round keeps the policy's call and token limits, at most
 //! `max_rounds` rounds run per connector generation (each import or sync),
-//! and a failed round stops observation until the next generation.
+//! and a failed round stops observation until the next generation. Sources
+//! left when the rounds of a generation run out are counted in the reply
+//! (`unobserved_sources`, `next`), and the next generation goes on with them.
 //! Rounds run with the workspace owner's credential, like scheduled syncs.
 //!
 //! Mastra later fixed activation leaving the newest, never-buffered messages
@@ -29,17 +31,18 @@ use crate::{
     string,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Mastra OM `messageTokens`: unobserved source tokens that start a round.
 pub const OBSERVE_TOKENS: usize = 30_000;
 /// Rounds per connector generation.
 pub const ROUNDS: usize = 8;
 const MAX_THRESHOLD: usize = 10_000_000;
-const FIELDS: [&str; 8] = [
+const FIELDS: [&str; 9] = [
     "model",
     "profile",
     "max_notes",
+    "prompt_rules",
     "threshold_tokens",
     "max_rounds",
     "max_calls",
@@ -81,6 +84,7 @@ fn observe_args(policy: &Value, repository: &str, prefix: &str) -> Value {
         "model",
         "profile",
         "max_notes",
+        "prompt_rules",
         "max_calls",
         "max_input_tokens",
         "max_output_tokens",
@@ -135,6 +139,53 @@ fn unfinished(rounds: &[&Value]) -> bool {
     rounds
         .last()
         .is_some_and(|r| r["state"] == "complete" && r["result"]["complete"] == false)
+}
+
+/// Whether one of the `waiting` sources was there already when the
+/// connector's last automatic round that ran to its end, of whatever
+/// generation, stopped with work left. A round that failed since changes
+/// nothing about that.
+fn left_over(
+    db: &Connection,
+    p: &Principal,
+    repository: &str,
+    connector: &str,
+    waiting: &[&Value],
+) -> Result<bool> {
+    let mut last = rows(
+        db,
+        "SELECT state,result,created_at FROM am_jobs WHERE repository_id=? AND kind=? AND state='complete' AND json_extract(payload,'$.auto.connector_id')=? AND memory_namespace IS NOT DISTINCT FROM ? ORDER BY created_at DESC,rowid DESC LIMIT 1",
+        params![
+            repository,
+            observer::KIND,
+            connector,
+            p.memory_scope().bind()
+        ],
+    )?;
+    for round in &mut last {
+        decode(round, "result")?;
+    }
+    if !unfinished(&last.iter().collect::<Vec<_>>()) {
+        return Ok(false);
+    }
+    // When each text was first seen; a sync that lists it again keeps that.
+    let prefix = format!("connector:{connector}:");
+    let there: BTreeSet<(String, String)> = rows(
+        db,
+        "SELECT id,sha256 FROM am_connector_versions WHERE connector_id=? AND created_at<=?",
+        params![connector, s(&last[0], "created_at")],
+    )?
+    .iter()
+    .map(|row| {
+        (
+            format!("{prefix}{}", s(row, "id")),
+            s(row, "sha256").to_string(),
+        )
+    })
+    .collect();
+    Ok(waiting
+        .iter()
+        .any(|d| there.contains(&(s(d, "id").to_string(), s(d, "sha256").to_string()))))
 }
 
 fn decide(db: &Connection, connector: &Value, config: &model::Config) -> Result<Value> {
@@ -199,16 +250,20 @@ fn decide(db: &Connection, connector: &Value, config: &model::Config) -> Result<
     .iter()
     .map(|r| (s(r, "source_id").to_string(), s(r, "step_key").to_string()))
     .collect();
-    let unobserved: usize = documents
+    let waiting: Vec<&Value> = documents
         .iter()
         .filter(|d| s(d, "id").starts_with(&prefix))
         .filter(|d| {
             observed
                 .get(s(d, "id"))
-                .is_none_or(|key| *key != recipe.key(d))
+                .is_none_or(|stored| !observer::settled(stored, &recipe.key(d)))
         })
+        .collect();
+    let unobserved: usize = waiting
+        .iter()
         .map(|d| graphicle_memory::text::count(s(d, "content")))
         .sum();
+    decision["unobserved_sources"] = json!(waiting.len());
     decision["unobserved_tokens"] = json!(unobserved);
     let observing: Vec<&Value> = rounds
         .iter()
@@ -220,11 +275,29 @@ fn decide(db: &Connection, connector: &Value, config: &model::Config) -> Result<
     } else {
         "observed"
     };
-    if unobserved > 0 && (unobserved >= threshold || unfinished(&observing)) {
+    // A generation that ran out of rounds leaves work it had started: the
+    // next one goes on with it, also when what is left is below the
+    // threshold.
+    let carried = observing.is_empty()
+        && unobserved < threshold
+        && left_over(db, &p, repository_id, id, &waiting)?;
+    if unobserved > 0 && (unobserved >= threshold || unfinished(&observing) || carried) {
+        let calls = integer(policy, "max_calls", 4, 32)?.max(1);
         if observing.len() < max_rounds {
+            // One call observes one source, so the rounds this generation
+            // still has reach at most this many.
+            let reach = (max_rounds - observing.len()) * calls;
+            if waiting.len() > reach {
+                decision["left_for_next_import_at_least"] = json!(waiting.len() - reach);
+            }
             return enqueue(db, &p, args, config, decision, generation);
         }
         idle = "observation rounds exhausted for this generation";
+        decision["next"] = json!(format!(
+            "{} sources are still unobserved: this connector's policy allows {max_rounds} rounds of {} model calls for each import or sync. The next import or sync goes on with them; max_rounds (at most 64) and max_calls (at most 32) of the observe policy raise what one may use",
+            waiting.len(),
+            calls,
+        ));
     }
     decision["reason"] = json!(idle);
     Ok(decision)

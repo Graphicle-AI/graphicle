@@ -35,7 +35,9 @@ Local models through Ollama or any OpenAI-compatible server work. See
 
 Not unless you set it up to. There is no telemetry and no account. The app
 listens on 127.0.0.1. Graphicle sends text to a model only when you configure
-one for answers or extraction. A full `graphicle graph extract` without
+one for answers or extraction, and masks what looks like a credential in that
+text (a token, a key, a password in a configuration line) before it goes. Best
+effort, not a guarantee: keep secrets out of what you sync. A full `graphicle graph extract` without
 `--code-only` sends documents, papers and images to the LLM backend that it
 finds through an API key in your environment. Run `--dry-run` first to see what
 it would send. The README's [privacy section](../README.md#privacy-and-local-first)
@@ -157,8 +159,9 @@ on macOS, `~/.local/share/graphicle` on Linux) and in `.graphicle/` in each
 project.
 
 - `graphicle sessions forget --client claude-code --session-id ID` forgets one
-  captured session, returns a hash-chained receipt and stops the capture of that
-  session's later turns.
+  captured session, with the copies of its turns in sessions forked from it,
+  returns a hash-chained receipt and stops the capture of that session's later
+  turns.
 - `graphicle call project.delete --arguments delete.json` deletes the current
   project and returns a hash-chained receipt. The file holds
   `{"expected_snapshot": "…"}`, the `repository.snapshot` that
