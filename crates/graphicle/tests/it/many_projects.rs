@@ -153,7 +153,11 @@ fn graph_jobs(db: &Connection) -> Vec<String> {
         .prepare("SELECT kind,state FROM am_jobs WHERE kind IN ('project','link')")
         .unwrap()
         .query_map([], |row| {
-            Ok(format!("{} {}", row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok(format!(
+                "{} {}",
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?
+            ))
         })
         .unwrap()
         .map(Result::unwrap)
@@ -213,12 +217,14 @@ fn links(db: &Connection) -> Vec<String> {
 /// The projects with a live link into another, by name.
 fn linked(db: &Connection) -> BTreeSet<String> {
     let names = names(db);
-    db.prepare("SELECT DISTINCT source_repository_id FROM gf_cross_edges WHERE valid_to_episode IS NULL")
-        .unwrap()
-        .query_map([], |row| row.get::<_, String>(0))
-        .unwrap()
-        .map(|id| names[&id.unwrap()].clone())
-        .collect()
+    db.prepare(
+        "SELECT DISTINCT source_repository_id FROM gf_cross_edges WHERE valid_to_episode IS NULL",
+    )
+    .unwrap()
+    .query_map([], |row| row.get::<_, String>(0))
+    .unwrap()
+    .map(|id| names[&id.unwrap()].clone())
+    .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -322,13 +328,9 @@ fn a_sync_waits_while_another_process_writes_the_store() {
     let held = holder
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
-    let sync = crate::fork_guard::spawn(&mut desk.command(&[
-        "sync",
-        &folder,
-        "--no-graph",
-        "--json",
-    ]))
-    .unwrap();
+    let sync =
+        crate::fork_guard::spawn(&mut desk.command(&["sync", &folder, "--no-graph", "--json"]))
+            .unwrap();
     std::thread::sleep(Duration::from_secs(14));
     held.commit().unwrap();
     let output = sync.wait_with_output().unwrap();
@@ -489,7 +491,9 @@ fn a_store_of_the_last_release_gains_the_columns_and_links_like_a_new_one() {
         let store = old.store();
         let db = store.connect().unwrap();
         let state: Vec<(String, String, String, String)> = db
-            .prepare("SELECT repository_id,workspace_id,episode,export_index FROM gf_cross_link_state")
+            .prepare(
+                "SELECT repository_id,workspace_id,episode,export_index FROM gf_cross_link_state",
+            )
             .unwrap()
             .query_map([], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
@@ -531,7 +535,9 @@ fn a_store_of_the_last_release_gains_the_columns_and_links_like_a_new_one() {
     let (old, new) = (old.store(), new.store());
     let (old, new) = (old.connect().unwrap(), new.connect().unwrap());
     let columns = |db: &Connection| -> BTreeSet<String> {
-        column_names(db, "gf_cross_link_state").into_iter().collect()
+        column_names(db, "gf_cross_link_state")
+            .into_iter()
+            .collect()
     };
     assert!(columns(&old).contains("surface") && columns(&old).contains("mentions"));
     assert_eq!(columns(&old), columns(&new));
