@@ -20,12 +20,12 @@
         receipt = memory.delete(added["results"][0]["id"])["receipt"]   # certified forgetting
         project.verify(receipt["id"])["verified_local"]                  # True
 
-The facade's methods are ``add``, ``search``, ``get_all``, ``get``, ``update``, ``delete``,
-``delete_all``, ``history`` and ``reset``; their names and argument shapes follow mem0's
-``Memory`` API, so code written for that API moves over with few changes. ``prompt`` turns a
-search into a system prompt of numbered, exactly quoted excerpts. ``search`` and ``get_all``
-take a filters form (``filters={"user_id": ...}``, ``top_k=...``) and also a top-level form
-(``user_id=...``, ``limit=...``). Results are dicts
+The facade's methods are ``add``, ``append``, ``search``, ``get_all``, ``get``, ``update``,
+``delete``, ``delete_all``, ``history`` and ``reset``. Apart from ``append``, their names and
+argument shapes follow mem0's ``Memory`` API, so code written for that API moves over with few
+changes. ``prompt`` turns a search into a system prompt of numbered, exactly quoted excerpts.
+``search`` and ``get_all`` take a filters form (``filters={"user_id": ...}``, ``top_k=...``) and
+also a top-level form (``user_id=...``, ``limit=...``). Results are dicts
 (``{"results": [{"id", "memory", "hash", "metadata", "score", "created_at", "updated_at",
 "conversation_date", "user_id"/"agent_id"/"run_id"}]}``) with a few Graphicle fields added.
 
@@ -45,6 +45,9 @@ How the facade maps onto Graphicle
   ``connector:<connector id>:<memory id>`` (``source_id`` in search results). Adding the same
   session to the same scope again returns the same id with event ``NONE`` (or ``UPDATE`` when the
   stored version differs, for example in metadata) instead of a duplicate.
+* Running conversations: ``append(id, new_messages)`` adds turns to a stored session, and
+  ``add(all_messages, extend=True)`` grows the session that the messages continue. Both keep the
+  id; plain add() of a grown message list stores a second, longer session.
 
 Behaviour notes (read before migrating)
 ---------------------------------------
@@ -126,6 +129,7 @@ SCOPES = ("user_id", "agent_id", "run_id")
 _IDENTITY = frozenset(SCOPES) | {"actor_id"}
 _DIGEST = re.compile(r"[0-9a-f]{32}")
 _MAX_EXCERPTS = 40  # the service's per-request excerpt limit
+_WRITE_ATTEMPTS = 8  # reads and writes of one session before a conflict is raised
 _FORGET_BATCH = 1000  # the service's per-request forget limit
 _UNSUPPORTED = {
     "expiration_date": "expiration_date is not supported: Graphicle does not expire sources; "
@@ -317,6 +321,11 @@ def _user_label(body: str) -> str:
     return first.group(1) + (first.group(2) or "") if first else "user"
 
 
+def _blank_line_end(text: str) -> str:
+    """``text`` ending in a blank line, as _render ends a session."""
+    return text if text.endswith("\n\n") else text + ("\n" if text.endswith("\n") else "\n\n")
+
+
 def _replacement_text(text: str, document: Mapping[str, Any]) -> Tuple[str, Optional[str]]:
     """(session text for update(), its date line's date).
 
@@ -332,9 +341,7 @@ def _replacement_text(text: str, document: Mapping[str, Any]) -> Tuple[str, Opti
     if body.strip() and not (opening and (opening.group(1).lower() in _ROLES
                                           or opening.group(1) == label.partition(" (")[0])):
         body = f"{label}: {body}"
-    if not body.endswith("\n\n"):  # as _render ends a session
-        body += "\n" if body.endswith("\n") else "\n\n"
-    return (f"{_DATE_LINE}{header}\n\n" if header else "") + body, header
+    return (f"{_DATE_LINE}{header}\n\n" if header else "") + _blank_line_end(body), header
 
 
 def _json_equal(left: Any, right: Any) -> bool:
@@ -645,7 +652,7 @@ class Memory:
     def add(self, messages: Any, *, user_id: Any = None, agent_id: Any = None, run_id: Any = None,
             metadata: Optional[Mapping[str, Any]] = None, timestamp: Any = None,
             expiration_date: Any = None, infer: bool = True, memory_type: Optional[str] = None,
-            prompt: Optional[str] = None) -> Dict[str, Any]:
+            prompt: Optional[str] = None, extend: bool = False) -> Dict[str, Any]:
         """Store the messages as one session document of the scope's project.
 
         ``timestamp`` (datetime, date, ISO 8601 text, other one-line date text or Unix time) becomes
@@ -656,7 +663,13 @@ class Memory:
         service limit). Returns ``{"results": [{"id", "memory", "event", ...}]}`` with event
         ``ADD``, ``NONE`` (this exact session is already stored) or ``UPDATE`` (the stored version
         had other metadata or was edited with update()), or ``{"results": [],
-        "forgotten_skipped": 1}`` if this session was forgotten.
+        "forgotten_skipped": 1}`` if this session was forgotten. A stored session that has grown
+        since (see :meth:`append`) keeps its later turns when its beginning is added again.
+
+        ``extend=True`` is for a caller that sends the whole conversation each time: when the
+        messages begin with a session already stored in this scope (same ids and ``timestamp``),
+        that session grows and keeps its id (event ``UPDATE``) instead of a longer copy being
+        stored beside it. ``metadata`` is then merged as in update().
         """
         for name, value in (("expiration_date", expiration_date), ("memory_type", memory_type),
                             ("prompt", prompt)):
@@ -672,11 +685,14 @@ class Memory:
             return {"results": []}
         text = _render(turns, header)
         digest = _digest(scope, text)
-        sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
 
         def action(project: Optional[Project]) -> Dict[str, Any]:
             assert project is not None  # created on demand
             connector = self._writable_connector(project)
+            if extend:
+                grown = self._extend(project, scope, turns, header, extra)
+                if grown is not None:
+                    return grown
             memory_id = f"{project.id}.{digest}"
             copies = {}  # by connector; more than one only where two session connectors exist: see _copies
             for candidate in dict.fromkeys([connector, *(self._connectors.get(project.id) or [])]):
@@ -689,14 +705,21 @@ class Memory:
                                       "created_at": previous.get("created_at") or _now()}
             if extra:
                 record["metadata"] = extra
-            result = {"id": memory_id, "memory": text, "metadata": extra or None, **scope}
+            content = text
+            for candidate, copy in copies.items():
+                if (copy.get("total_bytes") or 0) > len(text.encode("utf-8")):
+                    longer = project.read_document(f"connector:{candidate}:{memory_id}")["content"]
+                    if longer.startswith(text) and len(longer) > len(content):
+                        content = longer  # it has grown since it was first added
+            sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            result = {"id": memory_id, "memory": content, "metadata": extra or None, **scope}
             if copies and all(
                     copy.get("sha256") == sha256
                     and _json_equal((copy.get("metadata") or {}).get("metadata") or {}, extra)
                     for copy in copies.values()):
                 return {"results": [dict(result, event="NONE")]}
             document = {"id": memory_id, "title": _clip(f"Conversation {header}" if header else "Conversation", 1000),
-                        "content": text, "metadata": record}
+                        "content": content, "metadata": record}
             if source_time:
                 document["source_timestamp"] = source_time
             for target in copies or [connector]:
@@ -706,6 +729,95 @@ class Memory:
             return {"results": [dict(result, event="UPDATE" if existing is not None else "ADD")]}
 
         return self._in_scope(scope, True, action)
+
+    def append(self, memory_id: str, messages: Any) -> Dict[str, Any]:
+        """Add new turns to the end of a stored session; its id, date and metadata stay.
+
+        ``messages`` are the new turns only, in the forms add() takes. Returns the shape of add()
+        with event ``UPDATE`` and the whole session text in ``memory``, or ``{"results": []}`` when
+        no message has text. Search finds one session, not one per call; the text before the append
+        stays in history() until the session is deleted, as after update(). Another process that
+        writes the session at the same moment is not overwritten (service 0.1.29 or newer).
+        """
+        addition = _render(_turns(messages), None)
+        if not addition:
+            return {"results": []}
+        project, copies = self._copies(memory_id)
+        if project is None:
+            raise ValueError(f"Memory with id {memory_id} not found. Please provide a valid 'memory_id'")
+        return self._rewrite(project, memory_id, copies, lambda stored: _blank_line_end(stored) + addition)
+
+    def _extend(self, project: Project, scope: Mapping[str, str], turns: Sequence[Turn], header: Optional[str],
+                metadata: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+        """Grow the stored session these turns continue; ``None`` when there is none.
+
+        A session's id is the digest of the text it was first added with, so the session that a
+        conversation continues is found by the digests of the conversation's own beginnings.
+        """
+        stored: Dict[str, List[str]] = {}
+        for source_id in self._sessions(project):
+            stored.setdefault(source_id.split(":", 2)[2], []).append(source_id)
+        beginnings = [_render(turns[:count], header) for count in range(1, len(turns) + 1)]
+        whole = beginnings[-1]
+        best: Optional[Tuple[int, str]] = None
+        for text in beginnings:
+            memory_id = f"{project.id}.{_digest(scope, text)}"
+            if memory_id not in stored:
+                continue
+            try:
+                document = project.read_document(stored[memory_id][0])
+            except GraphiclePermissionError:
+                raise
+            except GraphicleError as error:
+                if error.status in (400, 409):  # removed or changed since it was listed
+                    continue
+                raise
+            content = document["content"]
+            # A session edited with update() is no beginning of this conversation any more.
+            if (self._is_session_document(document) and (content in beginnings or content.startswith(whole))
+                    and (best is None or len(content) > best[0])):
+                best = len(content), memory_id
+        if best is None:
+            return None
+
+        def change(content: str) -> str:
+            if whole.startswith(content) or content.startswith(whole):
+                return max(content, whole, key=len)
+            raise GraphicleError(None, "The session was edited while it was extended; add it again")
+
+        return self._rewrite(project, best[1], stored[best[1]], change, metadata)
+
+    def _rewrite(self, project: Project, memory_id: str, copies: Sequence[str], change: Callable[[str], str],
+                 metadata: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        """Store ``change(text)`` over every copy of a session, reading it again when another writer
+        came between (``expected_sha256``; a service older than 0.1.29 ignores that field)."""
+        for attempt in range(1, _WRITE_ATTEMPTS + 1):
+            try:
+                document = project.read_document(copies[0])
+                text = change(document["content"])
+                record = dict(document.get("metadata") or {})
+                merged = {**(record.get("metadata") or {}), **(metadata or {})}
+                if merged:
+                    record["metadata"] = merged
+                result = {"id": memory_id, "memory": text, "metadata": merged or None,
+                          **{key: record[key] for key in SCOPES if record.get(key)}}
+                if text == document["content"] and _json_equal(record, document.get("metadata") or {}):
+                    return {"results": [dict(result, event="NONE")]}
+                replacement = {"id": memory_id, "title": document.get("title") or "Conversation",
+                               "content": text, "metadata": record}
+                if document.get("recorded_at"):
+                    replacement["source_timestamp"] = document["recorded_at"]
+                imported = project.import_documents(
+                    copies[0].split(":", 2)[1], [dict(replacement, expected_sha256=document["sha256"])])
+                break
+            except GraphicleError as error:
+                if error.status != 409 or attempt == _WRITE_ATTEMPTS:
+                    raise
+        for source_id in copies[1:]:
+            project.import_documents(source_id.split(":", 2)[1], [replacement])
+        if imported.get("forgotten_skipped"):
+            return {"results": [], "forgotten_skipped": imported["forgotten_skipped"]}
+        return {"results": [dict(result, event="UPDATE")]}
 
     def search(self, query: str, *, top_k: int = 20, filters: Optional[Mapping[str, Any]] = None,
                threshold: Optional[float] = None, rerank: bool = False, explain: bool = False,
