@@ -152,6 +152,13 @@ for prefix, budget in (('api', {'max_tokens': 3000, 'limit': 8}), ('l12', {'max_
                         ('-lexq', {**LEXICAL, 'origin_quota': FOCUS['origin_quota']}), ('-lexfq', {**LEXICAL, **FOCUS}),
                         ('-server', {'server_defaults': True})):
         VARIANTS[prefix + name] = {**budget, **knobs}
+# Composed parts (composition.rs `compose`) inside the same budget: what the
+# excerpts lose to them. Pair each with `basic-8k` or `api-lexf`.
+for base in ('basic-8k', 'api-lexf'):
+    for name, parts in (('standing', {'standing': True}), ('conflicts', {'conflicts': True}),
+                        ('outline', {'outline': True}),
+                        ('parts', {'standing': True, 'conflicts': True, 'outline': True})):
+        VARIANTS[f'{base}-{name}'] = {**VARIANTS[base], 'compose': parts}
 # Options a binary may default when unset (query.rs `recipe_defaults`). On such
 # a binary every variant sends the ones it leaves unset as off, so a name means
 # the same request before and after a default changes; `-server` variants send
@@ -181,6 +188,13 @@ def run(binary, store, config, *args, env=None):
     if proc.returncode:
         raise RuntimeError(f'{args[0]}: {proc.stderr[-500:] or proc.stdout[-500:]}')
     return json.loads(proc.stdout)
+
+
+def statements(packet):
+    """The user's own sentences of a composed packet, as evidence windows."""
+    report = packet.get('composition') or {}
+    return [{'id': item['source_id'], 'text': item['text'], 'byte_start': item['byte_start'], 'byte_end': item['byte_end']}
+            for part in ('standing', 'conflicts', 'outline') for item in report.get(part) or []]
 
 
 def candidate_metrics(packet, docs, spans, mapping, required):
@@ -297,11 +311,14 @@ def evaluate(row, variants, binary, config, workdir, env, embed=False, embedding
         started = time.monotonic()
         packet = run(binary, store, config, 'call', 'context', '--arguments', args, env=env)
         seconds = time.monotonic() - started
+        if 'compose' in knobs and 'composition' not in packet:
+            raise RuntimeError(f'{name}: the binary does not compose')
         if packet.get('retrieval_defaults') and not server:
             raise RuntimeError(f'{name}: the binary defaulted {sorted(packet["retrieval_defaults"])} although the variant pins them')
         save(case / f'{name}.packet.json', packet)
         scored = coverage({'evidence': packet.get('evidence', [])}, docs, spans, mapping, row['answer_session_ids'])
         required = max(1, scored['annotated_sessions'])
+        composed = statements(packet)
         out['variants'][name] = {
             'session_recall': scored['annotated_sessions_touched'] / required,
             'all_sessions': scored['all_annotated_sessions_touched'],
@@ -313,6 +330,10 @@ def evaluate(row, variants, binary, config, workdir, env, embed=False, embedding
             'invalid_evidence_intervals': scored['invalid_evidence_intervals'],
             'ambiguous_unanchored_quotes': scored['ambiguous_unanchored_quotes'],
             'defaulted': sorted(packet.get('retrieval_defaults') or {}),
+            **({'composed_tokens': packet['composition']['tokens'], 'composed_items': len(composed),
+                'turns_complete_with_statements': coverage(
+                    {'evidence': packet.get('evidence', []) + composed}, docs, spans, mapping,
+                    row['answer_session_ids'])['complete_annotated_answer_turns']} if 'compose' in knobs else {}),
             **candidate_metrics(packet, docs, spans, mapping, row['answer_session_ids']),
         }
         save(checkpoint, out)
@@ -349,6 +370,11 @@ def summarize(cases, variants):
                 'invalid_evidence_intervals': sum(i.get('invalid_evidence_intervals', 0) for i in items),
                 'ambiguous_unanchored_quotes': sum(i.get('ambiguous_unanchored_quotes', 0) for i in items),
             }
+            composed = [i for i in items if 'composed_tokens' in i]
+            if composed:
+                row['turn_coverage_with_statements'] = round(
+                    sum(i['turns_complete_with_statements'] for i in composed) / turns, 4) if turns else None
+                row['composed_tokens'] = round(statistics.mean(i['composed_tokens'] for i in composed))
             with_candidates = [i for i in items if 'cand_turns_complete@100' in i]
             if with_candidates:
                 row['candidate_diagnostics_completed'] = len(with_candidates)
