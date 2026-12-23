@@ -1455,7 +1455,7 @@ impl Pass<'_> {
                 }
                 None => {
                     let mut index = self.store.read(|db| index_from_graph(db, &at))?;
-                    let text = json!(index).to_string();
+                    let text = serde_json::to_string(&index)?;
                     leave_out(&mut index, &at.nested);
                     let surface = Surface::of(&mut index, &at.nested);
                     if complete {

@@ -1140,6 +1140,12 @@ fn every_sql_statement_on_namespaced_tables_is_scoped() {
         ("search.rs", "am_call_reservations", 1, JOB_QUEUE),
         ("retention.rs", "<dynamic>", 1, OWNER_ONLY),
         (
+            "serve_jobs.rs",
+            "am_jobs",
+            2,
+            "the server's own notice, on its standard error, that jobs wait and nothing runs them: kinds, a count and a time over the whole queue, never an id or content; no request reaches it",
+        ),
+        (
             "retention.rs",
             "repo_memories",
             1,
