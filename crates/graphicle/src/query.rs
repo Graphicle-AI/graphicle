@@ -696,7 +696,8 @@ const SELECTION_TERMS: usize = 64;
 /// at least three characters, without common words, each once, at most
 /// [`SELECTION_TERMS`]: words written as code (with `_`, a digit or a
 /// capital inside) first, then the others in the question's order. The
-/// scores weigh each by how few documents hold it.
+/// scores weigh each by how few documents hold it. A question in a script
+/// written without spaces gives the words the search itself reads.
 fn question_terms(question: &str) -> Vec<String> {
     const COMMON: [&str; 40] = [
         "the", "and", "for", "with", "what", "which", "where", "when", "does", "how", "why", "who",
@@ -711,9 +712,18 @@ fn question_terms(question: &str) -> Vec<String> {
     };
     let mut code = Vec::new();
     let mut plain = Vec::new();
-    for word in question.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+    let read;
+    let words: Vec<&str> = if graphicle_memory::text::has_script_rules(question) {
+        read = graphicle_memory::text::words(question);
+        read.iter().map(String::as_str).collect()
+    } else {
+        question
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .collect()
+    };
+    for word in words {
         let lower = word.to_lowercase();
-        if lower.chars().count() < 3
+        if !graphicle_memory::text::telling(&lower, 3)
             || COMMON.contains(&lower.as_str())
             || code.contains(&lower)
             || plain.contains(&lower)

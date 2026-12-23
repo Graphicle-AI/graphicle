@@ -277,6 +277,76 @@ fn untrusted_sources_stay_under_their_share() {
     assert_eq!(unmarked["markdown"], plain["markdown"]);
 }
 
+/// Past the documents one question reads, a question in Chinese chooses them
+/// by the words the search reads, not by its whole clauses.
+#[test]
+fn a_question_without_spaces_chooses_the_documents_it_reads() {
+    let documents: Vec<Value> = (0..graphicle_memory::ingest::MAX_DOCUMENTS + 50)
+        .map(|i| {
+            let content = if i == 7 {
+                "我对花生过敏，也是素食者。".to_string()
+            } else {
+                format!("第{i}天的笔记。")
+            };
+            json!({"id":format!("file:{i:06}.txt"),"path":format!("{i:06}.txt"),"title":format!("{i:06}.txt"),"source_kind":"repository_file",
+                "sha256":graphicle_memory::text::sha256(content.as_bytes()),"snapshot":"s","version":"v","content":content,
+                "recorded_at":null,"observed_at":"2026-01-01T00:00:00Z","authority":"original_repository_source","url":null,"metadata":{}})
+        })
+        .collect();
+    let mut snapshot = graphicle_runtime::query::Snapshot {
+        repository: json!({"id":"r","name":"r","snapshot":"s"}),
+        documents,
+        memories: Vec::new(),
+        graph: json!({"nodes":[],"edges":[]}),
+        state: "s".into(),
+    };
+    let passages = graphicle_runtime::query::passages_for(&mut snapshot, "我对什么过敏？").unwrap();
+    assert!(
+        passages
+            .rows
+            .iter()
+            .any(|row| row["source"]["id"] == "file:000007.txt"),
+        "{} passages",
+        passages.rows.len()
+    );
+}
+
+/// One long session fills the places that would stay empty, when asked.
+#[test]
+fn origin_fill_and_speaker_names_reach_the_ranking() {
+    let f = Fixture::new();
+    let long: String = (0..60)
+        .map(|i| {
+            format!(
+                "user (Ana): Peanut story number {i}. {}\n\n",
+                "It went on for a while. ".repeat(40)
+            )
+        })
+        .collect();
+    f.source(
+        "sessions",
+        true,
+        json!([{"id":"long","title":"Chat","content":long}]),
+    );
+    let ask = |options: Value| {
+        let mut options = options;
+        options["question"] = json!("Which peanut story did I tell?");
+        options["limit"] = json!(10);
+        options["max_tokens"] = json!(8000);
+        options["max_chars"] = json!(32000);
+        f.ask(options).unwrap()
+    };
+    let count = |packet: &Value| packet["evidence"].as_array().unwrap().len();
+    let plain = ask(json!({}));
+    let filled = ask(json!({"origin_fill":true}));
+    assert_eq!(count(&plain), 2);
+    assert!(count(&filled) > 2, "{}", count(&filled));
+    let rows = |packet: &Value| packet["speaker"]["rows"].as_u64().unwrap_or(0);
+    let named = ask(json!({"speaker":true,"speaker_names":true}));
+    assert_eq!(rows(&ask(json!({"speaker":true}))), 0);
+    assert!(rows(&named) > 0, "{}", named["speaker"]);
+}
+
 type Seen = Arc<Mutex<Vec<Value>>>;
 
 /// Cites the first standing statement when it is given one, else the first
@@ -353,6 +423,16 @@ async fn an_answer_reads_the_statements_within_its_evidence_budget() {
             "{context}"
         );
     }
+    // A written date is a period only when the caller asks for it.
+    let dated = json!({"question":"What did I say about Flask routes on 2 May 2026?","question_time":"2026-06-01"});
+    let mut asked = dated.clone();
+    assert!(run(dated).await["context"].get("question_period").is_none());
+    asked["question_dates"] = json!(true);
+    let found = run(asked).await;
+    assert_eq!(
+        found["context"]["question_period"]["start"], "2026-05-02",
+        "{found}"
+    );
     // Ben's words are left out by a share of 0 that marks them.
     let ben = json!({"path":["user_id"],"op":"eq","value":"ben"});
     let capped =
@@ -391,7 +471,10 @@ async fn an_answer_reads_the_statements_within_its_evidence_budget() {
     let seen = seen.lock().unwrap();
     assert!(!s(&seen[0], "instructions").contains("earlier_statements"));
     assert!(seen[0]["input"].get("earlier_statements").is_none());
-    for request in &seen[1..] {
+    for request in seen[1..]
+        .iter()
+        .filter(|r| r["input"].get("earlier_statements").is_some())
+    {
         assert!(s(request, "instructions").contains("earlier_statements"));
         assert_eq!(request["last"], "final_check");
     }

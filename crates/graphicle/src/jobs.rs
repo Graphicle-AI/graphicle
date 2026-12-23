@@ -1070,6 +1070,7 @@ pub fn check(args: &Value, config: &model::Config) -> Result<&'static str> {
         "notes_first",
         "observer_notes",
         "verify_answer",
+        "question_dates",
     ] {
         if args.get(field).is_some_and(|v| !v.is_boolean()) {
             return Err(Error::bad(format!("{field} must be true or false")));

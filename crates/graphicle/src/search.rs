@@ -408,10 +408,17 @@ async fn basic_inner(worker: &Worker, job: &Job) -> Result<Value> {
     let mut premise = Value::Null;
     let mut unmatched: Vec<String> = Vec::new();
     if v2 {
+        // `question_dates: true` also reads written dates, weekdays,
+        // quarters, since and before.
+        let window = if job.payload["question_dates"] == true {
+            graphicle_memory::temporal::dated_window
+        } else {
+            graphicle_memory::temporal::window
+        };
         if let Some(asked) = job.payload["question_time"]
             .as_str()
             .and_then(graphicle_memory::temporal::leading_date)
-            && let Some((start, end, rule)) = graphicle_memory::temporal::window(question, asked)
+            && let Some((start, end, rule)) = window(question, asked)
         {
             period = Some(json!({"start":start.to_string(),"end":end.to_string(),"rule":rule}));
         }
