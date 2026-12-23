@@ -466,11 +466,14 @@ impl Store {
             }
             snapshot_room(db,&connector)?;
             let generation=activate(db,&connector,&scan,mode=="snapshot")?;
-            if let Some(removed)=args["deleted_ids"].as_array(){for doc in removed {let doc=doc.as_str().ok_or_else(||Error::bad("Invalid deleted source ID"))?;db.execute("UPDATE am_connector_docs SET present=0 WHERE connector_id=? AND id=?",params![s(&connector,"id"),doc])?;
+            let mut hidden=0;
+            if let Some(removed)=args["deleted_ids"].as_array(){for doc in removed {let doc=doc.as_str().ok_or_else(||Error::bad("Invalid deleted source ID"))?;hidden+=db.execute("UPDATE am_connector_docs SET present=0 WHERE connector_id=? AND id=?",params![s(&connector,"id"),doc])?;
                 crate::invalidation::document_changed(db,workspace,&crate::invalidation::connector_document_id(s(&connector,"id"),doc),"connector_document_deleted")?;
                 crate::observer::forget_document(db,workspace,&crate::invalidation::connector_document_id(s(&connector,"id"),doc))?;}}
             crate::doc_links::after_sync(db,s(&repository,"id"),s(&connector,"id"),p)?;
-            Ok(json!({"imported":documents.len()-skipped,"forgotten_skipped":skipped,"generation":generation,"mode":mode}))
+            let mut reply=json!({"imported":documents.len()-skipped,"forgotten_skipped":skipped,"generation":generation,"mode":mode});
+            if hidden>0 {reply["deleted_text"]=json!("hidden now; source.forget erases it");}
+            Ok(reply)
         })
     }
 }
