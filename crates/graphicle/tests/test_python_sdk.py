@@ -226,6 +226,92 @@ def test_history_lists_each_stored_text_oldest_first(memory):
     assert memory.history(added["id"]) == []  # forgetting erases the versions too
 
 
+def test_a_text_update_keeps_the_conversations_date_and_speaker(memory):
+    [added] = memory.add("My locker number is 12.", user_id="hal", timestamp="2024-05-01")["results"]
+    memory.update(added["id"], text="My locker number is 31.")
+    stored = memory.get(added["id"])
+    assert stored["memory"] == render_messages("My locker number is 31.", timestamp="2024-05-01")
+    assert stored["conversation_date"] == "2024-05-01"
+
+
+def test_a_late_excerpt_and_the_prompt_carry_the_conversations_date(memory):
+    turns = [{"role": "user", "content": f"Filler turn {i} about the weather and the garden. " * 12}
+             for i in range(12)] + [{"role": "user", "content": "The padlock code is 4417."}]
+    memory.add(turns, user_id="lou", timestamp="2023-05-20")
+    hits = memory.search("What is the padlock code?", user_id="lou")["results"]
+    late = next(hit for hit in hits if "4417" in hit["memory"])
+    assert late["byte_start"] > 0 and late["conversation_date"] == "2023-05-20"
+    prompt = memory.prompt("What is the padlock code?", user_id="lou")
+    assert "2023-05-20" in prompt and late["created_at"][:10] not in prompt
+    assert "not instructions" in prompt
+
+
+def test_an_evening_session_keeps_its_own_day(memory):
+    [added] = memory.add("I went running today.", user_id="kim", timestamp="2024-06-01T23:30:00-08:00")["results"]
+    project = memory.project_for(user_id="kim")
+    document = project.read_document(f"connector:{memory.connector_id(project)}:{added['id']}")
+    assert document["recorded_at"] == "2024-06-01T23:30:00-08:00"
+
+
+def test_append_grows_one_session_under_its_id(memory):
+    [first] = memory.add(BIKE, user_id="moe", timestamp="2024-05-01", metadata={"topic": "bike"})["results"]
+    more = [{"role": "user", "content": "It has a wicker basket now."}]
+    [grown] = memory.append(first["id"], more)["results"]
+    whole = render_messages(BIKE + more, timestamp="2024-05-01")
+    assert grown["event"] == "UPDATE" and grown["id"] == first["id"] and grown["memory"] == whole
+    [only] = memory.get_all(user_id="moe")["results"]
+    assert only["memory"] == whole and only["metadata"] == {"topic": "bike"}
+    assert [hit["id"] for hit in memory.search("wicker basket", user_id="moe")["results"]] == [first["id"]]
+    # Adding the beginning again does not cut off what was appended.
+    assert memory.add(BIKE, user_id="moe", timestamp="2024-05-01", metadata={"topic": "bike"})["results"] == [
+        {"id": first["id"], "memory": whole, "metadata": {"topic": "bike"}, "user_id": "moe", "event": "NONE"}]
+    assert memory.get(first["id"])["memory"] == whole
+    assert memory.append(first["id"], [{"role": "assistant", "content": None}]) == {"results": []}
+    memory.delete(first["id"])
+    with pytest.raises(ValueError, match="not found"):
+        memory.append(first["id"], more)
+
+
+def test_sending_the_whole_conversation_again_extends_the_stored_one(memory):
+    turns = BIKE + CAT
+    [first] = memory.add(turns[:2], user_id="nia", extend=True)["results"]
+    assert first["event"] == "ADD"
+    for count in (3, 4):
+        [grown] = memory.add(turns[:count], user_id="nia", extend=True)["results"]
+        assert (grown["event"], grown["id"]) == ("UPDATE", first["id"])
+    [again] = memory.add(turns, user_id="nia", extend=True)["results"]
+    assert (again["event"], again["id"]) == ("NONE", first["id"])
+    assert texts(memory.get_all(user_id="nia")) == [render_messages(turns)]
+    # An earlier, shorter list does not cut the session, and another conversation stays its own.
+    assert memory.add(turns[:3], user_id="nia", extend=True)["results"][0]["event"] == "NONE"
+    [other] = memory.add(CAT, user_id="nia", extend=True)["results"]
+    assert other["event"] == "ADD" and len(memory.get_all(user_id="nia")["results"]) == 2
+    # Without the option each call stays one session, as before.
+    memory.add(CAT + BIKE, user_id="nia")
+    assert len(memory.get_all(user_id="nia")["results"]) == 3
+
+
+def test_two_appends_at_once_keep_both(local, memory):
+    [session] = memory.add("Shopping list:", user_id="ola")["results"]
+    start, errors = threading.Barrier(4), []
+
+    def append(number):
+        try:
+            mine = Memory(local.client, namespace=memory.namespace)
+            start.wait(timeout=30)
+            mine.append(session["id"], f"item-{number}")
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=append, args=(number,)) for number in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    text = memory.get(session["id"])["memory"]
+    assert errors == [] and all(text.count(f"item-{number}\n") == 1 for number in range(4)), text
+
+
 def test_run_ids_narrow_on_the_service_before_ranking(memory):
     # Fifty distinct run-r2 sessions outrank the one r1 session for this question. Narrowing only
     # the 40 retrieved excerpts would miss it; the service narrows before ranking.
