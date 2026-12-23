@@ -2095,7 +2095,9 @@ pub fn capture_events(client: &str) -> &'static [&'static str] {
 }
 
 /// The words of a shell command, unquoted as `sh` would (`'...'`, `"..."`
-/// and `\x`): enough for the hook commands `connect` writes.
+/// and `\x`): enough for the hook commands `connect` writes. PowerShell's
+/// call operator in front of a quoted program (`& "C:/a b/graphicle.exe"`)
+/// is no word of the command.
 pub(crate) fn words(command: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut word = String::new();
@@ -2146,6 +2148,9 @@ pub(crate) fn words(command: &str) -> Vec<String> {
     }
     if started {
         out.push(word);
+    }
+    if out.first().is_some_and(|first| first == "&") {
+        out.remove(0);
     }
     out
 }

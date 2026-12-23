@@ -1300,9 +1300,11 @@ fn hook_prefix(client: &str, program: &Path, directory: &Path) -> String {
 
 /// Windows: Claude Code runs a hook command through Git Bash when Git for
 /// Windows is installed and through PowerShell otherwise (its hooks
-/// reference, "shell form"), and Cursor's desktop app through PowerShell. The program is written as [`claude_program`]
-/// spells it and the data folder single-quoted, which both shells take
-/// literally. Codex's hooks keep [`quote`]'s form.
+/// reference, "shell form"), and Cursor's desktop app through PowerShell
+/// (its hooks reference). The program is written as [`claude_program`]
+/// spells it, for Cursor as [`cursor_program`] does, and the data folder
+/// single-quoted, which both shells take literally. Codex's hooks keep
+/// [`quote`]'s form.
 #[cfg(windows)]
 fn hook_prefix(client: &str, program: &Path, directory: &Path) -> String {
     let (spelled, directory) = (program.to_string_lossy(), directory.to_string_lossy());
@@ -1315,9 +1317,13 @@ fn hook_prefix(client: &str, program: &Path, directory: &Path) -> String {
                     command_name(program, &executable).as_os_str() == "graphicle"
                 })
         };
+        let program = if client == "cursor" {
+            cursor_program(&spelled, on_path)
+        } else {
+            claude_program(&spelled, on_path)
+        };
         format!(
-            "{} --data-dir {} hook {client} ",
-            claude_program(&spelled, on_path),
+            "{program} --data-dir {} hook {client} ",
             single_quoted(&directory)
         )
     } else {
@@ -1340,6 +1346,19 @@ fn claude_program(program: &str, on_path: impl FnOnce() -> bool) -> String {
     let spelled = bare_or_quoted(program);
     if spelled.starts_with('"') && on_path() {
         "graphicle".to_string()
+    } else {
+        spelled
+    }
+}
+
+/// The program of a Cursor hook on Windows: as [`claude_program`], but a
+/// quoted path is called with PowerShell's `&`, since Cursor uses no other
+/// shell and PowerShell alone would take the path as a value.
+#[cfg(any(windows, test))]
+fn cursor_program(program: &str, on_path: impl FnOnce() -> bool) -> String {
+    let spelled = claude_program(program, on_path);
+    if spelled.starts_with('"') {
+        format!("& {spelled}")
     } else {
         spelled
     }
@@ -2488,6 +2507,33 @@ mod tests {
             claude_program(r"D:\Profiles\Jo Smith\bin\graphicle.exe", || false),
             "\"D:/Profiles/Jo Smith/bin/graphicle.exe\""
         );
+    }
+
+    /// Cursor runs hooks through PowerShell only: a quoted program needs the
+    /// call operator, and the command still reads back as ours.
+    #[test]
+    fn a_quoted_cursor_program_is_called_in_powershell() {
+        let program = r"D:\Profiles\Jo Smith\bin\graphicle.exe";
+        assert_eq!(
+            cursor_program(r"C:\bin\graphicle.exe", || false),
+            "C:/bin/graphicle.exe"
+        );
+        assert_eq!(cursor_program(program, || true), "graphicle");
+        let called = cursor_program(program, || false);
+        assert_eq!(called, "& \"D:/Profiles/Jo Smith/bin/graphicle.exe\"");
+        let command = format!("{called} --data-dir 'C:/a b' hook cursor stop");
+        assert_eq!(
+            crate::terminal::words(&command),
+            [
+                "D:/Profiles/Jo Smith/bin/graphicle.exe",
+                "--data-dir",
+                "C:/a b",
+                "hook",
+                "cursor",
+                "stop"
+            ]
+        );
+        assert!(is_capture_hook(&json!({"command":command}), "cursor"));
     }
 
     #[cfg(windows)]
