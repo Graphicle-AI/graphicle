@@ -38,7 +38,7 @@
 use crate::db::{Connection, params};
 use crate::{
     Error, Result, id, now,
-    store::{Store, decode, one, repo, rows, s},
+    store::{Store, decode, one, repo, s},
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
