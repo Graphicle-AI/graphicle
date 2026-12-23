@@ -2639,10 +2639,11 @@ fn assemble_records(
             }
         }
         mark("resolvers");
-        for n in nodes.iter_mut() {
-            if let Some(new) = resolution_nodes.iter().find(|v| v["id"] == n["id"]) {
-                *n = new.clone();
-            }
+        // The scratch list starts with the fresh nodes in their order, so each
+        // takes back its own copy: two nodes may share an id (`data.go` and
+        // the `Data` it declares in the package `render`).
+        for (n, new) in nodes.iter_mut().zip(&resolution_nodes) {
+            *n = new.clone();
         }
         for (i, e) in edges.iter_mut().enumerate() {
             *e = combined[i].clone();

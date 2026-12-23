@@ -405,3 +405,54 @@ fn unchanged_importer_in_the_run_is_not_a_changed_file() {
     let files = [("a.go", edited.as_str()), ("b.go", EMBED), ("c.go", OTHER)];
     assert!(partners(&root, &files, &nodes, &edges, &["a.go"], &["a.go", "c.go"]).is_empty());
 }
+
+// `render/data.go` and the `Data` it declares share the id `render_data`
+// (a Go type's id holds its package folder). When an update re-extracted the
+// file, the type's node came back as a second copy of the file's, and the
+// type was gone from the graph.
+#[test]
+fn a_type_named_as_its_file_survives_an_incremental_run() {
+    let data = "package render\n\ntype Data struct{}\n\nfunc (d Data) Write() {}\n";
+    let other = "package render\n\nfunc use(d Data) { d.Write() }\n";
+    let before = [
+        ("go.mod", Some(GO_MOD)),
+        ("render/data.go", Some(data)),
+        ("render/other.go", Some(other)),
+    ];
+    let edited = format!("{data}\nfunc more() {{}}\n");
+    let labels = |project: &Path| -> BTreeSet<(String, String)> {
+        let graph: Value = serde_json::from_str(
+            &fs::read_to_string(project.join(".graphicle/graph.json")).unwrap(),
+        )
+        .unwrap();
+        graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| {
+                (
+                    n["id"].as_str().unwrap().to_string(),
+                    n["label"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    for command in ["extract", "update"] {
+        let (_d, base) = root();
+        let incremental = base.join("incremental/ex");
+        apply(&incremental, &before);
+        cli(&incremental, command);
+        apply(&incremental, &[("render/data.go", Some(&edited))]);
+        cli(&incremental, command);
+        let full = base.join("full/ex");
+        apply(&full, &before);
+        apply(&full, &[("render/data.go", Some(&edited))]);
+        cli(&full, command);
+        let found = labels(&incremental);
+        assert!(
+            found.contains(&("render_data".to_string(), "Data".to_string())),
+            "{command}: {found:?}"
+        );
+        assert_eq!(found, labels(&full), "{command}");
+    }
+}
