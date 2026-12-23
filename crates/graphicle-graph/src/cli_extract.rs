@@ -926,7 +926,12 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                     &|_| false,
                     links,
                 );
+                // Right after the first collision pass, where upstream puts
+                // them: names that several files declare are settled by the
+                // order the files are extracted in.
+                let rest = code.split_off(after_collision);
                 code.extend(later);
+                code.extend(rest);
             }
             neighbour_partners = code[before_partners..].to_vec();
         }

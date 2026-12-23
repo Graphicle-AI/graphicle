@@ -3526,7 +3526,12 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                 &|p: &Path| semantic_docs.contains(p),
                 edges,
             );
+            // Right after the first collision pass, where upstream puts
+            // them: names that several files declare are settled by the
+            // order the files are extracted in.
+            let rest = targets.split_off(after_collision);
             targets.extend(later);
+            targets.extend(rest);
         }
         neighbour_partners = targets[before_partners..].to_vec();
         let live = code
