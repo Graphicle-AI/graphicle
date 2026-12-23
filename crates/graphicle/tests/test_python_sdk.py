@@ -805,6 +805,22 @@ def test_memory_prompt_quotes_only_the_scope_s_excerpts(memory):
     assert memory.prompt("bike", filters={"user_id": "alice"}, instructions="Use these.").startswith("Use these.")
 
 
+def test_one_call_gives_a_ready_context(memory):
+    memory.add([{"role": "user", "content": "Always answer in French, please."},
+                {"role": "assistant", "content": "D'accord."}], user_id="vera", timestamp="2024-04-01")
+    memory.add(BIKE, user_id="vera", timestamp="2024-05-01")
+    memory.add("The bike code is OLD-1.", user_id="vera", expiration_date="2020-01-01")
+    ready = memory.context("What color is my bike?", user_id="vera", max_tokens=2000)
+    assert "teal" in ready["context"] and "OLD-1" not in ready["context"]
+    # A standing instruction is there although the question shares no word with it.
+    assert "answer in French" in ready["context"]
+    assert any("French" in item["text"] for item in ready["composition"]["standing"]), ready["composition"]
+    assert ready["composition"]["tokens"] <= 2000
+    plain = memory.context("What color is my bike?", user_id="vera", compose=False)
+    assert "teal" in plain["context"] and "French" not in plain["context"]
+    assert memory.context("bike", user_id="nobody") == {"context": "", "composition": None}
+
+
 def test_async_client_runs_the_same_calls_in_worker_threads(local):
     async def scenario():
         client = AsyncClient(local.client.url, local.client.workspace, local.client._capability)

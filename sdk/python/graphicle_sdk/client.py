@@ -593,7 +593,12 @@ class Project:
         ``include`` (1-32 source-id prefixes such as ``connector:<id>:``) and ``metadata`` (1-16
         exact values of a document's metadata) limit the search to matching sources before
         ranking; the packet's ``filter``
-        reports what they excluded. ``note_keys="merge"`` (or ``True``) lets observer notes
+        reports what they excluded. ``where`` is a condition on the same metadata: ``{"AND": [...]}``,
+        ``{"OR": [...]}``, ``{"NOT": ...}`` or ``{"path": ["topic"], "op": "in", "value": ["a", "b"]}``
+        with exists, eq, ne, in, nin, gt, gte, lt, lte, contains or icontains. ``compose`` puts the
+        user's standing instructions, contradictions, an outline and notes before the excerpts, within
+        the same budget (``True``, or switches such as ``{"standing": True}``); see
+        :meth:`Memory.context`. Both need service 0.1.29. ``note_keys="merge"`` (or ``True``) lets observer notes
         find the passages they quote; see :meth:`answer`. ``scope="workspace"`` searches every
         project of the workspace this key may read (this project first; at most 8, or
         ``max_projects`` up to 32): each excerpt names its project (``repository_id``,
