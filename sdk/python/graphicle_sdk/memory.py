@@ -130,17 +130,37 @@ _UNSUPPORTED = {
 }
 T = TypeVar("T")
 Turn = Tuple[str, Optional[str], str]
-_MEMORY_INSTANCES = weakref.WeakSet()
+
+
+class _ConnectorLock:
+    """The lock of one connector cache.
+
+    A copied or unpickled lock starts unlocked, and objects that shared a lock share the new one, as
+    they share the cache it guards. A forked child gets it unlocked too.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        _CONNECTOR_LOCKS.add(self)
+
+    def __enter__(self) -> "_ConnectorLock":
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self._lock.release()
+
+    def __reduce__(self) -> Tuple[Any, ...]:
+        return _ConnectorLock, ()
+
+
+_CONNECTOR_LOCKS: "weakref.WeakSet[_ConnectorLock]" = weakref.WeakSet()
 
 
 def _reset_connector_locks_after_fork() -> None:
-    """Replace connector locks inherited by a forked child process."""
-    replacements = {}
-    for memory in list(_MEMORY_INSTANCES):
-        old_lock = memory._connector_lock
-        if old_lock not in replacements:
-            replacements[old_lock] = threading.Lock()
-        memory._connector_lock = replacements[old_lock]
+    """Unlock the connector locks a forked child inherited: the threads that held them are gone."""
+    for lock in list(_CONNECTOR_LOCKS):
+        lock._lock = threading.Lock()
 
 
 if hasattr(os, "register_at_fork"):
@@ -309,24 +329,7 @@ class Memory:
         self.connector_name = f"{namespace} sessions"
         self._projects: Dict[str, str] = {}  # project key -> project id
         self._connectors: Dict[str, List[str]] = {}  # project id -> session connector ids
-        self._connector_lock = threading.Lock()
-        _MEMORY_INSTANCES.add(self)
-
-    def __copy__(self) -> "Memory":
-        copied = type(self).__new__(type(self))
-        copied.__dict__.update(self.__dict__)
-        _MEMORY_INSTANCES.add(copied)
-        return copied
-
-    def __getstate__(self) -> Dict[str, Any]:
-        state = self.__dict__.copy()
-        state.pop("_connector_lock", None)
-        return state
-
-    def __setstate__(self, state: Mapping[str, Any]) -> None:
-        self.__dict__.update(state)
-        self._connector_lock = threading.Lock()
-        _MEMORY_INSTANCES.add(self)
+        self._connector_lock = _ConnectorLock()
 
     def __repr__(self) -> str:
         return f"Memory(client={self.client!r}, namespace={self.namespace!r})"

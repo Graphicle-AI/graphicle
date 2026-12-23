@@ -97,29 +97,26 @@ class MemoryConnectorConcurrencyTests(unittest.TestCase):
     def test_memory_pickle_recreates_connector_lock(self):
         original = Memory(_PicklableClient())
         original_lock = original._connector_lock
-        original_lock.acquire()
-        try:
+        with original_lock:
             restored = pickle.loads(pickle.dumps(original))
             deep_copied = copy.deepcopy(original)
-        finally:
-            original_lock.release()
 
         for memory in (restored, deep_copied):
-            self.assertIn(memory, memory_module._MEMORY_INSTANCES)
-            self.assertIsInstance(memory._connector_lock, type(threading.Lock()))
+            self.assertIn(memory._connector_lock, memory_module._CONNECTOR_LOCKS)
+            self.assertIsInstance(memory._connector_lock, memory_module._ConnectorLock)
             self.assertIsNot(memory._connector_lock, original_lock)
-            self.assertTrue(memory._connector_lock.acquire(blocking=False))
-            memory._connector_lock.release()
+            self.assertTrue(memory._connector_lock._lock.acquire(blocking=False))
+            memory._connector_lock._lock.release()
 
     def test_after_fork_hook_recreates_connector_lock(self):
         memory = Memory(self.client)
-        inherited_lock = memory._connector_lock
+        inherited_lock = memory._connector_lock._lock
         inherited_lock.acquire()
         try:
             memory_module._reset_connector_locks_after_fork()
-            self.assertIsNot(memory._connector_lock, inherited_lock)
-            self.assertTrue(memory._connector_lock.acquire(blocking=False))
-            memory._connector_lock.release()
+            self.assertIsNot(memory._connector_lock._lock, inherited_lock)
+            self.assertTrue(memory._connector_lock._lock.acquire(blocking=False))
+            memory._connector_lock._lock.release()
         finally:
             inherited_lock.release()
 
@@ -127,7 +124,7 @@ class MemoryConnectorConcurrencyTests(unittest.TestCase):
         memory = Memory(self.client)
         copied = copy.copy(memory)
 
-        self.assertIn(copied, memory_module._MEMORY_INSTANCES)
+        self.assertIn(copied._connector_lock, memory_module._CONNECTOR_LOCKS)
         self.assertIs(copied._connectors, memory._connectors)
         self.assertIs(copied._connector_lock, memory._connector_lock)
 
