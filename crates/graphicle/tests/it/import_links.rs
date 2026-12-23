@@ -869,6 +869,355 @@ fn a_restricted_reader_stores_nothing() {
 }
 
 // ---------------------------------------------------------------------------
+// Between the projects of a link that is not finished
+
+fn with_page(mut files: Files, text: &str) -> Files {
+    files.insert("README.md".into(), text.to_string());
+    files
+}
+
+/// `lib` has moved its function to other lines, and the link of it stopped
+/// after `one`: `one` is linked at the new files, `two` is not. `apart` imports
+/// nothing.
+struct Half {
+    f: Fixture,
+    lib: String,
+    one: String,
+    two: String,
+}
+
+const USER: &str = "from lib.core import load\nimport missing\n\ndef run():\n    return load()\n";
+
+fn half_linked() -> Half {
+    let f = Fixture::new();
+    let page = "# Notes\n\nThe rows come from `lib.core.load`.\n";
+    let project = |name: &str, body: &str, needs: &[&str]| -> String {
+        let id = f.register(name);
+        f.commit(&id, &with_page(python(name, body, needs), page));
+        id
+    };
+    let lib = project("lib", "def load():\n    return 1\n", &[]);
+    let one = project("one", USER, &["lib", "missing"]);
+    let two = project("two", USER, &["lib", "missing"]);
+    project("apart", "def walk():\n    return 1\n", &[]);
+    f.project_all();
+    f.link_all();
+    assert!(state_of(&f, &f.key).finished);
+    f.commit(
+        &lib,
+        &with_page(
+            python(
+                "lib",
+                "# Moved down.\n\ndef save():\n    return 2\n\ndef load():\n    return 1\n",
+                &[],
+            ),
+            page,
+        ),
+    );
+    f.project_all();
+    // The index of `lib`, the packages, `lib` and `one`.
+    let writes = Cell::new(0);
+    let stopped = import_links::link(&f.store, &f.workspace, &f.principal(), &|_| {
+        writes.set(writes.get() + 1);
+        if writes.get() > 4 {
+            return Err(graphicle_runtime::Error::conflict("stopped here"));
+        }
+        Ok(())
+    });
+    assert_eq!(stopped.unwrap_err().message, "stopped here");
+    let db = f.store.connect().unwrap();
+    assert!(linked_since(&db, &one, &f, &lib), "`one` was finished");
+    assert!(!linked_since(&db, &two, &f, &lib), "`two` was not");
+    Half { f, lib, one, two }
+}
+
+fn state_of(f: &Fixture, key: &str) -> import_links::Linking {
+    f.store
+        .authorized_read(&f.workspace, key, "read", |db, p| {
+            import_links::linking(db, p)
+        })
+        .unwrap()
+}
+
+fn behind(state: &import_links::Linking) -> Vec<&str> {
+    state.behind.iter().map(|one| one.name.as_str()).collect()
+}
+
+/// Every citation in `reply` (an object with a file and the sha256 of its
+/// bytes) names bytes a project of the workspace has now. How many there are.
+fn citations(db: &Connection, reply: &Value) -> usize {
+    match reply {
+        Value::Array(items) => items.iter().map(|item| citations(db, item)).sum(),
+        Value::Object(fields) => {
+            let below: usize = fields.values().map(|value| citations(db, value)).sum();
+            let file = ["path", "relpath", "file", "id", "source_id", "document_id"]
+                .iter()
+                .find_map(|key| fields.get(*key).and_then(Value::as_str));
+            let (Some(file), Some(sha)) = (file, fields.get("sha256").and_then(Value::as_str))
+            else {
+                return below;
+            };
+            let path = file.strip_prefix("file:").unwrap_or(file);
+            let held: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM repo_heads WHERE path=? AND sha256=?",
+                    [path, sha],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                held > 0,
+                "{path} is cited at {sha}, which no project has now"
+            );
+            below + 1
+        }
+        _ => 0,
+    }
+}
+
+/// `tools/call` over the server's HTTP route for `project`.
+async fn tool(f: &Fixture, project: &str, name: &str, arguments: Value) -> Value {
+    use tower::ServiceExt;
+    let app = graphicle_runtime::api::App::new(
+        f.store.clone(),
+        model::Config::default(),
+        vec!["localhost".into()],
+    )
+    .unwrap();
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/mcp/{}/{project}", f.workspace))
+        .header("authorization", format!("Bearer {}", f.key))
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}})
+            .to_string(),
+        ))
+        .unwrap();
+    let response = graphicle_runtime::api::router(app)
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert!(
+        response.status().is_success(),
+        "{name}: {}",
+        response.status()
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
+    reply["result"].clone()
+}
+
+/// Every kind of answer that follows links, for a project the link finished
+/// and one it did not. None fails, and none cites bytes that are not there:
+/// where the link still names the earlier files, the reader leaves it out.
+#[tokio::test]
+async fn answers_between_linked_and_unlinked_projects_cite_only_current_bytes() {
+    let Half { f, lib, one, two } = half_linked();
+    let db = f.store.connect().unwrap();
+    let mut cited = 0;
+    for project in [&one, &two] {
+        let packet = f
+            .store
+            .project_context(
+                &f.workspace,
+                &f.key,
+                &json!({"question": "Where does run get its rows from load?",
+                    "scope": "workspace", "repository_id": project, "doc_links": true}),
+            )
+            .unwrap();
+        let step = &packet["workspace"]["cross_repo"];
+        assert!(step["edges_read"].as_u64().unwrap() > 0, "{step}");
+        cited += citations(&db, &packet);
+        for (tool_name, of, label) in [
+            ("get_node", &lib, "load"),
+            ("get_node", project, "run"),
+            ("get_neighbors", project, "run"),
+        ] {
+            let node = tool(&f, of, tool_name, json!({"label": label})).await;
+            cited += citations(&db, &node["structuredContent"]);
+        }
+        let edges = f
+            .store
+            .graph_cross_edges(&f.workspace, &f.key, project)
+            .unwrap();
+        for edge in edges["outgoing"].as_array().unwrap() {
+            // Each end names the episode it was linked at, and that episode
+            // still says which bytes it means.
+            let heads = graphicle_runtime::graph_projection::stored_episode_heads(
+                &db,
+                s(edge, "target_repository_id"),
+                s(edge, "target_episode"),
+            )
+            .unwrap();
+            assert!(heads.unwrap().contains_key("lib/core.py"), "{edge}");
+        }
+        assert_eq!(edges["outgoing"].as_array().unwrap().len(), 1, "{edges}");
+        let page = graphicle_runtime::doc_links::read(
+            &f.store,
+            &f.workspace,
+            &f.key,
+            &json!({"repository_id": project, "document_id": "file:README.md"}),
+        )
+        .unwrap();
+        assert_eq!(page["mentions"].as_array().unwrap().len(), 1, "{page}");
+        assert_eq!(page["mentions"][0]["state"], "linked", "{page}");
+    }
+    assert!(cited > 0, "something was cited");
+}
+
+#[test]
+fn a_project_is_removed_and_another_synced_between_two_halves_of_a_link() {
+    for remove_finished in [true, false] {
+        let Half {
+            f, lib, one, two, ..
+        } = half_linked();
+        let (gone, kept) = if remove_finished {
+            (&one, &two)
+        } else {
+            (&two, &one)
+        };
+        let status = f
+            .store
+            .project_status(&f.workspace, &f.key, &json!({"repository_id": gone}))
+            .unwrap();
+        f.store
+            .maintain(
+                &f.workspace,
+                &f.key,
+                "project.delete",
+                &json!({"repository_id": gone, "expected_snapshot": status["repository"]["snapshot"]}),
+            )
+            .unwrap();
+        f.commit(
+            kept,
+            &python(
+                "kept",
+                "from lib.core import load, save\n\ndef run():\n    return load() + save()\n",
+                &["lib"],
+            ),
+        );
+        f.project_all();
+        assert!(!state_of(&f, &f.key).finished);
+        // The project that was removed may have owned the waiting job.
+        let mut last = f.link_all();
+        if last.is_empty() {
+            last.push(f.link());
+        }
+        let db = f.store.connect().unwrap();
+        let rows = link_rows(&db, true);
+        assert!(!rows.is_empty() && rows.iter().all(|row| !row.contains(gone.as_str())));
+        assert!(linked_since(&db, kept, &f, &lib));
+        // A link that was never stopped, from nothing.
+        assert_eq!(aside(&db, true, || drop(f.link_full()), true), rows);
+        let state = state_of(&f, &f.key);
+        assert!(state.finished, "{state:?} {last:?}");
+    }
+}
+
+#[test]
+fn a_program_can_ask_whether_linking_is_finished() {
+    let Half { f, lib, one, two } = half_linked();
+    let state = state_of(&f, &f.key);
+    assert!(state.started && !state.finished);
+    assert_eq!(behind(&state), ["two"]);
+
+    // A key that may read two projects learns that linking is not finished,
+    // and nothing of the project that is behind.
+    let granted = f
+        .store
+        .grant(
+            &f.workspace,
+            &f.key,
+            &json!({"role": "reader", "label": "limited"}),
+        )
+        .unwrap();
+    f.store
+        .graph_access(
+            &f.workspace,
+            &f.key,
+            &json!({"repository_id": two, "credential_id": granted["id"], "state": "revoked"}),
+        )
+        .unwrap();
+    let limited = state_of(&f, s(&granted, "capability"));
+    assert!(!limited.finished);
+    let told = serde_json::to_string(&limited).unwrap();
+    assert_eq!(told, r#"{"finished":false,"started":true,"behind":[]}"#);
+    // Reading one project only.
+    for hidden in [&lib, &one] {
+        f.store
+            .graph_access(
+                &f.workspace,
+                &f.key,
+                &json!({"repository_id": hidden, "credential_id": granted["id"], "state": "revoked"}),
+            )
+            .unwrap();
+    }
+    assert_eq!(state_of(&f, s(&granted, "capability")), limited);
+
+    // The rest is done, but a job still waits: then it runs.
+    f.link();
+    let state = state_of(&f, &f.key);
+    assert!(!state.finished && state.behind.is_empty(), "{state:?}");
+    f.link_all();
+    assert!(state_of(&f, &f.key).finished);
+    // Files whose graph is still to be built are ahead of the links.
+    f.commit(&one, &python("one", "def run():\n    return 2\n", &[]));
+    assert_eq!(behind(&state_of(&f, &f.key)), ["one"]);
+}
+
+#[test]
+fn a_workspace_with_nothing_to_link_or_never_linked_is_not_behind() {
+    let f = Fixture::new();
+    assert!(state_of(&f, &f.key).finished);
+    let lib = f.register("lib");
+    f.commit(&lib, &python("lib", "def load():\n    return 1\n", &[]));
+    // One project, before its graph, with it, and after its `link` job.
+    for step in 0..3 {
+        let state = state_of(&f, &f.key);
+        assert!(state.finished && !state.started, "step {step}: {state:?}");
+        if step == 0 {
+            f.project_all();
+        } else {
+            f.link_all();
+        }
+    }
+    // Two projects that were never linked: not finished, and not begun.
+    let one = f.register("one");
+    f.commit(&one, &python("one", USER, &["lib"]));
+    let state = state_of(&f, &f.key);
+    assert!(!state.finished && !state.started, "{state:?}");
+    f.project_all();
+    assert!(!state_of(&f, &f.key).started);
+    f.link_all();
+    let state = state_of(&f, &f.key);
+    assert!(state.finished && state.started, "{state:?}");
+}
+
+/// Projects that export nothing are linked without a stored state.
+#[test]
+fn a_workspace_that_exports_nothing_finishes_too() {
+    let f = Fixture::new();
+    for name in ["notes", "plans"] {
+        let id = f.register(name);
+        f.commit(
+            &id,
+            &Files::from([("a.md".to_string(), format!("# {name}\n"))]),
+        );
+    }
+    f.project_all();
+    assert!(!state_of(&f, &f.key).finished);
+    f.link_all();
+    let state = state_of(&f, &f.key);
+    assert!(state.finished && !state.started, "{state:?}");
+}
+
+// ---------------------------------------------------------------------------
 // Leaving the graph jobs to another process
 
 #[tokio::test]

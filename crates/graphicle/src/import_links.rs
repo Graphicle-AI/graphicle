@@ -1181,6 +1181,166 @@ pub fn run(store: &Store, job: &Job) -> Result<Value> {
     Ok(result)
 }
 
+/// Whether a workspace's links are those of its current files ([`linking`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Linking {
+    /// Every project's stored link is at its current files and at those of
+    /// the projects it imports from, and no `link` job waits or runs. A
+    /// workspace with fewer than two projects has nothing to link.
+    pub finished: bool,
+    /// The workspace has stored links. Without them, what is not finished
+    /// was never begun.
+    pub started: bool,
+    /// The projects that are behind, of those the caller may read. Empty
+    /// although `finished` is false when the others are, or when only a job
+    /// waits.
+    pub behind: Vec<Behind>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Behind {
+    pub repository_id: String,
+    pub name: String,
+}
+
+/// Whether linking `p`'s workspace is finished. Links are stored one project
+/// at a time, so while a `link` job runs, or after one that stopped, some
+/// projects are linked at their current files and others are not: a program
+/// that reports on links asks this first. It reads what the next pass would,
+/// without a graph, and writes nothing.
+///
+/// Whether it is finished is said of the whole workspace. The projects that
+/// are behind are named only as far as `p` may read them
+/// ([`repo_readable`]); that there are others is not said.
+pub fn linking(db: &Connection, p: &Principal) -> Result<Linking> {
+    let workspace = p.workspace.as_str();
+    // Every project takes part, whoever asks: an owner's view.
+    let everyone = Principal::shared(workspace, &p.credential, &p.hash, "owner");
+    let View {
+        projects: found,
+        unprojected,
+        scratch,
+        ..
+    } = view(db, workspace, &everyone)?;
+    // Projects with files whose first graph is still to be built.
+    let mut behind: BTreeSet<String> = BTreeSet::new();
+    for id in unprojected {
+        let files = one(
+            db,
+            "SELECT 1 AS yes FROM repo_heads WHERE repository_id=? LIMIT 1",
+            [&id],
+        )?;
+        if files.is_some() && !scratch.contains(&id) {
+            behind.insert(id);
+        }
+    }
+    let taking_part = found
+        .iter()
+        .filter(|project| !scratch.contains(&project.id))
+        .count();
+    if taking_part + behind.len() < 2 {
+        return Ok(Linking {
+            finished: true,
+            started: false,
+            behind: Vec::new(),
+        });
+    }
+    let row = one(
+        db,
+        "SELECT (SELECT count(*) FROM gf_cross_link_state WHERE workspace_id=?1) AS stored,\
+         (SELECT count(*) FROM am_jobs j JOIN repo_projects r ON r.id=j.repository_id WHERE r.workspace_id=?1 \
+          AND j.memory_namespace IS NULL AND j.kind='link' AND j.state='complete') AS done,\
+         (SELECT count(*) FROM am_jobs j JOIN repo_projects r ON r.id=j.repository_id WHERE r.workspace_id=?1 \
+          AND j.memory_namespace IS NULL AND j.kind='link' AND j.state IN ('queued','retry','running')) AS open",
+        [workspace],
+    )?
+    .unwrap_or_default();
+    let some = |field: &str| row[field].as_u64().unwrap_or(0) > 0;
+    behind.extend(
+        found
+            .iter()
+            .filter(|project| !project.current && !scratch.contains(&project.id))
+            .map(|project| project.id.clone()),
+    );
+    if !some("stored") {
+        // Never linked, or its projects export nothing: only the job tells.
+        return Ok(Linking {
+            finished: some("done") && !some("open") && behind.is_empty(),
+            started: false,
+            behind: Vec::new(),
+        });
+    }
+    let mut projects = Vec::with_capacity(found.len());
+    for (order, at) in found.into_iter().enumerate() {
+        match stored_surface(db, &at)? {
+            Some(surface) => projects.push(Linked { order, at, surface }),
+            None if scratch.contains(&at.id) => {}
+            // Those that import from it are behind too: they were linked
+            // against what it exported before.
+            None => {
+                behind.insert(at.id);
+            }
+        }
+    }
+    let (_, projects) = shadowed(projects, &scratch);
+    if projects.len() >= 2 {
+        for (at, project) in projects.iter().enumerate() {
+            if !matches!(stored_link(db, &projects, at)?, Some(Stored::Settled(_))) {
+                behind.insert(project.at.id.clone());
+            }
+        }
+    }
+    let finished = behind.is_empty() && !some("open");
+    let mut named = Vec::new();
+    for id in behind {
+        if repo_readable(db, p, &id)? {
+            let name = one(db, "SELECT name FROM repo_projects WHERE id=?", [&id])?
+                .map(|row| s(&row, "name").to_string())
+                .unwrap_or_default();
+            named.push(Behind {
+                repository_id: id,
+                name,
+            });
+        }
+    }
+    named.sort_by(|a, b| (&a.name, &a.repository_id).cmp(&(&b.name, &b.repository_id)));
+    Ok(Linking {
+        finished,
+        started: true,
+        behind: named,
+    })
+}
+
+/// The line `graphicle status` prints for people while linking is unfinished,
+/// or `None`: also when the workspace was never linked, or when that cannot be
+/// told, which must not fail the status.
+pub fn status_line(store: &Store, session: &crate::local::Session) -> Option<String> {
+    const SHOWN: usize = 5;
+    let found = store
+        .authorized_read(&session.workspace, &session.capability, "read", |db, p| {
+            linking(db, p)
+        })
+        .ok()?;
+    if found.finished || !found.started {
+        return None;
+    }
+    let names: Vec<&str> = found
+        .behind
+        .iter()
+        .take(SHOWN)
+        .map(|project| project.name.as_str())
+        .collect();
+    let which = match (names.is_empty(), found.behind.len().saturating_sub(SHOWN)) {
+        (true, _) => "not finished".to_string(),
+        (false, 0) => format!("not finished for {}", names.join(", ")),
+        (false, more) => format!("not finished for {} and {more} more", names.join(", ")),
+    };
+    Some(format!(
+        "{:<10}{which}: answers may follow older links between projects (graphicle sync --wait finishes them)",
+        "Links"
+    ))
+}
+
 /// Queue the workspace's `link` job after a sync back to an `episode` of
 /// `repository` that was recorded before: no projection runs, so none queues
 /// it, while the links still are those of the episode the sync left.
@@ -1199,6 +1359,27 @@ pub fn enqueue_when_behind(
     behind
         .map(|_| jobs::enqueue_link(db, repository, p, episode))
         .transpose()
+}
+
+/// The stored link of project `at`, when it still holds.
+fn stored_link(db: &Connection, projects: &[Linked], at: usize) -> Result<Option<Stored>> {
+    let importer = &projects[at].at;
+    let Some(mentions) = stored_mentions(db, importer)? else {
+        return Ok(None);
+    };
+    let inputs = inputs(projects, at, &mentions);
+    let Some((edges, unresolved)) = unchanged(db, &importer.id, &inputs)? else {
+        return Ok(None);
+    };
+    Ok(Some(match settled(db, projects, at)? {
+        Some(counts) => Stored::Settled(counts),
+        None => Stored::Moved {
+            edges,
+            unresolved,
+            inputs,
+            mentions,
+        },
+    }))
 }
 
 struct Pass<'a> {
@@ -1286,7 +1467,7 @@ impl Pass<'_> {
         for (at, importer) in projects.iter().enumerate() {
             let id = importer.at.id.as_str();
             let stored = if self.incremental {
-                self.store.read(|db| self.stored_link(db, &projects, at))?
+                self.store.read(|db| stored_link(db, &projects, at))?
             } else {
                 None
             };
@@ -1463,32 +1644,6 @@ impl Pass<'_> {
             }
         }
         Ok(projects)
-    }
-
-    /// The stored link of project `at`, when it still holds.
-    fn stored_link(
-        &self,
-        db: &Connection,
-        projects: &[Linked],
-        at: usize,
-    ) -> Result<Option<Stored>> {
-        let importer = &projects[at].at;
-        let Some(mentions) = stored_mentions(db, importer)? else {
-            return Ok(None);
-        };
-        let inputs = inputs(projects, at, &mentions);
-        let Some((edges, unresolved)) = unchanged(db, &importer.id, &inputs)? else {
-            return Ok(None);
-        };
-        Ok(Some(match settled(db, projects, at)? {
-            Some(counts) => Stored::Settled(counts),
-            None => Stored::Moved {
-                edges,
-                unresolved,
-                inputs,
-                mentions,
-            },
-        }))
     }
 
     /// Resolve the imports of project `at` against the projects it may import
