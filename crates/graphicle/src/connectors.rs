@@ -484,7 +484,7 @@ impl Store {
                 crate::observer::forget_document(db,workspace,&crate::invalidation::connector_document_id(s(&connector,"id"),doc))?;}}
             crate::doc_links::after_sync(db,s(&repository,"id"),s(&connector,"id"),p)?;
             let mut reply=json!({"imported":documents.len()-skipped,"forgotten_skipped":skipped,"generation":generation,"mode":mode});
-            if hidden>0 {reply["deleted_text"]=json!("hidden now; source.forget erases it");}
+            if hidden>0 {reply["deleted_text"]=json!("hidden now; source.forget or storage.prune erases it");}
             Ok(reply)
         })
     }
