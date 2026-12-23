@@ -767,6 +767,7 @@ impl Index {
         for (index, node) in view.nodes().iter().enumerate() {
             let a = &node.attributes;
             if node_text(a, "kind") != "file"
+                && !graphicle_memory::graph::identity::docstring(view, index)
                 && let Some(line) = span::start_line(a)
             {
                 let path = node_relpath(a);

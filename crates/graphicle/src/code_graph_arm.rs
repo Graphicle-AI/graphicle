@@ -17,6 +17,7 @@ use crate::{
 };
 use graphicle::graph::Graph;
 use graphicle_memory::graph::{
+    identity::docstring,
     retrieval::{ExpandOptions, expand, expand_seeds, lexical_candidates, resident_index},
     span,
 };
@@ -165,24 +166,15 @@ pub fn relpath(attributes: &impl graphicle::record::Properties) -> Option<String
         .map(|p| p.replace('\\', "/"))
 }
 
-/// Whether a node is a docstring or a `NOTE:` comment: a node of its own that
-/// is part of the symbol it stands in and ends none.
-fn comment(attributes: &impl graphicle::record::Properties) -> bool {
-    attr(attributes, "kind")
-        .or_else(|| attr(attributes, "file_type"))
-        .as_deref()
-        == Some("rationale")
-}
-
-/// Symbol start lines per file of an episode's graph (file and comment nodes
-/// left out, as `identity` collects them): a node's range runs to the next
-/// symbol start in its file, the bytes its `revision` hashes
+/// Symbol start lines per file of an episode's graph (file nodes and Python
+/// docstrings left out, as `identity` collects them): a node's range runs to
+/// the next symbol start in its file, the bytes its `revision` hashes
 /// (`graphicle_memory::graph::span`). Shared by the arm and the unified
 /// server's graph tools, so both cite the same ranges.
 pub fn symbol_starts(graph: &Graph) -> HashMap<String, Vec<usize>> {
     let mut starts: HashMap<String, Vec<usize>> = HashMap::new();
-    for node in graph.nodes() {
-        if attr(&node.attributes, "kind").as_deref() == Some("file") || comment(&node.attributes) {
+    for (index, node) in graph.nodes().iter().enumerate() {
+        if attr(&node.attributes, "kind").as_deref() == Some("file") || docstring(graph, index) {
             continue;
         }
         if let (Some(path), Some(line)) = (
@@ -443,7 +435,7 @@ pub(crate) fn locate_record(
     })
 }
 
-/// The symbols (nodes with a start line that are no file and no comment) of
+/// The symbols (nodes with a start line that are no file and no docstring) of
 /// `relpath` in `graph`, located in `documents`, in line order.
 pub fn symbols_in(
     graph: &Graph,
@@ -455,9 +447,9 @@ pub fn symbols_in(
         .nodes()
         .iter()
         .enumerate()
-        .filter(|(_, node)| {
+        .filter(|(index, node)| {
             attr(&node.attributes, "kind").as_deref() != Some("file")
-                && !comment(&node.attributes)
+                && !docstring(graph, *index)
                 && span::start_line(&node.attributes).is_some()
                 && self::relpath(&node.attributes).as_deref() == Some(relpath)
         })
@@ -1452,26 +1444,38 @@ mod tests {
         assert_eq!(lines(&attributes), None);
     }
 
-    /// A docstring and a `NOTE:` comment have nodes of their own, but the
-    /// function they stand in keeps its whole body.
+    /// A docstring has a node of its own, but its function keeps its whole
+    /// body; a `NOTE:` comment belongs to the file and ends the function
+    /// before it.
     #[test]
-    fn a_comment_node_ends_no_symbol() {
+    fn a_docstring_does_not_end_its_function() {
         let mut graph = Graph::new(true, false);
         for (id, label, kind, line) in [
             ("a", "a.py", "file", 1),
             ("alpha", "alpha()", "code", 1),
             ("alpha_doc", "Alpha.", "rationale", 2),
-            ("alpha_note", "NOTE: twice", "rationale", 3),
+            ("beta_note", "NOTE: pure", "rationale", 5),
             ("beta", "beta()", "code", 6),
         ] {
-            let fields = json!({"label":label,"kind":kind,"relpath":"a.py","source_location":format!("L{line}")});
+            let fields = json!({"label":label,"kind":kind,"relpath":"a.py","source_file":"a.py","source_location":format!("L{line}")});
             graph
                 .add_node(json!(id), fields.as_object().cloned().unwrap())
                 .unwrap();
         }
+        for (comment, of) in [("alpha_doc", "alpha"), ("beta_note", "a")] {
+            let fields = json!({"relation":"rationale_for","source_file":"a.py"});
+            graph
+                .add_edge(
+                    json!(comment),
+                    json!(of),
+                    None,
+                    fields.as_object().cloned().unwrap(),
+                )
+                .unwrap();
+        }
         let starts = symbol_starts(&graph);
-        assert_eq!(starts["a.py"], [1, 6]);
-        let content = "def alpha():\n    \"\"\"Alpha.\"\"\"\n    # NOTE: twice\n    return gamma()\n\ndef beta():\n    pass\n";
+        assert_eq!(starts["a.py"], [1, 5, 6]);
+        let content = "def alpha():\n    \"\"\"Alpha.\"\"\"\n    return gamma()\n\n# NOTE: pure\ndef beta():\n    pass\n";
         let document = json!({"id":"file:a.py","content":content});
         let documents = HashMap::from([("file:a.py", &document)]);
         let found: Vec<(String, usize, usize)> = symbols_in(&graph, &starts, "a.py", &documents)
@@ -1486,7 +1490,11 @@ mod tests {
             .collect();
         assert_eq!(
             found,
-            [("alpha()".to_string(), 1, 5), ("beta()".to_string(), 6, 8)]
+            [
+                ("alpha()".to_string(), 1, 4),
+                ("NOTE: pure".to_string(), 5, 5),
+                ("beta()".to_string(), 6, 8)
+            ]
         );
     }
 

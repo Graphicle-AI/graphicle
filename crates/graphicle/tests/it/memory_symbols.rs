@@ -623,6 +623,39 @@ fn a_retained_answer_links_only_windows_of_live_code_symbols() {
     assert_eq!(listed["symbol_links"]["links"], 1);
 }
 
+/// A Python docstring has a node of its own in the code graph, and its
+/// function keeps its whole body: a quote after the docstring is anchored to
+/// the function, an edit of another function leaves the memory current, and
+/// an edit after the docstring withholds it.
+#[test]
+fn a_quote_after_a_docstring_is_anchored_to_its_function() {
+    const DOCUMENTED: &str = "import os\n\n\ndef alpha(total):\n    \"\"\"The total with the usual tax on top.\"\"\"\n    return total * 2\n\n\ndef beta():\n    return 2\n";
+    let f = Fixture::new(&[("a.py", DOCUMENTED)]);
+    let (alpha, _) = f.symbol("a.py", "alpha");
+    let db = f.store.connect().unwrap();
+    let episode = f.current_episode(&f.repo);
+    let graph = graphicle_runtime::graph_projection::resident(&db, &f.repo, &episode).unwrap();
+    assert!(
+        graph
+            .nodes()
+            .iter()
+            .any(|n| n.attributes["kind"] == "rationale"),
+        "the docstring has no node, so this test shows nothing"
+    );
+    let noted = f.note(&[("file:a.py", "    return total * 2")]);
+    let link = &noted["data"]["symbols"][0];
+    assert_eq!(link["stable_id"], json!(alpha), "{noted:#}");
+    assert_eq!(link["byte_start"], DOCUMENTED.find("def alpha").unwrap());
+    assert_eq!(link["byte_end"], DOCUMENTED.find("def beta").unwrap());
+    assert_eq!(noted["data"]["symbol_files"], json!({"a.py":"symbols"}));
+    f.sync(&[("a.py", &DOCUMENTED.replace("return 2\n", "return 20\n"))]);
+    f.drain();
+    assert_eq!(f.memory(&noted["id"])["stale"], false);
+    f.sync(&[("a.py", &DOCUMENTED.replace("total * 2", "total * 3"))]);
+    f.drain();
+    assert_eq!(f.memory(&noted["id"])["stale"], true);
+}
+
 /// An id that now names another symbol while the cited bytes live on under
 /// the same name at another ordinal reads as missing, not changed. The
 /// engine collapses same-label symbols of a file, so the shift is written
