@@ -228,6 +228,58 @@ fn an_upgraded_store_gets_the_indexes() {
     }
 }
 
+/// The entries of a removed project and of each of its connectors go, on
+/// either side of a dependency, and those of ids that only look alike stay.
+#[test]
+fn a_removed_project_leaves_the_references_of_others() {
+    let f = Fixture::new();
+    let (repo, other) = (f.project("a"), f.project("b"));
+    let own = [
+        format!("{repo}:src/a.py"),
+        "connector:one:doc:1".to_string(),
+        "connector:two:é".to_string(),
+    ];
+    let others = [
+        format!("{other}:src/a.py"),
+        format!("{repo}x:src/a.py"),
+        format!("wiki:{repo}:page"),
+        repo.clone(),
+        "connector:one".to_string(),
+        "connector:three:doc".to_string(),
+        "connector:onetwo:doc".to_string(),
+    ];
+    let counts = f
+        .store
+        .transaction(|db| {
+            let mut dependency = db.prepare(
+                "INSERT INTO gf_dependencies(workspace,dependent_kind,dependent_id,source_kind,source_id,recorded_at) VALUES(?,'chunk',?,'file',?,'t')",
+            )?;
+            let mut marker = db.prepare("INSERT INTO gf_stale(workspace,kind,id,reason,since) VALUES(?,'chunk',?,'r','t')")?;
+            for id in own.iter().chain(&others) {
+                dependency.execute([&f.workspace, id, "plain"])?;
+                dependency.execute([&f.workspace, "plain", id])?;
+                marker.execute([&f.workspace, id])?;
+            }
+            drop((dependency, marker));
+            graphicle_runtime::deletion::forget_project_references(
+                db,
+                &f.workspace,
+                &repo,
+                &["one".to_string(), "two".to_string()],
+            )
+        })
+        .unwrap();
+    assert_eq!(counts["dependency_edges"], 6);
+    assert_eq!(counts["stale_markers"], 3);
+    let left: Vec<String> = f
+        .rows("SELECT id FROM gf_stale")
+        .iter()
+        .map(|row| s(row, "id").to_string())
+        .collect();
+    assert_eq!(left.len(), others.len());
+    assert!(others.iter().all(|id| left.contains(id)), "{left:?}");
+}
+
 /// The indexes of earlier releases that two of [`INDEXES`] replace.
 const EARLIER: &str = "CREATE INDEX repo_chunks_lookup ON repo_chunks(repository_id,path,sha256);
     CREATE INDEX gf_doc_links_file ON gf_doc_links(target_repository_id,target_relpath) WHERE state='linked';";

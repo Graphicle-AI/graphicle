@@ -2084,15 +2084,32 @@ pub fn forget_project_references(
     repository: &str,
     connectors: &[String],
 ) -> Result<Value> {
-    let mut edges = 0;
-    let mut stale = 0;
-    for prefix in project_patterns(repository, connectors) {
-        edges += db.execute("DELETE FROM gf_dependencies WHERE workspace=?1 AND (substr(source_id,1,length(?2))=?2 OR substr(dependent_id,1,length(?2))=?2)", params![workspace, prefix])?;
-        stale += db.execute(
-            "DELETE FROM gf_stale WHERE workspace=?1 AND substr(id,1,length(?2))=?2",
-            params![workspace, prefix],
-        )?;
-    }
+    // One pass over each table, however many connectors the project had: an
+    // id's owner is its text up to the first colon, or the second after
+    // `connector:` (project and connector ids hold none).
+    let owner = |column: &str| {
+        format!(
+            "CASE WHEN substr({column},1,10)='connector:' \
+             THEN substr({column},1,10+CAST(instr(substr({column},11),':') AS INTEGER)) \
+             ELSE substr({column},1,CAST(instr({column},':') AS INTEGER)) END IN (SELECT value FROM json_each(?2))"
+        )
+    };
+    let owners = json!(project_patterns(repository, connectors)).to_string();
+    let edges = db.execute(
+        &format!(
+            "DELETE FROM gf_dependencies WHERE workspace=?1 AND ({} OR {})",
+            owner("source_id"),
+            owner("dependent_id")
+        ),
+        params![workspace, owners],
+    )?;
+    let stale = db.execute(
+        &format!(
+            "DELETE FROM gf_stale WHERE workspace=?1 AND {}",
+            owner("id")
+        ),
+        params![workspace, owners],
+    )?;
     // The names (commit, snapshot) of its recorded episodes (every
     // projected project has them, and they named its id).
     let labels = db.execute(
