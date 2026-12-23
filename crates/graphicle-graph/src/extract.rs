@@ -3152,10 +3152,7 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
     let mut call_edges: FxHashMap<((u32, u32), bool), std::result::Result<usize, usize>> =
         FxHashMap::default();
     // (edge, evidence) folds, applied once the tables stop borrowing `edges`.
-    let mut repeat_sites: Vec<(
-        std::result::Result<usize, usize>,
-        serde_json::Map<String, Value>,
-    )> = vec![];
+    let mut repeat_sites = crate::build::RepeatSites::new();
     for (index, e) in edges.iter().enumerate() {
         let (source, target, relation) = (rs(e, "source"), rs(e, "target"), rs(e, "relation"));
         // A Rust `use` binding edge is not evidence that the caller's file
@@ -3715,15 +3712,7 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
     let base = edges.len();
     edges.reserve_exact(added.len());
     edges.extend(added);
-    for (at, evidence) in repeat_sites {
-        let i = match at {
-            Ok(i) => i,
-            Err(j) => base + j,
-        };
-        if let Some(edge) = edges.get_mut(i) {
-            crate::build::fold_record_site(edge, &evidence);
-        }
-    }
+    crate::build::fold_repeat_sites(edges, base, repeat_sites);
     repoint_go_imports(
         &sf_file,
         edges,

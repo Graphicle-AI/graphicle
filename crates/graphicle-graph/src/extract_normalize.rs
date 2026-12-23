@@ -1136,7 +1136,7 @@ pub fn finish<E: Rec>(nodes: &mut [Value], edges: &mut [E], root: &Path, convert
         e.rec_shift_remove("_python_plain_import_dotted");
         // Sites spelled alike once portable fold into one (#5969).
         if e.rec_get("also_seen").is_some() {
-            crate::build::fold_record_site(e, &serde_json::Map::new());
+            crate::build::fold_record_sites(e, &[]);
         }
         append_origin(e);
     });

@@ -1081,21 +1081,35 @@ pub(crate) fn fold_also_seen<R: crate::record::Record>(
     winner: &mut R,
     loser: &dyn crate::record::Properties,
 ) {
+    fold_all_seen(winner, &[loser]);
+}
+/// [`fold_also_seen`] of several losers at once: the list is deduplicated
+/// and sorted, so the result is that of folding them one by one.
+fn fold_all_seen<R: crate::record::Record>(
+    winner: &mut R,
+    losers: &[&dyn crate::record::Properties],
+) {
     let own = evidence(&*winner);
     let subset = |ev: &Map<String, Value>| ev.iter().all(|(k, v)| own.get(k) == Some(v));
     let mut kept: Vec<Map<String, Value>> = Vec::new();
+    // [`evidence`] writes its fields in one order, so equal records have
+    // equal text.
+    let mut seen: FxHashSet<String> = FxHashSet::default();
     let mut consider = |ev: Map<String, Value>| {
-        if !ev.is_empty() && !subset(&ev) && !kept.contains(&ev) {
+        if !ev.is_empty()
+            && !subset(&ev)
+            && seen.insert(serde_json::to_string(&ev).unwrap_or_default())
+        {
             kept.push(ev);
         }
     };
     for raw in edge_evidence(&*winner).into_iter().skip(1) {
         consider(evidence(raw));
     }
-    let loser_evidence = edge_evidence(loser);
-    consider(evidence(loser_evidence[0]));
-    for raw in loser_evidence.into_iter().skip(1) {
-        consider(evidence(raw));
+    for loser in losers {
+        for raw in edge_evidence(*loser) {
+            consider(evidence(raw));
+        }
     }
     if kept.is_empty() {
         winner.take_key("also_seen");
@@ -1107,30 +1121,62 @@ pub(crate) fn fold_also_seen<R: crate::record::Record>(
         );
     }
 }
-/// [`fold_also_seen`] of one more place `evidence` an edge record of
-/// either form was seen at (Graphify 0.9.130, #5969: a repeated call of a
-/// resolved pair).
-pub(crate) fn fold_record_site<E: crate::resolver_registry::Rec>(
+/// [`fold_also_seen`] of the other places `sites` an edge record of either
+/// form was seen at (Graphify 0.9.130, #5969: a repeated call of a resolved
+/// pair).
+pub(crate) fn fold_record_sites<E: crate::resolver_registry::Rec>(
     edge: &mut E,
-    evidence: &Map<String, Value>,
+    sites: &[Map<String, Value>],
 ) {
     // The edge's own site again is the same call met by a second pass, not
     // a repeat: before the edge is stamped with its score it would not read
     // as its own provenance, and a later build would drop it.
-    if let (Some(file), Some(line)) = (evidence.get("source_file"), evidence.get("source_location"))
-        && edge.rec_get("source_file") == Some(file)
-        && edge.rec_get("source_location") == Some(line)
-    {
+    let own_site = |evidence: &Map<String, Value>| {
+        matches!(
+            (evidence.get("source_file"), evidence.get("source_location")),
+            (Some(file), Some(line))
+                if edge.rec_get("source_file") == Some(file)
+                    && edge.rec_get("source_location") == Some(line)
+        )
+    };
+    let repeats: Vec<&dyn crate::record::Properties> = sites
+        .iter()
+        .filter(|evidence| !own_site(evidence))
+        .map(|evidence| evidence as &dyn crate::record::Properties)
+        .collect();
+    if repeats.is_empty() && !sites.is_empty() {
         return;
     }
     let Value::Object(mut map) = edge.to_value() else {
         return;
     };
-    fold_also_seen(&mut map, evidence);
+    fold_all_seen(&mut map, &repeats);
     match map.remove("also_seen") {
         Some(also) => edge.rec_set("also_seen", also),
         None => {
             edge.rec_shift_remove("also_seen");
+        }
+    }
+}
+/// Where a repeated call's site goes, `Ok(i)` the edge `i` a pass was given
+/// or `Err(j)` the `j`-th it added, and the site's evidence.
+pub(crate) type RepeatSites = Vec<(std::result::Result<usize, usize>, Map<String, Value>)>;
+/// Folds every site into its edge, the added edges starting at `base`. Each
+/// edge is folded once: a function that calls one method thousands of times
+/// has as many sites on one edge.
+pub(crate) fn fold_repeat_sites<E: crate::resolver_registry::Rec>(
+    edges: &mut [E],
+    base: usize,
+    sites: RepeatSites,
+) {
+    let mut by_edge: BTreeMap<usize, Vec<Map<String, Value>>> = BTreeMap::new();
+    for (at, evidence) in sites {
+        let index = at.unwrap_or_else(|added| base + added);
+        by_edge.entry(index).or_default().push(evidence);
+    }
+    for (index, sites) in by_edge {
+        if let Some(edge) = edges.get_mut(index) {
+            fold_record_sites(edge, &sites);
         }
     }
 }

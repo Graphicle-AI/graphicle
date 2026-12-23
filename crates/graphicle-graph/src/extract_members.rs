@@ -3698,22 +3698,8 @@ pub fn python_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
     append(edges, added);
     // A repeated call of a resolved pair adds its site to the edge's
     // `also_seen` (Graphify 0.9.130, #5969).
-    for (at, evidence) in repeat_sites {
-        let i = match at {
-            Ok(i) => i,
-            Err(j) => base + j,
-        };
-        if let Some(edge) = edges.get_mut(i) {
-            crate::build::fold_record_site(edge, &evidence);
-        }
-    }
+    crate::build::fold_repeat_sites(edges, base, repeat_sites);
 }
-/// Where a repeated call's site goes: `Ok(i)` an edge given, `Err(j)` the
-/// `j`-th edge added; and the site's evidence.
-type RepeatSites = Vec<(
-    std::result::Result<usize, usize>,
-    serde_json::Map<String, Value>,
-)>;
 /// The evidence of one more call site of `raw` (`_fold_repeat_call_site`).
 fn repeat_site<R: Rec>(raw: &R, inferred: bool) -> serde_json::Map<String, Value> {
     let mut ev = serde_json::Map::new();
@@ -3804,7 +3790,7 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
     edges: &'a [E],
     by_id: &FxHashMap<&'a str, &'a Value>,
     inherits: &'a [(Cow<'_, str>, Cow<'_, str>)],
-) -> (Vec<Value>, RepeatSites) {
+) -> (Vec<Value>, crate::build::RepeatSites) {
     let mut keys = PyKeys::default();
     let mut classes: BTreeMap<Rc<str>, BTreeSet<&'a str>> = BTreeMap::new();
     // Every method under its folded key: `run` and `_run` of one class share
@@ -4162,7 +4148,7 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
                 .or_insert(Ok(i));
         }
     }
-    let mut repeat_sites: RepeatSites = vec![];
+    let mut repeat_sites = crate::build::RepeatSites::new();
     // The targets each exact Python call site resolved to, recorded before
     // the pair dedupe, for the factory receivers (Graphify 0.9.96).
     let resolved_sites: RefCell<FxHashMap<(&'a str, CallSite), BTreeSet<&'a str>>> =
