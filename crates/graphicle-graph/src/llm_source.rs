@@ -127,7 +127,8 @@ fn excerpt(full: &str, start: usize, end: usize) -> (&str, String) {
         }
     };
     let shown = if head >= tail {
-        mark(true).to_owned()
+        // An empty file or slice hides nothing.
+        mark(start < end).to_owned()
     } else {
         format!(
             "{}{}{}",

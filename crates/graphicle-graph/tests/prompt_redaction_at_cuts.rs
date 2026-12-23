@@ -114,3 +114,20 @@ fn text_after_a_header_named_in_prose_is_kept() {
     assert!(out.contains("The second part is plain prose."), "{out}");
     assert!(!out.contains("[redacted]"), "{out}");
 }
+
+#[test]
+fn an_empty_file_or_slice_is_not_called_redacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let empty = root.join("empty.md");
+    std::fs::write(&empty, "").unwrap();
+    let short = root.join("short.md");
+    std::fs::write(&short, "hello world").unwrap();
+    for unit in [
+        Unit::Path(empty),
+        Unit::Slice(FileSlice::new(short, 50, 80, 1, 2)),
+    ] {
+        let out = prompt(&root, &[unit]);
+        assert!(!out.contains("[redacted]"), "{out}");
+    }
+}
