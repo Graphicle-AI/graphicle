@@ -786,6 +786,252 @@ fn a_new_session_is_offered_the_claims_of_earlier_ones_to_revise() {
     assert_eq!(old["state"], "retired", "{old}");
 }
 
+impl Fixture {
+    fn note(&self, body: &str, dependencies: Value, extra: Value) -> Value {
+        let mut args =
+            self.args(json!({"title":"Deploys","body":body,"dependencies":dependencies}));
+        for (key, value) in extra.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        self.store.note(&self.workspace, &self.key, &args).unwrap()
+    }
+    fn confirm(&self, memory: &Value, missing: Value) -> graphicle_runtime::Result<Value> {
+        let app = App::new(
+            self.store.clone(),
+            model::Config::default(),
+            vec!["localhost".into()],
+        )
+        .unwrap();
+        api::command(
+            &app,
+            &self.workspace,
+            &self.key,
+            "learning.confirm",
+            &self.args(
+                json!({"memory_id":memory["id"],"expected_revision":memory["revision"],
+                "missing_sources":missing,"maintainer":"Ana","reason":"Still how we deploy"}),
+            ),
+        )
+    }
+    fn refresh_context(&self, memory: &Value, sources: Value) -> Value {
+        self.store
+            .refresh_context(
+                &self.workspace,
+                &self.key,
+                &self.args(json!({"memory_id":memory["id"],"sources":sources})),
+            )
+            .unwrap()
+    }
+    fn propose_refresh(&self, args: Value) -> graphicle_runtime::Result<Value> {
+        self.store.project_mutate(
+            &self.workspace,
+            &self.key,
+            "learning.refresh.propose",
+            &self.args(args),
+        )
+    }
+}
+
+const STEPS: &str = "## Deploys\n\nDeploys run on Tuesday.\n\nTwo people approve.";
+
+#[test]
+fn a_memory_whose_source_was_deleted_is_confirmed_by_naming_it() {
+    let kept = ("team.txt", "Two people approve.");
+    let f = Fixture::new(&[("deploys.txt", "Deploys run on Tuesday."), kept]);
+    let note = f.note(STEPS, json!(["deploys.txt", "team.txt"]), json!({}));
+    assert!(
+        f.confirm(&note, json!([])).is_err(),
+        "every source is there"
+    );
+    f.sync(&[kept]);
+    let stale = f.memory(&note["id"]);
+    assert_eq!(stale["stale"], true, "{stale}");
+    // Only a confirmation that names what is missing, all of it, counts.
+    for named in [
+        json!([]),
+        json!(["file:team.txt"]),
+        json!(["file:deploys.txt", "file:team.txt"]),
+        json!(["file:deploys.txt", 7]),
+        json!("file:deploys.txt"),
+    ] {
+        let error = f.confirm(&stale, named).unwrap_err();
+        assert!(
+            error.message.contains("file:deploys.txt"),
+            "{}",
+            error.message
+        );
+    }
+    f.confirm(&stale, json!(["file:deploys.txt"])).unwrap();
+    let current = f.memory(&note["id"]);
+    assert_eq!(current["stale"], false, "{current}");
+    assert_eq!(current["state"], "reviewed");
+    assert_eq!(current["revision"], 2);
+    assert_eq!(current["body"], note["body"]);
+    let record = &current["data"]["confirmed_without_source"][0];
+    assert_eq!(record["id"], "file:deploys.txt");
+    assert_eq!(record["maintainer"], "Ana");
+    // It still rests on the source it has: a change there withholds it, and
+    // confirming cannot get around that.
+    f.sync(&[("team.txt", "Three people approve.")]);
+    let changed = f.memory(&note["id"]);
+    assert_eq!(changed["stale"], true);
+    assert!(f.confirm(&changed, json!([])).is_err());
+    assert!(f.confirm(&changed, json!(["file:team.txt"])).is_err());
+}
+
+#[test]
+fn confirming_does_not_cover_a_source_that_changed() {
+    let f = Fixture::new(&[
+        ("deploys.txt", "Deploys run on Tuesday."),
+        ("team.txt", "Two people approve."),
+    ]);
+    let note = f.note(STEPS, json!(["deploys.txt", "team.txt"]), json!({}));
+    f.sync(&[("team.txt", "Three people approve.")]);
+    let stale = f.memory(&note["id"]);
+    let error = f.confirm(&stale, json!(["file:deploys.txt"])).unwrap_err();
+    assert!(
+        error.message.contains("also withheld for") && error.message.contains("file:team.txt"),
+        "{}",
+        error.message
+    );
+    assert_eq!(f.memory(&note["id"])["revision"], 1);
+}
+
+#[test]
+fn a_refresh_reads_where_the_text_went_and_approval_confirms_what_is_missing() {
+    let f = Fixture::new(&[("deploys.txt", "Deploys run on Tuesday.")]);
+    let recall =
+        json!({"name":"deploys","scopes":["project:larch"],"valid_from":"2026-01-01T00:00:00Z"});
+    let note = f.note(STEPS, json!(["deploys.txt"]), json!({"recall":recall}));
+    f.sync(&[("handbook.txt", "Deploys run on Thursday.")]);
+    let blind = f.refresh_context(&note, Value::Null);
+    assert_eq!(blind["missing_sources"][0]["id"], "file:deploys.txt");
+    assert_eq!(blind["context"]["sources"], json!([]));
+    let sources = json!(["file:handbook.txt"]);
+    let prepared = f.refresh_context(&note, sources.clone());
+    let context = &prepared["context"];
+    let section = &context["document"]["sections"][0];
+    let proposed = f
+        .propose_refresh(json!({"memory_id":note["id"],"sources":sources,"context_sha256":context["sha256"],
+            "operations":[{"op":"replace_block","section_id":section["id"],"block_id":section["blocks"][0]["id"],
+                "text":"Deploys run on Thursday."}],
+            "evidence":[{"id":"file:handbook.txt","quote":"Deploys run on Thursday."}]}))
+        .unwrap();
+    let draft = f.memory(&proposed["drafts"][0]["id"]);
+    assert_eq!(
+        draft["data"]["missing_sources"][0]["id"],
+        "file:deploys.txt"
+    );
+    assert!(
+        draft["data"]["warnings"]
+            .to_string()
+            .contains("file:deploys.txt")
+    );
+    // An approval that does not name the missing source changes nothing.
+    let error = f.review(&draft, "approve", json!({})).unwrap_err();
+    assert!(
+        error.message.contains("confirm_missing_sources"),
+        "{}",
+        error.message
+    );
+    assert_eq!(f.memory(&note["id"])["revision"], 1);
+    f.review(
+        &draft,
+        "approve",
+        json!({"confirm_missing_sources":["file:deploys.txt"]}),
+    )
+    .unwrap();
+    let current = f.memory(&note["id"]);
+    assert_eq!(current["stale"], false, "{current}");
+    assert!(s(&current, "body").contains("Deploys run on Thursday."));
+    assert!(s(&current, "body").contains("Two people approve."));
+    assert_eq!(
+        current["data"]["confirmed_without_source"][0]["id"],
+        "file:deploys.txt"
+    );
+    assert_eq!(current["data"]["recall"], note["data"]["recall"]);
+}
+
+#[test]
+fn a_deleted_source_that_comes_back_needs_no_confirmation() {
+    let (deploys, handbook) = (
+        ("deploys.txt", "Deploys run on Tuesday."),
+        ("handbook.txt", "Two people approve, one of them on call."),
+    );
+    let f = Fixture::new(&[deploys]);
+    let note = f.note(STEPS, json!(["deploys.txt"]), json!({}));
+    f.sync(&[handbook]);
+    let sources = json!(["file:handbook.txt"]);
+    let context = f.refresh_context(&note, sources.clone())["context"].clone();
+    let section = &context["document"]["sections"][0];
+    let proposed = f
+        .propose_refresh(json!({"memory_id":note["id"],"sources":sources,"context_sha256":context["sha256"],
+            "operations":[{"op":"replace_block","section_id":section["id"],"block_id":section["blocks"][1]["id"],
+                "text":"Two people approve, one of them on call."}],
+            "evidence":[{"id":"file:handbook.txt","quote":"Two people approve, one of them on call."}]}))
+        .unwrap();
+    f.sync(&[deploys, handbook]);
+    let draft = f.memory(&proposed["drafts"][0]["id"]);
+    f.review(&draft, "approve", json!({})).unwrap();
+    let current = f.memory(&note["id"]);
+    assert_eq!(current["stale"], false, "{current}");
+    assert!(current["data"]["dependencies"]["deploys.txt"].is_string());
+    assert!(current["data"].get("confirmed_without_source").is_none());
+}
+
+#[tokio::test]
+async fn a_refresh_with_nothing_current_to_read_asks_no_model() {
+    let f = Fixture::new(&[("deploys.txt", "Deploys run on Tuesday.")]);
+    let note = f.note(STEPS, json!(["deploys.txt"]), json!({}));
+    f.sync(&[("readme.txt", "Nothing about it.")]);
+    let m = mock(Vec::new()).await;
+    let job = f
+        .run(&m, json!({"kind":"refresh","memory_id":note["id"]}))
+        .await;
+    assert_eq!(job["state"], "complete", "{job}");
+    assert_eq!(
+        job["result"]["missing_sources"][0]["id"],
+        "file:deploys.txt"
+    );
+    assert!(m.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_refresh_that_finds_nothing_to_change_can_make_the_memory_current() {
+    let f = Fixture::new(&[("deploys.txt", "Deploys run on Tuesday.")]);
+    let note = f.note(STEPS, json!(["deploys.txt"]), json!({}));
+    f.sync(&[("deploys.txt", "Deploys run on Tuesday. Since May.")]);
+    let evidence = json!([{"id":"file:deploys.txt","quote":"Deploys run on Tuesday."}]);
+    let m = mock(vec![json!({"operations":[],"evidence":evidence})]).await;
+    let job = f
+        .run(&m, json!({"kind":"refresh","memory_id":note["id"]}))
+        .await;
+    let draft = &job["result"]["drafts"][0];
+    assert_eq!(draft["body"], note["body"], "{job}");
+    assert_eq!(
+        f.memory(&note["id"])["stale"],
+        true,
+        "a draft approves nothing"
+    );
+    f.review(draft, "approve", json!({})).unwrap();
+    let current = f.memory(&note["id"]);
+    assert_eq!(current["stale"], false, "{current}");
+    assert_eq!(current["body"], note["body"]);
+}
+
+#[tokio::test]
+async fn a_refresh_that_changes_and_cites_nothing_gives_no_draft() {
+    let f = Fixture::new(&[("deploys.txt", "Deploys run on Tuesday.")]);
+    let note = f.note(STEPS, json!(["deploys.txt"]), json!({}));
+    f.sync(&[("deploys.txt", "Deploys run on Tuesday. Since May.")]);
+    let m = mock(vec![json!({"operations":[],"evidence":[]})]).await;
+    let job = f
+        .run(&m, json!({"kind":"refresh","memory_id":note["id"]}))
+        .await;
+    assert_eq!(job["result"], json!({"drafts":[],"changed":false}), "{job}");
+    assert_eq!(f.memories().len(), 1);
+}
+
 #[tokio::test]
 async fn a_session_that_leaves_no_room_to_ask_again_is_given_up() {
     let long = format!("{SESSION}user: {}\n", "word ".repeat(2_000));

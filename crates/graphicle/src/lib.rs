@@ -62,6 +62,7 @@ pub mod memory_evidence;
 pub use store::scope as memory_scope;
 pub mod metadata_filter;
 pub mod metering;
+pub mod missing_sources;
 pub mod model;
 pub mod muse_code;
 pub mod namespace_owner;

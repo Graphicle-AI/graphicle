@@ -969,6 +969,15 @@ pub fn carry(data: &mut Value, old: &Value, paths: &BTreeSet<String>) {
     tidy(data);
 }
 
+/// Drop the links and rules of the files `paths`, which the memory no longer
+/// depends on.
+pub fn release(data: &mut Value, paths: &BTreeSet<String>) {
+    if let Some(list) = data.get_mut("symbols").and_then(Value::as_array_mut) {
+        list.retain(|entry| !paths.contains(entry_path(entry)));
+        tidy(data);
+    }
+}
+
 /// After `memory::save` wrote a revision: queue its pending quote
 /// occurrences for pinning, and pin what can be pinned now.
 pub fn record_pins(db: &Connection, repository: &str, memory: &str, data: &Value) -> Result<()> {

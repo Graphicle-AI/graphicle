@@ -1262,6 +1262,7 @@ pub const CORE_OPERATIONS: &[&str] = &[
     "impact.report",
     "interpretation.prepare",
     "interpretation.propose",
+    "learning.confirm",
     "learning.refresh.prepare",
     "learning.refresh.propose",
     "learning.review",
@@ -1403,6 +1404,7 @@ pub(crate) fn dispatch(
         }
         "memory.search" => store.memory_search(workspace, capability, args),
         "learning.refresh.prepare" => store.refresh_context(workspace, capability, args),
+        "learning.confirm" => store.confirm_memory(workspace, capability, args),
         "learning.review" => store.review_memory(workspace, capability, args),
         "claim.history" => store.claim_history(workspace, capability, args),
         "workflow.enqueue" => store.enqueue(workspace, capability, args, &app.worker.config),

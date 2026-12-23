@@ -868,7 +868,7 @@ impl Store {
     pub fn refresh_context(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
         self.authorized(workspace, token, "read", |db, p| {
             let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-            prepare_refresh(db, &repository, p, string(args, "memory_id", 100)?)
+            prepare_refresh(db, &repository, p, args)
         })
     }
     pub fn review_memory(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
@@ -911,6 +911,14 @@ pub(crate) fn apply_review(
         ));
     }
     let mut data = old["data"].clone();
+    if decision == "approve" && data.get("missing_sources").is_some() {
+        if model_review.is_some() {
+            return Err(Error::conflict(
+                "Only a member can confirm a memory whose sources are missing",
+            ));
+        }
+        crate::missing_sources::approve(&mut data, &documents(db, repository, p)?, args)?;
+    }
     data["review"] = json!({"maintainer":string(args,"maintainer",100)?,"reason":string(args,"reason",2000)?,"decision":decision,"at":now(),"method":model_review.unwrap_or(&json!({"kind":"member"})).clone()});
     if let Some(method) = model_review {
         for field in ["dependencies", "evidence_links", "native_sources"] {
@@ -993,18 +1001,43 @@ pub(crate) fn apply_review(
     Ok(result)
 }
 
+/// `sources`: the ids of up to 12 current sources a refresh reads beside those
+/// the memory depends on, such as the file a deleted one's text moved to.
+fn named_sources(args: &Value) -> Result<BTreeSet<&str>> {
+    let Some(value) = args.get("sources").filter(|v| !v.is_null()) else {
+        return Ok(BTreeSet::new());
+    };
+    value
+        .as_array()
+        .filter(|ids| ids.len() <= 12)
+        .and_then(|ids| ids.iter().map(Value::as_str).collect())
+        .ok_or_else(|| Error::bad("sources must list at most 12 source ids"))
+}
+
+/// What a refresh of `args.memory_id` reads. `missing_sources`, when there
+/// are any, are those the project no longer has
+/// ([`crate::missing_sources`]).
 pub fn prepare_refresh(
     db: &Connection,
     repository: &Value,
     p: &Principal,
-    memory_id: &str,
+    args: &Value,
 ) -> Result<Value> {
+    let memory_id = string(args, "memory_id", 100)?;
+    let named = named_sources(args)?;
     let memories = list(db, repository, p, true)?;
     let old = memories
         .iter()
         .find(|m| s(m, "id") == memory_id && m["state"] != "retired")
         .ok_or_else(|| Error::bad("Memory unavailable"))?;
     let docs = documents(db, repository, p)?;
+    if let Some(id) = named
+        .iter()
+        .find(|id| !docs.iter().any(|d| s(d, "id") == **id))
+    {
+        return Err(Error::bad(format!("{id} is not in the current sources")));
+    }
+    let missing = crate::missing_sources::find(db, s(repository, "id"), old, &docs)?;
     let all_state = state(&docs);
     let mut paths: BTreeSet<String> = old["data"]["dependencies"]
         .as_object()
@@ -1023,6 +1056,7 @@ pub fn prepare_refresh(
     let mut used = 0;
     for doc in &docs {
         if paths.contains(s(doc, "id"))
+            || named.contains(s(doc, "id"))
             || old["data"]["native_sources"].get(s(doc, "id")).is_some()
             || old["data"]["evidence_links"].get(s(doc, "id")).is_some()
         {
@@ -1040,9 +1074,11 @@ pub fn prepare_refresh(
         "sources":selected,"stale_reasons":old["stale_reasons"],"reference_tokens":used,
         "instructions":"Update only supported blocks. Preserve attribution, prerequisites, limits and unaffected text. Return operations and exact source citations. Do not replace missing information with a guess."});
     context["sha256"] = json!(digest(&context));
-    Ok(
-        json!({"context":context,"operation_schema":native("document.contract",json!({}))?,"approval_required":true}),
-    )
+    let mut prepared = json!({"context":context,"operation_schema":native("document.contract",json!({}))?,"approval_required":true});
+    if !missing.is_empty() {
+        prepared["missing_sources"] = json!(missing);
+    }
+    Ok(prepared)
 }
 pub fn propose_refresh(
     db: &Connection,
@@ -1050,7 +1086,11 @@ pub fn propose_refresh(
     p: &Principal,
     args: &Value,
 ) -> Result<Value> {
-    let prepared = prepare_refresh(db, repository, p, string(args, "memory_id", 100)?)?;
+    let prepared = prepare_refresh(db, repository, p, args)?;
+    let missing = prepared["missing_sources"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     let context = &prepared["context"];
     if context["sha256"] != args["context_sha256"] {
         return Err(Error::conflict("Refresh context changed"));
@@ -1077,8 +1117,20 @@ pub fn propose_refresh(
         }
         return Err(Error::bad(message));
     }
-    if preview["changed"] != true {
-        return Ok(json!({"drafts":[],"changed":false}));
+    let unchanged = preview["changed"] != true;
+    // Current sources that support a stale memory as it stands make a draft
+    // with the same text: approving it is what makes the memory current.
+    if unchanged
+        && (context["stale_reasons"]
+            .as_array()
+            .is_none_or(|reasons| reasons.is_empty())
+            || args["evidence"].as_array().is_none_or(Vec::is_empty))
+    {
+        let mut reply = json!({"drafts":[],"changed":false});
+        if !missing.is_empty() {
+            reply["missing_sources"] = json!(missing);
+        }
+        return Ok(reply);
     }
     let docs = documents(db, repository, p)?;
     let citations = args["evidence"]
@@ -1103,23 +1155,52 @@ pub fn propose_refresh(
     data["authority"] = json!("unreviewed_ai_draft");
     data["refresh_target"] = json!({"id":context["memory_id"],"revision":context["revision"]});
     data["candidate"] = json!({"evidence":citations,"title":context["title"]});
-    data["warnings"] =
-        json!(["Review the changes against current sources. Earlier revisions remain available."]);
+    let mut warnings = vec![
+        if unchanged {
+            "The text is unchanged. Check that the cited current sources still support it."
+        } else {
+            "Review the changes against current sources. Earlier revisions remain available."
+        }
+        .to_string(),
+    ];
+    if !missing.is_empty() {
+        warnings.push(format!(
+            "The project no longer has {}. Approve with confirm_missing_sources naming each of them only if what the text took from it still holds or is no longer there.",
+            missing
+                .iter()
+                .map(|source| s(source, "id"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        data["missing_sources"] = json!(missing);
+    }
+    data["warnings"] = json!(warnings);
     let old = list(db, repository, p, false)?
         .into_iter()
         .find(|m| m["id"] == context["memory_id"])
         .ok_or_else(|| Error::conflict("Memory disappeared"))?;
-    // Unchanged blocks keep every original dependency, including missing ones.
+    // Unchanged blocks keep every original dependency. One the project no
+    // longer has is listed in `missing_sources` instead: the draft can be
+    // approved only by a reviewer who confirms it.
     let kept: BTreeSet<String> = old["data"]["dependencies"]
         .as_object()
         .into_iter()
         .flat_map(|before| before.keys())
         .filter(|path| data["dependencies"].get(path.as_str()).is_none())
+        .filter(|path| !crate::missing_sources::holds(&missing, &format!("file:{path}")))
         .cloned()
         .collect();
     for field in ["dependencies", "evidence_links", "native_sources"] {
         if let Some(before) = old["data"][field].as_object() {
             for (key, value) in before {
+                let id = if field == "dependencies" {
+                    format!("file:{key}")
+                } else {
+                    key.clone()
+                };
+                if crate::missing_sources::holds(&missing, &id) {
+                    continue;
+                }
                 data[field]
                     .as_object_mut()
                     .unwrap()
@@ -1131,6 +1212,12 @@ pub fn propose_refresh(
     // And the symbol links of the files it keeps.
     crate::symbols::carry(&mut data, &old["data"], &kept);
     data["notes"] = old["data"].get("notes").cloned().unwrap_or(json!({}));
+    // What a member stated about the memory, not about its text.
+    for field in ["recall", "confirmed_without_source"] {
+        if let Some(value) = old["data"].get(field) {
+            data[field] = value.clone();
+        }
+    }
     let draft = save_scoped(
         db,
         s(repository, "id"),
@@ -1139,7 +1226,11 @@ pub fn propose_refresh(
         None,
         s(&old, "kind"),
         s(context, "title"),
-        s(&preview, "markdown"),
+        if unchanged {
+            s(&old, "body")
+        } else {
+            s(&preview, "markdown")
+        },
         "draft",
         &data,
     )?;

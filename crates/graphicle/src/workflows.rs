@@ -467,8 +467,19 @@ fn refresh_correction(document: &Value, operations: &Value, skipped: &[Value]) -
 
 pub async fn refresh(worker: &Worker, job: &Job) -> Result<Value> {
     let prepared = jobs::guarded_read(&worker.store, job, |db, p, repo| {
-        memory::prepare_refresh(db, repo, p, string(&job.payload, "memory_id", 100)?)
+        memory::prepare_refresh(db, repo, p, &job.payload)
     })?;
+    // Nothing current to read or to cite: a model could only guess.
+    if prepared["context"]["sources"]
+        .as_array()
+        .is_none_or(Vec::is_empty)
+        && prepared["missing_sources"].is_array()
+    {
+        return Ok(
+            json!({"drafts":[],"changed":false,"missing_sources":prepared["missing_sources"],
+            "next":"The project no longer has the sources of this memory. Confirm that it still holds (learning.confirm), or refresh it with sources naming where the text is now."}),
+        );
+    }
     let contract = native("document.contract", json!({}))?;
     let schema = object(json!({"operations":contract,"evidence":evidence_schema()}));
     let context = &prepared["context"];
@@ -512,7 +523,7 @@ pub async fn refresh(worker: &Worker, job: &Job) -> Result<Value> {
             db,
             repo,
             p,
-            &json!({"memory_id":job.payload["memory_id"],"context_sha256":context["sha256"],"operations":result["operations"],"evidence":result["evidence"]}),
+            &json!({"memory_id":job.payload["memory_id"],"sources":job.payload["sources"],"context_sha256":context["sha256"],"operations":result["operations"],"evidence":result["evidence"]}),
         )
     })
 }
