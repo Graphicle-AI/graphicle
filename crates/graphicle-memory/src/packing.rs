@@ -334,13 +334,31 @@ fn project_line(item: &Value, compact: bool) -> String {
         _ => String::new(),
     }
 }
+/// A field of a source as a packet prints it outside the fence. A connector's
+/// title, id or link comes from outside and may hold line breaks, which would
+/// end its line and let the rest read as the packet's own words: then its
+/// white space is collapsed to single spaces. Any other value is as it was.
+fn line_of<'a>(value: &'a Value, name: &str) -> std::borrow::Cow<'a, str> {
+    let text = field(value, name);
+    // Every character some reader ends a line at (Python's `splitlines`).
+    let breaks = |c: char| matches!(c, '\n'..='\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}');
+    if text.contains(breaks) {
+        text.split(|c: char| c.is_whitespace() || breaks(c))
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .into()
+    } else {
+        text.into()
+    }
+}
 /// An excerpt's citation line: `Source [<kind>]: <path>:<line>`, and the
 /// date its file last changed when the caller dated it (`changed`).
 fn citation(source: &Value, line: u64) -> String {
     let mut text = format!(
         "\nSource [{}]: {}:{line}",
-        field(source, "source_kind"),
-        field(source, "path")
+        line_of(source, "source_kind"),
+        line_of(source, "path")
     );
     if let Some(changed) = source
         .get("changed")
@@ -399,9 +417,9 @@ impl Reader {
             Self::Tool(name) => format!("Continue at byte {next} with {name}.\n"),
             Self::File if field(source, "source_kind") == "repository_file" => format!(
                 "Continue at line {next_line} of {}.\n",
-                field(source, "path")
+                line_of(source, "path")
             ),
-            Self::File => format!("Continue at byte {next} of {}.\n", field(source, "id")),
+            Self::File => format!("Continue at byte {next} of {}.\n", line_of(source, "id")),
         }
     }
     /// How to read text a packet leaves out between two excerpts.
@@ -554,14 +572,13 @@ pub fn pack(request: &Value) -> Result<Value> {
         intro.push_str(&age_lines(source));
         intro.push_str(&project_line(source, compact));
         if !compact || field(source, "id") != format!("file:{}", field(source, "path")) {
-            intro.push_str(&format!("ID: {}\n", field(source, "id")));
+            intro.push_str(&format!("ID: {}\n", line_of(source, "id")));
         }
         if !compact {
             intro.push_str(&format!("SHA-256: {}\n", field(source, "sha256")));
         }
-        if let Some(url) = source.get("url").and_then(Value::as_str)
-            && !url.is_empty()
-        {
+        let url = line_of(source, "url");
+        if !url.is_empty() {
             intro.push_str(&format!("URL: {url}\n"));
         }
         if let Some(header) = source
@@ -743,7 +760,7 @@ pub fn pack(request: &Value) -> Result<Value> {
             let mut payload = citation(source, line);
             payload.push_str(&project_line(source, compact));
             if !compact || field(source, "id") != format!("file:{}", field(source, "path")) {
-                payload.push_str(&format!("ID: {}\n", field(source, "id")));
+                payload.push_str(&format!("ID: {}\n", line_of(source, "id")));
             }
             payload.push_str(&format!(
                 "Already in context: bytes {quote_start}–{quote_end} were quoted to you earlier and are not repeated.\n"
