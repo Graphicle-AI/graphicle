@@ -192,10 +192,13 @@ pub async fn execute(worker: &Worker, job: &Job) -> Result<Value> {
     }
 }
 pub async fn extract(worker: &Worker, job: &Job) -> Result<Value> {
-    let instructions = format!(
-        "Extract concrete, reusable observations from the primary excerpt into the claims array. Include explicitly stated preferences, requirements, events and conditions. Each independent fact should be an atomic statement with its attribution and exact source quote. An empty prior_claims list means use ADD for new observations; it does not mean the source lacks facts. Unknown dates may stay null. Return an empty array only when the primary excerpt contains no supported reusable information. {}",
-        graphicle_memory::semantic::INSTRUCTIONS
-    );
+    let instructions = crate::prompt_rules::claims(
+        &job.payload,
+        &format!(
+            "Extract concrete, reusable observations from the primary excerpt into the claims array. Include explicitly stated preferences, requirements, events and conditions. Each independent fact should be an atomic statement with its attribution and exact source quote. An empty prior_claims list means use ADD for new observations; it does not mean the source lacks facts. Unknown dates may stay null. Return an empty array only when the primary excerpt contains no supported reusable information. {}",
+            graphicle_memory::semantic::INSTRUCTIONS
+        ),
+    )?;
     let (snapshot, targets) = jobs::guarded_read(&worker.store, job, |db, p, repo| {
         Ok((query::snapshot(db, repo, p)?, claims::current(db, repo, p)?))
     })?;
@@ -483,12 +486,14 @@ pub async fn refresh(worker: &Worker, job: &Job) -> Result<Value> {
     let contract = native("document.contract", json!({}))?;
     let schema = object(json!({"operations":contract,"evidence":evidence_schema()}));
     let context = &prepared["context"];
+    let mut asked = context.clone();
+    crate::prompt_rules::refresh(&job.payload, &mut asked)?;
     // Hindsight `request_delta_operations` (#4443, #4206, #4829): a reply that
     // misses the contract, or names a section or block the document lacks,
     // gets exactly one more ask. Re-sending the same input reproduces the same
     // reply, so the second input quotes what was refused and lists the real
     // ids. Past that the job fails and the memory is left as it was.
-    let (first, correction) = match worker.infer(job, REFRESH, context, &schema).await {
+    let (first, correction) = match worker.infer(job, REFRESH, &asked, &schema).await {
         Ok(result) => {
             let preview = native(
                 "document.delta",
@@ -508,7 +513,7 @@ pub async fn refresh(worker: &Worker, job: &Job) -> Result<Value> {
     };
     let result = match correction {
         Some(correction) => {
-            let mut input = context.clone();
+            let mut input = asked.clone();
             input["correction"] = correction;
             if worker.fits(job, model::request_tokens(REFRESH, &input, &schema))? {
                 worker.infer(job, REFRESH, &input, &schema).await?

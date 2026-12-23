@@ -84,6 +84,7 @@ pub mod project_wiki;
 pub mod projection;
 pub mod prompt_context;
 pub mod prompt_hook;
+pub mod prompt_rules;
 pub mod query;
 pub mod query_file;
 pub mod query_graph;

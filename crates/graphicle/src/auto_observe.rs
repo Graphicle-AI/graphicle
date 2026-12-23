@@ -38,10 +38,11 @@ pub const OBSERVE_TOKENS: usize = 30_000;
 /// Rounds per connector generation.
 pub const ROUNDS: usize = 8;
 const MAX_THRESHOLD: usize = 10_000_000;
-const FIELDS: [&str; 8] = [
+const FIELDS: [&str; 9] = [
     "model",
     "profile",
     "max_notes",
+    "prompt_rules",
     "threshold_tokens",
     "max_rounds",
     "max_calls",
@@ -83,6 +84,7 @@ fn observe_args(policy: &Value, repository: &str, prefix: &str) -> Value {
         "model",
         "profile",
         "max_notes",
+        "prompt_rules",
         "max_calls",
         "max_input_tokens",
         "max_output_tokens",

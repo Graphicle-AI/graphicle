@@ -982,6 +982,13 @@ pub fn check(args: &Value, config: &model::Config) -> Result<&'static str> {
     if kind == crate::observer::KIND {
         crate::observer::validate_args(args)?;
     }
+    if crate::prompt_rules::on(args)?
+        && !["extract", "refresh", crate::observer::KIND].contains(&kind)
+    {
+        return Err(Error::bad(
+            "prompt_rules applies only to extract, refresh and observer_notes",
+        ));
+    }
     if kind != crate::observer::KIND && args.get("parallel_sources").is_some() {
         return Err(Error::bad(
             "parallel_sources applies only to observer_notes",

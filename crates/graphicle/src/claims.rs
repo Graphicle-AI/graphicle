@@ -432,9 +432,12 @@ pub fn prepare(db: &Connection, repository: &Value, p: &Principal, args: &Value)
     }
     let targets = crate::claim_targets::offered(current(db, repository, p)?, &sources);
     let context = json!({"sources":sources,"source_state":memory::state(&docs),"targets":targets,"scope":repository["id"]});
-    Ok(
-        json!({"context":context,"sha256":digest(&context),"contract":native("interpretation.contract",json!({}))?,"model_calls":0}),
-    )
+    let mut contract = native("interpretation.contract", json!({}))?;
+    contract["instructions"] = json!(crate::prompt_rules::claims(
+        args,
+        s(&contract, "instructions")
+    )?);
+    Ok(json!({"context":context,"sha256":digest(&context),"contract":contract,"model_calls":0}))
 }
 impl Store {
     pub fn interpretation(
