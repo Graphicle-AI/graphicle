@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS am_connectors (
  name TEXT NOT NULL, kind TEXT NOT NULL, config TEXT NOT NULL, credential_env TEXT,
  state TEXT NOT NULL, cursor TEXT, generation INTEGER NOT NULL DEFAULT 0, last_sync TEXT,
  error TEXT, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS am_connectors_project ON am_connectors(repository_id);
 CREATE TABLE IF NOT EXISTS am_connector_docs (
  connector_id TEXT NOT NULL REFERENCES am_connectors(id) ON DELETE CASCADE,
  id TEXT NOT NULL, content TEXT NOT NULL, sha256 TEXT NOT NULL, metadata TEXT NOT NULL,
