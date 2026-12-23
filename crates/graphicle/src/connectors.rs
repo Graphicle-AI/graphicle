@@ -1837,6 +1837,39 @@ async fn notion_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option
     }
     Ok(Some(document))
 }
+/// Refuse an original of `size` bytes that would take the project past its
+/// retained-originals limit `cap`. One the store already holds takes no room.
+pub(crate) fn original_room(
+    db: &Connection,
+    repository: &str,
+    source: &str,
+    sha: &str,
+    size: usize,
+    cap: usize,
+) -> Result<()> {
+    if one(
+        db,
+        "SELECT sha256 FROM am_original_documents WHERE repository_id=? AND source_id=? AND sha256=?",
+        params![repository, source, sha],
+    )?
+    .is_some()
+    {
+        return Ok(());
+    }
+    let used: i64 = db.query_row(
+        "SELECT coalesce(sum(length(bytes)),0) FROM am_original_documents WHERE repository_id=?",
+        [repository],
+        |r| r.get(0),
+    )?;
+    if usize::try_from(used + size as i64).unwrap_or(usize::MAX) > cap {
+        return Err(Error::bad(format!(
+            "Original document storage exceeds {}; prune retained versions, or raise the limit with {}",
+            crate::limits::size(cap),
+            crate::limits::raise("retained_original_bytes")
+        )));
+    }
+    Ok(())
+}
 /// Keep the original bytes of a connector document parsed by
 /// `documents::extract` (`parsing`), for **Download original**, within the
 /// repository's retained-originals limit (`retained_original_bytes`).
@@ -1847,22 +1880,25 @@ pub fn keep_original(
     parsing: &Value,
     bytes: &[u8],
 ) -> Result<()> {
+    let source = format!("connector:{}:{document}", s(remote.connector, "id"));
     jobs::guarded(&remote.worker.store, remote.job, |db, _, _| {
-        let used:i64=db.query_row("SELECT coalesce(sum(length(bytes)),0) FROM am_original_documents WHERE repository_id=?",[&remote.job.repository],|r|r.get(0))?;
-        let cap = crate::limits::current().retained_original_bytes;
-        if usize::try_from(used + bytes.len() as i64).unwrap_or(usize::MAX) > cap {
-            return Err(Error::bad(format!(
-                "Original document storage exceeds {}; prune retained versions, or raise the limit with {}",
-                crate::limits::size(cap),
-                crate::limits::raise("retained_original_bytes")
-            )));
+        let room = original_room(
+            db,
+            &remote.job.repository,
+            &source,
+            s(parsing, "original_sha256"),
+            bytes.len(),
+            crate::limits::current().retained_original_bytes,
+        );
+        if room.is_err() {
+            return Ok(room);
         }
         db.execute(
             "INSERT INTO am_original_documents VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
             params![
                 remote.job.repository,
                 s(remote.connector, "id"),
-                format!("connector:{}:{document}", s(remote.connector, "id")),
+                source,
                 s(parsing, "original_sha256"),
                 name,
                 s(parsing, "parser"),
@@ -1871,8 +1907,8 @@ pub fn keep_original(
                 now()
             ],
         )?;
-        Ok(())
-    })
+        Ok(Ok(()))
+    })?
 }
 async fn drive_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option<Value>> {
     let file_id = string(item, "id", 200)?;
@@ -1921,4 +1957,38 @@ async fn drive_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option<
     Ok(Some(
         json!({"id":file_id,"title":metadata["name"],"content":content,"url":metadata["webViewLink"],"source_timestamp":null,"metadata":{"updated_at":metadata["modifiedTime"],"mime_type":mime,"original_sha256":parsing["original_sha256"],"parser":parsing["parser"]}}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bytes a re-sync brings back are already counted.
+    #[test]
+    fn an_original_the_store_holds_needs_no_room() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE am_original_documents (repository_id TEXT,source_id TEXT,sha256 TEXT,bytes BLOB)",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO am_original_documents VALUES('r','connector:c:plan','one',?)",
+            [vec![0u8; 80]],
+        )
+        .unwrap();
+        let room =
+            |source: &str, sha: &str, size: usize| original_room(&db, "r", source, sha, size, 100);
+        assert!(room("connector:c:plan", "one", 80).is_ok(), "held already");
+        assert!(room("connector:c:plan", "two", 20).is_ok());
+        let refused = room("connector:c:plan", "two", 21).unwrap_err();
+        assert!(
+            refused
+                .message
+                .contains("Original document storage exceeds")
+        );
+        assert!(
+            room("connector:c:other", "one", 80).is_err(),
+            "another document"
+        );
+    }
 }

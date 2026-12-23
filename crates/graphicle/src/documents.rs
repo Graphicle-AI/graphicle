@@ -776,9 +776,7 @@ impl Store {
             let source_id=args["source_id"].as_str().unwrap_or(name);
             if source_id.is_empty()||source_id.len()>500{return Err(Error::bad("Invalid document source ID"));}
             let full_id=format!("connector:{}:{source_id}",s(&connector,"id"));
-            let used:i64=db.query_row("SELECT coalesce(sum(length(bytes)),0) FROM am_original_documents WHERE repository_id=?",[s(&repository,"id")],|r|r.get(0))?;
-            let exists=one(db,"SELECT sha256 FROM am_original_documents WHERE repository_id=? AND source_id=? AND sha256=?",params![s(&repository,"id"),full_id,s(&parsed,"original_sha256")])?.is_some();
-            let cap=self.limits()?.retained_original_bytes;if usize::try_from(used+if exists{0}else{bytes.len() as i64}).unwrap_or(usize::MAX)>cap{return Err(Error::bad(format!("Original document storage exceeds {}; prune retained versions, or raise the limit with {}",crate::limits::size(cap),crate::limits::raise("retained_original_bytes"))));}
+            crate::connectors::original_room(db,s(&repository,"id"),&full_id,s(&parsed,"original_sha256"),bytes.len(),self.limits()?.retained_original_bytes)?;
             let scan=id();
             crate::connectors::stage(db,&connector,&scan,&json!({"id":source_id,"title":name,"content":parsed["text"],"source_timestamp":args["source_timestamp"],"metadata":{"original_sha256":parsed["original_sha256"],"parser":parsed["parser"],"original_bytes":bytes.len(),"coordinates":parsed["coordinates"]}}))?;
             crate::connectors::snapshot_room(db,&connector)?;
