@@ -76,7 +76,8 @@ Behaviour notes (read before migrating)
    without a ``user_id`` it covers every session stored with the given ids, whoever owns it.
    reset() deletes every project of this namespace, with receipts.
 5. update() stores a new version of the session document under the same id (the service's normal
-   source-update path, which drops notes derived from the old text). Metadata is merged: given
+   source-update path, which drops notes derived from the old text). The session keeps its date
+   line and its user's label unless the new text brings its own. Metadata is merged: given
    keys replace stored ones and the others stay. The previous text stays in the store's version
    table until the memory is deleted.
 6. history() lists the stored versions of a session (one per distinct text; metadata-only
@@ -130,6 +131,11 @@ _UNSUPPORTED = {
     "memory_type": "memory_type is not supported: Graphicle stores the conversation itself",
     "prompt": "prompt is not supported: add() makes no model call",
 }
+_DATE_LINE = "Conversation date: "
+# A turn's label as _render writes it: "role: " or "role (name): ".
+_LABEL = re.compile(r"([^\s:][^\n:]{0,60}?)( \([^\n]{1,200}?\))?: ")
+_USER_LABEL = re.compile(r"(?:\A|\n\n)((?:user|human)(?: \([^\n]{1,200}?\))?): ", re.IGNORECASE)
+_ROLES = frozenset({"user", "human", "assistant", "ai", "system", "developer", "tool", "function"})
 T = TypeVar("T")
 Turn = Tuple[str, Optional[str], str]
 
@@ -261,7 +267,7 @@ def _session_time(value: Any) -> Tuple[Optional[str], Optional[str]]:
 
 
 def _render(turns: Sequence[Turn], header: Optional[str]) -> str:
-    text = f"Conversation date: {header}\n\n" if header else ""
+    text = f"{_DATE_LINE}{header}\n\n" if header else ""
     for role, name, content in turns:
         text += f"{role} ({name}): {content}\n\n" if name else f"{role}: {content}\n\n"
     return text
@@ -270,6 +276,50 @@ def _render(turns: Sequence[Turn], header: Optional[str]) -> str:
 def render_messages(messages: Any, timestamp: Any = None) -> str:
     """The exact session text :meth:`Memory.add` stores for these messages."""
     return _render(_turns(messages), _session_time(timestamp)[0])
+
+
+def _date_line(text: Any) -> Optional[str]:
+    """The date in the ``Conversation date:`` line that opens ``text``, as written, or ``None``."""
+    line = text.partition("\n")[0] if isinstance(text, str) else ""
+    return line[len(_DATE_LINE):].strip() or None if line.startswith(_DATE_LINE) else None
+
+
+def _title_date(title: Any) -> Optional[str]:
+    """The date in the title add() gives a dated session, or ``None``."""
+    if not isinstance(title, str) or not title.startswith("Conversation "):
+        return None
+    return title[len("Conversation "):].strip() or None
+
+
+def _user_label(body: str) -> str:
+    """The label of the user's turns in a stored session (``user`` or ``user (Ana)``), else of its
+    first turn; ``user`` when it has none."""
+    found = _USER_LABEL.search(body)
+    if found:
+        return found.group(1)
+    # A rendered session ends in a blank line. Without one, "Note: buy milk" is no label.
+    first = _LABEL.match(body) if body.endswith("\n\n") else None
+    return first.group(1) + (first.group(2) or "") if first else "user"
+
+
+def _replacement_text(text: str, document: Mapping[str, Any]) -> Tuple[str, Optional[str]]:
+    """(session text for update(), its date line's date).
+
+    ``text`` may be a whole session as get() returns it. What it leaves out is kept from the stored
+    session: the date line, and the speaker label when it does not open with one.
+    """
+    stored = str(document.get("content") or "")
+    own = _date_line(text)
+    header = own or _date_line(stored) or _title_date(document.get("title"))
+    body = text.partition("\n")[2].lstrip("\r\n") if own else text
+    label = _user_label(stored.partition("\n\n")[2] if _date_line(stored) else stored)
+    opening = _LABEL.match(body)
+    if body.strip() and not (opening and (opening.group(1).lower() in _ROLES
+                                          or opening.group(1) == label.partition(" (")[0])):
+        body = f"{label}: {body}"
+    if not body.endswith("\n\n"):  # as _render ends a session
+        body += "\n" if body.endswith("\n") else "\n\n"
+    return (f"{_DATE_LINE}{header}\n\n" if header else "") + body, header
 
 
 def _json_equal(left: Any, right: Any) -> bool:
@@ -779,7 +829,12 @@ class Memory:
     def update(self, memory_id: str, text: Optional[str] = None,
                metadata: Optional[Mapping[str, Any]] = None, expiration_date: Any = None,
                data: Optional[str] = None) -> Dict[str, Any]:
-        """Replace a session's text and/or merge metadata; the id stays the same (see note 5)."""
+        """Replace a session's text and/or merge metadata; the id stays the same (see note 5).
+
+        ``text`` may leave out the ``Conversation date:`` line and the speaker label: the session's
+        date line is kept, and text that opens with no label becomes a turn of the session's user.
+        A date line or a label in ``text`` is used as given.
+        """
         if expiration_date is not None:
             raise ValueError(_UNSUPPORTED["expiration_date"])
         if text is None:
@@ -802,9 +857,15 @@ class Memory:
             else:
                 record.pop("metadata", None)
         replacement = {"id": memory_id, "title": document.get("title") or "Conversation",
-                       "content": document["content"] if text is None else text, "metadata": record}
-        if document.get("recorded_at"):
-            replacement["source_timestamp"] = document["recorded_at"]
+                       "content": document["content"], "metadata": record}
+        source_time = document.get("recorded_at")
+        if text is not None:
+            replacement["content"], header = _replacement_text(text, document)
+            if header and header != _date_line(document["content"]):
+                replacement["title"] = _clip(f"Conversation {header}", 1000)
+                source_time = _session_time(header)[1] or (None if _date_line(text) else source_time)
+        if source_time:
+            replacement["source_timestamp"] = source_time
         for source_id in copies:
             imported = project.import_documents(source_id.split(":", 2)[1], [replacement])
             if imported.get("forgotten_skipped"):

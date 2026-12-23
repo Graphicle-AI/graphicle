@@ -1,0 +1,74 @@
+"""The conversation's own date and speaker labels: kept by update(), shown by search() and prompt()."""
+import unittest
+from unittest.mock import patch
+
+from graphicle_sdk import Client, Memory, Project, render_messages
+from graphicle_sdk.memory import SCHEMA
+
+MEMORY_ID = "proj-1." + "a" * 32
+SOURCE_ID = f"connector:conn-1:{MEMORY_ID}"
+
+
+class MemoryDatesTests(unittest.TestCase):
+    def setUp(self):
+        self.client = Client("http://127.0.0.1:8854", "workspace-1", "capability")
+        self.memory = Memory(self.client)
+        self.project = Project(self.client, "proj-1", key="memory-api:user_id:alice")
+
+    def updated(self, stored, text, title="Conversation", recorded_at=None):
+        """The document update(text=...) writes over a stored session."""
+        document = {"title": title, "content": stored, "recorded_at": recorded_at,
+                    "metadata": {"schema": SCHEMA, "user_id": "alice", "created_at": "2026-12-09T00:00:00Z"}}
+        written = []
+
+        def fake_import(_connector, documents, **_options):
+            written.extend(documents)
+            return {"imported": 1, "forgotten_skipped": 0}
+
+        with patch.object(self.memory, "_locate", return_value=(self.project, SOURCE_ID)), \
+                patch.object(self.project, "read_document", return_value=document), \
+                patch.object(self.project, "import_documents", side_effect=fake_import):
+            self.memory.update(MEMORY_ID, text=text)
+        [replacement] = written
+        return replacement
+
+    def test_update_keeps_the_date_line_and_the_users_label(self):
+        stored = render_messages("I like tea.", timestamp="2024-05-01")
+        written = self.updated(stored, "I like coffee.", title="Conversation 2024-05-01")
+        self.assertEqual(written["content"], render_messages("I like coffee.", timestamp="2024-05-01"))
+        self.assertEqual(written["title"], "Conversation 2024-05-01")
+
+    def test_update_keeps_a_named_speaker(self):
+        stored = render_messages([{"role": "assistant", "content": "Hello."},
+                                  {"role": "user", "name": "Ana", "content": "I like tea."}])
+        self.assertEqual(self.updated(stored, "I like coffee.")["content"], "user (Ana): I like coffee.\n\n")
+        stored = render_messages([{"role": "customer", "content": "I like tea."}])
+        once = self.updated(stored, "I like coffee.")["content"]
+        self.assertEqual(once, "customer: I like coffee.\n\n")
+        self.assertEqual(self.updated(once, "customer: I like milk.")["content"], "customer: I like milk.\n\n")
+
+    def test_update_uses_the_date_line_and_labels_it_is_given(self):
+        stored = render_messages("I like tea.", timestamp="2024-05-01T10:00:00+00:00")
+        whole = "Conversation date: 2024-06-02T09:00:00+00:00\n\nassistant: Hi.\n\nuser: I like coffee.\n\n"
+        written = self.updated(stored, whole, recorded_at="2024-05-01T10:00:00Z")
+        self.assertEqual(written["content"], whole)
+        self.assertEqual(written["title"], "Conversation 2024-06-02T09:00:00+00:00")
+        self.assertTrue(written["source_timestamp"].startswith("2024-06-02T09:00:00"))
+        # A new date without an offset leaves no recorded time that contradicts it.
+        written = self.updated(stored, "Conversation date: 2024-07-01\n\nuser: x\n\n",
+                               recorded_at="2024-05-01T10:00:00Z")
+        self.assertNotIn("source_timestamp", written)
+
+    def test_a_colon_in_plain_text_is_not_a_speaker(self):
+        stored = render_messages("I like tea.")
+        self.assertEqual(self.updated(stored, "Note: buy milk")["content"], "user: Note: buy milk\n\n")
+        # Text that an earlier version stored without a label is not read as one.
+        self.assertEqual(self.updated("Note: buy milk", "Buy bread")["content"], "user: Buy bread\n\n")
+
+    def test_a_date_that_an_earlier_version_dropped_comes_back_from_the_title(self):
+        written = self.updated("I like tea.", "I like coffee.", title="Conversation 2024-05-01")
+        self.assertEqual(written["content"], render_messages("I like coffee.", timestamp="2024-05-01"))
+
+
+if __name__ == "__main__":
+    unittest.main()
