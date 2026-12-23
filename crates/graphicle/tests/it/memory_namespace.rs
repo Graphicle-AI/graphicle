@@ -1122,6 +1122,18 @@ fn every_sql_statement_on_namespaced_tables_is_scoped() {
             2,
             "shared source passage-index table cleanup (not namespaced)",
         ),
+        (
+            "private_turns.rs",
+            "repo_memories",
+            1,
+            "a clean-up when the store opens: turns that any namespace's reviewed memory cites are kept",
+        ),
+        (
+            "private_turns.rs",
+            "repo_memory_revisions",
+            1,
+            "a clean-up when the store opens: turns that any namespace's reviewed memory cites are kept",
+        ),
         ("product.rs", "am_call_reservations", 1, OWNER_ONLY),
         ("product.rs", "am_jobs", 2, OWNER_ONLY),
         ("product.rs", "am_model_calls", 1, OWNER_ONLY),

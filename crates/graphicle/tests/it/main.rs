@@ -77,6 +77,7 @@ mod pdf_unicode;
 mod permissions_refresh;
 mod pixel;
 mod postgres_store;
+mod private_turns;
 mod product_workspace;
 mod project_identity;
 mod provider_http_hosts;

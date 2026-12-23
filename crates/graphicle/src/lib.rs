@@ -76,6 +76,7 @@ pub mod permissions;
 pub mod phase;
 pub mod pixel;
 pub mod platform;
+mod private_turns;
 pub mod product;
 pub mod project_wiki;
 pub mod projection;

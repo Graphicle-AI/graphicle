@@ -500,6 +500,14 @@ impl Store {
                 std::fs::Permissions::from_mode(0o600),
             )?;
         }
+        // Turns earlier releases stored of prompts that were private in full.
+        // The store opens without this too: it is tried again next time.
+        if !beside_sqlite && let Err(error) = crate::private_turns::forget_stored(&store) {
+            eprintln!(
+                "graphicle: stored turns whose prompt was private were not removed: {}",
+                error.message
+            );
+        }
         Ok(store)
     }
 
