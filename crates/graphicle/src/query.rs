@@ -1375,6 +1375,8 @@ fn context_impl(
         "stem",
         "speaker",
         "query_variants",
+        "speaker_names",
+        "origin_fill",
     ] {
         match args.get(key).filter(|v| !v.is_null()) {
             // `rank` reads any origin_quota as a gradient; omitting it keeps
@@ -1857,6 +1859,19 @@ fn context_impl(
         crate::evidence::source_hits(documents, &candidates, args["expand_context"] != false)?;
     if demote {
         mark_test_files_last(&mut hits);
+    }
+    // `origin_fill`: excerpts past their source's share, which take only the
+    // room the others leave.
+    let filled: BTreeSet<&str> = ranked["filled"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    for hit in &mut hits {
+        if filled.contains(s(hit, "identity")) {
+            hit["fill"] = json!(true);
+        }
     }
     // Each excerpt's age, when dated: its file's last change in the
     // citation, and code it names whose file changed since. Reads files and

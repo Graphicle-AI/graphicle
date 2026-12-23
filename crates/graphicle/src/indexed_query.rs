@@ -65,7 +65,13 @@ pub fn ineligible(args: &Value) -> Result<Option<&'static str>> {
     if set("note_keys").is_some() {
         return Ok(Some("note_keys"));
     }
-    for key in ["doc_links", "symbol_links", "source_age"] {
+    for key in [
+        "doc_links",
+        "symbol_links",
+        "source_age",
+        "speaker_names",
+        "origin_fill",
+    ] {
         if set(key) == Some(&json!(true)) {
             return Ok(Some(key));
         }
