@@ -138,6 +138,34 @@ pub(crate) async fn listing(
         next.map(|n| json!({"next":n})).unwrap_or(Value::Null),
     ))
 }
+/// The address of a Confluence Cloud page for people. `_links.webui` is
+/// relative to the wiki: to `_links.base`, which the reply names, or to
+/// `/wiki` of the site. `site` is the configured site, with or without that
+/// part.
+fn page_link(site: Option<&str>, links: &Value, api: &str) -> Option<String> {
+    let page = links["webui"].as_str().filter(|v| v.starts_with('/'))?;
+    let page = page
+        .strip_prefix("/wiki")
+        .filter(|v| v.starts_with('/'))
+        .unwrap_or(page);
+    // An OAuth connection's API address is not the site's.
+    let direct = || {
+        url::Url::parse(api)
+            .is_ok_and(|api| api.path() == "/")
+            .then_some(api)
+    };
+    let wiki = match (site, links["base"].as_str()) {
+        (None, Some(base)) => base.trim_end_matches('/').to_string(),
+        (site, _) => {
+            let site = site.or_else(direct)?.trim_end_matches('/');
+            format!("{}/wiki", site.strip_suffix("/wiki").unwrap_or(site))
+        }
+    };
+    url::Url::parse(&format!("{wiki}{page}"))
+        .ok()
+        .filter(|url| ["http", "https"].contains(&url.scheme()))
+        .map(|url| url.to_string())
+}
 pub fn adf_text(value: &Value) -> Result<String> {
     adf_text_spans(value).map(|(text, _)| text)
 }
@@ -304,13 +332,11 @@ pub(crate) async fn document(remote: &mut Remote<'_>, item: &Value) -> Result<Op
         // Inline `<code>` reaches the text as backticks (html2text's plain
         // rendering), which mark code for the mention resolver as they do in
         // Markdown: the page needs no recorded spans.
-        let site = remote.connector["config"]["site_url"]
-            .as_str()
-            .unwrap_or(&remote.base);
-        let web = page["_links"]["webui"]
-            .as_str()
-            .and_then(|v| url::Url::parse(site).ok()?.join(v).ok())
-            .map(|u| u.to_string());
+        let web = page_link(
+            remote.connector["config"]["site_url"].as_str(),
+            &page["_links"],
+            &remote.base,
+        );
         return Ok(Some(
             json!({"id":id,"title":page["title"],"content":content,"url":web,"source_timestamp":null,"metadata":{"version":page["version"],"created_at":page["createdAt"],"format":"storage_html","attachments_fetched":false,"macros_expanded":false,"revision":crate::connectors::revision("confluence",&page)}}),
         ));
@@ -401,4 +427,40 @@ pub(crate) async fn document(remote: &mut Remote<'_>, item: &Value) -> Result<Op
         document["code_spans"] = spans;
     }
     Ok(Some(document))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_confluence_page_link_is_built_from_what_names_the_wiki() {
+        let page = "/spaces/TEAM/pages/20";
+        let link = |site: Option<&str>, links: Value, api: &str| page_link(site, &links, api);
+        let api = "https://api.atlassian.com/ex/confluence/1";
+        let team = "https://team.example.test";
+        let wiki = Some(format!("{team}/wiki{page}"));
+        for site in [team.to_string(), format!("{team}/"), format!("{team}/wiki")] {
+            assert_eq!(
+                link(Some(&site), json!({"webui":page}), api),
+                wiki,
+                "{site}"
+            );
+            let whole = json!({"webui":format!("/wiki{page}")});
+            assert_eq!(link(Some(&site), whole, api), wiki, "{site}");
+        }
+        assert_eq!(link(None, json!({"webui":page}), team), wiki);
+        assert_eq!(link(None, json!({"webui":page}), api), None);
+        // The reply's own base is complete.
+        for base in [
+            "https://team.example.test/wiki",
+            "https://docs.example.test",
+        ] {
+            assert_eq!(
+                link(None, json!({"webui":page,"base":base}), api),
+                Some(format!("{base}{page}"))
+            );
+        }
+        assert_eq!(link(Some(team), json!({}), api), None);
+    }
 }

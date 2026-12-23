@@ -954,6 +954,34 @@ async fn unchanged_confluence_pages_and_jira_issues_are_not_fetched_again() {
     }
 }
 
+/// `_links.webui` is relative to the wiki, which Cloud serves under `/wiki`.
+#[tokio::test]
+async fn a_confluence_link_opens_the_page() {
+    for (site, link) in [
+        (
+            Some("https://team.example.test"),
+            "https://team.example.test/wiki/spaces/TEAM/pages/20/Catering",
+        ),
+        (
+            Some("https://team.example.test/wiki/"),
+            "https://team.example.test/wiki/spaces/TEAM/pages/20/Catering",
+        ),
+        (
+            None,
+            "https://team.atlassian.test/wiki/spaces/TEAM/pages/20/Catering",
+        ),
+    ] {
+        let provider = Provider::new(atlassian(1)).await;
+        let mut settings = json!({"space_id":"10","base_url":provider.base});
+        if let Some(site) = site {
+            settings["site_url"] = json!(site);
+        }
+        let f = Fixture::new("confluence", &provider, settings);
+        f.synced().await;
+        assert_eq!(f.documents("url")["20"], link, "{site:?}");
+    }
+}
+
 // ---- Notion
 
 fn notion(edited: String, child: bool) -> impl Fn(&Asked) -> Reply {
