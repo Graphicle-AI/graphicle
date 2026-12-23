@@ -1429,6 +1429,13 @@ where
                 directory.display()
             )));
         }
+        // Of a folder's quiet syncs, one runs and one waits to look at the
+        // folder after it. Any other would only wait to do the same.
+        Command::Sync {
+            quiet: true,
+            ref path,
+            ..
+        } if !crate::fresh::quiet_turn(&directory, path.as_deref()) => return Ok(()),
         _ => {}
     }
     // A data folder the file system refuses (a sandbox that keeps the home
@@ -2053,7 +2060,12 @@ where
                 crate::terminal::say(&crate::terminal::status_text(
                     &view,
                     crate::terminal::Style::detect(),
-                ))
+                ))?;
+                // For people only: the JSON keeps its keys.
+                match crate::import_links::status_line(&store, &session) {
+                    Some(line) => crate::terminal::say(&line),
+                    None => Ok(()),
+                }
             } else {
                 fresh.tell();
                 print(&status)
