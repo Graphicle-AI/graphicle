@@ -331,3 +331,86 @@ fn intervals_an_earlier_version_wrote_wrong_are_reported_and_not_changed() {
         assert_eq!(kept["invalid_at"], end);
     }
 }
+
+#[test]
+fn a_todo_closes_by_its_id_and_a_reworded_name_says_that_it_closed_nothing() {
+    let f = Fixture::new(&[]);
+    let first = f
+        .write(json!({"list":"release","fields":{"task":"Write the notes","status":"todo"}}))
+        .unwrap();
+    f.write(json!({"list":"release","fields":{"task":"Tag it","status":"todo"}}))
+        .unwrap();
+    f.write(json!({"list":"release","fields":{"task":"Write the notes","owner":"ana"}}))
+        .unwrap();
+    let id = first["entry_id"].as_i64().unwrap();
+    // The words changed: nothing is closed, and the reply says so.
+    let reworded = f
+        .write(json!({"list":"release","fields":{"task":"Release notes written","status":"done"}}))
+        .unwrap();
+    let text = s(&reworded, "text");
+    assert!(text.contains("No open item was closed"), "{text}");
+    assert_eq!(reworded["closed_no_open_item"], true);
+    assert!(
+        text.contains("- [todo] Write the notes (owner=ana), updated ")
+            && text.contains(&format!("ago (#{id})\n")),
+        "{text}"
+    );
+    // An id of another list, or none at all, closes nothing either.
+    for (list, wrong) in [("elsewhere", json!(id)), ("release", json!(id + 1_000_000))] {
+        let error = f
+            .write(json!({"list":list,"close_task_id":wrong}))
+            .unwrap_err();
+        assert!(error.message.contains("No item #"), "{}", error.message);
+    }
+    for (fields, message) in [
+        (json!({"task":"Tag it"}), "already names the item"),
+        (json!({"status":"doing"}), "\"done\" or \"dropped\""),
+    ] {
+        let error = f
+            .write(json!({"list":"release","close_task_id":id,"fields":fields}))
+            .unwrap_err();
+        assert!(error.message.contains(message), "{}", error.message);
+    }
+    let closed = f
+        .write(json!({"list":"release","close_task_id":id,"fields":{"note":"in the wiki"}}))
+        .unwrap();
+    assert_eq!(closed["closed_task_id"], id);
+    let text = s(&closed, "text");
+    assert!(!text.contains("Write the notes"), "{text}");
+    assert!(text.contains("Tag it"), "{text}");
+    let all = f
+        .store
+        .work_state_read(
+            &f.workspace,
+            &f.key,
+            &f.args(json!({"list":"release","include_closed":true})),
+        )
+        .unwrap();
+    assert!(
+        s(&all, "text").contains(&format!(
+            "- [done] Write the notes (owner=ana, note=in the wiki), updated 1 minute ago (#{id})"
+        )),
+        "{all}"
+    );
+    // Closing an item under its own name works as before.
+    let tagged = f
+        .write(json!({"list":"release","fields":{"task":"Tag it","status":"done"}}))
+        .unwrap();
+    assert!(
+        s(&tagged, "text").ends_with("Nothing in it is open now."),
+        "{tagged}"
+    );
+    assert!(tagged.get("closed_no_open_item").is_none());
+    // A name that is closed already closes nothing either; a long one is cut.
+    let long = "Tag it ".repeat(200);
+    f.write(json!({"list":"release","fields":{"task":"Sign it","status":"todo"}}))
+        .unwrap();
+    for name in ["Tag it", long.as_str()] {
+        let again = f
+            .write(json!({"list":"release","fields":{"task":name,"status":"done"}}))
+            .unwrap();
+        assert_eq!(again["closed_no_open_item"], true, "{again}");
+        assert!(s(&again, "text").contains("Sign it"), "{again}");
+        assert!(s(&again, "text").chars().count() < 500, "{again}");
+    }
+}
