@@ -953,6 +953,21 @@ pub fn resolve(
             let Some(site) = sites.get_mut(&(line, callee)).and_then(VecDeque::pop_front) else {
                 continue;
             };
+            // `this.m()` and `super.m()` the default TypeScript pass bound
+            // through the class and its bases (Graphify 0.9.132, #6055,
+            // #6056) keep that one target: it tells a static `m` from an
+            // instance one, which this pass does not.
+            if (rc["_ts_this"] == true || rc["_ts_super"] == true)
+                && idx
+                    .calls_at
+                    .get(&(caller.to_string(), loc.to_string()))
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|target| idx.label.get(target))
+                    .any(|l| l.trim_start_matches('.').trim_end_matches("()") == callee)
+            {
+                continue;
+            }
             match resolve_one(&idx, lang, facts, site, caller, sf) {
                 Outcome::Edge {
                     target,
@@ -1257,6 +1272,39 @@ def duck(x):
             u.iter().all(|u| u["callee"] != "paint"),
             "external types are skipped silently"
         );
+    }
+
+    /// One call site, one target: the default pass matches a static `m` to a
+    /// static caller through the base chain; the opt-in pass must not add
+    /// the nearer `m` of the other kind.
+    #[test]
+    fn typescript_self_call_keeps_the_default_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let a = write(
+            root,
+            "app.ts",
+            r#"import { Mid } from './mid';
+class Child extends Mid {
+  static run() { return this.ping(); }
+  go() { return this.ping(); }
+}
+"#,
+        );
+        let m = write(
+            root,
+            "mid.ts",
+            "import { Base } from './base';\nexport class Mid extends Base { ping() { return 2; } }\n",
+        );
+        let b = write(
+            root,
+            "base.ts",
+            "export class Base { static ping() { return 1; } }\n",
+        );
+        let on = run(root, &[a, m, b], true);
+        assert_eq!(count_calls(&on, "app_child_run", "base_base_ping"), 1);
+        assert_eq!(count_calls(&on, "app_child_run", "mid_mid_ping"), 0);
+        assert_eq!(count_calls(&on, "app_child_go", "mid_mid_ping"), 1);
     }
 
     #[test]
