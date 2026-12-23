@@ -288,6 +288,14 @@
         "properties": {
           "memory_id": {
             "type": "string"
+          },
+          "sources": {
+            "type": "array",
+            "maxItems": 12,
+            "items": {
+              "type": "string"
+            },
+            "description": "current source ids to read beside those the memory cites, such as the file a deleted one's text moved to; both calls need the same list"
           }
         },
         "required": [
@@ -444,6 +452,12 @@
           },
           "limit": {
             "type": "integer"
+          },
+          "prompt_rules": {
+            "type": "string",
+            "enum": [
+              "v2"
+            ]
           }
         },
         "required": [],
@@ -883,6 +897,14 @@
                 }
               }
             }
+          },
+          "sources": {
+            "type": "array",
+            "maxItems": 12,
+            "items": {
+              "type": "string"
+            },
+            "description": "current source ids to read beside those the memory cites, such as the file a deleted one's text moved to; both calls need the same list"
           }
         },
         "required": [

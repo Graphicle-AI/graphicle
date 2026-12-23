@@ -1752,7 +1752,8 @@ pub fn core_mcp_tools(learning: bool, work_state: bool) -> Vec<McpTool> {
             tool(
                 "prepare_memory_refresh",
                 "Prepare exact current evidence and a stable document delta contract. No model call or memory write.",
-                json!({"memory_id":{"type":"string"}}),
+                json!({"memory_id":{"type":"string"},
+                    "sources":{"type":"array","maxItems":12,"items":{"type":"string"},"description":"current source ids to read beside those the memory cites, such as the file a deleted one's text moved to; both calls need the same list"}}),
                 &["memory_id"],
                 false,
             ),
@@ -1829,7 +1830,7 @@ pub fn core_mcp_tools(learning: bool, work_state: bool) -> Vec<McpTool> {
         &[],
         false,
     ), "graph.stats", true));
-    tools.push(McpTool::new(tool("prepare_observations","Prepare current source excerpts, existing claim targets and the interpretation contract. Use your own model; no provider call.",json!({"source_id":{"type":"string"},"start_byte":{"type":"integer"},"limit":{"type":"integer"}}),&[],false), "interpretation.prepare", false));
+    tools.push(McpTool::new(tool("prepare_observations","Prepare current source excerpts, existing claim targets and the interpretation contract. Use your own model; no provider call.",json!({"source_id":{"type":"string"},"start_byte":{"type":"integer"},"limit":{"type":"integer"},"prompt_rules":{"type":"string","enum":["v2"]}}),&[],false), "interpretation.prepare", false));
     tools.push(McpTool::new(tool(
         "session_timeline",
         "Browse captured coding-agent turns (Claude Code, Codex) of this project: the latest session by default, or the session of an anchor turn, with turns before and after it and the recent sessions. Returns titles, times and source ids; read_project_source returns a whole turn.",
@@ -1839,7 +1840,7 @@ pub fn core_mcp_tools(learning: bool, work_state: bool) -> Vec<McpTool> {
     ), "session.timeline", false));
     if learning {
         tools.push(McpTool::new(tool("propose_observations","Validate source citations and save proposed facts, corrections or retractions as drafts. Separate review is required.",json!({"source_id":{"type":"string"},"start_byte":{"type":"integer"},"limit":{"type":"integer"},"context_sha256":{"type":"string"},"claims":graphicle_memory::semantic::schema()}),&["context_sha256","claims"],true), "interpretation.propose", false));
-        tools.push(McpTool::new(tool("propose_memory_refresh","Save a source-checked draft. A separate maintainer reviews it. Cannot approve or execute.",json!({"memory_id":{"type":"string"},"context_sha256":{"type":"string"},"operations":crate::native("document.contract",json!({})).unwrap_or(json!({})),"evidence":crate::workflows::evidence_schema()}),&["memory_id","context_sha256","operations","evidence"],true), "learning.refresh.propose", false));
+        tools.push(McpTool::new(tool("propose_memory_refresh","Save a source-checked draft. A separate maintainer reviews it. Cannot approve or execute.",json!({"memory_id":{"type":"string"},"context_sha256":{"type":"string"},"operations":crate::native("document.contract",json!({})).unwrap_or(json!({})),"evidence":crate::workflows::evidence_schema(),"sources":{"type":"array","maxItems":12,"items":{"type":"string"},"description":"current source ids to read beside those the memory cites, such as the file a deleted one's text moved to; both calls need the same list"}}),&["memory_id","context_sha256","operations","evidence"],true), "learning.refresh.propose", false));
         tools.push(McpTool::new(tool(
             "propose_memory",
             "Propose a decision, preference, procedure, task state or note as a draft memory. Every evidence quote must appear verbatim in a current source (for example a captured turn or a file). A quote that lies inside one code symbol anchors the memory to that symbol: an edit elsewhere in the file leaves the memory current, an edit inside the symbol withholds it. symbols names code symbols the memory is about; files are whole-file dependencies (any change to them withholds the memory). A member reviews the draft; it is never served as reviewed memory before that. Reusing the idempotency key with the same proposal replays it.",
