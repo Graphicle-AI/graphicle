@@ -11,7 +11,10 @@ use super::{
     resolution_js as js,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    rc::Rc,
+};
 use tree_sitter::Node;
 
 // PHP language constructs written like functions. `empty($x)`, `isset($a)`,
@@ -1542,7 +1545,7 @@ impl<'a, 't> Engine<'a, 't> {
             let local_import = self.is("python")
                 && !lambda_param
                 && self.labels.contains_key(&name)
-                && python_call_shadowed_by_local_import(n, &name, self.source);
+                && self.python_call_shadowed_by_local_import(n, &name);
             if !locals.contains(&name)
                 && !["self", "cls"].contains(&name.as_str())
                 && !self.external.contains(&name)
@@ -1983,7 +1986,7 @@ impl<'a, 't> Engine<'a, 't> {
                     // 0.9.120, #5421).
                     let local_import_shadow = self.is("python")
                         && !call.member
-                        && python_call_shadowed_by_local_import(n, name, self.source);
+                        && self.python_call_shadowed_by_local_import(n, name);
                     // TypeScript (Graphify 0.9.123, #5593): a bare call
                     // inside an owned callable, or naming a local callable,
                     // binds the lexical binding when a non-module scope
@@ -2814,7 +2817,7 @@ impl<'a, 't> Engine<'a, 't> {
         }
         let mut local_module = Some(String::new());
         if let Some(name) = &root_name {
-            local_module = python_ctor_local_import(n, name, self.source);
+            local_module = self.python_ctor_local_import(n, name);
             if local_module.as_deref().is_some_and(|m| !m.is_empty())
                 && ctor_root != Some(receiver_func)
             {
@@ -3119,7 +3122,7 @@ impl<'a, 't> Engine<'a, 't> {
                         .map(|m| m.keys().cloned().collect::<BTreeSet<_>>())
                         .unwrap_or_default();
                     if let Some(func) = funcs.get(scope) {
-                        out.extend(python_local_import_names(*func, self.source));
+                        out.extend(self.python_local_imports(*func).iter().cloned());
                         out.extend(python_global_names(*func, self.source));
                     }
                     out
@@ -4418,93 +4421,108 @@ fn python_import_bound_names(node: Node<'_>, source: &[u8]) -> Vec<String> {
     }
     names
 }
-/// `_python_call_shadowed_by_local_import` (Graphify 0.9.120, #5421;
-/// 0.9.121): whether an enclosing function body, or a directly enclosing
-/// class body, imports `name` itself (not in a nested def, class or
-/// lambda). Reached through anything but a function's body (a default, a
-/// decorator), the call is left unshadowed and the climb stops.
-fn python_call_shadowed_by_local_import(node: Node<'_>, name: &str, source: &[u8]) -> bool {
-    let mut n = node;
-    // A closure keeps an outer function's own import visible to a nested
-    // `def`, so a miss climbs to the next enclosing function; a class body's
-    // own bindings reach only code directly in it (Graphify 0.9.121,
-    // 6383d5bd).
-    let mut own_scope = true;
-    while let Some(parent) = n.parent() {
-        if parent.kind_name() == "class_definition" && !own_scope {
-            n = parent;
-            continue;
+impl<'a, 't> Engine<'a, 't> {
+    /// [`python_local_import_names`] of a function or class, scanned once per
+    /// file: every bare call in the body asks (upstream memoises it too,
+    /// `_PYTHON_LOCAL_IMPORT_CACHE`).
+    fn python_local_imports(&self, scope: Node<'_>) -> Rc<BTreeSet<String>> {
+        if let Some(names) = self.python_local_import_memo.borrow().get(&scope.id()) {
+            return names.clone();
         }
-        if matches!(
-            parent.kind_name(),
-            "function_definition" | "class_definition"
-        ) {
-            let Some(body) = parent.child_by_field_name("body").filter(|b| *b == n) else {
-                return false;
-            };
-            if python_local_imports_bind(body, name, source) {
-                return true;
+        let names = Rc::new(python_local_import_names(scope, self.source));
+        self.python_local_import_memo
+            .borrow_mut()
+            .insert(scope.id(), names.clone());
+        names
+    }
+    /// `_python_call_shadowed_by_local_import` (Graphify 0.9.120, #5421;
+    /// 0.9.121): whether an enclosing function body, or a directly enclosing
+    /// class body, imports `name` itself (not in a nested def, class or
+    /// lambda). Reached through anything but a function's body (a default, a
+    /// decorator), the call is left unshadowed and the climb stops.
+    fn python_call_shadowed_by_local_import(&self, node: Node<'_>, name: &str) -> bool {
+        let mut n = node;
+        // A closure keeps an outer function's own import visible to a nested
+        // `def`, so a miss climbs to the next enclosing function; a class body's
+        // own bindings reach only code directly in it (Graphify 0.9.121,
+        // 6383d5bd).
+        let mut own_scope = true;
+        while let Some(parent) = n.parent() {
+            if parent.kind_name() == "class_definition" && !own_scope {
+                n = parent;
+                continue;
             }
-            own_scope = false;
+            if matches!(
+                parent.kind_name(),
+                "function_definition" | "class_definition"
+            ) {
+                if parent.child_by_field_name("body") != Some(n) {
+                    return false;
+                }
+                if self.python_local_imports(parent).contains(name) {
+                    return true;
+                }
+                own_scope = false;
+                n = parent;
+                continue;
+            }
             n = parent;
-            continue;
         }
-        n = parent;
+        false
     }
-    false
-}
-/// `_python_ctor_local_import` (Graphify 0.9.129, #5927): the module an
-/// import in a function around `node` takes class `name` from: `Some("")`
-/// when no function imports `name`; `None` when the import binds something
-/// else to it (an alias, a module) or several imports disagree.
-fn python_ctor_local_import(node: Node<'_>, name: &str, source: &[u8]) -> Option<String> {
-    let mut func = node.parent();
-    while let Some(f) = func {
-        if f.kind_name() == "function_definition"
-            && python_local_import_names(f, source).contains(name)
-        {
-            break;
-        }
-        func = f.parent();
-    }
-    let Some(func) = func else {
-        return Some(String::new());
-    };
-    let mut origins: BTreeSet<Option<String>> = BTreeSet::new();
-    let mut pending: Vec<Node<'_>> = func.child_by_field_name("body").into_iter().collect();
-    while let Some(current) = pending.pop() {
-        if matches!(
-            current.kind_name(),
-            "function_definition" | "class_definition" | "lambda"
-        ) {
-            continue;
-        }
-        if matches!(
-            current.kind_name(),
-            "import_statement" | "import_from_statement"
-        ) {
-            if python_import_bound_names(current, source)
-                .iter()
-                .any(|b| b == name)
+    /// `_python_ctor_local_import` (Graphify 0.9.129, #5927): the module an
+    /// import in a function around `node` takes class `name` from: `Some("")`
+    /// when no function imports `name`; `None` when the import binds something
+    /// else to it (an alias, a module) or several imports disagree.
+    fn python_ctor_local_import(&self, node: Node<'_>, name: &str) -> Option<String> {
+        let source = self.source;
+        let mut func = node.parent();
+        while let Some(f) = func {
+            if f.kind_name() == "function_definition" && self.python_local_imports(f).contains(name)
             {
-                let module = current.child_by_field_name("module_name");
-                let aliased = format!("{name} as {name}");
-                let plain = current
-                    .children_by_field_name("name", &mut current.walk())
-                    .any(|item| {
-                        let text = read_text(item, source);
-                        text == name || text == aliased
-                    });
-                origins.insert(module.filter(|_| plain).map(|m| read_text(m, source)));
+                break;
             }
-            continue;
+            func = f.parent();
         }
-        pending.extend(named(current));
-    }
-    if origins.len() == 1 {
-        origins.into_iter().next().flatten()
-    } else {
-        None
+        let Some(func) = func else {
+            return Some(String::new());
+        };
+        let mut origins: BTreeSet<Option<String>> = BTreeSet::new();
+        let mut pending: Vec<Node<'_>> = func.child_by_field_name("body").into_iter().collect();
+        while let Some(current) = pending.pop() {
+            if matches!(
+                current.kind_name(),
+                "function_definition" | "class_definition" | "lambda"
+            ) {
+                continue;
+            }
+            if matches!(
+                current.kind_name(),
+                "import_statement" | "import_from_statement"
+            ) {
+                if python_import_bound_names(current, source)
+                    .iter()
+                    .any(|b| b == name)
+                {
+                    let module = current.child_by_field_name("module_name");
+                    let aliased = format!("{name} as {name}");
+                    let plain = current
+                        .children_by_field_name("name", &mut current.walk())
+                        .any(|item| {
+                            let text = read_text(item, source);
+                            text == name || text == aliased
+                        });
+                    origins.insert(module.filter(|_| plain).map(|m| read_text(m, source)));
+                }
+                continue;
+            }
+            pending.extend(named(current));
+        }
+        if origins.len() == 1 {
+            origins.into_iter().next().flatten()
+        } else {
+            None
+        }
     }
 }
 /// `_python_local_import_names`: the names a Python function body's own
@@ -4526,27 +4544,6 @@ fn python_local_import_names(func: Node<'_>, source: &[u8]) -> BTreeSet<String> 
         }
     }
     out
-}
-/// `name in _python_local_import_names(parent)`: the body's own import
-/// statements (nested scopes excluded) bind `name`.
-fn python_local_imports_bind(body: Node<'_>, name: &str, source: &[u8]) -> bool {
-    let mut stack = children(body);
-    while let Some(child) = stack.pop() {
-        match child.kind_name() {
-            "function_definition" | "class_definition" | "lambda" => {}
-            "import_statement" | "import_from_statement" => {
-                if python_import_bound_names(child, source)
-                    .iter()
-                    .any(|b| b == name)
-                {
-                    return true;
-                }
-                stack.extend(children(child));
-            }
-            _ => stack.extend(children(child)),
-        }
-    }
-    false
 }
 /// `_swift_operand_tail` (Graphify 0.9.113): the operand a misplaced Swift
 /// call suffix applies to, through additive and multiplicative right-hand

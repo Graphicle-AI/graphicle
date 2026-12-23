@@ -13,6 +13,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    rc::Rc,
 };
 use tree_sitter::Node;
 pub type Table = BTreeMap<String, String>;
@@ -352,6 +353,9 @@ pub(crate) struct Engine<'a, 't> {
     /// JS/TS: names an import binds to a module outside the corpus
     /// (`_js_external_import_names`), computed on first use.
     pub js_external_imports: Option<BTreeSet<String>>,
+    /// Python: the names each function's or class's own import statements
+    /// bind, by its node id (`_PYTHON_LOCAL_IMPORT_CACHE`).
+    pub python_local_import_memo: RefCell<BTreeMap<usize, Rc<BTreeSet<String>>>>,
     /// Classes in the order their member field table was first opened, the
     /// order `member_field_tables` lists them (upstream dict order).
     pub field_order: Vec<String>,
@@ -2871,6 +2875,7 @@ pub fn extract_generic_with(
         ts_destructured_methods: BTreeMap::new(),
         ts_merged_methods: BTreeMap::new(),
         js_external_imports: None,
+        python_local_import_memo: RefCell::default(),
         field_order: vec![],
         java_static_fields: vec![],
         kotlin_tables: None,
