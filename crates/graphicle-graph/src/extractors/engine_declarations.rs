@@ -1589,7 +1589,8 @@ impl<'a, 't> Engine<'a, 't> {
                 .or_default()
                 .extend(java_declarator_names(n, self.source));
             let ty = n.child_by_field_name("type");
-            if let Some(recv) = java_receiver_type_name(ty, self.source) {
+            let recv = java_receiver_type_name(ty, self.source);
+            if let Some(recv) = &recv {
                 let names = java_declarator_names(n, self.source);
                 let table = self.field_table(parent);
                 for name in &names {
@@ -1618,9 +1619,12 @@ impl<'a, 't> Engine<'a, 't> {
                         self.java_static_fields[index].1.insert(name, recv.clone());
                     }
                 }
-                // Lombok `@Getter` (Graphify 0.9.114, #5148): the getter is
-                // real at compile time, so it gets the node a hand-written one
-                // would, and its return type types a chain.
+            }
+            // Lombok `@Getter` (Graphify 0.9.114, #5148): the getter is real at
+            // compile time, so it gets the node a hand-written one would, and
+            // its return type types a chain. A primitive or library type
+            // (`boolean active`) types nothing but has its getter too.
+            if ty.is_some() {
                 for getter in java_lombok_getters(n, self.source) {
                     let id = make_id([parent, getter.as_str()]);
                     if self.nodes.iter().any(|x| x["id"] == id.as_str()) {
@@ -1634,7 +1638,9 @@ impl<'a, 't> Engine<'a, 't> {
                         json!({"arity": 0, "signature": "", "lombok": "Getter"}),
                     );
                     self.edge(parent, &id, "method", line, None, Value::Null);
-                    self.java_returns.insert(id, recv.clone());
+                    if let Some(recv) = &recv {
+                        self.java_returns.insert(id, recv.clone());
+                    }
                 }
             }
             self.refs(parent, ty, line, "field", false);
