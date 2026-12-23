@@ -3244,6 +3244,10 @@ impl PythonReceiverShadow {
                 if facts.3.contains(receiver) {
                     return true;
                 }
+                // Its own import of the name hides an outer function's.
+                if facts.0.contains(receiver) {
+                    return false;
+                }
             }
             node = current.parent();
         }

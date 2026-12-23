@@ -74,6 +74,31 @@ fn an_unprovable_binding_elsewhere_keeps_the_reexport_call() {
     }
 }
 
+/// An inner function's own `import pkg` is the package, whatever the outer
+/// function calls `pkg`; without that import the outer parameter counts.
+#[test]
+fn an_inner_functions_import_hides_an_outer_parameter() {
+    let reached = |inner: &str| {
+        let c = Corpus::new();
+        let mut paths = c.write_all(&[
+            ("pkg/__init__.py", "from .core import helper\n"),
+            ("pkg/core.py", "def helper():\n    return 1\n"),
+            (
+                "main.py",
+                &format!(
+                    "import pkg\n\ndef outer(pkg):\n    def go():\n{inner}        return pkg.helper()\n    return go()\n"
+                ),
+            ),
+        ]);
+        paths.sort();
+        id_pairs(&c.extract(&paths), "calls")
+            .iter()
+            .any(|(_, target)| target == "pkg_core_helper")
+    };
+    assert!(reached("        import pkg\n"));
+    assert!(!reached(""));
+}
+
 #[test]
 fn a_receiver_the_function_binds_is_not_the_package() {
     for (case, main) in [
