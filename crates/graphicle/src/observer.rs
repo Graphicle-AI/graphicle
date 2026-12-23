@@ -652,6 +652,14 @@ pub fn context_with(
         Some(Value::Bool(true)) => out["conflicts"] = json!(conflicts(documents, question)),
         Some(_) => return Err(Error::bad("conflicts must be true or false")),
     }
+    // More ways to write the question's period: written days, weekdays,
+    // quarters, "since" and "before". Off by default, since it changes which
+    // notes come first.
+    let read_period: fn(&str, chrono::NaiveDate) -> _ = match args.get("dates") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => graphicle_memory::temporal::window,
+        Some(Value::Bool(true)) => graphicle_memory::temporal::dated_window,
+        Some(_) => return Err(Error::bad("dates must be true or false")),
+    };
     let outline_items = match args.get("outline_items") {
         None | Some(Value::Null) => 0,
         Some(_) => integer(args, "outline_items", 0, 200)?,
@@ -666,7 +674,7 @@ pub fn context_with(
             None | Some(Value::Null) => None,
             Some(_) => {
                 graphicle_memory::temporal::leading_date(string(args, "question_time", 100)?)
-                    .and_then(|asked| graphicle_memory::temporal::window(question, asked))
+                    .and_then(|asked| read_period(question, asked))
                     .map(|(start, end, _)| (start, end))
             }
         };

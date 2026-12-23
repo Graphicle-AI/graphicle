@@ -1053,3 +1053,62 @@ async fn a_session_that_leaves_no_room_to_ask_again_is_given_up() {
     assert_eq!(again["result"]["units"]["reused"], 1, "{again}");
     assert_eq!(m.asked.lock().unwrap().len(), 1);
 }
+
+/// Two sessions of different days, observed, and `observer.context` asked
+/// about them.
+async fn asked_by_date(args: Value) -> graphicle_runtime::Result<Value> {
+    let day = |date: &str, line: &str| format!("Conversation date: {date}\n\nuser: {line}\n");
+    let files = [
+        (
+            "session-a.txt",
+            day("2026-05-02", "The meeting room was cold."),
+        ),
+        (
+            "session-b.txt",
+            day("2026-05-09", "Notes on the meeting notes."),
+        ),
+    ];
+    let named: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    let f = Fixture::new(&named);
+    let line = |text: &str| json!({"notes":[{"text":text,"quotes":[text]}]});
+    let m = mock(vec![
+        line("The meeting room was cold."),
+        line("Notes on the meeting notes."),
+    ])
+    .await;
+    f.run(
+        &m,
+        json!({"kind":"observer_notes","include":["file:session-"]}),
+    )
+    .await;
+    let app = App::new(f.store.clone(), m.config.clone(), vec!["localhost".into()]).unwrap();
+    let mut asked = f.args(
+        json!({"question":"Which meeting notes did I write on 2 May?",
+        "question_time":"2026-05-20","ranked_tokens":500}),
+    );
+    for (key, value) in args.as_object().unwrap() {
+        asked[key] = value.clone();
+    }
+    api::command(&app, &f.workspace, &f.key, "observer.context", &asked)
+}
+
+#[tokio::test]
+async fn observer_context_reads_written_dates_only_when_asked_to() {
+    for off in [json!({}), json!({"dates":false}), json!({"dates":null})] {
+        let context = asked_by_date(off).await.unwrap();
+        assert!(context.get("ranked_period").is_none(), "{context}");
+        assert_eq!(context["ranked"][0]["source_id"], "file:session-b.txt");
+    }
+    let context = asked_by_date(json!({"dates":true})).await.unwrap();
+    assert_eq!(
+        context["ranked_period"],
+        json!({"start":"2026-05-02","end":"2026-05-02"}),
+        "{context}"
+    );
+    assert_eq!(
+        context["ranked"][0]["source_id"], "file:session-a.txt",
+        "{context}"
+    );
+    let error = asked_by_date(json!({"dates":"yes"})).await.unwrap_err();
+    assert_eq!(error.message, "dates must be true or false");
+}

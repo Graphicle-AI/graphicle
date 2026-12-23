@@ -725,7 +725,9 @@ benchmark's, the notes in rank order and the original words behind them. All
 of its options are off by default: `ranked_tokens` (the notes most relevant to
 the question, best first, with their verbatim quotes), `local_embedding_profile`
 (dense note ranking), `question_time` (notes from the period the question names
-first, with resolved event dates), `standing: true` (the user's standing
+first, with resolved event dates), `dates: true` (with it, more ways to name a
+period: written days, weekdays, quarters, `since` and `before`; English
+only), `standing: true` (the user's standing
 instructions and preferences), `outline_items` (opening sentences of related
 user turns) and `conflicts: true` (the user's "I've never …" sentence beside
 their other sentences on the subject, for a yes/no question about their own
