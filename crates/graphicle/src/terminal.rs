@@ -2043,7 +2043,7 @@ pub fn repair_entry(store: &Store, check: &EntryCheck) -> Result<Value> {
 /// (`connect --hooks`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureHook {
-    /// `claude-code` or `codex`.
+    /// `claude-code`, `codex` or `cursor`.
     pub client: &'static str,
     pub file: PathBuf,
     /// Whether every program they run exists.
@@ -2056,7 +2056,7 @@ pub struct CaptureHook {
 
 impl CaptureHook {
     /// The project folder whose file holds these hooks (Claude Code's);
-    /// `None` for Codex's, under the home.
+    /// `None` for Codex's and Cursor's, under the home.
     fn project_folder(&self) -> Option<&Path> {
         if self.client == "claude-code" {
             self.file.parent().and_then(Path::parent)
@@ -2089,6 +2089,7 @@ pub fn capture_events(client: &str) -> &'static [&'static str] {
     match client {
         "claude-code" => &["SessionStart", "Stop", "PreCompact", "SessionEnd"],
         "codex" => &["SessionStart", "Stop", "SessionEnd"],
+        "cursor" => &["stop"],
         _ => &[],
     }
 }
@@ -2155,8 +2156,9 @@ fn first_word(command: &str) -> String {
 }
 
 /// The capture hooks of Claude Code (`.claude/settings.local.json` in
-/// `folder`) and Codex (`hooks.json` in its home). Claude Code's guard hooks
-/// are not among them ([`guard_hooks`]).
+/// `folder`), Codex (`hooks.json` in its home) and Cursor
+/// (`~/.cursor/hooks.json`). Claude Code's guard hooks are not among them
+/// ([`guard_hooks`]).
 pub fn capture_hooks(folder: Option<&Path>, home: &Path) -> Vec<CaptureHook> {
     graphicle_hooks(folder, Some(home), false)
 }
@@ -2169,8 +2171,8 @@ pub fn guard_hooks(folder: Option<&Path>) -> Vec<CaptureHook> {
 }
 
 /// The capture hooks (`guard` false) or the guard hooks (`guard` true) of
-/// the clients' hooks files: Claude Code's in `folder`, and Codex's in
-/// `home` for capture hooks.
+/// the clients' hooks files: Claude Code's in `folder`, and Codex's and
+/// Cursor's in `home` for capture hooks.
 fn graphicle_hooks(folder: Option<&Path>, home: Option<&Path>, guard: bool) -> Vec<CaptureHook> {
     let mut files: Vec<(&'static str, PathBuf)> = Vec::new();
     if let Some(folder) = folder {
@@ -2178,6 +2180,7 @@ fn graphicle_hooks(folder: Option<&Path>, home: Option<&Path>, guard: bool) -> V
     }
     if let Some(home) = home.filter(|_| !guard) {
         files.push(("codex", codex_home(home).join("hooks.json")));
+        files.push(("cursor", home.join(".cursor/hooks.json")));
     }
     let mut found: Vec<CaptureHook> = Vec::new();
     for (client, file) in files {
@@ -2197,8 +2200,7 @@ fn graphicle_hooks(folder: Option<&Path>, home: Option<&Path>, guard: bool) -> V
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|group| group["hooks"].as_array())
-                .flatten()
+                .flat_map(crate::agent_setup::handlers)
                 .filter_map(|hook| hook["command"].as_str())
                 .filter(|command| command.contains(&ours) && is_guard(command) == guard)
             {

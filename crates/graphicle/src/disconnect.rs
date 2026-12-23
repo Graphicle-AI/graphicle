@@ -101,16 +101,22 @@ pub fn disconnect_report(
             recorded: true,
         })
         .collect();
-    // Codex's capture hooks serve every project: they go with the last
-    // Codex connection.
-    if !options.all && client.is_none_or(|client| client == "codex") {
+    // Codex's and Cursor's capture hooks serve every project: they go with
+    // the client's last connection.
+    for (name, kind) in [("codex", "codex"), ("cursor", "mcp")] {
+        if options.all || client.is_some_and(|client| client != name) {
+            continue;
+        }
+        let of = |change: &Change| change.client.as_deref() == Some(name);
         let remaining = recorded.iter().any(|change| {
-            change.kind == "codex" && !targets.iter().any(|target| target.change == *change)
+            change.kind == kind
+                && (kind == "codex" || of(change))
+                && !targets.iter().any(|target| target.change == *change)
         });
         if !remaining {
             for change in recorded
                 .iter()
-                .filter(|change| change.kind == "hooks" && change.folder.is_none())
+                .filter(|change| change.kind == "hooks" && change.folder.is_none() && of(change))
             {
                 targets.push(Target {
                     change: change.clone(),
@@ -290,8 +296,8 @@ fn scan_folder(folder: &Path, client: Option<&str>) -> Vec<Change> {
 }
 
 /// Graphicle's changes in the user's client files: this data folder's
-/// entries (naming `project`, or every one), and Codex's capture hooks
-/// when every entry goes.
+/// entries (naming `project`, or every one), and Codex's and Cursor's
+/// capture hooks when every entry goes.
 fn scan_user(
     env: &Environment,
     client: Option<&str>,
@@ -332,6 +338,20 @@ fn scan_user(
                 ..Change::default()
             });
         }
+    }
+    if wanted("cursor")
+        && project.is_none()
+        && let Some(hooks) = env
+            .cursor_config()
+            .map(|file| file.with_file_name("hooks.json"))
+        && hooks.is_file()
+    {
+        found.push(Change {
+            path: hooks,
+            kind: "hooks".into(),
+            client: Some("cursor".into()),
+            ..Change::default()
+        });
     }
     if wanted("codex") {
         if let Some(file) = env.codex_config()
@@ -488,6 +508,23 @@ fn undo_file(path: &Path, targets: &[Target], all: bool, data: &Path) -> Result<
                         let gone = agent_setup::remove_hooks(&mut document, client, data);
                         if gone {
                             text = None;
+                            // The `version` that `connect` gave Cursor's
+                            // file: when the file did not state one before,
+                            // or when nothing else is left of a file that
+                            // `connect` made or that has no backup.
+                            let backup = agent_files::backup_path(path);
+                            let backed_up = backup.is_file();
+                            let alone = document == json!({"version":1});
+                            let ours = (alone && (created || !backed_up))
+                                || agent_detect::json_file(&backup)
+                                    .is_some_and(|saved| saved.get("version").is_none());
+                            if client == "cursor"
+                                && ours
+                                && document["version"] == 1
+                                && let Some(object) = document.as_object_mut()
+                            {
+                                object.shift_remove("version");
+                            }
                         }
                         gone.then(|| {
                             let mut kinds = Vec::new();

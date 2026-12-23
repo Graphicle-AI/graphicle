@@ -156,12 +156,19 @@ fn entry_tools(entry: &Value) -> ToolSet {
 /// Whether `client` takes session-capture hooks: Muse Code's come in
 /// Graphicle's plugin ([`crate::muse_code`]).
 pub fn has_hooks(client: &str) -> bool {
-    matches!(client, "claude-code" | "codex" | "muse")
+    matches!(client, "claude-code" | "codex" | "cursor" | "muse")
+}
+
+/// Whether `client` reads its hooks from one file of the user's, for every
+/// project, rather than from the project's folder.
+pub(crate) fn user_hooks(client: &str) -> bool {
+    matches!(client, "codex" | "cursor")
 }
 
 /// Whether setup gives `client` its capture hooks. Muse Code's plugin is
 /// opt-in (`connect muse --hooks`) until it has passed a live check with
-/// Muse Code: setup keeps Muse Code's settings entry as before.
+/// Muse Code: setup keeps Muse Code's settings entry as before. So is
+/// Cursor's hook (`connect cursor --hooks`).
 pub fn setup_hooks(client: &str) -> bool {
     matches!(client, "claude-code" | "codex")
 }
@@ -423,7 +430,7 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
     }
     if options.hooks && !has_hooks(client) {
         return Err(Error::bad(
-            "Session-capture hooks are available for claude-code, codex and muse",
+            "Session-capture hooks are available for claude-code, codex, cursor and muse",
         ));
     }
     let session = local::session(store, false)?;
@@ -1293,13 +1300,13 @@ fn hook_prefix(client: &str, program: &Path, directory: &Path) -> String {
 
 /// Windows: Claude Code runs a hook command through Git Bash when Git for
 /// Windows is installed and through PowerShell otherwise (its hooks
-/// reference, "shell form"). The program is written as [`claude_program`]
+/// reference, "shell form"), and Cursor's desktop app through PowerShell. The program is written as [`claude_program`]
 /// spells it and the data folder single-quoted, which both shells take
 /// literally. Codex's hooks keep [`quote`]'s form.
 #[cfg(windows)]
 fn hook_prefix(client: &str, program: &Path, directory: &Path) -> String {
     let (spelled, directory) = (program.to_string_lossy(), directory.to_string_lossy());
-    if client == "claude-code" {
+    if matches!(client, "claude-code" | "cursor") {
         let on_path = || {
             std::env::current_exe()
                 .ok()
@@ -1430,6 +1437,16 @@ const CODEX_CAPTURE: [HookSpec; 3] = [
     capture("SessionEnd", "session-end", 3),
 ];
 
+/// Cursor's capture hook, in the user's `~/.cursor/hooks.json`: after each
+/// answer, `graphicle hook cursor stop` finds the conversation's transcript
+/// and imports it in a process of its own. The file's shape is that of
+/// Cursor's hooks reference (<https://cursor.com/docs/hooks>, which leads to
+/// <https://docs.grok.com/build/agents-window/hooks>, read 23 December 2026):
+/// `version` 1, and under each event in `hooks` the entries themselves,
+/// without Claude Code's groups; `type` is left at its default, `command`,
+/// and `timeout` at the client's own.
+const CURSOR_CAPTURE: [HookSpec; 1] = [capture("stop", "stop", 0)];
+
 /// Claude Code's guard hooks of `setup --guards` and `connect --guards`: before
 /// a search (Bash, Grep) or a source read (Read, Glob), `graphicle hook
 /// claude-code guard-search|guard-read` points the agent to the server's
@@ -1479,6 +1496,7 @@ fn hook_specs(client: &str, capture: bool, guards: bool, directory: &Path) -> Ve
         specs.extend(match client {
             "claude-code" => CLAUDE_CODE_CAPTURE.to_vec(),
             "codex" => CODEX_CAPTURE.to_vec(),
+            "cursor" => CURSOR_CAPTURE.to_vec(),
             _ => Vec::new(),
         });
     }
@@ -1507,6 +1525,9 @@ fn hook_file(client: &str, cwd: &Path) -> Result<PathBuf> {
                 .ok_or_else(|| Error::bad("Home directory unavailable"))?;
             Ok(home.join("hooks.json"))
         }
+        "cursor" => crate::platform::home_dir()
+            .map(|home| home.join(".cursor/hooks.json"))
+            .ok_or_else(|| Error::bad("Home directory unavailable")),
         _ => Err(Error::bad(
             "Session-capture hooks are available for claude-code and codex",
         )),
@@ -1554,6 +1575,11 @@ fn plan_hooks(
 ) -> Result<HookPlan> {
     let destination = hook_file(client, cwd)?;
     let (mut document, original) = read_config(&destination, "hook")?;
+    let flat = client == "cursor";
+    // One that is there keeps the version it states.
+    if flat && document.get("version").is_none() {
+        document["version"] = json!(1);
+    }
     if document.get("hooks").is_none() {
         document["hooks"] = json!({});
     }
@@ -1564,6 +1590,9 @@ fn plan_hooks(
     let mut outcomes = Vec::new();
     for spec in specs {
         let mut handler = json!({"type":"command","command":format!("{prefix}{}", spec.argument),"timeout":spec.timeout});
+        if flat {
+            handler = json!({"command":handler["command"]});
+        }
         if client == "codex" && spec.event == "SessionStart" {
             handler["statusMessage"] = json!("Loading Graphicle memory");
         }
@@ -1579,7 +1608,15 @@ fn plan_hooks(
         let ours = format!(" hook {client} {}", spec.argument);
         let mut found = false;
         for group in groups.iter_mut() {
-            for existing in group["hooks"].as_array_mut().into_iter().flatten() {
+            let handlers = if flat {
+                std::slice::from_mut(group)
+            } else {
+                group["hooks"]
+                    .as_array_mut()
+                    .map(Vec::as_mut_slice)
+                    .unwrap_or_default()
+            };
+            for existing in handlers {
                 // This store's hook for the event; another data folder's
                 // hooks stay as they are.
                 if !existing["command"]
@@ -1604,7 +1641,11 @@ fn plan_hooks(
             }
         }
         if !found {
-            let mut group = json!({"hooks":[handler]});
+            let mut group = if flat {
+                handler
+            } else {
+                json!({"hooks":[handler]})
+            };
             if let Some(matcher) = spec.matcher {
                 group["matcher"] = json!(matcher);
             }
@@ -1771,9 +1812,9 @@ fn write_hooks(
             path: std::path::absolute(&plan.destination)?,
             kind: "hooks".into(),
             client: Some(plan.client.clone()),
-            // Codex's hooks are the user's, for every project.
-            folder: (plan.client != "codex").then(|| folder.to_path_buf()),
-            project: (plan.client != "codex").then(|| project.to_string()),
+            // Codex's and Cursor's hooks are the user's, for every project.
+            folder: (!user_hooks(&plan.client)).then(|| folder.to_path_buf()),
+            project: (!user_hooks(&plan.client)).then(|| project.to_string()),
             created: !existed,
             ..Default::default()
         },
@@ -1792,15 +1833,20 @@ fn write_hooks(
             .map(|(spec, _)| spec.event)
             .collect()
     };
-    let next = if plan.client == "codex" {
-        "Review and trust the new hooks in Codex before they run"
+    let next = match plan.client.as_str() {
+        "codex" => "Review and trust the new hooks in Codex before they run",
+        "cursor" => "Restart Cursor",
+        _ => "Keep .claude/settings.local.json out of version control; restart Claude Code",
+    };
+    let captured = if plan.client == "cursor" {
+        "completed turns after each answer; private spans dropped, credentials redacted"
     } else {
-        "Keep .claude/settings.local.json out of version control; restart Claude Code"
+        "completed turns after each answer; reviewed memory at session start; private spans dropped, credentials redacted"
     };
     // A capture hook is named by its event, a guard hook by its argument.
     Ok(Ok(json!({
         "capture": {"configuration":plan.destination,"installed":listed(false, true),"unchanged":listed(false, false),
-            "capture":"completed turns after each answer; reviewed memory at session start; private spans dropped, credentials redacted",
+            "capture":captured,
             "next":next},
         "guard": {"configuration":plan.destination,"installed":listed(true, true),"unchanged":listed(true, false),
             "removed":plan.removed,
@@ -1856,6 +1902,16 @@ pub fn is_prompt_hook(handler: &Value, client: &str) -> bool {
     is_hook(handler, client, &PROMPT_ARGUMENTS)
 }
 
+/// The hook handlers of one item under an event: those of a group, or, in
+/// Cursor's file, the item itself.
+pub(crate) fn handlers(item: &Value) -> impl Iterator<Item = &Value> {
+    item["hooks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(item["command"].is_string().then_some(item))
+}
+
 /// Whether a hooks document holds one of the hooks `arguments` name for
 /// `client` that opens the data folder `data`.
 fn holds_hooks(document: &Value, client: &str, data: &Path, arguments: &[&str]) -> bool {
@@ -1865,8 +1921,7 @@ fn holds_hooks(document: &Value, client: &str, data: &Path, arguments: &[&str]) 
         .flat_map(|table| table.values())
         .filter_map(Value::as_array)
         .flatten()
-        .filter_map(|group| group["hooks"].as_array())
-        .flatten()
+        .flat_map(handlers)
         .any(|handler| {
             is_hook(handler, client, arguments)
                 && handler["command"]
@@ -1919,17 +1974,23 @@ fn remove_matching(document: &mut Value, data: &Path, ours: &dyn Fn(&Value) -> b
             continue;
         };
         let mut emptied = false;
+        let named = |handler: &Value| {
+            ours(handler)
+                && handler["command"]
+                    .as_str()
+                    .is_some_and(|command| hook_uses_store(command, data))
+        };
         groups.retain_mut(|group| {
+            if named(group) {
+                removed = true;
+                emptied = true;
+                return false;
+            }
             let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
                 return true;
             };
             let before = handlers.len();
-            handlers.retain(|handler| {
-                !(ours(handler)
-                    && handler["command"]
-                        .as_str()
-                        .is_some_and(|command| hook_uses_store(command, data)))
-            });
+            handlers.retain(|handler| !named(handler));
             if handlers.len() == before {
                 return true;
             }

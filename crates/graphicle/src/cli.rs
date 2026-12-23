@@ -170,7 +170,8 @@ enum Command {
         #[arg(long)]
         replace: bool,
         /// Also install session-capture hooks (claude-code: this folder's
-        /// .claude/settings.local.json; codex: the user's hooks.json; muse:
+        /// .claude/settings.local.json; codex: the user's hooks.json;
+        /// cursor: ~/.cursor/hooks.json, for every synced project; muse:
         /// Graphicle's Muse Code plugin, a preview, with the server, a skill
         /// and the hooks, through `muse plugins install`; setup leaves it to
         /// this flag). They import completed turns after each answer and add

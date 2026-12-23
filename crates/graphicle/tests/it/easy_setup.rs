@@ -2208,3 +2208,124 @@ fn setup_reports_a_client_it_could_not_connect() {
         jsonc.replace("// the docs", "// the docs server")
     );
 }
+
+/// Cursor: `connect cursor --hooks` adds one `stop` entry to
+/// `~/.cursor/hooks.json` in Cursor's flat shape, beside the entries that
+/// are there; without `--hooks`, and from setup, no hook is written. The
+/// entry goes with Cursor's last connection, and only ours goes.
+#[test]
+fn cursor_gets_its_capture_hook_only_when_asked() {
+    let m = Machine::new();
+    let file = m.home.join(".cursor/hooks.json");
+    let theirs = "{\n  \"version\": 1,\n  \"hooks\": {\n    \"stop\": [\n      {\n        \"command\": \"./audit.sh\",\n        \"loop_limit\": 10\n      }\n    ],\n    \"afterFileEdit\": [\n      {\n        \"command\": \"./format.sh\"\n      }\n    ]\n  }\n}\n";
+    write(&file, theirs);
+    m.graphicle(&["setup", "--yes", "--clients", "cursor"]);
+    m.graphicle(&["connect", "cursor"]);
+    m.graphicle(&["connect", "--all", "--hooks"]);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        theirs,
+        "opt-in only"
+    );
+
+    let reply = m.graphicle(&["connect", "cursor", "--hooks"]);
+    assert_eq!(reply["hooks"]["installed"], json!(["stop"]), "{reply:#}");
+    let hooks = read_json(&file);
+    let stop = hooks["hooks"]["stop"].as_array().unwrap();
+    assert_eq!(stop[0], json!({"command":"./audit.sh","loop_limit":10}));
+    assert_eq!(stop.len(), 2, "{hooks:#}");
+    let command = stop[1]["command"].as_str().unwrap();
+    assert!(command.ends_with(" hook cursor stop"), "{command}");
+    assert_eq!(stop[1], json!({"command":command}), "no group, no timeout");
+    assert_eq!(hooks["hooks"]["afterFileEdit"].as_array().unwrap().len(), 1);
+    let again = m.graphicle(&["connect", "cursor", "--hooks"]);
+    assert_eq!(again["hooks"]["unchanged"], json!(["stop"]), "{again:#}");
+    assert_eq!(read_json(&file), hooks);
+
+    // As a shell runs it, with an input that names no transcript: silent.
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        let mut child = Command::new("sh")
+            .args(["-c", command])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = br#"{"conversation_id":"none","workspace_roots":["/nowhere"],"status":"completed","loop_count":0}"#;
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+    }
+
+    // A second project keeps the hook until Cursor's last connection goes.
+    let other = m.root.join("work").join("other");
+    write(&other.join("README.md"), "# Other\n");
+    m.graphicle_in(&other, &["sync", "."]);
+    m.graphicle_in(&other, &["connect", "cursor"]);
+    m.graphicle(&["disconnect", "cursor"]);
+    assert_eq!(read_json(&file), hooks);
+    m.graphicle_in(&other, &["disconnect", "cursor"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+}
+
+/// A hooks file `connect cursor --hooks` made is gone after `disconnect
+/// --all`; an entry added to it meanwhile, and another data folder's hook,
+/// stay; and `doctor --fix` puts back a hook whose program moved.
+#[test]
+fn cursors_hooks_file_goes_when_only_our_hook_was_in_it() {
+    let m = Machine::new();
+    let file = m.home.join(".cursor/hooks.json");
+    m.graphicle(&["sync", "."]);
+    m.graphicle(&["connect", "cursor", "--hooks"]);
+    let made = read_json(&file);
+    assert_eq!(made["version"], 1);
+    assert_eq!(made["hooks"]["stop"].as_array().unwrap().len(), 1);
+    let command = made["hooks"]["stop"][0]["command"].as_str().unwrap();
+
+    let moved = command.replacen("graphicle", "gone-graphicle", 1);
+    write(
+        &file,
+        &json!({"version":1,"hooks":{"stop":[{"command":moved}]}}).to_string(),
+    );
+    m.run(&m.repo, &["doctor", "--fix"]);
+    assert_eq!(read_json(&file), made);
+
+    let undone = m.graphicle(&["disconnect", "--all"]);
+    assert!(!file.exists(), "{undone:#}");
+
+    m.graphicle(&["connect", "cursor", "--hooks"]);
+    let elsewhere = "graphicle --data-dir /elsewhere/data hook cursor stop";
+    let mut added = read_json(&file);
+    let stop = added["hooks"]["stop"].as_array_mut().unwrap();
+    stop.push(json!({"command":elsewhere}));
+    stop.push(json!({"command":"./mine.sh"}));
+    write(&file, &added.to_string());
+    m.graphicle(&["disconnect", "--all"]);
+    assert_eq!(
+        read_json(&file),
+        json!({"version":1,"hooks":{"stop":[{"command":elsewhere},{"command":"./mine.sh"}]}})
+    );
+}
+
+/// Cursor's hooks file without a `version` gets one while our hook is in it,
+/// and is as it was after `disconnect`.
+#[test]
+fn cursors_hooks_file_without_a_version_comes_back_as_it_was() {
+    let m = Machine::new();
+    m.graphicle(&["sync", "."]);
+    let file = m.home.join(".cursor/hooks.json");
+    for before in [
+        "{\"hooks\": {\"stop\": [{\"command\": \"./a.sh\"}]}}\n",
+        "{}\n",
+    ] {
+        write(&file, before);
+        m.graphicle(&["connect", "cursor", "--hooks"]);
+        assert_eq!(read_json(&file)["version"], 1, "{before}");
+        m.graphicle(&["disconnect", "cursor"]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    }
+}

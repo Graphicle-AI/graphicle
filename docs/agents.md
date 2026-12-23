@@ -207,8 +207,14 @@ project.
 | What | Where | Written by |
 |---|---|---|
 | MCP server `graphicle-<project>` | `~/.cursor/mcp.json` | setup, `connect cursor` |
+| Session capture hook | `~/.cursor/hooks.json` | `connect cursor --hooks` only |
 
-- Undo: `graphicle disconnect cursor`, or delete the entry by hand.
+- The capture hook is off unless you ask for it: setup and `connect --all`
+  do not add it. After each answer it stores the finished turns of
+  conversations in folders you synced. It serves every project, so it goes
+  with the last Cursor connection. Your own entries in the file stay.
+- Undo: `graphicle disconnect cursor`, or delete the entry, and the hook whose
+  command contains `hook cursor`, by hand.
 
 ## VS Code
 
@@ -422,6 +428,7 @@ connect muse --hooks` ([Muse Code](muse-code.md#session-memory)).
 - Only what a person typed starts a turn, including messages sent while the
   agent works. A forked session's copy of its parent is stored once. A prompt
   that is private in full is left out together with its answer.
+- Cursor's capture hook is opt-in: `graphicle connect cursor --hooks`.
 - `graphicle sessions import --client cursor` (or `opencode`) stores the
   sessions those agents keep on your computer, for the folders you synced. Run
   it again to add new ones.
