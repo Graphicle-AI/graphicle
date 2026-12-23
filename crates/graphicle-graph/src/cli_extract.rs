@@ -320,6 +320,8 @@ fn context(
                 "imports",
                 "imports_from",
                 "embeds",
+                // An enum member is no type and no call target.
+                "case_of",
             ]
             .contains(&e["relation"].as_str().unwrap_or("")))
             || !build::is_ast_tier(e)

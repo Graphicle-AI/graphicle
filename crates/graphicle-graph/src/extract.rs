@@ -3219,6 +3219,12 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         .iter()
         .filter(|e| matches!(rs(*e, "relation"), "case_of" | "defines"))
         .map(|e| rs(e, "target"))
+        .chain(
+            context_edges
+                .iter()
+                .filter(|e| matches!(s(e, "relation"), "case_of" | "defines"))
+                .map(|e| s(e, "target")),
+        )
         .collect();
     // Top-level Elixir module names per file, for scoping unqualified Elixir
     // calls; read from the resolution nodes so an unchanged file's modules stay

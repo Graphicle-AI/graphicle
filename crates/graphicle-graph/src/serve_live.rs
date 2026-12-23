@@ -247,6 +247,8 @@ fn context_where(g: &Graph, keep: impl Fn(&str) -> bool) -> (Vec<Value>, Vec<Val
                     "imports",
                     "imports_from",
                     "embeds",
+                    // An enum member is no type and no call target.
+                    "case_of",
                 ]
                 .contains(&r)
             }))

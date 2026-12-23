@@ -3687,6 +3687,8 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                     "imports",
                     "imports_from",
                     "embeds",
+                    // An enum member is no type and no call target.
+                    "case_of",
                 ]
                 .contains(&text(e, "relation").as_str()))
                 || !build::is_ast_tier(e)
