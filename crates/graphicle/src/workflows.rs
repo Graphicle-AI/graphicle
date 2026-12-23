@@ -1134,7 +1134,27 @@ pub async fn embed(worker: &Worker, job: &Job) -> Result<Value> {
         })
         .collect();
     let reused = candidates.len() - pending.len();
-    let passage = |row: &Value| format!("{}\n{}", s(row, "title"), s(row, "text"));
+    // What the model reads, which also names a vector in the shared cache:
+    // the passage without credentials, and without the piece of one that the
+    // passage's edge cut off.
+    let mut secrets: BTreeMap<&str, crate::outgoing::Secrets> = BTreeMap::new();
+    let origins: BTreeSet<&str> = pending.iter().map(|row| s(row, "origin")).collect();
+    for source in &snap.documents {
+        if origins.contains(s(source, "id")) {
+            secrets
+                .entry(s(source, "id"))
+                .or_default()
+                .read(s(source, "content"));
+        }
+    }
+    let passage = |row: &Value| {
+        let whole = format!("{}\n{}", s(row, "title"), s(row, "text"));
+        let whole = match secrets.get(s(row, "origin")) {
+            Some(secrets) => secrets.mask(&whole).into_owned(),
+            None => whole,
+        };
+        crate::outgoing::text(&whole).into_owned()
+    };
     // A memory passage is cached in its scope's key space, a source passage
     // in the shared one.
     let owner = |row: &Value| (row["kind"] == "memory").then_some(&scope);

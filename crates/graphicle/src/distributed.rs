@@ -117,6 +117,8 @@ pub async fn generate(
         .store
         .resolve_credential(&job.workspace, &queue.credential_ref)?;
     let mut conn = connection(&queue, &password).await?;
+    // The queue is on the way to a model: what it holds is already clean.
+    let input = &crate::outgoing::value(input);
     let identifier = id();
     let request_hash = digest(&json!([
         model::key(profile),

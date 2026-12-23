@@ -666,7 +666,11 @@ pub fn dense_scores(
     notes: &[Value],
     question: &str,
 ) -> Result<Vec<f64>> {
-    let texts: Vec<String> = notes.iter().map(keyed_text).collect();
+    // As the model reads them, so that a cached vector is named by its text.
+    let texts: Vec<String> = notes
+        .iter()
+        .map(|note| crate::outgoing::text(&keyed_text(note)).into_owned())
+        .collect();
     let cache = crate::embedding_cache::Cache::from_env(&crate::model::key(profile))?;
     let mut vectors: Vec<Option<Vec<f64>>> = Vec::with_capacity(texts.len());
     for text in &texts {

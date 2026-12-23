@@ -71,6 +71,7 @@ mod metadata_where;
 mod observer;
 mod offboard;
 mod one_server;
+mod outgoing;
 mod passage_index;
 mod pdf_unicode;
 mod permissions_refresh;

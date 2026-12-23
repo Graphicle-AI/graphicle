@@ -6,6 +6,7 @@ use crate::{
     store::{self, Principal, Store, authorize_hash, decode, one, repo, rows, s},
 };
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::{
     Arc, LazyLock,
     atomic::{AtomicBool, Ordering},
@@ -1570,6 +1571,27 @@ impl Worker {
             )
         })
     }
+    /// `input` as a model may read it: without credentials, and without the
+    /// pieces of credentials that the edges of its excerpts cut off from the
+    /// sources it names.
+    fn outgoing(&self, job: &Job, input: &Value) -> Result<Value> {
+        let mut names = BTreeSet::new();
+        source_names(input, &mut names);
+        let mut secrets = crate::outgoing::Secrets::default();
+        if !names.is_empty() {
+            guarded_read(&self.store, job, |db, p, repository| {
+                for name in &names {
+                    if let Some(source) = memory::document(db, repository, p, name)? {
+                        secrets.read(s(&source, "content"));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        let mut input = input.clone();
+        secrets.mask_value(&mut input);
+        Ok(crate::outgoing::value(&input))
+    }
     pub async fn infer(
         &self,
         job: &Job,
@@ -1596,6 +1618,10 @@ impl Worker {
         schema: &Value,
         capped: &[&str],
     ) -> Result<(Value, Value)> {
+        // Cleaned here as well as on the way out: the reply is cached under the
+        // request that is sent (one without credentials keeps its key), and
+        // only here is it known which sources the excerpts were cut from.
+        let input = &self.outgoing(job, input)?;
         let config = crate::settings::configuration(&self.store, &job.workspace, &self.config)?;
         let (_, profile) = config.profile(job.payload["model"].as_str())?;
         if s(&job.payload, "model_key") != model::key(profile) {
@@ -1854,6 +1880,27 @@ impl Worker {
         let (vectors, _, _) = result?;
         guarded_read(&self.store, job, |_, _, _| Ok(()))?;
         Ok(vectors)
+    }
+}
+/// The ids of sources that `input` names: strings that are one, a passage's
+/// (`<source>:<offset>`) without its offset.
+fn source_names(input: &Value, out: &mut BTreeSet<String>) {
+    match input {
+        Value::String(name)
+            if name.len() <= 1500
+                && (name.starts_with("file:") || name.starts_with("connector:")) =>
+        {
+            if let Some((source, offset)) = name.rsplit_once(':')
+                && !offset.is_empty()
+                && offset.bytes().all(|b| b.is_ascii_digit())
+            {
+                out.insert(source.to_string());
+            }
+            out.insert(name.clone());
+        }
+        Value::Array(items) => items.iter().for_each(|item| source_names(item, out)),
+        Value::Object(fields) => fields.values().for_each(|held| source_names(held, out)),
+        _ => {}
     }
 }
 /// How a reply that fails its output schema is reported (see `validate_output`).

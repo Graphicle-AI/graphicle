@@ -68,6 +68,7 @@ pub mod oauth;
 pub mod observer;
 pub mod offboard;
 pub mod operations;
+pub mod outgoing;
 pub mod packs;
 pub mod passage_index;
 pub mod permissions;

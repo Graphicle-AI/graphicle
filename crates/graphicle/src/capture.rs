@@ -46,7 +46,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod backup;
 pub mod cursor;
 pub mod opencode;
-mod redaction;
+pub(crate) mod redaction;
 mod released;
 mod upgrade;
 pub use redaction::{CREDENTIALS_POLICY, REDACTION_RULES, redact_stored, redaction_pending};
