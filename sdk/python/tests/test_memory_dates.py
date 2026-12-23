@@ -66,6 +66,21 @@ class MemoryDatesTests(unittest.TestCase):
         # Text that an earlier version stored without a label is not read as one.
         self.assertEqual(self.updated("Note: buy milk", "Buy bread")["content"], "user: Buy bread\n\n")
 
+    def test_a_whole_session_with_a_role_of_its_own_goes_back_as_it_came(self):
+        stored = render_messages([{"role": "model", "content": "Hello!"},
+                                  {"role": "user", "name": "Ana", "content": "Hi"}], timestamp="2026-05-01")
+        edited = stored.replace("Hi", "Hey")
+        self.assertEqual(self.updated(stored, edited)["content"], edited)
+        self.assertEqual(self.updated(stored, "Bye")["content"], "Conversation date: 2026-05-01\n\nuser (Ana): Bye\n\n")
+
+    def test_brackets_and_blank_lines_do_not_hide_or_make_a_speaker(self):
+        stored = render_messages("I like tea.", timestamp="2026-05-01")
+        head = "Conversation date: 2026-05-01\n\n"
+        for text, body in [("AI (the field) has two modes (fast and slow): pick one.",
+                            "user: AI (the field) has two modes (fast and slow): pick one."),
+                           ("\nuser: Hello", "user: Hello"), ("Conversation date: \n\nuser: Hello", "user: Hello")]:
+            self.assertEqual(self.updated(stored, text)["content"], f"{head}{body}\n\n")
+
     def test_a_date_that_an_earlier_version_dropped_comes_back_from_the_title(self):
         written = self.updated("I like tea.", "I like coffee.", title="Conversation 2024-05-01")
         self.assertEqual(written["content"], render_messages("I like coffee.", timestamp="2024-05-01"))

@@ -78,6 +78,13 @@ test("an update keeps the date line and the speaker unless it brings its own", a
   await memory.update(added.id, {text: "Note: buy bread"});
   assert.equal((await memory.get(added.id)).memory, "Conversation date: 2024-06-02\n\nuser: Note: buy bread\n\n");
   await assert.rejects(memory.update(added.id, {}), TypeError);
+  const {results: [own]} = await memory.add([{role: "model", content: "Hello!"}, {role: "user", name: "Ana", content: "Hi"}], {user_id: "hal"});
+  for (const [text, expected] of [["model: Hello!\n\nuser (Ana): Hey\n\n", "model: Hello!\n\nuser (Ana): Hey\n\n"],
+    ["AI (the field) has two modes (fast and slow): pick one.", "user (Ana): AI (the field) has two modes (fast and slow): pick one.\n\n"],
+    ["\nuser: Hello", "user: Hello\n\n"]]) {
+    await memory.update(own.id, {text});
+    assert.equal((await memory.get(own.id)).memory, expected);
+  }
   await memory.delete(added.id);
   assert.deepEqual(await memory.history(added.id), []);
 });

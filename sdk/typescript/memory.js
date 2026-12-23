@@ -19,8 +19,8 @@ const WRITE_ATTEMPTS = 8;    // reads and writes of one session before a conflic
 const READ_LINES = 400;
 const DATE_LINE = "Conversation date: ";
 // A turn's label as render() writes it: "role: " or "role (name): ".
-const LABEL = /^([^\s:][^\n:]{0,60}?)( \([^\n]{1,200}?\))?: /;
-const USER_LABEL = /(?:^|\n\n)((?:user|human)(?: \([^\n]{1,200}?\))?): /i;
+const LABEL = /^([^\s:][^\n:]{0,60}?)( \([^\n()]{1,200}\))?: /;
+const USER_LABEL = /(?:^|\n\n)((?:user|human)(?: \([^\n()]{1,200}\))?): /i;
 const ROLES = new Set(["user", "human", "assistant", "ai", "system", "developer", "tool", "function"]);
 const OPERATORS = ["eq", "ne", "in", "nin", "gt", "gte", "lt", "lte", "contains", "icontains"];
 const WINDOW_FIELDS = new Set(["quote", "line", "end_line", "byte_start", "byte_end", "total_lines",
@@ -197,7 +197,8 @@ function dateLine(text) {
 /** The date in the title add() gives a dated session. */
 function titleDate(title) {
   const start = "Conversation ";
-  return typeof title === "string" && title.startsWith(start) ? strip(title.slice(start.length)) || undefined : undefined;
+  if (typeof title !== "string" || !title.startsWith(start) || /[\r\n]/.test(title)) return undefined;
+  return strip(title.slice(start.length)) || undefined;
 }
 const titleOf = header => clipUtf8(header ? `Conversation ${header}` : "Conversation", 1000);
 /** Stored text for a heading line: on one line, at most 80 characters, in JSON quotes. */
@@ -205,12 +206,14 @@ function quotedLine(value) {
   const line = Array.from(oneLine(String(value)));
   return JSON.stringify(line.length <= 80 ? line.join("") : line.slice(0, 77).join("") + "...");
 }
+/** The label of a stored session's first turn. A rendered session ends in a blank line; without one,
+ * the "Note" of "Note: buy milk" is no label. */
+const firstLabel = body => body.endsWith("\n\n") ? LABEL.exec(body) : null;
 /** The label of the user's turns in a stored session, else of its first turn, else "user". */
 function userLabel(body) {
   const found = USER_LABEL.exec(body);
   if (found) return found[1];
-  // A rendered session ends in a blank line. Without one, "Note: buy milk" is no label.
-  const first = body.endsWith("\n\n") ? LABEL.exec(body) : null;
+  const first = firstLabel(body);
   return first ? first[1] + (first[2] ?? "") : "user";
 }
 const blankLineEnd = text => text.endsWith("\n\n") ? text : text + (text.endsWith("\n") ? "\n" : "\n\n");
@@ -219,10 +222,13 @@ function replacementText(text, document) {
   const stored = String(document.content ?? "");
   const own = dateLine(text);
   const header = own ?? dateLine(stored) ?? titleDate(document.title);
-  let body = own ? splitOnce(text, "\n")[1].replace(/^[\r\n]+/, "") : text;
-  const label = userLabel(dateLine(stored) ? splitOnce(stored, "\n\n")[1] : stored);
-  const opening = LABEL.exec(body);
-  const labelled = opening && (ROLES.has(opening[1].toLowerCase()) || opening[1] === splitOnce(label, " (")[0]);
+  const unbroken = value => value.replace(/^[\r\n]+/, "");
+  const [line, rest] = splitOnce(text, "\n");
+  let body = unbroken(own || strip(line) === strip(DATE_LINE) ? rest : text);
+  const turns = dateLine(stored) ? unbroken(splitOnce(stored, "\n")[1]) : stored;
+  const label = userLabel(turns), opening = LABEL.exec(body);
+  const known = [splitOnce(label, " (")[0], firstLabel(turns)?.[1]];
+  const labelled = opening && (ROLES.has(opening[1].toLowerCase()) || known.includes(opening[1]));
   if (strip(body) && !labelled) body = `${label}: ${body}`;
   return [(header ? `${DATE_LINE}${header}\n\n` : "") + blankLineEnd(body), header];
 }
