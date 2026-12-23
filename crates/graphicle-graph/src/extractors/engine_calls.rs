@@ -1994,10 +1994,17 @@ impl<'a, 't> Engine<'a, 't> {
                     let mut ts_local_binding = None;
                     // Whether the call goes through the indexed nested
                     // bodies (upstream's first branch, Graphify 0.9.123).
-                    let ts_func = n
-                        .child_by_field_name("function")
-                        .or_else(|| n.child_by_field_name("constructor"))
-                        .filter(|f| f.kind_name() == "identifier");
+                    // A JSX tag names the component it calls.
+                    let ts_func = if matches!(
+                        n.kind_name(),
+                        "jsx_opening_element" | "jsx_self_closing_element"
+                    ) {
+                        n.child_by_field_name("name")
+                    } else {
+                        n.child_by_field_name("function")
+                            .or_else(|| n.child_by_field_name("constructor"))
+                    }
+                    .filter(|f| f.kind_name() == "identifier");
                     let ts_indexed = ts_destructured_scope.is_none()
                         && self.is("typescript")
                         && !call.member
@@ -2008,10 +2015,7 @@ impl<'a, 't> Engine<'a, 't> {
                         ts_local_binding = ts_destructured_scope;
                     } else if self.is("typescript")
                         && !call.member
-                        && let Some(func) = n
-                            .child_by_field_name("function")
-                            .or_else(|| n.child_by_field_name("constructor"))
-                        && func.kind_name() == "identifier"
+                        && let Some(func) = ts_func
                         && (self.ts_scopes.body_owners.contains_key(caller)
                             || self.ts_scopes.local_names.contains(name))
                         && let Some(binding) = self.ts_property_receiver_bindings.binding_scope(
