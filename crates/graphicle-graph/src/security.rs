@@ -622,12 +622,23 @@ fn no_controls(text: &str) -> impl Iterator<Item = char> + '_ {
 /// Python's word class (`regex_compat::word_class`); `\s` is Python's
 /// whitespace (`fsutil::PY_WHITESPACE`).
 static SECRET_SHAPE: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
-    let w = crate::regex_compat::word_class();
     let space = crate::fsutil::PY_WHITESPACE
         .trim_start_matches('[')
         .trim_end_matches(']');
+    // Userinfo up to the last `@` before the host: the user may be empty
+    // (`redis://:pw@host`) and the password may hold `@` or `/`.
+    let userinfo = format!("(?<=://)[^{space}/@]*:[^{space}?#]*(?=@[^{space}@/?#]+)");
+    fancy_regex::Regex::new(&format!("{}|{userinfo}", token_pattern()))
+        .expect("verified credential pattern")
+});
+/// [`SECRET_SHAPE`] without URL userinfo, which [`Userinfo`] finds instead.
+static TOKEN_SHAPE: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
+    fancy_regex::Regex::new(&token_pattern()).expect("verified credential pattern")
+});
+fn token_pattern() -> String {
+    let w = crate::regex_compat::word_class();
     let alnum = "[A-Za-z0-9]";
-    let pattern = [
+    [
         format!("(?<!{alnum})(?:AKIA|ASIA)[0-9A-Z]{{16}}(?!{alnum})"),
         format!("(?<!{alnum})gh[pousr]_[A-Za-z0-9]{{36,}}"),
         format!("(?<!{alnum})github_pat_[A-Za-z0-9_]{{22,}}"),
@@ -641,13 +652,9 @@ static SECRET_SHAPE: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
         // `(?<=\bBearer )`: the seven characters before are `Bearer ` and the
         // one before those is no word character.
         format!("(?<=Bearer )(?<!{w}.{{7}})[A-Za-z0-9._~+/=-]{{16,}}"),
-        // Userinfo up to the last `@` before the host: the user may be empty
-        // (`redis://:pw@host`) and the password may hold `@` or `/`.
-        format!("(?<=://)[^{space}/@]*:[^{space}?#]*(?=@[^{space}@/?#]+)"),
     ]
-    .join("|");
-    fancy_regex::Regex::new(&pattern).expect("verified credential pattern")
-});
+    .join("|")
+}
 /// A PEM private-key block from its header through the END line, or to the
 /// end of the text when the block is cut off: the base64 body is the secret,
 /// not the header (Graphify 0.9.97). Upstream's single pattern holds it as an
@@ -720,9 +727,8 @@ pub(crate) fn cut_secrets(text: &str, start: usize, end: usize) -> (usize, usize
         let from = from.max(text.floor_char_boundary(at.saturating_sub(REACH)));
         let to = text[at..].find('\n').map_or(text.len(), |i| at + i);
         let to = to.min(text.ceil_char_boundary((at + REACH).min(text.len())));
-        for found in SECRET_SHAPE.find_iter(&text[from..to]) {
-            let Ok(found) = found else { break };
-            cross(from + found.start(), from + found.end());
+        for found in line_secrets(&text[from..to]).unwrap_or_default() {
+            cross(from + found.start, from + found.end);
         }
     }
     (head, tail)
@@ -746,6 +752,104 @@ fn key_lines(block: &str) -> usize {
     }
     length
 }
+/// The URL userinfo alternative of upstream's pattern,
+/// `(?<=://)[^\s/@]*:[^\s?#]*(?=@[^\s@/?#]+)`: up to the last `@` before the
+/// host. As a pattern it tries every colon against the rest of the line for
+/// every `://`, which a line of minified JSON or HTML exhausts.
+struct Userinfo<'a> {
+    line: &'a str,
+    /// The last run of text without whitespace, `?` or `#` looked at: its
+    /// end, and its last `@` that a host character follows.
+    run: Option<(usize, Option<usize>)>,
+}
+impl Userinfo<'_> {
+    /// The first userinfo that starts at or after `from`.
+    fn next(&mut self, from: usize) -> Option<std::ops::Range<usize>> {
+        let space = crate::dedup_strings::whitespace;
+        // The `://` itself may lie before `from`.
+        let mut at = self.line.floor_char_boundary(from.saturating_sub(3));
+        while let Some(found) = self.line[at..].find("://") {
+            let start = at + found + 3;
+            at = start;
+            if start < from {
+                continue;
+            }
+            let rest = &self.line[start..];
+            let user = &rest[..rest
+                .find(|c: char| c == '/' || c == '@' || space(c))
+                .unwrap_or(rest.len())];
+            // The password starts after the user's last colon: an earlier one
+            // reaches no `@` that this one does not.
+            let Some(colon) = user.rfind(':') else {
+                continue;
+            };
+            let password = start + colon + 1;
+            let last = match self.run {
+                Some((end, last)) if password <= end => last,
+                _ => {
+                    let rest = &self.line[password..];
+                    let end = rest
+                        .find(|c: char| c == '?' || c == '#' || space(c))
+                        .unwrap_or(rest.len());
+                    let host = |c: char| !space(c) && !matches!(c, '@' | '/' | '?' | '#');
+                    let last = rest[..end]
+                        .rmatch_indices('@')
+                        .map(|(i, _)| i)
+                        .find(|i| rest[i + 1..].chars().next().is_some_and(host))
+                        .map(|i| password + i);
+                    self.run = Some((password + end, last));
+                    last
+                }
+            };
+            if let Some(last) = last.filter(|last| *last >= password) {
+                return Some(start..last);
+            }
+        }
+        None
+    }
+}
+/// The credentials of one line, leftmost first. A line that exhausts the
+/// engine's backtracking limit on [`SECRET_SHAPE`] is searched in two parts
+/// with the same result; an error when that reaches the limit too.
+fn line_secrets(
+    line: &str,
+) -> std::result::Result<Vec<std::ops::Range<usize>>, Box<fancy_regex::Error>> {
+    let whole: Option<Vec<_>> = SECRET_SHAPE
+        .find_iter(line)
+        .map(|found| found.ok().map(|m| m.range()))
+        .collect();
+    match whole {
+        Some(found) => Ok(found),
+        None => line_secrets_in_parts(line),
+    }
+}
+/// [`line_secrets`] with the URL userinfo found by a scan.
+fn line_secrets_in_parts(
+    line: &str,
+) -> std::result::Result<Vec<std::ops::Range<usize>>, Box<fancy_regex::Error>> {
+    let mut userinfo = Userinfo { line, run: None };
+    let mut out = vec![];
+    let mut from = 0;
+    let mut token = TOKEN_SHAPE.find_from_pos(line, 0)?.map(|m| m.range());
+    let mut user = userinfo.next(0);
+    loop {
+        // The other shapes come first in the pattern, so they win a tie.
+        let hit = match (&token, &user) {
+            (Some(t), Some(u)) if u.start < t.start => u.clone(),
+            (Some(t), _) => t.clone(),
+            (None, Some(u)) => u.clone(),
+            (None, None) => return Ok(out),
+        };
+        from = from.max(hit.end);
+        out.push(hit);
+        if token.as_ref().is_some_and(|t| t.start < from) {
+            token = TOKEN_SHAPE.find_from_pos(line, from)?.map(|m| m.range());
+        }
+        if user.as_ref().is_some_and(|u| u.start < from) {
+            user = userinfo.next(from);
+        }
+    }
+}
 /// [`redact_secrets`] without the PEM blocks, one line at a time.
 fn redact_lines(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -754,8 +858,16 @@ fn redact_lines(text: &str) -> String {
             Some(body) => (body, "\n"),
             None => (line, ""),
         };
-        match SECRET_SHAPE.try_replacen(body, 0, fancy_regex::NoExpand(REDACTED_MARKER)) {
-            Ok(redacted) => out.push_str(&redacted),
+        match line_secrets(body) {
+            Ok(found) => {
+                let mut last = 0;
+                for secret in found {
+                    out.push_str(&body[last..secret.start]);
+                    out.push_str(REDACTED_MARKER);
+                    last = secret.end;
+                }
+                out.push_str(&body[last..]);
+            }
             Err(_) => out.push_str(REDACTED_MARKER),
         }
         out.push_str(newline);
@@ -874,6 +986,44 @@ mod tests {
                 .replace_all(&short, fancy_regex::NoExpand(REDACTED_MARKER))
                 .into_owned()
         );
+    }
+    /// The two-part search finds what the whole pattern finds.
+    #[test]
+    fn a_line_searched_in_parts_reads_as_the_whole_pattern() {
+        let pieces = [
+            "://",
+            ":",
+            "@",
+            "/",
+            "?",
+            "#",
+            " ",
+            "\u{a0}",
+            "a",
+            "é",
+            "h.x",
+            "Bearer ",
+            "sk_live_abcdefghij12",
+            "abcdefghijklmnop1",
+        ];
+        // A fixed linear congruential sequence: the same lines on every run.
+        let mut state = 7u64;
+        let mut next = |n: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize % n
+        };
+        for _ in 0..20_000 {
+            let line: String = (0..3 + next(14))
+                .map(|_| pieces[next(pieces.len())])
+                .collect();
+            let whole: Vec<_> = SECRET_SHAPE
+                .find_iter(&line)
+                .map(|found| found.unwrap().range())
+                .collect();
+            assert_eq!(line_secrets_in_parts(&line).unwrap(), whole, "{line:?}");
+        }
     }
     /// Graphify 0.9.97 tests/test_security.py: URL userinfo edge cases, the
     /// whole PEM block, tokens glued to identifiers, Slack refresh tokens,
