@@ -612,6 +612,109 @@ async fn sessions_with_a_date_alone_are_in_order() {
     assert_eq!(read(), ["First", "Second", "Third", "Fourth"]);
 }
 
+impl Fixture {
+    /// A JSONL connector with the observation policy `observe`.
+    fn connector(&self, observe: Value) -> String {
+        let added = self
+            .store
+            .connector_add(
+                &self.workspace,
+                &self.key,
+                &self.args(json!({"kind":"jsonl","name":"Sessions","config":{
+                    "acl":{"workspace_readers":true,"credentials":[]},"observe":observe}})),
+            )
+            .unwrap();
+        s(&added, "id").to_string()
+    }
+    fn import(&self, mock: &Mock, connector: &str, sessions: std::ops::Range<usize>) -> Value {
+        let documents: Vec<Value> = sessions
+            .map(|i| {
+                json!({"id":format!("s{i}"),"title":format!("Session {i}"),
+                    "content":format!("Conversation date: 2026-05-{:02}\n\nuser: Entry number {i}.\n", i + 1)})
+            })
+            .collect();
+        self.store
+            .import_documents(
+                &self.workspace,
+                &self.key,
+                &self.args(json!({"connector_id":connector,"mode":"delta","documents":documents})),
+            )
+            .unwrap();
+        self.decide(mock, connector)
+    }
+    fn decide(&self, mock: &Mock, connector: &str) -> Value {
+        self.store
+            .auto_observe(&mock.config, Some(connector))
+            .unwrap()
+            .remove(0)
+    }
+    async fn drain(&self, mock: &Mock) {
+        let worker = Worker::new(self.store.clone(), mock.config.clone()).unwrap();
+        for _ in 0..50 {
+            if !worker.once().await.unwrap() {
+                return;
+            }
+        }
+        panic!("the rounds did not settle");
+    }
+}
+
+#[tokio::test]
+async fn automatic_observation_says_what_is_left_and_the_next_import_goes_on() {
+    let f = Fixture::new(&[]);
+    let entry =
+        |_| json!({"notes":[{"text":"User wrote an entry.","quotes":["user: Entry number"]}]});
+    let m = mock((0..8).map(entry).collect()).await;
+    let policy = json!({"threshold_tokens":1,"max_calls":1,"max_rounds":2});
+    let connector = f.connector(policy);
+    let queued = f.import(&m, &connector, 0..5);
+    assert_eq!(queued["queued"], true, "{queued}");
+    assert_eq!(queued["unobserved_sources"], 5, "{queued}");
+    // Two rounds of one call each: three sessions wait for the next import.
+    assert_eq!(queued["left_for_next_import_at_least"], 3, "{queued}");
+    f.drain(&m).await;
+    assert_eq!(m.asked.lock().unwrap().len(), 2);
+    let stopped = f.decide(&m, &connector);
+    assert_eq!(stopped["queued"], false, "{stopped}");
+    assert_eq!(stopped["unobserved_sources"], 3, "{stopped}");
+    assert!(
+        s(&stopped, "next").starts_with("3 sources are still unobserved"),
+        "{stopped}"
+    );
+    // What is left was started already: the next import goes on with it
+    // although it is now below the threshold, and within the same limits.
+    f.store
+        .connector_observe(
+            &f.workspace,
+            &f.key,
+            &f.args(json!({"connector_id":connector,"observe":{"threshold_tokens":1_000_000,"max_calls":1,"max_rounds":2}})),
+        )
+        .unwrap();
+    let next = f.import(&m, &connector, 5..6);
+    assert_eq!(next["queued"], true, "{next}");
+    f.drain(&m).await;
+    assert_eq!(m.asked.lock().unwrap().len(), 4);
+    let next = f.import(&m, &connector, 6..7);
+    assert_eq!(next["queued"], true, "{next}");
+    assert!(next.get("left_for_next_import_at_least").is_some());
+    f.drain(&m).await;
+    assert_eq!(f.decide(&m, &connector)["unobserved_sources"], 1);
+    // With what was left gone, a small import waits for the threshold again.
+    f.store
+        .import_documents(
+            &f.workspace,
+            &f.key,
+            &f.args(
+                json!({"connector_id":connector,"mode":"delta","documents":[],
+                "deleted_ids":(0..7).map(|i| format!("s{i}")).collect::<Vec<_>>()}),
+            ),
+        )
+        .unwrap();
+    let small = f.import(&m, &connector, 7..8);
+    assert_eq!(small["queued"], false, "{small}");
+    assert_eq!(small["reason"], "below threshold", "{small}");
+}
+
 #[tokio::test]
 async fn a_session_that_leaves_no_room_to_ask_again_is_given_up() {
     let long = format!("{SESSION}user: {}\n", "word ".repeat(2_000));
