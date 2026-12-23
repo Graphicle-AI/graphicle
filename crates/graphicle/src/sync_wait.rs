@@ -286,7 +286,9 @@ fn links(store: &Store, session: &Session, repository: &str) -> Result<Value> {
         }
         if !ran {
             if !said {
-                eprintln!("graphicle: waiting for another graphicle process to link the imports...");
+                eprintln!(
+                    "graphicle: waiting for another graphicle process to link the imports..."
+                );
                 said = true;
             }
             std::thread::sleep(PAUSE);

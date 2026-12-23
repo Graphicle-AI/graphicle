@@ -114,7 +114,7 @@ impl ServeJobs {
                 ));
             }
         };
-        match status["jobs"].as_array_mut() {
+        match status.get_mut("jobs").and_then(Value::as_array_mut) {
             Some(jobs) => jobs.iter_mut().for_each(mark),
             None => mark(&mut status),
         }
@@ -209,8 +209,7 @@ pub async fn watch(store: Store, mode: ServeJobs) {
     loop {
         tokio::time::sleep(CHECK_EVERY).await;
         let reader = store.clone();
-        let found =
-            tokio::task::spawn_blocking(move || reader.read(|db| waiting(db, mode))).await;
+        let found = tokio::task::spawn_blocking(move || reader.read(|db| waiting(db, mode))).await;
         match found {
             Ok(Ok(Some(found))) => {
                 if !said && found.for_at_least(NOTICE_AFTER) {
@@ -220,7 +219,10 @@ pub async fn watch(store: Store, mode: ServeJobs) {
             }
             Ok(Ok(None)) => said = false,
             Ok(Err(error)) => {
-                eprintln!("graphicle: could not check for waiting jobs: {}", error.message);
+                eprintln!(
+                    "graphicle: could not check for waiting jobs: {}",
+                    error.message
+                );
             }
             // The server is stopping.
             Err(_) => return,

@@ -247,7 +247,11 @@ impl Model {
             node,
             package,
             version: 1,
-            names: NAMES.iter().copied().filter(|_| dice.roll(2) == 0).collect(),
+            names: NAMES
+                .iter()
+                .copied()
+                .filter(|_| dice.roll(2) == 0)
+                .collect(),
             passed_on: None,
             imports: BTreeSet::new(),
             declared: Some(1),
@@ -262,7 +266,8 @@ impl Model {
             .map(|at| format!("{} remark {at}\n", if self.node { "//" } else { "#" }))
             .collect();
         if self.node {
-            let mut manifest = json!({"name": self.package, "version": format!("{}.0.0", self.version)});
+            let mut manifest =
+                json!({"name": self.package, "version": format!("{}.0.0", self.version)});
             if let Some(from) = self.declared {
                 manifest["dependencies"] = json!(
                     needed
@@ -485,7 +490,10 @@ fn random_changes(seed: u64, steps: usize) {
         unresolved += last["unresolved"].as_u64().unwrap();
     }
     // The run linked, failed to link, and kept links: it tested something.
-    assert!(edges > 0 && unresolved > 0 && kept > 0, "{edges} {unresolved} {kept}");
+    assert!(
+        edges > 0 && unresolved > 0 && kept > 0,
+        "{edges} {unresolved} {kept}"
+    );
 }
 
 #[test]
@@ -646,13 +654,13 @@ fn a_changed_export_relinks_its_importers_and_a_comment_none_of_them() {
 fn a_project_that_starts_exporting_an_imported_package_relinks_its_importers() {
     let Shared { f, users, .. } = shared();
     let late = f.register("missing");
-    f.commit(&late, &python("missing", "def find():\n    return 1\n", &[]));
+    f.commit(
+        &late,
+        &python("missing", "def find():\n    return 1\n", &[]),
+    );
     f.project_all();
     let links = f.link_all();
-    let expected: BTreeSet<String> = [&late, &users[0], &users[1]]
-        .into_iter()
-        .cloned()
-        .collect();
+    let expected: BTreeSet<String> = [&late, &users[0], &users[1]].into_iter().cloned().collect();
     assert_eq!(ids(&links[0]["relinked"]), expected, "{}", links[0]);
 }
 
@@ -706,10 +714,7 @@ fn a_stopped_link_continues_where_it_stopped() {
 
 /// Whether `project`'s stored link is one against `lib`'s current episode.
 fn linked_since(db: &Connection, project: &str, f: &Fixture, lib: &str) -> bool {
-    let current = f
-        .store
-        .graph_episodes(&f.workspace, &f.key, lib)
-        .unwrap();
+    let current = f.store.graph_episodes(&f.workspace, &f.key, lib).unwrap();
     let edges: i64 = db
         .query_row(
             "SELECT count(*) FROM gf_cross_edges WHERE source_repository_id=? AND target_episode=? AND valid_to_episode IS NULL",
@@ -891,7 +896,10 @@ async fn a_server_that_leaves_graph_jobs_runs_the_others() {
     let waiting = |mode| f.store.read(|db| serve_jobs::waiting(db, mode)).unwrap();
     assert_eq!(waiting(ServeJobs::All), None);
     let found = waiting(ServeJobs::NoGraph).expect("a waiting job");
-    assert_eq!((found.jobs, found.kinds.as_slice()), (1, &["project".to_string()][..]));
+    assert_eq!(
+        (found.jobs, found.kinds.as_slice()),
+        (1, &["project".to_string()][..])
+    );
     assert!(!found.for_at_least(Duration::from_secs(3600)));
     assert!(found.for_at_least(Duration::ZERO));
     let notice = found.notice(ServeJobs::NoGraph, f.dir.path());
@@ -931,7 +939,9 @@ fn a_writer_waits_for_the_store_and_says_who_holds_it() {
     // Past the limit it fails, and names the holder and what to do.
     let refused = sync_wait::patiently(&f.store, Duration::ZERO, false, attempt).unwrap_err();
     assert!(
-        refused.message.starts_with("The store is still being written by "),
+        refused
+            .message
+            .starts_with("The store is still being written by "),
         "{}",
         refused.message
     );
@@ -965,7 +975,10 @@ fn a_writer_waits_for_the_store_and_says_who_holds_it() {
         calls += 1;
         Err::<(), _>(graphicle_runtime::Error::bad("not a lock"))
     });
-    assert_eq!((other.unwrap_err().message.as_str(), calls), ("not a lock", 1));
+    assert_eq!(
+        (other.unwrap_err().message.as_str(), calls),
+        ("not a lock", 1)
+    );
 }
 
 /// The program on `data`, with a home of its own. It uses the test run's
@@ -1032,7 +1045,9 @@ fn sync_wait_returns_with_the_links_done() {
     let db = store.connect().unwrap();
     let count = |sql: &str| -> i64 { db.query_row(sql, [], |row| row.get(0)).unwrap() };
     assert_eq!(
-        count("SELECT count(*) FROM am_jobs WHERE kind IN ('project','link') AND state<>'complete'"),
+        count(
+            "SELECT count(*) FROM am_jobs WHERE kind IN ('project','link') AND state<>'complete'"
+        ),
         0
     );
     assert!(count("SELECT count(*) FROM gf_cross_edges WHERE valid_to_episode IS NULL") > 0);
@@ -1049,7 +1064,9 @@ fn sync_wait_returns_with_the_links_done() {
         let again = reply(&program(&home, &data, &["sync", &user, "--wait", "--json"]));
         assert_eq!(again["links"]["status"], "linked", "{left}: {again}");
         assert_eq!(
-            count("SELECT count(*) FROM am_jobs WHERE kind='link' AND state IN ('queued','retry','running')"),
+            count(
+                "SELECT count(*) FROM am_jobs WHERE kind='link' AND state IN ('queued','retry','running')"
+            ),
             0,
             "{left}"
         );

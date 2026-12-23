@@ -116,8 +116,7 @@ impl Surface {
             .iter()
             .map(|((ecosystem, root), names)| (root_key(*ecosystem, root), digest(&json!(names))))
             .collect();
-        let rest =
-            (other.is_some() || !loose.is_empty()).then(|| digest(&json!([other, loose])));
+        let rest = (other.is_some() || !loose.is_empty()).then(|| digest(&json!([other, loose])));
         let surface = Self {
             nested: nested.to_vec(),
             packages: packages.clone(),
@@ -204,9 +203,7 @@ fn package_part(path: &str) -> &str {
     } else {
         0
     };
-    path[from..]
-        .find('/')
-        .map_or(path, |at| &path[..from + at])
+    path[from..].find('/').map_or(path, |at| &path[..from + at])
 }
 
 /// Whether the graph holds `node` as a stub for something outside the project.
@@ -909,12 +906,9 @@ fn persist(
     };
     if !moved.is_empty()
         && (moved.contains(&importer.id)
-            || projects
-                .iter()
-                .enumerate()
-                .any(|(other, project)| {
-                    other != at && moved.contains(&project.at.id) && involved(project)
-                }))
+            || projects.iter().enumerate().any(|(other, project)| {
+                other != at && moved.contains(&project.at.id) && involved(project)
+            }))
     {
         return Ok(None);
     }
@@ -992,9 +986,14 @@ fn persist(
         }
         insert.flush()?;
         rewritten = true;
-        counts
-            .pairs
-            .push(pair(importer, exporter, edges.len(), edges.len(), closed, false));
+        counts.pairs.push(pair(
+            importer,
+            exporter,
+            edges.len(),
+            edges.len(),
+            closed,
+            false,
+        ));
     }
     // Unresolved imports are per importing project; they are written again
     // when it moved, when a pair was linked again, or when a project they
@@ -1708,7 +1707,10 @@ mod tests {
         let mut before = index("old");
         let kept = before.clone();
         let old = Surface::of(&mut before, &[]);
-        assert_eq!(before, kept, "taking the surface leaves the index as it was");
+        assert_eq!(
+            before, kept,
+            "taking the surface leaves the index as it was"
+        );
         assert!(old.rest.is_none());
         let new = Surface::of(&mut index("new"), &[]);
         let one = mentions(&["one"]);

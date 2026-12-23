@@ -1952,8 +1952,7 @@ pub fn cross_unresolved_toward(
 }
 
 /// A pass of [`crate::import_links`].
-type LinkPass =
-    fn(&Store, &str, &str, &dyn Fn(&Connection) -> Result<()>) -> Result<Value>;
+type LinkPass = fn(&Store, &str, &str, &dyn Fn(&Connection) -> Result<()>) -> Result<Value>;
 
 impl Store {
     /// Link imports across all repositories of the workspace (`graph.link`),
