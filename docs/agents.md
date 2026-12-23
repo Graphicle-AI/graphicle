@@ -92,6 +92,23 @@ The prompt hook is off unless you ask for it with `graphicle setup
   leaves the hook as an earlier setup left it; `graphicle disconnect
   claude-code` removes it with the other hooks.
 
+Three additions from the project's memory are off unless you turn them on.
+Each shows only memories a member reviewed whose sources have not changed, at
+most three, or the conversation's own words; when nothing fits, it adds
+nothing.
+
+- `graphicle config set session_memory.decisions_in_prompts true`: with the
+  prompt hook installed, a prompt that asks about an earlier decision ("what
+  did we decide about caching?", in English) gets the reviewed memories that
+  say so.
+- `graphicle config set session_memory.after_compaction true`: with the
+  capture hooks installed, the start after a compaction quotes the
+  conversation's own first and latest request from its transcript, without
+  private spans and credentials. Nothing is stored.
+- `graphicle config set session_memory.decisions_before_edits true`, then
+  `graphicle connect claude-code --hooks --replace`: before a file is edited, the agent sees the reviewed decisions
+  linked to that file, each once a session. The edit is never blocked.
+
 A plain `graphicle connect <agent>` writes the entry without `--allow-learning`
 and adds no guard hooks; run after setup (0.1.0's too, or `setup --tools
 all`), it keeps setup's entry as it is.

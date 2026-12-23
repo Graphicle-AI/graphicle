@@ -261,7 +261,10 @@ had ended), the other session's turns stay and the reply names it under
 `same_turns_kept`; `session.forget` with `include_unproven: true` forgets those
 too. Deleting the connector forgets every captured turn, but transcripts
 still on disk are captured again while the hooks stay installed; pausing the
-connector stops capture. MCP clients get `session_timeline`. With
+connector stops capture. MCP clients get `session_timeline`.
+`session.commits` lists the commits git reported in captured turns, and with
+`commit` finds the turn behind one; the links are read from the turns, stored
+nowhere, and gone when a session is forgotten. With
 `mcp --allow-learning` they also get `propose_memory`, which saves a draft only
 when every quote appears verbatim in a current source. Such a draft needs
 member review before recall uses it, and it is removed when a source it cites
@@ -277,7 +280,10 @@ changed. With a `task` field it updates that item (usually its `status`:
 `todo`, `doing`, `done` or `dropped`, plus details); without one it updates
 the list's own state. Entries are append-only and replayed in order, so the
 latest value of each key wins and `null` clears it; `done` or `dropped`, in any
-case, closes an item or the list. Whatever is still open leads the
+case, closes an item or the list. Each item is shown with an id (`(#12)`):
+`close_task_id` closes the item with that id, whatever its words are now, while
+`done` under a name the list does not hold closes nothing, and the reply says
+so. Whatever is still open leads the
 session-start context, at most 3,000 characters and labelled as not reviewed,
 until it is closed; `graphicle work-state` (with `--list`, `--include-closed`
 or `--json`) shows the lists.
@@ -544,6 +550,38 @@ time stay separate, with immutable revision history. Model-created drafts and
 entity links require review before normal recall uses them. A valid quotation
 does not prove that every conclusion follows from it.
 
+A claim that supersedes another must begin after it: approving one that does
+not is refused, and a claim that had already ended keeps its end. Releases up
+to 0.1.28 did not compare the dates. `claim.history` lists the intervals they
+stored wrong under `interval_problems`, with the end each claim was approved
+with, and changes none of them. An interpretation is offered the claims of its
+own sources and, up to 2,000 tokens, those of other sources whose subject,
+object or words the text names, so a later session can revise an earlier one.
+
+`extract`, `refresh`, `observer_notes` and `interpretation.prepare` take
+`prompt_rules: "v2"`, which adds rules to the model's instructions: progress
+does not replace a role, a plan holds from when it was stated, notes keep the
+language of their source, and a refresh corrects an old value in every block.
+They are off by default, because their effect has not been measured.
+
+### Memory whose source is gone
+
+A reviewed memory that cites a file is withheld when the file is deleted. To
+keep it, a member with approve permission names every missing source:
+
+- `learning.confirm` (`memory_id`, `expected_revision`, `missing_sources`,
+  `maintainer`, `reason`) states that the text still holds. It is refused when
+  the memory is withheld for any other reason, such as a changed file.
+- `learning.refresh.prepare`, `learning.refresh.propose` and the `refresh`
+  workflow take `sources`, up to 12 current source ids to read beside those
+  the memory cites, such as the file the text moved to. Approving a draft that
+  keeps statements from a missing source needs `confirm_missing_sources` in
+  `learning.review`.
+
+The source's id, its last hash, who confirmed and why stay with the memory. A
+refresh that cites current sources and changes nothing gives a draft with the
+same text, and approving it makes the memory current again.
+
 ### Memory anchored to code symbols
 
 A memory's quote in a code file is linked to the code symbols (functions,
@@ -565,6 +603,11 @@ symbols can still be reordered or pulled apart), a file without code symbols
 symbol picker. `memory.import` re-grounds the links in the target project by
 their path, qualified name, kind and ordinal, and marks the ones it cannot
 match. Observer notes are not linked to symbols.
+
+When a linked symbol is gone because it was renamed, `learning.relink` writes a
+draft with the new link for review: only when the old code with its name
+replaced is exactly the code of one new symbol of the same file, and never by itself. The
+memory stays withheld until a member approves the draft.
 
 **Reuse across clients.** `memory.template` exports a project's reviewed
 procedures and decisions as an engagement template (`graphicle.template.v1`).
@@ -719,7 +762,11 @@ minute, the service counts the tokens of the connector's sources that have no
 current note, and once they reach `threshold_tokens` (default 30,000) it queues
 an `observer_notes` round over those sources as the workspace owner, within the
 policy's model, profile and budget, up to `max_rounds` (default 8) per import
-or sync.
+or sync. With the default `max_calls` (4) that is at most 32 sessions; the
+reply counts what is left (`unobserved_sources`,
+`left_for_next_import_at_least`), and the next import or sync goes on with it.
+A model reply without a usable note is asked again, at most twice, and the
+session counts as observed only after that.
 
 The answer check uses the same model and is recorded separately; it is not
 independent proof. Invalid or failed checking keeps a previously grounded
