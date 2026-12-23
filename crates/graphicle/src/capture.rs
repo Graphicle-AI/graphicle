@@ -39,6 +39,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod backup;
 mod redaction;
 pub use redaction::{CREDENTIALS_POLICY, REDACTION_RULES, redact_stored, redaction_pending};
 
