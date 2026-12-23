@@ -408,6 +408,53 @@ def test_a_session_stored_twice_reads_once_and_is_updated_and_deleted_everywhere
     assert fresh.get(session["id"]) is None
 
 
+@pytest.mark.parametrize("edited", ["first", "second"])
+def test_copies_that_differ_are_read_as_the_one_edited_last(local, memory, edited):
+    long = " ".join(f"Filler {number} about the garden and the weather." for number in range(300))
+    turns = [{"role": "user", "content": "The orchard workshop is Monday."}, {"role": "assistant", "content": long},
+             {"role": "user", "content": "The orchard workshop needs forty chairs."}]
+    [session] = memory.add(turns, user_id="sam")["results"]
+    project = memory.project_for(user_id="sam")
+    first = memory.connector_id(project)
+    original = project.read_document(f"connector:{first}:{session['id']}")
+    # Two connectors of one name, as concurrent first calls left them before 0.1.28, and an SDK of
+    # that time that edited one copy.
+    second = project.command("connector.add", kind="jsonl", name=memory.connector_name,
+                             config={"acl": {"workspace_readers": True, "credentials": []}})["id"]
+    row = {"id": session["id"], "title": "Conversation", "metadata": original["metadata"]}
+    project.import_documents(second, [dict(row, content=original["content"])])
+    current = original["content"].replace("Monday", "Friday")
+    target, other = (first, second) if edited == "first" else (second, first)
+    project.import_documents(target, [dict(row, content=current)])
+    project.import_documents(other, [dict(row, content=original["content"])])  # again, unchanged
+
+    grant = local.client.request("POST", f"{local.client._base}/credentials", {"role": "reader", "label": "reader"})
+    reading = Client(local.client.url, local.client.workspace, grant["capability"])
+    for client in (local.client, reading):
+        for order in (["search", "get", "get_all"], ["get_all", "search", "get"], ["get", "get_all", "search"]):
+            fresh = Memory(client, namespace=memory.namespace)
+            for name in order:
+                if name == "get":
+                    assert fresh.get(session["id"])["memory"] == current
+                elif name == "get_all":
+                    assert texts(fresh.get_all(user_id="sam")) == [current]
+                else:
+                    hits = fresh.search("orchard workshop", user_id="sam")["results"]
+                    assert len({hit["hash"] for hit in hits}) == 1 and {hit["id"] for hit in hits} == {session["id"]}
+                    assert all(hit["memory"] in current for hit in hits)
+                    assert len({hit["byte_start"] for hit in hits}) == len(hits) >= 2  # several excerpts of one text
+        assert not any("Monday" in text for text in texts(Memory(client, namespace=memory.namespace).search(
+            "Monday", user_id="sam")))
+        assert "Monday" not in Memory(client, namespace=memory.namespace).prompt("workshop Monday", user_id="sam")
+    # Not `memory`: it listed the connectors before the second one was added.
+    assert "Friday" in Memory(local.client, namespace=memory.namespace).history(session["id"])[-1]["new_memory"]
+
+    memory.update(session["id"], metadata={"room": "2"})
+    for connector in (first, second):
+        document = project.read_document(f"connector:{connector}:{session['id']}")
+        assert document["content"] == current and document["metadata"]["metadata"] == {"room": "2"}
+
+
 def test_a_session_only_in_the_second_connector_is_found_by_add(memory):
     [session] = memory.add(BIKE, user_id="gil")["results"]
     project = memory.project_for(user_id="gil")
