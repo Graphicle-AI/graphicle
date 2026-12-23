@@ -762,7 +762,9 @@ impl Extraction {
     }
     /// The inline, reference-style and wiki links of `text`, owned by `owner`.
     /// A same-page `[[#Heading]]` anchor is kept for after the walk, on
-    /// behalf of `owner`.
+    /// behalf of `owner`. `body` is a line of prose: only there does a
+    /// declaration (`is_a:: [[Target]]`) label the wikilink; in the
+    /// frontmatter and in a heading's title it is a plain reference.
     #[allow(clippy::too_many_arguments)]
     fn scan_links(
         &mut self,
@@ -771,6 +773,7 @@ impl Extraction {
         text: &str,
         line: usize,
         owner: &str,
+        body: bool,
         ref_defs: &HashMap<String, String>,
         pending_anchors: &mut Vec<(String, usize, String)>,
     ) -> crate::Result<()> {
@@ -806,8 +809,9 @@ impl Extraction {
             }
             // Only a declaration at the start of the line labels the link.
             let start = c.get(0).map_or(0, |m| m.start());
-            let predicate = PREDICATE
-                .captures(&text[..start])
+            let predicate = body
+                .then(|| PREDICATE.captures(&text[..start]))
+                .flatten()
                 .and_then(|p| p.get(1))
                 .map(|p| p.as_str());
             self.add_link_declared(file_id, dir, page, line, owner, true, predicate)?;
@@ -1008,6 +1012,7 @@ pub fn extract_markdown(path: &Path) -> crate::Result<Value> {
                 text,
                 line,
                 &file_id,
+                false,
                 &ref_defs,
                 &mut pending_anchors,
             )?;
@@ -1045,6 +1050,7 @@ pub fn extract_markdown(path: &Path) -> crate::Result<Value> {
                 title,
                 line,
                 &id,
+                false,
                 &ref_defs,
                 &mut pending_anchors,
             )?;
@@ -1060,6 +1066,7 @@ pub fn extract_markdown(path: &Path) -> crate::Result<Value> {
                 text,
                 line,
                 &owner,
+                true,
                 &ref_defs,
                 &mut pending_anchors,
             )?;

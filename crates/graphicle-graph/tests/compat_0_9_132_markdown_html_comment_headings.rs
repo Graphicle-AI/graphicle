@@ -145,3 +145,44 @@ fn declared_wikilink_predicates_survive_an_earlier_plain_link() {
         ])
     );
 }
+
+// A declaration labels a wikilink on a body line only (b67c9144): in the
+// frontmatter and in a heading's title the link is a plain reference.
+#[test]
+fn a_heading_or_frontmatter_wikilink_declares_no_predicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["Front.md", "Head.md", "Body.md"] {
+        fs::write(root.join(name), "# T").unwrap();
+    }
+    let doc = root.join("index.md");
+    fs::write(
+        &doc,
+        "---\nup:: [[Front]]\n---\n## part_of:: [[Head]]\npart_of:: [[Body]]\n",
+    )
+    .unwrap();
+    let result = extract_markdown(&doc).unwrap();
+    let declared = result["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["relation"] == "references")
+        .map(|e| {
+            (
+                e["source_location"].as_str().unwrap().to_string(),
+                e.get("declared_predicates").cloned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        declared,
+        [
+            ("L2".to_string(), None),
+            ("L4".to_string(), None),
+            (
+                "L5".to_string(),
+                Some(json!([{"predicate": "part_of", "source_location": "L5"}]))
+            ),
+        ]
+    );
+}
