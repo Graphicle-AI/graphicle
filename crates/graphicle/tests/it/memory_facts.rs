@@ -715,6 +715,77 @@ async fn automatic_observation_says_what_is_left_and_the_next_import_goes_on() {
     assert_eq!(small["reason"], "below threshold", "{small}");
 }
 
+#[test]
+fn a_new_session_is_offered_the_claims_of_earlier_ones_to_revise() {
+    let f = Fixture::new(&[
+        (
+            "notes.txt",
+            "Mira prefers quiet rooms. The invoice archive holds seven years.",
+        ),
+        (
+            "later.txt",
+            "Mira moved her desk. Mira now prefers sunny rooms.",
+        ),
+        (
+            "other.txt",
+            "The build uses two runners and it is quick at that.",
+        ),
+    ]);
+    let first = claim(
+        "Mira prefers quiet rooms.",
+        "quiet rooms",
+        "ADD",
+        None,
+        None,
+        None,
+    );
+    let mut archive = claim(
+        "The invoice archive holds seven years.",
+        "seven years",
+        "ADD",
+        None,
+        None,
+        None,
+    );
+    archive["subject"] = json!("invoice archive");
+    archive["relation"] = json!("holds");
+    for claim in [first, archive] {
+        let draft = f.propose("file:notes.txt", claim);
+        f.review(&draft, "approve", json!({})).unwrap();
+    }
+    let target = f.active("quiet rooms");
+    let offered = |source: &str| -> Vec<Value> {
+        f.prepare(json!({"source_id":source}))["context"]["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].clone())
+            .collect()
+    };
+    assert_eq!(offered("file:later.txt"), [target["id"].clone()]);
+    assert_eq!(offered("file:other.txt"), [] as [Value; 0]);
+    assert_eq!(
+        offered("file:notes.txt").len(),
+        2,
+        "its own claims, as before"
+    );
+    // The later session can now replace what the earlier one said.
+    let mut next = claim(
+        "Mira now prefers sunny rooms.",
+        "sunny rooms",
+        "SUPERSEDE",
+        Some(s(&target, "id")),
+        None,
+        None,
+    );
+    next["evidence"][0]["id"] = json!("file:later.txt");
+    let draft = f.propose("file:later.txt", next);
+    f.review(&draft, "approve", json!({})).unwrap();
+    f.active("sunny rooms");
+    let old = f.memory(&target["memory_id"]);
+    assert_eq!(old["state"], "retired", "{old}");
+}
+
 #[tokio::test]
 async fn a_session_that_leaves_no_room_to_ask_again_is_given_up() {
     let long = format!("{SESSION}user: {}\n", "word ".repeat(2_000));

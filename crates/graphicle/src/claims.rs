@@ -430,17 +430,7 @@ pub fn prepare(db: &Connection, repository: &Value, p: &Principal, args: &Value)
     if sources.is_empty() {
         return Err(Error::bad("No authorized sources to interpret"));
     }
-    let targets = current(db, repository, p)?
-        .into_iter()
-        .filter(|t| {
-            t["data"]["evidence"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|e| sources.iter().any(|d| d["id"] == e["id"]))
-        })
-        .take(12)
-        .collect::<Vec<_>>();
+    let targets = crate::claim_targets::offered(current(db, repository, p)?, &sources);
     let context = json!({"sources":sources,"source_state":memory::state(&docs),"targets":targets,"scope":repository["id"]});
     Ok(
         json!({"context":context,"sha256":digest(&context),"contract":native("interpretation.contract",json!({}))?,"model_calls":0}),

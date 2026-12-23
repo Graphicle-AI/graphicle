@@ -252,22 +252,10 @@ pub async fn extract(worker: &Worker, job: &Job) -> Result<Value> {
         ];
         // Prior observations are context, and only the current page can supply a
         // new assertion. Select relevant ones instead of taking the first N.
-        let query_words: BTreeSet<_> = graphicle_memory::text::words(s(chunk, "text"))
+        let mut selected: Vec<Value> = crate::claim_targets::relevant(&targets, s(chunk, "text"))
             .into_iter()
-            .collect();
-        let mut relevant: Vec<_> = targets
-            .iter()
-            .map(|t| {
-                let words = graphicle_memory::text::words(s(&t["data"], "statement"));
-                (t, words.iter().filter(|w| query_words.contains(*w)).count())
-            })
-            .filter(|(_, n)| *n > 0)
-            .collect();
-        relevant.sort_by(|(a, x), (b, y)| y.cmp(x).then(s(a, "id").cmp(s(b, "id"))));
-        let mut selected: Vec<Value> = relevant
-            .into_iter()
-            .take(12)
-            .map(|(t, _)| t.clone())
+            .take(crate::claim_targets::MAX_TARGETS)
+            .cloned()
             .collect();
         let sources = crate::evidence::claim_context(
             &base_sources,

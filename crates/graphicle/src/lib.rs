@@ -10,6 +10,7 @@ pub mod atlassian;
 pub mod auto_observe;
 mod cached_texts;
 pub mod capture;
+pub mod claim_targets;
 pub mod claims;
 pub mod cli;
 pub mod code_graph_arm;
