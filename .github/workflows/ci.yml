@@ -104,6 +104,15 @@ jobs:
       - name: Tests
         working-directory: ${{ matrix.dir }}
         run: cargo test --locked --all-targets ${{ matrix.features }}
+      # Its unit tests, then its calls against the program the step above
+      # built (with the TypeScript memory class, as the runners have Node).
+      - name: Python SDK tests
+        if: matrix.crate == 'graphicle'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/sdk-tests"
+          "$RUNNER_TEMP/sdk-tests/bin/python" -m pip install --quiet pytest==8.4.2
+          "$RUNNER_TEMP/sdk-tests/bin/python" -m pytest -q sdk/python/tests
+          "$RUNNER_TEMP/sdk-tests/bin/python" -m pytest -q crates/graphicle/tests/test_python_sdk.py
 
   windows:
     # Windows (preview): each crate in its own job, so each has its own target
