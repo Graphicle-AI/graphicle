@@ -26,9 +26,16 @@ python3 bench/many-projects/run.py --bin target/release/graphicle \
 ```
 
 The four stages after `serve_alone` run `--repeats` times each (3 by default);
-the others run once. With `--own-names-only` the pages name no function of
-another project, which leaves the search for such names out of the measured
-`link` jobs.
+the others run once.
+
+The pages come in two kinds, and a result must say which it used:
+
+- by default each page also names five functions of `lib00`, so the document
+  step of a `link` job searches the other projects for them;
+- with `--own-names-only` a page names only functions of its own project. Use
+  it to measure the linking of imports, or to include 0.1.28 in a comparison:
+  with 45 projects and pages of the first kind, the document step of 0.1.28 had
+  not ended when the 40 minutes of its stage were over.
 
 `<out>/<label>.json` holds every number, written after each stage. Memory is
 the peak resident set the kernel recorded: `VmHWM` for the server and the
