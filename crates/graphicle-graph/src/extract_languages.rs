@@ -2180,6 +2180,14 @@ fn swift_in_switch_context(node: tree_sitter::Node<'_>) -> bool {
 pub fn normalize_kotlin_explicit_backing_fields(source: &[u8]) -> Option<Vec<u8>> {
     static BACKING_FIELD: LazyLock<regex::bytes::Regex> =
         LazyLock::new(|| regex::bytes::Regex::new(r"^([ \t]*)field([ \t]*=)").unwrap());
+    // Without such a line there is nothing to rewrite, so the file is not
+    // parsed here on top of the extraction's own parse.
+    if !source
+        .split(|b| *b == b'\n')
+        .any(|line| BACKING_FIELD.is_match(line))
+    {
+        return None;
+    }
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&graphicle_tree_sitter_kotlin::LANGUAGE.into())
