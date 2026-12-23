@@ -23,8 +23,8 @@ in particular, ``AsyncClient.from_session(...)`` returns the client directly.
 Results that are SDK objects come back wrapped, so
 ``await client.project(...)`` is an :class:`AsyncProject`; other attributes (``id``, ``url``,
 ``namespace`` ...) are read directly, and ``.sync`` is the wrapped object. Calls may run
-concurrently; the service serializes writes, and a :class:`~graphicle_sdk.Memory` caches project and
-connector ids in plain dicts, which concurrent threads may fill twice but never corrupt.
+concurrently; the service serializes writes, and a :class:`~graphicle_sdk.Memory` serializes the
+session-connector lookup/create used by first writes while keeping cached write lookups lock-free.
 """
 from __future__ import annotations
 
