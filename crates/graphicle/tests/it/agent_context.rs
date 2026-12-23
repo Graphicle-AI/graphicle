@@ -305,3 +305,168 @@ fn a_captured_session_is_found_by_the_commit_made_in_it() {
     .unwrap();
     assert_eq!(f.command("session.commits", json!({})).unwrap()["total"], 0);
 }
+
+const CODE: &str = "import os\n\n\ndef load_rows(path):\n    return os.stat(path)\n\n\ndef other():\n    return 2\n";
+
+/// A project with [`CODE`], a reviewed decision that quotes `load_rows`, and
+/// `after` synced in its place.
+fn renamed_to(after: &[(&str, &str)]) -> (Fixture, Value) {
+    let mut f = Fixture::new(&[("rows.py", CODE)]);
+    jobs::drain_projection(&f.store, &f.repo).unwrap();
+    let note = f
+        .command(
+            "note",
+            json!({"title":"Rows are not cached","body":"load_rows reads the disk each time.","kind":"decision",
+                "evidence":[{"id":"file:rows.py","quote":"def load_rows(path):\n    return os.stat(path)"}]}),
+        )
+        .unwrap();
+    if !after.iter().any(|(path, _)| *path == "rows.py") {
+        std::fs::remove_file(f.root.join("rows.py")).unwrap();
+    }
+    f.write(after);
+    jobs::drain_projection(&f.store, &f.repo).unwrap();
+    (f, note)
+}
+
+fn memory(f: &Fixture, id: &Value) -> Value {
+    f.command("memories", json!({}))
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == *id)
+        .cloned()
+        .unwrap()
+}
+
+#[test]
+fn a_memory_of_a_renamed_symbol_gets_a_draft_and_never_a_new_link_by_itself() {
+    let (f, note) = renamed_to(&[("rows.py", &CODE.replace("load_rows", "read_rows"))]);
+    let stale = memory(&f, &note["id"]);
+    assert!(
+        stale["stale_reasons"]
+            .to_string()
+            .contains("symbol_missing:"),
+        "{stale}"
+    );
+    let made = f.command("learning.relink", json!({})).unwrap();
+    let draft = &made["drafts"][0];
+    assert_eq!(draft["memory_id"], note["id"], "{made}");
+    assert_eq!(draft["renamed_symbols"][0]["old_name"], "load_rows");
+    assert_eq!(draft["renamed_symbols"][0]["name"], "read_rows");
+    // The memory itself is as it was: withheld, until a member approves.
+    let waiting = memory(&f, &note["id"]);
+    assert_eq!(
+        (&waiting["revision"], &waiting["stale"]),
+        (&json!(1), &json!(true))
+    );
+    let shown = memory(&f, &draft["id"]);
+    assert_eq!(shown["state"], "draft");
+    assert_eq!(shown["stale"], false, "{shown}");
+    assert_eq!(shown["body"], note["body"]);
+    assert!(shown["data"]["warnings"].to_string().contains("read_rows"));
+    // Asking again gives the same draft.
+    let again = f
+        .command("learning.relink", json!({"memory_id":note["id"]}))
+        .unwrap();
+    assert_eq!(again["drafts"][0]["id"], draft["id"], "{again}");
+    assert_eq!(again["drafts"][0]["replayed"], true);
+    f.command(
+        "learning.review",
+        json!({"memory_id":draft["id"],"expected_revision":1,"decision":"approve",
+            "maintainer":"Ana","reason":"Same function, new name"}),
+    )
+    .unwrap();
+    let current = memory(&f, &note["id"]);
+    assert_eq!(
+        (&current["revision"], &current["stale"]),
+        (&json!(2), &json!(false))
+    );
+    assert_eq!(
+        current["data"]["symbols"][0]["identity"]["qualified_name"],
+        "read_rows"
+    );
+}
+
+#[test]
+fn a_rename_that_is_not_clear_gives_no_draft() {
+    let renamed = CODE.replace("load_rows", "read_rows");
+    let changed = renamed.replace("os.stat(path)", "os.stat(path).st_size");
+    let twice = format!("{renamed}\n\ndef scan_rows(path):\n    return os.stat(path)\n");
+    let gone = "import os\n\n\ndef other():\n    return 2\n";
+    for (case, after) in [
+        ("the code changed too", vec![("rows.py", changed.as_str())]),
+        ("two candidates", vec![("rows.py", twice.as_str())]),
+        ("removed", vec![("rows.py", gone)]),
+        ("moved as well", vec![("io/rows.py", renamed.as_str())]),
+    ] {
+        let (f, note) = renamed_to(&after);
+        let made = f.command("learning.relink", json!({})).unwrap();
+        assert_eq!(made["drafts"], json!([]), "{case}: {made}");
+        assert_eq!(
+            made["no_clear_rename"][0]["memory_id"], note["id"],
+            "{case}"
+        );
+        assert_eq!(memory(&f, &note["id"])["stale"], true, "{case}");
+    }
+}
+
+#[test]
+fn a_renamed_symbols_draft_keeps_the_other_links_and_does_not_guess() {
+    let relink = |before: &str, evidence: Value, extra: Value, after: &str| {
+        let mut f = Fixture::new(&[("rows.py", before)]);
+        jobs::drain_projection(&f.store, &f.repo).unwrap();
+        let mut args = json!({"title":"Rows","body":"How rows are read.","kind":"decision","evidence":evidence});
+        for (key, value) in extra.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        let note = f.command("note", args).unwrap();
+        f.write(&[("rows.py", after)]);
+        jobs::drain_projection(&f.store, &f.repo).unwrap();
+        let made = f.command("learning.relink", json!({})).unwrap();
+        (f, note, made)
+    };
+    let quote = |text: &str| json!([{"id":"file:rows.py","quote":text}]);
+    let load = quote("    return os.stat(path)");
+    // Another symbol named without a quote stays linked beside the new name,
+    // and a change to it withholds the memory as before.
+    let other = json!({"symbols":[{"path":"rows.py","qualified_name":"other"}]});
+    let after = CODE.replace("load_rows", "read_rows");
+    let (mut f, note, made) = relink(CODE, load.clone(), other.clone(), &after);
+    let draft = &made["drafts"][0];
+    f.command(
+        "learning.review",
+        json!({"memory_id":draft["id"],"expected_revision":1,"decision":"approve","maintainer":"Ana","reason":"Read"}),
+    )
+    .unwrap();
+    assert_eq!(memory(&f, &note["id"])["stale"], false);
+    f.write(&[("rows.py", &after.replace("return 2", "return 3"))]);
+    jobs::drain_projection(&f.store, &f.repo).unwrap();
+    assert_eq!(memory(&f, &note["id"])["stale"], true);
+    // It changed together with the rename: nothing is drafted over it.
+    let (_, _, made) = relink(
+        CODE,
+        load.clone(),
+        other,
+        &after.replace("return 2", "return 3"),
+    );
+    assert_eq!(made["drafts"], json!([]), "{made}");
+    // Deleted beside a twin that was there before.
+    let twin = format!("{CODE}\n\ndef scan_rows(path):\n    return os.stat(path)\n");
+    let left = twin.replace("def load_rows(path):\n    return os.stat(path)\n\n\n", "");
+    let quoted = quote("def load_rows(path):\n    return os.stat(path)");
+    let (_, note, made) = relink(&twin, quoted.clone(), json!({}), &left);
+    assert_eq!(made["drafts"], json!([]), "{made}");
+    assert_eq!(made["no_clear_rename"][0]["memory_id"], note["id"]);
+    // A class is compared by its first lines only, so it is never clear.
+    let class = |name: &str, method: &str| {
+        format!("class {name}:\n    def {method}(self):\n        return 1\n")
+    };
+    let (_, _, made) = relink(
+        &class("AuthGuard", "check"),
+        quote("class AuthGuard:"),
+        json!({}),
+        &class("RequestLog", "write"),
+    );
+    assert_eq!(made["drafts"], json!([]), "{made}");
+}

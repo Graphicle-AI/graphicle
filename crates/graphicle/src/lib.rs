@@ -104,6 +104,7 @@ pub mod store;
 pub mod store_compat;
 pub mod structured_memory;
 pub mod symbol_links;
+pub mod symbol_renames;
 pub mod symbols;
 pub mod temporal_graph;
 pub mod terminal;
