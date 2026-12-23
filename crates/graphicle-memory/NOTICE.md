@@ -70,6 +70,8 @@ Later revision https://github.com/vectorize-io/hindsight/tree/eb021da3b2501911e4
 
 Later revision https://github.com/vectorize-io/hindsight/tree/eb021da3b2501911e4b57c82b3de1123572a200e: `resolve_section_anchor` (an `add_section` anchor may name a section added earlier in the batch, a slug or a heading) and the wrong-section block report of `resolve_block`, from `hindsight_api/engine/reflect/delta_ops.py`, adapted in `src/document.rs` (`document.delta`).
 
+Later revision https://github.com/vectorize-io/hindsight/tree/3f0792309cf32b0114750930c9ce398d8705fac0: sections added after one anchor keep their order (`apply_operations` in `hindsight_api/engine/reflect/delta_ops.py`), adapted in `src/document.rs` (`document.delta`).
+
 License and notices: licenses/vectorize-io__hindsight__LICENSE.txt
 
 ## Retrieval designs read 2026-09-30
