@@ -32,6 +32,7 @@ mod code_relationships;
 mod composition;
 mod connector_reuse;
 mod connector_sync;
+mod conversations;
 mod core_limits;
 mod cross_repo;
 mod data_dir;

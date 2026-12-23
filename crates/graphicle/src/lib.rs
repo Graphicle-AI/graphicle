@@ -18,6 +18,7 @@ pub mod codex_config;
 pub mod composition;
 pub mod computer;
 pub mod connectors;
+pub mod conversations;
 pub mod core_capabilities;
 pub mod db;
 pub mod db_tls;

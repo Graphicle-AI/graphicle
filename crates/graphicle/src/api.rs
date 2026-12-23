@@ -1228,6 +1228,8 @@ pub const CORE_OPERATIONS: &[&str] = &[
     "connector.sharing",
     "connector.state",
     "context",
+    "conversation.delete",
+    "conversation.store",
     "coverage.upload",
     "credential.list",
     "credential.remove",
@@ -1518,6 +1520,8 @@ pub(crate) fn dispatch(
             string(args, "account_id", 100)?,
         ),
         "connector.schedule" => store.connector_schedule(workspace, capability, args),
+        "conversation.store" => store.conversation_store(workspace, capability, args),
+        "conversation.delete" => store.conversation_delete(workspace, capability, args),
         "connector.state" | "connector.delete" | "source.forget" | "project.delete"
         | "storage.prune" | "retention.apply" => store.maintain(workspace, capability, operation, args),
         "files" | "memories" | "memory.history" | "memory.export" | "memory.template"
@@ -1857,6 +1861,27 @@ pub fn core_mcp_tools(learning: bool, work_state: bool) -> Vec<McpTool> {
             &[],
             false,
         ), "work_state.read", false));
+        let mut store = tool(
+            "store_conversation",
+            "Store a conversation word for word as a source of this project, which recall can then quote. Leave conversation_id out to store a new one, with the date it took place if you know it; give the id of a stored conversation to add these messages to its end, sending only the new ones. The same conversation again is stored once. Private spans are dropped and credentials redacted. It is a source, not a reviewed memory. Store only what the user asked you to keep.",
+            json!({"messages":{"type":"array","minItems":1,"maxItems":crate::conversations::MAX_MESSAGES,"items":{"type":"object","properties":{"role":{"type":"string","minLength":1,"maxLength":60,"description":"who speaks: user, assistant, ..."},"name":{"type":"string","maxLength":200,"description":"the speaker's name"},"content":{"type":"string"}},"required":["role","content"],"additionalProperties":false}},
+                "date":{"type":"string","maxLength":100,"description":"when the conversation took place, for example 2026-05-01 or 2026-05-01T18:30:00-07:00"},
+                "conversation_id":{"type":"string","maxLength":300,"description":"add the messages to this stored conversation"}}),
+            &["messages"],
+            true,
+        );
+        // Adding the same messages to a conversation twice stores them twice.
+        store["annotations"]["idempotentHint"] = json!(false);
+        tools.push(McpTool::new(store, "conversation.store", false));
+        let mut delete = tool(
+            "delete_conversation",
+            "Delete one conversation that store_conversation stored, by its conversation_id, with everything derived from it. It cannot be undone, and the same conversation is not stored again. Other sources and captured sessions cannot be deleted here. Only when the user asks for it.",
+            json!({"conversation_id":{"type":"string","maxLength":300,"description":"the conversation_id that store_conversation returned, or the source ID recall cites it by"}}),
+            &["conversation_id"],
+            true,
+        );
+        delete["annotations"]["destructiveHint"] = json!(true);
+        tools.push(McpTool::new(delete, "conversation.delete", false));
     }
     tools.extend(crate::graph_tools::tools(false));
     // After the tools of 0.1.0's one server, which keep their order.

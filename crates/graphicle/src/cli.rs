@@ -179,7 +179,8 @@ enum Command {
         hooks: bool,
         /// Also give the client the work-state tools (`work_state_write`,
         /// `work_state_read`) for its own to-do lists. Open items appear,
-        /// labelled unreviewed, in the session-start context.
+        /// labelled unreviewed, in the session-start context. The tools that
+        /// store and delete conversations come with them.
         #[arg(long)]
         work_state: bool,
         /// Set the agent up for the code graph as well, as setup does: an
@@ -713,7 +714,8 @@ enum Command {
         #[arg(long)]
         allow_learning: bool,
         /// Publish `work_state_write` and `work_state_read`: the agent's own
-        /// to-do lists, stored per project and shown at session start. Not
+        /// to-do lists, stored per project and shown at session start; and
+        /// `store_conversation` and `delete_conversation`. Not
         /// with --workspace, which has no project to keep them in.
         #[arg(long, conflicts_with = "workspace")]
         work_state: bool,
