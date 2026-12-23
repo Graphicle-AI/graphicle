@@ -97,8 +97,8 @@ impl Store {
             match operation {
                 "files"=>{
                     let prefix=args["prefix"].as_str().unwrap_or("");let offset=integer(args,"offset",0,100000)?;let limit=integer(args,"limit",100,500)?.max(1);
-                    let docs=memory::documents(db,&repository,p)?;let matching:Vec<_>=docs.iter().filter(|d|s(d,"path").starts_with(prefix)).collect();
-                    let files:Vec<_>=matching.iter().skip(offset).take(limit).map(|d|json!({"id":d["id"],"path":d["path"],"title":d["title"],"sha256":d["sha256"],"source_kind":d["source_kind"],"bytes":s(d,"content").len()})).collect();
+                    let docs=memory::listing(db,&repository,p)?;let matching:Vec<_>=docs.iter().filter(|d|s(d,"path").starts_with(prefix)).collect();
+                    let files:Vec<_>=matching.iter().skip(offset).take(limit).map(|d|json!({"id":d["id"],"path":d["path"],"title":d["title"],"sha256":d["sha256"],"source_kind":d["source_kind"],"bytes":d["bytes"]})).collect();
                     Ok(json!({"files":files,"total":matching.len(),"next_offset":if offset+limit<matching.len(){Some(offset+limit)}else{None},"snapshot":repository["snapshot"]}))
                 },
                 "memories"=>Ok(json!(memory::list(db,&repository,p,args["include_retired"]==true)?)),

@@ -2671,7 +2671,6 @@ impl Store {
     pub fn read_project_source(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
         self.authorized_read(workspace, token, "read", |db, p| {
             let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-            let docs = memory::documents(db, &repository, p)?;
             let identifier = args["source_id"]
                 .as_str()
                 .map(str::to_string)
@@ -2688,9 +2687,7 @@ impl Store {
                 let doc=json!({"id":identifier,"path":path,"title":path,"sha256":sha,"version":sha,"snapshot":snapshot,"source_kind":"repository_file","content":original["content"],"recorded_at":null,"observed_at":saved["created_at"],"authority":"historical_original_source"});
                 return memory::read_source(&doc,args);
             }
-            let source = docs
-                .iter()
-                .find(|d| s(d, "id") == identifier)
+            let source = memory::document(db, &repository, p, &identifier)?
                 .ok_or_else(|| Error::bad("Source unavailable"))?;
             if args
                 .get("sha256")
@@ -2700,7 +2697,7 @@ impl Store {
                     "Source changed; retrieve its current reference",
                 ));
             }
-            memory::read_source(source, args)
+            memory::read_source(&source, args)
         })
     }
 }

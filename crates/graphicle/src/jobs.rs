@@ -943,8 +943,9 @@ fn still_valid(db: &Connection, job: &Job) -> Result<(Principal, Value)> {
     )?;
     let repository = repo(db, &p, &job.repository)?;
     if !source_task(&job.kind) {
-        // One read of the sources serves both checks.
-        let documents = memory::documents(db, &repository, &p)?;
+        // One listing of the sources serves both checks. A job runs them at
+        // every step, so the text of the sources is not read again.
+        let documents = memory::listing(db, &repository, &p)?;
         if memory::state(&documents) != s(&job.payload, "source_state") {
             return Err(Error::conflict(
                 "Sources or source access changed during the job",
