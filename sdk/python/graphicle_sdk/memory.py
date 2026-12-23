@@ -27,7 +27,7 @@ search into a system prompt of numbered, exactly quoted excerpts. ``search`` and
 take a filters form (``filters={"user_id": ...}``, ``top_k=...``) and also a top-level form
 (``user_id=...``, ``limit=...``). Results are dicts
 (``{"results": [{"id", "memory", "hash", "metadata", "score", "created_at", "updated_at",
-"user_id"/"agent_id"/"run_id"}]}``) with a few Graphicle fields added.
+"conversation_date", "user_id"/"agent_id"/"run_id"}]}``) with a few Graphicle fields added.
 
 How the facade maps onto Graphicle
 ----------------------------------
@@ -92,7 +92,9 @@ Behaviour notes (read before migrating)
    ``actor_id`` filters. Metadata filters match values exactly, or ``"*"`` for "key present".
    ``show_expired`` is accepted and ignored: nothing expires.
 9. ``created_at`` is recorded by this SDK when a session is first added; ``updated_at`` is the
-   service's observation time of the current version. ``hash`` is the SHA-256 of the whole stored
+   service's observation time of the current version. ``conversation_date`` is when the
+   conversation took place: the ``timestamp`` given to add(), as its date line states it, or
+   ``None``. ``hash`` is the SHA-256 of the whole stored
    session, not of the excerpt. System messages are stored like any other role; non-text content
    parts (images) are not stored.
 
@@ -569,12 +571,16 @@ class Memory:
                     return project, source_id
         return None
 
-    def _item(self, record: Mapping[str, Any], memory_id: str, text: str, **extra: Any) -> Dict[str, Any]:
+    def _item(self, record: Mapping[str, Any], memory_id: str, text: str, opening: Optional[str],
+              **extra: Any) -> Dict[str, Any]:
+        """One result; ``opening`` is the session's first paragraph, where its date line is."""
         stored = record.get("metadata") or {}
         item: Dict[str, Any] = {
             "id": memory_id, "memory": text, "hash": record.get("sha256"),
             "metadata": stored.get("metadata") or None,
             "created_at": stored.get("created_at"), "updated_at": record.get("observed_at"),
+            "conversation_date": (_date_line(opening) or _title_date(record.get("title"))
+                                  or record.get("recorded_at")),
         }
         for key in SCOPES:
             if stored.get(key):
@@ -740,7 +746,11 @@ class Memory:
                 if span in seen:  # the same words from a second copy of the session
                     continue
                 seen.add(span)
-                item = self._item(dict(source, sha256=excerpt.get("sha256")), memory_id, excerpt["text"],
+                opening = (excerpt["text"] if not excerpt.get("byte_start")
+                           else (excerpt.get("source_context") or {}).get("text"))
+                record = dict(source, sha256=excerpt.get("sha256"), title=excerpt.get("title"),
+                              recorded_at=excerpt.get("recorded_at"))
+                item = self._item(record, memory_id, excerpt["text"], opening,
                                   score=None, rank=len(results) + 1, source_id=excerpt["id"],
                                   byte_start=excerpt.get("byte_start"), byte_end=excerpt.get("byte_end"),
                                   total_bytes=excerpt.get("total_bytes"))
@@ -760,7 +770,8 @@ class Memory:
 
         Takes the scope arguments of :meth:`search` (``filters={"user_id": ...}`` or
         ``user_id=...``). Each excerpt is quoted exactly with its ``source_id`` and byte range,
-        so an answer citing ``[n]`` can be checked later with ``Project.read``. ``instructions``
+        so an answer citing ``[n]`` can be checked later with ``Project.read``, and with the date of
+        its conversation (or, when that is unknown, the day it was stored). ``instructions``
         replaces the opening paragraph. No model is called.
         """
         found = self.search(query, top_k=top_k, filters=filters, **kwargs)["results"]
@@ -771,9 +782,13 @@ class Memory:
         if not found:
             lines.append("No stored excerpt matched this request.")
         for number, hit in enumerate(found, 1):
-            recorded = f", recorded {hit['created_at']}" if hit.get("created_at") else ""
+            dated = ""
+            if hit.get("conversation_date"):
+                dated = f", conversation date {hit['conversation_date']}"
+            elif hit.get("created_at"):
+                dated = f", undated, stored {hit['created_at']}"
             lines.append(f"\n[{number}] {hit['source_id']} bytes {hit.get('byte_start')}-"
-                         f"{hit.get('byte_end')}{recorded}\n{str(hit['memory']).strip()}")
+                         f"{hit.get('byte_end')}{dated}\n{str(hit['memory']).strip()}")
         return "\n".join(lines)
 
     def get_all(self, *, filters: Optional[Mapping[str, Any]] = None, top_k: int = 20,
@@ -803,7 +818,7 @@ class Memory:
                     continue
                 seen.add(memory_id)
                 if self._matches(document.get("metadata") or {}, scope, conditions):
-                    results.append(self._item(document, memory_id, document["content"]))
+                    results.append(self._item(document, memory_id, document["content"], document["content"]))
                     if len(results) >= wanted:
                         break
             return {"results": results}
@@ -824,7 +839,7 @@ class Memory:
             if error.status == 400:
                 return None
             raise
-        return self._item(document, memory_id, document["content"], score=None)
+        return self._item(document, memory_id, document["content"], document["content"], score=None)
 
     def update(self, memory_id: str, text: Optional[str] = None,
                metadata: Optional[Mapping[str, Any]] = None, expiration_date: Any = None,

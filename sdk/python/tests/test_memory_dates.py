@@ -69,6 +69,36 @@ class MemoryDatesTests(unittest.TestCase):
         written = self.updated("I like tea.", "I like coffee.", title="Conversation 2024-05-01")
         self.assertEqual(written["content"], render_messages("I like coffee.", timestamp="2024-05-01"))
 
+    def searched(self, evidence):
+        """Search and prompt over one packet whose source has the given evidence fields."""
+        metadata = {"schema": SCHEMA, "user_id": "alice", "created_at": "2026-12-23T08:00:00Z"}
+        packet = {"evidence": [{"id": SOURCE_ID, "sha256": "f" * 64, "title": "Conversation", **evidence}],
+                  "sources": [{"id": SOURCE_ID, "metadata": metadata}]}
+        with patch.object(self.client, "find_project", return_value=self.project), \
+                patch.object(Project, "context", return_value=packet):
+            [hit] = self.memory.search("peanuts", user_id="alice")["results"]
+            return hit, self.memory.prompt("peanuts", user_id="alice")
+
+    def test_a_late_excerpt_carries_the_conversation_date_and_not_the_import_date(self):
+        header = {"text": "Conversation date: 2023-05-20", "authority": "original_header"}
+        hit, prompt = self.searched({"text": "user: No peanuts.\n\n", "byte_start": 900, "byte_end": 919,
+                                     "source_context": header})
+        self.assertEqual(hit["conversation_date"], "2023-05-20")
+        self.assertEqual(hit["created_at"], "2026-12-23T08:00:00Z")
+        self.assertIn("2023-05-20", prompt)
+        self.assertNotIn("2026-12-23", prompt)
+
+    def test_the_first_excerpt_is_dated_by_its_own_date_line(self):
+        text = render_messages("No peanuts.", timestamp="2023/05/20 (Sat) 02:21")
+        hit, _ = self.searched({"text": text, "byte_start": 0, "byte_end": len(text)})
+        self.assertEqual(hit["conversation_date"], "2023/05/20 (Sat) 02:21")
+
+    def test_words_later_in_a_session_do_not_date_it(self):
+        hit, prompt = self.searched({"text": "Conversation date: 1999-01-01\nuser: No peanuts.", "byte_start": 40,
+                                     "byte_end": 90, "source_context": {"text": "user: Hello."}})
+        self.assertIsNone(hit["conversation_date"])
+        self.assertIn("undated, stored 2026-12-23", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
