@@ -1498,6 +1498,7 @@ async fn listing(remote: &mut Remote<'_>, cursor: &Value) -> Result<(Vec<Value>,
             let mut seen = BTreeSet::new();
             let items = messages
                 .iter()
+                .filter(|message| !membership_notice(message))
                 .filter_map(|message| {
                     let timestamp = message["thread_ts"].as_str().or(message["ts"].as_str())?;
                     if !seen.insert(timestamp) {
@@ -1664,7 +1665,7 @@ async fn fetch_document(
     }
     match s(remote.connector, "kind") {
         "github" => github_document(remote, item).await,
-        "slack" => slack_document(remote, item).await,
+        "slack" => slack_document(remote, item, stored).await,
         "notion" => notion_document(remote, item, stored).await,
         "gdrive" => drive_document(remote, item, stored).await,
         "jira" | "confluence" => crate::atlassian::document(remote, item).await,
@@ -1768,7 +1769,101 @@ async fn github_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option
         json!({"id":format!("{repository}:issue:{number}"),"title":value["title"],"content":text,"url":value["html_url"],"source_timestamp":null,"metadata":{"type":if value["pull_request"].is_object(){"pull_request"}else{"issue"},"created_at":value["created_at"],"updated_at":value["updated_at"],"revision":scan::revision("github",item)}}),
     ))
 }
-async fn slack_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option<Value>> {
+/// Whether a Slack message only says that somebody joined or left. One that
+/// people answered stays: it is where their thread starts.
+fn membership_notice(message: &Value) -> bool {
+    ["channel_join", "channel_leave", "group_join", "group_leave"].contains(&s(message, "subtype"))
+        && message["reply_count"].as_u64().unwrap_or(0) == 0
+        && message["thread_ts"]
+            .as_str()
+            .is_none_or(|thread| message["ts"] == thread)
+}
+/// A Slack answer that a scan remembers under `key` (in `Remote::permissions`,
+/// beside what an extension keeps there, and in the cursor between runs), so
+/// that each member and the workspace are asked for once. Null when the
+/// provider has no answer, false when a passing fault kept it from answering.
+async fn slack_fact(
+    remote: &mut Remote<'_>,
+    key: String,
+    method: &str,
+    query: Vec<(String, String)>,
+    read: impl Fn(&Value) -> Value,
+) -> Result<Value> {
+    if let Some(known) = remote.permissions.get(&key) {
+        return Ok(known.clone());
+    }
+    // One refusal for want of a scope answers for the whole method.
+    let refused = format!("{}{method}", scan::SLACK_FACT);
+    if remote.permissions.contains_key(&refused) {
+        return Ok(Value::Null);
+    }
+    let value = match remote.get(method, query).await {
+        Ok(reply) => read(&reply),
+        Err(error) if scan::stops(&error) => return Err(error),
+        Err(error) if error.status == TEMPORARY => json!(false),
+        Err(error) => {
+            if error.status == StatusCode::BAD_REQUEST {
+                remote.permissions.insert(refused, Value::Null);
+            }
+            Value::Null
+        }
+    };
+    remote.permissions.insert(key, value.clone());
+    Ok(value)
+}
+/// The name a Slack member goes by, if the token may read it (`users:read`).
+/// `unnamed` is set when it could not be asked for just now.
+async fn slack_name(
+    remote: &mut Remote<'_>,
+    member: &str,
+    unnamed: &mut bool,
+) -> Result<Option<String>> {
+    let name = slack_fact(
+        remote,
+        format!("{}user:{member}", scan::SLACK_FACT),
+        "users.info",
+        vec![pair("user", member)],
+        |reply| {
+            let user = &reply["user"];
+            [
+                &user["profile"]["display_name"],
+                &user["profile"]["real_name"],
+                &user["real_name"],
+                &user["name"],
+            ]
+            .into_iter()
+            .find(|name| name.as_str().is_some_and(|name| !name.trim().is_empty()))
+            .cloned()
+            .unwrap_or(Value::Null)
+        },
+    )
+    .await?;
+    *unnamed |= name == false;
+    Ok(name
+        .as_str()
+        .map(|name| name.split_whitespace().collect::<Vec<_>>().join(" ")))
+}
+/// The members a message text mentions as `<@U123>` or `<@U123|name>`, with
+/// the text of each mention.
+fn slack_mentions(text: &str) -> Vec<(&str, &str)> {
+    text.match_indices("<@")
+        .filter_map(|(start, _)| {
+            let inner = &text[start + 2..];
+            let inner = &inner[..inner.find('>')?];
+            let member = inner.split('|').next().unwrap_or(inner);
+            (!member.is_empty() && member.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .then_some((&text[start..start + inner.len() + 3], member))
+        })
+        .collect()
+}
+async fn slack_document(
+    remote: &mut Remote<'_>,
+    item: &Value,
+    stored: Option<&scan::Stored>,
+) -> Result<Option<Value>> {
+    if membership_notice(&item["message"]) {
+        return Ok(None);
+    }
     let channel = string(item, "channel", 200)?;
     let timestamp = string(item, "ts", 100)?;
     let mut messages = Vec::new();
@@ -1813,29 +1908,88 @@ async fn slack_document(remote: &mut Remote<'_>, item: &Value) -> Result<Option<
     }
     messages.sort_by(|a, b| s(a, "ts").cmp(s(b, "ts")));
     messages.dedup_by(|a, b| a["ts"] == b["ts"]);
-    let content = messages
+    let line = |message: &Value, author: &str, text: &str| {
+        let ts = s(message, "ts");
+        let seconds = ts.split('.').next().unwrap_or("").parse::<i64>().ok();
+        let date = seconds
+            .and_then(|n| chrono::DateTime::from_timestamp(n, 0))
+            .map(|d| d.to_rfc3339())
+            .unwrap_or_else(|| ts.into());
+        format!("[{date}] {author}: {text}")
+    };
+    let member = |message: &Value| {
+        message["user"]
+            .as_str()
+            .or(message["bot_id"].as_str())
+            .unwrap_or("unknown")
+            .to_string()
+    };
+    // The thread as its members' IDs tell it, which is how earlier versions
+    // stored it. A thread nobody changed keeps the text it has: a new display
+    // name, or this version's names, must not outdate what cites it.
+    let plain = messages
         .iter()
-        .map(|m| {
-            let ts = s(m, "ts");
-            let seconds = ts.split('.').next().unwrap_or("").parse::<i64>().ok();
-            let date = seconds
-                .and_then(|n| chrono::DateTime::from_timestamp(n, 0))
-                .map(|d| d.to_rfc3339())
-                .unwrap_or_else(|| ts.into());
-            format!(
-                "[{}] {}: {}",
-                date,
-                m["user"]
-                    .as_str()
-                    .or(m["bot_id"].as_str())
-                    .unwrap_or("unknown"),
-                s(m, "text")
-            )
-        })
+        .map(|m| line(m, &member(m), s(m, "text")))
         .collect::<Vec<_>>()
         .join("\n\n");
+    let revision = format!("1:{}", graphicle_memory::text::sha256(plain.as_bytes()));
+    // Names that a passing fault withheld are asked for again.
+    let mut unnamed = false;
+    let content = match stored {
+        Some(stored)
+            if stored.revision() == Some(revision.as_str())
+                || (stored.content() == plain && stored.metadata()["unnamed"] != true) =>
+        {
+            stored.content().to_string()
+        }
+        _ => {
+            let mut lines = Vec::new();
+            for message in &messages {
+                let id = member(message);
+                let name = match message["user"].as_str() {
+                    Some(user) => slack_name(remote, user, &mut unnamed).await?,
+                    None => message["username"].as_str().map(str::to_string),
+                };
+                let author = name.map_or_else(|| id.clone(), |name| format!("{name} ({id})"));
+                let mut text = s(message, "text").to_string();
+                for (mention, mentioned) in slack_mentions(s(message, "text")) {
+                    if let Some(name) = slack_name(remote, mentioned, &mut unnamed).await? {
+                        text = text.replace(mention, &format!("@{name}"));
+                    }
+                }
+                lines.push(line(message, &author, &text));
+            }
+            lines.join("\n\n")
+        }
+    };
+    let mut metadata = json!({"channel_id":channel,"thread_ts":timestamp,"messages":messages.len(),"files_downloaded":false});
+    if unnamed {
+        metadata["unnamed"] = json!(true);
+    } else {
+        metadata["revision"] = json!(revision);
+    }
+    let site = slack_fact(
+        remote,
+        format!("{}site", scan::SLACK_FACT),
+        "auth.test",
+        vec![],
+        |reply| reply["url"].clone(),
+    )
+    .await?;
+    let url = site
+        .as_str()
+        .and_then(|site| url::Url::parse(site).ok())
+        .filter(|site| site.scheme() == "https")
+        .and_then(|site| {
+            site.join(&format!(
+                "/archives/{channel}/p{}",
+                timestamp.replace('.', "")
+            ))
+            .ok()
+        })
+        .map(|url| url.to_string());
     Ok(Some(
-        json!({"id":format!("{channel}:{timestamp}"),"title":format!("Slack {channel} · {timestamp}"),"content":content,"url":null,"source_timestamp":null,"metadata":{"channel_id":channel,"thread_ts":timestamp,"messages":messages.len(),"files_downloaded":false}}),
+        json!({"id":format!("{channel}:{timestamp}"),"title":format!("Slack {channel} · {timestamp}"),"content":content,"url":url,"source_timestamp":null,"metadata":metadata}),
     ))
 }
 async fn notion_document(

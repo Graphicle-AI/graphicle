@@ -282,7 +282,7 @@ Use **Sources → Add documents**, sync a folder, or configure a source in
 | Documents | PDF, DOCX, PPTX, XLS/XLSX/XLSB, ODS/ODT/ODP, EPUB in spine order, HTML and UTF-8 text |
 | Mac document helper | Scanned PDF and image OCR through Vision; legacy DOC/RTF through the OS document reader |
 | GitHub | Code/text files, issues and issue comments from one selected repository; full returned tree; truncated trees fail explicitly |
-| Slack | Selected channels, paginated history and full threads, with user IDs and timestamps |
+| Slack | Selected channels, paginated history and full threads, with user IDs and timestamps, members' names when the account may read them (`users:read`), and a link to the message |
 | Notion | Selected pages and nested blocks in document order; explicit sharing only |
 | Google Drive | Selected files or a folder with recursive subfolders; Google Docs, Sheets and Slides export; supported binary documents |
 | Jira Cloud | JQL-selected issues, paginated comments, attributed text from Atlassian Document Format and original timestamps; explicitly authorized copies |

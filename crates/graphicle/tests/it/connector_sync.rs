@@ -1023,6 +1023,117 @@ async fn an_unchanged_notion_page_is_read_again_only_when_its_date_cannot_tell()
     }
 }
 
+// ---- Slack
+
+fn slack(asked: &Asked) -> Reply {
+    match asked.path.as_str() {
+        "/conversations.history" => ok(json!({"ok":true,"messages":[
+            {"ts":"103.1","subtype":"channel_join","user":"U3","text":"<@U3> has joined the channel"},
+            {"ts":"102.1","user":"U2","text":"Lunch is at noon."},
+            {"ts":"100.1","user":"U1","text":"Ask <@U2> about the door.","reply_count":1}]})),
+        "/conversations.replies" => ok(json!({"ok":true,"messages":[
+            {"ts":"100.1","user":"U1","text":"Ask <@U2> about the door."},
+            {"ts":"101.1","user":"U2","text":"Use the north one."}]})),
+        "/users.info" => match asked.q("user") {
+            "U1" => ok(
+                json!({"ok":true,"user":{"id":"U1","name":"mira","profile":{"display_name":"Mira"}}}),
+            ),
+            "U2" => ok(
+                json!({"ok":true,"user":{"id":"U2","name":"arun","profile":{"display_name":"","real_name":"Arun Rao"}}}),
+            ),
+            _ => ok(json!({"ok":false,"error":"user_not_found"})),
+        },
+        "/auth.test" => ok(json!({"ok":true,"url":"https://team.slack.test/","user_id":"U9"})),
+        _ => missing(),
+    }
+}
+
+#[tokio::test]
+async fn slack_messages_name_their_authors_and_link_to_the_message() {
+    let provider = Provider::new(slack).await;
+    let f = Fixture::new("slack", &provider, json!({"channels":["C1"]}));
+    f.synced().await;
+    let stored = f.readable();
+    assert_eq!(stored.len(), 2, "no document for a join: {stored:?}");
+    let thread = &stored["C1:100.1"];
+    assert!(
+        thread.contains("Mira (U1): Ask @Arun Rao about the door."),
+        "{thread}"
+    );
+    assert!(
+        thread.contains("Arun Rao (U2): Use the north one."),
+        "{thread}"
+    );
+    assert_eq!(
+        f.documents("url")["C1:100.1"],
+        "https://team.slack.test/archives/C1/p1001"
+    );
+    // Each name is asked for once.
+    let asked = provider.asked();
+    assert_eq!(asked.iter().filter(|p| *p == "/users.info").count(), 2);
+    // A new display name does not rewrite what is stored.
+    provider.becomes(|asked| {
+        if asked.path == "/users.info" {
+            return ok(json!({"ok":true,"user":{"name":"renamed"}}));
+        }
+        slack(asked)
+    });
+    f.synced().await;
+    assert_eq!(f.readable(), stored);
+}
+
+/// A token without `users:read` keeps the member IDs, as before; so does a
+/// thread that an earlier version stored and nobody changed since.
+#[tokio::test]
+async fn slack_ids_stay_without_the_scope_and_in_threads_already_stored() {
+    let provider = Provider::new(|asked| {
+        if asked.path == "/users.info" || asked.path == "/auth.test" {
+            return ok(json!({"ok":false,"error":"missing_scope"}));
+        }
+        slack(asked)
+    })
+    .await;
+    let f = Fixture::new("slack", &provider, json!({"channels":["C1"]}));
+    f.synced().await;
+    let stored = f.readable();
+    assert!(stored["C1:100.1"].contains("U1: Ask <@U2> about the door."));
+    // As an earlier version left it: no revision beside the text.
+    let db = f.store.connect().unwrap();
+    for row in store::rows(&db, "SELECT id,metadata FROM am_connector_docs", []).unwrap() {
+        let mut metadata: Value = serde_json::from_str(s(&row, "metadata")).unwrap();
+        metadata["provider_metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("revision");
+        db.execute(
+            "UPDATE am_connector_docs SET metadata=? WHERE id=?",
+            params![metadata.to_string(), s(&row, "id")],
+        )
+        .unwrap();
+    }
+    drop(db);
+    provider.becomes(slack);
+    f.synced().await;
+    assert_eq!(f.readable(), stored);
+}
+
+/// A thread deleted between the listing and its own request.
+#[tokio::test]
+async fn a_deleted_slack_thread_does_not_stop_the_scan() {
+    let provider = Provider::new(slack).await;
+    let f = Fixture::new("slack", &provider, json!({"channels":["C1"]}));
+    f.synced().await;
+    provider.becomes(|asked| {
+        if asked.path == "/conversations.replies" {
+            return ok(json!({"ok":false,"error":"thread_not_found"}));
+        }
+        slack(asked)
+    });
+    f.synced().await;
+    let stored = f.readable();
+    assert_eq!(stored.keys().collect::<Vec<_>>(), ["C1:102.1"]);
+}
+
 // ---- Settings of a pending scan
 
 /// `connector.observe` changes the configuration under a pending scan. That

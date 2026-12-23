@@ -21,6 +21,10 @@ const FAULTS: usize = 3;
 const MAX_REQUESTS: usize = 256;
 /// The longest wait a provider can ask for: one day.
 const MAX_WAIT: u64 = 86400;
+/// How the keys of the Slack answers a scan remembers start
+/// (`super::slack_fact`).
+pub(super) const SLACK_FACT: &str = "slack-fact:";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trouble {
     /// The job, its budget, a rate limit, the store or the credential.
@@ -50,6 +54,10 @@ fn trouble(error: &Error) -> Trouble {
         },
         _ => Trouble::Stop,
     }
+}
+/// Whether a failed request ends the run, whatever it was for.
+pub(super) fn stops(error: &Error) -> bool {
+    matches!(trouble(error), Trouble::Stop | Trouble::Unauthorized)
 }
 fn out_of_budget(error: &Error) -> bool {
     error.message.starts_with(BUDGET)
@@ -96,6 +104,9 @@ impl Stored {
             }
         }
         Ok(Some(Self(row)))
+    }
+    pub(super) fn content(&self) -> &str {
+        s(&self.0, "content")
     }
     /// The provider's mark of the version the copy was read from. Copies of
     /// earlier versions of this program have none and are read once more.
@@ -363,7 +374,12 @@ async fn scan(worker: &Worker, job: &Job, connector: &Value, cursor: &mut Value)
         } else {
             limit
         },
-        permissions: BTreeMap::new(),
+        permissions: cursor["facts"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
     };
     // Whether the provider answered in this run, and its faults since.
     let mut answered = false;
@@ -445,6 +461,7 @@ async fn scan(worker: &Worker, job: &Job, connector: &Value, cursor: &mut Value)
         let id = document_id(connector, &item);
         let before = remote.calls;
         let read = read_item(&mut remote, &scan, &item, id.as_deref()).await;
+        let learned = keep_facts(&remote, cursor);
         // The fault that puts this item off until the others are read.
         let mut fault = None;
         let outcome = match read {
@@ -459,7 +476,7 @@ async fn scan(worker: &Worker, job: &Job, connector: &Value, cursor: &mut Value)
             Err(error) => match trouble(&error) {
                 Trouble::Stop if out_of_budget(&error) => {
                     // The next run starts with this item and a whole budget.
-                    if before > 0 {
+                    if before > 0 || learned {
                         save(worker, job, connector, cursor)?;
                         break;
                     }
@@ -483,7 +500,12 @@ async fn scan(worker: &Worker, job: &Job, connector: &Value, cursor: &mut Value)
                     }
                     Some(Outcome::Skipped(error, Fate::Kept))
                 }
-                Trouble::Stop => return Err(error),
+                Trouble::Stop => {
+                    if learned {
+                        save(worker, job, connector, cursor)?;
+                    }
+                    return Err(error);
+                }
                 // Without the document's id the refusal cannot be held to it.
                 Trouble::Unauthorized => {
                     withhold(worker, job, connector)?;
@@ -773,6 +795,20 @@ fn progress(cursor: &mut Value) {
             cursor.remove(note);
         }
     }
+}
+/// Keep the Slack answers for the runs of this scan; whether there are new ones.
+fn keep_facts(remote: &Remote<'_>, cursor: &mut Value) -> bool {
+    let facts: serde_json::Map<String, Value> = remote
+        .permissions
+        .iter()
+        .filter(|(key, _)| key.starts_with(SLACK_FACT))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let learned = facts.len() > cursor["facts"].as_object().map_or(0, |known| known.len());
+    if learned {
+        cursor["facts"] = Value::Object(facts);
+    }
+    learned
 }
 fn write_cursor(db: &Connection, connector: &Value, cursor: &Value) -> Result<()> {
     db.execute(
