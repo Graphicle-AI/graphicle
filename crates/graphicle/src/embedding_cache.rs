@@ -16,12 +16,14 @@
 //! ([`Cache::get_in`]), so no namespace learns from a hit what another
 //! embedded, also when two workspaces, or two stores sharing the file, use the
 //! same namespace name. Deleting a namespace deletes its key space
-//! ([`forget_namespace`]).
+//! ([`forget_namespace`]), and forgetting a source deletes the entries of its
+//! texts ([`forget_texts`]).
 use crate::db::{Connection, OptionalExtension, params, types::ValueRef};
 use crate::memory_scope::MemoryScope;
 use crate::platform::CanonicalExt;
 use crate::{Error, Result};
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -185,13 +187,51 @@ impl Cache {
             "DELETE FROM am_embedding_cache WHERE substr(model_key,1,8)='passage:' AND length(model_key)>length(CAST(?1 AS TEXT)) AND substr(model_key,length(model_key)-length(CAST(?1 AS TEXT))+1)=CAST(?1 AS TEXT)",
             params![suffix],
         )?;
-        // Flush deleted pages' prior images out of the SQLite WAL file.
+        self.flush(removed);
+        Ok(removed)
+    }
+
+    /// Delete the entries of these texts ([`text_key`]) under every model
+    /// key and in every key space: the texts were forgotten, whoever embedded
+    /// them. Returns how many entries were removed.
+    pub fn forget_texts(&self, texts: &BTreeSet<String>) -> Result<usize> {
+        if texts.is_empty() {
+            return Ok(0);
+        }
+        // The key spaces, one index seek each: a scan would read every vector.
+        let mut spaces = Vec::new();
+        let mut after = String::new();
+        while let Some(space) = self.db.query_row(
+            "SELECT min(model_key) FROM am_embedding_cache WHERE model_key>?",
+            [&after],
+            |row| row.get::<_, Option<String>>(0),
+        )? {
+            after.clone_from(&space);
+            spaces.push(space);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let mut removed = 0;
+        for space in &spaces {
+            for text in texts {
+                removed += tx.execute(
+                    "DELETE FROM am_embedding_cache WHERE model_key=? AND text_sha256=?",
+                    params![space, text],
+                )?;
+            }
+        }
+        tx.commit()?;
+        self.flush(removed);
+        Ok(removed)
+    }
+
+    /// After `removed` entries were deleted: flush their pages' prior images
+    /// out of the SQLite WAL file.
+    fn flush(&self, removed: usize) {
         if removed > 0 && self.db.engine() == crate::db::Engine::Sqlite {
             let _ = self
                 .db
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         }
-        Ok(removed)
     }
 }
 
@@ -209,6 +249,25 @@ pub fn forget_namespace(workspace: &str, namespace: &str) -> Result<Option<usize
         return Ok(None);
     };
     cache.forget_in(workspace, namespace).map(Some)
+}
+
+/// Delete, from the cache named by [`ENV`], the entries of these texts
+/// ([`Cache::forget_texts`]). `None` when no cache is configured.
+pub fn forget_texts(texts: &BTreeSet<String>) -> Result<Option<usize>> {
+    let Some(cache) = Cache::from_env("")? else {
+        return Ok(None);
+    };
+    cache.forget_texts(texts).map(Some)
+}
+
+/// Whether [`ENV`] names a cache.
+pub fn configured() -> bool {
+    std::env::var_os(ENV).is_some_and(|path| !path.is_empty())
+}
+
+/// The name an embedded text has in the cache.
+pub fn text_key(text: &str) -> String {
+    sha(text)
 }
 
 /// Restricts the files before the first live connection, and holds that

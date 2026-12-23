@@ -1119,6 +1119,8 @@ pub fn redact_stored(db: &Connection) -> Result<usize> {
     )?;
     let pattern = rules_pattern();
     let mut cleaned = 0;
+    // The vectors of the texts as they were, in a shared embedding cache.
+    let mut cached = crate::cached_texts::Texts::when_cached();
     for connector in capture_connectors(db)? {
         let identifier = s(&connector, "id");
         let repository = s(&connector, "repository_id");
@@ -1153,8 +1155,11 @@ pub fn redact_stored(db: &Connection) -> Result<usize> {
                 "UPDATE am_connector_docs SET content=?,sha256=?,metadata=? WHERE connector_id=? AND id=?",
                 params![content, sha, metadata, identifier, id],
             )?;
-            redact_versions(db, identifier, id)?;
+            redact_versions(db, identifier, id, cached.as_mut())?;
             if changed {
+                if let Some(cached) = &mut cached {
+                    cached.version(s(&row, "content"), s(&row, "metadata"))?;
+                }
                 let source = crate::invalidation::connector_document_id(identifier, id);
                 crate::invalidation::document_changed(
                     db,
@@ -1193,13 +1198,22 @@ pub fn redact_stored(db: &Connection) -> Result<usize> {
         }
     }
     transaction.commit()?;
+    // Best effort: a cache that cannot be opened must not keep the store shut.
+    if let Some(cached) = cached {
+        let _ = cached.remove();
+    }
     Ok(cleaned)
 }
 
 /// Every stored version of one captured turn under the current rules. A
 /// version's key includes its text's digest: when two versions become the
 /// same text, one row is kept.
-fn redact_versions(db: &Connection, connector: &str, document: &str) -> Result<()> {
+fn redact_versions(
+    db: &Connection,
+    connector: &str,
+    document: &str,
+    mut cached: Option<&mut crate::cached_texts::Texts>,
+) -> Result<()> {
     for row in rows(
         db,
         "SELECT sha256,content,metadata FROM am_connector_versions WHERE connector_id=? AND id=? ORDER BY created_at,sha256",
@@ -1210,6 +1224,9 @@ fn redact_versions(db: &Connection, connector: &str, document: &str) -> Result<(
         else {
             continue;
         };
+        if changed && let Some(cached) = cached.as_deref_mut() {
+            cached.version(s(&row, "content"), s(&row, "metadata"))?;
+        }
         let sha = graphicle_memory::text::sha256(content.as_bytes());
         let taken = sha != old
             && !rows(

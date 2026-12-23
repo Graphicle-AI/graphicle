@@ -648,7 +648,7 @@ pub fn ranked(
 }
 
 /// A note with its verbatim quotes: the text `ranked` scores and embeds.
-fn keyed_text(note: &Value) -> String {
+pub(crate) fn keyed_text(note: &Value) -> String {
     let mut text = s(note, "text").to_owned();
     for quote in note["evidence"].as_array().into_iter().flatten() {
         text.push(' ');

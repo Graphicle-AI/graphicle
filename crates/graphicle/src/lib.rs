@@ -8,6 +8,7 @@ pub mod archive;
 pub mod archived;
 pub mod atlassian;
 pub mod auto_observe;
+mod cached_texts;
 pub mod capture;
 pub mod claims;
 pub mod cli;

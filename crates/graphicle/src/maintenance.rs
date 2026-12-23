@@ -50,6 +50,15 @@ pub(crate) fn delete_project(
     .map(|c| s(c, "id").to_string())
     .collect();
     crate::projection::enqueue(db, identifier, "project_deleted")?;
+    // A backup's own copy of the project shares the cache with the store, whose
+    // deletion cleans it.
+    if graph_cache
+        && let Some(mut cached) = crate::cached_texts::Texts::when_cached()
+        && let Some(project) = one(db, "SELECT * FROM repo_projects WHERE id=?", [identifier])?
+    {
+        cached.project(db, &project, &connectors)?;
+        removed["embedding_cache"] = cached.remove()?;
+    }
     removed["references"] =
         deletion::forget_project_references(db, &p.workspace, identifier, &connectors)?;
     if graph_cache && let Some(cache) = crate::graph_projection::cache_root(db, identifier) {
@@ -87,6 +96,69 @@ fn delete_with_copies(
     Ok(result)
 }
 
+/// Which derived records a deletion covers besides those that cite the
+/// documents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Covers {
+    /// Everything computed while the documents were visible: what someone who
+    /// asks to forget them expects.
+    Visible,
+    /// Only what names the documents: for a clean-up nobody asked for, which
+    /// must not take other work with it.
+    Named,
+}
+
+/// Forget the documents in `scope` in the caller's transaction: capture what
+/// is covered, forget what was derived from them, erase them, verify and
+/// sign. `policy` is what chose them, when it was not the caller by id.
+/// `None` when the store holds none of them.
+pub(crate) fn forget_documents(
+    db: &Connection,
+    p: &store::Principal,
+    repository: &Value,
+    scope: &Scope,
+    operation: &str,
+    policy: Option<&Value>,
+    covers: Covers,
+) -> Result<Option<(Value, Value)>> {
+    let identifier = s(repository, "id");
+    let started = now();
+    let mut plan = deletion::plan(db, &p.workspace, identifier, scope)?;
+    if covers == Covers::Named {
+        plan.by_name();
+    }
+    if operation != "connector.delete" && plan.sources() == 0 {
+        return Ok(None);
+    }
+    crate::projection::enqueue(
+        db,
+        identifier,
+        if operation == "connector.delete" {
+            "connector_deleted"
+        } else {
+            "source_forgotten"
+        },
+    )?;
+    let since = plan.since().map(str::to_string);
+    let mut forgotten = deletion::forget(db, &p.workspace, identifier, scope, since.as_deref())?;
+    if covers == Covers::Named {
+        forgotten["naming_records"] = deletion::forget_naming(db, identifier, scope)?;
+    }
+    let erased = deletion::erase(db, identifier, scope)?;
+    // In-process features and layouts of forgotten text go now, not at expiry.
+    graphicle_memory::cache::clear(identifier).map_err(Error::bad)?;
+    let derived = forgotten["memories"].clone();
+    let mut event = json!({"derived_records_removed":derived});
+    if operation == "retention.forget" {
+        event["retention"] = json!(true);
+    }
+    store::event(db, identifier, "source_forgotten", event)?;
+    let receipt = deletion::policy_receipt(
+        db, p, repository, operation, plan, &started, forgotten, erased, policy,
+    )?;
+    Ok(Some((derived, receipt)))
+}
+
 /// `retention.apply` with `sources`: forget the documents the policy selects
 /// through certified deletion (plan, forget, erase, verify), one receipt per
 /// batch of up to 1,000 documents, each carrying the policy. The caller must
@@ -98,7 +170,6 @@ fn apply_source_retention(
     repository: &Value,
     args: &Value,
 ) -> Result<Value> {
-    let identifier = s(repository, "id");
     let policy = crate::retention::SourcePolicy::from_args(args)?;
     let plan = crate::retention::source_plan(db, repository, &policy, chrono::Utc::now())?;
     if args["plan_hash"].as_str() != Some(plan.plan_hash.as_str()) {
@@ -114,35 +185,18 @@ fn apply_source_retention(
         for batch in listed.chunks(deletion::MAX_SCOPE_DOCUMENTS) {
             let scope =
                 Scope::document_set(connector, batch.iter().map(|d| (*d).clone()).collect());
-            let started = now();
-            let forget_plan = deletion::plan(db, &p.workspace, identifier, &scope)?;
-            if forget_plan.sources() == 0 {
-                continue;
-            }
-            crate::projection::enqueue(db, identifier, "source_forgotten")?;
-            let since = forget_plan.since().map(str::to_string);
-            let forgotten =
-                deletion::forget(db, &p.workspace, identifier, &scope, since.as_deref())?;
-            let erased = deletion::erase(db, identifier, &scope)?;
-            graphicle_memory::cache::clear(identifier).map_err(Error::bad)?;
-            store::event(
-                db,
-                identifier,
-                "source_forgotten",
-                json!({"derived_records_removed":forgotten["memories"],"retention":true}),
-            )?;
-            forgotten_documents += batch.len();
-            receipts.push(deletion::policy_receipt(
+            if let Some((_, receipt)) = forget_documents(
                 db,
                 p,
                 repository,
+                &scope,
                 "retention.forget",
-                forget_plan,
-                &started,
-                forgotten,
-                erased,
                 Some(&policy_value),
-            )?);
+                Covers::Visible,
+            )? {
+                forgotten_documents += batch.len();
+                receipts.push(receipt);
+            }
         }
     }
     Ok(json!({
@@ -172,19 +226,7 @@ impl Store {
                     one(db,"SELECT id FROM am_connectors WHERE repository_id=? AND id=?",params![identifier,connector])?.ok_or_else(||Error::bad("Connector unavailable"))?;
                     if operation!="connector.state" {
                         let scope=if operation=="connector.delete" {Scope::connector(connector)} else {Scope::documents(connector,&args["document_ids"])?};
-                        // Capture coverage first; forget, erase, verify and sign in one transaction.
-                        let started=now();
-                        let plan=deletion::plan(db,&p.workspace,identifier,&scope)?;
-                        if operation=="source.forget" && plan.sources()==0 {return Err(Error::bad("None of these documents exist in this connector"));}
-                        crate::projection::enqueue(db,identifier,if operation=="connector.delete" {"connector_deleted"} else {"source_forgotten"})?;
-                        let since=plan.since().map(str::to_string);
-                        let forgotten=deletion::forget(db,&p.workspace,identifier,&scope,since.as_deref())?;
-                        let erased=deletion::erase(db,identifier,&scope)?;
-                        // In-process features and layouts of forgotten text go now, not at expiry.
-                        graphicle_memory::cache::clear(identifier).map_err(Error::bad)?;
-                        let derived=forgotten["memories"].clone();
-                        store::event(db,identifier,"source_forgotten",json!({"derived_records_removed":derived}))?;
-                        let receipt=deletion::receipt(db,p,&repository,operation,plan,&started,forgotten,erased)?;
+                        let (derived,receipt)=forget_documents(db,p,&repository,&scope,operation,None,Covers::Visible)?.ok_or_else(||Error::bad("None of these documents exist in this connector"))?;
                         return Ok(json!({"deleted":true,"derived_records_removed":derived,"local_backups_are_separate":true,"receipt":receipt}));
                     }
                     let state=string(args,"state",20)?;

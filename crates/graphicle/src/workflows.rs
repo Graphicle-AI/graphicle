@@ -1233,6 +1233,16 @@ pub async fn embed(worker: &Worker, job: &Job) -> Result<Value> {
                 // An erase may have committed after the check above.
                 jobs::forget_cached_if_erased(&worker.store, job, &scope, cache)?;
             }
+            // A source or memory forgotten since its vector was stored above:
+            // the deletion cleaned the cache before these entries were written.
+            if let Err(error) = jobs::guarded_read(&worker.store, job, |_, _, _| Ok(())) {
+                let texts = batch
+                    .iter()
+                    .map(|text| crate::embedding_cache::text_key(text))
+                    .collect();
+                cache.forget_texts(&texts)?;
+                return Err(error);
+            }
         }
         done += batch.len();
         calls += 1;

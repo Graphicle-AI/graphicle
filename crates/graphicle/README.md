@@ -649,7 +649,10 @@ on its own, never in a batch, so a vector does not depend on what was embedded
 beside it. Share a cache only within one trust domain: it holds vectors derived
 from private text, and a hit shows that the same text was embedded before. On
 Unix the database and its sidecar files are restricted to the owner and opened
-without following file symlinks. The cache is off by default.
+without following file symlinks. Forgetting a source removes the vectors of its
+stored text, in every version, from the cache the program was given, and the
+receipt counts them (`removed.derived.embedding_cache`). The cache is off by
+default.
 
 ### Observer notes
 
