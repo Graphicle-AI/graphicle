@@ -1112,3 +1112,38 @@ async fn observer_context_reads_written_dates_only_when_asked_to() {
     let error = asked_by_date(json!({"dates":"yes"})).await.unwrap_err();
     assert_eq!(error.message, "dates must be true or false");
 }
+
+#[tokio::test]
+async fn sessions_dated_to_the_minute_or_with_a_spaced_offset_are_in_order() {
+    let day = |date: &str, line: &str| format!("Conversation date: {date}\n\nuser: {line}\n");
+    let files = [
+        (
+            "session-a.txt",
+            day("2026-05-03 09:15", "Third entry here."),
+        ),
+        (
+            "session-b.txt",
+            day("2026-05-02 18:00 +02:00", "Second entry here."),
+        ),
+        (
+            "session-c.txt",
+            day("2026/05/02 10:30", "First entry here."),
+        ),
+    ];
+    let named: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    let f = Fixture::new(&named);
+    let line = |text: &str| json!({"notes":[{"text":text,"quotes":[text]}]});
+    let m = mock(vec![
+        line("First entry here."),
+        line("Second entry here."),
+        line("Third entry here."),
+    ])
+    .await;
+    let round = f
+        .run(
+            &m,
+            json!({"kind":"observer_notes","include":["file:session-"]}),
+        )
+        .await;
+    assert_eq!(round["result"]["units"]["processed_now"], 3, "{round}");
+}

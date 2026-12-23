@@ -169,28 +169,10 @@ pub(crate) fn episode_order(doc: &Value) -> Option<String> {
     let line = s(doc, "content").lines().next()?;
     let header = line
         .strip_prefix("Conversation date: ")
-        .or_else(|| line.strip_prefix("Recorded: "))?
-        .trim();
-    if let Ok(stamp) = chrono::DateTime::parse_from_rfc3339(header) {
-        return Some(stamp.to_utc().format("%Y-%m-%d %H:%M:%S").to_string());
-    }
-    for pattern in [
-        "%Y/%m/%d (%a) %H:%M",
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S%.fZ",
-        "%Y-%m-%d %H:%M UTC",
-    ] {
-        if let Ok(stamp) = chrono::NaiveDateTime::parse_from_str(header, pattern) {
-            return Some(stamp.format("%Y-%m-%d %H:%M:%S").to_string());
-        }
-    }
+        .or_else(|| line.strip_prefix("Recorded: "))?;
     // A date alone orders as the start of its day.
-    ["%Y-%m-%d", "%Y/%m/%d"].iter().find_map(|pattern| {
-        chrono::NaiveDate::parse_from_str(header, pattern)
-            .ok()
-            .map(|day| day.format("%Y-%m-%d 00:00:00").to_string())
-    })
+    graphicle_memory::temporal::written_time(header)
+        .map(|at| at.format("%Y-%m-%d %H:%M:%S").to_string())
 }
 
 /// Selected units in episode order (recorded clock or date header, then id).
