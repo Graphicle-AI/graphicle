@@ -56,6 +56,7 @@ pub mod memory;
 pub mod memory_evidence;
 /// The memory namespace of a request; built only inside [`store`].
 pub use store::scope as memory_scope;
+pub mod metadata_filter;
 pub mod metering;
 pub mod model;
 pub mod muse_code;

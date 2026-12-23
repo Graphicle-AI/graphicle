@@ -1,5 +1,6 @@
 use crate::db::{Connection, params};
 use crate::memory;
+use crate::metadata_filter::Condition;
 use crate::store::{Principal, Store, decode, one, repo, rows, s};
 use crate::{Error, Result, digest, graph_projection, integer, native, string};
 use graphicle::graph::Graph;
@@ -512,11 +513,14 @@ pub fn snapshot(db: &Connection, repository: &Value, p: &Principal) -> Result<Sn
     })
 }
 /// Validated query filters: `include` (1–32 source-id prefixes, each 1–300
-/// bytes, e.g. `connector:<id>:` or `file:docs/`) and `metadata` (at most 16
-/// exact values of a document's metadata, e.g. an SDK's `{"agent_id":"a"}`).
+/// bytes, e.g. `connector:<id>:` or `file:docs/`), `metadata` (at most 16
+/// exact values of a document's metadata, e.g. an SDK's `{"agent_id":"a"}`)
+/// and `where` (a condition on that metadata, [`crate::metadata_filter`]).
+/// A document must pass every one that is given.
 pub struct Filter {
     include: Option<Vec<String>>,
     metadata: Option<serde_json::Map<String, Value>>,
+    condition: Option<Condition>,
 }
 
 impl Filter {
@@ -549,7 +553,17 @@ impl Filter {
                 ));
             }
         };
-        Ok((include.is_some() || metadata.is_some()).then_some(Self { include, metadata }))
+        let condition = match args.get("where") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(Condition::parse("where", value)?),
+        };
+        Ok(
+            (include.is_some() || metadata.is_some() || condition.is_some()).then_some(Self {
+                include,
+                metadata,
+                condition,
+            }),
+        )
     }
     pub(crate) fn keeps(&self, document: &Value) -> bool {
         let id = s(document, "id");
@@ -561,6 +575,10 @@ impl Filter {
                     .iter()
                     .all(|(key, value)| document["metadata"].get(key) == Some(value))
             })
+            && self
+                .condition
+                .as_ref()
+                .is_none_or(|condition| condition.holds(&document["metadata"]))
     }
 }
 
@@ -593,9 +611,12 @@ pub fn restrict(snapshot: &mut Snapshot, filter: &Filter) -> Value {
         let cited = cited_sources(&m["data"]);
         !cited.is_empty() && cited.iter().all(|c| kept.contains(c.as_str()))
     });
-    let report = json!({"include":filter.include,"metadata":filter.metadata,
+    let mut report = json!({"include":filter.include,"metadata":filter.metadata,
         "documents_searched":snapshot.documents.len(),"documents_excluded":before - snapshot.documents.len(),
         "memories_excluded":memories - snapshot.memories.len()});
+    if let Some(condition) = &filter.condition {
+        report["where"] = condition.source().clone();
+    }
     snapshot.state = digest(&json!({"base":snapshot.state,"filter":report}));
     report
 }
