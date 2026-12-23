@@ -312,6 +312,45 @@ def test_two_appends_at_once_keep_both(local, memory):
     assert errors == [] and all(text.count(f"item-{number}\n") == 1 for number in range(4)), text
 
 
+def test_an_expired_session_is_hidden_and_kept_until_deleted(memory):
+    [gone] = memory.add("The spring sale code is TULIP.", user_id="pat", expiration_date="2020-01-01")["results"]
+    [open_] = memory.add("The winter sale code is HOLLY.", user_id="pat", expiration_date="2999-01-01")["results"]
+    [plain] = memory.add("The sale code list hangs in the office.", user_id="pat")["results"]
+    assert gone["expiration_date"] == "2020-01-01"
+    shown = {open_["id"], plain["id"]}
+    assert {hit["id"] for hit in memory.search("sale code", user_id="pat")["results"]} == shown
+    assert {item["id"] for item in memory.get_all(user_id="pat")["results"]} == shown
+    assert "TULIP" not in memory.prompt("sale code", user_id="pat")
+    assert "TULIP" in memory.prompt("sale code", user_id="pat", show_expired=True)
+    every = memory.get_all(user_id="pat", show_expired=True)["results"]
+    assert {item["id"]: item.get("expiration_date") for item in every} == {
+        gone["id"]: "2020-01-01", open_["id"]: "2999-01-01", plain["id"]: None}
+    assert memory.get(gone["id"])["expiration_date"] == "2020-01-01"  # hidden, not erased
+
+    again = memory.add("The spring sale code is TULIP.", user_id="pat", expiration_date="2020-01-01")
+    assert again["results"][0]["event"] == "NONE"
+    memory.update(gone["id"], text="The spring sale code is DAISY.")  # keeps the date
+    assert memory.get(gone["id"])["expiration_date"] == "2020-01-01"
+    memory.update(gone["id"], expiration_date=None)
+    assert "DAISY" in memory.prompt("spring sale code", user_id="pat")
+    memory.update(gone["id"], expiration_date="2020-01-01")
+    assert "DAISY" not in memory.prompt("spring sale code", user_id="pat")
+    assert memory.append(gone["id"], "One more line.")["results"][0]["expiration_date"] == "2020-01-01"
+    with pytest.raises(ValueError):
+        memory.add("hello", user_id="pat", expiration_date="soon")
+    assert memory.delete_all(user_id="pat")["deleted"] == 3
+    assert memory.get(gone["id"]) is None
+
+
+def test_expired_sessions_do_not_crowd_out_the_others(memory):
+    for number in range(45):
+        memory.add(f"Budget review {number}. The budget review is done.", user_id="quin",
+                   expiration_date="2020-01-01")
+    [live] = memory.add("Notes on the budget.", user_id="quin")["results"]
+    found = memory.search("budget review", user_id="quin", top_k=5)["results"]
+    assert [hit["id"] for hit in found] == [live["id"]]
+
+
 def test_run_ids_narrow_on_the_service_before_ranking(memory):
     # Fifty distinct run-r2 sessions outrank the one r1 session for this question. Narrowing only
     # the 40 retrieved excerpts would miss it; the service narrows before ranking.
@@ -613,7 +652,7 @@ def test_memory_facade_argument_shapes_and_unsupported_features(memory):
         memory.add("hello")  # no scope
     with pytest.raises(ValueError, match="whitespace"):
         memory.add("hello", user_id="two words")
-    for unsupported in [{"expiration_date": "2030-01-01"}, {"memory_type": "procedural_memory"}, {"prompt": "x"}]:
+    for unsupported in [{"expiration_date": "soon"}, {"memory_type": "procedural_memory"}, {"prompt": "x"}]:
         with pytest.raises(ValueError):
             memory.add("hello", user_id="u", **unsupported)
     with pytest.raises(ValueError, match="Unsupported filter"):
