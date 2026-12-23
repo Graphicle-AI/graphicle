@@ -12,6 +12,9 @@ const words = text => new Set(text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
 export class FakeService {
   constructor({older = false} = {}) { this.older = older; this.projects = new Map(); this.calls = []; this.next = 1; }
 
+  /** A time after every earlier one, as the service's microseconds give. */
+  now() { return `2026-12-01T00:00:00.${String(this.next++).padStart(6, "0")}Z`; }
+
   async listen(t) {
     const server = http.createServer(async (req, res) => {
       let body = "";
@@ -40,7 +43,10 @@ export class FakeService {
     this.calls.push([body.operation, body.arguments]);
     return this[body.operation.replace(".", "_")](project, body.arguments);
   }
-  connector_list(project) { return {connectors: project.connectors}; }
+  connector_list(project) {
+    if (this.readOnly) throw refuse(403, "Workspace access denied");
+    return {connectors: project.connectors};
+  }
   connector_add(project, {name, kind, reuse}) {
     const known = reuse && project.connectors.find(row => row.name === name);
     if (known) return known;
@@ -57,9 +63,9 @@ export class FakeService {
       this.beforeWrite?.(doc);
       const sha256 = hash(doc.content);
       project.docs.set(source, {id: source, title: doc.title, content: doc.content, sha256, metadata: doc.metadata,
-        recorded_at: doc.source_timestamp ?? null, observed_at: new Date().toISOString()});
+        recorded_at: doc.source_timestamp ?? null, observed_at: this.now()});
       const versions = project.versions.get(source) ?? [];
-      if (!versions.some(row => row.sha256 === sha256)) versions.push({sha256, content: doc.content, created_at: new Date().toISOString()});
+      if (!versions.some(row => row.sha256 === sha256)) versions.push({sha256, content: doc.content, created_at: this.now()});
       project.versions.set(source, versions);
     }
     return {imported: documents.length - skipped, forgotten_skipped: skipped};
@@ -85,18 +91,19 @@ export class FakeService {
     if (found === undefined) return ["ne", "nin"].includes(where.op);
     return {exists: true, eq: found === where.value, ne: found !== where.value, lt: found < where.value, gte: found >= where.value}[where.op];
   }
-  context(project, {question, metadata, where, limit, compose}) {
+  context(project, {question, metadata, where, exclude, limit, compose}) {
     const asked = words(question);
     const ranked = [...project.docs.values()]
       .filter(doc => Object.entries(metadata).every(([key, value]) => doc.metadata?.[key] === value))
       .filter(doc => this.older || !where || this.holds(where, doc.metadata))
+      .filter(doc => this.older || !exclude?.includes(doc.id))
       .map(doc => [doc, [...words(doc.content)].filter(word => asked.has(word)).length])
       .filter(([, score]) => score).sort((a, b) => b[1] - a[1]).slice(0, limit).map(([doc]) => doc);
     const evidence = ranked.map(({id, sha256, title, recorded_at, content}) =>
       ({id, sha256, title, recorded_at, text: content, byte_start: 0, byte_end: Buffer.byteLength(content), total_bytes: Buffer.byteLength(content)}));
     return {evidence, sources: ranked.map(({id, metadata: stored, observed_at}) => ({id, metadata: stored, observed_at, reason: "words"})),
       markdown: ranked.map(doc => doc.content).join("\n"),
-      ...(this.older ? {} : {filter: {metadata, ...(where ? {where} : {})}, ...(compose ? {composition: {tokens: 0}} : {})})};
+      ...(this.older ? {} : {filter: {metadata, ...(where ? {where} : {}), ...(exclude ? {exclude} : {})}, ...(compose ? {composition: {tokens: 0}} : {})})};
   }
   source_forget(project, {connector_id, document_ids}) {
     const ids = document_ids.filter(id => project.docs.delete(`connector:${connector_id}:${id}`));

@@ -300,6 +300,115 @@ test("one caller's cancelled first call does not fail another's", async t => {
   assert.equal(second.value?.results[0].event, "ADD", second.reason);
 });
 
+/** One session in two connectors, as concurrent first calls left it before 0.1.28. */
+async function twice(memory) {
+  const {results: [{id}]} = await memory.add("The workshop is Monday", {user_id: "sam"});
+  const project = await memory.projectFor({user_id: "sam"}), first = await memory.connectorId(project);
+  const {metadata} = await project.read(`connector:${first}:${id}`);
+  const {id: second} = await project.command("connector.add", {kind: "jsonl", name: memory.connector_name,
+    config: {acl: {workspace_readers: true, credentials: []}}});
+  /** What an older SDK did: write one copy. */
+  const store = (connector, day, more = {}) => project.command("connector.import", {connector_id: connector, documents: [
+    {id, title: "Conversation", content: `user: The workshop is ${day}\n\n`, metadata: {...metadata, ...more}}]});
+  await store(second, "Monday");
+  return {id, project, first, second, store, text: day => `user: The workshop is ${day}\n\n`};
+}
+const fresh = memory => new Memory(memory.client, {namespace: memory.namespace});
+/** What each read answers with, in three orders of first call, each by a new object. */
+async function reads(memory, id) {
+  const search = async at => texts(await at.search("workshop", {user_id: "sam"}));
+  const getAll = async at => texts(await at.getAll({user_id: "sam"}));
+  const get = async at => [(await at.get(id)).memory];
+  const answers = [];
+  for (const order of [[search, get, getAll], [getAll, search, get], [get, getAll, search]]) {
+    const at = fresh(memory);
+    for (const read of order) answers.push(await read(at));
+  }
+  return answers;
+}
+
+test("copies that differ are read as the one edited last, whichever it is", async t => {
+  const memory = await open(t);
+  const {id, project, first, second, store, text} = await twice(memory);
+  for (const [connector, day] of [[first, "Friday"], [second, "Saturday"]]) {
+    await store(connector, day);
+    assert.deepEqual(await reads(memory, id), Array(9).fill([text(day)]));
+    assert.equal((await fresh(memory).history(id)).pop().new_memory, text(day));
+  }
+  await store(first, "Friday");  // again, unchanged
+  assert.deepEqual(await reads(memory, id), Array(9).fill([text("Saturday")]));
+  // An outdated copy is no answer, even when it alone matches or ranks first.
+  assert.deepEqual(await fresh(memory).search("Friday", {user_id: "sam"}), {results: []});
+  assert.deepEqual(texts(await fresh(memory).search("workshop", {user_id: "sam", top_k: 1})), [text("Saturday")]);
+  const ready = await fresh(memory).context("workshop", {user_id: "sam"});
+  assert.ok(ready.context.includes("Saturday") && !/Friday|Monday/.test(ready.context), ready.context);
+
+  const {results: [grown]} = await fresh(memory).append(id, "Bring chairs");
+  assert.equal(grown.memory, text("Saturday") + "user: Bring chairs\n\n");
+  for (const connector of [first, second]) {
+    assert.equal((await project.read(`connector:${connector}:${id}`)).quote, grown.memory);
+  }
+  // Words that both copies hold stay, as the current copy's own, although the service gives them once.
+  await project.command("connector.import", {connector_id: second, documents: [{id, title: "Conversation",
+    content: "user: Zoë moved the workshop to Sunday\n\n" + grown.memory.split("\n\n")[1] + "\n\n",
+    metadata: (await project.read(`connector:${second}:${id}`)).metadata}]});
+  const {sha256, quote} = await project.read(`connector:${second}:${id}`);
+  const {results: hits} = await fresh(memory).search("workshop chairs", {user_id: "sam"});
+  assert.ok(hits.length);
+  for (const hit of hits) {
+    assert.deepEqual([hit.hash, hit.source_id], [sha256, `connector:${second}:${id}`]);
+    assert.equal(Buffer.from(quote).subarray(hit.byte_start, hit.byte_end).toString(), hit.memory);
+  }
+  // An edit back to an old text leaves no version, so the other copy's newer text stays current.
+  await store(second, "Sunday");
+  await store(first, "Monday");
+  assert.deepEqual(await reads(memory, id), Array(9).fill([text("Sunday")]));
+});
+
+test("copies with one text answer with the metadata written last, and filters look at that", async t => {
+  const memory = await open(t);
+  const {id, first, second, store} = await twice(memory);
+  for (const [connector, status] of [[first, "open"], [second, "held"], [first, "closed"], [second, "final"]]) {
+    await store(connector, "Monday", {metadata: {status}});
+    const at = fresh(memory);
+    const found = [...(await at.search("workshop", {user_id: "sam"})).results, ...(await at.getAll({user_id: "sam"})).results, await at.get(id)];
+    assert.deepEqual(found.map(row => row.metadata), Array(3).fill({status}));
+    for (const [asked, count] of [[status, 1], ["open", status === "open" ? 1 : 0]]) {
+      const filters = {user_id: "sam", status: asked};
+      assert.equal((await at.search("workshop", {filters})).results.length, count, `${status} ${asked}`);
+      assert.equal((await at.getAll({filters})).results.length, count, `${status} ${asked}`);
+    }
+  }
+});
+
+test("requests of a read with one session connector, with two, and for a key that may not list them", async t => {
+  const {service, memory} = await fake(t);
+  const count = async read => { service.calls.length = 0; await read(); return service.calls.map(([operation]) => operation); };
+  const search = at => () => at.search("workshop", {user_id: "sam"});
+  await memory.add("The workshop is Monday", {user_id: "sam"});
+  assert.deepEqual(await count(search(memory)), ["context"]);
+  let reader = fresh(memory);
+  assert.deepEqual(await count(search(reader)), ["context", "connector.list"]);  // once per project
+  assert.deepEqual(await count(search(reader)), ["context"]);
+  assert.deepEqual(await count(() => reader.getAll({user_id: "sam"})), ["files", "read"]);
+
+  service.readOnly = true;
+  reader = fresh(memory);
+  assert.deepEqual(await count(search(reader)), ["context", "connector.list", "files"]);
+  assert.deepEqual(await count(search(reader)), ["context"]);
+  service.readOnly = false;
+
+  const other = new Memory(memory.client, {namespace: "other"});
+  const {id, second, store, text} = await twice(other);
+  const same = ["context", "files", "read", "read"];
+  assert.deepEqual(await count(search(other)), same);
+  await store(second, "Friday");
+  assert.deepEqual(await count(search(other)), [...same, "document.versions", "document.versions", "read", "context"]);
+  service.readOnly = true;
+  assert.deepEqual(await reads(other, id), Array(9).fill([text("Friday")]));
+  await assert.rejects(fresh(other).connectorId(await other.projectFor({user_id: "sam"})), error => error.status === 403);
+});
+
 test("a caller's signal still cancels a request", async t => {
   const {memory} = await fake(t);
   const reason = new Error("stopped");

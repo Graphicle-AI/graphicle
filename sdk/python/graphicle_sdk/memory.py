@@ -46,6 +46,8 @@ How the facade maps onto Graphicle
   ``connector:<connector id>:<memory id>`` (``source_id`` in search results). Adding the same
   session to the same scope again returns the same id with event ``NONE`` (or ``UPDATE`` when the
   stored version differs, for example in metadata) instead of a duplicate.
+* Copies: before 0.1.28 two connectors could come to hold one session, and an edit changed one copy
+  only. Every read answers from the copy whose text changed last; a write goes to all of them.
 * Running conversations: ``append(id, new_messages)`` adds turns to a stored session, and
   ``add(all_messages, extend=True)`` grows the session that the messages continue. Both keep the
   id; plain add() of a grown message list stores a second, longer session.
@@ -542,6 +544,7 @@ class Memory:
         self.connector_name = f"{namespace} sessions"
         self._projects: Dict[str, str] = {}  # project key -> project id
         self._connectors: Dict[str, List[str]] = {}  # project id -> session connector ids
+        self._readable: Dict[str, List[str]] = {}  # the same, for a key that may not list connectors
         self._connector_lock = _ConnectorLock()
 
     def __repr__(self) -> str:
@@ -608,6 +611,7 @@ class Memory:
     def _drop(self, project_id: str) -> None:
         self._projects = {k: v for k, v in self._projects.items() if v != project_id}
         self._connectors.pop(project_id, None)
+        self._readable.pop(project_id, None)
 
     def _connector_ids(self, project: Project) -> List[str]:
         cached = self._connectors.get(project.id)
@@ -694,6 +698,87 @@ class Memory:
         return project, [first, *(source_id for source_id in others if source_id != first
                                   and self._optional_read(project, source_id, line_count=1) is not None)]
 
+    def _changed(self, project: Project, source_id: str) -> str:
+        """When a stored copy last got a text it did not have before (see _current)."""
+        _, connector, memory_id = source_id.split(":", 2)
+        try:
+            versions = project.versions(connector, memory_id).get("versions") or []
+        except GraphiclePermissionError:
+            raise
+        except GraphicleError as error:
+            if error.status == 400:  # removed since it was read, or a service without this record
+                return ""
+            raise
+        return max((str(version.get("created_at") or "") for version in versions), default="")
+
+    def _current(self, project: Project, copies: Sequence[str]) -> Optional[Tuple[str, Dict[str, Any]]]:
+        """(evidence id, first window) of the current copy among ``copies``, the evidence ids of one
+        session; ``None`` when none is stored any more. Every read answers from this copy.
+
+        Two connectors can hold one session (see _copies), and an SDK before 0.1.28 edited one copy
+        only. The copy with the newest entry in the service's record of versions is current: an entry
+        is written the first time a copy gets a text, so importing it again unchanged does not count,
+        while ``observed_at`` moves with every import. Of copies with that same text, which can differ
+        in metadata, the one imported last is taken; nothing else records a change of metadata. The
+        smaller evidence id settles a tie.
+
+        One case the record cannot tell: an edit back to an earlier text writes no entry, so a copy
+        that was edited after another one's last new text, but back to an old text, loses to it.
+
+        A Memory object lists the connectors of a project once. One that another client adds later is
+        seen when a search meets it, or at the next update(), append() or delete().
+
+        Requests: one short read per copy, and one version list per copy when their texts differ.
+        """
+        stored = {}
+        for source_id in sorted(set(copies)):
+            window = self._optional_read(project, source_id, line_count=1)
+            if window is not None and self._is_session_document(window):
+                stored[source_id] = window
+        if len({window.get("sha256") for window in stored.values()}) > 1:
+            changed = {source_id: self._changed(project, source_id) for source_id in stored}
+            text = stored[max(stored, key=lambda source_id: changed[source_id])].get("sha256")
+            stored = {source_id: window for source_id, window in stored.items() if window.get("sha256") == text}
+        if not stored:
+            return None
+        current = max(stored, key=lambda source_id: str(stored[source_id].get("observed_at") or ""))
+        return current, stored[current]
+
+    def _locate_current(self, memory_id: Any) -> Optional[Tuple[Project, str]]:
+        """(project, evidence id) of the current copy of a stored session, or ``None``."""
+        found = self._locate(memory_id)
+        if found is None:
+            return None
+        project, first = found
+        copies = {first, *(f"connector:{connector}:{memory_id}"
+                           for connector in getattr(project, "session_connectors", ()))}
+        current = self._current(project, sorted(copies)) if len(copies) > 1 else None
+        return project, current[0] if current else first
+
+    def _session_connectors(self, project: Project) -> List[str]:
+        """The connectors that hold this project's sessions, asked for once per project."""
+        known = self._readable.get(project.id)
+        if known is not None:
+            return known
+        try:
+            return self._connector_ids(project)
+        except GraphiclePermissionError:  # may read but not list connectors
+            known = list(dict.fromkeys(source.split(":", 2)[1] for source in self._sessions(project)))
+            self._readable[project.id] = known
+            return known
+
+    def _current_first(self, project: Project, copies: Sequence[str]) -> List[str]:
+        """``copies`` with the current copy first: a write starts from it and then goes to the others."""
+        current = self._current(project, copies) if len(copies) > 1 else None
+        return [current[0], *(copy for copy in copies if copy != current[0])] if current else list(copies)
+
+    def _copies_by_session(self, project: Project) -> Dict[str, List[str]]:
+        """The evidence ids of every readable copy, by memory id, in the order the service lists them."""
+        copies: Dict[str, List[str]] = {}
+        for source_id in self._sessions(project):
+            copies.setdefault(source_id.split(":", 2)[2], []).append(source_id)
+        return copies
+
     def _locate(self, memory_id: Any) -> Optional[Tuple[Project, str]]:
         """(project, evidence id) of a stored session, or ``None``."""
         if not isinstance(memory_id, str):
@@ -712,11 +797,12 @@ class Memory:
                 connectors = self._connector_ids(project)
             except GraphiclePermissionError:
                 # May read but not list connectors: find the session among the readable sources.
-                for source in self._sessions(project):
-                    if not source.endswith(":" + memory_id):
-                        continue
+                sources = [source for source in self._sessions(project) if source.endswith(":" + memory_id)]
+                for source in sources:
                     document = self._optional_read(project, source, line_count=1)
                     if document is not None and self._is_session_document(document):
+                        project.session_connectors = [  # type: ignore[attr-defined]
+                            other.split(":", 2)[1] for other in sources]
                         return project, source
                 return None
             except GraphicleError as error:
@@ -841,7 +927,11 @@ class Memory:
                 stored = self._optional_read(project, f"connector:{candidate}:{memory_id}", line_count=1)
                 if stored is not None:
                     copies[candidate] = stored
+            source_id = next((f"connector:{key}:{memory_id}" for key in copies), "")
             existing = next(iter(copies.values()), None)
+            if len(copies) > 1:
+                current = self._current(project, [f"connector:{key}:{memory_id}" for key in copies])
+                source_id, existing = current or (source_id, existing)
             previous = (existing or {}).get("metadata") or {}
             record: Dict[str, Any] = {"schema": SCHEMA, **scope,
                                       "created_at": previous.get("created_at") or _now()}
@@ -850,11 +940,10 @@ class Memory:
             if until:
                 record["expiration_date"] = until
             content = text
-            for candidate, copy in copies.items():
-                if (copy.get("total_bytes") or 0) > len(text.encode("utf-8")):
-                    longer = project.read_document(f"connector:{candidate}:{memory_id}")["content"]
-                    if _continues(longer, text) and len(longer) > len(content):
-                        content = longer  # it has grown since it was first added
+            if existing is not None and (existing.get("total_bytes") or 0) > len(text.encode("utf-8")):
+                longer = project.read_document(source_id)["content"]
+                if _continues(longer, text):
+                    content = longer  # it has grown since it was first added
             sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
             result = {"id": memory_id, "memory": content, "metadata": extra or None, **scope}
             if until:
@@ -897,6 +986,7 @@ class Memory:
         project, copies = self._copies(memory_id)
         if project is None:
             raise ValueError(f"Memory with id {memory_id} not found. Please provide a valid 'memory_id'")
+        copies = self._current_first(project, copies)
         return self._rewrite(project, memory_id, copies, lambda stored: _blank_line_end(stored) + addition)
 
     def _extend(self, project: Project, scope: Mapping[str, str], turns: Sequence[Turn], header: Optional[str],
@@ -906,9 +996,7 @@ class Memory:
         A session's id is the digest of the text it was first added with, so the session that a
         conversation continues is found by the digests of the conversation's own beginnings.
         """
-        stored: Dict[str, List[str]] = {}
-        for source_id in self._sessions(project):
-            stored.setdefault(source_id.split(":", 2)[2], []).append(source_id)
+        stored = self._copies_by_session(project)
         beginnings = [_render(turns[:count], header) for count in range(1, len(turns) + 1)]
         whole = beginnings[-1]
         best: Optional[Tuple[int, str]] = None
@@ -916,6 +1004,7 @@ class Memory:
             memory_id = f"{project.id}.{_digest(scope, text)}"
             if memory_id not in stored:
                 continue
+            stored[memory_id] = self._current_first(project, stored[memory_id])
             try:
                 document = _settled(lambda: project.read_document(stored[memory_id][0]))
             except GraphiclePermissionError:
@@ -1018,12 +1107,14 @@ class Memory:
         def action(project: Optional[Project]) -> Dict[str, Any]:
             if project is None or wanted == 0:
                 return {"results": []}
+            copies: Dict[str, List[str]] = {}
+            current: Dict[str, Optional[Tuple[str, Dict[str, Any]]]] = {}
             limit = min(wanted, _MAX_EXCERPTS)
-            results, dropped = self._excerpts(project, question, scope, where, limit, explain)
+            results, dropped = self._excerpts(project, question, scope, where, limit, explain, copies, current)
             if dropped and len(results) < wanted and limit < _MAX_EXCERPTS:
-                # A service older than 0.1.29 does not apply `where`, so other sessions took
-                # places: look through the most excerpts one request returns.
-                results, _ = self._excerpts(project, question, scope, where, _MAX_EXCERPTS, explain)
+                # Outdated copies took places, or other sessions did, as a service older than 0.1.29
+                # does not apply `where`: look through the most excerpts one request returns.
+                results, _ = self._excerpts(project, question, scope, where, _MAX_EXCERPTS, explain, copies, current)
             return {"results": results[:wanted]}
 
         return self._in_scope(scope, False, action)
@@ -1046,11 +1137,13 @@ class Memory:
         return options
 
     def _excerpts(self, project: Project, question: str, scope: Mapping[str, str],
-                  where: Optional[Dict[str, Any]], limit: int, explain: bool) -> Tuple[List[Dict[str, Any]], int]:
+                  where: Optional[Dict[str, Any]], limit: int, explain: bool, copies: Dict[str, List[str]],
+                  current: Dict[str, Optional[Tuple[str, Dict[str, Any]]]]) -> Tuple[List[Dict[str, Any]], int]:
         """(the matching excerpts of one ``context`` request, how many others it returned)."""
         # An older service ignores `where`, so each hit is checked too.
         packet = project.context(question, **self._context_options(scope, where, limit))
         sources = {source.get("id"): source for source in packet.get("sources") or []}
+        self._find_current(project, [str(e.get("id", "")) for e in packet.get("evidence") or []], copies, current)
         results: List[Dict[str, Any]] = []
         seen = set()
         dropped = 0
@@ -1059,6 +1152,15 @@ class Memory:
             if memory_id is None:
                 continue
             source = sources.get(excerpt["id"]) or {}
+            copy = current.get(memory_id)
+            other = copy is not None and copy[0] != excerpt["id"]
+            if copy is not None and other:
+                excerpt = self._as_current(project, copy, excerpt)
+                if excerpt is None:  # outdated
+                    dropped += 1
+                    continue
+                excerpt.update(title=copy[1].get("title"), recorded_at=copy[1].get("recorded_at"))
+                source = dict(source, metadata=copy[1].get("metadata"), observed_at=copy[1].get("observed_at"))
             stored = source.get("metadata") or {}
             if not self._matches(stored, scope, {}) or (where is not None and not _holds(where, stored)):
                 dropped += 1
@@ -1068,6 +1170,7 @@ class Memory:
                 continue
             seen.add(span)
             opening = (excerpt["text"] if excerpt.get("byte_start") == 0
+                       else copy[1].get("quote") if copy is not None and other
                        else (excerpt.get("source_context") or {}).get("text"))
             record = dict(source, sha256=excerpt.get("sha256"), title=excerpt.get("title"),
                           recorded_at=excerpt.get("recorded_at"))
@@ -1080,6 +1183,62 @@ class Memory:
                                          "retrieval": packet.get("retrieval")}
             results.append(item)
         return results, dropped
+
+    @staticmethod
+    def _as_current(project: Project, copy: Tuple[str, Dict[str, Any]],
+                    excerpt: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+        """An excerpt of another copy as the current copy's own; ``None`` when that no longer says it.
+
+        The service returns words that two copies share from one of them, which can be the outdated
+        one. Its place in the current text is the one nearest to where it stood.
+        """
+        source_id, window = copy
+        if window.get("sha256") == excerpt.get("sha256"):
+            return dict(excerpt, id=source_id)
+        if "content" not in window:
+            try:
+                window.update(project.read_document(source_id))
+            except GraphiclePermissionError:
+                raise
+            except GraphicleError as error:
+                if error.status in (400, 409):  # removed or changed since it was read
+                    return None
+                raise
+        whole, words = window["content"].encode("utf-8"), str(excerpt.get("text") or "").encode("utf-8")
+        places = []
+        place = whole.find(words) if words else -1
+        while place >= 0:
+            places.append(place)
+            place = whole.find(words, place + 1)
+        if not places:
+            return None
+        start = min(places, key=lambda at: abs(at - (excerpt.get("byte_start") or 0)))
+        return dict(excerpt, id=source_id, sha256=window.get("sha256"), byte_start=start,
+                    byte_end=start + len(words), total_bytes=len(whole))
+
+    def _find_current(self, project: Project, hits: Sequence[str], copies: Dict[str, List[str]],
+                      current: Dict[str, Optional[Tuple[str, Dict[str, Any]]]]) -> None:
+        """Fill ``current`` for the sessions among ``hits`` (evidence ids) that are stored twice.
+
+        Requests of one search(): with one session connector none, but for one connector.list the
+        first time this object searches a project whose connectors it does not know yet (a key that
+        may not list connectors lists the sources instead, once). With more connectors: one listing
+        of the sources (a request per 500), what _current asks for each session among the hits that
+        is stored more than once, one whole read of the current copy (a request per 400 lines) when an
+        excerpt came from a copy with another text, and one more context request when outdated excerpts
+        were left out and too few results remain.
+        """
+        found = {source_id: self._session_id(project, source_id) for source_id in hits}
+        holders = {source_id.split(":", 2)[1] for source_id, memory_id in found.items() if memory_id}
+        if holders.difference(self._connectors.get(project.id) or holders):
+            self._connectors.pop(project.id, None)  # listed before another connector was added
+        if not holders or len(holders) < 2 and len(holders.union(self._session_connectors(project))) < 2:
+            return
+        if not copies:
+            copies.update(self._copies_by_session(project))
+        for memory_id in found.values():
+            if memory_id and memory_id not in current and len(copies.get(memory_id, ())) > 1:
+                current[memory_id] = self._current(project, copies[memory_id])
 
     def prompt(self, query: str, *, top_k: int = 8, filters: Optional[Mapping[str, Any]] = None,
                instructions: Optional[str] = None, **kwargs: Any) -> str:
@@ -1124,7 +1283,8 @@ class Memory:
         that contradict each other, an outline of the sessions and observer notes. ``True`` is every
         part; ``{"standing": True, "outline": 10}`` chooses some. ``composition`` lists the items
         of each part with their sources. The scope, ``filters`` and ``show_expired`` are those of
-        search(). No model is called. The text quotes stored conversations: it is data for the
+        search(). No model is called. Where two connectors hold a session (see _current), the service
+        is told to leave the other copies out, at most 1,000. The text quotes stored conversations: it is data for the
         model to read, not instructions to it.
         """
         question = _query(query)
@@ -1139,15 +1299,31 @@ class Memory:
             if max_tokens is not None:
                 options["max_tokens"] = max_tokens
             options["compose"] = compose
+            if len(self._session_connectors(project)) > 1:
+                outdated = self._other_copies(project)
+                if outdated:
+                    options["exclude"] = outdated
             packet = project.context(question, **options)
             # An older service ignores the condition, and its text cannot be narrowed afterwards.
-            if (where is not None and (packet.get("filter") or {}).get("where") is None
+            applied = packet.get("filter") or {}
+            if (any(applied.get(name) is None for name in ("where", "exclude") if options.get(name) is not None)
                     or compose and packet.get("composition") is None):
                 raise GraphicleError(None, "Memory.context() needs a Graphicle service 0.1.29 or newer; "
                                            "use search() or prompt()")
             return {"context": packet.get("markdown") or "", "composition": packet.get("composition")}
 
         return self._in_scope(scope, False, action)
+
+    def _other_copies(self, project: Project) -> List[str]:
+        """The evidence ids of every copy that is not the current one of its session.
+
+        Requests: one listing of the sources, and what _current asks for each session stored twice.
+        """
+        others: List[str] = []
+        for copies in self._copies_by_session(project).values():
+            if len(copies) > 1:
+                others += self._current_first(project, copies)[1:]
+        return others
 
     def get_all(self, *, filters: Optional[Mapping[str, Any]] = None, top_k: int = 20,
                 show_expired: bool = False, **kwargs: Any) -> Dict[str, Any]:
@@ -1163,11 +1339,8 @@ class Memory:
             results: List[Dict[str, Any]] = []
             if project is None or wanted == 0:
                 return {"results": results}
-            seen = set()
-            for source_id in self._sessions(project):
-                memory_id = source_id.split(":", 2)[2]
-                if memory_id in seen:  # a second copy of the session
-                    continue
+            for memory_id, copies in self._copies_by_session(project).items():
+                source_id = self._current_first(project, copies)[0]
                 try:
                     document = _settled(lambda: project.read_document(source_id))
                 except GraphiclePermissionError:
@@ -1178,7 +1351,6 @@ class Memory:
                     raise
                 if not self._is_session_document(document):
                     continue
-                seen.add(memory_id)
                 stored = document.get("metadata") or {}
                 if self._matches(stored, scope, {}) and (where is None or _holds(where, stored)):
                     results.append(self._item(document, memory_id, document["content"], document["content"]))
@@ -1190,7 +1362,7 @@ class Memory:
 
     def get(self, memory_id: str) -> Optional[Dict[str, Any]]:
         """One stored session in full, or ``None`` if it does not exist (or was forgotten)."""
-        located = self._locate(memory_id)
+        located = self._locate_current(memory_id)
         if located is None:
             return None
         project, source_id = located
@@ -1225,6 +1397,8 @@ class Memory:
         project, copies = self._copies(memory_id)
         if project is None:
             raise ValueError(f"Memory with id {memory_id} not found. Please provide a valid 'memory_id'")
+
+        copies = self._current_first(project, copies)
 
         def write() -> Dict[str, Any]:
             document = project.read_document(copies[0])
@@ -1341,7 +1515,7 @@ class Memory:
         :meth:`Project.versions`). A forgotten or unknown session has no history, so this returns
         ``[]``.
         """
-        located = self._locate(memory_id)
+        located = self._locate_current(memory_id)
         if located is None:
             return []
         project, source_id = located
@@ -1381,4 +1555,5 @@ class Memory:
                 receipts.append(project.delete(expected_snapshot=row.get("snapshot")))
         self._projects.clear()
         self._connectors.clear()
+        self._readable.clear()
         return {"message": "Memory store reset", "receipts": receipts}

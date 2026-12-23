@@ -91,6 +91,8 @@ class MemoryDatesTests(unittest.TestCase):
         packet = {"evidence": [{"id": SOURCE_ID, "sha256": "f" * 64, "title": "Conversation", **evidence}],
                   "sources": [{"id": SOURCE_ID, "metadata": metadata}]}
         with patch.object(self.client, "find_project", return_value=self.project), \
+                patch.object(Project, "connectors", return_value=[
+                    {"id": "conn-1", "name": self.memory.connector_name, "kind": "jsonl"}]), \
                 patch.object(Project, "context", return_value=packet):
             [hit] = self.memory.search("peanuts", user_id="alice")["results"]
             return hit, self.memory.prompt("peanuts", user_id="alice")

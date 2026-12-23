@@ -46,6 +46,10 @@ class MemoryExpiryTests(unittest.TestCase):
                                                             "expiration_date": until.isoformat()}}
                                 for source, until in rows]}
 
+        one = [{"id": "conn-1", "name": self.memory.connector_name, "kind": "jsonl"}]
+        connectors = patch.object(Project, "connectors", return_value=one)
+        connectors.start()
+        self.addCleanup(connectors.stop)
         with patch.object(self.client, "find_project", return_value=self.project), \
                 patch.object(self.project, "context", side_effect=context):
             hits = self.memory.search("x", user_id="ana", top_k=1)["results"]

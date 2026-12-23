@@ -86,6 +86,7 @@ class MemoryFilterTests(unittest.TestCase):
             return packet
 
         with patch.object(client, "find_project", return_value=project), \
+                patch.object(Project, "connectors", return_value=[]), \
                 patch.object(Project, "context", side_effect=context):
             memory = Memory(client)
             self.assertEqual(memory.context("x", user_id="ana", max_tokens=900, compose={"outline": 5}),

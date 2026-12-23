@@ -598,7 +598,8 @@ class Project:
         with exists, eq, ne, in, nin, gt, gte, lt, lte, contains or icontains. ``compose`` puts the
         user's standing instructions, contradictions, an outline and notes before the excerpts, within
         the same budget (``True``, or switches such as ``{"standing": True}``); see
-        :meth:`Memory.context`. Both need service 0.1.29. ``note_keys="merge"`` (or ``True``) lets observer notes
+        :meth:`Memory.context`. ``exclude`` lists up to 1,000 source ids to leave out. All three need
+        service 0.1.29. ``note_keys="merge"`` (or ``True``) lets observer notes
         find the passages they quote; see :meth:`answer`. ``scope="workspace"`` searches every
         project of the workspace this key may read (this project first; at most 8, or
         ``max_projects`` up to 32): each excerpt names its project (``repository_id``,

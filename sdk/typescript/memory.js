@@ -436,6 +436,7 @@ function item(record, id, text, opening, extra = {}) {
 
 export class Memory {
   #projects = new Map(); #connectors = new Map(); #creating = new Map();
+  #readable = new Map();  // as #connectors, for a key that may not list connectors
 
   /** `namespace` prefixes the project keys, `max_tokens` is the evidence budget of each search and
    * `context_options` are extra arguments for every search's context request. */
@@ -486,6 +487,7 @@ export class Memory {
         if (attempt || !cached || !project || !(error instanceof GraphicleError) || error.status !== 400) throw error;
         for (const [key, id] of this.#projects) if (id === project.id) this.#projects.delete(key);
         this.#connectors.delete(project.id);
+        this.#readable.delete(project.id);
       }
     }
   }
@@ -547,10 +549,10 @@ export class Memory {
         if (error.status === 400) return undefined;  // no such project
         if (error.status !== 403) throw error;
         // May read but not list connectors: find the session among the readable sources.
-        for (const source of await this.#sessions(project, request)) {
-          if (!source.endsWith(":" + id)) continue;
+        const sources = (await this.#sessions(project, request)).filter(source => source.endsWith(":" + id));
+        for (const source of sources) {
           const document = await peek(project, source, request);
-          if (document && isSession(document)) return {project, source, connectors: []};
+          if (document && isSession(document)) return {project, source, connectors: sources.map(other => splitSource(other).connector)};
         }
         return undefined;
       }
@@ -560,6 +562,125 @@ export class Memory {
       }
     }
     return undefined;
+  }
+  /** When a stored copy last got a text it did not have before (see #current). */
+  async #changed(project, source, request) {
+    const {connector, id} = splitSource(source);
+    // 400: removed since it was read, or a service without this record.
+    const listed = await unless([400], () => project.command("document.versions",
+      {connector_id: connector, document_id: id, include_content: false}, request));
+    return (listed?.versions ?? []).map(version => version.created_at ?? "").reduce((most, at) => at > most ? at : most, "");
+  }
+  /** {source, window}, the current copy among `copies`, the evidence ids of one session, and its
+   * first window; undefined when none is stored any more. Every read answers from this copy.
+   *
+   * Two connectors can hold one session (see #copies), and an SDK before 0.1.28 edited one copy
+   * only. The copy with the newest entry in the service's record of versions is current: an entry
+   * is written the first time a copy gets a text, so importing it again unchanged does not count,
+   * while observed_at moves with every import. Of copies with that same text, which can differ in
+   * metadata, the one imported last is taken; nothing else records a change of metadata. The smaller
+   * evidence id settles a tie.
+   *
+   * One case the record cannot tell: an edit back to an earlier text writes no entry, so a copy
+   * that was edited after another one's last new text, but back to an old text, loses to it.
+   *
+   * A Memory object lists the connectors of a project once. One that another client adds later is seen
+   * when a search meets it, or at the next update(), append() or delete().
+   *
+   * Requests: one short read per copy, and one version list per copy when their texts differ. */
+  async #current(project, copies, request) {
+    let stored = [];
+    for (const source of [...new Set(copies)].sort()) {
+      const window = await peek(project, source, request);
+      if (window && isSession(window)) stored.push({source, window});
+    }
+    // The first of the greatest: `stored` is in the order of the ids.
+    const last = (list, at) => list.reduce((most, copy) => most === undefined || at(copy) > at(most) ? copy : most, undefined);
+    if (new Set(stored.map(copy => copy.window.sha256)).size > 1) {
+      for (const copy of stored) copy.changed = await this.#changed(project, copy.source, request);
+      const text = last(stored, copy => copy.changed).window.sha256;
+      stored = stored.filter(copy => copy.window.sha256 === text);
+    }
+    return last(stored, copy => copy.window.observed_at ?? "");
+  }
+  /** `copies` with the current copy first: a write starts from it and then goes to the others. */
+  async #currentFirst(project, copies, request) {
+    const current = copies.length > 1 ? await this.#current(project, copies, request) : undefined;
+    return current ? [current.source, ...copies.filter(copy => copy !== current.source)] : copies;
+  }
+  /** {project, source} of the current copy of a stored session, or undefined. */
+  async #locateCurrent(id, request) {
+    const found = await this.#locate(id, request);
+    if (!found) return undefined;
+    const copies = new Set([found.source, ...found.connectors.map(connector => `connector:${connector}:${id}`)]);
+    const [source] = await this.#currentFirst(found.project, [...copies], request);  // the first found if none is left
+    return {project: found.project, source};
+  }
+  /** The evidence ids of every readable copy, by memory id, in the order the service lists them. */
+  async #copiesBySession(project, request) {
+    const copies = new Map();
+    for (const source of await this.#sessions(project, request)) {
+      const {id} = splitSource(source);
+      copies.set(id, [...copies.get(id) ?? [], source]);
+    }
+    return copies;
+  }
+  /** The connectors that hold this project's sessions, asked for once per project. */
+  async #sessionConnectors(project, request) {
+    const known = this.#readable.get(project.id);
+    if (known) return known;
+    try { return await this.#connectorIds(project, request); }
+    catch (error) {
+      if (!(error instanceof GraphicleError) || error.status !== 403) throw error;
+      // May read but not list connectors.
+      const found = [...new Set((await this.#sessions(project, request)).map(source => splitSource(source).connector))];
+      this.#readable.set(project.id, found);
+      return found;
+    }
+  }
+  /** An excerpt of another copy as the current copy's own; undefined when that no longer says it. The
+   * service returns words that two copies share from one of them, which can be the outdated one. Their
+   * place in the current text is the one nearest to where they stood. */
+  async #asCurrent(project, {source, window}, excerpt, request) {
+    if (window.sha256 === excerpt.sha256) return {...excerpt, id: source};
+    if (window.content === undefined) {
+      const document = await unless([400, 409], () => readDocument(project, source, request));
+      if (!document) return undefined;  // removed or changed since it was read
+      Object.assign(window, document);
+    }
+    const whole = window.content, words = excerpt.text ?? "";
+    let start;
+    for (let at = words ? whole.indexOf(words) : -1; at >= 0; at = whole.indexOf(words, at + 1)) {
+      const place = byteLength(whole.slice(0, at)), stood = excerpt.byte_start ?? 0;
+      if (start === undefined || Math.abs(place - stood) < Math.abs(start - stood)) start = place;
+    }
+    if (start === undefined) return undefined;
+    return {...excerpt, id: source, sha256: window.sha256, byte_start: start, byte_end: start + byteLength(words),
+      total_bytes: byteLength(whole)};
+  }
+  /** Fill `current` for the sessions among `hits` (evidence ids) that are stored more than once.
+   *
+   * Requests of one search(): with one session connector none, but for one connector.list the first
+   * time this object searches a project whose connectors it does not know yet (a key that may not
+   * list connectors lists the sources instead, once). With more connectors: one listing of the
+   * sources (a request per 500), what #current asks for each session among the hits that is stored
+   * more than once, one whole read of the current copy (a request per 400 lines) when an excerpt came
+   * from a copy with another text, and one more context request when outdated excerpts were left out
+   * and too few results remain. */
+  async #findCurrent(project, hits, found, request) {
+    const sessions = hits.filter(source => sessionId(project, source));
+    const holders = new Set(sessions.map(source => splitSource(source).connector));
+    if (!holders.size) return;
+    const listed = this.#connectors.get(project.id);
+    if (listed && [...holders].some(connector => !listed.includes(connector))) {
+      this.#connectors.delete(project.id);  // listed before another connector was added
+    }
+    if (holders.size < 2 && new Set([...holders, ...await this.#sessionConnectors(project, request)]).size < 2) return;
+    found.copies ??= await this.#copiesBySession(project, request);
+    for (const {id} of sessions.map(splitSource)) {
+      const copies = found.copies.get(id) ?? [];
+      if (copies.length > 1 && !found.current.has(id)) found.current.set(id, await this.#current(project, copies, request));
+    }
   }
   /** {project, copies}: the evidence ids of every stored copy of a session. Two session connectors
    * can hold the same session (concurrent first calls before 0.1.28). */
@@ -605,13 +726,16 @@ export class Memory {
         const stored = await peek(project, `connector:${candidate}:${id}`, request);
         if (stored) copies.set(candidate, stored);
       }
-      let content = text;
-      for (const [candidate, copy] of copies) {
-        if ((copy.total_bytes ?? 0) <= byteLength(text)) continue;
-        const longer = (await readDocument(project, `connector:${candidate}:${id}`, request)).content;
-        if (continues(longer, text) && longer.length > content.length) content = longer;  // it has grown since
+      let [existing] = copies.values(), [source] = Array.from(copies.keys(), key => `connector:${key}:${id}`);
+      if (copies.size > 1) {
+        const current = await this.#current(project, Array.from(copies.keys(), key => `connector:${key}:${id}`), request);
+        if (current) ({source, window: existing} = current);
       }
-      const [existing] = copies.values();
+      let content = text;
+      if ((existing?.total_bytes ?? 0) > byteLength(text)) {
+        const longer = (await readDocument(project, source, request)).content;
+        if (continues(longer, text)) content = longer;  // it has grown since it was first added
+      }
       const record = {schema: SCHEMA, ...scope, created_at: existing?.metadata?.created_at || new Date().toISOString()};
       const result = {id, memory: content, metadata: Object.keys(extra).length ? extra : null, ...scope};
       if (result.metadata) record.metadata = extra;
@@ -636,7 +760,8 @@ export class Memory {
   async append(id, messages, request) {
     const addition = render(turnsOf(messages));
     if (!addition) return {results: []};
-    const {project, copies} = await this.#copies(id, request);
+    const {project, copies: found} = await this.#copies(id, request);
+    const copies = await this.#currentFirst(project, found, request);
     return this.#rewrite(project, id, copies, stored => blankLineEnd(stored) + addition, {}, undefined, request);
   }
 
@@ -644,17 +769,14 @@ export class Memory {
    * the digest of the text it was first added with, so the digests of the conversation's own
    * beginnings find it. */
   async #extend(project, scope, turns, header, metadata, until, request) {
-    const stored = new Map();
-    for (const source of await this.#sessions(project, request)) {
-      const {id} = splitSource(source);
-      stored.set(id, [...stored.get(id) ?? [], source]);
-    }
+    const stored = await this.#copiesBySession(project, request);
     const beginnings = turns.map((_, index) => render(turns.slice(0, index + 1), header));
     const whole = beginnings[beginnings.length - 1];
     let best;
     for (const text of beginnings) {
       const id = `${project.id}.${await digest(scope, text)}`;
       if (!stored.has(id)) continue;
+      stored.set(id, await this.#currentFirst(project, stored.get(id), request));
       const document = await unless([400], () => settled(() => readDocument(project, stored.get(id)[0], request)));
       // A session edited with update() is no beginning of this conversation any more.
       if (document && isSession(document) && (beginnings.includes(document.content) || continues(document.content, whole))
@@ -719,12 +841,12 @@ export class Memory {
     const {scope, limit: wanted, where} = reading("search", asked);
     return this.#inScope(scope, false, request, async project => {
       if (!project || !wanted) return {results: []};
-      const limit = Math.min(wanted, MAX_EXCERPTS);
-      let {results, dropped} = await this.#excerpts(project, question, scope, where, limit, Boolean(asked.explain), request);
+      const limit = Math.min(wanted, MAX_EXCERPTS), found = {copies: undefined, current: new Map()};
+      let {results, dropped} = await this.#excerpts(project, question, scope, where, limit, Boolean(asked.explain), found, request);
       if (dropped && results.length < wanted && limit < MAX_EXCERPTS) {
-        // A service older than 0.1.29 does not apply `where`, so other sessions took places: look
-        // through the most excerpts one request returns.
-        ({results} = await this.#excerpts(project, question, scope, where, MAX_EXCERPTS, Boolean(asked.explain), request));
+        // Outdated copies took places, or other sessions did, as a service older than 0.1.29 does not
+        // apply `where`: look through the most excerpts one request returns.
+        ({results} = await this.#excerpts(project, question, scope, where, MAX_EXCERPTS, Boolean(asked.explain), found, request));
       }
       return {results: results.slice(0, wanted)};
     });
@@ -738,21 +860,33 @@ export class Memory {
     if (where) args.where = where;
     return args;
   }
-  async #excerpts(project, question, scope, where, limit, explain, request) {
+  async #excerpts(project, question, scope, where, limit, explain, found, request) {
     // An older service ignores `where`, so each hit is checked too.
     const packet = await project.context(question, this.#contextArguments(scope, where, limit), request);
     const sources = new Map((packet.sources ?? []).map(source => [source.id, source]));
+    await this.#findCurrent(project, (packet.evidence ?? []).map(excerpt => String(excerpt.id ?? "")), found, request);
     const results = [], seen = new Set();
     let dropped = 0;
-    for (const [index, excerpt] of (packet.evidence ?? []).entries()) {
+    for (const [index, hit] of (packet.evidence ?? []).entries()) {
+      let excerpt = hit;
       const id = sessionId(project, String(excerpt.id ?? ""));
       if (!id) continue;
-      const source = sources.get(excerpt.id) ?? {}, stored = source.metadata ?? {};
+      let source = sources.get(excerpt.id) ?? {}, first = excerpt.source_context?.text;
+      const copy = found.current.get(id);
+      if (copy && copy.source !== excerpt.id) {
+        excerpt = await this.#asCurrent(project, copy, excerpt, request);
+        if (!excerpt) { dropped++; continue; }  // outdated
+        const {title, recorded_at, metadata, observed_at, quote} = copy.window;
+        excerpt = {...excerpt, title, recorded_at};
+        source = {...source, metadata, observed_at};
+        first = quote;
+      }
+      const stored = source.metadata ?? {};
       if (!inScope(stored, scope) || (where && !holds(where, stored))) { dropped++; continue; }
       const span = JSON.stringify([id, excerpt.sha256, excerpt.byte_start, excerpt.byte_end]);
       if (seen.has(span)) continue;  // the same words from a second copy of the session
       seen.add(span);
-      const opening = excerpt.byte_start === 0 ? excerpt.text : excerpt.source_context?.text;
+      const opening = excerpt.byte_start === 0 ? excerpt.text : first;
       const record = {...source, sha256: excerpt.sha256, title: excerpt.title, recorded_at: excerpt.recorded_at};
       results.push(item(record, id, excerpt.text, opening, {
         score: null, rank: results.length + 1, source_id: excerpt.id, byte_start: excerpt.byte_start ?? null,
@@ -782,7 +916,9 @@ export class Memory {
   }
 
   /** One ready text for a model, {context, composition}: the excerpts search() finds and, before
-   * them within the same max_tokens, the parts `compose` asks for (service 0.1.29 or newer). */
+   * them within the same max_tokens, the parts `compose` asks for (service 0.1.29 or newer). Where
+   * two connectors hold a session (see #current), the service is told to leave the other copies out,
+   * at most 1,000. */
   async context(query, values, request) {
     const {max_tokens, compose = true, ...asked} = options(values, [...READING, "max_tokens", "compose"], "context");
     const question = queryOf(query);
@@ -791,27 +927,39 @@ export class Memory {
       if (!project) return {context: "", composition: null};
       const args = this.#contextArguments(scope, where, Math.min(Math.max(limit, 1), MAX_EXCERPTS));
       if (given(max_tokens)) Object.assign(args, {max_tokens, max_chars: Math.min(64000, Math.max(2000, max_tokens * 4))});
+      if ((await this.#sessionConnectors(project, request)).length > 1) {
+        const outdated = await this.#otherCopies(project, request);
+        if (outdated.length) args.exclude = outdated;
+      }
       const packet = await project.context(question, {...args, compose}, request);
       // An older service ignores the condition, and its text cannot be narrowed afterwards.
-      if ((where && !given(packet.filter?.where)) || (compose && !given(packet.composition))) {
+      if (["where", "exclude"].some(name => given(args[name]) && !given(packet.filter?.[name])) || (compose && !given(packet.composition))) {
         throw new GraphicleError("Memory.context() needs a Graphicle service 0.1.29 or newer; use search() or prompt()");
       }
       return {context: packet.markdown ?? "", composition: packet.composition ?? null};
     });
   }
 
+  /** The evidence ids of every copy that is not the current one of its session. Requests: one listing
+   * of the sources, and what #current asks for each session stored twice. */
+  async #otherCopies(project, request) {
+    const others = [];
+    for (const copies of (await this.#copiesBySession(project, request)).values()) {
+      if (copies.length > 1) others.push(...(await this.#currentFirst(project, copies, request)).slice(1));
+    }
+    return others;
+  }
+
   /** The scope's stored sessions in full, in document-id order (not by time). */
   async getAll(values, request) {
     const {scope, limit, where} = reading("getAll", options(values, READING, "getAll"));
     return this.#inScope(scope, false, request, async project => {
-      const results = [], seen = new Set();
+      const results = [];
       if (!project || !limit) return {results};
-      for (const source of await this.#sessions(project, request)) {
-        const {id} = splitSource(source);
-        if (seen.has(id)) continue;  // a second copy of the session
+      for (const [id, copies] of await this.#copiesBySession(project, request)) {
+        const [source] = await this.#currentFirst(project, copies, request);
         const document = await unless([400, 409], () => settled(() => readDocument(project, source, request)));  // removed since
         if (!document || !isSession(document)) continue;
-        seen.add(id);
         if (!inScope(document.metadata, scope) || (where && !holds(where, document.metadata))) continue;
         results.push(item(document, id, document.content, document.content));
         if (results.length >= limit) break;
@@ -822,7 +970,7 @@ export class Memory {
 
   /** One stored session in full, or null if it does not exist (or was forgotten). */
   async get(id, request) {
-    const found = await this.#locate(id, request);
+    const found = await this.#locateCurrent(id, request);
     const document = found && await unless([400], () => settled(() => readDocument(found.project, found.source, request)));
     return document ? item(document, id, document.content, document.content, {score: null}) : null;
   }
@@ -838,7 +986,8 @@ export class Memory {
     }
     if (given(text) && (typeof text !== "string" || !strip(text))) throw new TypeError("text must be a non-empty string");
     const extra = cleanMetadata(asked.metadata);
-    const {project, copies} = await this.#copies(id, request);
+    const {project, copies: found} = await this.#copies(id, request);
+    const copies = await this.#currentFirst(project, found, request);
     const imported = await settled(async () => {
       const document = await readDocument(project, copies[0], request);
       const record = {...document.metadata};
@@ -931,7 +1080,7 @@ export class Memory {
 
   /** Every stored version of a session, oldest first; needs the workspace owner's capability. */
   async history(id, request) {
-    const found = await this.#locate(id, request);
+    const found = await this.#locateCurrent(id, request);
     if (!found) return [];
     const listed = await unless([400], () => found.project.command("document.versions",
       {connector_id: splitSource(found.source).connector, document_id: id, include_content: true}, request));
@@ -960,6 +1109,7 @@ export class Memory {
     }
     this.#projects.clear();
     this.#connectors.clear();
+    this.#readable.clear();
     return {message: "Memory store reset", receipts};
   }
 }
