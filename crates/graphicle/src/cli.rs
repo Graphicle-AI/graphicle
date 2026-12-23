@@ -1433,8 +1433,11 @@ where
     }
     // A data folder the file system refuses (a sandbox that keeps the home
     // folder read-only) is named.
-    let store =
-        Store::open(&directory).map_err(|error| crate::agent_files::naming(&directory, error))?;
+    let store = match &command {
+        Command::Sync { quiet, .. } => crate::sync_wait::open(&directory, *quiet),
+        _ => Store::open(&directory),
+    }
+    .map_err(|error| crate::agent_files::naming(&directory, error))?;
     if let Some(note) = crate::terminal::note_data_version(&store.directory)
         && std::io::stderr().is_terminal()
     {
