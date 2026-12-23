@@ -1845,10 +1845,11 @@ pub fn core_mcp_tools(learning: bool, work_state: bool) -> Vec<McpTool> {
     if work_state {
         let mut write = tool(
             "work_state_write",
-            "Record progress on a to-do list or other tracked work in this project. Name the list and only the fields that change: with a \"task\" field the write updates that item (\"status\": \"todo\", \"doing\", \"done\" or \"dropped\", plus any details), otherwise the list's own state. The latest value of each key wins and null clears it; \"done\" or \"dropped\" closes the item or the list. Open items are shown at the start of later sessions. String values are stored with private spans dropped and credentials redacted.",
+            "Record progress on a to-do list or other tracked work in this project. Name the list and only the fields that change: with a \"task\" field the write updates that item (\"status\": \"todo\", \"doing\", \"done\" or \"dropped\", plus any details), otherwise the list's own state. The latest value of each key wins and null clears it; \"done\" or \"dropped\" closes the item or the list. To close an item, send its #id as close_task_id: \"done\" under a reworded name is another item and closes nothing. Open items are shown at the start of later sessions. String values are stored with private spans dropped and credentials redacted.",
             json!({"list":{"type":"string","minLength":1,"maxLength":crate::work_state::MAX_LIST_CHARS},
-                "fields":{"type":"object","minProperties":1,"additionalProperties":{"type":["string","number","boolean","null"]}}}),
-            &["list", "fields"],
+                "fields":{"type":"object","minProperties":1,"additionalProperties":{"type":["string","number","boolean","null"]}},
+                "close_task_id":{"type":"integer","minimum":1,"description":"close the item with this #id, whatever words name it now; fields may add details"}}),
+            &["list"],
             true,
         );
         // Each write appends an entry; repeating one refreshes its time.
