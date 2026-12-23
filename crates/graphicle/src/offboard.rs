@@ -650,6 +650,63 @@ fn scrub(
     }))
 }
 
+/// Index the foreign keys of a SQLite backup that no index of theirs starts
+/// with, and name the indexes made. A backup keeps the tables of the release
+/// that wrote it, and earlier ones lacked indexes that the cascade of a
+/// removed project needs: each removed edge read the whole of
+/// `gf_edge_sources`. Nothing here removes a workspace, so the keys that name
+/// one are left out.
+fn index_references(db: &Connection) -> Result<Vec<String>> {
+    let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+    let mut keys: BTreeMap<(String, i64), Vec<String>> = Default::default();
+    for row in rows(
+        db,
+        "SELECT m.name AS child,k.id,k.\"from\" AS name FROM sqlite_master m,pragma_foreign_key_list(m.name) k \
+         WHERE m.type='table' AND k.\"table\"<>'workspaces' ORDER BY m.name,k.id,k.seq",
+        [],
+    )? {
+        keys.entry((
+            s(&row, "child").to_string(),
+            row["id"].as_i64().unwrap_or(0),
+        ))
+        .or_default()
+        .push(s(&row, "name").to_string());
+    }
+    let mut leading: BTreeMap<(String, String), Vec<String>> = Default::default();
+    for row in rows(
+        db,
+        "SELECT m.name AS child,i.name AS indexed,p.name FROM sqlite_master m,pragma_index_list(m.name) i,pragma_index_info(i.name) p \
+         WHERE m.type='table' AND i.partial=0 ORDER BY m.name,i.name,p.seqno",
+        [],
+    )? {
+        leading
+            .entry((s(&row, "child").to_string(), s(&row, "indexed").to_string()))
+            .or_default()
+            .push(s(&row, "name").to_string());
+    }
+    let mut made = Vec::new();
+    for ((child, _), columns) in &keys {
+        let found = leading.iter().any(|((table, _), indexed)| {
+            table == child
+                && indexed
+                    .get(..columns.len())
+                    .is_some_and(|first| columns.iter().all(|c| first.contains(c)))
+        });
+        if found {
+            continue;
+        }
+        let name = format!("offboard_reference_{}", made.len());
+        let columns: Vec<String> = columns.iter().map(|c| quote(c)).collect();
+        db.execute_batch(&format!(
+            "CREATE INDEX {name} ON {}({})",
+            quote(child),
+            columns.join(",")
+        ))?;
+        made.push(name);
+    }
+    Ok(made)
+}
+
 /// [`scrub`] of a SQLite backup file, edited in place with
 /// `secure_delete`, then compacted and checked, as every SQLite release did.
 fn scrub_sqlite(
@@ -680,6 +737,7 @@ fn scrub_sqlite(
     if held.foreign {
         return Err(changed());
     }
+    let indexes = index_references(&transaction)?;
     // The PR scratch copies first, then the project, as `project.delete`.
     let mut order = held.ids.clone();
     order.sort_by_key(|id| id == project);
@@ -702,6 +760,9 @@ fn scrub_sqlite(
         "UPDATE am_projection_cleanup SET state='paused',lease_token=NULL,lease_until=NULL WHERE state!='complete'",
         [],
     )?;
+    for index in &indexes {
+        transaction.execute_batch(&format!("DROP INDEX {index}"))?;
+    }
     transaction.commit()?;
     db.execute_batch("VACUUM;")?;
     db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
@@ -824,4 +885,50 @@ pub fn text(value: &Value, _: crate::terminal::Style) -> String {
         out.push(format!("Next: {}", s(value, "next")));
     }
     out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A backup written before the store had the index still gets one for
+    /// the removal, and none is left when it is made again.
+    #[test]
+    fn a_backup_without_an_index_gets_one_for_the_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        if store.engine() != crate::db::Engine::Sqlite {
+            return;
+        }
+        store
+            .transaction(|db| {
+                db.execute_batch(
+                    "DROP INDEX gf_edge_sources_edge; DROP INDEX repo_chunks_object;",
+                )?;
+                let made = index_references(db)?;
+                for (statement, columns) in [
+                    (
+                        "DELETE FROM gf_edge_sources WHERE edge_row_id=1",
+                        "edge_row_id=?",
+                    ),
+                    (
+                        "DELETE FROM repo_chunks WHERE repository_id='r' AND sha256='s'",
+                        "repository_id=? AND sha256=?",
+                    ),
+                ] {
+                    let plan = rows(db, &format!("EXPLAIN QUERY PLAN {statement}"), [])?;
+                    let detail = s(&plan[0], "detail").to_string();
+                    assert!(
+                        detail.contains("offboard_reference_") && detail.contains(columns),
+                        "{detail}"
+                    );
+                }
+                assert_eq!(index_references(db)?, Vec::<String>::new());
+                for name in made {
+                    db.execute_batch(&format!("DROP INDEX {name}"))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
 }
