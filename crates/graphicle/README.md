@@ -839,7 +839,9 @@ providers and explicitly resume cleanup after restore. Source snapshots,
 reviewed memory and history remain available. Access keys are not recovered
 from their database hashes. `connector.delete`, `project.delete` and
 `storage.prune` remove their tracked local derivatives while keeping required
-source versions; separate backups and external services have their own
+source versions. A document that its provider deleted, or that an import lists
+in `deleted_ids`, is hidden from recall at once; `storage.prune` erases its
+stored text and versions, or `source.forget` does so by name. Separate backups and external services have their own
 retention.
 
 `graphicle update` verifies an Ed25519-signed, expiring release manifest, its

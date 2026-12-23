@@ -832,7 +832,7 @@ command with a message that names the setting and the values it takes.
 
 The source text a project keeps, earlier versions included, is four times the
 text per project limit, at least 2 GiB; `storage.prune` removes earlier
-versions.
+versions, and the stored text of documents their provider deleted.
 
 **No single file stops a sync.** A file past a per-file limit is analysed as
 far as the limit allows, and its text is still indexed and searchable. A text

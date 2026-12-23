@@ -265,6 +265,8 @@ impl Store {
                         let mut memory:Value=serde_json::from_str(s(&revision,"data"))?;decode(&mut memory,"data")?;
                         for sha in memory["data"]["dependencies"].as_object().into_iter().flat_map(|o|o.values()).filter_map(Value::as_str){objects.insert(sha.to_string());}
                     }
+                    // Documents a provider deleted: hidden since, erased now.
+                    let absent=deletion::erase_absent(db,&p.workspace,identifier)?;
                     let mut freed=0;
                     for object in rows(db,"SELECT sha256,bytes FROM repo_objects WHERE repository_id=?",[identifier])? {
                         if !objects.contains(s(&object,"sha256")){freed+=object["bytes"].as_u64().unwrap_or(0);db.execute("DELETE FROM repo_objects WHERE repository_id=? AND sha256=?",params![identifier,s(&object,"sha256")])?;objects_removed.push(s(&object,"sha256").to_string());}
@@ -282,18 +284,21 @@ impl Store {
                     // The passage index keeps the terms of files that changed or went
                     // away until it is merged: merged here, so they go too.
                     crate::passage_index::merge_on(db,identifier)?;
-                    let mut result=json!({"bytes_reclaimed":freed+originals_freed,"original_bytes_reclaimed":originals_freed,"kept_snapshots":keep_snapshots.len(),"memory_revisions_preserved":true});
-                    if !(snapshots_removed.is_empty() && objects_removed.is_empty() && originals_removed.is_empty()) {
+                    let mut result=json!({"bytes_reclaimed":freed+originals_freed,"original_bytes_reclaimed":originals_freed,"kept_snapshots":keep_snapshots.len(),"memory_revisions_preserved":true,"deleted_documents_erased":absent.len()});
+                    if !(snapshots_removed.is_empty() && objects_removed.is_empty() && originals_removed.is_empty() && absent.is_empty()) {
                         // Re-count what was pruned, then sign: no silent deletion.
                         let remaining=json!({
                             "repo_snapshots":still_present(db,"SELECT count(*) FROM repo_snapshots WHERE repository_id=? AND sha256=?",identifier,snapshots_removed.iter().map(|k|vec![k.clone()]))?,
                             "repo_objects":still_present(db,"SELECT count(*) FROM repo_objects WHERE repository_id=? AND sha256=?",identifier,objects_removed.iter().map(|k|vec![k.clone()]))?,
                             "am_original_documents":still_present(db,"SELECT count(*) FROM am_original_documents WHERE repository_id=? AND source_id=? AND sha256=?",identifier,originals_removed.iter().map(|(a,b)|vec![a.clone(),b.clone()]))?,
+                            "am_connector_docs":still_present(db,"SELECT count(*) FROM am_connector_docs d JOIN am_connectors c ON c.id=d.connector_id WHERE c.repository_id=? AND 'connector:'||d.connector_id||':'||d.id=?",identifier,absent.iter().map(|k|vec![k.clone()]))?,
+                            "am_connector_versions":still_present(db,"SELECT count(*) FROM am_connector_versions v JOIN am_connectors c ON c.id=v.connector_id WHERE c.repository_id=? AND 'connector:'||v.connector_id||':'||v.id=?",identifier,absent.iter().map(|k|vec![k.clone()]))?,
                         });
                         pruned.extend(snapshots_removed.iter().map(|k|format!("snapshot:{k}")));
                         pruned.extend(objects_removed.iter().map(|k|format!("object:{k}")));
+                        pruned.extend(absent.iter().cloned());
                         pruned.extend(originals_removed.iter().map(|(a,b)|format!("original:{a}@{b}")));
-                        let removed=json!({"repo_snapshots":snapshots_removed.len(),"repo_objects":objects_removed.len(),"repo_syncs":syncs_removed,"am_original_documents":originals_removed.len(),"bytes":freed+originals_freed});
+                        let removed=json!({"repo_snapshots":snapshots_removed.len(),"repo_objects":objects_removed.len(),"repo_syncs":syncs_removed,"am_original_documents":originals_removed.len(),"am_connector_docs":absent.len(),"bytes":freed+originals_freed});
                         result["receipt"]=deletion::rows_receipt(db,p,identifier,"storage.prune","storage",json!({"keep_snapshots":keep}),removed,&pruned,remaining,false)?;
                     }
                     Ok(result)
