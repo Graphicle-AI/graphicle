@@ -950,6 +950,15 @@ memory. So does a project whose index is missing (a store from an earlier
 version builds it at its next sync) or lacks more than 2,000 of its current
 files.
 
+Words are runs of letters and digits with their accents and vowel signs, in
+lower case; an accent counts the same written as one character or as two.
+Chinese, Japanese, Thai, Lao, Khmer and Burmese are written without spaces
+between words, so each stretch of them is indexed as its overlapping pairs of
+characters, and a question is cut the same way. An index built before version
+0.1.29 is brought up to date by itself, once, at the next sync or question:
+Graphicle reads each file once and indexes again only those the new rules
+read differently. Questions are answered meanwhile, by the full path.
+
 `graphicle doctor` says, under Questions, whether the index, the saved graph
 and the query file are ready, and `graphicle setup` says so when they are
 not. The packet reports what it read in `passage_index`.

@@ -292,3 +292,103 @@ fn editing_one_file_again_and_again_never_rewrites_the_index() {
         "{candidates:?}"
     );
 }
+
+/// An index an earlier program built counts scripts without spaces, combining
+/// marks and Windows blank lines by other rules (format 1). It is brought up
+/// to date by itself, once, before the next answer or by the next sync: only
+/// the files those rules read differently are counted again, and questions
+/// are answered all the while.
+#[test]
+fn an_index_of_the_earlier_format_is_upgraded_once_by_itself() {
+    let mut files: Vec<(String, String)> = (0..12)
+        .map(|i| {
+            (
+                format!("src/m{i}.py"),
+                format!("def ledger_{i}():\n    return {i}\n"),
+            )
+        })
+        .collect();
+    files.push((
+        "notes/diet.md".into(),
+        "用户：我对花生过敏，也是素食者。\n".into(),
+    ));
+    files.push((
+        "notes/windows.md".into(),
+        "The walrus ledger.\r\n\r\nIt closes on Fridays.\r\n".into(),
+    ));
+    let h = Home::new(&files);
+    assert_eq!(
+        h.json(&["sync", "."], &[])["passage_index"]["files"],
+        files.len()
+    );
+    let store = graphicle_runtime::store::Store::open(&h.data).unwrap();
+    // As the earlier program left it: its format, and the sentence one word.
+    let as_before = || {
+        store
+            .transaction(|db| {
+                db.execute("UPDATE am_passage_segments SET format=1", [])?;
+                db.execute("DELETE FROM am_passage_terms WHERE term='过敏'", [])?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let formats = || -> Vec<i64> {
+        store
+            .read(|db| {
+                let mut statement =
+                    db.prepare("SELECT DISTINCT format FROM am_passage_segments")?;
+                let found = statement
+                    .query_map([], |r| r.get(0))?
+                    .collect::<graphicle_runtime::db::Result<Vec<_>>>()?;
+                Ok(found)
+            })
+            .unwrap()
+    };
+    let arguments = h.home.join("diet.json");
+    std::fs::write(
+        &arguments,
+        json!({"question":"我对什么过敏？","debug_candidates":20}).to_string(),
+    )
+    .unwrap();
+    let ask = |env: &[(&str, &str)]| {
+        h.json(
+            &[
+                "call",
+                "context",
+                "--arguments",
+                arguments.to_str().unwrap(),
+            ],
+            env,
+        )
+    };
+    let first = |packet: &Value| listed(packet, "candidates_debug", "identity")[0].clone();
+    as_before();
+    // The full path answers without the index, and leaves it alone.
+    let full = ask(&[
+        ("GRAPHICLE_PASSAGE_INDEX", "0"),
+        ("GRAPHICLE_FRESHNESS", "off"),
+    ]);
+    assert_eq!(first(&full), "file:notes/diet.md:0", "{full:#}");
+    assert_eq!(formats(), [1]);
+    // `graphicle context` checks the folder first: the index is upgraded
+    // although no file changed.
+    h.json(&["context", "我对什么过敏？", "--json"], &[]);
+    assert_eq!(formats(), [2]);
+    let packet = ask(&[]);
+    assert_eq!(packet["passage_index"]["status"], "ready", "{packet:#}");
+    assert_eq!(packet["passage_index"]["read_here"], 0, "{packet:#}");
+    assert_eq!(first(&packet), "file:notes/diet.md:0", "{packet:#}");
+    assert_eq!(
+        listed(&packet, "candidates_debug", "identity"),
+        listed(&full, "candidates_debug", "identity")
+    );
+    // A sync does the same, counting only the two files that can differ, and
+    // the sync after it nothing.
+    as_before();
+    let synced = h.json(&["sync", "."], &[]);
+    assert_eq!(synced["passage_index"]["files"], 2, "{synced:#}");
+    assert_eq!(formats(), [2]);
+    let again = h.json(&["sync", "."], &[]);
+    assert_eq!(again["passage_index"]["files"], 0, "{again:#}");
+    assert_eq!(first(&ask(&[])), "file:notes/diet.md:0");
+}

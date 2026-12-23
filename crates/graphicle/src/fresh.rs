@@ -1588,6 +1588,9 @@ fn refresh(store: &Store, session: &Session, project: &str, options: Options) ->
     let started = Instant::now();
     let first = check(store, session, project)?;
     let Some(folder) = refreshable(&first) else {
+        if first.state == State::Fresh {
+            upgrade_index(store, project);
+        }
         return Ok(Outcome::default());
     };
     if let Some(stale) = too_much(&first) {
@@ -1638,6 +1641,15 @@ fn refresh(store: &Store, session: &Session, project: &str, options: Options) ->
             "graph":graph,"sample":check.sample,"note":note}),
         ),
     })
+}
+
+/// Bring a passage index an older program built to this program's format,
+/// for a project whose files have not changed since: no sync would. Once; an
+/// error leaves the index as it was, and questions read the files themselves.
+fn upgrade_index(store: &Store, project: &str) {
+    if let Ok(true) = store.read(|db| crate::passage_index::upgradable(db, project)) {
+        let _ = crate::passage_index::update(store, project, false);
+    }
 }
 
 /// The folder to refresh when `check` found changes.
@@ -1842,6 +1854,7 @@ pub fn sync_quiet(
     let check = check_folder(store, session, &project, &folder)?;
     if check.state == State::Fresh {
         rebaseline(store, session, &folder, &check)?;
+        upgrade_index(store, &project);
         return Ok(());
     }
     let synced = local::sync_folder(store, session, &folder, Some(&project))?;

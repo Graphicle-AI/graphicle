@@ -2663,14 +2663,15 @@ pub(crate) fn window_with(
 /// The paragraph around `[a, b)` (between blank lines), at most
 /// [`PARAGRAPH_BYTES`] on each side of the mention.
 fn paragraph(content: &str, a: usize, b: usize) -> (usize, usize) {
-    let mut start = content[..a].rfind("\n\n").map_or(0, |n| n + 2);
+    use graphicle_memory::text::{blank_line, last_blank_line};
+    let mut start = last_blank_line(&content[..a]).map_or(0, |(_, after)| after);
     if a - start > PARAGRAPH_BYTES {
         start = a - PARAGRAPH_BYTES;
         while !content.is_char_boundary(start) {
             start += 1;
         }
     }
-    let mut end = content[b..].find("\n\n").map_or(content.len(), |n| b + n);
+    let mut end = blank_line(&content[b..]).map_or(content.len(), |(end, _)| b + end);
     if end - b > PARAGRAPH_BYTES {
         end = b + PARAGRAPH_BYTES;
         while !content.is_char_boundary(end) {
