@@ -68,6 +68,7 @@ mod observer;
 mod offboard;
 mod one_server;
 mod passage_index;
+mod pdf_unicode;
 mod permissions_refresh;
 mod pixel;
 mod postgres_store;
