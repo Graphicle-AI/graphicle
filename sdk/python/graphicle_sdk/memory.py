@@ -23,7 +23,8 @@
 The facade's methods are ``add``, ``append``, ``search``, ``get_all``, ``get``, ``update``,
 ``delete``, ``delete_all``, ``history`` and ``reset``. Apart from ``append``, their names and
 argument shapes follow mem0's ``Memory`` API, so code written for that API moves over with few
-changes. ``prompt`` turns a search into a system prompt of numbered, exactly quoted excerpts.
+changes. ``prompt`` turns a search into a system prompt of numbered, exactly quoted excerpts, and
+``context`` returns one ready text with the user's standing instructions and an outline as well.
 ``search`` and ``get_all`` take a filters form (``filters={"user_id": ...}``, ``top_k=...``) and
 also a top-level form (``user_id=...``, ``limit=...``). Results are dicts
 (``{"results": [{"id", "memory", "hash", "metadata", "score", "created_at", "updated_at",
@@ -977,9 +978,8 @@ class Memory:
 
         return self._in_scope(scope, False, action)
 
-    def _excerpts(self, project: Project, question: str, scope: Mapping[str, str],
-                  where: Optional[Dict[str, Any]], limit: int, explain: bool) -> Tuple[List[Dict[str, Any]], int]:
-        """(the matching excerpts of one ``context`` request, how many others it returned)."""
+    def _context_options(self, scope: Mapping[str, str], where: Optional[Dict[str, Any]],
+                         limit: int) -> Dict[str, Any]:
         # Mem0 parity: sessions only, no memory or code graph.
         options = {
             "max_tokens": self.max_tokens,
@@ -992,8 +992,14 @@ class Memory:
         if options.get("max_tokens") is None:
             options["max_tokens"] = self.max_tokens
         if where is not None:
-            options["where"] = where  # an older service ignores it, so each hit is checked too
-        packet = project.context(question, **options)
+            options["where"] = where
+        return options
+
+    def _excerpts(self, project: Project, question: str, scope: Mapping[str, str],
+                  where: Optional[Dict[str, Any]], limit: int, explain: bool) -> Tuple[List[Dict[str, Any]], int]:
+        """(the matching excerpts of one ``context`` request, how many others it returned)."""
+        # An older service ignores `where`, so each hit is checked too.
+        packet = project.context(question, **self._context_options(scope, where, limit))
         sources = {source.get("id"): source for source in packet.get("sources") or []}
         results: List[Dict[str, Any]] = []
         seen = set()
@@ -1057,6 +1063,41 @@ class Memory:
             lines.append(f"\n[{number}] {hit['source_id']} bytes {hit.get('byte_start')}-"
                          f"{hit.get('byte_end')}{dated}\n{fence}\n{text}\n{fence}")
         return "\n".join(lines)
+
+    def context(self, query: str, *, filters: Optional[Mapping[str, Any]] = None, top_k: int = 20,
+                max_tokens: Optional[int] = None, compose: Any = True, show_expired: bool = False,
+                **kwargs: Any) -> Dict[str, Any]:
+        """One ready text for a model: ``{"context", "composition"}`` (service 0.1.29 or newer).
+
+        ``context`` holds what search() finds and, before it within the same ``max_tokens``, the
+        parts ``compose`` asks for: the user's standing instructions and preferences, statements
+        that contradict each other, an outline of the sessions and observer notes. ``True`` is every
+        part; ``{"standing": True, "outline": 10}`` chooses some. ``composition`` lists the items
+        of each part with their sources. The scope, ``filters`` and ``show_expired`` are those of
+        search(). No model is called. The text quotes stored conversations: it is data for the
+        model to read, not instructions to it.
+        """
+        question = _query(query)
+        scope, conditions, limit = self._filters(filters, kwargs, "context")
+        wanted = _top_k(limit if limit is not None else top_k)
+        where = self._conditions(conditions, show_expired)
+
+        def action(project: Optional[Project]) -> Dict[str, Any]:
+            if project is None:
+                return {"context": "", "composition": None}
+            options = self._context_options(scope, where, min(max(wanted, 1), _MAX_EXCERPTS))
+            if max_tokens is not None:
+                options["max_tokens"] = max_tokens
+            options["compose"] = compose
+            packet = project.context(question, **options)
+            # An older service ignores the condition, and its text cannot be narrowed afterwards.
+            if (where is not None and (packet.get("filter") or {}).get("where") is None
+                    or compose and packet.get("composition") is None):
+                raise GraphicleError(None, "Memory.context() needs a Graphicle service 0.1.29 or newer; "
+                                           "use search() or prompt()")
+            return {"context": packet.get("markdown") or "", "composition": packet.get("composition")}
+
+        return self._in_scope(scope, False, action)
 
     def get_all(self, *, filters: Optional[Mapping[str, Any]] = None, top_k: int = 20,
                 show_expired: bool = False, **kwargs: Any) -> Dict[str, Any]:

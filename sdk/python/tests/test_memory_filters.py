@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 
-from graphicle_sdk import Client, Memory, Project
+from graphicle_sdk import Client, GraphicleError, Memory, Project
 from graphicle_sdk.memory import SCHEMA, _holds, _where
 
 STORED = {"user_id": "ana", "agent_id": "coach",
@@ -74,6 +74,27 @@ class MemoryFilterTests(unittest.TestCase):
         self.assertEqual(options["where"], {"path": ["metadata", "rank"], "op": "gte", "value": 2})
         self.assertEqual(options["metadata"], {"schema": SCHEMA, "user_id": "ana"})
         self.assertEqual(options["limit"], 3)
+
+    def test_a_ready_context_is_refused_when_the_service_did_not_apply_the_condition(self):
+        client = Client("http://127.0.0.1:8854", "workspace-1", "capability")
+        project = Project(client, "proj-1")
+        packet = {"markdown": "ready", "composition": {"tokens": 3}, "filter": {"where": {"any": 1}}}
+        seen = []
+
+        def context(_question, **options):
+            seen.append(options)
+            return packet
+
+        with patch.object(client, "find_project", return_value=project), \
+                patch.object(Project, "context", side_effect=context):
+            memory = Memory(client)
+            self.assertEqual(memory.context("x", user_id="ana", max_tokens=900, compose={"outline": 5}),
+                             {"context": "ready", "composition": {"tokens": 3}})
+            self.assertEqual((seen[0]["max_tokens"], seen[0]["compose"]), (900, {"outline": 5}))
+            self.assertIn("where", seen[0])
+            packet = {"markdown": "expired text", "filter": {}}
+            with self.assertRaises(GraphicleError):
+                memory.context("x", user_id="ana")
 
 
 if __name__ == "__main__":
