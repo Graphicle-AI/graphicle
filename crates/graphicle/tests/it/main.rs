@@ -28,6 +28,8 @@ mod auto_observe;
 mod backends;
 mod cache_review;
 mod capture;
+mod capture_clients;
+mod capture_turns;
 mod code_relationships;
 mod composition;
 mod connector_reuse;

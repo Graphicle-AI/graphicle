@@ -902,6 +902,11 @@ enum SessionsAction {
             value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=100_000)
         )]
         limit: usize,
+        /// Then give the turns that earlier releases stored in the same
+        /// project their lasting ids, from the client's own transcripts,
+        /// once (what the capture hook asks for).
+        #[arg(long, hide = true)]
+        upgrade: bool,
     },
     /// Forget every captured turn of a session with a hash-chained deletion
     /// receipt; its later turns are never captured.
@@ -910,6 +915,10 @@ enum SessionsAction {
         client: String,
         #[arg(long)]
         session_id: String,
+        /// Also forget the same turns in sessions for which nothing shows
+        /// which of the two was first (the reply names them).
+        #[arg(long)]
+        include_unproven: bool,
         #[arg(long)]
         project: Option<String>,
     },
@@ -2595,32 +2604,36 @@ fn sessions(store: &Store, action: SessionsAction) -> Result<()> {
             since_hours,
             project,
             limit,
+            upgrade,
         } => {
             // An explicit --project (an id, a key or a folder) takes every
             // transcript; without it each goes to its own folder's project.
             let project = project
                 .map(|value| local::project(store, &session, Some(&value)))
                 .transpose()?;
+            let client = Client::parse(&client)?;
             print(&import_sessions(
                 store,
                 &session,
-                Client::parse(&client)?,
+                client,
                 path,
                 since_hours,
                 project,
                 limit,
+                upgrade,
             )?)
         }
         SessionsAction::Forget {
             client,
             session_id,
+            include_unproven,
             project,
         } => {
             let project = local::project(store, &session, project.as_deref())?;
             print(&store.forget_session(
                 &session.workspace,
                 &session.capability,
-                &json!({"repository_id":project,"client":client,"session_id":session_id}),
+                &json!({"repository_id":project,"client":client,"session_id":session_id,"include_unproven":include_unproven}),
             )?)
         }
         SessionsAction::Timeline {
@@ -2666,25 +2679,10 @@ fn import_transcript(
     project: Option<&str>,
     targets: &mut std::collections::BTreeMap<String, Option<String>>,
 ) -> Result<Imported> {
-    use std::io::Read;
-    let max = crate::limits::current().transcript_bytes;
-    let mut bytes = Vec::new();
-    std::fs::File::open(file)?
-        .take(max as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max {
-        return Err(Error::bad(format!(
-            "Transcript exceeds {}; raise the limit with {}",
-            crate::limits::size(max),
-            crate::limits::raise("transcript_bytes")
-        )));
-    }
-    let Ok(parsed) = crate::capture::parse(client, &String::from_utf8_lossy(&bytes)) else {
+    let text = crate::capture::read_transcript(file)?;
+    let Ok(parsed) = crate::capture::parse(client, &text) else {
         return Ok(Imported::Unparsed);
     };
-    if parsed.turns.is_empty() {
-        return Ok(Imported::Empty);
-    }
     let target = match (project, &parsed.cwd) {
         (Some(project), _) => Some(project.to_string()),
         (None, Some(cwd)) => {
@@ -2698,8 +2696,22 @@ fn import_transcript(
         (None, None) => None,
     };
     let Some(target) = target else {
-        return Ok(Imported::OutsideProjects);
+        return Ok(match parsed.turns.is_empty() {
+            true => Imported::Empty,
+            false => Imported::OutsideProjects,
+        });
     };
+    if parsed.turns.is_empty()
+        && !store.has_waiting_turns(
+            &session.workspace,
+            &session.capability,
+            &target,
+            client,
+            &parsed,
+        )?
+    {
+        return Ok(Imported::Empty);
+    }
     Ok(Imported::Captured(store.capture_session(
         &session.workspace,
         &session.capability,
@@ -2709,6 +2721,47 @@ fn import_transcript(
     )?))
 }
 
+/// Read the client's own transcripts of the sessions that earlier releases
+/// captured into `project` and that still hold turns by number, once per
+/// project. A session whose transcript is gone, or cannot be read, stays.
+fn upgrade_stored_turns(
+    store: &Store,
+    session: &local::Session,
+    client: crate::capture::Client,
+    project: &str,
+) -> Result<()> {
+    let (workspace, token) = (&session.workspace, &session.capability);
+    let waiting = store.take_turn_upgrade(workspace, token, project, client)?;
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let mut failed = false;
+    if let Some(root) = crate::capture::default_root(client) {
+        for file in crate::capture::transcripts(client, &root, None, usize::MAX) {
+            // The session's id is in the path: the file's name (at its end
+            // for Codex), or its folder's for Muse Code.
+            let path = file.to_string_lossy();
+            if waiting.iter().any(|id| path.contains(id.as_str())) {
+                failed |= import_transcript(
+                    store,
+                    session,
+                    client,
+                    &file,
+                    Some(project),
+                    &mut std::collections::BTreeMap::new(),
+                )
+                .is_err();
+            }
+        }
+    }
+    // After a failure, such as no room for the backup, another day.
+    if failed {
+        return Ok(());
+    }
+    store.turn_upgrade_done(workspace, token, project, client)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn import_sessions(
     store: &Store,
     session: &local::Session,
@@ -2717,6 +2770,7 @@ fn import_sessions(
     since_hours: Option<u64>,
     project: Option<String>,
     limit: usize,
+    upgrade: bool,
 ) -> Result<Value> {
     use crate::capture;
     let root = match path {
@@ -2732,12 +2786,15 @@ fn import_sessions(
     let files = if root.is_file() {
         vec![root]
     } else if root.is_dir() {
-        capture::transcripts(&root, since, limit, capture::skipped_folders(client))
+        capture::transcripts(client, &root, since, limit)
     } else {
         return Err(Error::bad("Transcript path not found"));
     };
     let mut targets = std::collections::BTreeMap::new();
     let (mut sessions, mut turns, mut outside, mut unparsed, mut empty) = (0, 0, 0, 0, 0);
+    // Turns earlier releases stored by number, given their lasting ids.
+    let mut upgraded = std::collections::BTreeMap::<&str, u64>::new();
+    let mut backup = Value::Null;
     let mut captured = Vec::new();
     let mut errors = Vec::new();
     for file in &files {
@@ -2752,7 +2809,15 @@ fn import_sessions(
             Ok(Imported::Captured(value)) => {
                 sessions += 1;
                 turns += value["imported"].as_u64().unwrap_or(0);
+                if value["upgraded"].is_object() {
+                    for key in ["moved", "removed", "kept", "waiting"] {
+                        *upgraded.entry(key).or_default() +=
+                            value["upgraded"][key].as_u64().unwrap_or(0);
+                    }
+                    backup = value["upgraded"]["backup"].clone();
+                }
                 let notable = value["imported"].as_u64().unwrap_or(0) > 0
+                    || value["upgraded"].is_object()
                     || value["session_forgotten"] == true
                     || value["paused"] == true;
                 if notable && captured.len() < 100 {
@@ -2769,11 +2834,19 @@ fn import_sessions(
             }
         }
     }
-    Ok(
-        json!({"client":client.as_str(),"transcripts":files.len(),"sessions":sessions,"turns_imported":turns,
+    if upgrade {
+        for project in project.iter().chain(targets.values().flatten()) {
+            upgrade_stored_turns(store, session, client, project)?;
+        }
+    }
+    let mut report = json!({"client":client.as_str(),"transcripts":files.len(),"sessions":sessions,"turns_imported":turns,
         "skipped_outside_synced_projects":outside,"skipped_unparsed":unparsed,"skipped_without_completed_turns":empty,
-        "failed":errors.len(),"errors":errors,"captured":captured}),
-    )
+        "failed":errors.len(),"errors":errors,"captured":captured});
+    if !upgraded.is_empty() {
+        report["upgraded"] = json!(upgraded);
+        report["upgraded"]["backup"] = backup;
+    }
+    Ok(report)
 }
 
 /// Client lifecycle hook. It never blocks or fails the client: the session
@@ -2926,7 +2999,8 @@ fn hook(
             command
                 .arg("--data-dir")
                 .arg(directory)
-                .args(["sessions", "import", "--client", client.as_str(), "--path"])
+                .args(["sessions", "import", "--client", client.as_str()])
+                .args(["--upgrade", "--path"])
                 .arg(&transcript)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())

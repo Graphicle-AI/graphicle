@@ -14,13 +14,16 @@
 //!   cleaned again when the store is opened ([`redact_stored`]);
 //! * tool inputs and outputs over [`TOOL_TEXT_CAP`] bytes become
 //!   `[tool output: N bytes, sha256 …]`;
+//! * what Graphicle's own memory tools returned is left out ([`own_reply`]);
 //! * everything else is stored verbatim.
 //!
-//! A turn is one user prompt with everything that answered it; the prompts of
-//! Codex's own helper threads (naming a task, consolidating its memories,
-//! suggesting what to try) are not a person's and start no turn. Only completed
-//! turns are imported, each once (`<client>:<session>:<turn>`); a forgotten
-//! turn is never re-imported (the connector's tombstones). `session.forget`
+//! A turn is one prompt a person typed with everything that answered it; a
+//! prompt that is private in full takes its whole turn with it. Only completed
+//! turns are imported, each once, under an id made from the client's own
+//! ([`document_id`]); a fork's copies of its parent's turns are stored once,
+//! and turns that releases up to 0.1.28 stored by number get their lasting ids
+//! ([`upgrade`]). A forgotten turn is never re-imported (the connector's
+//! tombstones). `session.forget`
 //! forgets a whole session with a receipt and blocks its later turns. Hooks
 //! never block the agent: they read the transcript path the client passes and
 //! hand the import to a detached process, and they always exit 0. No model is
@@ -34,13 +37,15 @@
 use crate::db::{Connection, params};
 use crate::{
     Error, Result, id, now,
-    store::{Store, one, repo, rows, s},
+    store::{Store, decode, one, repo, rows, s},
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod backup;
 mod redaction;
+mod released;
+mod upgrade;
 pub use redaction::{CREDENTIALS_POLICY, REDACTION_RULES, redact_stored, redaction_pending};
 
 /// Name of the per-project connector captured sessions live in.
@@ -93,6 +98,8 @@ pub struct Applied {
     pub private_spans: usize,
     pub credentials: usize,
     pub elided: usize,
+    /// Replies of Graphicle's own memory tools left out ([`own_reply`]).
+    pub own_replies: usize,
 }
 
 /// One completed turn, rendered.
@@ -106,6 +113,27 @@ pub struct Turn {
     pub files: BTreeSet<String>,
     pub exit_codes: Vec<i64>,
     pub applied: Applied,
+    /// The last part of the turn's document id, made from the id the client
+    /// gave its prompt ([`turn_key`]); none when it gave none.
+    pub key: Option<String>,
+    /// Line of the prompt in the transcript, from 0: the turn's place in the
+    /// session, whatever the rules count as a turn.
+    pub line: usize,
+    /// Its number by the rules of the releases up to 0.1.28 ([`released`]).
+    pub released: Option<usize>,
+    /// Set when a fork copied the turn from the session it came from.
+    pub inherited: Option<Inherited>,
+    /// Lines of the transcript the turn was read from.
+    pub(crate) rows: Vec<usize>,
+}
+
+/// A turn that a forked session copied from its parent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inherited {
+    /// The session it was copied from (the immediate parent).
+    pub session: String,
+    /// Every row is a copy; else the fork went on inside the turn.
+    pub whole: bool,
 }
 
 /// A parsed transcript.
@@ -118,6 +146,31 @@ pub struct Session {
     pub turns: Vec<Turn>,
     /// Turns seen, including an unfinished last one.
     pub seen: usize,
+    /// The turns as the releases up to 0.1.28 counted them ([`released`]).
+    pub(crate) released: Vec<released::ReleasedTurn>,
+    /// Lines of an unfinished last turn.
+    pub(crate) open: BTreeSet<usize>,
+    /// Lines left out on purpose: a private turn's, repeated records.
+    pub(crate) dropped: BTreeSet<usize>,
+}
+
+/// What a transcript row that a client keeps as the user's is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Something a person sent.
+    Person,
+    /// The client's summary of the conversation after a compaction.
+    Compaction,
+    /// `[Request interrupted by user]`.
+    Interrupt,
+    /// The markup of a slash command.
+    Command,
+    /// What a command run by the client itself printed.
+    LocalOutput,
+    /// A raw API row, not a row of the conversation.
+    ApiRow,
+    /// Another message that no person typed.
+    Other,
 }
 
 #[derive(Default)]
@@ -131,6 +184,19 @@ struct Draft {
     applied: Applied,
     answered: bool,
     open_calls: BTreeSet<String>,
+    key: Option<String>,
+    line: usize,
+    /// Session its prompt was copied from.
+    origin: Option<String>,
+    /// Lines, and whether each is a fork's copy.
+    rows: Vec<(usize, bool)>,
+    /// A slash command: a turn only when the model answered it.
+    command: bool,
+    /// Something else began after it, so nothing more is awaited.
+    closed: bool,
+    /// Compactions inside it: each part of a long turn has the room a turn
+    /// of its own had.
+    compactions: usize,
 }
 
 /// The tags whose spans are dropped: `<private>` (index 0) and
@@ -359,14 +425,17 @@ fn compact(input: &Value) -> String {
 
 fn finish(draft: Draft, index: usize) -> Turn {
     let mut text = draft.parts.join("\n");
-    if text.len() > TURN_CAP {
-        let mut cut = TURN_CAP;
+    let cap =
+        (TURN_CAP * (1 + draft.compactions)).min(crate::documents::max_text().saturating_sub(64));
+    if text.len() > cap {
+        let mut cut = cap;
         while !text.is_char_boundary(cut) {
             cut -= 1;
         }
         text.truncate(cut);
-        text.push_str("\n[turn truncated at 480 KiB]");
+        text.push_str(&format!("{}{} KiB]", upgrade::TRUNCATED, cap / 1024));
     }
+    let whole = draft.rows.iter().all(|(_, copied)| *copied);
     Turn {
         index,
         started_at: draft.started_at,
@@ -376,24 +445,299 @@ fn finish(draft: Draft, index: usize) -> Turn {
         files: draft.files,
         exit_codes: draft.exit_codes,
         applied: draft.applied,
+        key: draft.key,
+        line: draft.line,
+        released: None,
+        inherited: draft.origin.map(|session| Inherited { session, whole }),
+        rows: draft.rows.into_iter().map(|(line, _)| line).collect(),
     }
 }
 
 /// Collect turns: `drafts` in order; all but the last are complete, the last
-/// when it was answered and every tool call it made returned.
-fn close(drafts: Vec<Draft>, session: &mut Session) {
+/// when it was answered and every tool call it made returned, or when
+/// something else began after it. A slash command that nothing answered was
+/// the client's own and is no turn.
+fn close(mut drafts: Vec<Draft>, session: &mut Session) {
+    let last = drafts.len().saturating_sub(1);
+    let mut position = 0;
+    drafts.retain(|draft| {
+        position += 1;
+        !draft.command || draft.answered || (position > last && !draft.closed)
+    });
     session.seen = drafts.len();
     let total = drafts.len();
+    let numbers: BTreeMap<usize, usize> = session
+        .released
+        .iter()
+        .enumerate()
+        .map(|(position, turn)| (turn.line, position + 1))
+        .collect();
     for (position, draft) in drafts.into_iter().enumerate() {
         let last = position + 1 == total;
-        if last && (!draft.answered || !draft.open_calls.is_empty()) {
+        if last && !draft.closed && (!draft.answered || !draft.open_calls.is_empty()) {
+            session.open = draft.rows.into_iter().map(|(line, _)| line).collect();
             break;
         }
-        session.turns.push(finish(draft, position + 1));
+        let mut turn = finish(draft, position + 1);
+        turn.released = numbers.get(&turn.line).copied();
+        session.turns.push(turn);
     }
 }
 
-fn valid_session_id(id: &str) -> bool {
+/// The last part of a turn's document id: a digest of the id the client gave
+/// the prompt (`key`), of the prompt as the client wrote it (before any rule
+/// of ours, so that a change of rules never changes an id), and of which
+/// repeat of the two in this transcript it is. A client keeps that id when it
+/// copies a conversation into a fork, so a turn and its copies have the same
+/// key. The client's id is random and is not stored: a key does not let a
+/// reader of the store test guesses of a text the capture policy left out.
+fn turn_key(client: Client, key: &str, prompt: &str, repeat: usize) -> String {
+    let digest = graphicle_memory::text::sha256(
+        json!([client.as_str(), key, prompt, repeat])
+            .to_string()
+            .as_bytes(),
+    );
+    format!("r{}", &digest[..KEY_DIGITS])
+}
+
+/// Hex digits of a [`turn_key`].
+const KEY_DIGITS: usize = 20;
+
+/// Graphicle's own tools that answer with stored sources and memory. What
+/// they return is already in the store: a captured copy would come back in
+/// the next recall as if it were something new.
+const RECALL_TOOLS: [&str; 8] = [
+    "recall_project",
+    "read_project_source",
+    "session_timeline",
+    "project_memory",
+    "search_project_memory",
+    "project_memory_history",
+    "prepare_memory_refresh",
+    "prepare_observations",
+];
+
+/// Whether a tool a client names `name` (`mcp__graphicle__recall_project`,
+/// `graphicle_recall_project`) is one of [`RECALL_TOOLS`]. A bare name is
+/// another program's.
+fn own_reply(name: &str) -> bool {
+    RECALL_TOOLS.iter().any(|tool| {
+        name.strip_suffix(tool)
+            .is_some_and(|server| server.ends_with(['_', '-', '.', '/', ':']))
+    })
+}
+
+/// The turns of a transcript while it is read.
+struct Turns {
+    client: Client,
+    drafts: Vec<Draft>,
+    /// Tool calls: the shown name, whether the reply is one of our own
+    /// ([`own_reply`]), and the draft that made the call (none has the last
+    /// number: a call in a turn that is not captured).
+    calls: BTreeMap<String, (String, bool, usize)>,
+    repeats: BTreeMap<(String, String), usize>,
+    /// Inside a turn that is not captured, up to the next prompt.
+    skipping: bool,
+    /// Lines left out on purpose.
+    dropped: BTreeSet<usize>,
+}
+
+/// One prompt, as [`Turns::prompt`] takes it.
+struct Prompt<'a> {
+    line: usize,
+    started_at: Option<String>,
+    /// The id the client gave it.
+    key: Option<&'a str>,
+    /// The message as the client stored it.
+    raw: &'a str,
+    /// What the person wrote.
+    text: &'a str,
+    /// The session a fork copied it from.
+    origin: Option<String>,
+    command: bool,
+    /// Typed while the turn before it ran.
+    queued: bool,
+}
+
+impl Turns {
+    fn new(client: Client) -> Self {
+        Self {
+            client,
+            drafts: Vec::new(),
+            calls: BTreeMap::new(),
+            repeats: BTreeMap::new(),
+            skipping: false,
+            dropped: BTreeSet::new(),
+        }
+    }
+
+    /// The draft that takes what follows; none before the first prompt and
+    /// inside a turn that is not captured.
+    fn current(&mut self) -> Option<&mut Draft> {
+        if self.skipping {
+            return None;
+        }
+        self.drafts.last_mut()
+    }
+
+    /// Something else begins: the turn before awaits nothing more.
+    fn close_last(&mut self) {
+        if let Some(draft) = self.drafts.last_mut() {
+            draft.closed = true;
+        }
+    }
+
+    /// The client answered a slash command (one that begins with `name`)
+    /// itself: it is no turn, and what follows goes on with the turn before.
+    fn drop_unanswered_command(&mut self, name: &str) {
+        if !self.skipping
+            && self
+                .drafts
+                .last()
+                .is_some_and(|d| d.command && !d.answered && d.prompt.starts_with(name))
+        {
+            self.drafts.pop();
+        }
+    }
+
+    /// Start a turn. A prompt that is private in full starts none, and what
+    /// answers it is skipped, up to the next prompt. A slash command does not
+    /// end that: the private turn may go on after it. What follows a message
+    /// typed while a private turn ran answers both, so of such a turn only
+    /// the message is kept.
+    fn prompt(&mut self, prompt: Prompt<'_>) {
+        if self.skipping && prompt.command {
+            self.dropped.insert(prompt.line);
+            return;
+        }
+        let beside_private = self.skipping && prompt.queued;
+        self.close_last();
+        let mut draft = Draft {
+            started_at: prompt.started_at,
+            line: prompt.line,
+            command: prompt.command,
+            rows: vec![(prompt.line, prompt.origin.is_some())],
+            origin: prompt.origin,
+            ..Draft::default()
+        };
+        if let Some(key) = prompt.key.filter(|key| !key.is_empty()) {
+            let repeat = self
+                .repeats
+                .entry((
+                    key.to_string(),
+                    graphicle_memory::text::sha256(prompt.raw.as_bytes()),
+                ))
+                .or_default();
+            *repeat += 1;
+            draft.key = Some(turn_key(self.client, key, prompt.raw, *repeat));
+        }
+        let cleaned = clean(prompt.text, &mut draft.applied);
+        self.skipping = cleaned.trim().is_empty();
+        if self.skipping {
+            self.dropped.insert(prompt.line);
+            return;
+        }
+        draft.prompt = cleaned.trim().to_string();
+        draft.parts.push(format!("user: {}", cleaned.trim()));
+        draft.closed = beside_private;
+        self.skipping = beside_private;
+        self.drafts.push(draft);
+    }
+
+    /// Note that `line` belongs to the turn being read.
+    fn row(&mut self, line: usize, copied: bool) {
+        if self.skipping {
+            self.dropped.insert(line);
+        } else if let Some(draft) = self.drafts.last_mut() {
+            draft.rows.push((line, copied));
+        }
+    }
+
+    fn answer(&mut self, text: &str) {
+        let Some(draft) = self.current() else {
+            return;
+        };
+        let text = clean(text, &mut draft.applied);
+        if !text.trim().is_empty() {
+            draft.parts.push(format!("assistant: {}", text.trim()));
+            draft.answered = true;
+        }
+    }
+
+    /// A tool call: `server` is the MCP server when the client names it
+    /// apart from the tool.
+    fn call(&mut self, id: &str, server: &str, name: &str, input: &Value) {
+        let at = self.drafts.len().saturating_sub(1);
+        if self.skipping {
+            // Its reply can come after the next prompt.
+            if !id.is_empty() {
+                self.calls
+                    .insert(id.to_string(), (String::new(), false, usize::MAX));
+            }
+            return;
+        }
+        let Some(draft) = self.current() else {
+            return;
+        };
+        let own =
+            own_reply(name) || (!server.is_empty() && own_reply(&format!("{server}__{name}")));
+        let name = clean(name, &mut draft.applied);
+        // Arguments that are JSON in a string name paths too.
+        if let Some(parsed) = input
+            .as_str()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        {
+            paths_of(&parsed, &mut draft.files);
+        }
+        paths_of(input, &mut draft.files);
+        let input = tool_text("input", &compact(input), &mut draft.applied);
+        draft.parts.push(format!("tool {name}: {input}"));
+        if !draft.tools.contains(&name) {
+            draft.tools.push(name.clone());
+        }
+        draft.answered = true;
+        if !id.is_empty() {
+            draft.open_calls.insert(id.to_string());
+            self.calls.insert(id.to_string(), (name, own, at));
+        }
+    }
+
+    /// A tool's reply goes to the turn that made the call, also when a
+    /// message typed meanwhile began another.
+    fn result(&mut self, id: &str, marker: &str, output: &str, exit_code: Option<i64>) {
+        let known = self.calls.get(id).cloned();
+        let draft = match &known {
+            Some((_, _, at)) => self.drafts.get_mut(*at),
+            None => self.current(),
+        };
+        let Some(draft) = draft else {
+            return;
+        };
+        draft.open_calls.remove(id);
+        draft.exit_codes.extend(exit_code);
+        let (name, own) =
+            known.map_or_else(|| ("tool".into(), false), |(name, own, _)| (name, own));
+        let body = if own {
+            draft.applied.own_replies += 1;
+            format!(
+                "[Graphicle reply: {} bytes, not stored again]",
+                output.len()
+            )
+        } else {
+            tool_text("output", output, &mut draft.applied)
+        };
+        draft
+            .parts
+            .push(format!("tool {name} output{marker}: {body}"));
+    }
+
+    fn finish(self, session: &mut Session) {
+        session.dropped = self.dropped;
+        close(self.drafts, session);
+    }
+}
+
+pub(crate) fn valid_session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 100
         && id
@@ -401,16 +745,119 @@ fn valid_session_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// The text of a Claude Code user row: its text blocks, without tool results.
+fn claude_prompt(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .map(|block| s(block, "text"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// What a Claude Code user row with the text `shown` is. The client's own
+/// marks decide first (`isCompactSummary`, `origin`); the text only for rows
+/// it does not mark as typed by a person, and only when the whole message is
+/// the notice.
+fn claude_kind(record: &Value, shown: &str) -> Kind {
+    use std::sync::OnceLock;
+    static INTERRUPT: OnceLock<regex::Regex> = OnceLock::new();
+    static LOCAL: OnceLock<regex::Regex> = OnceLock::new();
+    if record["isCompactSummary"] == true {
+        return Kind::Compaction;
+    }
+    let shown = shown.trim();
+    let origin = record["origin"]["kind"].as_str();
+    if origin.is_some_and(|kind| kind != "human") {
+        return Kind::Other;
+    }
+    if slash_command(shown).is_some() {
+        return Kind::Command;
+    }
+    if origin.is_some() {
+        return Kind::Person;
+    }
+    if INTERRUPT
+        .get_or_init(|| regex::Regex::new(r"^\[Request interrupted by user[^\]\n]*\]$").unwrap())
+        .is_match(shown)
+    {
+        return Kind::Interrupt;
+    }
+    if LOCAL
+        .get_or_init(|| {
+            regex::Regex::new(concat!(
+                r"(?s)^(?:\s*(?:<local-command-stdout>.*?</local-command-stdout>",
+                r"|<local-command-stderr>.*?</local-command-stderr>",
+                r"|<local-command-caveat>.*?</local-command-caveat>",
+                r"|<bash-stdout>.*?</bash-stdout>|<bash-stderr>.*?</bash-stderr>))+$",
+            ))
+            .unwrap()
+        })
+        .is_match(shown)
+    {
+        return Kind::LocalOutput;
+    }
+    Kind::Person
+}
+
+/// A slash command as the person typed it (`/review 42`), from the markup
+/// Claude Code stores for it; none when the message is anything else.
+fn slash_command(shown: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static PART: OnceLock<regex::Regex> = OnceLock::new();
+    let part = PART.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"(?s)^\s*(?:<command-name>(?P<name>.*?)</command-name>",
+            r"|<command-message>.*?</command-message>",
+            r"|<local-command-caveat>.*?</local-command-caveat>",
+            r"|<command-args>(?P<args>.*?)</command-args>)",
+        ))
+        .unwrap()
+    });
+    let (mut name, mut args) = (None, "");
+    let mut rest = shown;
+    while !rest.trim().is_empty() {
+        let found = part.captures(rest)?;
+        if let Some(found) = found.name("name") {
+            name = Some(found.as_str().trim());
+        }
+        if let Some(found) = found.name("args") {
+            args = found.as_str().trim();
+        }
+        rest = &rest[found.get(0)?.end()..];
+    }
+    let name = name.filter(|name| !name.is_empty())?;
+    Some(format!("{name} {args}").trim_end().to_string())
+}
+
 /// Parse a Claude Code transcript (`~/.claude/projects/<dir>/<session>.jsonl`).
-/// Sidechain (sub-agent) and meta records are skipped, a protocol notice
-/// ([`protocol_payload`]) does not start a turn, and thinking blocks are
-/// never stored.
+///
+/// Only the conversation's own rows are read (`user`, `assistant`, and a
+/// message typed while a turn ran, which is a `queued_command` attachment):
+/// the file holds others that repeat them, such as raw API requests.
+/// Sidechain (sub-agent) and meta records are skipped, thinking blocks are
+/// never stored, and these start no turn: a protocol notice
+/// ([`protocol_payload`]), the summary after a compaction, an interrupt
+/// notice, and what a command run by the client printed. A slash command is a
+/// turn when the model answered it, in the words the person typed.
+///
+/// A forked session's file begins with a copy of its parent's rows, each
+/// marked (`forkedFrom`, or `requestSessionId` on the replies): those turns
+/// are [`Inherited`].
 pub fn parse_claude_code(text: &str) -> Result<Session> {
     let mut session = Session::default();
-    let mut drafts: Vec<Draft> = Vec::new();
-    let mut names: BTreeMap<String, String> = BTreeMap::new();
-    for line in text.lines() {
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
+    let mut turns = Turns::new(Client::ClaudeCode);
+    let mut released = released::Rules::default();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    // Up to each of these lines, from the one before, the replies were made for
+    // that session: rows made for another are copies.
+    let mut replies_of: Vec<(usize, String)> = Vec::new();
+    for (line, text) in text.lines().enumerate() {
+        let Ok(record) = serde_json::from_str::<Value>(text) else {
             continue;
         };
         if let Some(id) = record["sessionId"].as_str()
@@ -424,94 +871,125 @@ pub fn parse_claude_code(text: &str) -> Result<Session> {
         if let Some(branch) = record["gitBranch"].as_str().filter(|b| !b.is_empty()) {
             session.branch = Some(branch.to_string());
         }
+        released.claude(line, &record);
         if record["isSidechain"] == true || record["isMeta"] == true {
             continue;
         }
         let message = &record["message"];
-        let role = message["role"]
-            .as_str()
-            .or(record["type"].as_str())
-            .unwrap_or("");
-        let stamp = record["timestamp"].as_str().map(str::to_string);
+        let role = match record["type"].as_str() {
+            Some(kind @ ("user" | "assistant" | "attachment")) => kind,
+            _ => continue,
+        };
+        if let Some(uuid) = record["uuid"].as_str()
+            && !seen.insert(format!("{role} {uuid}"))
+        {
+            turns.dropped.insert(line);
+            continue;
+        }
+        let named = |id: &Value| {
+            id.as_str()
+                .filter(|id| valid_session_id(id))
+                .map(str::to_string)
+        };
+        let origin =
+            named(&record["forkedFrom"]["sessionId"]).filter(|id| *id != session.session_id);
+        if let Some(from) = named(&record["requestSessionId"]) {
+            match replies_of.last_mut() {
+                Some(last) if last.1 == from => last.0 = line,
+                _ => replies_of.push((line, from)),
+            }
+        }
+        let copied = origin.is_some();
+        let started_at = record["timestamp"].as_str().map(str::to_string);
         match role {
+            "attachment" => {
+                let queued = &record["attachment"];
+                if queued["type"] != "queued_command"
+                    || queued["origin"]["kind"] != "human"
+                    || queued["isMeta"] == true
+                {
+                    continue;
+                }
+                let text = block_text(&queued["prompt"]);
+                let shown = without_reminders(&text);
+                if shown.trim().is_empty() || protocol_payload(&shown) {
+                    continue;
+                }
+                turns.prompt(Prompt {
+                    line,
+                    started_at,
+                    key: queued["source_uuid"].as_str().or(record["uuid"].as_str()),
+                    raw: &text,
+                    text: &text,
+                    origin,
+                    command: false,
+                    queued: true,
+                });
+            }
             "user" => {
                 let content = &message["content"];
-                let mut prompt = Vec::new();
-                let mut results = Vec::new();
-                match content {
-                    Value::String(text) => prompt.push(text.clone()),
-                    Value::Array(blocks) => {
-                        for block in blocks {
-                            match block["type"].as_str() {
-                                Some("tool_result") => results.push(block),
-                                Some("text") => {
-                                    prompt.push(block["text"].as_str().unwrap_or("").to_string())
-                                }
-                                _ => {}
-                            }
+                let results: Vec<&Value> = content
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| block["type"] == "tool_result")
+                    .collect();
+                if !results.is_empty() {
+                    turns.row(line, copied);
+                }
+                for result in results {
+                    let marker = if result["is_error"] == true {
+                        " (error)"
+                    } else {
+                        ""
+                    };
+                    turns.result(
+                        s(result, "tool_use_id"),
+                        marker,
+                        &block_text(&result["content"]),
+                        None,
+                    );
+                }
+                let prompt = claude_prompt(content);
+                let shown = without_reminders(&prompt);
+                if shown.trim().is_empty() || protocol_payload(&shown) {
+                    continue;
+                }
+                let kind = claude_kind(&record, &shown);
+                let command = slash_command(shown.trim()).filter(|_| kind == Kind::Command);
+                match kind {
+                    Kind::Person | Kind::Command => turns.prompt(Prompt {
+                        line,
+                        started_at,
+                        key: record["promptId"]
+                            .as_str()
+                            .or(record["forkedFrom"]["messageUuid"].as_str())
+                            .or(record["uuid"].as_str()),
+                        raw: &prompt,
+                        text: command.as_deref().unwrap_or(&prompt),
+                        origin,
+                        command: command.is_some(),
+                        queued: false,
+                    }),
+                    Kind::LocalOutput => turns.drop_unanswered_command(""),
+                    Kind::Compaction => {
+                        // Another command can still be answered after it.
+                        turns.drop_unanswered_command("/compact");
+                        if let Some(draft) = turns.current() {
+                            draft.compactions += 1;
                         }
                     }
-                    _ => {}
-                }
-                if let Some(draft) = drafts.last_mut() {
-                    for result in results {
-                        let id = s(result, "tool_use_id").to_string();
-                        draft.open_calls.remove(&id);
-                        let name = names.get(&id).cloned().unwrap_or_else(|| "tool".into());
-                        let output = block_text(&result["content"]);
-                        let marker = if result["is_error"] == true {
-                            " (error)"
-                        } else {
-                            ""
-                        };
-                        let body = tool_text("output", &output, &mut draft.applied);
-                        draft
-                            .parts
-                            .push(format!("tool {name} output{marker}: {body}"));
-                    }
-                }
-                let prompt = prompt.join("\n");
-                let shown = without_reminders(&prompt);
-                if !shown.trim().is_empty() && !protocol_payload(&shown) {
-                    let mut draft = Draft {
-                        started_at: stamp,
-                        ..Draft::default()
-                    };
-                    let cleaned = clean(&prompt, &mut draft.applied);
-                    draft.prompt = cleaned.trim().to_string();
-                    draft.parts.push(format!("user: {}", cleaned.trim()));
-                    drafts.push(draft);
+                    Kind::Interrupt => turns.close_last(),
+                    Kind::ApiRow | Kind::Other => {}
                 }
             }
             "assistant" => {
-                let Some(draft) = drafts.last_mut() else {
-                    continue;
-                };
+                turns.row(line, copied);
                 for block in message["content"].as_array().into_iter().flatten() {
                     match block["type"].as_str() {
-                        Some("text") => {
-                            let text =
-                                clean(block["text"].as_str().unwrap_or(""), &mut draft.applied);
-                            if !text.trim().is_empty() {
-                                draft.parts.push(format!("assistant: {}", text.trim()));
-                                draft.answered = true;
-                            }
-                        }
+                        Some("text") => turns.answer(s(block, "text")),
                         Some("tool_use") => {
-                            let name = clean(s(block, "name"), &mut draft.applied);
-                            let id = s(block, "id").to_string();
-                            paths_of(&block["input"], &mut draft.files);
-                            let input =
-                                tool_text("input", &compact(&block["input"]), &mut draft.applied);
-                            draft.parts.push(format!("tool {name}: {input}"));
-                            if !draft.tools.contains(&name) {
-                                draft.tools.push(name.clone());
-                            }
-                            if !id.is_empty() {
-                                names.insert(id.clone(), name);
-                                draft.open_calls.insert(id);
-                            }
-                            draft.answered = true;
+                            turns.call(s(block, "id"), "", s(block, "name"), &block["input"]);
                         }
                         _ => {}
                     }
@@ -523,7 +1001,20 @@ pub fn parse_claude_code(text: &str) -> Result<Session> {
     if !valid_session_id(&session.session_id) {
         return Err(Error::bad("Transcript names no valid session id"));
     }
-    close(drafts, &mut session);
+    for draft in &mut turns.drafts {
+        let from = |line: usize| {
+            let made_for = replies_of.iter().find(|(until, _)| line <= *until);
+            made_for.filter(|(_, id)| *id != session.session_id)
+        };
+        if draft.origin.is_none() {
+            draft.origin = from(draft.line).map(|(_, session)| session.clone());
+        }
+        for (line, copied) in &mut draft.rows {
+            *copied = *copied || from(*line).is_some();
+        }
+    }
+    session.released = released.turns;
+    turns.finish(&mut session);
     Ok(session)
 }
 
@@ -595,39 +1086,91 @@ fn codex_helper_prompt(text: &str) -> bool {
         .is_match(text.trim_start())
 }
 
+/// The message without the instructions Codex puts before a session's first
+/// prompt: `# AGENTS.md instructions for <folder>` and an `<INSTRUCTIONS>`
+/// block. The same heading without the block is a person's.
+fn without_agents_md(text: &str) -> &str {
+    const HEADING: &str = "# AGENTS.md instructions";
+    const CLOSE: &str = "</INSTRUCTIONS>";
+    let Some((heading, rest)) = text
+        .trim_start()
+        .strip_prefix(HEADING)
+        .and_then(|rest| rest.split_once('\n'))
+    else {
+        return text;
+    };
+    if !(heading.trim().is_empty() || heading.starts_with(" for "))
+        || !rest.trim_start().starts_with("<INSTRUCTIONS>")
+    {
+        return text;
+    }
+    rest.rfind(CLOSE).map_or("", |at| &rest[at + CLOSE.len()..])
+}
+
+/// Whether a rollout is a thread Codex started itself (a sub-agent, a review
+/// of an approval), by its first `session_meta` record: its prompts are not a
+/// person's.
+fn codex_helper_thread(meta: &Value) -> bool {
+    !meta["source"]["subagent"].is_null()
+}
+
 /// Parse a Codex rollout (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`).
-/// Environment, instruction, skill and plugin preambles and protocol notices
-/// ([`protocol_payload`]) are not user prompts; a helper
+/// Environment, instruction (`AGENTS.md`), skill and plugin preambles and
+/// protocol notices ([`protocol_payload`]) are not user prompts; a helper
 /// thread's prompt ([`codex_helper_prompt`]) and everything answering it are
-/// not captured; reasoning is never stored.
+/// not captured, nor is any turn of a rollout that is a helper thread's
+/// ([`codex_helper_thread`]); reasoning is never stored.
+///
+/// A forked rollout (`forked_from_id`) begins with a copy of its parent's
+/// records, all stamped with the moment of the fork, unless it names the
+/// parent's history instead (`history_base`): those turns are [`Inherited`].
 pub fn parse_codex(text: &str) -> Result<Session> {
     let mut session = Session::default();
-    let mut drafts: Vec<Draft> = Vec::new();
-    let mut names: BTreeMap<String, String> = BTreeMap::new();
-    let mut fallback: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut turns = Turns::new(Client::Codex);
+    let mut released = released::Rules::default();
+    let mut fallback: Vec<(usize, bool, String, Option<String>)> = Vec::new();
     let mut messages = 0usize;
-    // Inside a helper prompt's turn: skipped up to the next user prompt.
-    let mut helper = false;
-    for line in text.lines() {
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
+    let mut meta = Value::Null;
+    // The parent, while the records are still its copies.
+    let mut copied_from: Option<(String, chrono::DateTime<chrono::FixedOffset>)> = None;
+    for (line, text) in text.lines().enumerate() {
+        let Ok(record) = serde_json::from_str::<Value>(text) else {
             continue;
         };
         let payload = &record["payload"];
         let stamp = record["timestamp"].as_str().map(str::to_string);
-        match record["type"].as_str().unwrap_or("") {
-            "session_meta" => {
-                if session.session_id.is_empty()
-                    && let Some(id) = payload["id"].as_str().or(payload["session_id"].as_str())
-                {
-                    session.session_id = id.to_string();
-                }
-                if let Some(cwd) = payload["cwd"].as_str() {
-                    session.cwd = Some(cwd.to_string());
-                }
-                if let Some(branch) = payload["git"]["branch"].as_str() {
-                    session.branch = Some(branch.to_string());
-                }
+        let kind = record["type"].as_str().unwrap_or("");
+        if kind == "session_meta" {
+            if session.session_id.is_empty()
+                && let Some(id) = payload["id"].as_str().or(payload["session_id"].as_str())
+            {
+                session.session_id = id.to_string();
+                meta = payload.clone();
+                copied_from = codex_parent(payload, stamp.as_deref());
             }
+            if let Some(cwd) = payload["cwd"].as_str() {
+                session.cwd = Some(cwd.to_string());
+            }
+            if let Some(branch) = payload["git"]["branch"].as_str() {
+                session.branch = Some(branch.to_string());
+            }
+        }
+        let helper_thread = codex_helper_thread(&meta);
+        released.codex(line, &record, helper_thread);
+        if helper_thread {
+            continue;
+        }
+        if copied_from.as_ref().is_some_and(|(_, forked)| {
+            stamp
+                .as_deref()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .is_none_or(|at| at - *forked > chrono::TimeDelta::seconds(2))
+        }) {
+            copied_from = None;
+        }
+        let origin = copied_from.as_ref().map(|(parent, _)| parent.clone());
+        let copied = origin.is_some();
+        match kind {
             "turn_context" => {
                 if session.cwd.is_none()
                     && let Some(cwd) = payload["cwd"].as_str()
@@ -639,11 +1182,11 @@ pub fn parse_codex(text: &str) -> Result<Session> {
                 "message" => {
                     let role = payload["role"].as_str().unwrap_or("");
                     let text = block_text(&payload["content"]);
-                    let trimmed = text.trim_start();
                     if role == "user" {
                         // Decided on the message without client-injected
                         // `<system-reminder>` blocks, as Claude Code's.
-                        let shown = without_reminders(&text);
+                        let said = without_agents_md(&text);
+                        let shown = without_reminders(said);
                         let trimmed = shown.trim_start();
                         if trimmed.is_empty()
                             || [
@@ -661,81 +1204,61 @@ pub fn parse_codex(text: &str) -> Result<Session> {
                             continue;
                         }
                         messages += 1;
-                        helper = codex_helper_prompt(trimmed);
-                        if helper {
+                        if codex_helper_prompt(trimmed) {
+                            turns.close_last();
+                            turns.skipping = true;
                             continue;
                         }
-                        let mut draft = Draft {
+                        let turn =
+                            &payload["internal_chat_message_metadata_passthrough"]["turn_id"];
+                        turns.prompt(Prompt {
+                            line,
                             started_at: stamp,
-                            ..Draft::default()
-                        };
-                        let cleaned = clean(&text, &mut draft.applied);
-                        draft.prompt = cleaned.trim().to_string();
-                        draft.parts.push(format!("user: {}", cleaned.trim()));
-                        drafts.push(draft);
-                    } else if role == "assistant"
-                        && !helper
-                        && let Some(draft) = drafts.last_mut()
-                        && !trimmed.is_empty()
-                    {
+                            key: payload["id"].as_str().or(turn.as_str()),
+                            raw: &text,
+                            text: said,
+                            origin,
+                            command: false,
+                            queued: false,
+                        });
+                    } else if role == "assistant" && !text.trim_start().is_empty() {
                         messages += 1;
-                        let cleaned = clean(&text, &mut draft.applied);
-                        draft.parts.push(format!("assistant: {}", cleaned.trim()));
-                        draft.answered = true;
+                        turns.row(line, copied);
+                        turns.answer(&text);
                     }
                 }
                 "function_call" | "custom_tool_call" | "local_shell_call" => {
-                    let Some(draft) = drafts.last_mut().filter(|_| !helper) else {
-                        continue;
-                    };
-                    let name = clean(
-                        payload["name"].as_str().unwrap_or("shell"),
-                        &mut draft.applied,
-                    );
                     let input = payload
                         .get("arguments")
                         .or(payload.get("input"))
                         .or(payload.get("action"))
                         .cloned()
                         .unwrap_or(Value::Null);
-                    let parsed = input
-                        .as_str()
-                        .and_then(|t| serde_json::from_str::<Value>(t).ok())
-                        .unwrap_or_else(|| input.clone());
-                    paths_of(&parsed, &mut draft.files);
-                    paths_of(&input, &mut draft.files);
-                    let shown = tool_text("input", &compact(&input), &mut draft.applied);
-                    draft.parts.push(format!("tool {name}: {shown}"));
-                    if !draft.tools.contains(&name) {
-                        draft.tools.push(name.clone());
-                    }
-                    if let Some(id) = payload["call_id"].as_str() {
-                        names.insert(id.to_string(), name);
-                        draft.open_calls.insert(id.to_string());
-                    }
-                    draft.answered = true;
+                    turns.row(line, copied);
+                    turns.call(
+                        s(payload, "call_id"),
+                        s(payload, "namespace"),
+                        payload["name"].as_str().unwrap_or("shell"),
+                        &input,
+                    );
                 }
                 "function_call_output" | "custom_tool_call_output" | "local_shell_call_output" => {
-                    let Some(draft) = drafts.last_mut().filter(|_| !helper) else {
-                        continue;
-                    };
-                    let id = payload["call_id"].as_str().unwrap_or("").to_string();
-                    draft.open_calls.remove(&id);
-                    let name = names.get(&id).cloned().unwrap_or_else(|| "tool".into());
                     let raw = &payload["output"];
                     let structured = raw
                         .as_str()
                         .and_then(|t| serde_json::from_str::<Value>(t).ok())
                         .unwrap_or_else(|| raw.clone());
-                    if let Some(code) = structured["metadata"]["exit_code"].as_i64() {
-                        draft.exit_codes.push(code);
-                    }
                     let output = match structured.get("output") {
                         Some(Value::String(text)) => text.clone(),
                         _ => block_text(raw),
                     };
-                    let body = tool_text("output", &output, &mut draft.applied);
-                    draft.parts.push(format!("tool {name} output: {body}"));
+                    turns.row(line, copied);
+                    turns.result(
+                        s(payload, "call_id"),
+                        "",
+                        &output,
+                        structured["metadata"]["exit_code"].as_i64(),
+                    );
                 }
                 _ => {}
             },
@@ -744,7 +1267,7 @@ pub fn parse_codex(text: &str) -> Result<Session> {
                 if let Some(message) = payload["message"].as_str()
                     && (kind == "user_message" || kind == "agent_message")
                 {
-                    fallback.push((kind.to_string(), message.to_string(), stamp));
+                    fallback.push((line, kind == "user_message", message.to_string(), stamp));
                 }
             }
             _ => {}
@@ -752,35 +1275,55 @@ pub fn parse_codex(text: &str) -> Result<Session> {
     }
     // Older rollouts carry the conversation only as events.
     if messages == 0 {
-        for (kind, message, stamp) in fallback {
-            if kind == "user_message" {
-                if protocol_payload(&without_reminders(&message)) {
-                    continue;
-                }
-                helper = codex_helper_prompt(&message);
-                if helper {
-                    continue;
-                }
-                let mut draft = Draft {
-                    started_at: stamp,
-                    ..Draft::default()
-                };
-                let cleaned = clean(&message, &mut draft.applied);
-                draft.prompt = cleaned.trim().to_string();
-                draft.parts.push(format!("user: {}", cleaned.trim()));
-                drafts.push(draft);
-            } else if !helper && let Some(draft) = drafts.last_mut() {
-                let cleaned = clean(&message, &mut draft.applied);
-                draft.parts.push(format!("assistant: {}", cleaned.trim()));
-                draft.answered = true;
+        for (line, person, message, stamp) in fallback {
+            if !person {
+                turns.row(line, false);
+                turns.answer(&message);
+                continue;
             }
+            let shown = without_reminders(&message);
+            if shown.trim().is_empty() || protocol_payload(&shown) {
+                continue;
+            }
+            if codex_helper_prompt(&message) {
+                turns.close_last();
+                turns.skipping = true;
+                continue;
+            }
+            turns.prompt(Prompt {
+                line,
+                started_at: stamp,
+                key: None,
+                raw: &message,
+                text: &message,
+                origin: None,
+                command: false,
+                queued: false,
+            });
         }
     }
     if !valid_session_id(&session.session_id) {
         return Err(Error::bad("Rollout names no valid session id"));
     }
-    close(drafts, &mut session);
+    released.codex_end(codex_helper_thread(&meta));
+    session.released = released.turns;
+    turns.finish(&mut session);
     Ok(session)
+}
+
+/// The session a forked rollout copied its first records from, and when.
+fn codex_parent(
+    meta: &Value,
+    stamp: Option<&str>,
+) -> Option<(String, chrono::DateTime<chrono::FixedOffset>)> {
+    let parent = meta["forked_from_id"]
+        .as_str()
+        .filter(|id| valid_session_id(id) && meta["history_base"].is_null())?;
+    let forked = [meta["timestamp"].as_str(), stamp]
+        .into_iter()
+        .flatten()
+        .find_map(|t| chrono::DateTime::parse_from_rfc3339(t).ok())?;
+    Some((parent.to_string(), forked))
 }
 
 /// A Muse Code record's time (`recorded_at`, microseconds since 1970) as
@@ -818,13 +1361,9 @@ const MUSE_TOOL_RESULTS: [&str; 4] = [
 /// reasoning is never stored.
 pub fn parse_muse(text: &str) -> Result<Session> {
     let mut session = Session::default();
-    let mut drafts: Vec<Draft> = Vec::new();
-    let mut names: BTreeMap<String, String> = BTreeMap::new();
-    // Inside a run whose prompt was private only: its events are skipped,
-    // never added to the turn before it.
-    let mut private_run = false;
-    for line in text.lines() {
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
+    let mut turns = Turns::new(Client::Muse);
+    for (line, text) in text.lines().enumerate() {
+        let Ok(record) = serde_json::from_str::<Value>(text) else {
             continue;
         };
         if session.session_id.is_empty()
@@ -853,8 +1392,7 @@ pub fn parse_muse(text: &str) -> Result<Session> {
         // record is the event.
         let nested = payload["event"].is_object();
         let event = if nested { &payload["event"] } else { payload };
-        let kind = event["kind"].as_str().unwrap_or("");
-        match kind {
+        match event["kind"].as_str().unwrap_or("") {
             "context_projection_checkpoint" => {
                 if session.cwd.is_none()
                     && let Some(root) = event["session_metadata"]["workspace_root"].as_str()
@@ -871,99 +1409,78 @@ pub fn parse_muse(text: &str) -> Result<Session> {
                 let Some(prompt) = event["prompt"].as_str().filter(|_| run) else {
                     continue;
                 };
-                if prompt.trim().is_empty() || protocol_payload(&without_reminders(prompt)) {
+                let shown = without_reminders(prompt);
+                if prompt.trim().is_empty() || protocol_payload(&shown) {
                     continue;
                 }
-                let mut draft = Draft {
+                turns.prompt(Prompt {
+                    line,
                     started_at: muse_stamp(&record),
-                    ..Draft::default()
-                };
-                let cleaned = clean(prompt, &mut draft.applied);
-                private_run = cleaned.trim().is_empty();
-                if private_run {
-                    continue;
-                }
-                draft.prompt = cleaned.trim().to_string();
-                draft.parts.push(format!("user: {}", cleaned.trim()));
-                drafts.push(draft);
+                    key: None,
+                    raw: prompt,
+                    text: prompt,
+                    origin: None,
+                    command: false,
+                    queued: false,
+                });
             }
             "assistant_message_committed" => {
-                let Some(draft) = drafts.last_mut().filter(|_| !private_run) else {
-                    continue;
-                };
                 let text = block_text(&event["text"]);
                 if text.trim().is_empty() {
                     continue;
                 }
-                let cleaned = clean(&text, &mut draft.applied);
-                draft.parts.push(format!("assistant: {}", cleaned.trim()));
-                draft.answered = true;
+                turns.row(line, false);
+                turns.answer(&text);
             }
             "assistant_tool_calls_committed" => {
-                let Some(draft) = drafts.last_mut().filter(|_| !private_run) else {
-                    continue;
-                };
+                turns.row(line, false);
                 for call in event["tool_calls"].as_array().into_iter().flatten() {
-                    let name = clean(call["name"].as_str().unwrap_or("tool"), &mut draft.applied);
                     let input = call
                         .get("args")
                         .or(call.get("arguments"))
                         .or(call.get("input"))
                         .cloned()
                         .unwrap_or(Value::Null);
-                    let parsed = input
-                        .as_str()
-                        .and_then(|t| serde_json::from_str::<Value>(t).ok())
-                        .unwrap_or_else(|| input.clone());
-                    paths_of(&parsed, &mut draft.files);
-                    let shown = tool_text("input", &compact(&input), &mut draft.applied);
-                    draft.parts.push(format!("tool {name}: {shown}"));
-                    if !draft.tools.contains(&name) {
-                        draft.tools.push(name.clone());
-                    }
-                    if let Some(id) = call["call_id"].as_str().or(call["id"].as_str()) {
-                        names.insert(id.to_string(), name);
-                        draft.open_calls.insert(id.to_string());
-                    }
-                    draft.answered = true;
+                    turns.call(
+                        call["call_id"]
+                            .as_str()
+                            .or(call["id"].as_str())
+                            .unwrap_or(""),
+                        "",
+                        call["name"].as_str().unwrap_or("tool"),
+                        &input,
+                    );
                 }
             }
             kind if MUSE_TOOL_RESULTS.contains(&kind) => {
-                let Some(draft) = drafts.last_mut().filter(|_| !private_run) else {
-                    continue;
-                };
+                turns.row(line, false);
                 let results: Vec<&Value> = match event["results"].as_array() {
                     Some(results) => results.iter().collect(),
                     None => vec![event],
                 };
                 for result in results {
-                    let id = result["tool_call_id"]
-                        .as_str()
-                        .or(result["call_id"].as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    draft.open_calls.remove(&id);
-                    let name = names.get(&id).cloned().unwrap_or_else(|| "tool".into());
-                    if let Some(code) = result["exit_code"]
-                        .as_i64()
-                        .or(result["metadata"]["exit_code"].as_i64())
-                    {
-                        draft.exit_codes.push(code);
-                    }
                     let raw = ["text", "output", "result", "content"]
                         .iter()
                         .map(|key| &result[*key])
                         .find(|value| !value.is_null())
                         .unwrap_or(&Value::Null);
-                    let body = tool_text("output", &block_text(raw), &mut draft.applied);
-                    draft.parts.push(format!("tool {name} output: {body}"));
+                    turns.result(
+                        result["tool_call_id"]
+                            .as_str()
+                            .or(result["call_id"].as_str())
+                            .unwrap_or(""),
+                        "",
+                        &block_text(raw),
+                        result["exit_code"]
+                            .as_i64()
+                            .or(result["metadata"]["exit_code"].as_i64()),
+                    );
                 }
             }
             "terminal" => {
                 // The run ended: its turn is complete, answered or not.
-                if let Some(draft) = drafts.last_mut().filter(|_| !private_run) {
-                    draft.answered = true;
-                    draft.open_calls.clear();
+                if let Some(draft) = turns.current() {
+                    draft.closed = true;
                 }
             }
             _ => {}
@@ -972,7 +1489,7 @@ pub fn parse_muse(text: &str) -> Result<Session> {
     if !valid_session_id(&session.session_id) {
         return Err(Error::bad("Session log names no valid session id"));
     }
-    close(drafts, &mut session);
+    turns.finish(&mut session);
     Ok(session)
 }
 
@@ -991,16 +1508,30 @@ pub fn capture_policy(applied: &Applied) -> Value {
         "credentials": CREDENTIALS_POLICY,
         "redaction_rules": REDACTION_RULES,
         "tool_text_cap_bytes": TOOL_TEXT_CAP,
+        "own_tool_replies": "dropped",
         "otherwise": "verbatim",
         "private_spans_dropped": applied.private_spans,
         "credentials_redacted": applied.credentials,
         "tool_texts_elided": applied.elided,
+        "own_tool_replies_dropped": applied.own_replies,
     })
 }
 
-/// Connector document id of a turn.
+/// Connector document id of a turn known only by its number: a turn whose
+/// client gives its prompts no id, and every turn stored by a release up to
+/// 0.1.28.
 pub fn turn_id(client: Client, session: &str, turn: usize) -> String {
     format!("{}:{session}:{turn:04}", client.as_str())
+}
+
+/// Connector document id of a parsed turn: by the id its client gave the
+/// prompt ([`turn_key`]), else by its number as the releases up to 0.1.28
+/// counted it, so that a number never comes to mean another turn.
+pub fn document_id(client: Client, session: &str, turn: &Turn) -> String {
+    match &turn.key {
+        Some(key) => format!("{}:{session}:{key}", client.as_str()),
+        None => turn_id(client, session, turn.released.unwrap_or(turn.index)),
+    }
 }
 
 /// JSONL-import documents for every completed turn. The working folder,
@@ -1034,8 +1565,8 @@ pub fn documents(client: Client, session: &Session) -> Vec<Value> {
                 .started_at
                 .as_deref()
                 .filter(|t| graphicle_memory::temporal::instant(t).is_ok());
-            json!({
-                "id": turn_id(client, &session.session_id, turn.index),
+            let mut document = json!({
+                "id": document_id(client, &session.session_id, turn),
                 "title": format!("{} session {short} · turn {} · {prompt}", client.label(), turn.index),
                 "content": turn.text,
                 "source_timestamp": stamp,
@@ -1043,6 +1574,7 @@ pub fn documents(client: Client, session: &Session) -> Vec<Value> {
                     "client": client.as_str(),
                     "session_id": session.session_id,
                     "turn": turn.index,
+                    "order": turn.line,
                     "cwd": cwd,
                     "git_branch": branch,
                     "files_touched": files,
@@ -1050,20 +1582,42 @@ pub fn documents(client: Client, session: &Session) -> Vec<Value> {
                     "exit_codes": turn.exit_codes,
                     "capture_policy": capture_policy(&applied),
                 },
-            })
+            });
+            if let Some(inherited) = &turn.inherited {
+                document["metadata"]["inherited_from"] = json!(inherited.session);
+                if !inherited.whole {
+                    document["metadata"]["inherited_part"] = json!(true);
+                }
+            }
+            document
         })
         .collect()
 }
 
-/// `(client, session, turn)` of a captured document id.
-fn turn_of(document: &str) -> Option<(&str, &str, usize)> {
+/// `(client, session, turn)` of a captured document id; `turn` is the id's
+/// last part, a number or a [`turn_key`].
+pub(crate) fn turn_of(document: &str) -> Option<(&str, &str, &str)> {
     let (rest, turn) = document.rsplit_once(':')?;
     let (client, session) = rest.split_once(':')?;
-    Some((client, session, turn.parse().ok()?))
+    (is_number(turn) || is_key(turn)).then_some((client, session, turn))
+}
+
+fn is_number(turn: &str) -> bool {
+    !turn.is_empty() && turn.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether the last part of a document id is a [`turn_key`].
+pub(crate) fn is_key(turn: &str) -> bool {
+    turn.strip_prefix('r').is_some_and(|digits| {
+        digits.len() == KEY_DIGITS
+            && digits
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// Tombstone name that blocks every later turn of a forgotten session.
-fn session_marker(client: Client, session: &str) -> String {
+pub(crate) fn session_marker(client: Client, session: &str) -> String {
     format!("{}:{session}:*", client.as_str())
 }
 
@@ -1075,7 +1629,7 @@ pub(crate) fn document_session_marker(document: &str) -> Option<String> {
 }
 
 /// The repository's agent-sessions connector (`id`, `state`), if any.
-fn find_connector(db: &Connection, repository: &str) -> Result<Option<Value>> {
+pub(crate) fn find_connector(db: &Connection, repository: &str) -> Result<Option<Value>> {
     one(
         db,
         "SELECT id,state FROM am_connectors WHERE repository_id=? AND kind='jsonl' AND name=? ORDER BY created_at,id LIMIT 1",
@@ -1148,36 +1702,20 @@ impl Store {
             return Err(Error::bad("Invalid session id"));
         }
         let (connector, state) = self.agent_connector(workspace, token, repository)?;
-        let prefix = format!("{}:{}:", client.as_str(), session.session_id);
-        let (stored, blocked): (BTreeMap<String, String>, bool) = self.authorized_read(workspace, token, "collect", |db, _| {
-            let stored = rows(
-                db,
-                "SELECT id,sha256 FROM am_connector_docs WHERE connector_id=? AND substr(id,1,length(?2))=?2",
-                params![connector, prefix],
-            )?
-            .into_iter()
-            .map(|r| (s(&r, "id").to_string(), s(&r, "sha256").to_string()))
-            .collect();
-            let blocked = crate::deletion::forgotten(db, &connector, &session_marker(client, &session.session_id))?;
-            Ok((stored, blocked))
-        })?;
         let documents = documents(client, session);
-        let total = documents.len();
         let applied = documents.iter().fold(Applied::default(), |mut all, d| {
             let policy = &d["metadata"]["capture_policy"];
             let n = |key: &str| policy[key].as_u64().unwrap_or(0) as usize;
             all.private_spans += n("private_spans_dropped");
             all.credentials += n("credentials_redacted");
             all.elided += n("tool_texts_elided");
+            all.own_replies += n("own_tool_replies_dropped");
             all
         });
-        let fresh: Vec<Value> = documents
-            .into_iter()
-            .filter(|d| {
-                stored.get(s(d, "id")).map(String::as_str)
-                    != Some(graphicle_memory::text::sha256(s(d, "content").as_bytes()).as_str())
-            })
-            .collect();
+        let total = documents.len();
+        let plan = self.authorized_read(workspace, token, "collect", |db, _| {
+            upgrade::plan(db, &connector, client, session, &documents)
+        })?;
         let mut out = json!({
             "client": client.as_str(),
             "session_id": session.session_id,
@@ -1185,19 +1723,34 @@ impl Store {
             "connector_id": connector,
             "turns_seen": session.seen,
             "turns_completed": total,
-            "unchanged": total - fresh.len(),
+            "unchanged": plan.unchanged,
             "imported": 0,
             "forgotten_skipped": 0,
-            "session_forgotten": blocked,
+            "session_forgotten": plan.blocked,
             "paused": state != "active",
             "capture_policy": capture_policy(&applied),
         });
-        if blocked || state != "active" {
+        if plan.inherited > 0 {
+            out["inherited_skipped"] = json!(plan.inherited);
+        }
+        if plan.blocked || state != "active" {
             out["unchanged"] = json!(0);
             return Ok(out);
         }
+        // Turns stored by number wait for their lasting ids. Without a
+        // backup nothing is changed, and nothing is stored a second time.
+        let backup = match plan.pending {
+            true => Some(self.backup_before_upgrade()?),
+            false => None,
+        };
+        let fresh: Vec<Value> = documents
+            .into_iter()
+            .zip(&plan.store)
+            .filter(|(_, store)| **store)
+            .map(|(document, _)| document)
+            .collect();
         // Short import transactions: at most 200 turns or 16 MiB each.
-        let (mut imported, mut skipped) = (0, 0);
+        let (mut imported, mut skipped) = (0, plan.forgotten);
         let mut batch: Vec<Value> = Vec::new();
         let mut bytes = 0;
         let mut pending = fresh.into_iter().peekable();
@@ -1215,13 +1768,67 @@ impl Store {
                     &json!({"repository_id":repository,"connector_id":connector,"documents":std::mem::take(&mut batch),"mode":"delta"}),
                 )?;
                 imported += result["imported"].as_u64().unwrap_or(0);
-                skipped += result["forgotten_skipped"].as_u64().unwrap_or(0);
+                skipped += result["forgotten_skipped"].as_u64().unwrap_or(0) as usize;
                 bytes = 0;
             }
         }
         out["imported"] = json!(imported);
         out["forgotten_skipped"] = json!(skipped);
+        if plan.pending || plan.copies {
+            let settled = self.authorized(workspace, token, "collect", |db, p| {
+                let repository = repo(db, p, repository)?;
+                let mut sharing = one(
+                    db,
+                    "SELECT config FROM am_connectors WHERE id=?",
+                    [&connector],
+                )?
+                .ok_or_else(|| Error::bad("Connector unavailable"))?;
+                decode(&mut sharing, "config")?;
+                if !crate::memory::acl_allows(&sharing["config"]["acl"], p) {
+                    return Err(Error::denied());
+                }
+                upgrade::settle(
+                    db,
+                    &p.workspace,
+                    s(&repository, "id"),
+                    &connector,
+                    client,
+                    session,
+                )
+            })?;
+            if let Some(backup) = backup {
+                out["upgraded"] = settled;
+                out["upgraded"]["backup"] = json!(backup);
+            }
+        }
         Ok(out)
+    }
+
+    /// Whether an earlier release stored turns of this session by number that
+    /// wait for their lasting ids: its transcript is then worth reading even
+    /// when it holds no turn by the current rules.
+    pub(crate) fn has_waiting_turns(
+        &self,
+        workspace: &str,
+        token: &str,
+        repository: &str,
+        client: Client,
+        session: &Session,
+    ) -> Result<bool> {
+        self.authorized_read(workspace, token, "collect", |db, p| {
+            let repository = repo(db, p, repository)?;
+            let Some(connector) = find_connector(db, s(&repository, "id"))? else {
+                return Ok(false);
+            };
+            Ok(upgrade::plan(
+                db,
+                s(&connector, "id"),
+                client,
+                session,
+                &documents(client, session),
+            )?
+            .pending)
+        })
     }
 
     /// `session.forget`: forget every captured turn of a session through
@@ -1287,7 +1894,11 @@ impl Store {
                 return Ok(json!({"sessions":[],"turns":[],"captured":false}));
             };
             let prefix = format!("connector:{}:", s(&connector, "id"));
-            let mut turns: Vec<(String, String, usize, String, Value)> = Vec::new();
+            // Session, client, place, source id, entry. A turn's place is its
+            // time, then its line in the transcript; its number for turns
+            // stored by a release up to 0.1.28.
+            type Place = (String, u64);
+            let mut turns: Vec<(String, String, Place, String, Value)> = Vec::new();
             for doc in crate::memory::documents(db, &repository, p)? {
                 let Some(document) = s(&doc, "id").strip_prefix(&prefix) else {
                     continue;
@@ -1295,10 +1906,13 @@ impl Store {
                 let Some((client, session, turn)) = turn_of(document) else {
                     continue;
                 };
+                let number = turn.parse::<u64>().ok();
+                let turn = number.or(doc["metadata"]["turn"].as_u64());
+                let order = doc["metadata"]["order"].as_u64().or(number).unwrap_or(0);
                 turns.push((
                     session.to_string(),
                     client.to_string(),
-                    turn,
+                    (instant_key(s(&doc, "recorded_at")), order),
                     s(&doc, "id").to_string(),
                     json!({"source_id":doc["id"],"turn":turn,"title":doc["title"],"time":doc["recorded_at"]}),
                 ));
@@ -1326,11 +1940,11 @@ impl Store {
                         .max_by(|a, b| a.1.1.as_str().cmp(&b.1.1.as_str()).then(a.0.cmp(b.0)))
                         .map(|(id, _)| id.clone())
                 });
-            let mut listed: Vec<&(String, String, usize, String, Value)> = turns
+            let mut listed: Vec<&(String, String, Place, String, Value)> = turns
                 .iter()
                 .filter(|t| Some(&t.0) == chosen.as_ref())
                 .collect();
-            listed.sort_by_key(|t| t.2);
+            listed.sort_by(|a, b| a.2.cmp(&b.2));
             let center = anchor
                 .and_then(|a| listed.iter().position(|t| t.3 == a))
                 .unwrap_or(listed.len().saturating_sub(1));
@@ -1463,6 +2077,17 @@ impl Store {
     }
 }
 
+/// A recorded time that sorts as text: RFC 3339 in UTC, or as it is.
+fn instant_key(time: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(time).map_or_else(
+        |_| time.to_string(),
+        |at| {
+            at.to_utc()
+                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+        },
+    )
+}
+
 /// The project whose registered folder contains `cwd` (nearest ancestor,
 /// through recorded folders and `local:` keys: [`crate::folders`]). Never the
 /// saved default: a session outside every registered folder is not captured,
@@ -1479,22 +2104,72 @@ pub fn project_for_cwd(
 }
 
 /// Folders under a client's transcript root that hold no session of a
-/// person's: Muse Code's sub-agent logs (`<session>/subagent/…`).
+/// person's: the sub-agent logs of Claude Code (`<session>/subagents/…`) and
+/// Muse Code (`<session>/subagent/…`).
 pub fn skipped_folders(client: Client) -> &'static [&'static str] {
     match client {
+        Client::ClaudeCode => &["subagents"],
         Client::Muse => &["subagent"],
-        Client::ClaudeCode | Client::Codex => &[],
+        Client::Codex => &[],
     }
 }
 
-/// Transcript files under `root` (`*.jsonl`), newest first, at most `limit`;
-/// folders named in `skip` are not entered.
+/// Open a transcript file for reading its text.
+fn open_transcript(path: &std::path::Path) -> std::io::Result<Box<dyn std::io::Read>> {
+    Ok(Box::new(std::fs::File::open(path)?))
+}
+
+/// A transcript file's text, within `limits.transcript_bytes`.
+pub fn read_transcript(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    let max = crate::limits::current().transcript_bytes;
+    let mut bytes = Vec::new();
+    open_transcript(path)?
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(Error::bad(format!(
+            "Transcript exceeds {}; raise the limit with {}",
+            crate::limits::size(max),
+            crate::limits::raise("transcript_bytes")
+        )));
+    }
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    })
+}
+
+/// Whether a transcript file is a thread the client started itself, which
+/// holds no turn of a person's: Codex keeps those beside the sessions, and
+/// says so in a rollout's first record ([`codex_helper_thread`]). Only that
+/// record is read; a file that does not show it is a session.
+fn helper_file(client: Client, path: &std::path::Path) -> bool {
+    use std::io::{BufRead, Read};
+    if client != Client::Codex {
+        return false;
+    }
+    let Ok(file) = open_transcript(path) else {
+        return false;
+    };
+    let mut line = Vec::new();
+    let mut file = std::io::BufReader::new(file.take(4 * 1024 * 1024));
+    file.read_until(b'\n', &mut line).is_ok()
+        && serde_json::from_slice::<Value>(&line).is_ok_and(|record| {
+            record["type"] == "session_meta" && codex_helper_thread(&record["payload"])
+        })
+}
+
+/// A client's transcript files under `root` (`*.jsonl`), newest first, at
+/// most `limit`. Files that hold no session of a person's are left out
+/// ([`skipped_folders`], [`helper_file`]) and do not count.
 pub fn transcripts(
+    client: Client,
     root: &std::path::Path,
     since: Option<std::time::SystemTime>,
     limit: usize,
-    skip: &[&str],
 ) -> Vec<std::path::PathBuf> {
+    let skip = skipped_folders(client);
     let mut found: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -1526,8 +2201,12 @@ pub fn transcripts(
         }
     }
     found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    found.truncate(limit);
-    found.into_iter().map(|(_, p)| p).collect()
+    found
+        .into_iter()
+        .map(|(_, path)| path)
+        .filter(|path| !helper_file(client, path))
+        .take(limit)
+        .collect()
 }
 
 /// Default transcript root of a client.

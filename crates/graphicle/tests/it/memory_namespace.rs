@@ -936,6 +936,7 @@ fn every_sql_statement_on_namespaced_tables_is_scoped() {
     const OWNER_ONLY: &str = "owner/admin operations over every namespace (maintenance, usage, metering, revocation, connectors, vault); a namespaced credential cannot call them";
     const WHOLE_PROJECT: &str = "removes a project's caches or jobs wholesale on a source, permission or project change: every namespace's rows go, which is what a shared change requires";
     const FORGET_SOURCE: &str = "certified forgetting of a source: every namespace's memory and derivations citing the forgotten documents go, and the receipt counts them all";
+    const SOURCE_RENAMED: &str = "a captured turn, a shared source, gets its lasting id: what names it follows in every namespace at once, by the turn's id only, and the caller learns none of it";
     const SCOPED_PARENT: &str =
         "updates a row by the id a namespace-scoped query of the same transaction just returned";
     // In deletion.rs "memory.delete" statements count, delete and check for
@@ -957,6 +958,11 @@ fn every_sql_statement_on_namespaced_tables_is_scoped() {
             "redaction_pending checks only shared connector tables (`am_connector_docs`, `am_connector_stage`)",
         ),
         ("capture/redaction.rs", "am_model_cache", 1, WHOLE_PROJECT),
+        ("capture/upgrade.rs", "<dynamic>", 3, SOURCE_RENAMED),
+        ("capture/upgrade.rs", "am_document_reads", 2, SOURCE_RENAMED),
+        ("capture/upgrade.rs", "am_model_cache", 1, WHOLE_PROJECT),
+        ("capture/upgrade.rs", "am_vectors", 4, SOURCE_RENAMED),
+        ("capture/upgrade.rs", "repo_memories", 1, SOURCE_RENAMED),
         ("claims.rs", "am_claims", 3, SCOPED_PARENT),
         ("connectors.rs", "am_jobs", 3, OWNER_ONLY),
         ("connectors.rs", "am_model_cache", 2, WHOLE_PROJECT),

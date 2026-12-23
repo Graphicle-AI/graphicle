@@ -218,19 +218,36 @@ characters and never drafts. A resumed Claude Code conversation already holds
 that context, so its start receives none; new hooks match only `startup`,
 `clear` and `compact`. Hooks never block the client and always exit 0.
 
-A turn is one prompt with everything that answered it. The prompts Codex sends
-for its own helper threads (naming a task, consolidating its memories,
-suggesting what to try) are not a person's and are not captured. Nor are the
-instruction, skill and plugin preambles Codex sends ahead of the first prompt,
-or a message that is only a `<task-notification>` block (sent when a
-background task ends). A turn is stored verbatim except that
-`<private>…</private>` spans are dropped, credentials are redacted, tool input
-or output over 16 KiB becomes its size and SHA-256, and model reasoning is
-never stored; the applied policy is recorded on each document. Captured turns
-are ordinary sources: searchable, citable and covered by certified forgetting.
+A turn is one prompt with everything that answered it; a message typed while a
+turn runs is a turn too. What no person typed starts none: the prompts of the
+threads Codex starts itself (a sub-agent, naming a task, consolidating its
+memories), the `AGENTS.md`, skill and plugin preambles Codex sends ahead of the
+first prompt, the summary after a compaction, an interrupt notice, what a
+command run by the client printed, a raw API row in the transcript, and a
+message that is only a `<task-notification>` block. A slash command is a turn
+when the model answered it. A turn is stored verbatim except that
+`<private>…</private>` spans are dropped (a prompt that is private in full
+takes its whole turn with it), credentials are redacted, tool input or output
+over 16 KiB becomes its size and SHA-256, what Graphicle's own memory tools
+returned is left out, and model reasoning is never stored; the applied policy
+is recorded on each document. Captured turns are ordinary sources: searchable,
+citable and covered by certified forgetting.
+
+A turn's source id is made from the id the client gave its prompt, so it stays
+the same whatever comes before it. A forked session's file repeats its parent's
+turns: they are stored once, under the parent. Releases up to 0.1.28 numbered
+the turns instead (`…:0001`), stored the rows above and stored a fork's copies
+again. The next time such a session's transcript is read (by the capture hook,
+which goes through the project's older sessions once, or by `graphicle sessions
+import`) its turns get their lasting ids, and memories that cite them follow.
+A copy of the store is made first, once, in the data folder's `backups`
+(`graphicle-before-turn-upgrade`). Rows of those kinds and repeated copies are
+removed once their text is in the turn it belongs to; a row a memory quotes, a
+turn the transcript no longer holds, and every session whose transcript is
+gone are kept as they are.
 
 ```sh
-graphicle sessions import --client claude-code   # or codex; --path, --since-hours, --project
+graphicle sessions import --client claude-code   # or codex, muse; --path, --since-hours, --project
 graphicle sessions timeline
 graphicle sessions forget --client claude-code --session-id SESSION_ID
 ```

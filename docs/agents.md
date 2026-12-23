@@ -402,6 +402,9 @@ connect muse --hooks` ([Muse Code](muse-code.md#session-memory)).
   long base64 runs) are masked, before anything is stored. This is best
   effort, not a guarantee: keep secrets inside `<private>` when it matters.
   No model is called.
+- Only what a person typed starts a turn, including messages sent while the
+  agent works. A forked session's copy of its parent is stored once. A prompt
+  that is private in full is left out together with its answer.
 - `graphicle sessions forget --client claude-code --session-id ID` forgets one
   session and returns a receipt.
 
