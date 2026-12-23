@@ -629,7 +629,7 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
                 &directory,
                 replace_hooks,
                 options.cwd,
-                &hook_specs(client, true, false),
+                &hook_specs(client, true, false, &directory),
             )?)
         } else {
             None
@@ -960,7 +960,7 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
             &directory,
             replace_hooks,
             options.cwd,
-            &hook_specs(client, options.hooks, guards),
+            &hook_specs(client, options.hooks, guards, &directory),
         )?;
         if drop_guards {
             plan.drop_guards(&directory);
@@ -1413,6 +1413,15 @@ const CLAUDE_CODE_CAPTURE: [HookSpec; 4] = [
     capture("SessionEnd", "session-end", 10),
 ];
 
+/// Claude Code's hook before a file is edited, installed with the capture
+/// hooks while `session_memory.decisions_before_edits` is on
+/// ([`crate::session_memory::before_edit`], which stays silent once it is off
+/// again).
+const CLAUDE_CODE_BEFORE_EDIT: HookSpec = HookSpec {
+    matcher: Some(crate::session_memory::EDIT_TOOLS),
+    ..capture("PreToolUse", "before-edit", 10)
+};
+
 /// Codex's capture hooks, user-level: Codex loads them regardless of project
 /// trust. SessionEnd hooks may run for at most 3 seconds.
 const CODEX_CAPTURE: [HookSpec; 3] = [
@@ -1461,8 +1470,10 @@ const CLAUDE_CODE_PROMPT_CONTEXT: HookSpec = HookSpec {
 };
 
 /// The hooks `connect` installs for `client`: the capture hooks with
-/// `capture`, and with `guards` the guard hooks (Claude Code only).
-fn hook_specs(client: &str, capture: bool, guards: bool) -> Vec<HookSpec> {
+/// `capture` (and Claude Code's hook before an edit, when the settings of the
+/// data folder `directory` turn it on), and with `guards` the guard hooks
+/// (Claude Code only).
+fn hook_specs(client: &str, capture: bool, guards: bool, directory: &Path) -> Vec<HookSpec> {
     let mut specs = Vec::new();
     if capture {
         specs.extend(match client {
@@ -1470,6 +1481,12 @@ fn hook_specs(client: &str, capture: bool, guards: bool) -> Vec<HookSpec> {
             "codex" => CODEX_CAPTURE.to_vec(),
             _ => Vec::new(),
         });
+    }
+    if capture
+        && client == "claude-code"
+        && crate::session_memory::settings(directory).decisions_before_edits
+    {
+        specs.push(CLAUDE_CODE_BEFORE_EDIT);
     }
     if guards && client == "claude-code" {
         specs.extend(CLAUDE_CODE_GUARDS);
@@ -1640,7 +1657,7 @@ pub fn refresh_hooks(store: &Store, client: &str, cwd: &Path) -> Result<Value> {
     let prompt = client == "claude-code"
         && read_config(&hook_file(client, cwd)?, "hook")
             .is_ok_and(|(document, _)| holds_prompt_hooks(&document, client, &directory));
-    let mut specs = hook_specs(client, capture, guards);
+    let mut specs = hook_specs(client, capture, guards, &directory);
     if prompt {
         specs.push(CLAUDE_CODE_PROMPT_CONTEXT);
     }
@@ -1796,7 +1813,13 @@ fn write_hooks(
 }
 
 /// The arguments of the capture hooks `connect --hooks` installs.
-const HOOK_ARGUMENTS: [&str; 4] = ["session-start", "stop", "pre-compact", "session-end"];
+const HOOK_ARGUMENTS: [&str; 5] = [
+    "session-start",
+    "stop",
+    "pre-compact",
+    "session-end",
+    "before-edit",
+];
 
 /// The arguments of the guard hooks `--guards` (setup, `connect`) installs
 /// for Claude Code.

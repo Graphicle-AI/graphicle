@@ -2914,6 +2914,10 @@ fn hook(
                 return;
             };
             let directory = directory.to_path_buf();
+            let compacted = client == crate::capture::Client::ClaudeCode
+                && payload["source"] == "compact"
+                && crate::session_memory::settings(&directory).after_compaction;
+            let started = payload.clone();
             let (sender, receiver) = std::sync::mpsc::channel();
             // The agent's session, for metering: a digest of its id.
             let agent_session = payload["session_id"]
@@ -2939,6 +2943,11 @@ fn hook(
                         &session.capability,
                         &project,
                     )?;
+                    if compacted
+                        && let Some(note) = crate::session_memory::compaction_note(&started)
+                    {
+                        context.push_str(&note);
+                    }
                     if context.is_empty() {
                         return Ok(None);
                     }
@@ -3017,6 +3026,13 @@ fn hook(
         // The prompt hook of `setup --prompt-context` (crate::prompt_hook),
         // and of Muse Code's plugin.
         "promptcontext" => crate::prompt_hook::run(directory, &payload),
+        // Before a file is edited (crate::session_memory).
+        "beforeedit" => {
+            use std::io::Write;
+            if let Some(output) = crate::session_memory::before_edit(directory, &payload) {
+                let _ = writeln!(std::io::stdout(), "{output}");
+            }
+        }
         // Muse Code's plugin, after a batch of tool calls.
         "toolbatch" if muse => {
             use std::io::Write;

@@ -231,6 +231,23 @@ pub struct Config {
     /// `graphicle fix`'s settings ([`FixSettings`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix: Option<FixSettings>,
+    /// What Claude Code's hooks add from the project's memory
+    /// ([`SessionMemorySettings`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_memory: Option<SessionMemorySettings>,
+}
+
+/// `session_memory.*` in the configuration file, each off unless `true`
+/// ([`crate::session_memory`]).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SessionMemorySettings {
+    /// The prompt hook also answers questions about earlier decisions.
+    pub decisions_in_prompts: bool,
+    /// After a compaction: the session's own first and latest request.
+    pub after_compaction: bool,
+    /// Before an edit: the reviewed decisions linked to the file.
+    pub decisions_before_edits: bool,
 }
 
 /// `graphicle fix`'s settings (`fix.*` in the configuration file).
@@ -290,6 +307,7 @@ impl Default for Config {
             sync: None,
             prompt_context: None,
             fix: None,
+            session_memory: None,
         }
     }
 }

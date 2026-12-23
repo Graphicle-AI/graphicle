@@ -21,6 +21,7 @@ mod fork_guard;
 /// The fixture-home environment of the command-line suites' children.
 mod child_env;
 
+mod agent_context;
 mod archived;
 mod ask;
 mod async_requests;

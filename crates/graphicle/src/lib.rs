@@ -94,6 +94,7 @@ pub mod retention;
 pub mod review;
 pub mod search;
 mod session_forget;
+pub mod session_memory;
 pub mod settings;
 pub mod setup;
 pub mod source_age;
