@@ -1859,7 +1859,7 @@ impl<'a, 't> Engine<'a, 't> {
             php_own_scope = Some(record);
         }
         if self.is("python") {
-            self.python_overload_place(n, &id, line);
+            self.python_overload_place(n, &id, line, fresh);
         }
         if cpp_member && let Some(declarator) = n.child_by_field_name("declarator") {
             let record = super::engine_cpp::cpp_member_record(n, declarator, &name, self.source);
@@ -2461,10 +2461,14 @@ impl<'a, 't> Engine<'a, 't> {
     /// claimed the node and it pointed at a body that never runs. Python
     /// keeps the undecorated `def` that follows: move the node there.
     /// Overloads with no implementation stay (Graphify 0.9.128, 124796a4;
-    /// nested functions too since 0.9.129, #5955).
-    fn python_overload_place(&mut self, n: Node<'t>, id: &str, line: usize) {
+    /// nested functions too since 0.9.129, #5955). Only a stub that claimed
+    /// the node (`fresh`) moves it: a second overload group of the same id,
+    /// or a stub after a real definition, leaves it where it is.
+    fn python_overload_place(&mut self, n: Node<'t>, id: &str, line: usize, fresh: bool) {
         if python_is_overload(n, self.source) {
-            self.python_overload_stubs.insert(id.to_string());
+            if fresh {
+                self.python_overload_stubs.insert(id.to_string());
+            }
         } else if self.python_overload_stubs.remove(id)
             && let Some(node) = self.nodes.iter_mut().find(|v| v["id"] == id)
         {
@@ -2492,8 +2496,9 @@ impl<'a, 't> Engine<'a, 't> {
                 {
                     let id = make_id([parent, name.as_str()]);
                     let line = target.start_position().row + 1;
+                    let fresh = !self.seen.contains(&id);
                     self.add_node(&id, &format!("{name}()"), line, None, Value::Null);
-                    self.python_overload_place(target, &id, line);
+                    self.python_overload_place(target, &id, line, fresh);
                     self.edge(parent, &id, "contains", line, None, Value::Null);
                     self.callable.insert(id.clone());
                     self.locals
