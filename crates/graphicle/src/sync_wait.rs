@@ -8,6 +8,7 @@ use crate::{Error, Result, jobs, now};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const PAUSE: Duration = Duration::from_millis(500);
@@ -86,15 +87,10 @@ pub fn patiently<T>(
 
 /// [`Store::open`] for a sync, waited for as [`patiently`] waits: opening a
 /// SQLite store takes its write lock for a moment to bring it up to date.
-/// `quiet`: the sync of a Git hook, which waits less and says nothing.
+/// `quiet`: the sync of a Git hook, which says nothing.
 pub fn open(directory: &Path, quiet: bool) -> Result<Store> {
-    let limit = if quiet {
-        crate::fresh::QUIET_WAIT
-    } else {
-        local::GRAPH_WAIT
-    };
     let holder = || "another graphicle process".to_string();
-    retry(holder, limit, !quiet, || Store::open(directory))
+    retry(holder, local::GRAPH_WAIT, !quiet, || Store::open(directory))
 }
 
 fn retry<T>(
@@ -104,7 +100,6 @@ fn retry<T>(
     mut work: impl FnMut() -> Result<T>,
 ) -> Result<T> {
     let started = Instant::now();
-    let mut said = false;
     loop {
         let error = match work() {
             Err(error) if jobs::busy(&error) => error,
@@ -122,10 +117,18 @@ fn retry<T>(
                 provider_failure: None,
             });
         }
-        if say && !said {
-            eprintln!("graphicle: the store is being written by {holder}; waiting for it...");
-            said = true;
+        if say {
+            say_waiting(&holder);
         }
+    }
+}
+
+/// Say, once in this process, that it waits for the store: a command that
+/// waits to open it, then to write, then to build says one line.
+pub(crate) fn say_waiting(holder: &str) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        eprintln!("graphicle: the store is being written by {holder}; waiting for it...");
     }
 }
 

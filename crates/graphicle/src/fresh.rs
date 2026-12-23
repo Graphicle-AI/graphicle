@@ -72,7 +72,7 @@ const MARGIN_NS: i64 = 20_000_000;
 /// `graphicle sync --quiet` waits this long for another process syncing the
 /// same folder before it leaves the work to that process; a foreground sync
 /// waits as long before it syncs anyway ([`locked`]).
-pub(crate) const QUIET_WAIT: Duration = Duration::from_secs(120);
+const QUIET_WAIT: Duration = Duration::from_secs(120);
 /// A folder whose last sync predates the record of its sync time is
 /// refreshed before an answer only up to this many synced files; a larger
 /// one gets the stale note until a sync records its time.
@@ -1784,6 +1784,16 @@ fn graph_within(store: &Store, session: &Session, project: &str, wait: Duration)
 /// process ends), waiting up to `wait`; `None` when another process holds
 /// it all that time.
 fn lock(store: &Path, folder: &Path, wait: Duration) -> Result<Option<std::fs::File>> {
+    lock_as(store, folder, "lock", wait)
+}
+
+/// [`lock`] by another name for the same folder (`fresh/<digest>.<name>`).
+fn lock_as(
+    store: &Path,
+    folder: &Path,
+    name: &str,
+    wait: Duration,
+) -> Result<Option<std::fs::File>> {
     let directory = store.join("fresh");
     std::fs::create_dir_all(&directory)?;
     #[cfg(unix)]
@@ -1792,7 +1802,7 @@ fn lock(store: &Path, folder: &Path, wait: Duration) -> Result<Option<std::fs::F
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
     }
     let digest = crate::digest(&json!(folder.to_string_lossy()));
-    let path = directory.join(format!("{}.lock", &digest[..32]));
+    let path = directory.join(format!("{}.{name}", &digest[..32]));
     if path
         .symlink_metadata()
         .is_ok_and(|meta| meta.file_type().is_symlink())
@@ -1817,6 +1827,50 @@ fn lock(store: &Path, folder: &Path, wait: Duration) -> Result<Option<std::fs::F
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// This process's turn among the quiet syncs of its folder ([`quiet_turn`]).
+static TURN: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+/// Whether this quiet sync of `path` should go on, asked before it opens the
+/// store. Every commit starts one, and while the store is busy each would
+/// wait to do the same. So one runs, one waits for it (at most as long as a
+/// sync waits for the store), and any other leaves at once: the one that
+/// waits looks at the folder only after its turn has come, and then finds
+/// what every commit before that changed. The turn ends when the folder is
+/// synced, before its graph is built, or with the process.
+pub fn quiet_turn(directory: &Path, path: Option<&Path>) -> bool {
+    let folder = path.unwrap_or(Path::new("."));
+    // What cannot be told here is left to the sync itself.
+    if crate::db::read_only() || refuse_folder_leading_away(folder).is_err() {
+        return true;
+    }
+    let Ok(folder) = folder.canonical() else {
+        return true;
+    };
+    let slot = |name: &str, wait: Duration| lock_as(directory, &folder, name, wait);
+    let turn = match slot("turn", Duration::ZERO) {
+        Ok(Some(turn)) => turn,
+        Err(_) => return true,
+        Ok(None) => {
+            let next = match slot("next", Duration::ZERO) {
+                Ok(Some(next)) => next,
+                Err(_) => return true,
+                Ok(None) => return false,
+            };
+            let turn = match slot("turn", local::GRAPH_WAIT) {
+                Ok(Some(turn)) => turn,
+                Err(_) => return true,
+                Ok(None) => return false,
+            };
+            // Before this process looks at the folder: a commit from here
+            // on finds the place free.
+            drop(next);
+            turn
+        }
+    };
+    *TURN.lock().unwrap_or_else(PoisonError::into_inner) = Some(turn);
+    true
 }
 
 /// `graphicle sync PATH --quiet`, which the git hooks run: nothing when the
@@ -1863,10 +1917,11 @@ pub fn sync_quiet(
         upgrade_index(store, &project);
         return Ok(());
     }
-    let synced = crate::sync_wait::patiently(store, QUIET_WAIT, false, || {
+    let synced = crate::sync_wait::patiently(store, local::GRAPH_WAIT, false, || {
         local::sync_folder(store, session, &folder, Some(&project))
     })?;
     drop(lock);
+    TURN.lock().unwrap_or_else(PoisonError::into_inner).take();
     let repository = s(&synced, "repository_id").to_string();
     if no_graph {
         return Ok(());

@@ -344,6 +344,167 @@ fn a_sync_waits_while_another_process_writes_the_store() {
     assert_eq!(synced["replayed"], false, "{synced}");
 }
 
+/// Commits follow each other while the store is busy, and each starts the
+/// quiet sync of a Git hook. They must not pile up, and the last commit must
+/// be in the store in the end.
+#[test]
+fn quiet_syncs_of_many_commits_do_not_pile_up_and_sync_the_last() {
+    let desk = Desk::new();
+    desk.workspace();
+    let store = desk.store();
+    let body = |n: usize| format!("def walk():\n    return {n}\n");
+    let mut holder = store.connect().unwrap();
+    let held = holder
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let mut syncs = Vec::new();
+    for n in 1..=10 {
+        let folder = desk.project("apart", &body(n), &[]);
+        syncs.push(
+            crate::fork_guard::spawn(&mut desk.command(&[
+                "sync",
+                &folder,
+                "--quiet",
+                "--no-graph",
+            ]))
+            .unwrap(),
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let waiting = syncs
+        .iter_mut()
+        .filter(|sync| sync.try_wait().unwrap().is_none())
+        .count();
+    // Longer than one attempt waits for the lock.
+    std::thread::sleep(Duration::from_secs(9));
+    held.commit().unwrap();
+    for sync in syncs {
+        let output = sync.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    assert_eq!(waiting, 2, "one sync runs and one waits");
+    let last: i64 = store
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM repo_heads WHERE path='apart/core.py' AND sha256=?",
+            [graphicle_memory::text::sha256(body(10).as_bytes())],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(last, 1, "the last commit is in the store");
+}
+
+/// Ctrl-C ends each wait of a sync at once: for the store (to open a SQLite
+/// one, to write a PostgreSQL one, which opens without the lock) and, with
+/// `--wait`, for the links.
+#[cfg(unix)]
+#[test]
+fn an_interrupt_ends_a_waiting_sync_at_once() {
+    use std::os::unix::process::ExitStatusExt;
+    let desk = Desk::new();
+    desk.workspace();
+    desk.work();
+    let store = desk.store();
+    let interrupted = |args: &[&str], until: &str| {
+        let mut sync = crate::fork_guard::spawn(&mut desk.command(args)).unwrap();
+        let mut lines = BufReader::new(sync.stderr.take().unwrap()).lines();
+        let mut heard = Vec::new();
+        while !heard.iter().any(|line: &String| line.contains(until)) {
+            match lines.next() {
+                Some(line) => heard.push(line.unwrap()),
+                None => panic!("the sync ended without waiting: {heard:?}"),
+            }
+        }
+        let asked = Instant::now();
+        let sent = Command::new("kill")
+            .args(["-INT", &sync.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let ended = sync.wait().unwrap();
+        assert!(
+            asked.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            asked.elapsed()
+        );
+        assert_eq!(ended.signal(), Some(2), "{ended:?}");
+        heard.extend(lines.map_while(Result::ok));
+        heard
+    };
+    let folder = desk.project("apart", "def walk():\n    return 3\n", &[]);
+    let mut holder = store.connect().unwrap();
+    let held = holder
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    // It has said so after one attempt, and is in another now.
+    let heard = interrupted(
+        &["sync", &folder, "--no-graph", "--json"],
+        "the store is being written by",
+    );
+    assert_eq!(heard.len(), 1, "one message: {heard:?}");
+    held.commit().unwrap();
+
+    // Another process holds the link job.
+    let db = store.connect().unwrap();
+    db.execute(
+        "UPDATE am_jobs SET state='running',lease_token='elsewhere',lease_until='2999-01-01T00:00:00.000000Z' WHERE kind='link'",
+        [],
+    )
+    .unwrap();
+    let folder = desk.project("one", "def run():\n    return 3\n", &[]);
+    interrupted(
+        &["sync", &folder, "--wait", "--json"],
+        "to link the imports",
+    );
+}
+
+/// `graphicle status` prints one line while links are unfinished, and only
+/// then; its JSON never changes for it.
+#[test]
+fn status_says_when_the_links_are_not_finished() {
+    let desk = Desk::new();
+    let line = |project: &str| -> Option<String> {
+        let output = crate::fork_guard::spawn(
+            desk.command(&["status", "--project", project])
+                .env("GRAPHICLE_OUTPUT", "text"),
+        )
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("Links"))
+            .map(str::to_string)
+    };
+    // One project, then four that were never linked.
+    let lib = desk.project("lib", "def load():\n    return 1\n", &[]);
+    desk.ok(&["sync", &lib, "--json"]);
+    assert_eq!(line(&lib), None);
+    desk.workspace();
+    assert_eq!(line(&lib), None);
+    desk.work();
+    assert_eq!(line(&lib), None);
+    let keys =
+        |value: &Value| -> Vec<String> { value.as_object().unwrap().keys().cloned().collect() };
+    let finished = keys(&desk.ok(&["status", "--project", &lib, "--json"]));
+
+    let two = desk.project("two", "def run():\n    return 3\n", &[]);
+    desk.ok(&["sync", &two, "--no-graph", "--json"]);
+    let said = line(&lib).expect("the line");
+    assert!(said.contains("not finished for two:"), "{said}");
+    assert!(said.contains("sync --wait"), "{said}");
+    assert_eq!(
+        keys(&desk.ok(&["status", "--project", &lib, "--json"])),
+        finished
+    );
+    desk.work();
+    assert_eq!(line(&lib), None);
+}
+
 // ---------------------------------------------------------------------------
 // Linking
 
@@ -476,7 +637,11 @@ fn a_sync_back_to_earlier_files_links_them_again() {
     let between = desk.project("lib", "def save():\n    return 1\n", &[]);
     desk.ok(&["sync", &between, "--no-graph", "--json"]);
     desk.work();
-    assert_ne!(links(&db), first, "`load` is gone from the files in between");
+    assert_ne!(
+        links(&db),
+        first,
+        "`load` is gone from the files in between"
+    );
 
     let back = desk.project("lib", "def load():\n    return 1\n", &[]);
     desk.ok(&["sync", &back, "--no-graph", "--json"]);

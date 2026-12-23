@@ -1418,7 +1418,6 @@ fn build_graph_only(
     }
     let started = std::time::Instant::now();
     let mut waiting = false;
-    let mut busy_said = false;
     if progress && report["status"] == "queued" {
         let files =
             store.authorized_read(&session.workspace, &session.capability, "read", |db, p| {
@@ -1462,11 +1461,8 @@ fn build_graph_only(
         let more = started.elapsed() < GRAPH_WAIT;
         match report["status"].as_str() {
             Some("queued" | "running") if busy && more => {
-                if progress && !busy_said {
-                    eprintln!(
-                        "graphicle: another graphicle process is writing to the store; waiting..."
-                    );
-                    busy_said = true;
+                if progress {
+                    crate::sync_wait::say_waiting(&crate::sync_wait::holder(store));
                 }
             }
             // Another process builds it: wait for that, taking the job over

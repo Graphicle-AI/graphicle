@@ -178,8 +178,8 @@ per-request usage counters are the exception: they lock only their own
 row, so requests are not held up behind a long write such as indexing. A
 writer that waits more than 10 seconds for the lock fails with "database
 is locked", except `graphicle sync`, which names the process that holds the
-lock and tries again for up to five minutes (`sync --quiet`: two minutes,
-without a message). Linking the
+lock and tries again for up to five minutes (`sync --quiet` does so without a
+message). Linking the
 imports of a workspace takes the lock once per project, not for the whole
 link. A project's status (`graphicle status --json`, the
 `repository_status` tool) reports, to a credential that may administer
@@ -997,7 +997,9 @@ this version of Graphicle extracted from it.
 
 `graphicle sync --quiet` returns at once when nothing changed. The Git hooks
 that `graphicle setup` adds run it in the background after each commit, merge
-and checkout.
+and checkout. When several commits follow each other while the store is busy,
+one of these syncs runs, one waits for it and syncs what all of them changed,
+and the others end at once.
 
 ## Background jobs
 
@@ -1026,7 +1028,8 @@ combine projects that are linked already with projects that are not yet. It
 links a project again when
 the project's own files changed, or when the names exported by a package it
 imports did. `graphicle sync --wait` returns when the project's graph and the
-workspace's links are done.
+workspace's links are done. `graphicle status` has a line `Links` while they
+are not, which names the projects that are behind.
 
 ## Terminal output
 
