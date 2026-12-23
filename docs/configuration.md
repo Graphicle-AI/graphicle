@@ -1021,7 +1021,9 @@ when such a job has been ready for a minute while no process runs one.
 [team.md](team.md#many-projects) shows the setup for many projects.
 
 A `link` job holds one project's code graph at a time while it links imports,
-and stores each project's result when it has it. It links a project again when
+and stores each project's result when it has it. While it runs, an answer can
+combine projects that are linked already with projects that are not yet. It
+links a project again when
 the project's own files changed, or when the names exported by a package it
 imports did. `graphicle sync --wait` returns when the project's graph and the
 workspace's links are done.

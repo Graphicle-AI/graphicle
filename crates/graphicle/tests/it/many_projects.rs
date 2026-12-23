@@ -460,6 +460,30 @@ fn a_changed_export_links_its_importers_again_and_no_other_project() {
     assert_eq!(relinked, BTreeSet::from(["lib", "one", "two"]), "{result}");
 }
 
+/// A sync back to files that were synced before builds no graph, since that
+/// one is recorded. The links must follow the files all the same, not stay
+/// those of the files in between.
+#[test]
+fn a_sync_back_to_earlier_files_links_them_again() {
+    let desk = Desk::new();
+    desk.workspace();
+    desk.work();
+    let store = desk.store();
+    let db = store.connect().unwrap();
+    let first = links(&db);
+    assert!(first.iter().any(|row| row.contains("lib_core_load")));
+
+    let between = desk.project("lib", "def save():\n    return 1\n", &[]);
+    desk.ok(&["sync", &between, "--no-graph", "--json"]);
+    desk.work();
+    assert_ne!(links(&db), first, "`load` is gone from the files in between");
+
+    let back = desk.project("lib", "def load():\n    return 1\n", &[]);
+    desk.ok(&["sync", &back, "--no-graph", "--json"]);
+    desk.work();
+    assert_eq!(links(&db), first);
+}
+
 // ---------------------------------------------------------------------------
 // A store of an earlier release
 
