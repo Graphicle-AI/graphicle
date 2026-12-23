@@ -1135,6 +1135,9 @@ fn sequences(db: &Connection, project: &str) -> Result<HashMap<String, i64>> {
 /// `episode`. Episodes never change once recorded, so a few are kept per
 /// process.
 fn labels_at(db: &Connection, project: &str, episode: &str) -> Result<Arc<HashSet<String>>> {
+    // More than a workspace usually has projects: linking one document reads
+    // every project's labels, so a smaller bound reloads them all each time.
+    const KEPT_EPISODES: usize = 256;
     static KEPT: LazyLock<Mutex<HashMap<String, Arc<HashSet<String>>>>> =
         LazyLock::new(Default::default);
     let key = graph_projection::graph_ref(project, episode);
@@ -1172,7 +1175,7 @@ fn labels_at(db: &Connection, project: &str, episode: &str) -> Result<Arc<HashSe
     }
     let found = Arc::new(found);
     let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-    if kept.len() >= 32 {
+    if kept.len() >= KEPT_EPISODES {
         kept.clear();
     }
     kept.insert(key, found.clone());
