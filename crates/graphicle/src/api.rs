@@ -1296,6 +1296,7 @@ pub const CORE_OPERATIONS: &[&str] = &[
     "retention.apply",
     "retention.preview",
     "runtime.status",
+    "session.commits",
     "session.forget",
     "session.timeline",
     "source.forget",
@@ -1445,6 +1446,7 @@ pub(crate) fn dispatch(
         "graph.navigate" => crate::graph_tools::call(store, workspace, capability, args),
         "retention.preview" => store.retention_preview(workspace, capability, args),
         // Captured agent sessions (connector documents): browse and forget.
+        "session.commits" => store.session_commits(workspace, capability, args),
         "session.timeline" => store.session_timeline(workspace, capability, args),
         "session.forget" => store.forget_session(workspace, capability, args),
         "work_state.write" => store.work_state_write(workspace, capability, args),

@@ -238,3 +238,70 @@ fn the_hook_before_an_edit_is_installed_only_while_it_is_on() {
         "{group}"
     );
 }
+
+#[test]
+fn a_captured_session_is_found_by_the_commit_made_in_it() {
+    let f = Fixture::new(&[("a.md", "Text.")]);
+    let record = |kind: &str, at: &str, content: Value| {
+        json!({"type":kind,"sessionId":"5c0ffee0-1111-4222-8333-944445555666","cwd":f.root,
+            "timestamp":at,"message":{"role":kind,"content":content}})
+    };
+    let transcript = [
+        record("user", "2026-05-01T10:00:00Z", json!("Fix the retry and commit it.")),
+        record(
+            "assistant",
+            "2026-05-01T10:00:05Z",
+            json!([{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"git commit -am 'Fix the retry'"}}]),
+        ),
+        record(
+            "user",
+            "2026-05-01T10:00:06Z",
+            json!([{"type":"tool_result","tool_use_id":"t1","content":"[main 1a2b3c4] Fix the retry\n 1 file changed"}]),
+        ),
+        record("assistant", "2026-05-01T10:00:09Z", json!([{"type":"text","text":"Committed."}])),
+        record("user", "2026-05-01T11:00:00Z", json!("Show me [main 7654321] again")),
+        record("assistant", "2026-05-01T11:00:09Z", json!([{"type":"text","text":"Here."}])),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    f.store
+        .capture_transcript(
+            &f.session.workspace,
+            &f.session.capability,
+            &f.repo,
+            capture::Client::ClaudeCode,
+            &transcript,
+        )
+        .unwrap();
+    let full = "1a2b3c4d5e6f708192a3b4c5d6e7f80910111213";
+    for args in [
+        json!({}),
+        json!({"commit":full}),
+        json!({"commit":"1A2B3C4"}),
+    ] {
+        let found = f.command("session.commits", args).unwrap();
+        assert_eq!(found["total"], 1, "{found}");
+        let commit = &found["commits"][0];
+        assert_eq!(commit["subject"], "Fix the retry");
+        assert_eq!(commit["session_id"], "5c0ffee0-1111-4222-8333-944445555666");
+        assert!(s(commit, "source_id").starts_with("connector:"), "{commit}");
+    }
+    assert_eq!(
+        f.command("session.commits", json!({"commit":"7654321"}))
+            .unwrap()["total"],
+        0
+    );
+    assert!(
+        f.command("session.commits", json!({"commit":"main"}))
+            .is_err()
+    );
+    // Nothing is stored for the link: it goes with the session.
+    f.command(
+        "session.forget",
+        json!({"client":"claude-code","session_id":"5c0ffee0-1111-4222-8333-944445555666"}),
+    )
+    .unwrap();
+    assert_eq!(f.command("session.commits", json!({})).unwrap()["total"], 0);
+}

@@ -93,6 +93,7 @@ pub mod request_tally;
 pub mod retention;
 pub mod review;
 pub mod search;
+pub mod session_commits;
 mod session_forget;
 pub mod session_memory;
 pub mod settings;

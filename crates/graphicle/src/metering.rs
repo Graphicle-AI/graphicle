@@ -122,6 +122,7 @@ pub const TEXT_READS: &[&str] = &[
     "memory.export",
     "memory.template",
     "observer.context",
+    "session.commits",
 ];
 /// Operations that run another one under a second name: metered as it is.
 const ALIASES: &[(&str, &str)] = &[("evidence.read", "read"), ("runtime.status", "status")];
