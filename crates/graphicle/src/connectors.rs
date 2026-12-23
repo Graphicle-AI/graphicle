@@ -363,10 +363,7 @@ impl Store {
             let connector = string(args, "connector_id", 100)?;
             let document = string(args, "document_id", 500)?;
             let source = crate::invalidation::connector_document_id(connector, document);
-            let visible = crate::memory::documents(db, &repository, p)?
-                .iter()
-                .any(|d| s(d, "id") == source);
-            if !visible {
+            if crate::memory::document(db, &repository, p, &source)?.is_none() {
                 return Err(Error::bad("Document unavailable"));
             }
             let content = p.role == "owner" && args["include_content"] == true;
@@ -450,7 +447,7 @@ impl Store {
             // name (`reuse`): what was forgotten in one is not stored again by another
             // that does not hold it.
             let namesakes=rows(db,"SELECT id FROM am_connectors WHERE repository_id=? AND kind='jsonl' AND name=? AND id!=?",params![s(&repository,"id"),s(&connector,"name"),s(&connector,"id")])?;
-            for doc in documents {
+            for (index,doc) in documents.iter().enumerate() {
                 let document=string(doc,"id",500)?;
                 if !seen.insert(document){return Err(Error::bad("Duplicate imported document ID"));}
                 let mut forgotten=crate::deletion::forgotten(db,s(&connector,"id"),document)?;
@@ -465,7 +462,9 @@ impl Store {
                     if stored.is_none_or(|row|row["sha256"]!=expected){return Err(Error::conflict("Source changed; read it again"));}
                 }
                 stage(db,&connector,&scan,doc)?;
+                if index%ROOM_EVERY==ROOM_EVERY-1 {snapshot_room(db,&connector)?;}
             }
+            snapshot_room(db,&connector)?;
             let generation=activate(db,&connector,&scan,mode=="snapshot")?;
             if let Some(removed)=args["deleted_ids"].as_array(){for doc in removed {let doc=doc.as_str().ok_or_else(||Error::bad("Invalid deleted source ID"))?;db.execute("UPDATE am_connector_docs SET present=0 WHERE connector_id=? AND id=?",params![s(&connector,"id"),doc])?;
                 crate::invalidation::document_changed(db,workspace,&crate::invalidation::connector_document_id(s(&connector,"id"),doc),"connector_document_deleted")?;
@@ -572,7 +571,18 @@ pub(crate) fn stage(db: &Connection, connector: &Value, scan: &str, doc: &Value)
             connector["config"]["acl"].to_string()
         ],
     )?;
-    let bytes:i64=db.query_row("SELECT coalesce(sum(octet_length(content)),0) FROM am_connector_stage WHERE connector_id=?",[s(connector,"id")],|r|r.get(0))?;
+    Ok(())
+}
+/// How many documents a scan or an import stages between two looks at the
+/// size of its snapshot: the sum reads every staged document.
+const ROOM_EVERY: usize = 64;
+/// Refuse a scan whose staged documents exceed the connector snapshot limit.
+pub(crate) fn snapshot_room(db: &Connection, connector: &Value) -> Result<()> {
+    let bytes: i64 = db.query_row(
+        "SELECT coalesce(sum(octet_length(content)),0) FROM am_connector_stage WHERE connector_id=?",
+        [s(connector, "id")],
+        |r| r.get(0),
+    )?;
     // Earlier builds: 64 MiB.
     let cap = crate::limits::current().connector_snapshot_bytes;
     if usize::try_from(bytes).unwrap_or(usize::MAX) > cap {
@@ -1223,6 +1233,9 @@ pub async fn sync(worker: &Worker, job: &Job) -> Result<Value> {
             ensure_connector(db, &connector)?;
             if let Some(doc) = &document {
                 stage(db, &connector, s(&cursor, "scan_id"), doc)?;
+                if index % ROOM_EVERY == ROOM_EVERY - 1 {
+                    snapshot_room(db, &connector)?;
+                }
             }
             Ok(())
         })?;
@@ -1235,6 +1248,7 @@ pub async fn sync(worker: &Worker, job: &Job) -> Result<Value> {
     let generation = if complete {
         Some(jobs::guarded(&worker.store, job, |db, p, _| {
             ensure_connector(db, &connector)?;
+            snapshot_room(db, &connector)?;
             let generation = activate(db, &connector, s(&cursor, "scan_id"), true)?;
             crate::doc_links::after_sync(db, &job.repository, s(&connector, "id"), p)?;
             Ok(generation)

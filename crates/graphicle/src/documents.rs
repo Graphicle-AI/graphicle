@@ -739,6 +739,7 @@ impl Store {
             let cap=self.limits()?.retained_original_bytes;if usize::try_from(used+if exists{0}else{bytes.len() as i64}).unwrap_or(usize::MAX)>cap{return Err(Error::bad(format!("Original document storage exceeds {}; prune retained versions, or raise the limit with {}",crate::limits::size(cap),crate::limits::raise("retained_original_bytes"))));}
             let scan=id();
             crate::connectors::stage(db,&connector,&scan,&json!({"id":source_id,"title":name,"content":parsed["text"],"source_timestamp":args["source_timestamp"],"metadata":{"original_sha256":parsed["original_sha256"],"parser":parsed["parser"],"original_bytes":bytes.len(),"coordinates":parsed["coordinates"]}}))?;
+            crate::connectors::snapshot_room(db,&connector)?;
             crate::connectors::activate(db,&connector,&scan,false)?;
             crate::doc_links::after_sync(db,s(&repository,"id"),s(&connector,"id"),p)?;
             db.execute("INSERT INTO am_original_documents VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",params![s(&repository,"id"),s(&connector,"id"),full_id,s(&parsed,"original_sha256"),name,s(&parsed,"parser"),s(&parsed,"text_sha256"),bytes,now()])?;
