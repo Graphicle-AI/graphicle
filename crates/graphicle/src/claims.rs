@@ -89,6 +89,13 @@ pub fn propose(
                 .ok_or_else(|| Error::bad("Revision target disappeared"))?;
             data["target_revision"] = json!({"claim_id":target["id"],"memory_id":target["memory_id"],"revision":target["memory_revision"]});
             data["notes"][s(target, "memory_id")] = target["memory_revision"].clone();
+            // Said on the draft, so that the reviewer reads it before the
+            // approval below refuses it.
+            if claim["action"] == "SUPERSEDE"
+                && let Err(error) = superseded_end(&target["data"], claim)
+            {
+                data["warnings"] = json!([error.message]);
+            }
         }
         let title = format!("{} · {}", s(claim, "subject"), s(claim, "relation"));
         let mut body = format!(
@@ -142,6 +149,91 @@ pub fn propose(
         json!({"drafts":output,"quotes_validated":true,"semantic_entailment_verified":false,"approval_required":true}),
     )
 }
+/// The end a claim's validity gets when `new` supersedes it, or `None` when
+/// it keeps the one it has: `new` gives no start, or the claim had already
+/// ended by then. A start at or before the claim's own would end the claim
+/// before it began and leave the older statement as the current one, so it is
+/// refused, as `structured_memory::replacement` refuses it for notes.
+fn superseded_end(old: &Value, new: &Value) -> Result<Option<Value>> {
+    let instant = |value: &Value| {
+        value
+            .as_str()
+            .map(graphicle_memory::temporal::instant)
+            .transpose()
+            .map_err(Error::bad)
+    };
+    let Some(at) = instant(&new["valid_at"])? else {
+        return Ok(None);
+    };
+    if instant(&old["valid_at"])?.is_some_and(|start| start >= at) {
+        return Err(Error::conflict(format!(
+            "This claim is valid from {}, not after the claim it supersedes (valid from {}). Reject it, or propose it with CORRECT if the earlier claim was wrong",
+            s(new, "valid_at"),
+            s(old, "valid_at")
+        )));
+    }
+    if instant(&old["invalid_at"])?.is_some_and(|end| end <= at) {
+        return Ok(None);
+    }
+    Ok(Some(new["valid_at"].clone()))
+}
+
+/// Superseded claims whose stored end is not the one the rule above gives:
+/// earlier builds copied the new claim's start without comparing dates. The
+/// approval event still holds the end the claim was approved with. They are
+/// reported with both ends and never changed here: whether the interval, the
+/// newer claim or both are wrong is a reviewer's decision.
+fn interval_problems(
+    db: &Connection,
+    repository: &str,
+    scope: &crate::memory_scope::MemoryScope,
+    memories: &[Value],
+) -> Result<Vec<Value>> {
+    let mut found = Vec::new();
+    for mut row in rows(
+        db,
+        "SELECT c.id,c.memory_id,c.data,e.data AS approved FROM am_claims c JOIN am_claim_events e ON e.claim_id=c.id AND e.repository_id=c.repository_id AND e.memory_namespace IS NOT DISTINCT FROM c.memory_namespace WHERE c.repository_id=? AND c.memory_namespace IS NOT DISTINCT FROM ? AND c.state='retired' AND e.action<>'RETIRE' ORDER BY c.created_at,c.id",
+        params![repository, scope.bind()],
+    )? {
+        let Some(memory) = memories.iter().find(|m| m["id"] == row["memory_id"]) else {
+            continue;
+        };
+        decode(&mut row, "data")?;
+        decode(&mut row, "approved")?;
+        let (data, approved) = (&row["data"], &row["approved"]);
+        if data["retirement_action"] != "SUPERSEDE" || data["invalid_at"] == approved["invalid_at"]
+        {
+            continue;
+        }
+        let instant = |value: &Value| {
+            value
+                .as_str()
+                .and_then(|v| graphicle_memory::temporal::instant(v).ok())
+        };
+        let end = instant(&data["invalid_at"]);
+        let problem = if end
+            .zip(instant(&data["valid_at"]))
+            .is_some_and(|(end, start)| end <= start)
+        {
+            "ends_before_it_starts"
+        } else if end
+            .zip(instant(&approved["invalid_at"]))
+            .is_some_and(|(end, before)| end > before)
+        {
+            "end_moved_later"
+        } else {
+            continue;
+        };
+        found.push(
+            json!({"claim_id":row["id"],"memory_id":row["memory_id"],"problem":problem,
+            "valid_at":data["valid_at"],"invalid_at":data["invalid_at"],
+            "approved_invalid_at":approved["invalid_at"],
+            "superseded_by":memory["data"]["retirement"]["by_claim"]}),
+        );
+    }
+    Ok(found)
+}
+
 pub fn apply_memory_review(
     db: &Connection,
     repository: &str,
@@ -205,8 +297,10 @@ pub fn apply_memory_review(
             )?;
             old["data"]["retired_at"] = json!(stamp);
             old["data"]["retirement_action"] = json!(action);
-            if action == "SUPERSEDE" && !data["valid_at"].is_null() {
-                old["data"]["invalid_at"] = data["valid_at"].clone();
+            if action == "SUPERSEDE"
+                && let Some(end) = superseded_end(&old["data"], &data)?
+            {
+                old["data"]["invalid_at"] = end;
             }
             db.execute(
                 "UPDATE am_claims SET state='retired',data=?,updated_at=? WHERE id=?",
@@ -437,7 +531,13 @@ impl Store {
                 }
                 claims.push(row);
             }
-            Ok(json!({"claims":claims,"unknown_dates_are_not_inferred":true}))
+            let mut reply = json!({"claims":claims,"unknown_dates_are_not_inferred":true});
+            let problems =
+                interval_problems(db, s(&repository, "id"), p.memory_scope(), &memories)?;
+            if !problems.is_empty() {
+                reply["interval_problems"] = json!(problems);
+            }
+            Ok(reply)
         })
     }
 }

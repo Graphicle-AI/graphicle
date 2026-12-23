@@ -1,0 +1,333 @@
+//! What a project holds as facts, over time: dated claims and their
+//! successors, open work, observed sessions, and reviewed memory whose
+//! sources go away.
+use axum::{Json, Router, extract::State, routing::post};
+use graphicle_runtime::{
+    api::{self, App},
+    db::params,
+    jobs::Worker,
+    model,
+    store::{Store, s},
+};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
+
+struct Fixture {
+    _dir: TempDir,
+    store: Store,
+    workspace: String,
+    key: String,
+    repo: String,
+}
+
+impl Fixture {
+    fn new(files: &[(&str, &str)]) -> Self {
+        crate::edition_setup();
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let ws = store.create_workspace("Facts").unwrap();
+        let (workspace, key) = (s(&ws, "id").to_string(), s(&ws, "capability").to_string());
+        let registered = store
+            .register(
+                &workspace,
+                &key,
+                &json!({"project_key":"facts","name":"Facts"}),
+            )
+            .unwrap();
+        let f = Self {
+            _dir: dir,
+            store,
+            workspace,
+            key,
+            repo: s(&registered, "id").to_string(),
+        };
+        f.sync(files);
+        f
+    }
+    fn args(&self, mut args: Value) -> Value {
+        args["repository_id"] = json!(self.repo);
+        args
+    }
+    fn sync(&self, files: &[(&str, &str)]) {
+        let status = self
+            .store
+            .project_status(&self.workspace, &self.key, &self.args(json!({})))
+            .unwrap();
+        let manifest: Vec<_> = files
+            .iter()
+            .map(|(path, text)| {
+                json!({"path":path,"sha256":graphicle_memory::text::sha256(text.as_bytes()),"bytes":text.len()})
+            })
+            .collect();
+        let begun = self
+            .store
+            .sync_prepare(
+                &self.workspace,
+                &self.key,
+                &self.args(json!({"manifest":manifest,"expected_snapshot":status["repository"]["snapshot"]})),
+            )
+            .unwrap();
+        if begun["replayed"] == true {
+            return;
+        }
+        let content: Vec<_> = files
+            .iter()
+            .map(|(path, text)| json!({"path":path,"content":text}))
+            .collect();
+        if !content.is_empty() {
+            self.store
+                .sync_upload(
+                    &self.workspace,
+                    &self.key,
+                    &self.args(json!({"sync_id":begun["sync_id"],"files":content})),
+                )
+                .unwrap();
+        }
+        self.store
+            .sync_commit(
+                &self.workspace,
+                &self.key,
+                &self.args(json!({"sync_id":begun["sync_id"]})),
+            )
+            .unwrap();
+    }
+    fn memories(&self) -> Vec<Value> {
+        self.store
+            .project_read(
+                &self.workspace,
+                &self.key,
+                "memories",
+                &self.args(json!({"include_retired":true})),
+            )
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+    fn memory(&self, id: &Value) -> Value {
+        self.memories()
+            .into_iter()
+            .find(|m| m["id"] == *id)
+            .unwrap()
+    }
+    fn draft(&self) -> Value {
+        self.memories()
+            .into_iter()
+            .find(|m| m["state"] == "draft")
+            .unwrap()
+    }
+    fn review(
+        &self,
+        memory: &Value,
+        decision: &str,
+        extra: Value,
+    ) -> graphicle_runtime::Result<Value> {
+        let mut args = self.args(
+            json!({"memory_id":memory["id"],"expected_revision":memory["revision"],
+            "decision":decision,"maintainer":"Reviewer","reason":"Checked the cited text"}),
+        );
+        for (key, value) in extra.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        self.store.review_memory(&self.workspace, &self.key, &args)
+    }
+    fn prepare(&self, args: Value) -> Value {
+        self.store
+            .interpretation(&self.workspace, &self.key, &self.args(args), false)
+            .unwrap()
+    }
+    /// Propose `claim` from the source `source` and return its draft.
+    fn propose(&self, source: &str, claim: Value) -> Value {
+        let prepared = self.prepare(json!({"source_id":source}));
+        self.store
+            .interpretation(
+                &self.workspace,
+                &self.key,
+                &self.args(
+                    json!({"source_id":source,"context_sha256":prepared["sha256"],"claims":[claim]}),
+                ),
+                true,
+            )
+            .unwrap();
+        self.draft()
+    }
+    /// The active claim about `object`.
+    fn active(&self, object: &str) -> Value {
+        self.history(json!({}))["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["state"] == "active" && c["data"]["object"] == object)
+            .cloned()
+            .unwrap()
+    }
+    fn history(&self, args: Value) -> Value {
+        self.store
+            .claim_history(&self.workspace, &self.key, &self.args(args))
+            .unwrap()
+    }
+    fn objects_at(&self, at: &str) -> Vec<String> {
+        self.history(json!({"as_of":at}))["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| s(&c["data"], "object").to_string())
+            .collect()
+    }
+    fn write(&self, args: Value) -> graphicle_runtime::Result<Value> {
+        self.store
+            .work_state_write(&self.workspace, &self.key, &self.args(args))
+    }
+}
+
+const ROOMS: &str =
+    "Mira prefers quiet rooms. Mira now prefers sunny rooms. Mira prefers large rooms.";
+
+fn claim(
+    statement: &str,
+    object: &str,
+    action: &str,
+    target: Option<&str>,
+    from: Option<&str>,
+    until: Option<&str>,
+) -> Value {
+    let basis = if from.or(until).is_some() {
+        "explicit"
+    } else {
+        "unknown"
+    };
+    json!({"statement":statement,"subject":"Mira","relation":"prefers","object":object,"speaker":"user",
+        "modality":"preference","conditions":[],"action":action,"target_id":target,"valid_at":from,
+        "invalid_at":until,"time_basis":basis,"anchor_id":null,
+        "evidence":[{"id":"file:notes.txt","quote":statement}]})
+}
+
+#[test]
+fn a_claim_cannot_supersede_one_that_begins_later_or_with_it() {
+    let f = Fixture::new(&[("notes.txt", ROOMS)]);
+    let sunny = claim(
+        "Mira now prefers sunny rooms.",
+        "sunny rooms",
+        "ADD",
+        None,
+        Some("2026-09-10T00:00:00Z"),
+        None,
+    );
+    let draft = f.propose("file:notes.txt", sunny);
+    f.review(&draft, "approve", json!({})).unwrap();
+    let target = f.active("sunny rooms");
+    for (statement, object, from) in [
+        (
+            "Mira prefers quiet rooms.",
+            "quiet rooms",
+            "2026-09-01T00:00:00Z",
+        ),
+        (
+            "Mira prefers large rooms.",
+            "large rooms",
+            "2026-09-10T02:00:00+02:00",
+        ),
+    ] {
+        let draft = f.propose(
+            "file:notes.txt",
+            claim(
+                statement,
+                object,
+                "SUPERSEDE",
+                Some(s(&target, "id")),
+                Some(from),
+                None,
+            ),
+        );
+        // The reviewer reads why before trying.
+        let warning = draft["data"]["warnings"][0].as_str().unwrap_or("");
+        assert!(warning.contains(from), "{draft}");
+        let error = f.review(&draft, "approve", json!({})).unwrap_err();
+        assert!(
+            error.message.contains("not after the claim it supersedes"),
+            "{}",
+            error.message
+        );
+        f.review(&draft, "reject", json!({})).unwrap();
+    }
+    assert_eq!(f.active("sunny rooms")["data"], target["data"]);
+    assert_eq!(f.objects_at("2026-09-15T00:00:00Z"), ["sunny rooms"]);
+}
+
+/// Quiet rooms from January to March, then sunny rooms from June.
+fn ended_then_superseded() -> (Fixture, Value) {
+    let f = Fixture::new(&[("notes.txt", ROOMS)]);
+    let draft = f.propose(
+        "file:notes.txt",
+        claim(
+            "Mira prefers quiet rooms.",
+            "quiet rooms",
+            "ADD",
+            None,
+            Some("2026-01-01T00:00:00Z"),
+            Some("2026-03-01T00:00:00Z"),
+        ),
+    );
+    f.review(&draft, "approve", json!({})).unwrap();
+    let target = f.active("quiet rooms");
+    let draft = f.propose(
+        "file:notes.txt",
+        claim(
+            "Mira now prefers sunny rooms.",
+            "sunny rooms",
+            "SUPERSEDE",
+            Some(s(&target, "id")),
+            Some("2026-06-01T00:00:00Z"),
+            None,
+        ),
+    );
+    f.review(&draft, "approve", json!({})).unwrap();
+    (f, target)
+}
+
+#[test]
+fn superseding_a_claim_that_had_ended_keeps_its_end() {
+    let (f, _) = ended_then_superseded();
+    assert_eq!(f.objects_at("2026-02-01T00:00:00Z"), ["quiet rooms"]);
+    assert_eq!(f.objects_at("2026-04-15T00:00:00Z"), [] as [&str; 0]);
+    assert_eq!(f.objects_at("2026-07-01T00:00:00Z"), ["sunny rooms"]);
+    assert!(f.history(json!({})).get("interval_problems").is_none());
+}
+
+#[test]
+fn intervals_an_earlier_version_wrote_wrong_are_reported_and_not_changed() {
+    let (f, target) = ended_then_superseded();
+    let successor = f.active("sunny rooms");
+    for (end, problem) in [
+        ("2026-06-01T00:00:00Z", "end_moved_later"),
+        ("2025-12-01T00:00:00Z", "ends_before_it_starts"),
+    ] {
+        let db = f.store.connect().unwrap();
+        let stored = || -> String {
+            db.query_row(
+                "SELECT data FROM am_claims WHERE id=?",
+                [s(&target, "id")],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let mut data: Value = serde_json::from_str(&stored()).unwrap();
+        data["invalid_at"] = json!(end);
+        db.execute(
+            "UPDATE am_claims SET data=? WHERE id=?",
+            params![data.to_string(), s(&target, "id")],
+        )
+        .unwrap();
+        let history = f.history(json!({"as_of":"2026-02-01T00:00:00Z"}));
+        assert_eq!(
+            history["interval_problems"],
+            json!([{"claim_id":target["id"],"memory_id":target["memory_id"],"problem":problem,
+                "valid_at":"2026-01-01T00:00:00Z","invalid_at":end,
+                "approved_invalid_at":"2026-03-01T00:00:00Z","superseded_by":successor["id"]}]),
+            "{history}"
+        );
+        let kept: Value = serde_json::from_str(&stored()).unwrap();
+        assert_eq!(kept["invalid_at"], end);
+    }
+}
