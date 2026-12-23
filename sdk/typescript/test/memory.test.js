@@ -249,12 +249,12 @@ test("a write that came between is kept, and an endless conflict is raised", asy
   const [project] = service.projects.values();
   const [source] = project.docs.keys();
   const read = service.read.bind(service);
-  let interruptions = 2;
+  let interruptions = 2, version = 0;
   service.read = (at, args) => {
     const window = read(at, args);
     if (args.line_count === 400 && interruptions-- > 0) {
       const doc = project.docs.get(source);
-      project.docs.set(source, {...doc, content: doc.content + "user: elsewhere\n\n", sha256: `v${interruptions}`});
+      project.docs.set(source, {...doc, content: doc.content + "user: elsewhere\n\n", sha256: `v${version++}`});
     }
     return window;
   };
@@ -262,6 +262,42 @@ test("a write that came between is kept, and an endless conflict is raised", asy
   assert.equal(grown.memory, "user: one\n\nuser: elsewhere\n\nuser: elsewhere\n\nuser: two\n\n");
   interruptions = Infinity;
   await assert.rejects(memory.append(id, "three"), error => error instanceof GraphicleError && error.status === 409);
+});
+
+test("both copies of a session that two connectors hold follow an update and an append", async t => {
+  const {service, memory} = await fake(t);
+  const {results: [{id}]} = await memory.add("one", {user_id: "ana"});
+  const [project] = service.projects.values();
+  const {id: second} = service.connector_add(project, {name: memory.connector_name, kind: "jsonl"});
+  const [[first, document]] = project.docs;
+  project.docs.set(`connector:${second}:${id}`, {...document, id: `connector:${second}:${id}`});
+  await memory.append(id, "two");
+  await memory.update(id, {metadata: {topic: "x"}});
+  assert.equal(project.docs.size, 2);
+  for (const doc of project.docs.values()) {
+    assert.deepEqual([doc.content, doc.metadata.metadata], ["user: one\n\nuser: two\n\n", {topic: "x"}]);
+  }
+  assert.equal((await memory.delete(id)).receipts.length, 2);
+  assert.ok(!project.docs.has(first));
+});
+
+test("one caller's cancelled first call does not fail another's", async t => {
+  const service = new FakeService(), url = await service.listen(t);
+  const controller = new AbortController();
+  let adds = 0;
+  const client = new Graphicle({url, workspace: "w", capability: "k", fetch: async (target, options) => {
+    if (String(options.body).includes('"connector.add"') && ++adds === 1) {
+      controller.abort(new Error("stopped"));  // while the other call waits for this request
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return fetch(target, options);
+  }});
+  const memory = new Memory(client);
+  await client.register("memory-api:user_id:ana");
+  const [first, second] = await Promise.allSettled([
+    memory.add("one", {user_id: "ana"}, {signal: controller.signal}), memory.add("two", {user_id: "ana"})]);
+  assert.equal(first.status, "rejected");
+  assert.equal(second.value?.results[0].event, "ADD", second.reason);
 });
 
 test("a caller's signal still cancels a request", async t => {

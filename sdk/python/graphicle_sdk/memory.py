@@ -339,6 +339,25 @@ def _blank_line_end(text: str) -> str:
     return text if text.endswith("\n\n") else text + ("\n" if text.endswith("\n") else "\n\n")
 
 
+def _continues(longer: str, text: str) -> bool:
+    """Whether a session's text is ``text`` with more turns after it."""
+    return longer.startswith(text) and (len(longer) == len(text) or _LABEL.match(longer[len(text):]) is not None)
+
+
+def _settled(write: Callable[[], T]) -> T:
+    """Run a read and the write based on it, again when another writer came between (409).
+
+    A document is written with ``expected_sha256``, the text that was read; a service older than
+    0.1.29 ignores that field."""
+    for _ in range(_WRITE_ATTEMPTS - 1):
+        try:
+            return write()
+        except GraphicleError as error:
+            if error.status != 409:
+                raise
+    return write()
+
+
 def _replacement_text(text: str, document: Mapping[str, Any]) -> Tuple[str, Optional[str]]:
     """(session text for update(), its date line's date).
 
@@ -497,6 +516,10 @@ def _digest(scope: Mapping[str, str], text: str) -> str:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class _Diverged(Exception):
+    """A stored session is no longer the beginning of the conversation that would extend it."""
 
 
 class Memory:
@@ -806,8 +829,7 @@ class Memory:
         text = _render(turns, header)
         digest = _digest(scope, text)
 
-        def action(project: Optional[Project]) -> Dict[str, Any]:
-            assert project is not None  # created on demand
+        def store(project: Project) -> Dict[str, Any]:
             connector = self._writable_connector(project)
             if extend:
                 grown = self._extend(project, scope, turns, header, extra, _UNSET if until is None else until)
@@ -831,7 +853,7 @@ class Memory:
             for candidate, copy in copies.items():
                 if (copy.get("total_bytes") or 0) > len(text.encode("utf-8")):
                     longer = project.read_document(f"connector:{candidate}:{memory_id}")["content"]
-                    if longer.startswith(text) and len(longer) > len(content):
+                    if _continues(longer, text) and len(longer) > len(content):
                         content = longer  # it has grown since it was first added
             sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
             result = {"id": memory_id, "memory": content, "metadata": extra or None, **scope}
@@ -848,10 +870,15 @@ class Memory:
             if source_time:
                 document["source_timestamp"] = source_time
             for target in copies or [connector]:
-                imported = project.import_documents(target, [document])
+                read = {"expected_sha256": copies[target].get("sha256")} if target in copies else {}
+                imported = project.import_documents(target, [{**document, **read}])
                 if imported.get("forgotten_skipped"):
                     return {"results": [], "forgotten_skipped": imported["forgotten_skipped"]}
             return {"results": [dict(result, event="UPDATE" if existing is not None else "ADD")]}
+
+        def action(project: Optional[Project]) -> Dict[str, Any]:
+            assert project is not None  # created on demand
+            return _settled(lambda: store(project))
 
         return self._in_scope(scope, True, action)
 
@@ -890,61 +917,78 @@ class Memory:
             if memory_id not in stored:
                 continue
             try:
-                document = project.read_document(stored[memory_id][0])
+                document = _settled(lambda: project.read_document(stored[memory_id][0]))
             except GraphiclePermissionError:
                 raise
             except GraphicleError as error:
-                if error.status in (400, 409):  # removed or changed since it was listed
+                if error.status == 400:  # removed since it was listed
                     continue
                 raise
             content = document["content"]
             # A session edited with update() is no beginning of this conversation any more.
-            if (self._is_session_document(document) and (content in beginnings or content.startswith(whole))
+            if (self._is_session_document(document) and (content in beginnings or _continues(content, whole))
                     and (best is None or len(content) > best[0])):
                 best = len(content), memory_id
         if best is None:
             return None
 
         def change(content: str) -> str:
-            if whole.startswith(content) or content.startswith(whole):
-                return max(content, whole, key=len)
-            raise GraphicleError(None, "The session was edited while it was extended; add it again")
+            if content in beginnings:
+                return whole
+            if _continues(content, whole):
+                return content
+            raise _Diverged
 
-        return self._rewrite(project, best[1], stored[best[1]], change, metadata, expiration)
+        try:
+            return self._rewrite(project, best[1], stored[best[1]], change, metadata, expiration)
+        except _Diverged:  # it took another course meanwhile, so these turns are a session of their own
+            return None
 
     def _rewrite(self, project: Project, memory_id: str, copies: Sequence[str], change: Callable[[str], str],
                  metadata: Optional[Mapping[str, Any]] = None, expiration: Any = _UNSET) -> Dict[str, Any]:
-        """Store ``change(text)`` over every copy of a session, reading it again when another writer
-        came between (``expected_sha256``; a service older than 0.1.29 ignores that field)."""
-        for attempt in range(1, _WRITE_ATTEMPTS + 1):
-            try:
-                document = project.read_document(copies[0])
-                text = change(document["content"])
-                record = dict(document.get("metadata") or {})
-                merged = {**(record.get("metadata") or {}), **(metadata or {})}
-                if merged:
-                    record["metadata"] = merged
-                if expiration is not _UNSET:
-                    record["expiration_date"] = expiration
-                result = {"id": memory_id, "memory": text, "metadata": merged or None,
-                          **{key: record[key] for key in (*SCOPES, "expiration_date") if record.get(key)}}
-                if text == document["content"] and _json_equal(record, document.get("metadata") or {}):
-                    return {"results": [dict(result, event="NONE")]}
-                replacement = {"id": memory_id, "title": document.get("title") or "Conversation",
-                               "content": text, "metadata": record}
-                if document.get("recorded_at"):
-                    replacement["source_timestamp"] = document["recorded_at"]
-                imported = project.import_documents(
-                    copies[0].split(":", 2)[1], [dict(replacement, expected_sha256=document["sha256"])])
-                break
-            except GraphicleError as error:
-                if error.status != 409 or attempt == _WRITE_ATTEMPTS:
-                    raise
-        for source_id in copies[1:]:
-            project.import_documents(source_id.split(":", 2)[1], [replacement])
+        """Store ``change(text)`` over every copy of a session."""
+
+        def write() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+            document = project.read_document(copies[0])
+            text = change(document["content"])
+            record = dict(document.get("metadata") or {})
+            merged = {**(record.get("metadata") or {}), **(metadata or {})}
+            if merged:
+                record["metadata"] = merged
+            if expiration is not _UNSET:
+                record["expiration_date"] = expiration
+            result = {"id": memory_id, "memory": text, "metadata": merged or None,
+                      **{key: record[key] for key in (*SCOPES, "expiration_date") if record.get(key)}}
+            if text == document["content"] and _json_equal(record, document.get("metadata") or {}):
+                return dict(result, event="NONE"), {}
+            replacement = {"id": memory_id, "title": document.get("title") or "Conversation", "content": text,
+                           "metadata": record, "expected_sha256": document.get("sha256")}
+            if document.get("recorded_at"):
+                replacement["source_timestamp"] = document["recorded_at"]
+            return dict(result, event="UPDATE"), project.import_documents(copies[0].split(":", 2)[1], [replacement])
+
+        result, imported = _settled(write)
         if imported.get("forgotten_skipped"):
             return {"results": [], "forgotten_skipped": imported["forgotten_skipped"]}
-        return {"results": [dict(result, event="UPDATE")]}
+        if imported:
+            self._mirror(project, memory_id, copies)
+        return {"results": [result]}
+
+    def _mirror(self, project: Project, memory_id: str, copies: Sequence[str]) -> None:
+        """Write a session's first copy over the others, where two connectors hold it."""
+        for source_id in copies[1:]:
+            def write() -> None:
+                document = project.read_document(copies[0])
+                stored = self._optional_read(project, source_id, line_count=1)
+                if stored is None:  # forgotten meanwhile
+                    return
+                replacement = {"id": memory_id, "title": document.get("title") or "Conversation",
+                               "content": document["content"], "metadata": document.get("metadata") or {},
+                               "expected_sha256": stored.get("sha256")}
+                if document.get("recorded_at"):
+                    replacement["source_timestamp"] = document["recorded_at"]
+                project.import_documents(source_id.split(":", 2)[1], [replacement])
+            _settled(write)
 
     def search(self, query: str, *, top_k: int = 20, filters: Optional[Mapping[str, Any]] = None,
                threshold: Optional[float] = None, rerank: bool = False, explain: bool = False,
@@ -1023,7 +1067,7 @@ class Memory:
             if span in seen:  # the same words from a second copy of the session
                 continue
             seen.add(span)
-            opening = (excerpt["text"] if not excerpt.get("byte_start")
+            opening = (excerpt["text"] if excerpt.get("byte_start") == 0
                        else (excerpt.get("source_context") or {}).get("text"))
             record = dict(source, sha256=excerpt.get("sha256"), title=excerpt.get("title"),
                           recorded_at=excerpt.get("recorded_at"))
@@ -1125,11 +1169,11 @@ class Memory:
                 if memory_id in seen:  # a second copy of the session
                     continue
                 try:
-                    document = project.read_document(source_id)
+                    document = _settled(lambda: project.read_document(source_id))
                 except GraphiclePermissionError:
                     raise
                 except GraphicleError as error:
-                    if error.status in (400, 409):  # removed or changed since it was listed
+                    if error.status in (400, 409):  # removed since it was listed, or never still
                         continue
                     raise
                 if not self._is_session_document(document):
@@ -1151,7 +1195,7 @@ class Memory:
             return None
         project, source_id = located
         try:
-            document = project.read_document(source_id)
+            document = _settled(lambda: project.read_document(source_id))
         except GraphiclePermissionError:
             raise
         except GraphicleError as error:
@@ -1181,33 +1225,36 @@ class Memory:
         project, copies = self._copies(memory_id)
         if project is None:
             raise ValueError(f"Memory with id {memory_id} not found. Please provide a valid 'memory_id'")
-        document = project.read_document(copies[0])
-        record = dict(document.get("metadata") or {})
-        if clean_metadata is not None:
-            merged = dict(record.get("metadata") or {})
-            merged.update(clean_metadata)
-            if merged:
-                record["metadata"] = merged
-            else:
-                record.pop("metadata", None)
-        if until is not _UNSET:
-            record.pop("expiration_date", None)
-            if until:
-                record["expiration_date"] = until
-        replacement = {"id": memory_id, "title": document.get("title") or "Conversation",
-                       "content": document["content"], "metadata": record}
-        source_time = document.get("recorded_at")
-        if text is not None:
-            replacement["content"], header = _replacement_text(text, document)
-            if header and header != _date_line(document["content"]):
-                replacement["title"] = _clip(f"Conversation {header}", 1000)
-                source_time = _session_time(header)[1] or (None if _date_line(text) else source_time)
-        if source_time:
-            replacement["source_timestamp"] = source_time
-        for source_id in copies:
-            imported = project.import_documents(source_id.split(":", 2)[1], [replacement])
-            if imported.get("forgotten_skipped"):
-                raise ValueError(f"Memory with id {memory_id} was forgotten")
+
+        def write() -> Dict[str, Any]:
+            document = project.read_document(copies[0])
+            record = dict(document.get("metadata") or {})
+            if clean_metadata is not None:
+                merged = {**(record.get("metadata") or {}), **clean_metadata}
+                if merged:
+                    record["metadata"] = merged
+                else:
+                    record.pop("metadata", None)
+            if until is not _UNSET:
+                record.pop("expiration_date", None)
+                if until:
+                    record["expiration_date"] = until
+            replacement = {"id": memory_id, "title": document.get("title") or "Conversation",
+                           "content": document["content"], "metadata": record,
+                           "expected_sha256": document.get("sha256")}
+            source_time = document.get("recorded_at")
+            if text is not None:
+                replacement["content"], header = _replacement_text(text, document)
+                if header and header != _date_line(document["content"]):
+                    replacement["title"] = _clip(f"Conversation {header}", 1000)
+                    source_time = _session_time(header)[1] or (None if _date_line(text) else source_time)
+            if source_time:
+                replacement["source_timestamp"] = source_time
+            return project.import_documents(copies[0].split(":", 2)[1], [replacement])
+
+        if _settled(write).get("forgotten_skipped"):
+            raise ValueError(f"Memory with id {memory_id} was forgotten")
+        self._mirror(project, memory_id, copies)
         return {"message": "Memory updated successfully!"}
 
     def delete(self, memory_id: str) -> Dict[str, Any]:

@@ -185,6 +185,8 @@ export function renderMessages(messages, timestamp) {
   return render(turnsOf(messages), sessionTime(timestamp)[0]);
 }
 
+/** Whether a session's text is `text` with more turns after it. */
+const continues = (longer, text) => longer.startsWith(text) && (longer.length === text.length || LABEL.test(longer.slice(text.length)));
 const splitOnce = (text, separator) => {
   const at = text.indexOf(separator);
   return at < 0 ? [text, ""] : [text.slice(0, at), text.slice(at + separator.length)];
@@ -390,6 +392,18 @@ async function unless(statuses, action) {
     throw error;
   }
 }
+/** Run a read and the write based on it, again when another writer came between (409). A document
+ * is written with `expected_sha256`, the text that was read; a service older than 0.1.29 ignores it. */
+async function settled(write) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await write(); }
+    catch (error) {
+      if (!(error instanceof GraphicleError) || error.status !== 409 || attempt === WRITE_ATTEMPTS) throw error;
+    }
+  }
+}
+/** Thrown when a stored session is no longer the beginning of the conversation that would extend it. */
+class Diverged extends Error {}
 /** The first window of a source, or undefined when it is absent, forgotten or not visible. */
 const peek = (project, sourceId, request) => unless([400], () => project.read(sourceId, {line_count: 1}, request));
 const importOne = (project, connector, document, request) =>
@@ -488,15 +502,15 @@ export class Memory {
     if (found) return found;
     const [made] = this.#connectors.get(project.id) ?? [];  // by a call that ran meanwhile
     if (made) return made;
-    // Calls that run side by side wait for one request; `reuse` settles it between processes.
-    let creating = this.#creating.get(project.id);
-    if (!creating) {
-      creating = project.command("connector.add", {kind: "jsonl", name: this.connector_name, reuse: true,
-        config: {acl: {workspace_readers: true, credentials: []}}}, request)
-        .then(created => { this.#connectors.set(project.id, [created.id]); return created.id; })
-        .finally(() => this.#creating.delete(project.id));
-      this.#creating.set(project.id, creating);
-    }
+    // Calls that run side by side wait for one request; `reuse` settles it between processes. When
+    // that request fails, or its caller cancels it, each other call makes its own.
+    const others = this.#creating.get(project.id);
+    if (others) return others.catch(() => this.#writableConnector(project, request));
+    const creating = project.command("connector.add", {kind: "jsonl", name: this.connector_name, reuse: true,
+      config: {acl: {workspace_readers: true, credentials: []}}}, request)
+      .then(created => { this.#connectors.set(project.id, [created.id]); return created.id; })
+      .finally(() => this.#creating.delete(project.id));
+    this.#creating.set(project.id, creating);
     return creating;
   }
 
@@ -579,7 +593,7 @@ export class Memory {
     if (!turns.length) return {results: []};
     const text = render(turns, header);
     const textDigest = await digest(scope, text);
-    return this.#inScope(scope, true, request, async project => {
+    return this.#inScope(scope, true, request, project => settled(async () => {
       const connector = await this.#writableConnector(project, request);
       if (asked.extend) {
         const grown = await this.#extend(project, scope, turns, header, extra, until, request);
@@ -595,7 +609,7 @@ export class Memory {
       for (const [candidate, copy] of copies) {
         if ((copy.total_bytes ?? 0) <= byteLength(text)) continue;
         const longer = (await readDocument(project, `connector:${candidate}:${id}`, request)).content;
-        if (longer.startsWith(text) && longer.length > content.length) content = longer;  // it has grown since
+        if (continues(longer, text) && longer.length > content.length) content = longer;  // it has grown since
       }
       const [existing] = copies.values();
       const record = {schema: SCHEMA, ...scope, created_at: existing?.metadata?.created_at || new Date().toISOString()};
@@ -609,11 +623,12 @@ export class Memory {
       }
       const document = {id, title: titleOf(header), content, metadata: record, ...(time ? {source_timestamp: time} : {})};
       for (const target of copies.size ? copies.keys() : [connector]) {
-        const imported = await importOne(project, target, document, request);
+        const read = copies.has(target) ? {expected_sha256: copies.get(target).sha256} : {};
+        const imported = await importOne(project, target, {...document, ...read}, request);
         if (imported.forgotten_skipped) return {results: [], forgotten_skipped: imported.forgotten_skipped};
       }
       return {results: [{...result, event: existing ? "UPDATE" : "ADD"}]};
-    });
+    }));
   }
 
   /** Add new turns to the end of a stored session; its id, date and metadata stay. `messages` are
@@ -640,46 +655,55 @@ export class Memory {
     for (const text of beginnings) {
       const id = `${project.id}.${await digest(scope, text)}`;
       if (!stored.has(id)) continue;
-      const document = await unless([400, 409], () => readDocument(project, stored.get(id)[0], request));
+      const document = await unless([400], () => settled(() => readDocument(project, stored.get(id)[0], request)));
       // A session edited with update() is no beginning of this conversation any more.
-      if (document && isSession(document) && (beginnings.includes(document.content) || document.content.startsWith(whole))
+      if (document && isSession(document) && (beginnings.includes(document.content) || continues(document.content, whole))
           && (!best || document.content.length > best.length)) best = {id, length: document.content.length};
     }
     if (!best) return undefined;
-    return this.#rewrite(project, best.id, stored.get(best.id), content => {
-      if (whole.startsWith(content)) return whole;
-      if (content.startsWith(whole)) return content;
-      throw new GraphicleError("The session was edited while it was extended; add it again");
-    }, metadata, until, request);
+    const change = content => {
+      if (beginnings.includes(content)) return whole;
+      if (continues(content, whole)) return content;
+      throw new Diverged();
+    };
+    try { return await this.#rewrite(project, best.id, stored.get(best.id), change, metadata, until, request); }
+    catch (error) {
+      if (error instanceof Diverged) return undefined;  // it took another course meanwhile: these turns are their own session
+      throw error;
+    }
   }
 
-  /** Store `change(text)` over every copy of a session, reading it again when another writer came
-   * between (`expected_sha256`; a service older than 0.1.29 ignores that field). */
+  /** Store `change(text)` over every copy of a session. */
   async #rewrite(project, id, copies, change, metadata, until, request) {
-    for (let attempt = 1; ; attempt++) {
-      try {
+    const [result, imported] = await settled(async () => {
+      const document = await readDocument(project, copies[0], request);
+      const content = change(document.content);
+      const record = {...document.metadata};
+      const merged = {...record.metadata, ...metadata};
+      if (Object.keys(merged).length) record.metadata = merged;
+      if (until) record.expiration_date = until;
+      const row = {id, memory: content, metadata: Object.keys(merged).length ? merged : null};
+      for (const key of [...SCOPES, "expiration_date"]) if (record[key]) row[key] = record[key];
+      if (content === document.content && jsonEqual(record, document.metadata ?? {})) return [{...row, event: "NONE"}];
+      return [{...row, event: "UPDATE"}, await importOne(project, splitSource(copies[0]).connector, {
+        id, title: document.title || "Conversation", content, metadata: record, expected_sha256: document.sha256,
+        ...(document.recorded_at ? {source_timestamp: document.recorded_at} : {})}, request)];
+    });
+    if (imported?.forgotten_skipped) return {results: [], forgotten_skipped: imported.forgotten_skipped};
+    if (imported) await this.#mirror(project, id, copies, request);
+    return {results: [result]};
+  }
+  /** Write a session's first copy over the others, where two connectors hold it. */
+  async #mirror(project, id, copies, request) {
+    for (const source of copies.slice(1)) {
+      await settled(async () => {
         const document = await readDocument(project, copies[0], request);
-        const content = change(document.content);
-        const record = {...document.metadata};
-        const merged = {...record.metadata, ...metadata};
-        if (Object.keys(merged).length) record.metadata = merged;
-        if (until) record.expiration_date = until;
-        const result = {id, memory: content, metadata: Object.keys(merged).length ? merged : null};
-        for (const key of [...SCOPES, "expiration_date"]) if (record[key]) result[key] = record[key];
-        if (content === document.content && jsonEqual(record, document.metadata ?? {})) return {results: [{...result, event: "NONE"}]};
-        const replacement = {id, title: document.title || "Conversation", content, metadata: record,
-          ...(document.recorded_at ? {source_timestamp: document.recorded_at} : {})};
-        const imported = await importOne(project, splitSource(copies[0]).connector,
-          {...replacement, expected_sha256: document.sha256}, request);
-        for (const source of copies.slice(1)) {
-          // A conflict here is not retried: the first copy already holds the new text.
-          await importOne(project, splitSource(source).connector, replacement, request).catch(error => { throw Object.assign(error, {settled: true}); });
-        }
-        if (imported.forgotten_skipped) return {results: [], forgotten_skipped: imported.forgotten_skipped};
-        return {results: [{...result, event: "UPDATE"}]};
-      } catch (error) {
-        if (!(error instanceof GraphicleError) || error.status !== 409 || error.settled || attempt === WRITE_ATTEMPTS) throw error;
-      }
+        const stored = await peek(project, source, request);
+        if (!stored) return;  // forgotten meanwhile
+        await importOne(project, splitSource(source).connector, {
+          id, title: document.title || "Conversation", content: document.content, metadata: document.metadata ?? {},
+          expected_sha256: stored.sha256, ...(document.recorded_at ? {source_timestamp: document.recorded_at} : {})}, request);
+      });
     }
   }
 
@@ -728,7 +752,7 @@ export class Memory {
       const span = JSON.stringify([id, excerpt.sha256, excerpt.byte_start, excerpt.byte_end]);
       if (seen.has(span)) continue;  // the same words from a second copy of the session
       seen.add(span);
-      const opening = excerpt.byte_start ? excerpt.source_context?.text : excerpt.text;
+      const opening = excerpt.byte_start === 0 ? excerpt.text : excerpt.source_context?.text;
       const record = {...source, sha256: excerpt.sha256, title: excerpt.title, recorded_at: excerpt.recorded_at};
       results.push(item(record, id, excerpt.text, opening, {
         score: null, rank: results.length + 1, source_id: excerpt.id, byte_start: excerpt.byte_start ?? null,
@@ -785,7 +809,7 @@ export class Memory {
       for (const source of await this.#sessions(project, request)) {
         const {id} = splitSource(source);
         if (seen.has(id)) continue;  // a second copy of the session
-        const document = await unless([400, 409], () => readDocument(project, source, request));  // removed or changed since
+        const document = await unless([400, 409], () => settled(() => readDocument(project, source, request)));  // removed since
         if (!document || !isSession(document)) continue;
         seen.add(id);
         if (!inScope(document.metadata, scope) || (where && !holds(where, document.metadata))) continue;
@@ -799,7 +823,7 @@ export class Memory {
   /** One stored session in full, or null if it does not exist (or was forgotten). */
   async get(id, request) {
     const found = await this.#locate(id, request);
-    const document = found && await unless([400], () => readDocument(found.project, found.source, request));
+    const document = found && await unless([400], () => settled(() => readDocument(found.project, found.source, request)));
     return document ? item(document, id, document.content, document.content, {score: null}) : null;
   }
 
@@ -815,31 +839,33 @@ export class Memory {
     if (given(text) && (typeof text !== "string" || !strip(text))) throw new TypeError("text must be a non-empty string");
     const extra = cleanMetadata(asked.metadata);
     const {project, copies} = await this.#copies(id, request);
-    const document = await readDocument(project, copies[0], request);
-    const record = {...document.metadata};
-    if (given(asked.metadata)) {
-      record.metadata = {...record.metadata, ...extra};
-      if (!Object.keys(record.metadata).length) delete record.metadata;
-    }
-    if (asked.expiration_date !== undefined) {
-      delete record.expiration_date;
-      if (until) record.expiration_date = until;
-    }
-    const replacement = {id, title: document.title || "Conversation", content: document.content, metadata: record};
-    let time = document.recorded_at;
-    if (given(text)) {
-      const [content, header] = replacementText(text, document);
-      replacement.content = wellFormed(content);
-      if (header && header !== dateLine(document.content)) {
-        replacement.title = titleOf(header);
-        time = sessionTime(header)[1] ?? (dateLine(text) ? undefined : time);
+    const imported = await settled(async () => {
+      const document = await readDocument(project, copies[0], request);
+      const record = {...document.metadata};
+      if (given(asked.metadata)) {
+        record.metadata = {...record.metadata, ...extra};
+        if (!Object.keys(record.metadata).length) delete record.metadata;
       }
-    }
-    if (time) replacement.source_timestamp = time;
-    for (const source of copies) {
-      const imported = await importOne(project, splitSource(source).connector, replacement, request);
-      if (imported.forgotten_skipped) throw new TypeError(`Memory with id ${id} was forgotten`);
-    }
+      if (asked.expiration_date !== undefined) {
+        delete record.expiration_date;
+        if (until) record.expiration_date = until;
+      }
+      const replacement = {id, title: document.title || "Conversation", content: document.content, metadata: record,
+        expected_sha256: document.sha256};
+      let time = document.recorded_at;
+      if (given(text)) {
+        const [content, header] = replacementText(text, document);
+        replacement.content = wellFormed(content);
+        if (header && header !== dateLine(document.content)) {
+          replacement.title = titleOf(header);
+          time = sessionTime(header)[1] ?? (dateLine(text) ? undefined : time);
+        }
+      }
+      if (time) replacement.source_timestamp = time;
+      return importOne(project, splitSource(copies[0]).connector, replacement, request);
+    });
+    if (imported.forgotten_skipped) throw new TypeError(`Memory with id ${id} was forgotten`);
+    await this.#mirror(project, id, copies, request);
     return {message: "Memory updated successfully!"};
   }
 
