@@ -6,6 +6,11 @@
 //! projects), from a thread with Rust's default stack, as the server's
 //! worker threads have. Each case runs in a child process
 //! (graphicle-graph/tests/support/deep_files.rs).
+
+// The library named first is linked last: with this one here the engine's
+// grammars are the ones that run, as in the program (crates/graphicle/src/lib.rs).
+extern crate graphicle_memory as _;
+
 use graphicle::build::{BuildOptions, Diagnostics, build_owned};
 use graphicle::extract::ExtractOptions;
 use graphicle::graph::Graph;

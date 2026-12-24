@@ -26,9 +26,15 @@ fn the_linked_scanners_read_long_words_and_deep_blocks() {
     }
     dm.push_str(&format!("{}y = \"z\"\n", " ".repeat(600)));
     python.push_str(&format!("{}y = \"z\"\n", " ".repeat(599)));
+    let kotlin = format!("val x = {}1{}\n", "\"${".repeat(780), "}\"".repeat(780));
     let folder = tempfile::tempdir().unwrap();
     let mut files = Vec::new();
-    for (name, text) in [("m.rb", &ruby), ("m.dm", &dm), ("m.py", &python)] {
+    for (name, text) in [
+        ("m.rb", &ruby),
+        ("m.dm", &dm),
+        ("m.py", &python),
+        ("m.kt", &kotlin),
+    ] {
         graphicle_memory::structure::analyze(name, text).unwrap();
         let path = folder.path().join(name);
         std::fs::write(&path, text).unwrap();
