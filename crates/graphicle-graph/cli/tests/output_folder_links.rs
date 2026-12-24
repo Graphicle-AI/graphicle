@@ -140,7 +140,9 @@ fn a_query_stamp_is_not_written_through_a_link() {
     symlink(project.elsewhere(), project.out().join("cache")).unwrap();
     let out = project.run(&["query", "alpha"], "");
     assert!(out.status.success(), "{}", text(&out));
-    project.assert_untouched();
+    let elsewhere = project.elsewhere();
+    assert!(!elsewhere.join("last_query_stamp").exists());
+    assert_eq!(read(&elsewhere.join("NOTES.md")), "mine");
 }
 
 #[test]
