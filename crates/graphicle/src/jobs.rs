@@ -1176,12 +1176,6 @@ fn expire_leases(db: &Connection, stamp: &str) -> Result<()> {
 pub fn check(args: &Value, config: &model::Config) -> Result<&'static str> {
     let kind = string(args, "kind", 30)?;
     crate::archived::check(crate::archived::Surface::Workflow, args)?;
-    // A sync queues these itself, with the labels of its commit.
-    if INTERNAL_KINDS.contains(&kind) {
-        return Err(Error::bad(format!(
-            "{kind} jobs are queued by a sync, never by a request"
-        )));
-    }
     if crate::ingestion::interactive(kind) {
         return Err(Error::bad(format!(
             "{kind} is an interactive operation; call it directly, it is never queued"
@@ -1505,6 +1499,24 @@ impl Store {
         args: &Value,
         config: &model::Config,
     ) -> Result<Value> {
+        // A sync queues these itself, with the labels of its commit.
+        let kind = string(args, "kind", 30)?;
+        if INTERNAL_KINDS.contains(&kind) {
+            return Err(Error::bad(format!(
+                "{kind} jobs are queued by a sync, never by a request"
+            )));
+        }
+        self.enqueue_any(workspace, token, args, config)
+    }
+    /// [`Self::enqueue`] for a job of any kind: a retry repeats the stored
+    /// payload of one that failed, whoever queued it.
+    fn enqueue_any(
+        &self,
+        workspace: &str,
+        token: &str,
+        args: &Value,
+        config: &model::Config,
+    ) -> Result<Value> {
         let config = crate::settings::configuration(self, workspace, config)?;
         // Automatic observation rounds are marked by the service, never a caller.
         if args.get("auto").is_some() {
@@ -1612,7 +1624,7 @@ impl Store {
             }
             Ok(payload)
         })?;
-        let mut result = self.enqueue(workspace, token, &retry, config)?;
+        let mut result = self.enqueue_any(workspace, token, &retry, config)?;
         result["retry_of"] = retry["retry_of"].clone();
         result["new_budget_authorized"] = json!(true);
         Ok(result)

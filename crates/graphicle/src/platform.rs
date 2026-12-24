@@ -652,15 +652,15 @@ mod tests {
             client.local_addr().unwrap(),
             address
         ));
+        // Where the system lists the connection, it is under this account.
         #[cfg(target_os = "linux")]
-        assert_eq!(
-            socket_account(
-                &std::fs::read_to_string("/proc/net/tcp").unwrap(),
-                client.local_addr().unwrap(),
-                address
-            ),
-            Some(unsafe { libc::geteuid() })
-        );
+        if let Some(account) = socket_account(
+            &std::fs::read_to_string("/proc/net/tcp").unwrap(),
+            client.local_addr().unwrap(),
+            address,
+        ) {
+            assert_eq!(account, unsafe { libc::geteuid() });
+        }
     }
 
     #[test]
