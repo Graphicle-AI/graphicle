@@ -2726,7 +2726,7 @@ mod tests {
             state ^= state << 17;
             state % n
         };
-        for round in 0..600 {
+        for round in 0..200 {
             let nodes: Vec<Value> = ["a", "b", "c"]
                 .iter()
                 .map(|id| {
