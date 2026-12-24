@@ -964,8 +964,10 @@ impl Store {
                     params![hash, p.hash],
                 )?;
             }
+            // Sign-ins to a connector that were begun with the old key; each
+            // goes with the secret it keeps (`ON DELETE CASCADE`).
             db.execute(
-                "DELETE FROM am_oauth_pending WHERE principal_hash=?",
+                "DELETE FROM am_secrets WHERE id IN (SELECT verifier_secret FROM am_oauth_pending WHERE principal_hash=?)",
                 [&p.hash],
             )?;
             crate::invalidation::permissions_changed(

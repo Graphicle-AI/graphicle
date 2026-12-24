@@ -345,6 +345,28 @@ fn a_renewed_owner_key_replaces_the_old_one() {
     f.store
         .graph_project(&f.workspace, &f.owner, &f.repository)
         .unwrap();
+    // A sign-in to a connector that waits for its answer, and what it keeps
+    // sealed until then.
+    let verifier = f
+        .store
+        .save_secret(&f.workspace, "oauth-verifier:state", "sealed")
+        .unwrap();
+    let hash = |key: &str| graphicle_memory::text::sha256(key.as_bytes());
+    f.store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO am_oauth_pending VALUES('state',?,?,'mail','http://127.0.0.1/',?,'9999',0)",
+            graphicle_runtime::params![f.workspace, hash(&f.owner), verifier],
+        )
+        .unwrap();
+    let sign_ins = || -> [i64; 2] {
+        ["am_oauth_pending", "am_secrets"].map(|table| {
+            let count = format!("SELECT count(*) FROM {table}");
+            let db = f.store.connect().unwrap();
+            db.query_row(&count, [], |row| row.get(0)).unwrap()
+        })
+    };
     // A member's session cannot do it, and a key that cannot be kept is not
     // made.
     let member = local::Session {
@@ -360,8 +382,10 @@ fn a_renewed_owner_key_replaces_the_old_one() {
         .unwrap_err();
     assert_eq!(failed.message, "no room");
     f.store.workspace(&f.workspace, &f.owner).unwrap();
+    assert_eq!(sign_ins(), [1, 1]);
 
     let renewed = local::renew_owner_key(&f.store, &old).unwrap();
+    assert_eq!(sign_ins(), [0, 0]);
     assert_eq!(renewed["cancelled_jobs"], 1, "{renewed}");
     assert_eq!(renewed["other_keys"][0]["label"], "Reader", "{renewed}");
     assert_eq!(renewed["other_keys"].as_array().unwrap().len(), 1);
@@ -379,7 +403,6 @@ fn a_renewed_owner_key_replaces_the_old_one() {
         f.store.workspace(&f.workspace, &reader).unwrap()["credential_role"],
         "reader"
     );
-    let hash = |key: &str| graphicle_memory::text::sha256(key.as_bytes());
     let jobs = |key: &str, state: &str| -> i64 {
         f.store
             .connect()

@@ -71,10 +71,13 @@ Homebrew formula say this when they install Graphicle.
   (a provider such as Anthropic or OpenAI, or Ollama) receives the text it
   works on: your question with the source excerpts found for it, the texts
   to embed, and, when a connector's `observe` policy is on, what that
-  connector reads. `graphicle review` sends the changes it reviews, `graphicle
-  fix` the files it works on, its edits and the output of your test command,
-  and `graphicle pixel` and `graphicle see` send screenshots. `graphicle setup` offers to set a model when it finds an
-  Anthropic or OpenAI API key or a local Ollama.
+  connector reads. `graphicle ask --pack` and `graphicle plan` send as much of
+  the project's source as their budget allows, and `graphicle wiki build` and
+  `graphicle wiki update` the source of each area they write about.
+  `graphicle review` sends the changes it reviews, `graphicle fix` the files it
+  works on, its edits and the output of your test command, and `graphicle
+  pixel` and `graphicle see` send screenshots. `graphicle setup` offers to set
+  a model when it finds an Anthropic or OpenAI API key or a local Ollama.
 - **A connector.** A connector you add (GitHub, Slack, Notion, Google Drive,
   Jira or Confluence) reads from that service with the credential you give
   it, and syncs again on the schedule you set. Signing in with OAuth
