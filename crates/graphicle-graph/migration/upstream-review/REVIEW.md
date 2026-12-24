@@ -193,7 +193,8 @@ except for the deliberate differences marked below.
 | references/ | `mkdtemp` (0700) staging and `os.replace`; a link at references/ is unlinked | the same |
 | SKILL.md.bak | `shutil.copy2`: copies the file a linked SKILL.md names, writes through a link at SKILL.md.bak | no copy when SKILL.md is a link; the copy is renamed over SKILL.md.bak (deliberate differences) |
 | settings `*.graphicle-bak` (Claude, Codex, Gemini, CodeBuddy hooks) | `shutil.copy2`: writes through a link at the backup | renamed over the backup's name (deliberate difference) |
-| settings.json, the CLAUDE.md, AGENTS.md, GEMINI.md, CODEBUDDY.md and copilot-instructions sections, rule, steering, command and plugin files, opencode.json | `write_text`: follows (documented for nix and home-manager, #3805) | follows, as upstream |
+| settings.json, the CLAUDE.md, AGENTS.md, GEMINI.md, CODEBUDDY.md and copilot-instructions sections, rule, steering, command and plugin files, opencode.json | `write_text`: follows (documented for nix and home-manager, #3805) | in the home folder: follows, as upstream; in a project: follows a link inside the project's repository, and an install refuses one that leads out of it, into `.git` or to another computer (deliberate difference); an uninstall leaves settings, rules and plugins behind such a link alone and takes its section out of an instruction file on this computer, as upstream |
+| the skill folder of a project install and uninstall (`.claude/skills/graphicle` and the folders above it) | follows: `references/` of the folder a link names is replaced and deleted | refused where a link leads out of the project or to a folder of another name (deliberate difference); a user-scope install follows |
 | graph.json from `update` and hook rebuilds | a temporary graph, then `os_replace` over graph.json: link replaced | replaced |
 | graph.json from extract, `cluster-only` and `label` | `write_json_atomic`: resolves and writes through (documented for shared output folders) | follows, as upstream |
 | GRAPH_REPORT.md, label and signature sidecars, manifest, analysis, html, tree, callflow, svg, canvas, cypher, wiki and Obsidian vault | `write_text_atomic`, `write_text`, `open('w')`, `savefig`: follow | follow, as upstream |
@@ -202,7 +203,7 @@ except for the deliberate differences marked below.
 | the rebuild's temporary graph | the fixed name `.graph.tmp.json`, written through a link, then moved over graph.json | a random name created exclusively in the output folder, renamed over graph.json, removed if the rebuild stops (deliberate difference) |
 | .graphicle_root, the html stale marker | `write_text`, `touch`: follow | follow, as upstream |
 | .rebuild.lock | `open('a+')`, then truncate and write the PID: follows | a link is removed and a regular file created; the open never follows a link (`O_NOFOLLOW`) (deliberate difference) |
-| git hooks | `write_text`: follows | follows, as upstream (hooks live in .git, which a clone does not carry) |
+| git hooks | `write_text`: follows | follows a link inside the repository; one that leads out of it is left alone and reported (deliberate difference) |
 | .gitattributes (hook install and uninstall) | `write_text`: appends through a link | a linked .gitattributes is neither read nor written, and reported as left alone; writes refuse a link (`O_NOFOLLOW`) (deliberate difference) |
 | .graphiclerc, .graphicleignore | never written | never written |
 
@@ -215,6 +216,7 @@ matches git, which does not read an in-tree .gitattributes that is a symbolic
 link (since 2.32); replacing the link would change a tracked file's type and
 drop what it named. Test: `compat_0_9_95_cli`
 `links_at_the_lock_the_graph_temp_and_gitattributes_are_not_followed`.
+Links in a project that lead out of it: tests `project_links` and `plugin_refresh`.
 
 Known differences:
 

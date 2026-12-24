@@ -160,6 +160,11 @@ the folder they start in. Agents with one settings file for your user account
 (Codex, Cursor, Claude Desktop, Muse Code and OpenCode) get one entry per
 project.
 
+Graphicle does not write through a link that leads out of the repository. When
+`.claude` or `.vscode` is one, setup leaves that client's file alone and says
+so; replace the link with a folder, then run `graphicle connect` again. A link
+to another folder of the same repository works.
+
 ## Claude Code
 
 | What | Where | Written by |
@@ -172,6 +177,10 @@ project.
 
 - Claude Code asks you to approve the servers in a project's `.mcp.json`
   the first time it starts there.
+- The entry runs `graphicle` from your `PATH`, so the file suits everyone on
+  the project. On Windows it names the program by its full path instead,
+  because Windows looks for a bare name in the project folder first; each
+  person there runs `graphicle connect claude-code` once.
 - `.claude/settings.local.json` holds your personal settings, and the hooks
   name the program on your machine. Keep this file out of version control.
 - If `graphicle graph install` (or `graphicle graph claude install`) also

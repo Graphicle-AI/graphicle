@@ -730,11 +730,18 @@ fn instructions_step(
     let agents = folder.join("AGENTS.md");
     let claude = folder.join("CLAUDE.md");
     let mut written = Vec::new();
+    // A repository can ship either file as a link: one that leads to another
+    // computer is not looked at.
+    let away = |path: &Path| graphicle::path_guard::link_points_remote(path);
+    let elsewhere = |path: &Path| {
+        json!({"file":path,"state":"skipped",
+            "reason":"a link that leads to another computer"})
+    };
     // With Claude Code alone, a file gets the section only where it has one
     // or where the switch replaces Graphify's.
     let skipped = |path: &Path| {
         only_claude_code
-            && !std::fs::read_to_string(path).is_ok_and(|text| {
+            && !agent_files::shipped_text(path).is_some_and(|text| {
                 let text = unix(&text).0;
                 agent_instructions::present(&text)
                     || (switch && agent_detect::graphify_section(&text).is_some())
@@ -744,7 +751,8 @@ fn instructions_step(
         json!({"file":path,"state":"skipped",
             "reason":"Claude Code is the only agent connected, and the graphicle server's instructions tell it when to use the tools"})
     };
-    let agents_skipped = skipped(&agents);
+    let agents_away = away(&agents);
+    let agents_skipped = agents_away || skipped(&agents);
     let agents_exists = std::fs::symlink_metadata(&agents).is_ok();
     let create = !agents_skipped
         && (agents_exists
@@ -755,7 +763,9 @@ fn instructions_step(
                     true,
                 )
                 .unwrap_or(false));
-    if agents_skipped {
+    if agents_away {
+        written.push(elsewhere(&agents));
+    } else if agents_skipped {
         written.push(alone(&agents));
     } else if create {
         written.push(write_instructions(
@@ -768,10 +778,13 @@ fn instructions_step(
         written.push(json!({"file":agents,"state":"skipped",
             "reason":"AGENTS.md does not exist; graphicle setup --yes creates it"}));
     }
-    if std::fs::symlink_metadata(&claude).is_ok() {
-        let same =
-            agents.canonical().ok().is_some() && agents.canonical().ok() == claude.canonical().ok();
-        let text = std::fs::read_to_string(&claude).unwrap_or_default();
+    if away(&claude) {
+        written.push(elsewhere(&claude));
+    } else if std::fs::symlink_metadata(&claude).is_ok() {
+        let same = !agents_away
+            && agents.canonical().is_ok()
+            && agents.canonical().ok() == claude.canonical().ok();
+        let text = agent_files::shipped_text(&claude).unwrap_or_default();
         let graphify_here = switch && agent_detect::graphify_section(&text).is_some();
         if same {
             written.push(
@@ -800,7 +813,7 @@ fn instructions_step(
 }
 
 /// The Graphicle section in `path` (a symlink is followed when it leads
-/// into the folder).
+/// into the folder, and not into its `.git`).
 fn write_instructions(
     data: &Path,
     (folder, project): (&Path, &str),
@@ -808,8 +821,13 @@ fn write_instructions(
     (switch, full): (bool, bool),
 ) -> Result<Value> {
     let target = if path.is_symlink() {
-        match path.canonical() {
-            Ok(target) if target.starts_with(folder) => target,
+        // Asked before the link is followed: it can lead to another computer.
+        let real = agent_files::led_out(folder, path)
+            .is_none()
+            .then(|| path.canonical().ok())
+            .flatten();
+        match real {
+            Some(target) if target.starts_with(folder) => target,
             _ => {
                 return Ok(json!({"file":path,"state":"skipped",
                     "reason":"a symlink to a file outside this folder"}));
@@ -1026,6 +1044,25 @@ pub(crate) fn shown(path: &Path, folder: Option<&Path>, env: &Environment) -> St
     path.display().to_string()
 }
 
+/// A name from a file that a repository ships, for a question or a line of
+/// the summary: a character that would end the line, act on the terminal or
+/// turn the direction of the text is shown as `\u{…}`.
+fn on_one_line(name: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+    };
+    name.chars()
+        .map(|c| {
+            if hidden(c) {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
 /// The question that offers the switch from Graphify: what it replaces
 /// (each section with its lines), what stays, and what setup cannot edit.
 fn graphify_question(
@@ -1041,13 +1078,12 @@ fn graphify_question(
     {
         replaced.push(format!(
             "the {} MCP entry in {}",
-            entry.name,
+            on_one_line(&entry.name),
             shown(&entry.file, Some(folder), env)
         ));
     }
     for section in &graphify.sections {
-        let lines = std::fs::read_to_string(section)
-            .ok()
+        let lines = agent_files::shipped_text(section)
             .and_then(|text| agent_detect::graphify_section(&setup_unix(&text)))
             .map(|(start, end)| format!(" (lines {}-{end})", start + 1))
             .unwrap_or_default();
@@ -1971,6 +2007,29 @@ mod tests {
             name: agent_detect::name(client),
             evidence: PathBuf::from("/x"),
         }
+    }
+
+    /// A name from a file that a repository ships cannot add a line to
+    /// setup's question or act on the terminal.
+    #[test]
+    fn setups_question_keeps_a_shipped_name_on_one_line() {
+        let graphify = agent_detect::Graphify {
+            entries: vec![agent_detect::GraphifyEntry {
+                client: "vscode",
+                file: PathBuf::from("/x/.vscode/mcp.json"),
+                name: "graphify-a\u{1b}[2J\nAll set.\u{202e}b".into(),
+                group: Some("servers".into()),
+                by_hand: None,
+            }],
+            ..Default::default()
+        };
+        let question = graphify_question(&graphify, Path::new("/x"), &Environment::default());
+        assert!(!question.contains(char::is_control), "{question:?}");
+        assert!(!question.contains('\u{202e}'), "{question:?}");
+        assert!(
+            question.contains("graphify-a\\u{1b}[2J\\u{a}All set."),
+            "{question}"
+        );
     }
 
     #[test]

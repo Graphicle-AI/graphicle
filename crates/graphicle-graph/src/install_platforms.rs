@@ -61,7 +61,61 @@ fn strip_engine_hooks(groups: &[Value]) -> Option<Vec<Value>> {
     }
     changed.then_some(kept)
 }
-fn hook_file(name: &str, o: &Options, path: &Path, remove: bool) -> Result<()> {
+/// Whether `path`, a file of the project folder `project`, may be read,
+/// written or removed ([`f::project_file`]). Where a link takes it out of
+/// the project's repository, an install is an error, and an uninstall leaves
+/// the file alone and says so in `messages` (a deliberate difference:
+/// upstream writes through every link).
+fn usable(project: &Path, path: &Path, remove: bool, messages: &mut Vec<String>) -> Result<bool> {
+    usable_within(f::Reach::Repository, project, path, remove, messages)
+}
+/// [`usable`] for an instruction file, of which only Graphicle's section is
+/// written or taken out: an uninstall follows a link to any folder of this
+/// computer, as upstream does (#3805).
+fn usable_text(
+    project: &Path,
+    path: &Path,
+    remove: bool,
+    messages: &mut Vec<String>,
+) -> Result<bool> {
+    let reach = if remove {
+        f::Reach::Computer
+    } else {
+        f::Reach::Repository
+    };
+    usable_within(reach, project, path, remove, messages)
+}
+fn usable_within(
+    reach: f::Reach,
+    project: &Path,
+    path: &Path,
+    remove: bool,
+    messages: &mut Vec<String>,
+) -> Result<bool> {
+    match f::project_file(project, path, reach) {
+        Ok(_) => Ok(true),
+        Err(reason) if remove => {
+            if !messages.contains(&reason) {
+                messages.push(reason);
+            }
+            Ok(false)
+        }
+        Err(reason) => Err(format!(
+            "{reason}; replace the link with a file or folder of the project and run this again"
+        )
+        .into()),
+    }
+}
+fn hook_file(
+    name: &str,
+    o: &Options,
+    path: &Path,
+    remove: bool,
+    messages: &mut Vec<String>,
+) -> Result<()> {
+    if !usable(&o.project_dir, path, remove, messages)? {
+        return Ok(());
+    }
     if remove && !path.exists() {
         return Ok(());
     }
@@ -133,17 +187,21 @@ fn hook_file(name: &str, o: &Options, path: &Path, remove: bool) -> Result<()> {
     f::write_settings(path, &cfg, true)?;
     Ok(())
 }
-pub fn hook(name: &str, o: &Options, remove: bool) -> Result<()> {
-    hook_file(name, o, &hook_path(name, o), remove)?;
+/// Write (or remove) the engine's hooks in the project's settings; returns
+/// the lines on files left alone.
+pub fn hook(name: &str, o: &Options, remove: bool) -> Result<Vec<String>> {
+    let mut messages = vec![];
+    hook_file(name, o, &hook_path(name, o), remove, &mut messages)?;
     if remove && ["claude", "windows"].contains(&name) {
         hook_file(
             name,
             o,
             &o.project_dir.join(".claude/settings.local.json"),
             true,
+            &mut messages,
         )?;
     }
-    Ok(())
+    Ok(messages)
 }
 /// Write (or remove) a plugin file. For OpenCode, `project` is the config
 /// dir ([`opencode_dir`], Graphify 0.9.96, #3398): the plugin is written
@@ -209,7 +267,16 @@ pub fn plugin(name: &str, project: &Path, remove: bool) -> Result<Vec<String>> {
     f::write_settings(&plain, &cfg, false)?;
     Ok(vec![])
 }
-fn md(path: &Path, block: &str, remove: bool) -> Result<()> {
+fn md(
+    project: &Path,
+    path: &Path,
+    block: &str,
+    remove: bool,
+    messages: &mut Vec<String>,
+) -> Result<()> {
+    if !usable_text(project, path, remove, messages)? {
+        return Ok(());
+    }
     if remove {
         f::strip_section(path, "## graphicle", "## ")?;
     } else {
@@ -217,7 +284,16 @@ fn md(path: &Path, block: &str, remove: bool) -> Result<()> {
     }
     Ok(())
 }
-fn standalone(path: &Path, text: &str, remove: bool) -> Result<()> {
+fn standalone(
+    project: &Path,
+    path: &Path,
+    text: &str,
+    remove: bool,
+    messages: &mut Vec<String>,
+) -> Result<()> {
+    if !usable(project, path, remove, messages)? {
+        return Ok(());
+    }
     if remove {
         f::remove(path)?;
     } else {
@@ -242,7 +318,7 @@ pub(crate) const CLAUDE_AGENTS_MD_FILES: [&str; 2] = ["AGENTS.md", ".claude/AGEN
 /// ancestor folder.
 pub fn claude_instructions_file(project_dir: &Path, o: &Options) -> std::path::PathBuf {
     for name in CLAUDE_MD_FILES {
-        if project_dir.join(name).is_file() {
+        if f::is_file(&project_dir.join(name)) {
             return project_dir.join(name);
         }
     }
@@ -257,12 +333,12 @@ pub fn claude_instructions_file(project_dir: &Path, o: &Options) -> std::path::P
     let blocked = resolved.ancestors().any(|dir| {
         CLAUDE_MD_BLOCKERS.iter().any(|name| {
             let b = dir.join(name);
-            b.is_file() && crate::fsutil::resolve_missing(&b).unwrap_or(b) != user_md
+            f::is_file(&b) && crate::fsutil::resolve_missing(&b).unwrap_or(b) != user_md
         })
     });
     if !blocked {
         for name in CLAUDE_AGENTS_MD_FILES {
-            if project_dir.join(name).is_file() {
+            if f::is_file(&project_dir.join(name)) {
                 return project_dir.join(name);
             }
         }
@@ -285,15 +361,16 @@ pub fn configure(name: &str, o: &Options, remove: bool) -> Result<Vec<String>> {
                     "CLAUDE.local.md",
                     ".claude/CLAUDE.local.md",
                 ] {
-                    md(&p.join(rel), "", true)?;
+                    md(p, &p.join(rel), "", true, &mut messages)?;
                 }
                 // An install writes AGENTS.md when Claude Code reads it, but
                 // Codex and other agents read the same section there: it is
                 // left in place (Graphify 0.9.112, 252fdd74).
                 for rel in CLAUDE_AGENTS_MD_FILES {
                     let path = p.join(rel);
-                    if fs::read(&path)
-                        .is_ok_and(|b| String::from_utf8_lossy(&b).contains("## graphicle"))
+                    if f::project_file(p, &path, f::Reach::Computer).is_ok()
+                        && fs::read(&path)
+                            .is_ok_and(|b| String::from_utf8_lossy(&b).contains("## graphicle"))
                     {
                         messages.push(format!(
                             "graphicle section in {} left in place: other agents read it too (`{} codex uninstall` removes it)",
@@ -312,62 +389,109 @@ pub fn configure(name: &str, o: &Options, remove: bool) -> Result<Vec<String>> {
                 } else {
                     "claude-md"
                 };
-                md(&target, &always_on(block)?, false)?;
+                md(p, &target, &always_on(block)?, false, &mut messages)?;
             }
-            hook(name, o, remove)?;
+            messages.extend(hook(name, o, remove)?);
         }
         "codebuddy" => {
-            md(&p.join("CODEBUDDY.md"), &always_on("claude-md")?, remove)?;
-            hook(name, o, remove)?;
+            md(
+                p,
+                &p.join("CODEBUDDY.md"),
+                &always_on("claude-md")?,
+                remove,
+                &mut messages,
+            )?;
+            messages.extend(hook(name, o, remove)?);
         }
         "gemini" => {
-            md(&p.join("GEMINI.md"), &always_on("gemini-md")?, remove)?;
-            hook(name, o, remove)?;
+            md(
+                p,
+                &p.join("GEMINI.md"),
+                &always_on("gemini-md")?,
+                remove,
+                &mut messages,
+            )?;
+            messages.extend(hook(name, o, remove)?);
         }
         "vscode" => {
             md(
+                p,
                 &p.join(".github/copilot-instructions.md"),
                 &always_on("vscode-instructions")?,
                 remove,
+                &mut messages,
             )?;
         }
         "cursor" => standalone(
+            p,
             &p.join(".cursor/rules/graphicle.mdc"),
             &constant("_CURSOR_RULE"),
             remove,
+            &mut messages,
         )?,
         "kiro" => standalone(
+            p,
             &p.join(".kiro/steering/graphicle.md"),
             &always_on("kiro-steering")?,
             remove,
+            &mut messages,
         )?,
         "devin" => standalone(
+            p,
             &p.join(".windsurf/rules/graphicle.md"),
             &constant("_DEVIN_RULES"),
             remove,
+            &mut messages,
         )?,
         "antigravity" | "antigravity-windows" => {
             standalone(
+                p,
                 &p.join(".agents/rules/graphicle.md"),
                 &always_on("antigravity-rules")?,
                 remove,
+                &mut messages,
             )?;
             standalone(
+                p,
                 &p.join(".agents/workflows/graphicle.md"),
                 &constant("_ANTIGRAVITY_WORKFLOW"),
                 remove,
+                &mut messages,
             )?;
         }
         "aider" | "amp" | "agents" | "codex" | "opencode" | "kilo" | "claw" | "droid" | "trae"
         | "trae-cn" | "hermes" => {
-            md(&p.join("AGENTS.md"), &always_on("agents-md")?, remove)?;
+            md(
+                p,
+                &p.join("AGENTS.md"),
+                &always_on("agents-md")?,
+                remove,
+                &mut messages,
+            )?;
             if name == "codex" {
-                hook(name, o, remove)?;
+                messages.extend(hook(name, o, remove)?);
             }
-            if name == "opencode" {
-                messages.extend(plugin(name, &opencode_dir(true, p, &o.home), remove)?);
-            } else if name == "kilo" {
-                messages.extend(plugin(name, p, remove)?);
+            // Every file the plugin's code reads or writes.
+            let files: &[&str] = match name {
+                "opencode" => &[OPENCODE_PLUGIN_PATH, OPENCODE_CONFIG_PATH],
+                "kilo" => &[
+                    ".kilo/plugins/graphicle.js",
+                    ".kilo/kilo.json",
+                    ".kilo/kilo.jsonc",
+                ],
+                _ => &[],
+            };
+            let mut all = !files.is_empty();
+            for file in files {
+                all &= usable(p, &p.join(file), remove, &mut messages)?;
+            }
+            if all {
+                let folder = if name == "opencode" {
+                    opencode_dir(true, p, &o.home)
+                } else {
+                    p.clone()
+                };
+                messages.extend(plugin(name, &folder, remove)?);
             }
         }
         "copilot" | "pi" | "kimi" | "minimax" => {}
@@ -471,7 +595,14 @@ pub fn install(name: &str, o: &Options) -> Result<Vec<String>> {
         } else {
             "~/.claude/skills/graphicle/SKILL.md".into()
         };
-        if let Err(e) = f::register_block(&target, &skill_registration(&reference)) {
+        let allowed = if o.project {
+            usable_text(&o.project_dir, &target, false, &mut messages).map(|_| ())
+        } else {
+            Ok(())
+        };
+        if let Err(e) =
+            allowed.and_then(|()| f::register_block(&target, &skill_registration(&reference)))
+        {
             messages.push(format!(
                 "Skill installed; registration in {} failed: {e}",
                 target.display()
@@ -546,25 +677,31 @@ pub fn uninstall(name: &str, o: &Options) -> Result<Vec<String>> {
         actual.project = true;
     }
     let mut messages = vec![];
-    if name != "cursor" && remove_skill(name, &actual)? {
+    if name != "cursor"
+        && let Some(reason) = skill_refused(name, &actual)?
+    {
+        messages.push(reason);
+    } else if name != "cursor" && remove_skill(name, &actual)? {
         messages.push(format!(
             "Skill removed: {}",
             destination(name, &actual)?.display()
         ));
     }
     if ["claude", "windows"].contains(&name) && o.project {
-        f::strip_section(
-            &o.project_dir.join(".claude/CLAUDE.md"),
-            "# graphicle",
-            "# ",
-        )?;
+        let registered = o.project_dir.join(".claude/CLAUDE.md");
+        if usable_text(&o.project_dir, &registered, true, &mut messages)? {
+            f::strip_section(&registered, "# graphicle", "# ")?;
+        }
         // `install --project` registers in AGENTS.md when Claude Code reads
         // that file; only the registration the engine wrote goes.
         for rel in CLAUDE_AGENTS_MD_FILES {
-            messages.extend(f::remove_global_registration(
-                &o.project_dir.join(rel),
-                "  AGENTS.md        ->  ",
-            ));
+            let registered = o.project_dir.join(rel);
+            if usable_text(&o.project_dir, &registered, true, &mut messages)? {
+                messages.extend(f::remove_global_registration(
+                    &registered,
+                    "  AGENTS.md        ->  ",
+                ));
+            }
         }
     }
     // A global install registers the skill in the user's CLAUDE.md
@@ -631,7 +768,12 @@ pub fn uninstall_all(o: &Options, purge: bool) -> Result<Vec<String>> {
     }
     let mut messages = vec![];
     for name in platforms() {
-        messages.extend(uninstall(&name, o)?);
+        for message in uninstall(&name, o)? {
+            // Several platforms share a folder: a link is named once.
+            if !(message.ends_with("it is left alone") && messages.contains(&message)) {
+                messages.push(message);
+            }
+        }
     }
     // A global `install --platform opencode` writes the plugin here (#3398).
     messages.extend(plugin(

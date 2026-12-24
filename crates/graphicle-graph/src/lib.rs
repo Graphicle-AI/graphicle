@@ -15,6 +15,7 @@ pub mod model;
 pub mod protocol;
 pub use error::{Error, ErrorKind};
 pub mod affected;
+mod agent_cli;
 pub mod analyze;
 mod analyze_data;
 pub mod api;
@@ -56,11 +57,13 @@ mod detect_ignore;
 /// The checks that keep a path a scanned repository names from reaching
 /// another machine (GHSA-g6c9-j4vm-mwq4), for the program as well.
 pub mod path_guard {
+    pub use crate::agent_cli::Place;
     pub use crate::detect_ignore::git_dir_is_local;
     pub use crate::fsutil::{
         GIT_SAFE_ARGS, chosen_folder_leads_away, forget_link_checks, is_unc_like, leaves_share,
         link_points_remote, may_follow, may_look_at, read_local, resolve_missing, share_home,
     };
+    pub use crate::install_fs::{Reach, project_file};
 }
 mod detect_manifest;
 mod detect_types;

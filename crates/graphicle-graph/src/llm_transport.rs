@@ -23,7 +23,7 @@ use crate::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     process::Command,
     sync::Mutex,
     time::{Duration, SystemTime},
@@ -286,8 +286,9 @@ pub fn plan(
             if let Some(system) = system {
                 let mut dirs = BTreeSet::new();
                 for r in images {
-                    let dir = r
-                        .path
+                    // Absolute: the program does not start in this folder.
+                    let path = std::path::absolute(&r.path).unwrap_or_else(|_| r.path.clone());
+                    let dir = path
                         .parent()
                         .unwrap_or(std::path::Path::new("."))
                         .to_string_lossy()
@@ -550,55 +551,30 @@ fn ollama_native_request(
 }
 #[derive(Default)]
 pub struct NativeTransport {
-    schema_support: Mutex<HashMap<std::path::PathBuf, bool>>,
+    claude: crate::agent_cli::Claude,
 }
 impl NativeTransport {
     fn cli(&self, r: &Request) -> Result<Value> {
         let executable=cfg::claude_command(&r.env).ok_or_else(||Error::runtime("Claude Code CLI not found on $PATH. Install from https://claude.ai/code and run `claude` once to authenticate."))?;
-        let mut args = r.cli_args.clone();
-        if r.cli_schema {
-            let cached = self
-                .schema_support
-                .lock()
-                .map_err(|_| Error::runtime("CLI capability cache lock poisoned"))?
-                .get(&executable)
-                .copied();
-            let supported = if let Some(v) = cached {
-                v
-            } else {
-                let mut command = Command::new(&executable);
-                command.arg("--help").envs(&r.env);
-                no_window(&mut command);
-                let found = crate::process::capture(&mut command, Duration::from_secs(30))
-                    .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--json-schema"));
-                self.schema_support
-                    .lock()
-                    .map_err(|_| Error::runtime("CLI capability cache lock poisoned"))?
-                    .insert(executable.clone(), found);
-                found
-            };
-            if supported {
-                args.extend([
-                    "--json-schema".into(),
-                    include_str!("assets/llm/extraction_schema.json").into(),
-                ])
-            }
-        }
-        let mut command = Command::new(&executable);
-        command.args(&args).envs(&r.env);
-        no_window(&mut command);
-        let output = crate::process::capture_with_input(
-            &mut command,
-            duration(r.timeout)?,
-            Some(r.cli_input.as_bytes().to_vec()),
-        )
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::TimedOut {
-                Error::timeout(format!("claude -p timed out after {} seconds", r.timeout))
-            } else {
-                Error::runtime(e.to_string())
-            }
-        })?;
+        // Never in the working folder: see `agent_cli`.
+        let output = self
+            .claude
+            .run(
+                &executable,
+                &r.env,
+                &r.cli_args,
+                r.cli_schema
+                    .then_some(include_str!("assets/llm/extraction_schema.json")),
+                duration(r.timeout)?,
+                Some(r.cli_input.as_bytes().to_vec()),
+            )
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    Error::timeout(format!("claude -p timed out after {} seconds", r.timeout))
+                } else {
+                    Error::runtime(e.to_string())
+                }
+            })?;
         let stdout = String::from_utf8_lossy(&output.stdout)
             .replace("\r\n", "\n")
             .replace('\r', "\n");

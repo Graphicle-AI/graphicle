@@ -1,9 +1,93 @@
 // Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/install.py
 //! Installer file operations preserve unrelated configuration and user text.
-use crate::{Result, paths};
+use crate::{Result, fsutil, paths};
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+/// How far a link in a project may lead for a file the installer reads,
+/// writes or removes there ([`project_file`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// The project folder.
+    Project,
+    /// The Git repository that holds the project folder: a package of a
+    /// monorepo may link its AGENTS.md to the top one.
+    Repository,
+    /// Any folder of this computer: an uninstall takes Graphicle's own
+    /// section out of the file a user's link names (#3805).
+    Computer,
+}
+/// Where `path`, a file or folder of the project folder `project`, really
+/// lies, or the reason the installer leaves it alone: a link on the way
+/// (a repository can commit one at any name, a folder's too) leads out of
+/// `reach`, into a `.git` folder, or to another computer. Such a link is
+/// refused before anything looks at what it names (GHSA-g6c9-j4vm-mwq4).
+/// The project folder itself is the user's choice, link or not. Nothing
+/// need exist at `path`.
+pub fn project_file(
+    project: &Path,
+    path: &Path,
+    reach: Reach,
+) -> std::result::Result<PathBuf, String> {
+    let root = fs::canonicalize(project)
+        .map(|root| fsutil::plain_root(&root))
+        .unwrap_or_else(|_| crate::detect_ignore::absolute_lexical(project));
+    let named = match path.strip_prefix(project) {
+        Ok(relative) => root.join(relative),
+        Err(_) => path.to_path_buf(),
+    };
+    let shown = printable(&path.to_string_lossy());
+    let real = fsutil::resolve_missing(&named).map_err(|error| {
+        if fsutil::is_refusal(&error) {
+            format!("{shown} leads to another computer through a link, so it is left alone")
+        } else {
+            format!("{shown} cannot be resolved ({error}), so it is left alone")
+        }
+    })?;
+    let within = |top: &Path| {
+        real.strip_prefix(top).is_ok_and(|rest| {
+            !rest
+                .components()
+                .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+        })
+    };
+    if reach == Reach::Computer
+        || within(&root)
+        || (reach == Reach::Repository && repository(&root).is_some_and(|top| within(&top)))
+    {
+        return Ok(real);
+    }
+    Err(format!(
+        "{shown} leads out of the project through a link (to {}), so it is left alone",
+        printable(&real.to_string_lossy())
+    ))
+}
+/// The nearest folder from `root` up with a `.git`, unless it holds the
+/// user's home folder: with a home kept in Git, every folder below it
+/// would otherwise be one project.
+fn repository(root: &Path) -> Option<PathBuf> {
+    let top = root
+        .ancestors()
+        .find(|folder| fs::symlink_metadata(folder.join(".git")).is_ok())?;
+    let home = std::env::home_dir().and_then(|home| fs::canonicalize(home).ok());
+    let holds_home = home.is_some_and(|home| fsutil::plain_root(&home).starts_with(top));
+    (!holds_home).then(|| top.to_path_buf())
+}
+/// `text` for a terminal: a control character (a link's target can hold
+/// one) as `?`.
+pub(crate) fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+/// Whether `path` is a file, asked without following a link to another
+/// computer.
+pub fn is_file(path: &Path) -> bool {
+    !fsutil::link_points_remote(path) && path.is_file()
+}
 pub fn read(path: &Path) -> Result<String> {
     fs::read_to_string(path)
         .map(|s| s.replace("\r\n", "\n").replace('\r', "\n"))
@@ -37,6 +121,13 @@ pub fn write_keep_newline(path: &Path, text: &str, newline: &str) -> Result<()> 
     }
 }
 pub fn remove(path: &Path) -> Result<bool> {
+    // A link to another computer goes without a look at what it names.
+    if fsutil::is_link(path) && fsutil::link_points_remote(path) {
+        fs::remove_file(path)
+            .or_else(|_| fs::remove_dir(path))
+            .map_err(crate::Error::from)?;
+        return Ok(true);
+    }
     if !path.exists() {
         return Ok(false);
     }

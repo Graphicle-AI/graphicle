@@ -226,12 +226,17 @@ pub fn program() -> Option<PathBuf> {
 /// Run `muse plugins <args> --json`; the reply is its exit status, and its
 /// JSON (or its text) from standard output and error.
 fn plugins(muse: &Path, args: &[&str]) -> Result<(bool, Value)> {
-    let output = crate::platform::program(muse)
-        .arg("plugins")
-        .args(args)
-        .arg("--json")
-        .stdin(std::process::Stdio::null())
-        .output()
+    // Not in this folder, whose files could configure Muse Code or stand in
+    // for a program it starts; the plugin is the user's, for every project.
+    let output = crate::platform::agent_program(muse)
+        .and_then(|mut command| {
+            command
+                .arg("plugins")
+                .args(args)
+                .arg("--json")
+                .stdin(std::process::Stdio::null())
+                .output()
+        })
         .map_err(|error| Error::bad(format!("Cannot run {}: {error}", muse.display())))?;
     let text = String::from_utf8_lossy(&output.stdout);
     let reply = serde_json::from_str::<Value>(text.trim()).unwrap_or_else(|_| {

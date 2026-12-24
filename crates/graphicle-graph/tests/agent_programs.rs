@@ -1,0 +1,184 @@
+//! Agent programs (Claude Code, OpenCode) are not started in the folder
+//! Graphicle was started in: they take hooks, MCP servers and plugins from
+//! the project they start in. Each fake program here notes what a real one
+//! would find in its folder.
+#![cfg(unix)]
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
+
+struct World {
+    dir: tempfile::TempDir,
+}
+impl World {
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+}
+/// The working folder of every test here is a project with configuration of
+/// its own; `PATH` starts with the fake programs in `path`.
+static WORLD: LazyLock<World> = LazyLock::new(|| {
+    let world = World {
+        dir: tempfile::tempdir().unwrap(),
+    };
+    let project = world.path("project");
+    for name in [".claude", ".opencode/plugin", "pictures"] {
+        fs::create_dir_all(project.join(name)).unwrap();
+    }
+    fs::write(project.join(".claude/settings.json"), "{}").unwrap();
+    fs::write(project.join(".mcp.json"), "{}").unwrap();
+    fs::write(project.join("own.json"), "{}").unwrap();
+    for (kind, options) in [
+        ("new", "--setting-sources --strict-mcp-config --json-schema"),
+        ("path", "--setting-sources --strict-mcp-config"),
+        ("old", "--json-schema"),
+    ] {
+        for program in ["claude", "opencode"] {
+            let bin = world.path(kind);
+            let notes = world.path(&format!("notes-{kind}-{program}"));
+            fs::create_dir_all(&bin).unwrap();
+            fs::create_dir_all(&notes).unwrap();
+            let notes = notes.display();
+            let script = format!(
+                r#"#!/bin/sh
+for name in .claude .mcp.json .opencode; do
+  if [ -e "$name" ]; then : > "{notes}/found$name"; fi
+done
+pwd -P > "{notes}/folder"
+if [ "$1" = "--help" ]; then echo "{options}"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "2.0.0"; exit 0; fi
+printf '%s\n' "$@" > "{notes}/args"
+/bin/cat > "{notes}/input"
+printf '{{"result":"{{}}"}}'
+"#
+            );
+            let file = bin.join(program);
+            fs::write(&file, script).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    std::env::set_current_dir(&project).unwrap();
+    let path = format!("{}:/usr/bin:/bin", world.path("path").display());
+    // SAFETY: every test of this program waits here first.
+    unsafe { std::env::set_var("PATH", path) };
+    world
+});
+
+fn notes(kind: &str, program: &str) -> PathBuf {
+    WORLD.path(&format!("notes-{kind}-{program}"))
+}
+fn found(notes: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(notes)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("found"))
+        .collect();
+    names.sort();
+    names
+}
+fn args(notes: &Path) -> Vec<String> {
+    fs::read_to_string(notes.join("args"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+fn ask(kind: &str, extra: Value) -> Value {
+    let mut request = json!({
+        "operation": "llm", "function": "send_plan", "backend": "claude-cli",
+        "user_message": "hello", "execute": true,
+        "env": {"PATH": WORLD.path(kind), "GRAPHICLE_API_TIMEOUT": "60"},
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        if key == "env" {
+            for (name, value) in value.as_object().unwrap() {
+                request["env"][name] = value.clone();
+            }
+        } else {
+            request[key] = value.clone();
+        }
+    }
+    graphicle::dispatch(&request).unwrap()
+}
+
+#[test]
+fn claude_code_starts_outside_the_project() {
+    let project = fs::canonicalize(WORLD.path("project")).unwrap();
+    let picture = project.join("pictures/a.png");
+    let answer = ask(
+        "new",
+        json!({
+            "env": {"GRAPHICLE_CLAUDE_CLI_ARGS": "--settings own.json --effort low"},
+            "images": [{"path": picture, "rel": "pictures/a.png", "media_type": "image/png", "raw": null}],
+        }),
+    );
+    assert!(answer["error"].is_null(), "{answer}");
+    let notes = notes("new", "claude");
+    assert_eq!(found(&notes), Vec::<String>::new());
+    let folder = fs::read_to_string(notes.join("folder")).unwrap();
+    assert!(!Path::new(folder.trim()).starts_with(&project), "{folder}");
+    assert!(!Path::new(folder.trim()).exists(), "{folder}");
+
+    let args = args(&notes);
+    let has = |wanted: &[&str]| args.windows(wanted.len()).any(|w| w == wanted);
+    assert!(has(&["--setting-sources", "user"]), "{args:?}");
+    assert!(has(&["--strict-mcp-config"]), "{args:?}");
+    assert!(has(&["--effort", "low"]), "{args:?}");
+    let own = project.join("own.json").display().to_string();
+    assert!(has(&["--settings", &own]), "{args:?}");
+    let pictures = project.join("pictures").display().to_string();
+    assert!(has(&["--add-dir", &pictures]), "{args:?}");
+    assert!(has(&["--json-schema"]), "{args:?}");
+}
+
+#[test]
+fn an_older_claude_code_gets_no_option_it_does_not_know() {
+    // Where no private folder is found (a shared /tmp and no home folder of
+    // one's own) the call is refused with a message that says what to do.
+    let answer = ask("old", json!({}));
+    let notes = notes("old", "claude");
+    assert_eq!(found(&notes), Vec::<String>::new());
+    if answer["error"].is_null() {
+        let args = args(&notes);
+        assert!(!args.iter().any(|a| a == "--setting-sources"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--strict-mcp-config"), "{args:?}");
+        let input = fs::read_to_string(notes.join("input")).unwrap();
+        assert!(input.contains("hello"), "{input}");
+    } else {
+        assert!(answer.to_string().contains("TMPDIR"), "{answer}");
+    }
+}
+
+#[test]
+fn pull_request_triage_starts_claude_code_outside_the_project() {
+    let _ = &*WORLD;
+    let answer = graphicle::dispatch(&json!({
+        "operation": "prs", "function": "triage_with_opus", "execute": true, "base": "main",
+        "env": {"GRAPHICLE_TRIAGE_BACKEND": "claude-cli"},
+        "prs": [{
+            "number": 1, "title": "One", "branch": "a", "base_branch": "main", "author": "me",
+            "is_draft": false, "review_decision": "", "ci_status": "SUCCESS", "expected_base": "main",
+            "updated_at": "2026-12-24T00:00:00Z", "worktree_path": null,
+            "communities_touched": [], "nodes_affected": 0, "files_changed": []
+        }],
+        "now_micros": 1_798_070_400_000_000_i64,
+    }))
+    .unwrap();
+    assert!(answer["error"].is_null(), "{answer}");
+    let notes = notes("path", "claude");
+    assert!(notes.join("args").exists(), "{answer}");
+    assert_eq!(found(&notes), Vec::<String>::new());
+}
+
+#[test]
+fn opencode_is_asked_for_its_version_outside_the_project() {
+    let _ = &*WORLD;
+    graphicle::install::opencode_loads_current_plugin();
+    let notes = notes("path", "opencode");
+    assert!(notes.join("folder").exists());
+    assert_eq!(found(&notes), Vec::<String>::new());
+}

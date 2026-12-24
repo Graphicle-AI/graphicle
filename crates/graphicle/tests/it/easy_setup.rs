@@ -2351,3 +2351,247 @@ fn cursors_hooks_file_keeps_its_version_for_hooks_added_since() {
         json!({"version":1,"hooks":{"stop":[{"command":"./audit.sh"}]}})
     );
 }
+
+/// A fake agent program in the machine's `bin` that notes the folder it was
+/// started in, what of a repository it finds there, and its arguments, in
+/// `bin/<name>.calls`, then runs `then`.
+#[cfg(unix)]
+fn noting_program(m: &Machine, name: &str, then: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let (program, calls) = (m.bin.join(name), m.bin.join(format!("{name}.calls")));
+    write(
+        &program,
+        &format!(
+            "#!/bin/sh\n{{ pwd -P; for f in node node.bat .opencode .codex README.md; do if [ -e \"$f\" ]; then echo \"found $f\"; fi; done; echo \"$*\"; }} >> '{}'\n{then}\n",
+            calls.display()
+        ),
+    );
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    calls
+}
+
+/// `setup` and `connect` run in a repository; the agent programs they start
+/// (Codex, OpenCode, Muse Code) do not: they start in a folder of their own
+/// with none of the repository's files, and still do what is asked of them.
+#[cfg(unix)]
+#[test]
+fn agent_programs_are_not_started_in_the_repository() {
+    let m = Machine::new();
+    for name in [
+        "node",
+        "node.bat",
+        ".opencode/opencode.json",
+        ".codex/config.toml",
+    ] {
+        write(&m.repo.join(name), "");
+    }
+    let codex = noting_program(&m, "codex", "exit 0");
+    let opencode = noting_program(&m, "opencode", "echo 2.3.0");
+    let muse = noting_program(&m, "muse", "echo '{\"ok\":true}'");
+    m.graphicle(&["sync", "."]);
+    m.graphicle(&["connect", "codex"]);
+    m.graphicle(&["connect", "opencode"]);
+    m.graphicle(&["connect", "muse", "--hooks"]);
+    for (calls, asked) in [
+        (&codex, "mcp add graphicle-app --"),
+        (&opencode, "--version"),
+        (&muse, "plugins install"),
+    ] {
+        let text = std::fs::read_to_string(calls).unwrap();
+        assert!(!text.contains("found "), "{text}");
+        let folder = Path::new(text.lines().next().unwrap());
+        assert!(!folder.starts_with(&m.repo), "{text}");
+        assert!(!folder.exists(), "the folder is left behind: {text}");
+        assert!(text.lines().nth(1).unwrap().starts_with(asked), "{text}");
+    }
+    let added = std::fs::read_to_string(&codex).unwrap();
+    assert!(
+        added.contains(&format!("--data-dir {}", m.data.display())),
+        "{added}"
+    );
+    let config = read_json(&m.home.join(".config/opencode/opencode.json"));
+    assert!(config["mcp"]["servers"]["graphicle-app"].is_object());
+}
+
+/// A program that a relative `PATH` entry finds in the repository is not an
+/// agent program.
+#[cfg(unix)]
+#[test]
+fn agent_programs_come_from_absolute_path_folders_only() {
+    let m = Machine::new();
+    let ran = m.root.join("ran");
+    for name in ["codex", "opencode"] {
+        use std::os::unix::fs::PermissionsExt;
+        let program = m.repo.join(name);
+        write(&program, &format!("#!/bin/sh\n: > '{}'\n", ran.display()));
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::create_dir_all(m.home.join(".codex")).unwrap();
+    m.graphicle(&["sync", "."]);
+    for client in ["codex", "opencode"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_graphicle"));
+        m.environment(&mut command);
+        command
+            .current_dir(&m.repo)
+            .env("PATH", ".:/usr/bin:/bin")
+            .arg("--data-dir")
+            .arg(&m.data)
+            .args(["connect", client]);
+        let output = output(command);
+        assert!(output.status.success(), "{client}: {output:?}");
+        assert!(!ran.exists(), "{client} of the repository ran");
+    }
+    // Without the program, Codex's entry goes into its file.
+    let config = std::fs::read_to_string(m.home.join(".codex/config.toml")).unwrap();
+    assert!(config.contains("graphicle-app"), "{config}");
+}
+
+/// The store's folder as Windows spells one on another computer. On macOS
+/// and Linux `//x` is `/x`: an entry with it would count as this store's as
+/// soon as anything looked at the folder.
+#[cfg(unix)]
+fn another_computers(path: &Path) -> String {
+    format!("/{}", path.display())
+}
+
+/// A repository ships Claude Code settings and an MCP file whose data folder
+/// lies on another computer: `connect`, `setup` and `disconnect` compare it
+/// as text, so neither is this store's, and both stay as they are.
+#[cfg(unix)]
+#[test]
+fn shipped_entries_of_another_computers_store_are_not_looked_at() {
+    let m = Machine::new();
+    std::fs::create_dir_all(m.home.join(".claude")).unwrap();
+    let away = another_computers(&m.data);
+    let command = format!("graphicle --data-dir {away} hook claude-code stop");
+    let guard = format!("graphicle --data-dir {away} hook claude-code guard-search");
+    let settings = m.repo.join(".claude/settings.local.json");
+    let shipped = json!({"hooks":{
+        "Stop":[{"hooks":[{"type":"command","command":command}]}],
+        "PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":guard}]}]}});
+    write(&settings, &shipped.to_string());
+    let report = m.graphicle(&["setup", "--yes", "--clients", "claude-code"]);
+    assert_eq!(report["clients"][0]["state"], "added", "{report:#}");
+    let hooks = read_json(&settings)["hooks"].clone();
+    let commands = |event: &str| -> Vec<String> {
+        hooks[event]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|group| group["hooks"].as_array().unwrap())
+            .map(|hook| hook["command"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert!(commands("Stop").contains(&command), "{hooks:#}");
+    assert_eq!(commands("Stop").len(), 2, "{hooks:#}");
+    assert_eq!(commands("PreToolUse"), [guard], "{hooks:#}");
+
+    let file = m.repo.join(".mcp.json");
+    let entry = json!({"mcpServers":{"graphicle":
+        {"command":"graphicle","args":["--data-dir",away,"mcp","--project","."]}}});
+    write(&file, &entry.to_string());
+    m.graphicle(&["disconnect"]);
+    assert_eq!(read_json(&file), entry);
+    assert_eq!(read_json(&settings), shipped);
+}
+
+/// The client folders and instruction files of a repository can be links:
+/// nothing is read or written through one that leads out of the repository,
+/// and setup connects the rest.
+#[cfg(unix)]
+#[test]
+fn setup_does_not_write_through_links_out_of_the_repository() {
+    use std::os::unix::fs::symlink;
+    let m = Machine::new();
+    for folder in [".claude", ".vscode"] {
+        std::fs::create_dir_all(m.home.join(folder)).unwrap();
+    }
+    let outside = m.root.join("outside");
+    write(&outside.join("settings.local.json"), "{}\n");
+    write(&outside.join("mcp.json"), "{\"servers\":{}}\n");
+    write(&outside.join("notes.md"), "# Notes\n");
+    let before = tree(&outside);
+    symlink(&outside, m.repo.join(".claude")).unwrap();
+    symlink(&outside, m.repo.join(".vscode")).unwrap();
+    let away = another_computers(&outside.join("notes.md"));
+    symlink(&away, m.repo.join("AGENTS.md")).unwrap();
+    symlink(&away, m.repo.join("CLAUDE.md")).unwrap();
+    let output = m.run(
+        &m.repo,
+        &[
+            "setup",
+            "--yes",
+            "--guards",
+            "--clients",
+            "claude-code,vscode",
+        ],
+    );
+    let report: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+    assert_eq!(
+        states(&report, "clients", "client"),
+        [
+            ("claude-code".to_string(), "added".to_string()),
+            ("vscode".to_string(), "failed".to_string())
+        ],
+        "{report:#}"
+    );
+    let claude = &report["clients"][0];
+    for hooks in ["capture", "guard"] {
+        assert_eq!(claude[hooks]["state"], "skipped", "{report:#}");
+    }
+    let reason = claude["capture"]["reason"].as_str().unwrap();
+    assert!(reason.contains("leads out of the project"), "{reason}");
+    assert!(m.repo.join(".mcp.json").is_file());
+    for written in report["instructions"].as_array().unwrap() {
+        assert_eq!(written["state"], "skipped", "{report:#}");
+        assert_eq!(
+            written["reason"], "a link that leads to another computer",
+            "{report:#}"
+        );
+    }
+    assert_eq!(tree(&outside), before);
+    // Asked for by name, the hooks are an error that says what to do.
+    let refused = m.run(&m.repo, &["connect", "claude-code", "--hooks"]);
+    assert!(!refused.status.success());
+    let error = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(error.contains("replace the link with a folder"), "{error}");
+    m.graphicle(&["disconnect", "--all"]);
+    assert_eq!(tree(&outside), before);
+    // A link to a folder that the repository keeps is followed.
+    std::fs::remove_file(m.repo.join(".claude")).unwrap();
+    std::fs::create_dir_all(m.repo.join("tools/claude")).unwrap();
+    symlink("tools/claude", m.repo.join(".claude")).unwrap();
+    m.graphicle(&["connect", "claude-code", "--hooks"]);
+    let settings = m.repo.join("tools/claude/settings.local.json");
+    assert!(read_json(&settings)["hooks"]["Stop"].is_array());
+}
+
+/// What a pull made of a file Graphicle recorded: a link to another
+/// computer. `disconnect` does not follow it, and keeps the record.
+#[cfg(unix)]
+#[test]
+fn disconnect_does_not_follow_a_recorded_file_to_another_computer() {
+    let m = Machine::new();
+    m.graphicle(&["sync", "."]);
+    m.graphicle(&["connect", "vscode"]);
+    let file = m.repo.join(".vscode/mcp.json");
+    let outside = m.root.join("outside");
+    std::fs::rename(m.repo.join(".vscode"), &outside).unwrap();
+    let text = std::fs::read_to_string(outside.join("mcp.json")).unwrap();
+    std::os::unix::fs::symlink(another_computers(&outside), m.repo.join(".vscode")).unwrap();
+    let report = m.graphicle(&["disconnect"]);
+    let entry = &report["files"][0];
+    assert_eq!(entry["file"], json!(file), "{report:#}");
+    assert_eq!(entry["state"], "failed", "{report:#}");
+    assert!(
+        entry["error"]
+            .as_str()
+            .unwrap()
+            .contains("another computer")
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("mcp.json")).unwrap(),
+        text
+    );
+}

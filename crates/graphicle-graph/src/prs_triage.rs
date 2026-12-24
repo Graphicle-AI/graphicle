@@ -172,19 +172,10 @@ impl Triage for NativeTriage {
         on_text: &mut dyn FnMut(&str),
     ) -> Result<()> {
         if backend == "claude-cli" {
-            #[cfg(not(windows))]
-            let executable = "claude";
-            #[cfg(windows)]
-            let executable = if available("claude.cmd") {
-                "claude.cmd"
-            } else {
-                "claude"
-            };
-            let output = self.commands.run(
-                executable,
+            let output = self.commands.run_claude(
                 &["-p".into(), "--no-session-persistence".into()],
                 Duration::from_secs(120),
-                Some(prompt),
+                prompt,
             )?;
             if output.code != Some(0) {
                 return Err(format!(

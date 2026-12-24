@@ -13,7 +13,14 @@
 //!    with escaped quotes inside). The key stays and the value is masked;
 //!    unlike that rule, a bare value ends at `&` or an escaped line break,
 //!    keeps a `Bearer`/`Basic` scheme with its token, and never starts with
-//!    what begins code (`$VAR`, `::`, `==`, `=>`, `&`, brackets);
+//!    what begins code (`$VAR`, `::`, `==`, `=>`, `&`, brackets). In code the
+//!    quoted value also follows `:=`, `=>` or a type (`key: string = "…"`),
+//!    and a bare value that is a type or a call (`password: string`,
+//!    `token = next_token()`) stays ([`code_value`]);
+//!    before them the forms without a `name = value` ([`forms`]): options of
+//!    a command line (`curl -u user:…`, `--password …`, `mysql -p…`), names
+//!    in `_PASS` and `_PWD`, a connection string's `Pwd`, `.netrc` lines, XML
+//!    elements and YAML blocks;
 //! 3. `Bearer` tokens and `Basic` credentials;
 //! 4. presigned-URL parameters (`AWSAccessKeyId`, `Signature`,
 //!    `X-Amz-Credential`, `X-Amz-Signature`, `X-Amz-Security-Token`, their
@@ -50,6 +57,8 @@ use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
 
+mod forms;
+
 /// What a masked credential becomes.
 pub(crate) const MARKER: &str = "[credential redacted]";
 /// What the code graph's rule leaves.
@@ -58,7 +67,7 @@ const NET_MARKER: &str = graphicle::security::REDACTED_MARKER;
 /// (`capture_policy.redaction_rules`). Stored turns without it are cleaned
 /// again when the store is opened ([`redact_stored`]); a change to the rules
 /// that should reach stored turns changes it.
-pub const REDACTION_RULES: &str = "2026-12-23";
+pub const REDACTION_RULES: &str = "2026-12-24";
 /// How the policy describes what it does with credentials.
 pub const CREDENTIALS_POLICY: &str =
     "masked where they match known credential shapes (best effort, not a guarantee)";
@@ -79,9 +88,15 @@ static KEYED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(?:^|[^A-Za-z0-9_])[A-Za-z0-9_.-]*?",
         r"(?:secret[_-]?access[_-]?key|access[_-]?key|secret[_-]?key|service[_-]?key",
-        r"|anon[_-]?key|private[_-]?key|api[_-]?key",
-        r"|passwd|password|credentials?|dsn|secret|token)",
-        r#"(?:\\*["'])?[ \t]*[:=][ \t]*"#,
+        r"|anon[_-]?key|private[_-]?key|api[_-]?key|secret[_-]?key[_-]?base",
+        r"|(?:encryption|signing|master|account|jwt|hmac)[_-]?key",
+        r"|passwd|password|passphrase|credentials?|dsn|secret|token)",
+        // The operator: a type and `=`, Go's `:=`, `=>`, else `:` or `=`.
+        r#"(?:(?P<typed>\??[ \t]*:[ \t]*(?:&[ \t]*(?:'[a-z_]+[ \t]+)?)?(?:"#,
+        r#"(?:Option|Optional|Final|ClassVar|Readonly)[<\[]&?(?:'[a-z_]+[ \t]+)?(?:str|string|bytes)[>\]]"#,
+        r#"|Final|str|string|bytes|text|any|unknown|SecretStr|CharSequence)"#,
+        r#"(?:[ \t]*\|[ \t]*(?:string|null|undefined|None))*[ \t]*=[ \t]*)"#,
+        r#"|(?:\\*["'])?[ \t]*(?P<code>:=|=>)[ \t]*|(?:\\*["'])?[ \t]*[:=][ \t]*)"#,
         // Escaped twice or more (`\\\"…\\\"`, JSON inside a JSON string);
         // where a quoted value ends is decided by [`quoted_end`].
         r#"(?:\\{2,}"(?P<d>(?:[^"\\\r\n]|\\+[^"\\\r\n]|\\+")+?)\\+""#,
@@ -486,7 +501,7 @@ fn mask_keyed(text: &str, reader: Reader, masked: &mut Vec<String>) -> String {
 
 /// What every key name of [`KEYED`] holds.
 static KEY_NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)key|passw|credential|dsn|secret|token").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)key|passw|passphrase|credential|dsn|secret|token").unwrap());
 
 /// [`mask_keyed`] of one line, with its line break.
 fn mask_keyed_line(text: &str, reader: Reader, masked: &mut Vec<String>) -> String {
@@ -511,6 +526,16 @@ fn mask_keyed_line(text: &str, reader: Reader, masked: &mut Vec<String>) -> Stri
             continue;
         }
         let end = if found.name("v").is_some() {
+            // After a type, `=>` or Go's `:=` a bare word is code; a
+            // Makefile's `NAME := value` is not.
+            if found.name("typed").is_some()
+                || found.name("code").is_some_and(|code| {
+                    let name = &text[whole.start()..code.start()];
+                    code.as_str() == "=>" || has_lower(name) || !has_upper(name)
+                })
+            {
+                continue;
+            }
             if ["bearer", "basic"]
                 .iter()
                 .any(|scheme| value.as_str().eq_ignore_ascii_case(scheme))
@@ -538,9 +563,24 @@ fn mask_keyed_line(text: &str, reader: Reader, masked: &mut Vec<String>) -> Stri
             }
             closing.max(value.end())
         };
-        if reader == Reader::Model
-            && !credential_value(
+        if reader == Reader::Store
+            && found.name("v").is_some()
+            && code_value(
                 &text[whole.start()..value.start()],
+                &text[value.start()..end],
+            )
+        {
+            continue;
+        }
+        // A value after a type, `:=` or `=>` is a string of code: often a name
+        // or a word (`Kind::Secret => "secret"`).
+        let in_code = found.name("typed").is_some() || found.name("code").is_some();
+        let before = &text[whole.start()..value.start()];
+        // A Makefile's `NAME := value` is read as `NAME=value`.
+        let before = if in_code { before.trim_end() } else { before };
+        if (reader == Reader::Model || in_code)
+            && !credential_value(
+                before,
                 &text[value.start()..end],
                 found.name("v").is_none(),
                 &text[end..],
@@ -838,11 +878,58 @@ fn net(text: &str) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reader {
     /// The store: a captured turn, where a value after a credential's name is
-    /// masked whatever it is.
+    /// masked unless it is plainly a type or a call ([`code_value`]).
     Store,
     /// A model that is asked about code: `let token = next(input);` must stay
     /// code ([`credential_value`]).
     Model,
+}
+
+/// The name of a type, or of no value.
+static TYPE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?i:string|str|number|int|integer|bool|boolean|any|object|none|null|nil|undefined",
+        r"|unknown|never|void|bytes|bytearray|secretstr|true|false)$",
+    ))
+    .unwrap()
+});
+
+/// A word of code that begins an expression.
+const EXPRESSION: [&str; 9] = [
+    "await", "new", "yield", "typeof", "lambda", "match", "if", "try", "not",
+];
+
+/// The start of a call, an index or a generic type: a name of words joined
+/// by `.`, `::`, `->` or `?.`, then `(`, `[` or `<`.
+static CALL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::|->|\?\.)[A-Za-z_][A-Za-z0-9_]*)*)!?(?:\(|\[|<)").unwrap()
+});
+
+/// Whether the bare value after a credential's name is plainly code: a type
+/// (`password: string;`, `token: Option<Token>`), a literal without content
+/// (`pass = true`, `token: null`) or a call (`token = next_token()`,
+/// `secret = os.environ["X"]`). `before` is the match up to the value: after
+/// `NAME=`, as a shell or an environment file writes it, nothing is code.
+fn code_value(before: &str, value: &str) -> bool {
+    let name = before.trim_end_matches(['=', ':', ' ', '\t', '"', '\'', '\\']);
+    if before.ends_with('=') && has_upper(name) && !has_lower(name) {
+        return false;
+    }
+    let bare = value.trim_end_matches([',', ';', ')', ']', '}', '?', '.']);
+    if EXPRESSION.contains(&bare) || bare.split('|').all(|part| TYPE.is_match(part)) {
+        return true;
+    }
+    let Some(call) = CALL.captures(value) else {
+        return false;
+    };
+    // `Tr0ub(dor` is a password: a name that mixes capitals and digits is
+    // none of code's usual ones. After the last bracket only what goes on.
+    let name = &call["name"];
+    let mixed = has_digit(name) && has_upper(name);
+    let rest = value
+        .rfind([')', ']', '>'])
+        .map_or("", |at| &value[at + 1..]);
+    !mixed && (rest.is_empty() || rest.starts_with(['.', ',', ';', '?', '!', '{', ':']))
 }
 
 /// Values that name or describe a credential instead of being one: types,
@@ -951,6 +1038,7 @@ pub(crate) fn redact_into(text: &str, reader: Reader, masked: &mut Vec<String>) 
     // its list, which goes on after it.
     let out = mask_cookies(&out, &COOKIE_HEADER, masked);
     let out = mask_cookies(&out, &COOKIE_OPTION, masked);
+    let out = forms::mask(&out, masked);
     // A keyed match can end where the next key begins (an empty value
     // escaped twice): masking again until nothing changes catches that key.
     let mut out = mask_keyed(&out, reader, masked);
@@ -2077,6 +2165,264 @@ mod tests {
                 format!("see {MARKER} here")
             );
         }
+    }
+
+    /// The forms people write a password in that hold no `password = value`:
+    /// each value goes, and what names it stays.
+    #[test]
+    fn credentials_written_in_other_forms_are_masked() {
+        let secret = "Fake9Pass";
+        for (text, expected) in [
+            // Options of a command line.
+            (
+                "curl -u admin:Fake9Pass https://x.example/api",
+                "curl -u admin:@ https://x.example/api",
+            ),
+            (
+                "curl -sSu 'admin:Fake9Pass' https://h",
+                "curl -sSu 'admin:@' https://h",
+            ),
+            (
+                "curl https://h --user admin:Fake9Pass",
+                "curl https://h --user admin:@",
+            ),
+            (
+                "curl -H 'A: b; c' -d '{\"a\": 1}' -u a:Fake9Pass https://h",
+                "curl -H 'A: b; c' -d '{\"a\": 1}' -u a:@ https://h",
+            ),
+            (
+                "curl \\\n  -u a:Fake9Pass \\\n  https://h",
+                "curl \\\n  -u a:@ \\\n  https://h",
+            ),
+            (
+                r#"{"command":"curl -u \"a:Fake9Pass\" https://h\nls"}"#,
+                r#"{"command":"curl -u \"a:@\" https://h\nls"}"#,
+            ),
+            ("http -a me:Fake9Pass https://h", "http -a me:@ https://h"),
+            ("mysql -uroot -pFake9Pass db", "mysql -uroot -p@ db"),
+            (
+                "mysqldump -u root -p'Fake9Pass' db > out.sql",
+                "mysqldump -u root -p'@' db > out.sql",
+            ),
+            ("sshpass -p Fake9Pass ssh h", "sshpass -p @ ssh h"),
+            ("sshpass -p'Fake9Pass' ssh h", "sshpass -p'@' ssh h"),
+            (
+                "docker login -u me -p Fake9Pass r.example",
+                "docker login -u me -p @ r.example",
+            ),
+            (
+                "echo Fake9Pass | docker login -u me --password-stdin",
+                "echo @ | docker login -u me --password-stdin",
+            ),
+            (
+                "redis-cli -h h -a Fake9Pass ping",
+                "redis-cli -h h -a @ ping",
+            ),
+            ("tool login --password Fake9Pass", "tool login --password @"),
+            (
+                "tool login --password=Fake9Pass -v",
+                "tool login --password=@ -v",
+            ),
+            (
+                "tool login --token \"Fake9Pass\" --json",
+                "tool login --token \"@\" --json",
+            ),
+            (
+                "tool --verbose --db-password Fake9Pass --port 1",
+                "tool --verbose --db-password @ --port 1",
+            ),
+            ("tool --api-key Fake9Pass; ls", "tool --api-key @; ls"),
+            (
+                r#"["tool","--password","Fake9Pass"]"#,
+                r#"["tool","--password","@"]"#,
+            ),
+            (r#"["curl","-u","a:Fake9Pass"]"#, r#"["curl","-u","a:@"]"#),
+            (
+                "keytool -list -storepass Fake9Pass",
+                "keytool -list -storepass @",
+            ),
+            (
+                "openssl rsa -in k.pem -passin pass:Fake9Pass",
+                "openssl rsa -in k.pem -passin pass:@",
+            ),
+            // Names of the environment and of settings.
+            ("MYSQL_PWD=Fake9Pass mysql", "MYSQL_PWD=@ mysql"),
+            ("PGPASSWORD=Fake9Pass psql", "PGPASSWORD=@ psql"),
+            ("export DB_PASS=Fake9Pass", "export DB_PASS=@"),
+            ("DB_PASS: \"Fake9Pass\"", "DB_PASS: \"@\""),
+            ("DBPASS=Fake9Pass", "DBPASS=@"),
+            ("SECRET_KEY_BASE=Fake9Pass", "SECRET_KEY_BASE=@"),
+            ("ENCRYPTION_KEY=Fake9Pass", "ENCRYPTION_KEY=@"),
+            ("JWT_SIGNING_KEY=Fake9Pass", "JWT_SIGNING_KEY=@"),
+            ("GPG_PASSPHRASE=Fake9Pass", "GPG_PASSPHRASE=@"),
+            ("smtpPass: 'Fake9Pass',", "smtpPass: '@',"),
+            (
+                "auth: { user: 'me', pass: 'Fake9Pass' }",
+                "auth: { user: 'me', pass: '@' }",
+            ),
+            (
+                "Server=db;User Id=sa;Pwd=Fake9Pass;Encrypt=true",
+                "Server=db;User Id=sa;Pwd=@;Encrypt=true",
+            ),
+            // Assignments in code.
+            ("password := \"Fake9Pass\"", "password := \"@\""),
+            (
+                "const apiKey: string = \"Fake9Pass\";",
+                "const apiKey: string = \"@\";",
+            ),
+            (
+                "static TOKEN: &'static str = \"Fake9Pass\";",
+                "static TOKEN: &'static str = \"@\";",
+            ),
+            (
+                "password: Optional[str] = 'Fake9Pass'",
+                "password: Optional[str] = '@'",
+            ),
+            ("'password' => 'Fake9Pass',", "'password' => '@',"),
+            (":password => \"Fake9Pass\"", ":password => \"@\""),
+            ("PASSWORD := Fake9Pass", "PASSWORD := @"),
+            // Files.
+            (
+                "machine h login u password Fake9Pass",
+                "machine h login u password @",
+            ),
+            (
+                "machine h\n  login u\n  password Fake9Pass\n",
+                "machine h\n  login u\n  password @\n",
+            ),
+            (
+                r#"{"content":"machine h\nlogin u\npassword Fake9Pass\n"}"#,
+                r#"{"content":"machine h\nlogin u\npassword @\n"}"#,
+            ),
+            ("<password>Fake9Pass</password>", "<password>@</password>"),
+            (
+                "<db:password type=\"x\">Fake9Pass</db:password>",
+                "<db:password type=\"x\">@</db:password>",
+            ),
+            (
+                "<add key=\"ClearTextPassword\" value=\"Fake9Pass\" />",
+                "<add key=\"ClearTextPassword\" value=\"@\" />",
+            ),
+            (
+                "password: |\n  Fake9Pass\nuser: me",
+                "password: |\n  @\nuser: me",
+            ),
+            (
+                r#"{"content":"password: >-\n  Fake9Pass\nuser: me"}"#,
+                r#"{"content":"password: >-\n  @\nuser: me"}"#,
+            ),
+        ] {
+            assert_eq!(
+                check(text, &[secret], &[]),
+                expected.replace('@', MARKER),
+                "{text}"
+            );
+            let model = sent(text);
+            assert!(!model.contains(secret), "{text} -> {model}");
+        }
+    }
+
+    /// Ordinary talk and code around the same words, written for this test:
+    /// nothing of it is a credential, and nothing of it changes.
+    #[test]
+    fn ordinary_talk_and_code_about_credentials_stay() {
+        let texts = [
+            // Types, literals and calls after a credential's name.
+            "interface Login { user: string; password: string; token?: string }",
+            "type Session = { token: string | null, secret: unknown }",
+            "def login(user: str, password: str, token: Optional[str]) -> bool:",
+            "struct Login { password: String, token: Option<Token> }",
+            "token = next_token()",
+            "let token = lexer.next_token(input)?;",
+            "secret = os.environ[\"CLIENT_SECRET\"]",
+            "const token = await auth.getToken({ scope });",
+            "password = getpass.getpass(prompt)",
+            "pass = true",
+            "password: null, token: undefined",
+            "class Reader:\n    def close(self):\n        pass\n",
+            "tokens => tokens.length, token => token.text",
+            "match kind { Kind::Token => \"token\", Kind::Secret => \"secret\" }",
+            "password := readPassword(ctx)",
+            "token, err := parser.Next()",
+            // Options that only look alike, placeholders and help texts.
+            "run.py --token-budget 100 --max-tokens 4096 --max-token 4096",
+            "generate --eos-token \"</s>\" --pad-token <pad> --stop-token END",
+            "deploy --token $DEPLOY_TOKEN --password \"${DB_PASSWORD}\"",
+            "deploy --password-stdin < pw.txt",
+            "deploy --token <TOKEN> --api-key YOUR_API_KEY --secret your-secret-here",
+            "Pass the --token option, or use --password with the prompt.",
+            "The --password flag is read from the terminal; --token is optional.",
+            "  --token TOKEN     The token of the account",
+            "  --password        Password of the user to sign in",
+            "parser.add_argument(\"--api-key\", default=None, help=\"The key\")",
+            "program.option('--token <token>', 'API token')",
+            "docker build --secret id=npmrc,src=.npmrc .",
+            "cast send --private-key ~/.keys/dev.pem",
+            "curl -u admin https://h/x && curl -u \"$USER:$PASS\" https://h",
+            "curl -sSL -o out.tar https://h:8443/x -H 'Accept: a/b'",
+            "curl -u user:password https://h/x",
+            "mysql -u root -p shop < dump.sql",
+            "mysql --protocol=tcp --port=3306 -h db",
+            "mkdir -p build/out && docker run -p 8080:80 -u 1000:1000 app",
+            "docker login -u me ghcr.io",
+            "ssh -p 2222 host; psql -p 5432; cp -p a b",
+            // Names that end in the same letters.
+            "PWD=/home/me/app OLDPWD=/home/me",
+            "pwd = os.getcwd()",
+            "RENDER_PASS=2 FIRST_PASS=true ALL_PASS=ok",
+            "first_pass = \"fast\"; render_pass: \"shadow1\"",
+            "bypass: \"cache1\", compass=north2, surpass = 'x12345'",
+            "PASS: test_login (0.01s)\nFAIL: test_logout",
+            "12 passed, 3 failed; pass rate = 80%",
+            "let shadowPass = new Pass(device);",
+            "git log --pretty=oneline | grep pass",
+            // Files and sentences.
+            "machine learning with a login page and a password field",
+            "The default login page asks for a password reset.",
+            "<token>word</token> <password>${db.password}</password>",
+            "<input name=\"password\" type=\"password\" value=\"\">",
+            "<label for=\"password\">Your password</label>",
+            "description: |\n  How the token is made.\nname: x",
+            "token: |\n  The words the model reads.\n",
+            "We rotate the encryption key each month and keep the old one.",
+            "The master key is in the vault; ask before you use it.",
+            "Primary keys: id, user_id. Foreign key: account_id.",
+            "keyboard: qwerty, monkey: banana, hockey => sport",
+        ];
+        let mut changed = Vec::new();
+        for text in texts {
+            for (reader, out) in [("store", masked(text)), ("model", sent(text))] {
+                if out != text {
+                    changed.push(format!("{reader}: {text}\n    -> {out}"));
+                }
+            }
+        }
+        assert!(
+            changed.is_empty(),
+            "{} of {} texts changed:\n{}",
+            changed.len(),
+            texts.len(),
+            changed.join("\n")
+        );
+    }
+
+    /// The turns that 0.1.28 stored are cleaned once, under all of 0.1.29's
+    /// rules; a second look changes nothing.
+    #[test]
+    fn a_stored_turn_is_cleaned_of_the_other_forms_once() {
+        let stored = serde_json::json!({"title":"mysql -pFake9Pass","provider_metadata":{
+            "capture_policy":{"redaction_rules":"2026-12-01","credentials_redacted":0}}});
+        let text = "$ curl -u me:Fake9Pass https://h\nDB_PASS=Fake9Pass";
+        let (content, metadata, changed) = rework(text, &stored.to_string()).unwrap();
+        assert!(changed);
+        assert!(!content.contains("Fake9") && !metadata.contains("Fake9"));
+        assert!(
+            metadata.contains("\"credentials_redacted\":3"),
+            "{metadata}"
+        );
+        let (again, _, changed) = rework(&content, &metadata).unwrap();
+        assert!(!changed);
+        assert_eq!(again, content);
     }
 
     /// Each alternative of the code graph's rule, alone in a line that no other

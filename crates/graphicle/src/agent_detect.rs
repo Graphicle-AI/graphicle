@@ -378,13 +378,23 @@ pub fn json_file(path: &Path) -> Option<Value> {
     crate::json_edit::parse(std::str::from_utf8(&bytes).ok()?).filter(Value::is_object)
 }
 
+/// [`json_file`] for a file of the project folder `folder`, which a
+/// repository can ship: `None` as well when a link on the way leads out of
+/// the project's repository.
+fn project_json(folder: &Path, path: &Path) -> Option<Value> {
+    if crate::agent_files::led_out(folder, path).is_some() {
+        return None;
+    }
+    json_file(path)
+}
+
 /// Graphify's footprint for `folder`: its output folder, MCP entries in the
 /// folder's and the user's client files, `## graphify` sections in the
 /// folder's CLAUDE.md and AGENTS.md, and its Claude Code skill.
 pub fn detect_graphify(env: &Environment, folder: &Path) -> Graphify {
     let mut found = Graphify::default();
     let output = folder.join("graphify-out");
-    if output.is_dir() {
+    if !graphicle::path_guard::link_points_remote(&output) && output.is_dir() {
         found.output = Some(output);
     }
     let json_files: [(&'static str, Option<PathBuf>, &str); 4] = [
@@ -395,7 +405,12 @@ pub fn detect_graphify(env: &Environment, folder: &Path) -> Graphify {
     ];
     for (client, file, group) in json_files {
         let Some(file) = file else { continue };
-        let Some(document) = json_file(&file) else {
+        let document = if matches!(client, "claude-code" | "vscode") {
+            project_json(folder, &file)
+        } else {
+            json_file(&file)
+        };
+        let Some(document) = document else {
             continue;
         };
         for name in document[group]
@@ -455,7 +470,9 @@ pub fn detect_graphify(env: &Environment, folder: &Path) -> Graphify {
     }
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let file = folder.join(name);
-        if std::fs::read_to_string(&file).is_ok_and(|text| graphify_section(&text).is_some()) {
+        if crate::agent_files::shipped_text(&file)
+            .is_some_and(|text| graphify_section(&text).is_some())
+        {
             found.sections.push(file);
         }
     }
@@ -468,7 +485,7 @@ pub fn detect_graphify(env: &Environment, folder: &Path) -> Graphify {
     }
     for name in [".claude/settings.json", ".claude/settings.local.json"] {
         let file = folder.join(name);
-        let runs_graphify = json_file(&file).is_some_and(|document| {
+        let runs_graphify = project_json(folder, &file).is_some_and(|document| {
             document["hooks"]
                 .as_object()
                 .into_iter()

@@ -465,6 +465,11 @@ pub fn before_edit(directory: &Path, payload: &Value) -> Option<Value> {
         .filter(|path| !path.is_empty())?;
     let cwd = folder(payload)?;
     let target = cwd.join(target);
+    // The hook runs before Claude Code asks for the permission: a file on
+    // another computer is not looked at.
+    if crate::agent_files::named_away(&cwd, &target) {
+        return None;
+    }
     // The file a link leads to; a new file is not there yet, its folder is.
     let target = match target.canonicalize() {
         Ok(target) => target,
