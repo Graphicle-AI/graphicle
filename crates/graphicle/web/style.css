@@ -833,6 +833,9 @@ details.create > summary:hover { color: var(--text-1); }
 
 details.create[open] > summary::after { transform: rotate(180deg); }
 
+/* Below the summary, where no grid keeps the lines apart. */
+details.create > .form-intro { margin-top: 10px; }
+
 #create-form { margin-top: 16px; }
 
 .form-error {
