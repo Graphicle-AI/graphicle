@@ -153,6 +153,14 @@ pub fn complete(
                 error.message.trim_end_matches('.')
             ))
         });
+    // What other syncs left to this process while it linked. Not this sync's
+    // links: its own outcome stands.
+    if let Err(error) = jobs::run_waiting_links(store, &session.workspace) {
+        eprintln!(
+            "graphicle: a later change was not linked: {}",
+            error.message
+        );
+    }
     match outcome {
         Ok(links) => {
             synced["links"] = links;
@@ -249,6 +257,8 @@ fn links(store: &Store, session: &Session, repository: &str) -> Result<Value> {
     let mut said = false;
     while !open.is_empty() {
         let mut owners = BTreeSet::new();
+        // One job of a workspace runs at a time: the others wait for it.
+        let mut running = false;
         for id in open.clone() {
             let Some(row) = store.read(|db| {
                 one(
@@ -270,7 +280,7 @@ fn links(store: &Store, session: &Session, repository: &str) -> Result<Value> {
                 "running" if s(&row, "lease_until") < now().as_str() => {
                     owners.insert(s(&row, "repository_id").to_string());
                 }
-                "running" => {}
+                "running" => running = true,
                 "complete" => {
                     open.remove(&id);
                     finished += 1;
@@ -301,7 +311,7 @@ fn links(store: &Store, session: &Session, repository: &str) -> Result<Value> {
             break;
         }
         let mut ran = false;
-        for owner in &owners {
+        for owner in owners.iter().filter(|_| !running) {
             let leased = patiently(store, Duration::MAX, true, || {
                 store.lease_job_of_kind(owner, "link")
             })?;

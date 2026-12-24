@@ -1017,8 +1017,8 @@ run some of them in another process, start the server with `--jobs`, or set
 `graphicle worker` works on the same data folder and runs until it is stopped;
 `graphicle worker --once` runs one job, and after a `link` job also the one
 that came in meanwhile. `graphicle sync` runs the graph jobs of the project it
-syncs whatever the setting says. A `POST …/graph/link` request
-and the `graph_link` tool link in the process that answers them.
+syncs whatever the setting says. A `POST …/graph/link` request and the
+`graph_link` tool link in the process that answers them.
 
 A server that leaves jobs says so when it starts, and again on standard error
 when such a job has been ready for a minute while no process runs one.
@@ -1037,8 +1037,10 @@ project's graph and leaves its links to that process, which makes them next;
 it returns as soon as that process has shown that it still runs. When the
 process was killed, the sync waits until its lease has expired, within four
 minutes, and makes the links itself. `graphicle sync --wait` always returns
-when the project's graph and the workspace's links are done. `graphicle status` has a line `Links` while they are not, which
-names the projects that are behind.
+when the project's graph and the workspace's links are done. A `graph_link`
+call does not wait for a running job: both link, and neither undoes what the
+other linked. `graphicle status` has a line `Links` while the links are not
+finished, which names the projects that are behind.
 
 ## Terminal output
 

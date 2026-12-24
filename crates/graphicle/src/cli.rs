@@ -1743,16 +1743,7 @@ where
                 local::sync_graph(&store, &session, &repository, true)?
             };
             let waited = if wait {
-                let waited = crate::sync_wait::complete(&store, &session, &repository, &mut synced);
-                // What other syncs left to this process while it linked. Not
-                // this sync's links: its own outcome stands.
-                if let Err(error) = crate::jobs::run_waiting_links(&store, &session.workspace) {
-                    eprintln!(
-                        "graphicle: a later change was not linked: {}",
-                        error.message
-                    );
-                }
-                waited
+                crate::sync_wait::complete(&store, &session, &repository, &mut synced)
             } else {
                 Ok(())
             };

@@ -117,8 +117,8 @@ graphicle --data-dir /var/lib/graphicle worker
 - Give each its own memory limit, as two containers or two services. When the
   worker is stopped in the middle of a job, the server goes on. The job starts
   again once its lease has expired, within four minutes; until then no other
-  process links that workspace. A `link` job goes
-  on from the last project it finished.
+  process runs a `link` job of that workspace. A `link` job goes on from the
+  last project it finished.
 - `GRAPHICLE_SERVE_JOBS=no-graph` does the same as `--jobs no-graph`.
   `--jobs none` leaves every job to the worker, model calls and connector
   syncs included.
