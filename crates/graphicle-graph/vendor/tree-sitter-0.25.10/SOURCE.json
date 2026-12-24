@@ -2,7 +2,7 @@
   "url": "https://static.crates.io/crates/tree-sitter/tree-sitter-0.25.10.crate",
   "sha256": "78f873475d258561b06f1c595d93308a7ed124d9977cb26b148c2084a4a3cc87",
   "files": {
-    "Cargo.toml": "9732f4ce9a4b4698f2957badc947a1725f7f3df09127f602383bc1381eb26239",
+    "Cargo.toml": "189accadda3e653836a09be081685771511b6b08d2d7c99c283da18ce5eac056",
     "LICENSE": "c5cfb43042b6b72045f4ba997834d0a7786d2793d91680868b5815b39f14fc78",
     "binding_rust/README.md": "9ecd06f9241e791712d05fb5015209e319a545f17a0d212c89a44c45871af152",
     "binding_rust/bindings.rs": "db118aa2f6d14a594e64de02f1095a5e36d326f325ac6060d946b6aeb50ab41c",
@@ -71,6 +71,6 @@
       "patch_sha256": "e8d7fb207b1c0b5a5adaef78083c4c47cafbbd4ed94a3f9e8b8d97f5901f0a79"
     }
   },
-  "note": "crates.io tree-sitter 0.25.10. Every file is the crate's except src/stack.c, which carries the patch, and Cargo.toml, without the lints of upstream's own checks; LICENSE is the repository's. Each path that the walk of the parse stack split off copied all subtrees up to there, without a limit for all of them.",
+  "note": "crates.io tree-sitter 0.25.10. Every file is the crate's except src/stack.c, which carries the patch, and Cargo.toml, without Clippy's lints of upstream's own checks; LICENSE is the repository's. Each path that the walk of the parse stack split off copied all subtrees up to there, without a limit for all of them.",
   "repo": "https://github.com/tree-sitter/tree-sitter"
 }

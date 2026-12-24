@@ -5,7 +5,7 @@ vendor/tree-sitter-0.27.0, which the memory library and the program need.
 
 Each file is the published crate's (its archive's SHA-256 is pinned below),
 except src/stack.c, to which the patch beside it is applied with exact
-context, and Cargo.toml, without the lints of upstream's own checks. The patch
+context, and Cargo.toml, without Clippy's lints of upstream's own checks. The patch
 is written here, so that this tool alone gives back the folders. `cargo test`
 checks the result against SOURCE.json (tests/patched_runtime.rs).
 
@@ -59,10 +59,12 @@ VERSIONS = {
 LEFT_OUT = {"Cargo.lock", "Cargo.toml.orig", ".cargo_vcs_info.json"}
 
 
-def without_lints(manifest):
-    """A published manifest ends with the tables of its lints."""
-    start = manifest.find("\n[lints.")
-    return manifest if start < 0 else manifest[: start + 1]
+def without_clippy(manifest):
+    """The manifest without the tables of Clippy's lints, which hold for the
+    toolchain of upstream's own checks."""
+    tables = manifest.split("\n[")
+    kept = [table for table in tables if not table.startswith("lints.clippy")]
+    return "\n[".join(kept)
 
 
 # The licence is the runtime's in every version; the older crate leaves it out.
@@ -90,7 +92,7 @@ for version, sha256 in VERSIONS.items():
         if relative == "src/stack.c":
             blob = patched(published.decode(), PATCH).encode()
         elif relative == "Cargo.toml":
-            blob = without_lints(published.decode()).encode()
+            blob = without_clippy(published.decode()).encode()
         if blob != published:
             changed[relative] = {"upstream_sha256": digest(published)}
         save(relative, blob)
@@ -102,7 +104,7 @@ for version, sha256 in VERSIONS.items():
         "sha256": sha256,
         "files": dict(sorted(files.items())),
         "patched": changed,
-        "note": f"crates.io tree-sitter {version}. Every file is the crate's except src/stack.c, which carries the patch, and Cargo.toml, without the lints of upstream's own checks; LICENSE is the repository's. Each path that the walk of the parse stack split off copied all subtrees up to there, without a limit for all of them.",
+        "note": f"crates.io tree-sitter {version}. Every file is the crate's except src/stack.c, which carries the patch, and Cargo.toml, without Clippy's lints of upstream's own checks; LICENSE is the repository's. Each path that the walk of the parse stack split off copied all subtrees up to there, without a limit for all of them.",
         "repo": "https://github.com/tree-sitter/tree-sitter",
     }
     (target / "SOURCE.json").write_text(json.dumps(receipt, indent=2) + "\n")

@@ -113,3 +113,5 @@ version = "1.2.63"
 version = "1.0.150"
 features = ["preserve_order"]
 
+[lints.rust]
+mismatched_lifetime_syntaxes = "allow"
