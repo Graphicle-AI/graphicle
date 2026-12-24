@@ -331,7 +331,26 @@ pub fn format_prs_text(prs: &[PRInfo], base: &str, now: i64) -> String {
     }
     lines.join("\n\n")
 }
+/// The `prs` command. Titles, branches, authors and a model's answer are
+/// other people's text: only the view's own colours are kept of what a
+/// terminal acts on.
 pub fn cmd_prs(
+    args: &[String],
+    commands: &dyn Commands,
+    triage: &dyn Triage,
+    context: &RenderContext,
+) -> Result<Output> {
+    let mut out = render_prs(args, commands, triage, context)?;
+    let clean = if context.no_color {
+        crate::terminal_text::plain
+    } else {
+        crate::terminal_text::styled
+    };
+    out.stdout = clean(&out.stdout);
+    out.stderr = clean(&out.stderr);
+    Ok(out)
+}
+fn render_prs(
     args: &[String],
     commands: &dyn Commands,
     triage: &dyn Triage,

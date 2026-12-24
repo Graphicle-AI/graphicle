@@ -123,12 +123,16 @@ pub struct Answer {
     pub err: String,
 }
 impl Answer {
+    /// A line of the answer. Labels and file names come from the graph as
+    /// they are: nothing a terminal acts on is kept.
     fn out(&mut self, line: impl AsRef<str>) {
-        self.out.push_str(line.as_ref());
+        self.out
+            .push_str(&crate::terminal_text::plain(line.as_ref()));
         self.out.push('\n');
     }
     fn err(&mut self, line: impl AsRef<str>) {
-        self.err.push_str(line.as_ref());
+        self.err
+            .push_str(&crate::terminal_text::plain(line.as_ref()));
         self.err.push('\n');
     }
     fn done(mut self, code: i32) -> Self {
