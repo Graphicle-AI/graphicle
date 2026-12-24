@@ -372,8 +372,6 @@ pub fn load_graph(path: &Path) -> Result<TerseGraph, String> {
     if !raw.is_object() {
         return Err("error: could not load graph: not a JSON object".into());
     }
-    let home = crate::stored_paths::Home::of(path.parent().unwrap_or(Path::new("")));
-    crate::stored_paths::drop_remote_sources(&mut raw, &home);
     for key in ["links", "edges"] {
         if let Some(links) = raw.get_mut(key).and_then(Value::as_array_mut) {
             crate::extractors::evidence::filter_links(links);
