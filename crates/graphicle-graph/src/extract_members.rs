@@ -5786,7 +5786,7 @@ pub fn kotlin_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
         .into_values()
         .filter(|(i, line)| line_of(rs(&edges_ro[*i], "source_location")) != *line)
         .collect();
-    let watched: Vec<(String, Vec<String>)> = watched
+    let mut watched: FxHashMap<String, Vec<String>> = watched
         .into_iter()
         .map(|(caller, names)| (caller.to_string(), names))
         .collect();
@@ -5795,9 +5795,12 @@ pub fn kotlin_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
         edges[i].rec_set_str("source_location", &format!("L{line}"));
     }
     append(edges, added);
-    for (caller, names) in watched {
-        // The last node of an id answers for it, as in the lookups above.
-        if let Some(n) = nodes.iter_mut().rev().find(|n| s(n, "id") == caller) {
+    // The last node of an id answers for it, as in the lookups above.
+    for n in nodes.iter_mut().rev() {
+        if watched.is_empty() {
+            break;
+        }
+        if let Some(names) = watched.remove(s(n, "id")) {
             n["_kotlin_callback_inputs"] = json!(names);
         }
     }
