@@ -228,22 +228,32 @@ pub(crate) fn skipped_file(relative: &str) -> bool {
 /// The walk opens the ignore files of each folder it enters, and of the
 /// folder's parents, following links ([`IGNORE_FILES`]). One that is a
 /// symbolic link to another machine would make Windows connect there and
-/// offer the user's credentials (GHSA-g6c9-j4vm-mwq4), so a folder below
-/// `root` that holds such a link is left out with everything under it, and
-/// such a link in `root` or a folder above it is an error: the walk does not
-/// start.
+/// offer the user's credentials (GHSA-g6c9-j4vm-mwq4), and one with a line
+/// that is no pattern ([`unreadable_rules`]) can end the program, so a folder
+/// below `root` that holds such a file is left out with everything under it,
+/// and such a file in `root` or a folder above it is an error: the walk does
+/// not start.
 pub(crate) fn folder_walk(root: &Path) -> std::io::Result<ignore::WalkBuilder> {
+    folder_walk_noting(root, &LeftOut::default())
+}
+
+/// The ignore files for which [`folder_walk`] left a folder out, each with
+/// the reason.
+type LeftOut = std::sync::Arc<std::sync::Mutex<Vec<(PathBuf, String)>>>;
+
+/// [`folder_walk`], which adds to `left_out` as it goes.
+fn folder_walk_noting(root: &Path, left_out: &LeftOut) -> std::io::Result<ignore::WalkBuilder> {
     // A project the user keeps on a network share is read there.
     graphicle::path_guard::choose_folder(root);
     // The walk reads the parents' files from the real path of `root`.
     let real = root.canonical().unwrap_or_else(|_| root.to_path_buf());
-    if let Some(file) = [root, real.as_path()]
+    if let Some((file, reason)) = [root, real.as_path()]
         .into_iter()
         .flat_map(|path| path.ancestors())
-        .find_map(ignore_file_leading_away)
+        .find_map(unfit_ignore_file)
     {
         return Err(std::io::Error::other(format!(
-            "{} is a symbolic link to another machine; Graphicle does not follow it",
+            "{} {reason}",
             file.display()
         )));
     }
@@ -255,6 +265,7 @@ pub(crate) fn folder_walk(root: &Path) -> std::io::Result<ignore::WalkBuilder> {
         .git_exclude(true)
         .require_git(false);
     let top = root.to_path_buf();
+    let left_out = left_out.clone();
     walk.filter_entry(move |entry| {
         if entry.depth() == 0 {
             return true;
@@ -272,10 +283,79 @@ pub(crate) fn folder_walk(root: &Path) -> std::io::Result<ignore::WalkBuilder> {
         }
         // Decided before the walk enters the folder and reads its ignore
         // files; a folder left out has none of them read.
-        !(entry.file_type().is_some_and(|kind| kind.is_dir())
-            && ignore_file_leading_away(entry.path()).is_some())
+        if entry.file_type().is_some_and(|kind| kind.is_dir())
+            && let Some(unfit) = unfit_ignore_file(entry.path())
+        {
+            if let Ok(mut left_out) = left_out.lock() {
+                left_out.push(unfit);
+            }
+            return false;
+        }
+        true
     });
     Ok(walk)
+}
+
+/// The most bytes of an ignore file, and of one line of it. A pattern is
+/// compared with paths, and no system has a longer path than the latter.
+const MAX_RULES: u64 = 16 << 20;
+const MAX_RULE: usize = 4_096;
+/// The most `{` in one line. The pattern library reads `{a,{b,c}}` with a
+/// call for each brace in another, and takes no pattern with some hundred.
+const MAX_BRACES: usize = 50;
+
+/// Why the ignore file `file` is not read, as words that follow its name;
+/// `None` when it can be, or is not there.
+fn unreadable_rules(file: &Path) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(file).ok()?;
+    if meta.is_dir() {
+        return None;
+    }
+    if !meta.is_file() {
+        return Some("is no regular file".into());
+    }
+    let mut rules = Vec::new();
+    std::fs::File::open(file)
+        .ok()?
+        .take(MAX_RULES + 1)
+        .read_to_end(&mut rules)
+        .ok()?;
+    if rules.len() as u64 > MAX_RULES {
+        return Some("is larger than 16 MiB".into());
+    }
+    rules
+        .split(|byte| *byte == b'\n')
+        .enumerate()
+        .filter(|(_, line)| !line.starts_with(b"#"))
+        .find_map(|(index, line)| {
+            let what = if line.len() > MAX_RULE {
+                "is longer than 4,096 bytes"
+            } else if line.iter().filter(|byte| **byte == b'{').count() > MAX_BRACES {
+                "holds more than 50 \"{\""
+            } else {
+                return None;
+            };
+            let line = index + 1;
+            Some(format!(
+                "has a line that is no ignore pattern (line {line} {what}); take the line out"
+            ))
+        })
+}
+
+/// The first of `folder`'s ignore files that the walk must not open, with the
+/// reason as words that follow its name.
+fn unfit_ignore_file(folder: &Path) -> Option<(PathBuf, String)> {
+    if let Some(file) = ignore_file_leading_away(folder) {
+        let reason = "is a symbolic link to another machine; Graphicle does not follow it";
+        return Some((file, reason.into()));
+    }
+    IGNORE_FILES.iter().find_map(|parts| {
+        let file = parts
+            .iter()
+            .fold(folder.to_path_buf(), |path, part| path.join(part));
+        unreadable_rules(&file).map(|reason| (file, reason))
+    })
 }
 
 /// The ignore files [`folder_walk`] opens in each folder, by their path in
@@ -351,6 +431,7 @@ pub fn tracked_ignored_setting(config: Option<&crate::model::Config>) -> bool {
 /// Git work tree, when Git fails, or when [`tracked_ignored_setting`] says
 /// no.
 pub(crate) fn tracked_ignored(root: &Path) -> Vec<PathBuf> {
+    graphicle::path_guard::choose_folder(root);
     if !tracked_ignored_setting(None)
         || !root.ancestors().any(|folder| folder.join(".git").exists())
     {
@@ -439,8 +520,9 @@ impl OwnFolders {
 struct DotIgnore {
     root: PathBuf,
     folders: std::collections::HashMap<PathBuf, Option<ignore::gitignore::Gitignore>>,
-    /// Whether each folder's ignore files lead to another machine.
-    away: std::collections::HashMap<PathBuf, bool>,
+    /// Whether the walk leaves each folder out for an ignore file of its own
+    /// ([`unfit_ignore_file`]).
+    unfit: std::collections::HashMap<PathBuf, bool>,
 }
 
 impl DotIgnore {
@@ -448,15 +530,15 @@ impl DotIgnore {
         Self {
             root: root.to_path_buf(),
             folders: std::collections::HashMap::new(),
-            away: std::collections::HashMap::new(),
+            unfit: std::collections::HashMap::new(),
         }
     }
 
     /// Whether the `.ignore` files from `relative`'s folder up to the root
     /// leave it out: the deepest one that matches decides (`!pattern`
     /// takes it back in). A file in a folder that the walk leaves out for
-    /// an ignore file leading to another machine ([`folder_walk`]) is left
-    /// out too, and no `.ignore` file is read for it.
+    /// an ignore file it does not read ([`folder_walk`]) is left out too, and
+    /// no `.ignore` file is read for it.
     fn ignores(&mut self, relative: &str) -> bool {
         let path = self.root.join(relative);
         let folders: Vec<PathBuf> = path
@@ -466,11 +548,11 @@ impl DotIgnore {
             .map(Path::to_path_buf)
             .collect();
         for folder in &folders {
-            let away = *self
-                .away
+            let unfit = *self
+                .unfit
                 .entry(folder.clone())
-                .or_insert_with(|| ignore_file_leading_away(folder).is_some());
-            if away {
+                .or_insert_with(|| unfit_ignore_file(folder).is_some());
+            if unfit {
                 return true;
             }
         }
@@ -791,6 +873,9 @@ fn sync_folder_with(
     if !root.is_dir() {
         return Err(Error::bad("Choose a project folder"));
     }
+    // On a network share, the folder is the user's choice from here on, not
+    // only from its walk on.
+    graphicle::path_guard::choose_folder(&root);
     // Only the project folder itself must be readable; an entry that cannot
     // be read is listed under `skipped` and the sync goes on.
     std::fs::read_dir(&root)?;
@@ -864,7 +949,9 @@ fn sync_folder_with(
     // file an ignore pattern matches in another case in both the walk and the
     // tracked list (`folder_entries`).
     let mut read_files: std::collections::HashSet<FileKey> = std::collections::HashSet::new();
-    let walk = folder_walk(&root).map_err(|error| Error::bad(error.to_string()))?;
+    let left_out = LeftOut::default();
+    let walk =
+        folder_walk_noting(&root, &left_out).map_err(|error| Error::bad(error.to_string()))?;
     for entry in walk.build().chain(tracked_entries) {
         let entry = match entry {
             Ok(entry) => entry,
@@ -1051,6 +1138,15 @@ fn sync_folder_with(
     }
     if let Some((count, size, about)) = over {
         return Err(crate::limits::project_refusal(count, size, about, &limits));
+    }
+    for (file, reason) in left_out
+        .lock()
+        .into_iter()
+        .flat_map(|mut l| std::mem::take(&mut *l))
+    {
+        let relative = file.strip_prefix(&root).unwrap_or(&file);
+        let path = relative.to_string_lossy().replace('\\', "/");
+        skipped.push(json!({"path":path,"reason":format!("The folder is not read: its ignore file {reason}")}));
     }
     store_originals(store, session, &repository, &originals)?;
     drop(originals);
@@ -1859,6 +1955,98 @@ mod tests {
         assert!(folder_walk(&root.join("near")).is_err());
         std::fs::remove_file(root.join(".ignore")).unwrap();
         assert_eq!(walked(&root), ["a.rs", "near/c.rs"]);
+    }
+
+    /// An ignore file with a line that is no pattern (thousands of braces in
+    /// one another, or longer than any path) is not opened: its folder is
+    /// left out by name, and in the synced folder it stops the walk. The rules
+    /// of other folders go on working, and a comment may hold anything.
+    #[test]
+    fn an_ignore_file_with_a_line_that_is_no_pattern_is_not_opened() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let braces = format!("{}a{}", "{".repeat(200_000), "}".repeat(200_000));
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("a.rs", "a\n");
+        write(
+            "near/.gitignore",
+            &format!("skip.rs\n# {braces}\n*.{{o,{{so,a}}}}\n"),
+        );
+        for file in [
+            "near/b.rs",
+            "near/skip.rs",
+            "near/x.so",
+            "deep/c.rs",
+            "few/d.rs",
+        ] {
+            write(file, "x\n");
+        }
+        write("deep/.gitignore", &format!("*.txt\n{braces}\n"));
+        write("few/.ignore", &"{a,b}".repeat(51));
+        let left_out = LeftOut::default();
+        let mut walked: Vec<String> = folder_walk_noting(&root, &left_out)
+            .unwrap()
+            .build()
+            .flatten()
+            .filter(|entry| entry.file_type().is_some_and(|t| t.is_file()))
+            .map(|entry| {
+                let path = entry.path().strip_prefix(&root).unwrap();
+                path.to_string_lossy().replace('\\', "/")
+            })
+            .collect();
+        walked.sort();
+        assert_eq!(walked, ["a.rs", "near/.gitignore", "near/b.rs"]);
+        let mut left_out = std::mem::take(&mut *left_out.lock().unwrap());
+        left_out.sort();
+        let files: Vec<&Path> = left_out.iter().map(|(file, _)| file.as_path()).collect();
+        assert_eq!(
+            files,
+            [root.join("deep/.gitignore"), root.join("few/.ignore")]
+        );
+        assert!(left_out[0].1.contains("line 2 is longer than 4,096 bytes"));
+        assert!(left_out[1].1.contains("line 1 holds more than 50"));
+        for folder in ["deep", "few"] {
+            let error = folder_walk(&root.join(folder)).err().unwrap().to_string();
+            assert!(error.contains(folder) && error.contains("line"), "{error}");
+        }
+        let entries: Vec<_> = folder_entries(&root.join("deep")).collect();
+        assert!(entries.len() == 1 && entries[0].is_err());
+    }
+
+    /// A named pipe or a device in an ignore file's place has no end to read
+    /// to.
+    #[cfg(unix)]
+    #[test]
+    fn an_ignore_file_that_is_no_file_is_not_opened() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("pipe")).unwrap();
+        std::fs::create_dir_all(root.join("zero")).unwrap();
+        std::fs::create_dir_all(root.join("folder/.gitignore")).unwrap();
+        for file in ["a.rs", "pipe/b.rs", "zero/c.rs", "folder/d.rs"] {
+            std::fs::write(root.join(file), "x\n").unwrap();
+        }
+        let made = std::process::Command::new("mkfifo")
+            .arg(root.join("pipe/.gitignore"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        std::os::unix::fs::symlink("/dev/zero", root.join("zero/.ignore")).unwrap();
+        let mut walked: Vec<String> = folder_entries(&root)
+            .flatten()
+            .filter(|entry| entry.file_type().is_some_and(|t| t.is_file()))
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        walked.sort();
+        assert_eq!(walked, ["a.rs", "d.rs"]);
+        for folder in ["pipe", "zero"] {
+            let error = folder_walk(&root.join(folder)).err().unwrap().to_string();
+            assert!(error.contains("no regular file"), "{error}");
+        }
     }
 
     /// On a file system that ignores case, Git matches ignore patterns
