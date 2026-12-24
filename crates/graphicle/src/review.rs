@@ -996,6 +996,7 @@ pub async fn review(run: Run<'_>, args: Args) -> Result<()> {
         Error::bad("review reads a project's own folder, a git working tree: sync one first")
     })?;
     let git = Git::new(&run.store.directory)?;
+    git.check(&folder, crate::git_run::GitUse::Contents)?;
     let head_ref = args.head.as_deref().unwrap_or("HEAD");
     let head = commit_of(&git, &folder, head_ref)?;
     let checked_out = commit_of(&git, &folder, "HEAD")?;
@@ -1044,7 +1045,7 @@ pub async fn review(run: Run<'_>, args: Args) -> Result<()> {
     let files = parse_diff(&diff);
     if human
         && git
-            .run(&folder, &["status", "--porcelain", "--untracked-files=no"])
+            .run(&folder, &crate::fix::UNCOMMITTED)
             .is_ok_and(|s| !s.trim().is_empty())
     {
         eprintln!(

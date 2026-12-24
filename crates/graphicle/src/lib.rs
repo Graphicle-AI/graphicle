@@ -45,6 +45,7 @@ pub mod fix;
 pub mod folders;
 pub mod fresh;
 pub mod git_hooks;
+mod git_run;
 pub mod graph;
 pub mod graph_command;
 mod graph_delta;

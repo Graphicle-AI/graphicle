@@ -54,6 +54,7 @@ pub mod path_guard {
         GIT_SAFE_ARGS, chosen_folder_leads_away, forget_link_checks, is_unc_like, leaves_share,
         link_points_remote, may_follow, may_look_at, read_local, resolve_missing, share_home,
     };
+    pub use crate::git_run::{CheckedGit, GitUse};
 }
 mod detect_manifest;
 mod detect_types;
@@ -74,6 +75,7 @@ pub mod extract_python;
 pub mod extractors;
 pub mod file_slice;
 mod fsutil;
+mod git_run;
 pub mod global_graph;
 pub mod go_dispatch;
 pub mod google_workspace;

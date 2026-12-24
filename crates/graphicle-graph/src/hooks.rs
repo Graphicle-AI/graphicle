@@ -2,7 +2,11 @@
 // Upstream: graphify/hooks.py
 //! Native Git hook installation, detached rebuilds, and merge-driver setup.
 pub use crate::hooks_runtime::{changed_files, dispatch, launch, run_worker, unquote_git_path};
-use crate::{Result, paths, process};
+use crate::{
+    Result,
+    git_run::{CheckedGit, GitUse},
+    paths, process,
+};
 use serde_json::{Value, json};
 use std::{
     fs::{self},
@@ -101,21 +105,12 @@ pub(crate) struct GitOutput {
     pub stderr: String,
 }
 pub(crate) fn git(root: &Path, args: &[&str]) -> Result<GitOutput> {
-    // git is not run where its files lead it to another machine
-    // (GHSA-g6c9-j4vm-mwq4).
-    if !crate::detect_ignore::git_dir_is_local(root) {
-        return Err(format!(
-            "git is not run in {}: its git files point to another machine, include other config files or define a filter command",
-            root.display()
-        )
-        .into());
-    }
+    git_for(root, GitUse::Query, args)
+}
+pub(crate) fn git_for(root: &Path, uses: GitUse, args: &[&str]) -> Result<GitOutput> {
+    let git = CheckedGit::open(root, uses)?;
     let out = process::capture(
-        Command::new("git")
-            .args(crate::fsutil::GIT_SAFE_ARGS)
-            .arg("-C")
-            .arg(root)
-            .args(args),
+        git.command(Command::new("git")).args(args),
         Duration::from_secs(10),
     )
     .map_err(crate::Error::from)?;
@@ -156,13 +151,7 @@ fn hooks_path_allowed(root: &Path, candidate: &Path) -> bool {
 pub fn hooks_dir(root: &Path) -> Result<PathBuf> {
     // Nothing under a `.git` that leads to another machine is touched, the
     // default hooks folder included (GHSA-g6c9-j4vm-mwq4).
-    if !crate::detect_ignore::git_dir_is_local(root) {
-        return Err(format!(
-            "git hooks are not used in {}: its git files point to another machine, include other config files or define a filter command",
-            root.display()
-        )
-        .into());
-    }
+    CheckedGit::open(root, GitUse::Query)?;
     // A repository on a network share the user chose keeps its hooks
     // there; a hooks folder on any other host or share is refused.
     let home = crate::fsutil::share_home(root);
@@ -420,18 +409,23 @@ pub fn has_merge_attr(content: &str) -> bool {
                 && f[1..].contains(&"merge=graphicle")
         })
 }
-pub fn register_merge_driver(root: &Path, executable: Option<&str>) -> Result<String> {
+/// The command git starts to merge two graph.json files: `executable`, else
+/// this program.
+pub(crate) fn merge_driver(executable: Option<&str>) -> String {
     let pinned = executable
         .map(str::to_string)
         .unwrap_or_else(pinned_executable);
-    let driver = format!(
+    format!(
         "{} merge-driver %O %A %B",
         if pinned.is_empty() {
             crate::cli::program().into()
         } else {
             shell_quote(&pinned)
         }
-    );
+    )
+}
+pub fn register_merge_driver(root: &Path, executable: Option<&str>) -> Result<String> {
+    let driver = merge_driver(executable);
     for (k, v) in [
         ("merge.graphicle.name", "graphicle graph.json union merge"),
         ("merge.graphicle.driver", driver.as_str()),

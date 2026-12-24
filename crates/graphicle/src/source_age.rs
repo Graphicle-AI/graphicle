@@ -24,6 +24,7 @@
 //! marks. Git runs only for the packet's files, within [`GIT_BUDGET`]; a
 //! file Git has not dated by then keeps no date.
 use crate::Result;
+use crate::git_run::{Git, GitUse};
 use crate::store::s;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,12 +59,9 @@ fn rfc3339(at: i64) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn git(root: &Path) -> std::process::Command {
-    let mut command = crate::platform::program("git");
+fn command(git: &Git) -> std::process::Command {
+    let mut command = git.command();
     command
-        .args(graphicle::path_guard::GIT_SAFE_ARGS)
-        .arg("-C")
-        .arg(root)
         .args(["--literal-pathspecs", "-c", "core.quotePath=false"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -72,8 +70,13 @@ fn git(root: &Path) -> std::process::Command {
 
 /// The paths `git <args> -- <paths>` prints, NUL-separated; `None` when Git
 /// fails.
-fn listed(root: &Path, args: &[&str], paths: &BTreeSet<String>) -> Option<BTreeSet<String>> {
-    let output = git(root).args(args).arg("--").args(paths).output().ok()?;
+fn listed(git: &Git, args: &[&str], paths: &BTreeSet<String>) -> Option<BTreeSet<String>> {
+    let output = command(git)
+        .args(args)
+        .arg("--")
+        .args(paths)
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -89,15 +92,15 @@ fn listed(root: &Path, args: &[&str], paths: &BTreeSet<String>) -> Option<BTreeS
 }
 
 /// The last commit date of each of `paths` (relative to `root`, tracked and
-/// unchanged in the working tree): one `git log` walk, stopped once every
+/// unchanged in the working tree of `git`): one `git log` walk, stopped once every
 /// path is dated or `budget` has passed.
-fn commit_dates(root: &Path, paths: &BTreeSet<String>, budget: Duration) -> BTreeMap<String, i64> {
+fn commit_dates(git: &Git, paths: &BTreeSet<String>, budget: Duration) -> BTreeMap<String, i64> {
     let mut found = BTreeMap::new();
     // No pathspec would make `git log` list every file of every commit.
     if paths.is_empty() {
         return found;
     }
-    let Ok(mut child) = git(root)
+    let Ok(mut child) = command(git)
         .args([
             "log",
             "--relative",
@@ -166,24 +169,35 @@ pub fn file_dates(
         return dates;
     }
     let mut git_dated = BTreeSet::new();
-    // git is not run in a checkout whose git files lead it to another
-    // machine (GHSA-g6c9-j4vm-mwq4); its files are then dated by mtime.
-    let has_head = graphicle::path_guard::git_dir_is_local(root)
-        && git(root)
+    // Where git is not started, files are dated by their modification time.
+    let git = Git::open(root, GitUse::Read).ok().filter(|git| {
+        command(git)
             .args(["rev-parse", "-q", "--verify", "HEAD"])
             .stdout(std::process::Stdio::null())
             .status()
-            .is_ok_and(|status| status.success());
-    if has_head
-        && let Some(tracked) = listed(root, &["ls-files", "-z"], paths)
+            .is_ok_and(|status| status.success())
+    });
+    if let Some(git) = &git
+        && let Some(tracked) = listed(git, &["ls-files", "-z"], paths)
         && let Some(changed) = listed(
-            root,
-            &["diff", "--relative", "--name-only", "-z", "HEAD"],
+            git,
+            &[
+                "diff",
+                "--relative",
+                "--name-only",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                // Not into submodules, whose files are not the packet's.
+                "--ignore-submodules=dirty",
+                "-z",
+                "HEAD",
+            ],
             paths,
         )
     {
         let clean: BTreeSet<String> = tracked.difference(&changed).cloned().collect();
-        for (path, at) in commit_dates(root, &clean, budget) {
+        for (path, at) in commit_dates(git, &clean, budget) {
             dates.insert(path.clone(), FileDate { at, basis: "git" });
             git_dated.insert(path);
         }

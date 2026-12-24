@@ -4,6 +4,7 @@ use crate::{
     Result, build,
     cli::{Args, Output, expand},
     cli_state::{ar, strings},
+    git_run::{CheckedGit, GitUse},
     paths, serve_search as search,
 };
 use serde_json::{Value, json};
@@ -1376,9 +1377,20 @@ fn clone_repo(
         }
     };
     let exists = dest.exists();
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd;
     if exists {
-        cmd.arg("-C").arg(&dest).arg("pull");
+        // The folder may hold any repository: one whose own configuration
+        // names programs for a fetch or a merge is left as it is.
+        let git = match CheckedGit::open(&dest, GitUse::Update) {
+            Ok(git) => git,
+            Err(reason) => {
+                out.warn(format!("git pull skipped: {reason}"));
+                out.line(format!("Ready at: {}", dest.display()));
+                return Ok(dest);
+            }
+        };
+        cmd = git.command(std::process::Command::new("git"));
+        cmd.args(["pull", "--no-recurse-submodules"]);
         if let Some(branch) = branch {
             cmd.args(["origin", "--", branch]);
         }
@@ -1386,6 +1398,7 @@ fn clone_repo(
         if let Some(p) = dest.parent() {
             fs::create_dir_all(p).map_err(crate::Error::from)?;
         }
+        cmd = crate::git_run::for_a_clone();
         cmd.args(["clone", "--depth", "1"]);
         if let Some(branch) = branch {
             cmd.args(["--branch", branch]);

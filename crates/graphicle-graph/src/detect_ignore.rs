@@ -1,7 +1,11 @@
 // Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/detect.py
 //! Anchored ignore rules, tracked-file exemptions and reusable path predicates.
-use crate::{Result, detect_types, fsutil, io_compat, path_syntax, paths, process};
+use crate::{
+    Result, detect_types, fsutil,
+    git_run::{Check, CheckedGit, GitUse, Kind, Refusal, Setting},
+    io_compat, path_syntax, paths, process,
+};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -173,7 +177,14 @@ pub fn find_vcs_root(start: &Path) -> Option<PathBuf> {
         current = current.parent()?.to_path_buf();
     }
 }
-/// Whether git may be run in `root` (GHSA-g6c9-j4vm-mwq4): false when the
+/// [`git_check`] for commands that only read ([`GitUse::Read`]).
+pub fn git_dir_is_local(root: &Path) -> bool {
+    git_check(root, GitUse::Read).is_ok()
+}
+/// Whether git may be run in `root` for `uses`: the settings to give it, or
+/// the reason for the user. Refused are the settings of the repository's own
+/// configuration that would start a program ([`Kind`]), and git files that
+/// lead to another machine (GHSA-g6c9-j4vm-mwq4), which is the case when the
 /// `.git` git would find there, in `root` or the nearest folder above it, is
 /// a file whose `gitdir:`, or the `commondir` that directory holds, names a
 /// UNC path ([`fsutil::is_unc_like`]). git would open that path, and Windows
@@ -186,7 +197,15 @@ pub fn find_vcs_root(start: &Path) -> Option<PathBuf> {
 /// share are allowed ([`fsutil::leaves_share`]): git then reaches no machine
 /// beyond the one the user chose. A pointer to any other host or share is
 /// refused as before.
-pub fn git_dir_is_local(root: &Path) -> bool {
+pub(crate) fn git_check(root: &Path, uses: GitUse) -> std::result::Result<Vec<String>, String> {
+    let mut check = Check::new(uses);
+    if git_folders_are_local(root, &mut check) {
+        Ok(check.options)
+    } else {
+        Err(check.sentence(root))
+    }
+}
+fn git_folders_are_local(root: &Path, check: &mut Check) -> bool {
     // git climbs from its working folder after `git -C root`: with links
     // resolved on Unix, as spelled on Windows. Both are checked.
     let Ok(resolved) = fsutil::resolve_missing(root) else {
@@ -197,10 +216,10 @@ pub fn git_dir_is_local(root: &Path) -> bool {
     // Unix (where `//x` is the local `/x`) it drops the spelling.
     let home = fsutil::share_home(&spelled);
     let home = home.as_deref();
-    git_dir_is_local_from(&resolved, home)
-        && (spelled == resolved || git_dir_is_local_from(&spelled, home))
+    git_dir_is_local_from(&resolved, home, check)
+        && (spelled == resolved || git_dir_is_local_from(&spelled, home, check))
 }
-fn git_dir_is_local_from(root: &Path, home: Option<&str>) -> bool {
+fn git_dir_is_local_from(root: &Path, home: Option<&str>, check: &mut Check) -> bool {
     for folder in root.ancestors() {
         let dot_git = folder.join(".git");
         if fsutil::link_points_remote(&dot_git) {
@@ -209,7 +228,7 @@ fn git_dir_is_local_from(root: &Path, home: Option<&str>) -> bool {
         if dot_git.is_dir() {
             // Links from the parts git looks at to another machine are
             // refused here, not climbed past.
-            if !git_dir_files_are_local(&dot_git, folder, home) {
+            if !git_dir_files_are_local(&dot_git, folder, home, check) {
                 return false;
             }
             // git passes over a `.git` folder that is not a repository and
@@ -218,9 +237,16 @@ fn git_dir_is_local_from(root: &Path, home: Option<&str>) -> bool {
                 return true;
             }
         } else if dot_git.is_file() {
-            return git_file_is_local(folder, &dot_git, home);
+            return git_file_is_local(folder, &dot_git, home, check);
         }
         if !bare_probe_is_local(folder, home) {
+            return false;
+        }
+        // A folder laid out as a git folder itself: git before 2.38, which
+        // does not know `safe.bareRepository`, works in it by its own
+        // configuration.
+        if git_takes_as_repository(folder) && !git_dir_files_are_local(folder, folder, home, check)
+        {
             return false;
         }
     }
@@ -361,7 +387,7 @@ fn both_forms(path: &Path) -> Vec<PathBuf> {
         vec![path.to_path_buf(), lexical]
     }
 }
-fn git_file_is_local(root: &Path, dot_git: &Path, home: Option<&str>) -> bool {
+fn git_file_is_local(root: &Path, dot_git: &Path, home: Option<&str>, check: &mut Check) -> bool {
     let text = match fsutil::read_local(dot_git) {
         Ok(text) => text,
         Err(e) if fsutil::is_refusal(&e) => return false,
@@ -396,7 +422,7 @@ fn git_file_is_local(root: &Path, dot_git: &Path, home: Option<&str>) -> bool {
     // another when `..` is applied to the text (Windows): both are checked.
     both_forms(&gd)
         .iter()
-        .all(|gd| !fsutil::link_points_remote(gd) && git_dir_files_are_local(gd, root, home))
+        .all(|gd| !fsutil::link_points_remote(gd) && git_dir_files_are_local(gd, root, home, check))
 }
 /// Whether the files git reads from the git directory `gd` (whose work tree
 /// is `top`) keep it local: none of the parts git opens first (`HEAD`,
@@ -411,7 +437,8 @@ fn git_file_is_local(root: &Path, dot_git: &Path, home: Option<&str>) -> bool {
 /// through a link. git follows all of them, and an archive or vendored
 /// checkout can ship any of them. `home`: the share the folder the user
 /// chose is on, where pointers and values may lead ([`git_dir_is_local`]).
-fn git_dir_files_are_local(gd: &Path, top: &Path, home: Option<&str>) -> bool {
+/// The settings that name programs are judged last ([`Check::allows`]).
+fn git_dir_files_are_local(gd: &Path, top: &Path, home: Option<&str>, check: &mut Check) -> bool {
     let linked_away = |dir: &Path| {
         [
             "HEAD",
@@ -453,20 +480,29 @@ fn git_dir_files_are_local(gd: &Path, top: &Path, home: Option<&str>) -> bool {
         raw => both_forms(&gd.join(raw)),
     };
     let mut walk = GitTreeWalk::default();
+    let too_large = |walk: &GitTreeWalk, check: &mut Check| {
+        if walk.entries > GIT_TREE_ENTRIES {
+            check.refuse(Refusal::TooLarge);
+        }
+        false
+    };
     if !walk.is_local(gd) {
-        return false;
+        return too_large(&walk, check);
     }
     let mut configs = vec![gd.join("config"), gd.join("config.worktree")];
     for common in &commons {
-        if fsutil::link_points_remote(common) || linked_away(common) || !walk.is_local(common) {
+        if fsutil::link_points_remote(common) || linked_away(common) {
             return false;
         }
         let objects = common.join("objects");
-        if !alternates_are_local(&objects, 0, &mut HashMap::new(), &mut walk, &text, &remote) {
-            return false;
+        if !walk.is_local(common)
+            || !alternates_are_local(&objects, 0, &mut HashMap::new(), &mut walk, &text, &remote)
+        {
+            return too_large(&walk, check);
         }
         configs.push(common.join("config"));
     }
+    let mut paths = Vec::new();
     let mut settings = Vec::new();
     for config in &configs {
         let Some(facts) = git_config_paths(config) else {
@@ -479,6 +515,9 @@ fn git_dir_files_are_local(gd: &Path, top: &Path, home: Option<&str>) -> bool {
             };
             read.push(facts);
         }
+        let shared = commons
+            .iter()
+            .any(|common| config == &common.join("config"));
         for facts in read {
             if facts
                 .remote
@@ -487,10 +526,111 @@ fn git_dir_files_are_local(gd: &Path, top: &Path, home: Option<&str>) -> bool {
             {
                 return false;
             }
-            settings.extend(facts.paths.iter().cloned());
+            for setting in &facts.settings {
+                if setting.kind.stops_every_use() {
+                    return check.refuse(Refusal::Setting(setting.name.clone(), setting.kind));
+                }
+                settings.push(Setting {
+                    shared,
+                    ..setting.clone()
+                });
+            }
+            // A folder further down is reached only through what stands
+            // there: most values name nothing.
+            let leads_away = facts.other.iter().any(|value| {
+                let Ok(value) = std::str::from_utf8(value) else {
+                    return false;
+                };
+                [top, gd].into_iter().any(|base| {
+                    let path = base.join(value);
+                    let first = Path::new(value)
+                        .components()
+                        .next()
+                        .is_some_and(|first| base.join(first).symlink_metadata().is_ok());
+                    first && fsutil::link_points_remote(&path)
+                })
+            });
+            if leads_away {
+                return false;
+            }
+            paths.extend(facts.paths.iter().cloned());
         }
     }
-    config_paths_are_local(&settings, gd, top, home)
+    if (check.uses == GitUse::WorkTrees || check.uses >= GitUse::Write)
+        && !commons
+            .iter()
+            .all(|common| linked_worktrees_are_local(common, home))
+    {
+        return false;
+    }
+    config_paths_are_local(&paths, gd, top, home)
+        && check.allows(&settings, &commons, &mut |check, source| {
+            remote_source_is_local(source, top, home, check)
+        })
+}
+/// Whether the folders of the work trees linked to the git folder `common`
+/// are on this machine (or the user's own share): `git worktree` reads each
+/// one's path from its `gitdir` file and looks at it.
+fn linked_worktrees_are_local(common: &Path, home: Option<&str>) -> bool {
+    let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
+        return true;
+    };
+    entries.flatten().all(|entry| {
+        let linked = entry.path();
+        let raw = match fsutil::read_local(&linked.join("gitdir")) {
+            Ok(raw) => raw,
+            Err(e) => return !fsutil::is_refusal(&e),
+        };
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            return false;
+        };
+        let value = text.trim();
+        !value.contains('\0')
+            && !fsutil::spelling_leaves_share(home, value.as_bytes())
+            && both_forms(&linked.join(value))
+                .iter()
+                .all(|path| !fsutil::link_points_remote(path))
+    })
+}
+/// Whether the repository on this machine that a remote's address `source`
+/// names may be read by the `git-upload-pack` that git starts there: before
+/// git 2.45 it fetched objects missing from that repository by its own
+/// configuration. git tries the path itself, then with `.git` added.
+fn remote_source_is_local(source: &str, top: &Path, home: Option<&str>, check: &mut Check) -> bool {
+    // `file:///C:/x` names `C:/x`.
+    let source = match source.strip_prefix('/') {
+        Some(rest) if cfg!(windows) && rest.as_bytes().get(1) == Some(&b':') => rest,
+        _ => source,
+    };
+    let path = top.join(source);
+    if check.depth >= 4
+        || fsutil::spelling_leaves_share(home, source.as_bytes())
+        || fsutil::leaves_share(home, &path)
+    {
+        return false;
+    }
+    let mut named = path.clone().into_os_string();
+    named.push(".git");
+    // The source is only read: its own hooks, filters and signing play no
+    // part, so no setting found there is passed on.
+    let mut inner = Check::new(GitUse::Contents);
+    inner.depth = check.depth + 1;
+    [path, PathBuf::from(named)].iter().all(|path| {
+        both_forms(path).iter().all(|path| {
+            let dot_git = path.join(".git");
+            if fsutil::link_points_remote(path) || fsutil::link_points_remote(&dot_git) {
+                return false;
+            }
+            if dot_git.is_dir() && !git_dir_files_are_local(&dot_git, path, home, &mut inner)
+                || dot_git.is_file() && !git_file_is_local(path, &dot_git, home, &mut inner)
+            {
+                return false;
+            }
+            !path.is_dir()
+                || !git_takes_as_repository(path)
+                || git_dir_files_are_local(path, path, home, &mut inner)
+        })
+    })
 }
 /// Entries one check of a repository's git folders looks at, at most; a
 /// git folder holding more is refused rather than walked further (git is
@@ -674,10 +814,14 @@ type ConfigPath = (Vec<u8>, Vec<u8>);
 struct ConfigFacts {
     /// The path-valued settings ([`PATH_KEYS`]).
     paths: Vec<ConfigPath>,
+    /// Every other value that could be the name of a file.
+    other: Vec<Vec<u8>>,
     /// Every value (without git's path magic) spelled as a path on another
     /// machine: the caller refuses the file unless each one is on the share
     /// the user chose ([`fsutil::spelling_leaves_share`]).
     remote: Vec<Vec<u8>>,
+    /// The settings that can make git start a program or reach a host.
+    settings: Vec<Setting>,
     /// The credentials files of GitHub's checkout action it includes
     /// ([`names_checkout_credentials`]), checked by the caller
     /// ([`checkout_credentials`]).
@@ -685,13 +829,27 @@ struct ConfigFacts {
 }
 /// The path-valued settings checked for links ([`config_paths_are_local`]):
 /// `git status` reads the excludes and attributes files and works in
-/// `core.worktree`; the hook commands use `core.hooksPath`.
-const PATH_KEYS: [&[u8]; 4] = [
+/// `core.worktree`; the hook commands use `core.hooksPath`; `git diff`
+/// reads the order file and `git log` the mailmap.
+const PATH_KEYS: [&[u8]; 6] = [
     b"core.worktree",
     b"core.excludesfile",
     b"core.attributesfile",
     b"core.hookspath",
+    b"diff.orderfile",
+    b"mailmap.file",
 ];
+/// Whether a value may be the name of a file: not empty, a number, a word
+/// for true or false, an address or a ref.
+fn could_name_a_file(value: &[u8]) -> bool {
+    !value.iter().all(u8::is_ascii_digit)
+        && !value.eq_ignore_ascii_case(b"true")
+        && !value.eq_ignore_ascii_case(b"false")
+        && !value.starts_with(b"refs/")
+        && !value.starts_with(b"+refs/")
+        && !value.windows(3).any(|part| part == b"://")
+        && !value.contains(&0)
+}
 /// Whether a config entry is one that GitHub's checkout action (v6 and
 /// later) writes for its token: `includeIf.gitdir:<folder>.path`, naming a
 /// file `git-credentials-<id>.config` by its full path. Without it, every
@@ -741,12 +899,13 @@ fn checkout_credentials(
     }
     git_config_paths(file).filter(|facts| facts.credentials.is_empty())
 }
-/// Whether a git config file keeps git local: no `include.*` or
-/// `includeIf.*` key but the checkout action's
-/// ([`names_checkout_credentials`]) and no command git could run. git itself reads
+/// What a git config file holds for the checks here; `None` when git cannot
+/// read it. git itself reads
 /// it (`--no-includes`, so nothing else is opened), since its quoting,
-/// continued lines and byte order mark are easy to read differently. `Some`
-/// holds the file's path-valued settings ([`PATH_KEYS`]), checked by the
+/// continued lines and byte order mark are easy to read differently. The
+/// facts are the settings that can make git start a program or read another
+/// file ([`Kind`]; the checkout action's `includeIf`,
+/// [`names_checkout_credentials`], is kept apart), the file's path-valued settings ([`PATH_KEYS`]), checked by the
 /// caller against links, and its values that name a network path, which the
 /// caller refuses unless they are on the user's own share. The answer is
 /// kept per file content, as a sync and each answer ask again.
@@ -790,8 +949,10 @@ fn git_config_paths(path: &Path) -> Option<std::sync::Arc<ConfigFacts>> {
         Ok(output) if output.success => {
             let mut paths = Vec::new();
             let mut remote = Vec::new();
+            let mut other = Vec::new();
+            let mut settings = Vec::new();
             let mut credentials = Vec::new();
-            let local = output
+            let readable = output
                 .stdout
                 .split(|b| *b == 0)
                 .filter(|e| !e.is_empty())
@@ -800,9 +961,15 @@ fn git_config_paths(path: &Path) -> Option<std::sync::Arc<ConfigFacts>> {
                         Some(at) => (&entry[..at], &entry[at + 1..]),
                         None => (entry, &entry[entry.len()..]),
                     };
+                    // A name that is not Unicode is not judged here.
+                    let Ok(name) = std::str::from_utf8(key) else {
+                        return false;
+                    };
                     let key = key.to_ascii_lowercase();
                     if PATH_KEYS.contains(&key.as_slice()) {
                         paths.push((key.clone(), value.to_vec()));
+                    } else if could_name_a_file(value) {
+                        other.push(value.to_vec());
                     }
                     let path = without_path_magic(value.trim_ascii());
                     if fsutil::remote_spelling(path) {
@@ -812,14 +979,22 @@ fn git_config_paths(path: &Path) -> Option<std::sync::Arc<ConfigFacts>> {
                         credentials.push(value.to_vec());
                         return true;
                     }
-                    !key.starts_with(b"include.")
-                        && !key.starts_with(b"includeif.")
-                        && !runs_a_command(&key, value.trim_ascii())
+                    if let Some(kind) = Kind::of(&name.to_ascii_lowercase(), value.trim_ascii()) {
+                        settings.push(Setting {
+                            name: name.to_owned(),
+                            kind,
+                            value: value.trim_ascii().to_vec(),
+                            shared: false,
+                        });
+                    }
+                    true
                 });
-            local.then(|| {
+            readable.then(|| {
                 std::sync::Arc::new(ConfigFacts {
                     paths,
                     remote,
+                    other,
+                    settings,
                     credentials,
                 })
             })
@@ -1023,36 +1198,10 @@ fn home_value_stays(rest: &[u8]) -> bool {
                 .all(|form| !fsutil::chosen_folder_leads_away(form))
         })
 }
-/// Whether a config key (lowercased) names a command that the git commands
-/// Graphicle runs (`status`, `ls-files`, `rev-parse`, `config`) may start: a
-/// filter driver, which `git status` runs on changed files. Settings those
-/// commands never use, such as `core.sshCommand`, stay allowed so ordinary
-/// checkouts keep git. Git LFS's
-/// own filter lines, as `git lfs install` writes them, are allowed.
-fn runs_a_command(key: &[u8], value: &[u8]) -> bool {
-    let Ok(key) = std::str::from_utf8(key) else {
-        return true;
-    };
-    if let Some(rest) = key.strip_prefix("filter.") {
-        let lfs = match rest {
-            "lfs.clean" => &b"git-lfs clean -- %f"[..],
-            "lfs.smudge" => b"git-lfs smudge -- %f",
-            "lfs.process" => b"git-lfs filter-process",
-            _ => b"",
-        };
-        let command = [".clean", ".smudge", ".process"]
-            .iter()
-            .any(|end| rest.ends_with(end));
-        return command && value != lfs;
-    }
-    // `core.fsmonitor` is turned off on every spawn (`GIT_SAFE_ARGS`), so a
-    // checkout that sets it keeps git.
-    false
-}
 /// An empty folder of this process's own, created with a random name in the
 /// temporary folder (left there, empty, at exit), for running `git config --file` outside
 /// any repository.
-fn git_probe_folder() -> Option<PathBuf> {
+pub(crate) fn git_probe_folder() -> Option<PathBuf> {
     // The folder is held open on Unix, so its inode number is not given to
     // a folder made later under the same name.
     type Held = (tempfile::TempDir, Option<(u64, u64)>, Option<fs::File>);
@@ -1148,16 +1297,15 @@ pub fn git_tracked_path_keys(root: &Path) -> (HashSet<String>, HashSet<String>) 
     let Some(vcs) = find_vcs_root(&root) else {
         return (files, dirs);
     };
-    if !git_dir_is_local(&vcs) || !vcs.join(".git").exists() {
+    let Ok(git) = CheckedGit::open(&vcs, GitUse::Read) else {
+        return (files, dirs);
+    };
+    if !vcs.join(".git").exists() {
         return (files, dirs);
     }
     let run = process::capture(
-        Command::new("git")
-            .args(fsutil::GIT_SAFE_ARGS)
-            .arg("-C")
-            .arg(&vcs)
-            .args(["ls-files", "-z", "--cached"])
-            .env("GIT_OPTIONAL_LOCKS", "0"),
+        git.command(Command::new("git"))
+            .args(["ls-files", "-z", "--cached"]),
         Duration::from_secs(30),
     );
     let Ok(output) = run else {
@@ -1334,19 +1482,16 @@ struct GlobalExcludes {
 ///   which git takes under the repository. Such a file is never looked at on
 ///   another machine, and a link to one is refused, as before.
 fn global_excludes(vcs_root: &Path, user: &UserConfig) -> Option<GlobalExcludes> {
-    if !git_dir_is_local(vcs_root) || !vcs_root.join(".git").exists() {
+    let git = CheckedGit::open(vcs_root, GitUse::Query).ok()?;
+    if !vcs_root.join(".git").exists() {
         return None;
     }
     let run = |show_scope: bool| {
-        let mut command = Command::new("git");
+        let mut command = git.command(Command::new("git"));
         command
-            .args(fsutil::GIT_SAFE_ARGS)
-            .arg("-C")
-            .arg(vcs_root)
             .arg("config")
             .args(show_scope.then_some("--show-scope"))
-            .args(["--path", "--get", "core.excludesFile"])
-            .env("GIT_OPTIONAL_LOCKS", "0");
+            .args(["--path", "--get", "core.excludesFile"]);
         if let Some(global) = &user.global {
             command
                 .env("GIT_CONFIG_GLOBAL", global)

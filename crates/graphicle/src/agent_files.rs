@@ -131,40 +131,24 @@ pub const EXCLUDE_END: &str = "# graphicle-backups-end";
 /// The pattern the block holds.
 const EXCLUDE_PATTERN: &str = "*.graphicle-bak";
 
-/// `git -C folder <args>`'s one line of output, with the variables a Git
-/// hook sets removed; `None` when it fails.
-fn git_line(folder: &Path, args: &[&str]) -> Option<String> {
-    let mut command = crate::platform::program("git");
-    // Git refuses Windows' verbatim `\\?\` paths.
-    command
-        .arg("-C")
-        .arg(crate::platform::simplified(folder.to_path_buf()))
-        .args(args);
-    for variable in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"] {
-        command.env_remove(variable);
-    }
-    let output = command
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let text = String::from_utf8(output.stdout).ok()?;
-    let text = text.trim_end_matches(['\n', '\r']);
-    (output.status.success() && !text.is_empty() && !text.contains('\n')).then(|| text.to_string())
-}
-
 /// The working tree's top level and the exclude file of the Git repository
 /// whose working tree holds `folder`; `None` outside one (and inside a Git
-/// folder itself). Git is run only when a `.git` lies at or above `folder`.
+/// folder itself), where git is not started ([`crate::git_run`]), and when
+/// either leads to another machine. Git is run only when a `.git` lies at or
+/// above `folder`.
 pub(crate) fn work_tree(folder: &Path) -> Option<(PathBuf, PathBuf)> {
-    folder.ancestors().find(|dir| dir.join(".git").exists())?;
-    if git_line(folder, &["rev-parse", "--is-inside-work-tree"])? != "true" {
+    use crate::git_hooks::{git, leads_away, top_level};
+    // `symlink_metadata`: a `.git` that is a link is not followed here.
+    folder
+        .ancestors()
+        .find(|dir| dir.join(".git").symlink_metadata().is_ok())?;
+    if git(folder, &["rev-parse", "--is-inside-work-tree"])? != "true" {
         return None;
     }
-    let root = PathBuf::from(git_line(folder, &["rev-parse", "--show-toplevel"])?);
-    let exclude = git_line(&root, &["rev-parse", "--git-path", "info/exclude"])?;
-    let exclude = root.join(exclude);
-    Some((root.canonical().unwrap_or(root), exclude))
+    let printed = git(folder, &["rev-parse", "--show-toplevel"])?;
+    let root = top_level(folder, &printed)?;
+    let exclude = root.join(git(&root, &["rev-parse", "--git-path", "info/exclude"])?);
+    (!leads_away(&root, &exclude)).then_some((root, exclude))
 }
 
 /// The lines `start..end` of the backups block in an exclude file's lines.
