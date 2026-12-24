@@ -181,7 +181,7 @@ reads and memory on that project (the SDK's `Tools` likewise, unless built
 with `cross_project=True`), but its graph tools and graph-history tools read
 another project the key can read when `repo` names it; to keep an agent to
 one project, give it its own key and revoke that key's access to the other
-projects with `graph.access`.
+projects with `graph.access`, also to each one you add later.
 [docs/mcp.md](../../docs/mcp.md#several-projects-in-one-connection) has the
 details. Answers still read one project.
 
@@ -400,7 +400,10 @@ owner registers a provider OAuth application once in **Connect account →
 Application setup**, then authorizes it in the browser. Client credentials and
 source/model tokens are encrypted in the local workspace vault. The device
 vault key is a private file; this is not an OS Keychain or cloud KMS
-integration. Environment-variable credentials remain available for automation.
+integration. A script saves a token with `credential.store` and uses the
+`secret:` reference it returns. The name of an environment variable counts only
+in the configuration file of whoever runs Graphicle (a model profile's
+`key_env`, a Redis worker's queue file), never in a workspace's own settings.
 
 Teammates use separate expiring keys through **Workspace access**, each with
 its own role, optional expiry and repository scope; revoking a key also

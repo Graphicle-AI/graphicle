@@ -222,6 +222,9 @@ echo '{"credential_id": "KEY_ID", "state": "revoked"}' > revoke.json
 graphicle call graph.access --project OTHER_PROJECT --arguments revoke.json
 ```
 
+A key reads every project that it is not kept from, so repeat this for each
+project you add later: a new one is open to the key at once.
+
 A key whose access to a project is revoked cannot read that project on any
 connection: a workspace search leaves it out, and its source reads and graph
 tools are refused.
