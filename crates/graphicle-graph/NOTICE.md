@@ -81,6 +81,13 @@ as upstream does since. Licenses, patches and checksummed provenance are in
 `vendor/tree-sitter-{dm,ruby}/`; `tools/vendor_patched_grammars.py` reproduces
 them from the published crates.
 
+The tree-sitter runtime (MIT, Copyright 2018 Max Brunsfeld) is retained in the
+two versions the crates of this repository need, 0.25.10 and 0.27.0, with one
+change: the paths that error recovery splits off copy a limited number of
+subtrees together. The license, the patch and checksummed provenance are in
+`vendor/tree-sitter-{0.25.10,0.27.0}/`; `tools/vendor_tree_sitter.py` reproduces
+them from the published crates.
+
 The Kotlin and PHP parsers likewise retain the exact generated C grammars of
 `tree-sitter-kotlin` 1.1.0 (MIT, Amaan Qureshi; its public ABI headers come from
 the MIT-licensed `tree-sitter-java` 0.23.5) and `tree-sitter-php` 0.24.1 (MIT),

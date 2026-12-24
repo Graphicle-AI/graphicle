@@ -1,0 +1,31 @@
+--- a/src/stack.c
++++ b/src/stack.c
+@@ -11,6 +11,10 @@
+ #define MAX_LINK_COUNT 8
+ #define MAX_NODE_POOL_SIZE 50
+ #define MAX_ITERATOR_COUNT 64
++// The most subtrees that one walk of the stack copies for the paths it splits
++// off. Without a limit a long ambiguous text that ends in an error takes
++// memory that grows with the square of its length.
++#define MAX_COPIED_SUBTREE_COUNT (1u << 22)
+ 
+ #if defined _WIN32 && !defined __GNUC__
+ #define forceinline __forceinline
+@@ -339,6 +343,7 @@
+     .is_pending = true,
+   };
+ 
++  uint32_t copied_subtree_count = 0;
+   bool include_subtrees = false;
+   if (goal_subtree_count >= 0) {
+     include_subtrees = true;
+@@ -389,6 +394,9 @@
+           if (self->iterators.size >= MAX_ITERATOR_COUNT) continue;
+           link = node->links[j];
+           StackIterator current_iterator = *array_get(&self->iterators, i);
++          uint32_t subtree_count = current_iterator.subtrees.size;
++          if (subtree_count > MAX_COPIED_SUBTREE_COUNT - copied_subtree_count) continue;
++          copied_subtree_count += subtree_count;
+           array_push(&self->iterators, current_iterator);
+           next_iterator = array_back(&self->iterators);
+           ts_subtree_array_copy(next_iterator->subtrees, &next_iterator->subtrees);

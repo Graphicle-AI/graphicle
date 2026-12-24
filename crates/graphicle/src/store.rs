@@ -979,7 +979,7 @@ impl Store {
             // Whoever had the old key could have made some of these.
             let others = rows(
                 db,
-                "SELECT id,label,role,created_at,expires_at FROM credentials WHERE workspace_id=? AND revoked_at IS NULL ORDER BY created_at DESC,id",
+                "SELECT id,label,role,memory_namespace,created_at,expires_at FROM credentials WHERE workspace_id=? AND revoked_at IS NULL ORDER BY created_at DESC,id",
                 [workspace],
             )?;
             keep(&fresh)?;

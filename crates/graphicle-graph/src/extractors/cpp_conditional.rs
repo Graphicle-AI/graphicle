@@ -578,9 +578,7 @@ fn has_error(source: &[u8]) -> bool {
     if parser.set_language(&cpp_language()).is_err() {
         return true;
     }
-    parser
-        .parse(source, None)
-        .is_none_or(|tree| tree.root_node().has_error())
+    super::base::parse(&mut parser, source).is_none_or(|tree| tree.root_node().has_error())
 }
 
 /// One branch view: the selected groups' directives and every branch not

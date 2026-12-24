@@ -621,7 +621,7 @@ fn hidden_cross_edges(
     p: &crate::store::Principal,
     repository: &str,
 ) -> Result<[i64; 2]> {
-    let (_, table, filter, columns) = TABLES
+    let (_, _, _, columns) = TABLES
         .iter()
         .find(|(name, ..)| *name == "cross_edges")
         .expect("the table is listed");
@@ -635,7 +635,8 @@ fn hidden_cross_edges(
         db,
         &format!(
             "SELECT CASE WHEN source_repository_id=?1 THEN target_repository_id ELSE source_repository_id END AS other, \
-             count(*) AS n,sum({lengths})+count(*)*16 AS bytes FROM {table} WHERE {filter} GROUP BY 1"
+             count(*) AS n,sum({lengths})+count(*)*16 AS bytes FROM gf_cross_edges \
+             WHERE source_repository_id=?1 OR target_repository_id=?1 GROUP BY 1"
         ),
         [repository],
     )? {

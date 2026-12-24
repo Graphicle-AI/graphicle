@@ -198,6 +198,7 @@ pub fn file_stem(path: &Path) -> String {
 /// `Node::child(i)` counts from the first child for every `i`, and in a file
 /// that does not parse one node can have a child for each token.
 pub fn each_child(node: tree_sitter::Node<'_>) -> impl Iterator<Item = tree_sitter::Node<'_>> {
+    in_time();
     let mut cursor = node.walk();
     let mut more = cursor.goto_first_child();
     std::iter::from_fn(move || {
@@ -503,7 +504,135 @@ impl Drop for TooDeepScope {
     }
 }
 
-/// `parser.parse(source, None)`, or why there is no tree: `Err(Some(depth))`
+/// How long reading one file may take in all, its parses included. Ordinary
+/// files take less than a second for a MiB. In a few shapes, thousands of
+/// members below hundreds of nested classes for one, the walk of a small file
+/// would take hours: a node of the runtime is asked for its parent from the
+/// root down.
+fn file_time(bytes: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(120 + 60 * (bytes >> 20))
+}
+
+thread_local! {
+    /// When the file being extracted on this thread ([`FileTime`]) is given up.
+    static FILE_ENDS: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+    static STEPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// What the extraction of a file unwinds with once its time is over
+/// ([`in_time`]); caught at the file.
+pub struct TookTooLong;
+
+/// The extraction of one file on this thread, for at most [`file_time`].
+pub struct FileTime {
+    outer: Option<std::time::Instant>,
+}
+
+impl FileTime {
+    pub fn begin(path: &Path) -> Self {
+        let bytes = std::fs::metadata(path).map_or(0, |file| file.len());
+        Self::of(file_time(bytes))
+    }
+
+    pub(crate) fn of(limit: std::time::Duration) -> Self {
+        let outer = FILE_ENDS.get();
+        let ends = std::time::Instant::now() + limit;
+        FILE_ENDS.set(Some(outer.map_or(ends, |outer| outer.min(ends))));
+        Self { outer }
+    }
+}
+
+impl Drop for FileTime {
+    fn drop(&mut self) {
+        FILE_ENDS.set(self.outer);
+    }
+}
+
+/// Unwinds with [`TookTooLong`] when the file being extracted on this thread
+/// has had its time. Called for the nodes an extractor looks at; the clock is
+/// read for every 256th.
+#[inline]
+pub fn in_time() {
+    let step = STEPS.get().wrapping_add(1);
+    STEPS.set(step);
+    if step & 0xff == 0 {
+        give_up_when_late();
+    }
+}
+
+fn give_up_when_late() {
+    if FILE_ENDS
+        .get()
+        .is_some_and(|ends| std::time::Instant::now() > ends)
+    {
+        // Not again while this unwinds.
+        FILE_ENDS.set(None);
+        std::panic::resume_unwind(Box::new(TookTooLong));
+    }
+}
+
+/// How long one parse may take: a file of ordinary code takes less than a
+/// second for a MiB, but some grammars read a text that never closes a comment
+/// or a bracket again from its start for every token.
+fn parse_time(bytes: usize) -> std::time::Duration {
+    std::time::Duration::from_secs(20 + 20 * (bytes >> 20) as u64)
+}
+
+/// `parser.parse(source, None)`, `None` also when the parser needs longer than
+/// [`parse_time`]. While a file is extracted ([`FileTime`]), such a parse ends
+/// that file's extraction. Every parse of a file goes through here.
+pub fn parse(
+    parser: &mut tree_sitter::Parser,
+    source: impl AsRef<[u8]>,
+) -> Option<tree_sitter::Tree> {
+    let source = source.as_ref();
+    parse_for(parser, source, parse_time(source.len()))
+}
+
+fn parse_for(
+    parser: &mut tree_sitter::Parser,
+    source: &[u8],
+    limit: std::time::Duration,
+) -> Option<tree_sitter::Tree> {
+    let started = std::time::Instant::now();
+    let mut watch = |_: &tree_sitter::ParseState| Go::unless(started.elapsed() > limit);
+    let tree = parser.parse_with_options(
+        &mut |at, _| source.get(at..).unwrap_or_default(),
+        None,
+        Some(tree_sitter::ParseOptions::new().progress_callback(&mut watch)),
+    );
+    if tree.is_none() {
+        // The next parse would go on with this one.
+        parser.reset();
+        if started.elapsed() > limit && FILE_ENDS.take().is_some() {
+            std::panic::resume_unwind(Box::new(TookTooLong));
+        }
+    }
+    tree
+}
+
+/// What the runtime's progress callback answers: whether to stop, up to 0.25,
+/// and whether to go on since.
+trait Go {
+    fn unless(stop: bool) -> Self;
+}
+impl Go for bool {
+    fn unless(stop: bool) -> Self {
+        stop
+    }
+}
+impl Go for std::ops::ControlFlow<()> {
+    fn unless(stop: bool) -> Self {
+        if stop {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+}
+
+/// [`parse`], or why there is no tree: `Err(Some(depth))`
 /// for a tree that nests deeper than [`MAX_TREE_DEPTH`] (refused, and noted
 /// for the file being extracted), `Err(None)` when the parser produced none.
 /// For the tree an extractor walks; a speculative re-parse whose refusal
@@ -513,7 +642,7 @@ pub fn parse_checked(
     parser: &mut tree_sitter::Parser,
     source: impl AsRef<[u8]>,
 ) -> std::result::Result<tree_sitter::Tree, Option<usize>> {
-    let tree = parser.parse(source, None).ok_or(None)?;
+    let tree = parse(parser, source).ok_or(None)?;
     if let Some(depth) = too_deep(&tree) {
         note_too_deep(None, depth);
         return Err(Some(depth));
@@ -521,7 +650,7 @@ pub fn parse_checked(
     Ok(tree)
 }
 
-/// `parser.parse(source, None)`, refusing (`None`, noted for the file being
+/// [`parse`], refusing (`None`, noted for the file being
 /// extracted) a tree that nests deeper than [`MAX_TREE_DEPTH`]: every
 /// extractor that walks a tree recursively parses through this.
 pub fn parse_within_depth(
@@ -541,7 +670,7 @@ pub fn parse_or_decline(
     parser: &mut tree_sitter::Parser,
     source: impl AsRef<[u8]>,
 ) -> Option<tree_sitter::Tree> {
-    let tree = parser.parse(source, None)?;
+    let tree = parse(parser, source)?;
     too_deep(&tree).is_none().then_some(tree)
 }
 
@@ -844,6 +973,25 @@ pub(crate) fn ts_index<T: TryFrom<I>, I>(index: I) -> Option<T> {
 
 #[cfg(test)]
 mod tests {
+    /// A parse that takes longer than its limit gives no tree, and the parser
+    /// reads the next text from its start.
+    #[test]
+    fn a_parse_past_its_time_gives_no_tree() {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        let long = "x = f(1, 2)\n".repeat(20_000);
+        let none = std::time::Duration::ZERO;
+        assert!(super::parse_for(&mut parser, long.as_bytes(), none).is_none());
+        let tree = super::parse(&mut parser, "y = 1\n").unwrap();
+        assert_eq!(tree.root_node().end_byte(), 6);
+        assert!(!tree.root_node().has_error());
+        let tree = super::parse(&mut parser, &long).unwrap();
+        assert_eq!(tree.root_node().end_byte(), long.len());
+        assert!(super::parse_time(0) >= std::time::Duration::from_secs(10));
+    }
+
     use super::*;
     #[test]
     fn full_relative_path_survives_stem_creation() {

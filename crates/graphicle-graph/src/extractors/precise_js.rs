@@ -591,7 +591,7 @@ fn too_deep(path: &Path, source: &str) -> Option<usize> {
     };
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&language).ok()?;
-    let Some(tree) = parser.parse(source, None) else {
+    let Some(tree) = super::base::parse(&mut parser, source) else {
         return Some(0);
     };
     let bound = oxc_depth_bound(&tree, super::base::MAX_TREE_DEPTH);

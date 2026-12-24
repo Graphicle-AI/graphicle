@@ -49,6 +49,7 @@ pub trait KindName {
 impl KindName for Node<'_> {
     #[inline]
     fn kind_name(&self) -> &'static str {
+        super::base::in_time();
         let id = self.kind_id() as usize;
         if id >= KIND_TABLE_LIMIT {
             return leak_kind(self.kind());

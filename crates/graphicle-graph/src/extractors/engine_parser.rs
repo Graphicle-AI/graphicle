@@ -122,9 +122,8 @@ pub fn parse(config: &LanguageConfig, source: &[u8]) -> Result<Parsed> {
     if !source.is_empty() && !source.ends_with(b"\n") {
         source.push(b'\n');
     }
-    let tree = parser
-        .parse(&source, None)
-        .ok_or("Native parser did not produce a tree")?;
+    let tree =
+        super::base::parse(&mut parser, &source).ok_or("Native parser did not produce a tree")?;
     if let Some(depth) = super::base::too_deep(&tree) {
         super::base::note_too_deep(None, depth);
         return Err(format!(

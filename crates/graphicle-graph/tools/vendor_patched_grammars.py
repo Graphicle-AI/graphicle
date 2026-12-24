@@ -119,47 +119,52 @@ def patched(text, patch):
     return text
 
 
-for language, spec in SPECS.items():
-    name = f"tree-sitter-{language}"
-    target = ROOT / "vendor" / name
-    url, crate = archive(name, spec["version"], spec["sha256"])
-    files = {}
+def main():
+    for language, spec in SPECS.items():
+        name = f"tree-sitter-{language}"
+        target = ROOT / "vendor" / name
+        url, crate = archive(name, spec["version"], spec["sha256"])
+        files = {}
 
-    def save(relative, blob):
-        path = target / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(blob)
-        files[relative] = digest(blob)
+        def save(relative, blob):
+            path = target / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(blob)
+            files[relative] = digest(blob)
 
-    def member(relative):
-        return crate.extractfile(f"{name}-{spec['version']}/{relative}").read()
+        def member(relative):
+            return crate.extractfile(f"{name}-{spec['version']}/{relative}").read()
 
-    if language == "ruby":
-        licence = next((ROOT.parent / "graphicle-memory/licenses/grammars").glob("tree-sitter__tree-sitter-ruby__*.txt"))
-        save("LICENSE", licence.read_bytes())
-    else:
-        save("LICENSE", member("LICENSE"))
-    save("grammar/parser.c", member("src/parser.c"))
-    published = member("src/scanner.c")
-    patch_name, patch = spec["patch"]
-    save("grammar/scanner.c", patched(published.decode(), patch).encode())
-    for header in HEADERS:
-        save(f"grammar/tree_sitter/{header}", member(f"src/tree_sitter/{header}"))
-    save(patch_name, patch.encode())
-    receipt = {
-        "url": url,
-        "sha256": spec["sha256"],
-        "files": dict(sorted(files.items())),
-        "patched": {
-            "grammar/scanner.c": {
-                "upstream_sha256": digest(published),
-                "patch": patch_name,
-                "patch_sha256": digest(patch.encode()),
-                "patch_source": spec["patch_source"],
-            }
-        },
-        "note": spec["note"],
-        "grammar": {"repo": spec["repo"], "version": spec["version"], "rev": spec["rev"]},
-    }
-    (target / "SOURCE.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    print(f"{name} {spec['version']}: {len(files)} files")
+        if language == "ruby":
+            licence = next((ROOT.parent / "graphicle-memory/licenses/grammars").glob("tree-sitter__tree-sitter-ruby__*.txt"))
+            save("LICENSE", licence.read_bytes())
+        else:
+            save("LICENSE", member("LICENSE"))
+        save("grammar/parser.c", member("src/parser.c"))
+        published = member("src/scanner.c")
+        patch_name, patch = spec["patch"]
+        save("grammar/scanner.c", patched(published.decode(), patch).encode())
+        for header in HEADERS:
+            save(f"grammar/tree_sitter/{header}", member(f"src/tree_sitter/{header}"))
+        save(patch_name, patch.encode())
+        receipt = {
+            "url": url,
+            "sha256": spec["sha256"],
+            "files": dict(sorted(files.items())),
+            "patched": {
+                "grammar/scanner.c": {
+                    "upstream_sha256": digest(published),
+                    "patch": patch_name,
+                    "patch_sha256": digest(patch.encode()),
+                    "patch_source": spec["patch_source"],
+                }
+            },
+            "note": spec["note"],
+            "grammar": {"repo": spec["repo"], "version": spec["version"], "rev": spec["rev"]},
+        }
+        (target / "SOURCE.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        print(f"{name} {spec['version']}: {len(files)} files")
+
+
+if __name__ == "__main__":
+    main()

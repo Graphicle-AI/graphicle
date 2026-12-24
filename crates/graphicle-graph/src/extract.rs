@@ -318,6 +318,7 @@ fn extract_file_here(path: &Path, root: Option<&Path>) -> Value {
         return json!({"nodes":[],"edges":[]});
     };
     let too_deep = extractors::base::TooDeepScope::begin(path);
+    let time = extractors::base::FileTime::begin(path);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match kind.as_str() {
         "mcp_config" => Ok(crate::mcp_ingest::extract_mcp_config(path)),
         "package_manifest" => crate::manifest_ingest::extract_package_manifest(path),
@@ -336,6 +337,7 @@ fn extract_file_here(path: &Path, root: Option<&Path>) -> Value {
             }
         }
     }));
+    drop(time);
     // A tree nested deeper than the extractors walk was refused: the file is
     // skipped whatever the extractor made of the refusal (upstream's
     // RecursionError skip).
@@ -354,6 +356,15 @@ fn extract_file_here(path: &Path, root: Option<&Path>) -> Value {
         Ok(Err(e)) => {
             log::warn!("skipped {}: {e}", path.display());
             json!({"nodes":[],"edges":[],"error":e})
+        }
+        Err(cause) if cause.is::<extractors::base::TookTooLong>() => {
+            log::warn!(
+                "skipped {}: reading it takes too long (deeply nested or unfinished code)",
+                path.display()
+            );
+            content_failure(
+                json!({"nodes":[],"edges":[],"error":"reading the file takes too long"}),
+            )
         }
         Err(_) => json!({"nodes":[],"edges":[],"error":"native extraction failed"}),
     }
@@ -4445,6 +4456,28 @@ mod tests {
             );
         }
         assert_eq!(near, far);
+    }
+
+    /// A file whose reading takes longer than its time is left out and named,
+    /// as one that nests too deep; the next one has its own time.
+    #[test]
+    fn a_file_past_its_time_is_left_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("Many.java");
+        let fields = (0..400)
+            .map(|i| format!("  Other{i} field{i};\n"))
+            .collect::<String>();
+        std::fs::write(&path, format!("class Many {{\n{fields}}}\n")).unwrap();
+        {
+            let _over = extractors::base::FileTime::of(std::time::Duration::ZERO);
+            let refused = extract_file_here(&path, None);
+            assert_eq!(refused["error"], "reading the file takes too long");
+            assert_eq!(refused[CONTENT_FAILURE], true);
+            assert_eq!(refused["nodes"], json!([]));
+        }
+        let read = extract_file_here(&path, None);
+        assert!(read.get("error").is_none(), "{}", read["error"]);
+        assert!(read["nodes"].as_array().unwrap().len() > 400);
     }
 
     /// The failed sources whose failure their content decides: a YAML file

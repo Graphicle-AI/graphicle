@@ -336,7 +336,7 @@ impl<'v> RustModulePaths<'_, 'v> {
             parser
                 .set_language(&tree_sitter_rust::LANGUAGE.into())
                 .ok()?;
-            let tree = parser.parse(source, None)?;
+            let tree = crate::extractors::base::parse(&mut parser, source)?;
             let root = tree.root_node();
             let mut cursor = root.walk();
             let names = root
