@@ -1136,7 +1136,7 @@ details.create[open] > summary::after { transform: rotate(180deg); }
 
 .content { width: 100%; max-width: 1200px; margin: 0 auto; padding: 28px 32px 72px; }
 
-#notice {
+#notice, #dialog-notice {
   display: flex;
   align-items: flex-start;
   gap: 10px;
@@ -1152,7 +1152,7 @@ details.create[open] > summary::after { transform: rotate(180deg); }
   animation: rise var(--base) var(--ease);
 }
 
-#notice::before {
+#notice::before, #dialog-notice::before {
   content: "";
   width: 16px;
   height: 16px;
@@ -1163,9 +1163,11 @@ details.create[open] > summary::after { transform: rotate(180deg); }
   mask: var(--mask-info) center / 16px no-repeat;
 }
 
-#notice.error { border-color: var(--error-line); background: var(--error-bg); color: var(--error-text); }
+#notice.error, #dialog-notice.error { border-color: var(--error-line); background: var(--error-bg); color: var(--error-text); }
 
-#notice.error::before {
+#dialog-notice { margin: 16px 0 0; }
+
+#notice.error::before, #dialog-notice.error::before {
   background: var(--error);
   -webkit-mask-image: var(--mask-alert);
   mask-image: var(--mask-alert);

@@ -55,8 +55,9 @@ function snippet(root, title, code) {
 async function loadWorkspaceView(view) {
   const root = $("#workspace-" + view), scope = scopeNow(), ticket = ++workspaceLoad;
   if (!state.project && view !== "usage") {
+    if (!can("collect")) { empty(root, "No project is open to you", "Your workspace owner decides which projects you can read."); return; }
     empty(root, "Make room for your next project", "Bring in a repository or source documents. Graphicle connects the evidence, changes and memory in one place.");
-    if (can("collect")) root.firstElementChild.append(button("Create your first project", newProject, ""));
+    root.firstElementChild.append(button("Create your first project", newProject, ""));
     root.firstElementChild.append(linkTo("Read the quickstart", "/docs"));
     return;
   }
