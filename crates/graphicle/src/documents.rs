@@ -7,8 +7,14 @@ use crate::{
     string,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use calamine::{Reader, open_workbook_auto_from_rs};
-use quick_xml::{Reader as XmlReader, events::Event};
+use calamine::{
+    Cell, CellType, Data, DataRef, Ods, Range, Reader, Sheets, Xls, Xlsb, Xlsx, XlsxError,
+};
+use quick_xml::{
+    Reader as XmlReader,
+    events::{BytesStart, Event},
+    name::QName,
+};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -397,224 +403,356 @@ fn html_text(bytes: &[u8]) -> Result<String> {
         .map_err(|_| Error::bad("HTML conversion failed"))?;
     bounded(text)
 }
-/// Most cells a spreadsheet's part may lay out, empty ones between the filled
-/// ones included.
+/// Most cells a sheet may span from its first filled cell to its last, the
+/// empty ones between them included: the reader lays all of them out.
 const SHEET_CELLS: u64 = 200_000;
-/// Most cells the rows of an OpenDocument part may hold in all.
+/// Most cells the tables of an OpenDocument spreadsheet may span in all.
 const OPEN_DOCUMENT_CELLS: u64 = 5_000_000;
+/// The text and formulas that take the room of one more cell there, in bytes.
+const OPEN_DOCUMENT_CELL_TEXT: u64 = 64;
+/// How a compound file begins, the container of an `.xls` workbook.
+const COMPOUND_FILE: &[u8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1";
 
-/// A reader that goes on wherever the spreadsheet library's own does, past a
-/// wrong end tag for one, so that both see the same cells.
-fn sheet_reader(xml: &[u8]) -> XmlReader<&[u8]> {
+fn invalid_sheet_xml() -> Error {
+    Error::bad("Invalid spreadsheet XML")
+}
+
+/// The next part of `content.xml`. The reader goes on wherever the
+/// spreadsheet library's own does, past a wrong end tag for one, and gives an
+/// empty element as a start and an end, so that both see the same cells.
+fn sheet_event<'a>(reader: &mut XmlReader<&'a [u8]>) -> Result<Event<'a>> {
+    match reader.read_event() {
+        Ok(Event::DocType(_)) => Err(Error::bad(
+            "Spreadsheet external entities are not supported",
+        )),
+        Ok(event) => Ok(event),
+        Err(_) => Err(invalid_sheet_xml()),
+    }
+}
+
+/// The attributes of an element as the spreadsheet library takes them apart:
+/// a name is all that stands before the `=`.
+fn sheet_attributes<'a>(element: &'a BytesStart<'_>) -> Result<Vec<(&'a str, &'a str)>> {
+    let mut rest = std::str::from_utf8(element.attributes_raw())
+        .map_err(|_| invalid_sheet_xml())?
+        .trim_ascii_start();
+    let mut attributes = Vec::new();
+    while !rest.is_empty() {
+        let (name, value) = rest.split_once('=').ok_or_else(invalid_sheet_xml)?;
+        let value = value.trim_ascii_start();
+        let quote = value
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '"' | '\''))
+            .ok_or_else(invalid_sheet_xml)?;
+        let (value, after) = value[1..].split_once(quote).unwrap_or((&value[1..], ""));
+        attributes.push((name.trim_ascii_end(), value));
+        rest = after.trim_ascii_start();
+    }
+    Ok(attributes)
+}
+
+/// The number the attribute `name` gives, 1 without it.
+fn sheet_count(element: &BytesStart<'_>, name: &str) -> Result<u64> {
+    let attributes = sheet_attributes(element)?;
+    let Some((_, value)) = attributes.iter().find(|(key, _)| *key == name) else {
+        return Ok(1);
+    };
+    quick_xml::escape::unescape(value)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(invalid_sheet_xml)
+}
+
+/// Refuse an OpenDocument spreadsheet whose tables would unfold into more
+/// than [`OPEN_DOCUMENT_CELLS`] cells. The library lays every table out while
+/// it opens the file, so this reads `content.xml` first, element by element
+/// as the library does (calamine 0.39, `ods.rs`), and only counts.
+fn open_document_cells(xml: &[u8]) -> Result<()> {
     let mut reader = XmlReader::from_reader(xml);
     let config = reader.config_mut();
     config.check_end_names = false;
     config.check_comments = false;
     config.allow_unmatched_ends = true;
-    reader
-}
-
-/// Refuse a worksheet (`<row>` and `<c>`) whose cells lie so far apart that
-/// the reader's dense range would be huge. A row or a cell without an address
-/// follows the one before it. A part that is not `known` to be a worksheet is
-/// read as one from its `<sheetData>` on: other parts (the calculation chain)
-/// have a `<c>` of their own.
-fn sheet_coordinates(xml: &[u8], known: bool) -> Result<()> {
-    let invalid = || Error::bad("Invalid spreadsheet coordinate");
-    let address = |element: &quick_xml::events::BytesStart<'_>| -> Result<Option<(u64, u64)>> {
-        for attribute in element.attributes() {
-            let attribute = attribute.map_err(|_| invalid())?;
-            if attribute.key.as_ref() != b"r" {
-                continue;
-            }
-            let (mut column, mut row) = (0u64, 0u64);
-            for b in attribute.value.iter() {
-                if b.is_ascii_alphabetic() {
-                    column = column
-                        .saturating_mul(26)
-                        .saturating_add((b.to_ascii_uppercase() - b'A' + 1) as u64);
-                } else if b.is_ascii_digit() {
-                    row = row.saturating_mul(10).saturating_add((b - b'0') as u64);
-                } else {
-                    return Err(invalid());
-                }
-            }
-            return Ok(Some((column, row)));
-        }
-        Ok(None)
-    };
-    let mut reader = sheet_reader(xml);
-    let (mut row, mut column) = (0u64, 0u64);
-    let (mut max_row, mut max_column) = (0u64, 0u64);
-    let mut sheet = known;
+    config.expand_empty_elements = true;
+    let mut cells = 0;
     loop {
-        match reader.read_event() {
-            Ok(Event::Start(e) | Event::Empty(e)) => match e.local_name().as_ref() {
-                b"sheetData" => sheet = true,
-                _ if !sheet => {}
-                b"row" => {
-                    row = address(&e)?.map_or(row.saturating_add(1), |(_, row)| row);
-                    column = 0;
-                }
-                b"c" => {
-                    (column, row) = address(&e)?.unwrap_or((column.saturating_add(1), row));
-                    max_row = max_row.max(row);
-                    max_column = max_column.max(column);
-                    if max_row.saturating_mul(max_column) > SHEET_CELLS {
-                        return Err(Error::bad("Spreadsheet coordinate limit reached"));
-                    }
-                }
-                _ => {}
-            },
-            Ok(Event::DocType(_)) if known => {
-                return Err(Error::bad(
-                    "Spreadsheet external entities are not supported",
-                ));
+        match sheet_event(&mut reader)? {
+            Event::Start(e)
+                if e.name().as_ref() == b"table:table"
+                    && sheet_attributes(&e)?
+                        .iter()
+                        .any(|(name, _)| *name == "table:name") =>
+            {
+                cells = open_document_table(&mut reader, cells)?;
             }
-            Ok(Event::Eof) => return Ok(()),
-            // A part that is no sheet may be anything.
-            Err(_) if !sheet => return Ok(()),
-            Err(_) => return Err(Error::bad("Invalid spreadsheet XML")),
+            Event::Eof => return Ok(()),
             _ => {}
         }
     }
 }
 
-/// Refuse an OpenDocument sheet whose repeated rows and cells would unfold
-/// into a huge table. Empty cells at the end of a row take no room.
-fn open_document_cells(xml: &[u8]) -> Result<()> {
-    let repeated = |element: &quick_xml::events::BytesStart<'_>, name: &[u8]| -> u64 {
-        element
-            .attributes()
-            .flatten()
-            .find(|attribute| attribute.key.local_name().as_ref() == name)
-            .and_then(|attribute| {
-                std::str::from_utf8(&attribute.value)
-                    .ok()?
-                    .trim()
-                    .parse()
-                    .ok()
-            })
-            .unwrap_or(1)
-    };
-    let filled = |element: &quick_xml::events::BytesStart<'_>| {
-        element.attributes().flatten().any(|attribute| {
-            matches!(
-                attribute.key.local_name().as_ref(),
-                b"formula"
-                    | b"value"
-                    | b"value-type"
-                    | b"string-value"
-                    | b"date-value"
-                    | b"time-value"
-                    | b"boolean-value"
-            )
-        })
-    };
-    let mut reader = sheet_reader(xml);
-    let (mut rows, mut width, mut empty, mut total) = (1u64, 0u64, 0u64, 0u64);
+/// The cells of the tables up to the end of this one, `before` it included.
+/// A table takes the rows from its first filled one to its last, each as wide
+/// as the widest, and while it is read each row up to its last cell; empty
+/// rows after the last filled one, and an empty last cell, take no room.
+fn open_document_table(reader: &mut XmlReader<&[u8]>, before: u64) -> Result<u64> {
+    let (mut rows, mut empty, mut width) = (0u64, 0u64, 0u64);
+    let (mut held, mut text, mut cells) = (0u64, 0u64, before);
     loop {
-        match reader.read_event() {
-            Ok(Event::Start(e) | Event::Empty(e)) => match e.local_name().as_ref() {
-                b"table-row" => {
-                    (rows, width, empty) = (repeated(&e, b"number-rows-repeated"), 0, 0);
+        match sheet_event(reader)? {
+            Event::Start(e) if e.name().as_ref() == b"table:table-row" => {
+                let repeated = sheet_count(&e, "table:number-rows-repeated")?.max(1);
+                let row = open_document_row(reader)?;
+                held = held.saturating_add(row.held);
+                if row.filled > 0 {
+                    rows = rows.saturating_add(empty).saturating_add(repeated);
+                    empty = 0;
+                    width = width.max(row.filled);
+                    // Once as it is read, and once for each row laid out.
+                    text = text.saturating_add(row.text.saturating_mul(repeated.saturating_add(1)));
+                } else if rows > 0 {
+                    empty = empty.saturating_add(repeated);
                 }
-                b"table-cell" | b"covered-table-cell" => {
-                    let cells = repeated(&e, b"number-columns-repeated").min(16_384);
-                    if filled(&e) {
-                        width = width.saturating_add(empty).saturating_add(cells);
-                        empty = 0;
-                        total = total
-                            .saturating_add(width.min(16_384).saturating_mul(rows.min(1_048_576)));
-                        if total > OPEN_DOCUMENT_CELLS {
-                            return Err(Error::bad("Spreadsheet cell limit reached"));
+                cells = before
+                    .saturating_add(held.max(rows.saturating_mul(width)))
+                    .saturating_add(text / OPEN_DOCUMENT_CELL_TEXT);
+                if cells > OPEN_DOCUMENT_CELLS {
+                    return Err(Error::bad(format!(
+                        "Spreadsheet cell limit reached: its tables unfold into more than {} cells",
+                        crate::limits::grouped(OPEN_DOCUMENT_CELLS as usize)
+                    )));
+                }
+            }
+            Event::End(e) if e.name().as_ref() == b"table:table" => return Ok(cells),
+            Event::Eof => return Err(invalid_sheet_xml()),
+            _ => {}
+        }
+    }
+}
+
+/// What one row of an OpenDocument table takes.
+#[derive(Default)]
+struct OpenDocumentRow {
+    /// Cells held while the table is read: all but an empty last one.
+    held: u64,
+    /// Cells up to the last filled one; 0 for an empty row.
+    filled: u64,
+    /// Bytes of text and formulas, a repeated cell's each time.
+    text: u64,
+}
+
+fn open_document_row(reader: &mut XmlReader<&[u8]>) -> Result<OpenDocumentRow> {
+    let (mut row, mut column) = (OpenDocumentRow::default(), 0u64);
+    loop {
+        match sheet_event(reader)? {
+            Event::Start(e) if open_document_cell_name(e.name()) => {
+                let repeated = sheet_count(&e, "table:number-columns-repeated")?;
+                let content = open_document_cell(reader, &e)?;
+                let start = column;
+                // The library keeps no more columns than this.
+                column = column.saturating_add(repeated).min(16_384);
+                row.held = start;
+                if let Some(text) = content {
+                    row.held = column;
+                    row.filled = column;
+                    row.text = row.text.saturating_add(text.saturating_mul(column - start));
+                }
+            }
+            Event::End(e) if e.name().as_ref() == b"table:table-row" => return Ok(row),
+            Event::Eof => return Err(invalid_sheet_xml()),
+            _ => {}
+        }
+    }
+}
+
+fn open_document_cell_name(name: QName<'_>) -> bool {
+    matches!(
+        name.as_ref(),
+        b"table:table-cell" | b"table:covered-table-cell"
+    )
+}
+
+/// The bytes of text and formula that a cell holds, `None` for an empty cell.
+/// The reader then stands after the cell.
+fn open_document_cell(reader: &mut XmlReader<&[u8]>, cell: &BytesStart<'_>) -> Result<Option<u64>> {
+    let (mut value, mut is_text, mut is_error, mut formula) = (None, false, false, 0);
+    for (name, given) in sheet_attributes(cell)? {
+        match name {
+            "office:value"
+            | "office:boolean-value"
+            | "office:string-value"
+            | "office:date-value"
+            | "office:time-value" => {
+                value = value.or(Some((name, given)));
+            }
+            "office:value-type" => is_text = given == "string",
+            "calcext:value-type" => is_error = given == "error",
+            "table:formula" => formula = given.len() as u64,
+            _ => {}
+        }
+    }
+    let written =
+        (value.is_none() && is_text) || (is_error && value == Some(("office:string-value", "")));
+    if !written {
+        reader
+            .read_to_end(cell.name())
+            .map_err(|_| invalid_sheet_xml())?;
+        let text = value.map(|(_, given)| given.len() as u64);
+        return Ok(match (text, formula) {
+            (None, 0) => None,
+            (text, formula) => Some(text.unwrap_or(0) + formula),
+        });
+    }
+    // The value is the cell's own text, without a comment on it.
+    let mut text = formula;
+    loop {
+        let more = match sheet_event(reader)? {
+            Event::Text(e) => e.len() as u64,
+            Event::GeneralRef(e) if e.starts_with(b"#") => 4,
+            Event::GeneralRef(_) => 1,
+            Event::Start(e) => match e.name().as_ref() {
+                b"text:s" => sheet_count(&e, "text:c")?,
+                b"text:p" | b"text:tab" | b"text:line-break" => 1,
+                b"office:annotation" => {
+                    loop {
+                        match sheet_event(reader)? {
+                            Event::End(e) if e.name().as_ref() == b"office:annotation" => break,
+                            Event::Eof => return Err(invalid_sheet_xml()),
+                            _ => {}
                         }
-                        // Counted: the row goes on from here.
-                        width = 0;
-                    } else {
-                        empty = empty.saturating_add(cells);
                     }
+                    0
                 }
-                _ => {}
+                _ => 0,
             },
-            Ok(Event::DocType(_)) => {
-                return Err(Error::bad(
-                    "Spreadsheet external entities are not supported",
-                ));
-            }
-            Ok(Event::Eof) => return Ok(()),
-            Err(_) => return Err(Error::bad("Invalid spreadsheet XML")),
-            _ => {}
+            Event::End(e) if open_document_cell_name(e.name()) => return Ok(Some(text)),
+            Event::Eof => return Err(invalid_sheet_xml()),
+            _ => 0,
+        };
+        text = text.saturating_add(more);
+    }
+}
+
+fn unreadable_sheet<E>(_: E) -> Error {
+    Error::bad("Spreadsheet worksheet is unreadable")
+}
+
+/// The range of the filled cells that `next` gives, one at a time as the
+/// library reads them from the sheet. It is laid out here, once the cells are
+/// known to lie close enough together, instead of by the library, which lays
+/// out up to 100 million.
+fn sheet_range<'a, E>(
+    mut next: impl FnMut() -> std::result::Result<Option<Cell<DataRef<'a>>>, E>,
+) -> Result<Range<DataRef<'a>>> {
+    let mut cells = Vec::new();
+    let (mut first, mut last) = ((u32::MAX, u32::MAX), (0, 0));
+    while let Some(cell) = next().map_err(unreadable_sheet)? {
+        if matches!(cell.get_value(), DataRef::Empty) {
+            continue;
+        }
+        let (row, column) = cell.get_position();
+        first = (first.0.min(row), first.1.min(column));
+        last = (last.0.max(row), last.1.max(column));
+        cells.push(cell);
+        let span =
+            (u64::from(last.0 - first.0) + 1).saturating_mul(u64::from(last.1 - first.1) + 1);
+        // A cell given twice is held twice.
+        if span.max(cells.len() as u64) > SHEET_CELLS {
+            return Err(Error::bad(format!(
+                "Spreadsheet coordinate limit reached: a sheet spans more than {} cells",
+                crate::limits::grouped(SHEET_CELLS as usize)
+            )));
         }
     }
+    Range::from_sparse(cells).map_err(unreadable_sheet)
+}
+
+/// Add a sheet's rows to `output`, one line each with tabs between the cells.
+fn sheet_text<T: CellType + Into<Data>>(
+    output: &mut String,
+    name: &str,
+    range: &Range<T>,
+) -> Result<()> {
+    use std::fmt::Write;
+    let (rows, columns) = range.get_size();
+    if rows.saturating_mul(columns) as u64 > SHEET_CELLS {
+        return Err(Error::bad(format!(
+            "Spreadsheet cell limit reached: a sheet spans more than {} cells",
+            crate::limits::grouped(SHEET_CELLS as usize)
+        )));
+    }
+    output.push_str(&format!("\n[Sheet: {name}]\n"));
+    for row in range.rows() {
+        for (column, cell) in row.iter().enumerate() {
+            if column > 0 {
+                output.push('\t');
+            }
+            // A string that many cells share is copied for one at a time.
+            let value: Data = cell.clone().into();
+            let _ = write!(output, "{value}");
+            if output.len() > max_text() {
+                return Err(too_much_text("spreadsheet text"));
+            }
+        }
+        output.push('\n');
+    }
+    if output.len() > max_text() {
+        return Err(too_much_text("spreadsheet text"));
+    }
+    Ok(())
 }
 
 fn sheets(bytes: &[u8]) -> Result<String> {
-    if bytes.starts_with(b"PK") {
+    let invalid = || Error::bad("Invalid spreadsheet");
+    let source = || Cursor::new(bytes);
+    // The library tries one format after the other, and finds an archive also
+    // behind other bytes. Here the first bytes decide, so that every archive
+    // is checked before it is read. An `.xls` workbook lays its sheets out
+    // while it is opened: the conversion process's memory limit holds it.
+    let mut book = if bytes.starts_with(COMPOUND_FILE) {
+        Sheets::Xls(Xls::new(source()).map_err(|_| invalid())?)
+    } else if zip::ZipArchive::new(source()).is_err() {
+        return Err(invalid());
+    } else {
         let mut zipped = archive(bytes)?;
-        // Reject oversized sparse coordinates and repeated cells before
-        // Calamine constructs a dense range. A post-allocation cell count
-        // would be too late. A worksheet can be a part of any name.
-        for i in 0..zipped.len() {
-            let mut part = zipped
-                .by_index(i)
-                .map_err(|_| Error::bad("Invalid spreadsheet archive"))?;
-            let (worksheet, content) = part.name().map_or((false, false), |name| {
-                (
-                    name.starts_with("xl/worksheets/") && name.ends_with(".xml"),
-                    name == "content.xml",
-                )
-            });
-            let mut xml = Vec::new();
-            part.read_to_end(&mut xml)?;
-            // No spreadsheet program writes UTF-16, which hides the cells
-            // from the checks below.
-            if [b"\xff\xfe", b"\xfe\xff", b"<\0", b"\0<"]
-                .iter()
-                .any(|start| xml.starts_with(*start))
-            {
-                return Err(Error::bad("Invalid spreadsheet XML"));
-            }
-            let markup = xml
-                .strip_prefix(b"\xef\xbb\xbf")
-                .unwrap_or(&xml)
-                .trim_ascii_start()
-                .starts_with(b"<");
-            if content {
-                open_document_cells(&xml)?;
-            }
-            if worksheet {
-                sheet_coordinates(&xml, true)?;
-            } else if markup {
-                sheet_coordinates(&xml, false)?;
-            }
+        if let Ok(book) = Xlsx::new(source()) {
+            Sheets::Xlsx(book)
+        } else if let Ok(book) = Xlsb::new(source()) {
+            Sheets::Xlsb(book)
+        } else {
+            open_document_cells(&member(&mut zipped, "content.xml").map_err(|_| invalid())?)?;
+            Sheets::Ods(Ods::new(source()).map_err(|_| invalid())?)
         }
-    }
-    let mut book = open_workbook_auto_from_rs(Cursor::new(bytes.to_vec()))
-        .map_err(|_| Error::bad("Invalid spreadsheet"))?;
+    };
     let names = book.sheet_names();
     if names.len() > 200 {
         return Err(Error::bad("Spreadsheet has too many sheets"));
     }
     let mut output = String::new();
     for name in names {
-        let range = book
-            .worksheet_range(&name)
-            .map_err(|_| Error::bad("Spreadsheet worksheet is unreadable"))?;
-        if range.get_size().0.saturating_mul(range.get_size().1) > 200000 {
-            return Err(Error::bad("Spreadsheet cell limit reached"));
-        }
-        output.push_str(&format!("\n[Sheet: {name}]\n"));
-        for row in range.rows() {
-            output.push_str(
-                &row.iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("\t"),
-            );
-            output.push('\n');
-            if output.len() > max_text() {
-                return Err(too_much_text("spreadsheet text"));
+        match &mut book {
+            Sheets::Xlsx(book) => {
+                let range = match book.worksheet_cells_reader(&name) {
+                    Ok(mut cells) => sheet_range(|| cells.next_cell())?,
+                    // A chart or another sheet without cells, unless it is
+                    // written in UTF-16, which the library does not decode.
+                    Err(XlsxError::NotAWorksheet(kind)) if !kind.contains('\0') => Range::empty(),
+                    Err(error) => return Err(unreadable_sheet(error)),
+                };
+                sheet_text(&mut output, &name, &range)?;
+            }
+            Sheets::Xlsb(book) => {
+                let mut cells = book
+                    .worksheet_cells_reader(&name)
+                    .map_err(unreadable_sheet)?;
+                let range = sheet_range(|| cells.next_cell())?;
+                sheet_text(&mut output, &name, &range)?;
+            }
+            // Laid out when the file was opened.
+            Sheets::Xls(_) | Sheets::Ods(_) => {
+                let range = book.worksheet_range(&name).map_err(unreadable_sheet)?;
+                sheet_text(&mut output, &name, &range)?;
             }
         }
     }
