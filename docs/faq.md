@@ -40,7 +40,7 @@ text (a token, a key, a password in a configuration line) before it goes. Best
 effort, not a guarantee: keep secrets out of what you sync. A full `graphicle graph extract` without
 `--code-only` sends documents, papers and images to the LLM backend that it
 finds through an API key in your environment. Run `--dry-run` first to see what
-it would send. The README's [privacy section](../README.md#privacy-and-local-first)
+it would send. The [privacy policy](code-signing.md#privacy-policy)
 lists every case.
 
 One of them is on by default: at most once a day, when you run a command in

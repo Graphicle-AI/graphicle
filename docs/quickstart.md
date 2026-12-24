@@ -34,8 +34,8 @@ order:
 1. **Reads the project.** It stores a searchable copy of the folder's files
    and builds the code graph: the files, functions, classes, calls and imports
    of your code. It shows its progress as it goes. It skips what `.gitignore`
-   excludes, and secrets such as `.env` files and keys. A folder that is not a
-   Git repository works too.
+   excludes (but not a file that Git tracks all the same), and secrets such as
+   `.env` files and keys. A folder that is not a Git repository works too.
 2. **Connects your coding agents.** It finds the agents installed on your
    machine: Claude Code, Codex, Grok Build (formerly Cursor), VS Code and Claude Desktop. It asks
    which ones to connect; the default is all of them. Each agent gets an
@@ -47,8 +47,8 @@ order:
    tool.
 3. **Turns on session capture** for Claude Code and Codex. After each answer,
    the conversation is saved in the project, so later sessions can search what
-   was said and decided. Text inside `<private>…</private>` and credentials
-   are removed first.
+   was said and decided. Text inside `<private>…</private>` is removed first,
+   and what looks like a credential is masked (best effort).
 4. **Adds agent instructions.** A two-line Graphicle section in the
    repository's `AGENTS.md` (and in `CLAUDE.md`, if there is one) tells agents
    when to use Graphicle. If `AGENTS.md` does not exist, setup asks before it

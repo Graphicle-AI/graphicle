@@ -248,7 +248,8 @@ stored key or a browser sign-in, and API-key runs are billed by usage to
 that key's account:
 
 ```sh
-META_API_KEY=... muse exec --json --contributor-mode off "How does the scheduler pick a node?"
+export META_API_KEY="$(cat ~/.config/meta-api-key)"   # a file only you can read
+muse exec --json --contributor-mode off "How does the scheduler pick a node?"
 ```
 
 `--json` prints events as JSON lines, with a `run.usage` line before the run

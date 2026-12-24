@@ -152,8 +152,9 @@ Graphicle never writes the address or a password to a file, a log, an
 error or `doctor` output; an error that would carry the password has it
 replaced by `***`. The programs Graphicle starts that are not Graphicle
 (Git, the graph engine, document helpers, the browser opener) get
-neither `GRAPHICLE_DATABASE_URL` nor `PGPASSFILE`, and the test commands
-`fix` runs do not get the address.
+neither `GRAPHICLE_DATABASE_URL` nor `PGPASSFILE`. The test commands `fix`
+runs and the driver of `see`, which you name, do not get the address either,
+but do get `PGPASSFILE`.
 
 **The role.** Graphicle needs a role that may log in and create schemas
 in its database, and nothing more: not a superuser, and no `CREATEDB` or

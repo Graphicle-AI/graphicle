@@ -61,6 +61,7 @@ for the account, so `see` never sends `truncation` and takes at most 29 steps (`
 - The driver gets no model key: the variables model keys are read from are removed from its environment.
 - `demo/browser_driver.py` runs headless Chromium with a fresh profile and loads only the app's origin (and any
   `--allow` origins): every other request is aborted, and a WebSocket to any other origin is closed, each counted.
+  A request that the app's own server redirects is checked at its first address only.
   Service workers are blocked, so no request bypasses that check (a progressive web app registers one). Pop-ups
   are closed, downloads refused, and points outside the screen refused.
 
