@@ -362,21 +362,41 @@ fn scalar(text: &str, explicit: &str, implicit: bool) -> Result<Value> {
         _ => Err("Unsupported safe YAML scalar tag".into()),
     }
 }
-fn expand(nodes: &[Node], id: usize, depth: usize) -> Result<Value> {
+/// How much the values of a text may hold in all: what is written in it, and
+/// 200,000 values or their weight in text more. Only aliases go past what is
+/// written: a few nested ones can stand for more values than memory holds.
+fn room(nodes: &[Node], text: &str) -> usize {
+    2 * (nodes.len() + text.len() / TEXT_PER_VALUE) + 200_000
+}
+/// The bytes of a scalar that count as one value of [`room`].
+const TEXT_PER_VALUE: usize = 32;
+/// Take one value off `left`, or refuse the text when none is left.
+fn take(node: &Node, left: &mut usize) -> Result<()> {
+    let weight = match node {
+        Node::Scalar(Value::String(text)) => 1 + text.len() / TEXT_PER_VALUE,
+        _ => 1,
+    };
+    *left = left
+        .checked_sub(weight)
+        .ok_or("YAML aliases stand for too many values")?;
+    Ok(())
+}
+fn expand(nodes: &[Node], id: usize, depth: usize, left: &mut usize) -> Result<Value> {
     // Refuse recursive aliases before materializing JSON; the Python exporter
     // cannot serialize these either. The caller uses its flat fallback.
     if depth > 128 {
         return Err("Recursive or excessively nested YAML".into());
     }
+    take(&nodes[id], left)?;
     match &nodes[id] {
         Node::Scalar(value) => Ok(value.clone()),
         Node::NonFinite(_) => Err(NON_JSON_FLOAT.into()),
         Node::Merge => Ok(json!("<<")),
-        Node::Alias(id) => expand(nodes, *id, depth + 1),
+        Node::Alias(id) => expand(nodes, *id, depth + 1, left),
         Node::Sequence(children, kind) => {
             let mut values = Vec::new();
             for &child in children {
-                let value = expand(nodes, child, depth + 1)?;
+                let value = expand(nodes, child, depth + 1, left)?;
                 if kind == "seq" {
                     values.push(value);
                 } else {
@@ -392,10 +412,12 @@ fn expand(nodes: &[Node], id: usize, depth: usize) -> Result<Value> {
         }
         Node::Mapping(children, kind) => {
             let mut entries: Vec<(Value, Value)> = Vec::new();
+            let mut index: std::collections::BTreeMap<python_compat::ScalarKey, usize> =
+                std::collections::BTreeMap::new();
             let mut inherited = Map::new();
             for pair in children.chunks_exact(2) {
-                let key = expand(nodes, pair[0], depth + 1)?;
-                let value = expand(nodes, pair[1], depth + 1)?;
+                let key = expand(nodes, pair[0], depth + 1, left)?;
+                let value = expand(nodes, pair[1], depth + 1, left)?;
                 if matches!(nodes[pair[0]], Node::Merge) {
                     if let Value::Object(map) = value {
                         inherited.extend(map);
@@ -413,13 +435,12 @@ fn expand(nodes: &[Node], id: usize, depth: usize) -> Result<Value> {
                     }
                 } else {
                     let scalar = python_compat::scalar_key(&key).ok_or("Unhashable YAML key")?;
-                    if let Some((_, old)) = entries
-                        .iter_mut()
-                        .find(|(k, _)| python_compat::scalar_key(k) == Some(scalar.clone()))
-                    {
-                        *old = value;
-                    } else {
-                        entries.push((key, value));
+                    match index.get(&scalar) {
+                        Some(&at) => entries[at].1 = value,
+                        None => {
+                            index.insert(scalar, entries.len());
+                            entries.push((key, value));
+                        }
                     }
                 }
             }
@@ -601,7 +622,7 @@ fn parse_one(text: &str, noted: bool) -> Result<Value> {
         return Err("Expected one YAML document".into());
     }
     match builder.roots.first() {
-        Some(&root) => expand(&builder.nodes, root, 0),
+        Some(&root) => expand(&builder.nodes, root, 0, &mut room(&builder.nodes, text)),
         None => Ok(Value::Null),
     }
 }
@@ -621,34 +642,37 @@ pub enum Loaded {
     /// A dict: `(key, value)` in insertion order.
     Map(Vec<(Value, Loaded)>),
 }
-fn expand_loaded(nodes: &[Node], id: usize, depth: usize) -> Result<Loaded> {
+fn expand_loaded(nodes: &[Node], id: usize, depth: usize, left: &mut usize) -> Result<Loaded> {
     if depth > 128 {
         return Err("Recursive or excessively nested YAML".into());
     }
+    take(&nodes[id], left)?;
     match &nodes[id] {
-        Node::Alias(target) => expand_loaded(nodes, *target, depth + 1),
+        Node::Alias(target) => expand_loaded(nodes, *target, depth + 1, left),
         Node::Sequence(children, kind) if kind == "seq" => Ok(Loaded::Seq(
             children
                 .iter()
-                .map(|&child| expand_loaded(nodes, child, depth + 1))
+                .map(|&child| expand_loaded(nodes, child, depth + 1, left))
                 .collect::<Result<_>>()?,
         )),
         Node::Sequence(children, _) => {
             // `!!omap`/`!!pairs`: validated as the single-pair mappings they
             // must be; each becomes a tuple.
-            expand(nodes, id, depth)?;
+            expand(nodes, id, depth, left)?;
             Ok(Loaded::Seq(vec![
                 Loaded::Other(Value::Null);
                 children.len()
             ]))
         }
-        Node::Mapping(_, kind) if kind == "set" => Ok(Loaded::Other(expand(nodes, id, depth)?)),
+        Node::Mapping(_, kind) if kind == "set" => {
+            Ok(Loaded::Other(expand(nodes, id, depth, left)?))
+        }
         Node::Mapping(children, _) => {
             let mut merged: Vec<(Value, Loaded)> = Vec::new();
             let mut own: Vec<(Value, Loaded)> = Vec::new();
             for pair in children.chunks_exact(2) {
                 if matches!(nodes[pair[0]], Node::Merge) {
-                    match expand_loaded(nodes, pair[1], depth + 1)? {
+                    match expand_loaded(nodes, pair[1], depth + 1, left)? {
                         Loaded::Map(entries) => merged.extend(entries),
                         Loaded::Seq(values) => {
                             // PyYAML merges a sequence's mappings last to first.
@@ -662,8 +686,8 @@ fn expand_loaded(nodes: &[Node], id: usize, depth: usize) -> Result<Loaded> {
                         Loaded::Other(_) => return Err("Invalid YAML merge".into()),
                     }
                 } else {
-                    let key = loaded_key(nodes, pair[0], depth + 1)?;
-                    own.push((key, expand_loaded(nodes, pair[1], depth + 1)?));
+                    let key = loaded_key(nodes, pair[0], depth + 1, left)?;
+                    own.push((key, expand_loaded(nodes, pair[1], depth + 1, left)?));
                 }
             }
             let mut entries: Vec<(Value, Loaded)> = Vec::new();
@@ -687,21 +711,21 @@ fn expand_loaded(nodes: &[Node], id: usize, depth: usize) -> Result<Loaded> {
         }
         // Only its type matters to a walk: neither a string nor a collection.
         Node::NonFinite(_) => Ok(Loaded::Other(Value::Null)),
-        Node::Scalar(_) | Node::Merge => Ok(Loaded::Other(expand(nodes, id, depth)?)),
+        Node::Scalar(_) | Node::Merge => Ok(Loaded::Other(expand(nodes, id, depth, left)?)),
     }
 }
 /// A mapping key of [`expand_loaded`]. A non-finite float key becomes the
 /// text Python's `str()` gives it, tagged so that it stays apart from the
 /// string of the same spelling ([`loaded_key_identity`]).
-fn loaded_key(nodes: &[Node], id: usize, depth: usize) -> Result<Value> {
+fn loaded_key(nodes: &[Node], id: usize, depth: usize, left: &mut usize) -> Result<Value> {
     match &nodes[id] {
-        Node::Alias(target) if depth <= 128 => loaded_key(nodes, *target, depth + 1),
+        Node::Alias(target) if depth <= 128 => loaded_key(nodes, *target, depth + 1, left),
         Node::NonFinite(value) => {
             let mut key = Map::new();
             key.insert(NONFINITE_KEY.into(), json!(python_float_text(*value)));
             Ok(Value::Object(key))
         }
-        _ => expand(nodes, id, depth),
+        _ => expand(nodes, id, depth, left),
     }
 }
 const NONFINITE_KEY: &str = "\u{0}float";
@@ -857,10 +881,11 @@ pub fn parse_all_with_tree(text: &str) -> Result<(Vec<Loaded>, Tree)> {
     if let Some(error) = builder.error {
         return Err((error).into());
     }
+    let mut left = room(&builder.nodes, text);
     let docs = builder
         .roots
         .iter()
-        .map(|&root| expand_loaded(&builder.nodes, root, 0))
+        .map(|&root| expand_loaded(&builder.nodes, root, 0, &mut left))
         .collect::<Result<Vec<_>>>()?;
     let tree = Tree {
         nodes: builder.nodes,

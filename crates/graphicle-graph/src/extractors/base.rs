@@ -533,6 +533,25 @@ pub fn parse_or_decline(
     too_deep(&tree).is_none().then_some(tree)
 }
 
+/// The most levels a grammar's scanner may recurse ([`scanner_depth`]). Its
+/// frames are small, a few hundred bytes for all functions of a level in an
+/// unoptimised build, so [`crate::par::PARSE_STACK`] holds them twice over.
+pub const MAX_SCANNER_DEPTH: usize = 50_000;
+
+/// The most levels the C scanner of the grammar `language` can recurse on
+/// `source`: OCaml's once per comment opened in a comment, Astro's once per
+/// `${` in a template string. Counted as every opening in the file, since
+/// only the scanner knows which of them stand in strings. 0 for the other
+/// grammars, whose scanners count levels instead.
+pub fn scanner_depth(language: &str, source: &[u8]) -> usize {
+    let opening = match language {
+        "ocaml" | "ocaml_interface" => b"(*",
+        "astro" => b"${",
+        _ => return 0,
+    };
+    source.windows(2).filter(|pair| *pair == opening).count()
+}
+
 /// `text` unless its elements nest deeper than [`MAX_TREE_DEPTH`], checked
 /// before it is parsed: the XML parser (roxmltree) recurses once per
 /// element level, with no limit of its own, and the XML readers (Office

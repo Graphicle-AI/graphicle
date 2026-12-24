@@ -335,6 +335,12 @@ pub fn extract_ocaml(path: &Path) -> Value {
     if let Err(error) = parser.set_language(&language) {
         return json!({"nodes":[],"edges":[],"error":error.to_string()});
     }
+    // The scanner recurses once per comment opened in a comment.
+    let comments = crate::extractors::base::scanner_depth("ocaml", &source);
+    if comments > crate::extractors::base::MAX_SCANNER_DEPTH {
+        crate::extractors::base::note_too_deep(None, comments);
+        return json!({"nodes":[],"edges":[],"error":crate::extractors::base::TOO_DEEP_ERROR});
+    }
     let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, &source) else {
         return json!({"nodes":[],"edges":[],"error":"OCaml parse cancelled"});
     };

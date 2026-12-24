@@ -2,7 +2,7 @@
 // Upstream: graphify/extractors/objc.py, graphify/extractors/resolution.py
 //! Bounded realpath cache, quoted C include resolution and the declared
 //! language suffixes (`.graphiclerc`) the path probes honour.
-use crate::{fsutil, path_syntax, rcfile::effective_suffix};
+use crate::{fsutil, par::held, path_syntax, rcfile::effective_suffix};
 use lru::LruCache;
 use std::{
     io,
@@ -42,50 +42,91 @@ pub fn resolve_cached(path: &Path) -> io::Result<PathBuf> {
     let key = plain.as_path();
     resolve_key(key)
 }
+/// The longest path that can name a file, in bytes: `PATH_MAX`, and on
+/// Windows the limit of a long path.
+const MAX_PATH_BYTES: usize = if cfg!(windows) { 32_767 } else { 4_096 };
 /// Resolve an absolute `key`, memoising every directory prefix so sibling
 /// files share the symlink checks of their common ancestors.
 fn resolve_key(key: &Path) -> io::Result<PathBuf> {
-    if let Some(path) = lock(key)?.get(key) {
-        return Ok(path.clone());
+    if key.as_os_str().len() > MAX_PATH_BYTES {
+        return resolve_overlong(key);
     }
-    let components = key.components().collect::<Vec<_>>();
-    let parent = match components.split_last() {
-        Some((tail, parents)) if !parents.is_empty() => {
-            Some((parents.iter().collect::<PathBuf>(), tail))
+    // The folders above that are not resolved yet, innermost first.
+    let mut unresolved: Vec<(PathBuf, std::ffi::OsString)> = Vec::new();
+    let mut current = key.to_path_buf();
+    let mut resolved = loop {
+        if let Some(path) = shard(&current).get(&current) {
+            break path.clone();
         }
-        _ => None,
-    };
-    // Stop when the parent is not shorter: on Windows a UNC share
-    // (`\\server\share`) yields `Prefix, RootDir` and is its own parent.
-    // On Unix a parent is always shorter. Stop at a root too (`Prefix,
-    // RootDir`): a bare prefix such as `\\?\Volume{...}`, with no folder
-    // separator, is refused as a device during a scan.
-    let resolved = match parent {
-        Some((parent, tail))
-            if !matches!(tail, std::path::Component::RootDir)
-                && parent.as_os_str().len() < key.as_os_str().len() =>
-        {
-            let base = resolve_key(&parent)?;
-            fsutil::resolve_missing_from(&base, Path::new(tail.as_os_str()))?
+        let components = current.components().collect::<Vec<_>>();
+        let parent = match components.split_last() {
+            Some((tail, parents)) if !parents.is_empty() => {
+                Some((parents.iter().collect::<PathBuf>(), *tail))
+            }
+            _ => None,
+        };
+        // Stop when the parent is not shorter: on Windows a UNC share
+        // (`\\server\share`) yields `Prefix, RootDir` and is its own parent.
+        // On Unix a parent is always shorter. Stop at a root too (`Prefix,
+        // RootDir`): a bare prefix such as `\\?\Volume{...}`, with no folder
+        // separator, is refused as a device during a scan.
+        match parent {
+            Some((parent, tail))
+                if !matches!(tail, std::path::Component::RootDir)
+                    && parent.as_os_str().len() < current.as_os_str().len() =>
+            {
+                let tail = tail.as_os_str().to_os_string();
+                unresolved.push((std::mem::replace(&mut current, parent), tail));
+            }
+            _ => {
+                let resolved = fsutil::resolve_missing(&current)?;
+                shard(&current).put(current.clone(), resolved.clone());
+                break resolved;
+            }
         }
-        _ => fsutil::resolve_missing(key)?,
     };
-    lock(key)?.put(key.to_path_buf(), resolved.clone());
+    while let Some((path, tail)) = unresolved.pop() {
+        resolved = fsutil::resolve_missing_from(&resolved, Path::new(&tail))?;
+        shard(&path).put(path, resolved.clone());
+    }
     Ok(resolved)
 }
-fn lock(key: &Path) -> io::Result<std::sync::MutexGuard<'static, Paths>> {
+/// A path no file can have, as a text that names one may spell (an import of
+/// thousands of folders): its first folders resolved, the rest taken as
+/// spelled, and nothing of it remembered.
+fn resolve_overlong(key: &Path) -> io::Result<PathBuf> {
+    let mut parts = key.components();
+    let mut head = PathBuf::new();
+    let mut rest = PathBuf::new();
+    for part in parts.by_ref() {
+        if head.as_os_str().len() + part.as_os_str().len() >= MAX_PATH_BYTES {
+            rest.push(part);
+            break;
+        }
+        head.push(part);
+    }
+    rest.extend(parts);
+    let mut resolved = resolve_key(&head)?;
+    for part in rest.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            std::path::Component::Normal(name) => resolved.push(name),
+            _ => {}
+        }
+    }
+    Ok(resolved)
+}
+fn shard(key: &Path) -> std::sync::MutexGuard<'static, Paths> {
     use std::hash::{Hash, Hasher};
     let mut hasher = rustc_hash::FxHasher::default();
     key.as_os_str().as_encoded_bytes().hash(&mut hasher);
-    PATHS[hasher.finish() as usize % SHARDS]
-        .lock()
-        .map_err(|_| io::Error::other("path cache poisoned"))
+    held(&PATHS[hasher.finish() as usize % SHARDS])
 }
 pub fn clear_paths() {
     for shard in PATHS.iter() {
-        if let Ok(mut cache) = shard.lock() {
-            cache.clear();
-        }
+        held(shard).clear();
     }
 }
 /// `_declared_language_suffixes`: the extensions the active language

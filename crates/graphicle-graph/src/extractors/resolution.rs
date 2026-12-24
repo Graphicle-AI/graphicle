@@ -837,6 +837,13 @@ impl NewEdges {
         }
     }
 }
+/// The most modules an export is followed through, one behind the other. A
+/// file can re-export from itself, so a chain can be as long as a file; a name
+/// behind a longer one stays unresolved.
+const MAX_EXPORT_HOPS: usize = 800;
+
+/// Where `key` is declared, through named re-exports first and star exports
+/// then; `key` itself, or the last module reached, when nothing is found.
 fn origin(
     key: &Key,
     named: &Origins,
@@ -845,23 +852,39 @@ fn origin(
     members: &FxHashSet<Key>,
     seen: &mut FxHashSet<Key>,
 ) -> Key {
-    if !seen.insert(*key) {
-        return *key;
-    }
-    if let Some(next) = named.get(key) {
-        return origin(next, named, stars, symbols, members, seen);
+    origin_at(key, named, stars, symbols, members, seen, 0)
+}
+fn origin_at(
+    key: &Key,
+    named: &Origins,
+    stars: &Stars,
+    symbols: &Symbols,
+    members: &FxHashSet<Key>,
+    seen: &mut FxHashSet<Key>,
+    hops: usize,
+) -> Key {
+    let (mut key, mut hops) = (*key, hops);
+    loop {
+        if hops >= MAX_EXPORT_HOPS || !seen.insert(key) {
+            return key;
+        }
+        hops += 1;
+        match named.get(&key) {
+            Some(next) => key = *next,
+            None => break,
+        }
     }
     for p in stars.get(&key.0).into_iter().flatten() {
         let k = (*p, key.1);
         if symbols.contains_key(&k) && !members.contains(&k) {
             return k;
         }
-        let k = origin(&k, named, stars, symbols, members, seen);
+        let k = origin_at(&k, named, stars, symbols, members, seen, hops);
         if symbols.contains_key(&k) && !members.contains(&k) {
             return k;
         }
     }
-    *key
+    key
 }
 /// `value_local_imports` (Graphify 0.9.124, #5614): the module-level value
 /// imports a local binding reaches, through top-level const aliases.
@@ -882,6 +905,47 @@ fn value_local_imports(
     }
     origins
 }
+/// One lookup of what an export can name: the exports on the way to the one
+/// being read, those already answered, and how many more may be read.
+///
+/// An answer is kept only when no cycle was met below it: then it does not
+/// depend on the way that led there, and a module that many star exports lead
+/// to is read once instead of once per way.
+struct ExportWalk {
+    seen: FxHashSet<Key>,
+    done: FxHashMap<Key, BTreeSet<Key>>,
+    left: usize,
+}
+impl ExportWalk {
+    fn new() -> Self {
+        Self {
+            seen: FxHashSet::default(),
+            done: FxHashMap::default(),
+            // Modules that re-export each other in circles have a way for
+            // every order of them.
+            left: 200_000,
+        }
+    }
+    /// The answer for `key` when it needs no reading: one already found, or
+    /// none, as for a cycle, past the limits.
+    fn answered(&mut self, key: &Key) -> Option<(BTreeSet<Key>, bool)> {
+        if let Some(found) = self.done.get(key) {
+            return Some((found.clone(), false));
+        }
+        if self.left == 0 || self.seen.len() >= MAX_EXPORT_HOPS || !self.seen.insert(*key) {
+            return Some((BTreeSet::new(), true));
+        }
+        self.left -= 1;
+        None
+    }
+    fn leave(&mut self, key: &Key, found: BTreeSet<Key>, cyclic: bool) -> (BTreeSet<Key>, bool) {
+        self.seen.remove(key);
+        if !cyclic {
+            self.done.insert(*key, found.clone());
+        }
+        (found, cyclic)
+    }
+}
 /// `exported_candidates(..., values_only=True)` (Graphify 0.9.124, #5614):
 /// the runtime declarations an export can name, through value re-exports
 /// only; a module's own binding is a candidate as it is, and a missing
@@ -891,48 +955,41 @@ fn value_candidates(
     origins: &FxHashMap<Key, BTreeSet<Key>>,
     stars: &Stars,
     default: Option<u32>,
-    seen: &FxHashSet<Key>,
+    walk: &mut ExportWalk,
 ) -> (BTreeSet<Key>, bool) {
-    if seen.contains(key) {
-        return (BTreeSet::new(), true);
+    if let Some(answer) = walk.answered(key) {
+        return answer;
     }
-    let mut seen = seen.clone();
-    seen.insert(*key);
     let mut out = BTreeSet::new();
     let mut cyclic = false;
-    let Some(found) = origins.get(key) else {
-        if Some(key.1) == default {
-            return (out, cyclic);
+    if let Some(found) = origins.get(key) {
+        for o in found {
+            if o == key || o.0 == key.0 {
+                out.insert(*o);
+            } else {
+                let (branch, c) = value_candidates(o, origins, stars, default, walk);
+                cyclic |= c;
+                out.extend(branch);
+            }
         }
+    } else if Some(key.1) != default {
         for p in stars.get(&key.0).into_iter().flatten() {
-            let (branch, c) = value_candidates(&(*p, key.1), origins, stars, default, &seen);
+            let (branch, c) = value_candidates(&(*p, key.1), origins, stars, default, walk);
             out.extend(branch);
             cyclic |= c;
-        }
-        return (out, cyclic);
-    };
-    for o in found {
-        if o == key || o.0 == key.0 {
-            out.insert(*o);
-        } else {
-            let (branch, c) = value_candidates(o, origins, stars, default, &seen);
-            cyclic |= c;
-            out.extend(branch);
         }
     }
-    (out, cyclic)
+    walk.leave(key, out, cyclic)
 }
 fn candidates(
     key: &Key,
     exports: &FxHashMap<Key, BTreeSet<Key>>,
     stars: &Stars,
-    seen: &FxHashSet<Key>,
+    walk: &mut ExportWalk,
 ) -> (BTreeSet<Key>, bool) {
-    if seen.contains(key) {
-        return (BTreeSet::new(), true);
+    if let Some(answer) = walk.answered(key) {
+        return answer;
     }
-    let mut seen = seen.clone();
-    seen.insert(*key);
     let mut out = BTreeSet::new();
     let mut cyclic = false;
     if let Some(origins) = exports.get(key) {
@@ -940,7 +997,7 @@ fn candidates(
             if o == key {
                 out.insert(*o);
             } else {
-                let (branch, c) = candidates(o, exports, stars, &seen);
+                let (branch, c) = candidates(o, exports, stars, walk);
                 cyclic |= c;
                 if branch.is_empty() && !c {
                     out.insert(*o);
@@ -950,12 +1007,12 @@ fn candidates(
         }
     } else {
         for p in stars.get(&key.0).into_iter().flatten() {
-            let (branch, c) = candidates(&(*p, key.1), exports, stars, &seen);
+            let (branch, c) = candidates(&(*p, key.1), exports, stars, walk);
             out.extend(branch);
             cyclic |= c;
         }
     }
-    (out, cyclic)
+    walk.leave(key, out, cyclic)
 }
 pub fn apply_symbol_resolution_facts(
     paths: &[PathBuf],
@@ -1578,7 +1635,7 @@ fn apply_pass_facts(
                 &(rs.get(tp), names.id(tn)),
                 &exports,
                 &stars,
-                &FxHashSet::default(),
+                &mut ExportWalk::new(),
             );
             if cs.len() == 1 {
                 let key = cs.iter().next().unwrap();
@@ -1738,7 +1795,7 @@ fn apply_pass_facts(
                     continue;
                 }
                 let barrel_key = (*barrel, names.id(name));
-                let (cs, _) = candidates(&barrel_key, &exports, &stars, &FxHashSet::default());
+                let (cs, _) = candidates(&barrel_key, &exports, &stars, &mut ExportWalk::new());
                 if cs.len() == 1 {
                     let origin = *cs.iter().next().unwrap();
                     if origin != barrel_key
@@ -1764,7 +1821,7 @@ fn apply_pass_facts(
                 continue;
             }
             let key = (rs.get(i.target_path), names.id(i.imported_name));
-            let (cs, _) = candidates(&key, &exports, &stars, &FxHashSet::default());
+            let (cs, _) = candidates(&key, &exports, &stars, &mut ExportWalk::new());
             if cs.len() == 1
                 && let Some(module) = cs.iter().next().and_then(|key| namespace_modules.get(key))
             {
@@ -1786,7 +1843,7 @@ fn apply_pass_facts(
             let target = namespace_imports.get(&(source, call.receiver.clone()))?;
             let name = names.get(&call.callee)?;
             let key = (rs.get(target), name);
-            let (cs, _) = candidates(&key, &exports, &stars, &FxHashSet::default());
+            let (cs, _) = candidates(&key, &exports, &stars, &mut ExportWalk::new());
             if cs.len() != 1 {
                 return None;
             }
@@ -1970,7 +2027,7 @@ fn apply_pass_facts(
                 &value_origins,
                 &value_stars,
                 default_name,
-                &FxHashSet::default(),
+                &mut ExportWalk::new(),
             );
             let (Some(&origin), 1) = (found.iter().next(), found.len()) else {
                 return;

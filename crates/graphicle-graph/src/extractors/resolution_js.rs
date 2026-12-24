@@ -2,7 +2,7 @@
 // Upstream: graphify/extractors/resolution.py
 //! JS/TS module, workspace, package exports and JSONC resolution.
 use super::{base::make_id, resolution_paths::resolve_cached};
-use crate::{Result, fsutil};
+use crate::{Result, fsutil, par::held};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
@@ -47,13 +47,10 @@ static BASES: LazyLock<Mutex<BTreeMap<PathBuf, Option<PathBuf>>>> = LazyLock::ne
 type PackageImports = BTreeMap<PathBuf, Option<(PathBuf, Value)>>;
 static IMPORTS: LazyLock<Mutex<PackageImports>> = LazyLock::new(Default::default);
 pub fn clear() {
-    ALIASES.lock().unwrap().clear();
-    BASES.lock().unwrap().clear();
-    IMPORTS.lock().unwrap().clear();
-    super::models::WORKSPACE_PACKAGE_CACHE
-        .lock()
-        .unwrap()
-        .clear();
+    held(&ALIASES).clear();
+    held(&BASES).clear();
+    held(&IMPORTS).clear();
+    held(&super::models::WORKSPACE_PACKAGE_CACHE).clear();
     super::resolution_paths::clear_paths();
 }
 fn absolute(p: &Path) -> PathBuf {
@@ -183,8 +180,19 @@ pub fn read_json_config(p: &Path) -> Option<Value> {
         .ok()
         .filter(Value::is_object)
 }
+/// The most configurations that extend one another, one behind the other,
+/// whose aliases are read; the ones behind them are left out.
+const MAX_EXTENDS: usize = 100;
 pub fn read_tsconfig_aliases(p: &Path, base: &Path, seen: &mut BTreeSet<PathBuf>) -> Aliases {
-    if !seen.insert(p.to_path_buf()) {
+    tsconfig_aliases_at(p, base, seen, 0)
+}
+fn tsconfig_aliases_at(
+    p: &Path,
+    base: &Path,
+    seen: &mut BTreeSet<PathBuf>,
+    depth: usize,
+) -> Aliases {
+    if depth >= MAX_EXTENDS || !seen.insert(p.to_path_buf()) {
         return Aliases::new();
     }
     let Some(data) = read_json_config(p) else {
@@ -205,7 +213,8 @@ pub fn read_tsconfig_aliases(p: &Path, base: &Path, seen: &mut BTreeSet<PathBuf>
             q.set_extension("json");
         }
         if crate::inputs::exists(&q) {
-            out.extend(read_tsconfig_aliases(&q, q.parent().unwrap_or(base), seen));
+            let parent = q.parent().unwrap_or(base);
+            out.extend(tsconfig_aliases_at(&q, parent, seen, depth + 1));
         }
     }
     // `references` (the `tsc -b` solution layout, #3745): a root config with
@@ -223,7 +232,8 @@ pub fn read_tsconfig_aliases(p: &Path, base: &Path, seen: &mut BTreeSet<PathBuf>
             q.set_extension("json");
         }
         if crate::inputs::exists(&q) {
-            out.extend(read_tsconfig_aliases(&q, q.parent().unwrap_or(base), seen));
+            let parent = q.parent().unwrap_or(base);
+            out.extend(tsconfig_aliases_at(&q, parent, seen, depth + 1));
         }
     }
     let paths_base = base.join(
@@ -272,7 +282,7 @@ pub fn load_tsconfig_aliases(start: &Path) -> Aliases {
     let Some((p, dir)) = find_js_config(start) else {
         return Aliases::new();
     };
-    let mut cache = ALIASES.lock().unwrap();
+    let mut cache = held(&ALIASES);
     cache
         .entry(p.clone())
         .or_insert_with(|| read_tsconfig_aliases(&p, &dir, &mut BTreeSet::new()))
@@ -280,7 +290,7 @@ pub fn load_tsconfig_aliases(start: &Path) -> Aliases {
 }
 pub fn load_tsconfig_base_url(start: &Path) -> Option<PathBuf> {
     let (p, dir) = find_js_config(start)?;
-    let mut cache = BASES.lock().unwrap();
+    let mut cache = held(&BASES);
     cache
         .entry(p.clone())
         .or_insert_with(|| {
@@ -726,7 +736,7 @@ pub fn find_js_project_anchor(start: &Path) -> PathBuf {
 }
 pub fn load_package_imports(start: &Path) -> Option<(PathBuf, Value)> {
     let p = absolute(start);
-    let mut cache = IMPORTS.lock().unwrap();
+    let mut cache = held(&IMPORTS);
     cache
         .entry(p.clone())
         .or_insert_with(|| {

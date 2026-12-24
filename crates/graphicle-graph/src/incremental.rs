@@ -661,7 +661,27 @@ fn full(paths: &[PathBuf], options: &ExtractOptions, reason: &str) -> Result<(Va
 /// `engine` must change whenever resolver code changes. The service supplies
 /// its executable digest. Cache reuse is optional and never changes the
 /// default full-extraction/parity API.
+///
+/// The whole call runs on a thread with the parse stack
+/// ([`crate::par::try_with_parse_stack`]). When a pass over several files
+/// panics, a full extraction takes its place, which leaves out the files the
+/// pass fails on.
 pub fn extract(
+    paths: &[PathBuf],
+    options: &ExtractOptions,
+    cache_dir: Option<&Path>,
+    engine: &str,
+) -> Result<(Value, Report)> {
+    crate::par::try_with_parse_stack(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            extract_here(paths, options, cache_dir, engine)
+        }))
+        .unwrap_or_else(|_| full(paths, options, "a_pass_over_the_files_failed"))
+    })
+    .map_err(crate::Error::from)?
+}
+
+fn extract_here(
     paths: &[PathBuf],
     options: &ExtractOptions,
     cache_dir: Option<&Path>,

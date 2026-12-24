@@ -1331,6 +1331,10 @@ fn callee_text(callee: Node<'_>, source: &[u8]) -> String {
     }
     read_text(callee, source)
 }
+/// The most contracts that inherit from each other, one behind the other,
+/// that are linearized. A longer chain, which one file can hold, takes the
+/// order an inconsistent hierarchy takes, up to twice as many contracts.
+const MAX_BASES: usize = 100;
 /// `_c3_linearization`: Solidity's C3 linearization of `type_id`, most derived
 /// first. Each type's direct bases are in declaration order and the last is
 /// the most derived, so they merge right to left. A cycle or an inconsistent
@@ -1345,7 +1349,7 @@ fn c3_linearization(type_id: &str, bases: &HashMap<String, Vec<String>>) -> Vec<
         if let Some(done) = memo.get(tid) {
             return Some(done.clone());
         }
-        if active.iter().any(|a| a == tid) {
+        if active.len() >= MAX_BASES || active.iter().any(|a| a == tid) {
             return None;
         }
         let parents = bases
@@ -1397,6 +1401,9 @@ fn c3_linearization(type_id: &str, bases: &HashMap<String, Vec<String>>) -> Vec<
         }
         stack.extend(bases.get(&tid).into_iter().flatten().cloned());
         order.push(tid);
+        if order.len() > 2 * MAX_BASES {
+            break;
+        }
     }
     order
 }

@@ -164,6 +164,17 @@ pub fn collect_type_refs(
     generic: bool,
     skip: &HashSet<String>,
 ) -> Vec<(String, String)> {
+    type_refs_at(text, generic, skip, 0)
+}
+/// [`collect_type_refs`] of a type `depth` parameter lists deep. The text is
+/// read, not its tree, so nothing else bounds how deep the lists nest: past
+/// the depth limit of syntax trees the types further in are left out.
+fn type_refs_at(
+    text: &str,
+    generic: bool,
+    skip: &HashSet<String>,
+    depth: usize,
+) -> Vec<(String, String)> {
     let text = trim(text);
     let mut refs = Vec::new();
     if text.is_empty() {
@@ -179,9 +190,11 @@ pub fn collect_type_refs(
             ));
         }
     }
-    if let Some(params) = P.generic.captures(text) {
+    if depth < super::base::MAX_TREE_DEPTH
+        && let Some(params) = P.generic.captures(text)
+    {
         for arg in split_type_list(&params[1]) {
-            refs.extend(collect_type_refs(&arg, true, skip));
+            refs.extend(type_refs_at(&arg, true, skip, depth + 1));
         }
     }
     refs

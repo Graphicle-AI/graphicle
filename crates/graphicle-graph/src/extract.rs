@@ -891,11 +891,101 @@ pub(crate) fn tighten(value: &mut Value) {
         _ => {}
     }
 }
+/// The most runs over a part of the files that [`isolated`] makes to find the
+/// files a pass fails on.
+const MAX_ISOLATION_RUNS: usize = 200;
+
+/// `run` over `paths` on a thread with the parse stack, where the passes over
+/// all files run too: they walk syntax trees as the extractors do, and a
+/// library caller's thread may have 2 MiB. When the system refuses that
+/// thread the run fails.
+///
+/// One file does not fail the run for the others. A panic while a file is
+/// extracted is caught at the file ([`extract_file`]); one in a pass over all
+/// files is caught here, the files it happens with are found by running
+/// halves of the list, and the run is made again without them. `failed` adds
+/// them to its result's failed sources.
+fn isolated<T: Send>(
+    paths: &[PathBuf],
+    options: &ExtractOptions,
+    run: impl Fn(&[PathBuf], &ExtractOptions) -> Result<T> + Sync,
+    failed: impl Fn(&mut T, &[PathBuf]) + Sync,
+) -> Result<T> {
+    let caught = |paths: &[PathBuf]| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(paths, options))).ok()
+    };
+    crate::par::try_with_parse_stack(|| {
+        if let Some(result) = caught(paths) {
+            return result;
+        }
+        let without = || -> Option<Result<T>> {
+            let mut runs = 0;
+            let mut culprits: Vec<PathBuf> = Vec::new();
+            let mut suspects = vec![paths.to_vec()];
+            while let Some(group) = suspects.pop() {
+                if let [path] = &group[..] {
+                    culprits.push(path.clone());
+                    continue;
+                }
+                let (left, right) = group.split_at(group.len() / 2);
+                let before = suspects.len();
+                for half in [left, right] {
+                    runs += 1;
+                    if runs > MAX_ISOLATION_RUNS {
+                        return None;
+                    }
+                    if !half.is_empty() && caught(half).is_none() {
+                        suspects.push(half.to_vec());
+                    }
+                }
+                // It takes files of both halves: no file alone is at fault.
+                if suspects.len() == before {
+                    return None;
+                }
+            }
+            for path in &culprits {
+                log::warn!(
+                    "skipped {}: a pass over all files failed on it",
+                    path.display()
+                );
+            }
+            let rest = paths
+                .iter()
+                .filter(|path| !culprits.contains(path))
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut result = caught(&rest)?;
+            if let Ok(value) = &mut result {
+                failed(value, &culprits);
+            }
+            Some(result)
+        };
+        without().unwrap_or_else(|| {
+            Err(crate::Error::Internal(
+                "A pass over the extracted files failed".into(),
+            ))
+        })
+    })
+    .map_err(crate::Error::from)?
+}
+/// Add `paths` to the failed sources of `extraction`.
+fn add_failed_sources(extraction: &mut Value, paths: &[PathBuf]) {
+    if let Some(failed) = extraction["failed_sources"].as_array_mut() {
+        failed.extend(paths.iter().map(|path| json!(path.to_string_lossy())));
+    }
+}
+
 /// [`extract`] plus the [`ExtractReport`] describing the cache traffic.
 pub fn extract_with_report(
     paths: &[PathBuf],
     options: &ExtractOptions,
 ) -> Result<(Value, ExtractReport)> {
+    isolated(paths, options, extract_here, |(extraction, _), failed| {
+        add_failed_sources(extraction, failed)
+    })
+}
+
+fn extract_here(paths: &[PathBuf], options: &ExtractOptions) -> Result<(Value, ExtractReport)> {
     let root = resolved(
         options
             .root
@@ -904,7 +994,7 @@ pub fn extract_with_report(
             .unwrap_or(&default_root(paths)),
     );
     if let Some(retry) = cpp_reconcile_inputs(paths, options, &root) {
-        return extract_with_report(&retry.0, &retry.1);
+        return extract_here(&retry.0, &retry.1);
     }
     let _sources = extractors::parse_cache::RunScope::begin();
     extractors::resolution_js::clear();
@@ -914,7 +1004,7 @@ pub fn extract_with_report(
     let (per, report) = records_list(paths, options, paths)?;
     if let Some(retry) = cpp_reconcile_additions(&per, paths, options, &root) {
         drop((per, _scan, _sources));
-        return extract_with_report(&retry.0, &retry.1);
+        return extract_here(&retry.0, &retry.1);
     }
     if std::env::var("GRAPHICLE_WATCH_TIMING").is_ok_and(|v| v == "1")
         && !options.resolution_context_nodes.is_empty()
@@ -933,6 +1023,15 @@ pub fn extract_with_report(
 /// rebuilt as JSON first. A list that a JSON-only pass left as JSON is
 /// converted here, on the run's workers, so the build holds no edge maps.
 pub(crate) fn extract_assembled(paths: &[PathBuf], options: &ExtractOptions) -> Result<Assembled> {
+    isolated(
+        paths,
+        options,
+        extract_assembled_here,
+        |assembled, failed| add_failed_sources(&mut assembled.extraction, failed),
+    )
+}
+
+fn extract_assembled_here(paths: &[PathBuf], options: &ExtractOptions) -> Result<Assembled> {
     let root = resolved(
         options
             .root
@@ -941,7 +1040,7 @@ pub(crate) fn extract_assembled(paths: &[PathBuf], options: &ExtractOptions) -> 
             .unwrap_or(&default_root(paths)),
     );
     if let Some(retry) = cpp_reconcile_inputs(paths, options, &root) {
-        return extract_assembled(&retry.0, &retry.1);
+        return extract_assembled_here(&retry.0, &retry.1);
     }
     let _sources = extractors::parse_cache::RunScope::begin();
     extractors::resolution_js::clear();
@@ -951,7 +1050,7 @@ pub(crate) fn extract_assembled(paths: &[PathBuf], options: &ExtractOptions) -> 
     let (per, _) = records_list(paths, options, paths)?;
     if let Some(retry) = cpp_reconcile_additions(&per, paths, options, &root) {
         drop((per, _scan, _sources));
-        return extract_assembled(&retry.0, &retry.1);
+        return extract_assembled_here(&retry.0, &retry.1);
     }
     if std::env::var("GRAPHICLE_WATCH_TIMING").is_ok_and(|v| v == "1")
         && !options.resolution_context_nodes.is_empty()
@@ -1639,7 +1738,8 @@ pub fn assemble(
     // A root from `canonicalize` (`\\?\C:\...` on Windows) is compared with
     // the resolved paths of the records, which carry no verbatim prefix.
     let root = crate::fsutil::plain_root(root);
-    assemble_with_corpus(paths, per, &root, options, paths)
+    crate::par::try_with_parse_stack(|| assemble_with_corpus(paths, per, &root, options, paths))
+        .map_err(crate::Error::from)?
 }
 
 pub(crate) fn assemble_with_corpus(
@@ -2323,14 +2423,11 @@ fn assemble_list(
 /// them converted for its run. The edges come back beside the extraction in
 /// the form the passes left them ([`Assembled`]).
 ///
-/// Assembly runs on the caller's thread (its warnings and thread-local
-/// state stay the caller's), and so do the resolution passes that run
-/// sequentially ([`crate::extractors::parse_cache::par_map`]). They walk
-/// syntax trees of files within the depth limit: the program runs every
-/// command on a thread with [`crate::par::PARSE_STACK`], and a library
-/// caller on a smaller stack (Rust's 2 MiB for a spawned thread) calls
-/// from such a thread ([`crate::par::with_parse_stack`] or
-/// [`crate::par::spawn_parse_thread`]).
+/// Assembly runs on the calling thread, and so do the resolution passes that
+/// run sequentially ([`crate::extractors::parse_cache::par_map`]). They walk
+/// syntax trees of files within the depth limit, so that thread has
+/// [`crate::par::PARSE_STACK`]: every public entry ([`extract_with_report`],
+/// [`assemble`], [`crate::incremental::extract`]) moves to one that has.
 fn assemble_records(
     paths: &[PathBuf],
     mut per: PerList,
