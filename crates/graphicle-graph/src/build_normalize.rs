@@ -816,6 +816,9 @@ pub fn dedupe_nodes(nodes: &[Value]) -> Result<Vec<Value>> {
 pub fn dedupe_edges(edges: &[Value]) -> Result<Vec<Value>> {
     let mut seen: BTreeMap<_, usize> = BTreeMap::new();
     let mut out: Vec<Value> = Vec::new();
+    // Each kept edge's duplicates, folded into it once at the end: a function
+    // may call another thousands of times.
+    let mut repeats: BTreeMap<usize, Vec<&dyn crate::record::Properties>> = BTreeMap::new();
     for e in edges {
         let key = ["source", "target", "relation"]
             .iter()
@@ -825,13 +828,18 @@ pub fn dedupe_edges(edges: &[Value]) -> Result<Vec<Value>> {
             execution_wins(&mut out[index], &mut e.clone());
             // The duplicate's place and confidence go to `also_seen`
             // (Graphify 0.9.130, #5969).
-            if let (Some(winner), Some(loser)) = (out[index].as_object_mut(), e.as_object()) {
-                crate::build::fold_also_seen(winner, loser);
+            if let Some(repeat) = e.as_object() {
+                repeats.entry(index).or_default().push(repeat);
             }
             continue;
         }
         seen.insert(key, out.len());
         out.push(e.clone());
+    }
+    for (index, repeats) in repeats {
+        if let Some(winner) = out[index].as_object_mut() {
+            crate::build::fold_all_seen(winner, &repeats);
+        }
     }
     Ok(out)
 }

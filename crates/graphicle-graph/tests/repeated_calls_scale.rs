@@ -42,3 +42,26 @@ fn thousands_of_calls_of_one_method_keep_their_sites() {
     // slow machine and an unoptimized build.
     assert!(took < Duration::from_secs(60), "{took:?}");
 }
+
+#[test]
+fn thousands_of_calls_inside_one_file_keep_their_sites() {
+    const CALLS: usize = 6_000;
+    let corpus = Corpus::new();
+    let a = corpus.write(
+        "a.py",
+        &format!(
+            "def g():\n    pass\n\ndef f():\n{}",
+            "    g()\n".repeat(CALLS)
+        ),
+    );
+    let start = Instant::now();
+    let result = corpus.extract(&[a]);
+    let took = start.elapsed();
+    let calls: Vec<_> = edges(&result)
+        .iter()
+        .filter(|e| e["relation"] == "calls" && e["target"] == "a_g")
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["also_seen"].as_array().unwrap().len(), CALLS - 1);
+    assert!(took < Duration::from_secs(60), "{took:?}");
+}

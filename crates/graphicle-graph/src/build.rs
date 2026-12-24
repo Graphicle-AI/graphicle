@@ -1011,19 +1011,20 @@ fn evidence(attrs: &(impl crate::record::Properties + ?Sized)) -> Map<String, Va
 }
 /// `_evidence_sort_key`: weakest first, by confidence tier, then score.
 fn evidence_order(a: &Map<String, Value>, b: &Map<String, Value>) -> std::cmp::Ordering {
-    let rank = |ev: &Map<String, Value>| match ev
-        .get("confidence")
-        .map(python_compat::string)
-        .as_deref()
-    {
+    let rank = |ev: &Map<String, Value>| match ev.get("confidence").and_then(Value::as_str) {
         Some("EXTRACTED") => 3,
         Some("INFERRED") => 2,
         Some("AMBIGUOUS") => 1,
         _ => 0,
     };
     let score = |ev: &Map<String, Value>| ev.get("confidence_score").and_then(Value::as_f64);
-    let text =
-        |ev: &Map<String, Value>, k: &str| ev.get(k).map(python_compat::string).unwrap_or_default();
+    fn text<'a>(ev: &'a Map<String, Value>, k: &str) -> std::borrow::Cow<'a, str> {
+        match ev.get(k) {
+            Some(Value::String(s)) => s.as_str().into(),
+            Some(v) => python_compat::string(v).into(),
+            None => "".into(),
+        }
+    }
     rank(a)
         .cmp(&rank(b))
         .then_with(|| score(a).is_none().cmp(&score(b).is_none()))
@@ -1074,6 +1075,20 @@ pub fn edge_lines(d: &dyn crate::record::Properties) -> Vec<u64> {
     }
     lines.into_iter().collect()
 }
+/// A hash of an [`evidence`] record: strings and scores by value, so equal
+/// records hash alike; unequal ones that collide are told apart by comparing.
+fn evidence_hash(ev: &Map<String, Value>) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = rustc_hash::FxHasher::default();
+    for value in ev.values() {
+        match value {
+            Value::String(s) => hasher.write(s.as_bytes()),
+            Value::Number(n) => hasher.write_u64(n.as_f64().unwrap_or(0.0).to_bits()),
+            _ => {}
+        }
+    }
+    hasher.finish()
+}
 /// `_fold_also_seen`: record `loser`'s provenance on `winner` when the two
 /// collapse (#4881). Entries that repeat the winner's own provenance, or each
 /// other, are dropped, so re-reading a written graph.json is idempotent.
@@ -1085,21 +1100,23 @@ pub(crate) fn fold_also_seen<R: crate::record::Record>(
 }
 /// [`fold_also_seen`] of several losers at once: the list is deduplicated
 /// and sorted, so the result is that of folding them one by one.
-fn fold_all_seen<R: crate::record::Record>(
+pub(crate) fn fold_all_seen<R: crate::record::Record>(
     winner: &mut R,
     losers: &[&dyn crate::record::Properties],
 ) {
     let own = evidence(&*winner);
     let subset = |ev: &Map<String, Value>| ev.iter().all(|(k, v)| own.get(k) == Some(v));
     let mut kept: Vec<Map<String, Value>> = Vec::new();
-    // [`evidence`] writes its fields in one order, so equal records have
-    // equal text.
-    let mut seen: FxHashSet<String> = FxHashSet::default();
+    // The kept records by a hash of their fields: a repeated call folds one
+    // more place into a list that may hold thousands.
+    let mut seen: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
     let mut consider = |ev: Map<String, Value>| {
-        if !ev.is_empty()
-            && !subset(&ev)
-            && seen.insert(serde_json::to_string(&ev).unwrap_or_default())
-        {
+        if ev.is_empty() || subset(&ev) {
+            return;
+        }
+        let same = seen.entry(evidence_hash(&ev)).or_default();
+        if !same.iter().any(|i| kept[*i] == ev) {
+            same.push(kept.len());
             kept.push(ev);
         }
     };
