@@ -1091,47 +1091,10 @@ pub fn run_test(dir: &Path, command: &str, timeout: Duration, scrub: &Scrub) -> 
 }
 
 /// Text from a model or a test, safe to print to a terminal: escape
-/// sequences and control characters other than newlines and tabs removed.
+/// sequences and control characters other than newlines and tabs removed
+/// ([`crate::printing::plain`]).
 pub fn printable(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\u{1b}' => match chars.peek() {
-                // CSI: parameters, then one final byte from @ to ~.
-                Some('[') => {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                // OSC, DCS and the like: to BEL or ESC \.
-                Some(']' | 'P' | '^' | '_' | 'X') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\u{7}' {
-                            break;
-                        }
-                        if c == '\u{1b}' {
-                            if chars.peek() == Some(&'\\') {
-                                chars.next();
-                            }
-                            break;
-                        }
-                    }
-                }
-                _ => {
-                    chars.next();
-                }
-            },
-            '\n' | '\t' => out.push(c),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
+    crate::printing::plain(text)
 }
 
 /// git, as `fix` runs it: with hooks turned off (an empty hooks folder),
@@ -2464,7 +2427,7 @@ pub async fn fix(run: Run<'_>, options: Options) -> Result<()> {
         report["focus"] = focus.clone();
     }
     if !human {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::cli::print(&report)?;
     } else {
         print!("{}", printable(&report_text(&report)));
     }

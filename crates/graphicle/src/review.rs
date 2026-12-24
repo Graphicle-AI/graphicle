@@ -977,11 +977,8 @@ fn files_json(files: &[FileDiff]) -> Value {
 
 fn output(report: &Value, format: Format, prefix: &str) -> Result<()> {
     match format {
-        Format::Json => println!("{}", serde_json::to_string_pretty(report)?),
-        Format::Github => println!(
-            "{}",
-            serde_json::to_string_pretty(&github_review(report, prefix))?
-        ),
+        Format::Json => crate::cli::print(report)?,
+        Format::Github => crate::cli::print(&github_review(report, prefix))?,
         Format::Markdown => print!("{}", markdown(report)),
     }
     Ok(())
