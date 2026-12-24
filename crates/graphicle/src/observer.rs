@@ -625,14 +625,28 @@ pub fn context_with(
     let mut out = json!({"contract":CONTRACT,"notes":grouped(&chosen),"selected":chosen.len(),"available":available.len(),
         "tokens":tokens,"max_tokens":max_tokens,"support":support,"notes_state":state_of(&available),
         "authority":AUTHORITY,"citable":false,"human_verified":false});
+    let conflicts_wanted = match args.get("conflicts") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err(Error::bad("conflicts must be true or false")),
+    };
+    let outline_items = match args.get("outline_items") {
+        None | Some(Value::Null) => 0,
+        Some(_) => integer(args, "outline_items", 0, 200)?,
+    };
+    // What the user said is read from conversations only, as `compose` does:
+    // anybody who changes the repository writes its files.
+    let conversations = if standing_wanted || conflicts_wanted || outline_items > 0 {
+        crate::composition::conversations(db, repository, documents, &BTreeSet::new())?
+    } else {
+        Vec::new()
+    };
     if standing_wanted {
         // Verbatim user statements: citable, unlike model-written notes.
-        out["standing"] = json!(standing(documents, question, STANDING_LIMIT));
+        out["standing"] = json!(standing(&conversations, question, STANDING_LIMIT));
     }
-    match args.get("conflicts") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-        Some(Value::Bool(true)) => out["conflicts"] = json!(conflicts(documents, question)),
-        Some(_) => return Err(Error::bad("conflicts must be true or false")),
+    if conflicts_wanted {
+        out["conflicts"] = json!(conflicts(&conversations, question));
     }
     // More ways to write the question's period: written days, weekdays,
     // quarters, "since" and "before". Off by default, since it changes which
@@ -642,12 +656,8 @@ pub fn context_with(
         Some(Value::Bool(true)) => graphicle_memory::temporal::dated_window,
         Some(_) => return Err(Error::bad("dates must be true or false")),
     };
-    let outline_items = match args.get("outline_items") {
-        None | Some(Value::Null) => 0,
-        Some(_) => integer(args, "outline_items", 0, 200)?,
-    };
     if outline_items > 0 {
-        out["outline"] = json!(outline(documents, question, outline_items));
+        out["outline"] = json!(outline(&conversations, question, outline_items));
     }
     if ranked_tokens > 0 {
         // A period the question names ("last Saturday", "the past three
