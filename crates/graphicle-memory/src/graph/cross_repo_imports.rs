@@ -1223,21 +1223,39 @@ fn file_nodes(graph: &Graph) -> Vec<FileNode> {
         .collect()
 }
 
-fn symbols_of(graph: &Graph, file: &FileNode, ecosystem: Ecosystem) -> BTreeMap<String, SymbolRef> {
+/// The places of the nodes of each file, in the graph's order, without those
+/// that stand for something outside the project.
+fn nodes_by_file(graph: &Graph) -> HashMap<String, Vec<usize>> {
+    let mut places: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, node) in graph.nodes().iter().enumerate() {
+        if let Some(relpath) = node_relpath(&node.attributes)
+            && !is_external(node)
+        {
+            places.entry(relpath).or_default().push(index);
+        }
+    }
+    places
+}
+
+/// The exported symbols of `file`, whose nodes lie at `places`.
+fn symbols_of(
+    graph: &Graph,
+    file: &FileNode,
+    places: &[usize],
+    ecosystem: Ecosystem,
+) -> BTreeMap<String, SymbolRef> {
     let mut out = BTreeMap::new();
     // When no node is labelled with the file name, a symbol node stands in
     // for the file (Go `store/store.go` and `type Store` share one id); it
     // is then both the module node and an exported symbol.
     let file_label = attr(&graph.nodes()[file.index].attributes, "label").unwrap_or("");
     let file_is_symbol = file_label != file_name(&file.relpath);
-    for (index, node) in graph.nodes().iter().enumerate() {
-        if (index == file.index && !file_is_symbol) || is_external(node) {
+    for &index in places {
+        if index == file.index && !file_is_symbol {
             continue;
         }
+        let node = &graph.nodes()[index];
         let attrs = &node.attributes;
-        if node_relpath(attrs).as_deref() != Some(file.relpath.as_str()) {
-            continue;
-        }
         if attr(attrs, "file_type") == Some("rationale") || attr(attrs, "type") == Some("package") {
             continue;
         }
@@ -1383,6 +1401,7 @@ pub fn exports(
             }
         }
     }
+    let nodes = nodes_by_file(graph);
     let mut modules = BTreeMap::new();
     for file in &files {
         let Some(ecosystem) = Ecosystem::of_file(&file.relpath) else {
@@ -1489,7 +1508,10 @@ pub fn exports(
         if paths.is_empty() {
             continue;
         }
-        let symbols = symbols.get_or_insert_with(|| symbols_of(graph, file, ecosystem));
+        let symbols = symbols.get_or_insert_with(|| {
+            let places = nodes.get(&file.relpath).map_or(&[][..], Vec::as_slice);
+            symbols_of(graph, file, places, ecosystem)
+        });
         for (module_path, derivation) in paths {
             let mut export = base.clone();
             export.module_path = module_path.clone();
@@ -3826,6 +3848,42 @@ mod tests {
             .filter(|spec| matches!(spec.shape, ImportShape::Named(_)))
             .count();
         assert_eq!(named, 1_000);
+    }
+
+    /// Each file's symbols are read from its own nodes: the time grows with
+    /// the graph, not with files times nodes.
+    #[test]
+    fn a_project_of_many_files_is_indexed_in_the_time_of_its_size() {
+        const FILES: usize = 10_000;
+        let mut nodes = vec![external("ref_f", "F")];
+        for file in 0..FILES {
+            let path = format!("pkg/m{file}.py");
+            nodes.push(node(
+                &format!("m{file}"),
+                &format!("m{file}.py"),
+                &path,
+                json!({}),
+            ));
+            for name in ["f()", "_hidden()", "C", ".method()"] {
+                nodes.push(node(&format!("{file}:{name}"), name, &path, json!({})));
+            }
+        }
+        nodes.push(node("init", "__init__.py", "pkg/__init__.py", json!({})));
+        let graph = graph(nodes, vec![]);
+        let started = std::time::Instant::now();
+        let index = exports(&graph, "r", None, &[]);
+        let seconds = started.elapsed().as_secs();
+        assert_eq!(index.modules.len(), FILES + 1);
+        for file in [0, 1, FILES - 1] {
+            let module = &index.modules[&format!("pkg.m{file}")];
+            let symbols: Vec<_> = module
+                .symbols
+                .values()
+                .map(|s| s.node_id.as_str())
+                .collect();
+            assert_eq!(symbols, [format!("{file}:C"), format!("{file}:f()")]);
+        }
+        assert!(seconds < 20, "{seconds} s");
     }
 
     /// The package that owns a module path is the first with a root at or
