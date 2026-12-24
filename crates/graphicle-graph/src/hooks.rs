@@ -298,6 +298,40 @@ fn read_regular(path: &Path) -> Result<String> {
         .map(|s| s.replace("\r\n", "\n").replace('\r', "\n"))
         .map_err(crate::Error::from)
 }
+/// Where the hook file `path` in the hooks folder `dir` really lies, when it
+/// is a link that leads out of the repository (its working tree, or a bare
+/// repository's own folder): such a file is the user's or another program's,
+/// and is neither written nor removed (a deliberate difference: upstream
+/// writes through it). A link to a script the repository keeps is followed.
+fn hook_leaves_repository(dir: &Path, path: &Path) -> Option<PathBuf> {
+    if !crate::fsutil::is_link(path) {
+        return None;
+    }
+    let dir = crate::fsutil::resolve_missing(dir).ok()?;
+    let own = dir
+        .ancestors()
+        .find_map(|folder| {
+            if folder.file_name().is_some_and(|name| name == ".git") {
+                folder.parent()
+            } else {
+                fs::symlink_metadata(folder.join(".git"))
+                    .is_ok()
+                    .then_some(folder)
+            }
+        })
+        .or_else(|| dir.parent())
+        .unwrap_or(&dir);
+    let real = crate::fsutil::resolve_missing(path).unwrap_or_else(|_| path.to_path_buf());
+    (!real.starts_with(own) || real == path).then_some(real)
+}
+/// The line on a hook file [`hook_leaves_repository`] names.
+fn left_alone(path: &Path, real: &Path) -> String {
+    format!(
+        "left alone: {} is a link that leads out of the repository (to {})",
+        path.display(),
+        crate::install_fs::printable(&real.to_string_lossy())
+    )
+}
 pub fn install_hook(
     dir: &Path,
     name: &str,
@@ -311,6 +345,9 @@ pub fn install_hook(
             "left alone: {} leads to another machine",
             path.display()
         ));
+    }
+    if let Some(real) = hook_leaves_repository(dir, &path) {
+        return Ok(left_alone(&path, &real));
     }
     if path.exists() {
         let content = read_hook(&path)?;
@@ -358,6 +395,9 @@ pub fn uninstall_hook(dir: &Path, name: &str, marker: &str, end: &str) -> Result
             "left alone: {} leads to another machine",
             path.display()
         ));
+    }
+    if let Some(real) = hook_leaves_repository(dir, &path) {
+        return Ok(left_alone(&path, &real));
     }
     if !path.exists() {
         return Ok(format!("no {name} hook found - nothing to remove."));

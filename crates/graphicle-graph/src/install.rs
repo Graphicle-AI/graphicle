@@ -279,6 +279,30 @@ pub fn write_version_named(dst: &Path, name: &str, version: &str) -> Result<()> 
     paths::replace_file(&stamp, &format!("{name}."), version.as_bytes(), mode)
         .map_err(crate::Error::from)
 }
+/// Why the project's skill folder `dir` is not used, or `None`: a link at
+/// it or above it leads out of the project, or to a folder of another name,
+/// whose files (`references/` is every skill's name for that folder) an
+/// install would replace and an uninstall delete. A user-scope install
+/// follows the user's own links.
+fn skill_dir_refused(dir: &Path, o: &Options) -> Option<String> {
+    if !o.project {
+        return None;
+    }
+    match f::project_file(&o.project_dir, dir, f::Reach::Project) {
+        Ok(real) if real.file_name() == dir.file_name() => None,
+        Ok(_) => Some(format!(
+            "{} is a link to another folder, so it is left alone",
+            dir.display()
+        )),
+        Err(reason) => Some(reason),
+    }
+}
+/// [`skill_dir_refused`] for the platform `name`.
+pub(crate) fn skill_refused(name: &str, o: &Options) -> Result<Option<String>> {
+    let dst = destination(name, o)?;
+    let dir = dst.parent().ok_or("Invalid skill path")?;
+    Ok(skill_dir_refused(dir, o))
+}
 pub fn copy_skill(name: &str, o: &Options) -> Result<PathBuf> {
     copy_skill_reporting(name, o).map(|(dst, _)| dst)
 }
@@ -289,6 +313,14 @@ pub fn copy_skill_reporting(name: &str, o: &Options) -> Result<(PathBuf, Option<
     let packaged = include_str!("assets/install/SKILL.md");
     let content = crate::cli::program_text(packaged);
     let dir = dst.parent().ok_or("Invalid skill path")?;
+    // Before the lock: nothing of what the link names is touched (a
+    // deliberate difference: upstream installs through it).
+    if let Some(reason) = skill_dir_refused(dir, o) {
+        return Err(format!(
+            "{reason}; replace the link with a folder, or install for your user (without --project)"
+        )
+        .into());
+    }
     // 0.9.72: every writer of a skill directory holds its lock (install and
     // uninstall wait for it; unavailable locking proceeds unlocked).
     let _lock = skill_lock(dir, &o.home, true);
@@ -338,6 +370,9 @@ pub fn copy_skill_reporting(name: &str, o: &Options) -> Result<(PathBuf, Option<
 pub fn remove_skill(name: &str, o: &Options) -> Result<bool> {
     let dst = destination(name, o)?;
     let dir = dst.parent().ok_or("Invalid skill path")?;
+    if skill_dir_refused(dir, o).is_some() {
+        return Ok(false);
+    }
     let _lock = skill_lock(dir, &o.home, true);
     let mut removed = f::remove(&dst)?;
     for rel in [".graphicle_version", "references"] {
@@ -574,11 +609,18 @@ pub const OPENCODE_PLUGIN_HEADER: &str = "// Graphicle OpenCode plugin";
 pub fn opencode_plugin_is_v1_only(body: &str) -> bool {
     body.starts_with(OPENCODE_PLUGIN_HEADER) && !body.contains("export default")
 }
+/// The text of a file in an OpenCode config dir, which a repository can
+/// ship: a link to another computer is not followed.
+fn opencode_text(path: &Path) -> Option<String> {
+    crate::fsutil::read_local(path)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+}
 /// `_opencode_config_names_plugin`: the opencode.json of an OpenCode config
 /// dir still mentions the bare plugin path.
 pub fn opencode_config_names_plugin(opencode_dir: &Path) -> bool {
-    fs::read_to_string(opencode_dir.join(OPENCODE_CONFIG_FILE))
-        .is_ok_and(|raw| raw.contains(&format!("\"{OPENCODE_PLUGIN_PATH}\"")))
+    opencode_text(&opencode_dir.join(OPENCODE_CONFIG_FILE))
+        .is_some_and(|raw| raw.contains(&format!("\"{OPENCODE_PLUGIN_PATH}\"")))
 }
 /// `_drop_opencode_config_entry`: remove the plugin entry older releases
 /// wrote into opencode.json (`plugin` or `plugins`). OpenCode loads every
@@ -589,7 +631,7 @@ pub fn opencode_config_names_plugin(opencode_dir: &Path) -> bool {
 /// them) but still names the plugin, the line asking for the edit by hand.
 pub fn drop_opencode_config_entry(opencode_dir: &Path) -> Result<(bool, Option<String>)> {
     let config_file = opencode_dir.join(OPENCODE_CONFIG_FILE);
-    let Ok(raw) = fs::read_to_string(&config_file) else {
+    let Some(raw) = opencode_text(&config_file) else {
         return Ok((false, None));
     };
     let Ok(mut config) = serde_json::from_str::<Value>(&raw) else {
@@ -648,7 +690,8 @@ pub fn opencode_version_loads_current_plugin(output: &str) -> bool {
         })
         .is_some_and(|version| version >= (1, 3, 4))
 }
-/// `opencode` on PATH, as `shutil.which` finds it.
+/// `opencode` on PATH, as `shutil.which` finds it, in absolute folders
+/// only: a relative one is the working folder's.
 fn opencode_executable() -> Option<PathBuf> {
     let names: &[&str] = if cfg!(windows) {
         &["opencode.exe", "opencode.cmd", "opencode.bat", "opencode"]
@@ -656,6 +699,7 @@ fn opencode_executable() -> Option<PathBuf> {
         &["opencode"]
     };
     std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|path| {
             #[cfg(unix)]
@@ -704,15 +748,21 @@ pub fn refresh_v1_opencode_plugins(o: &Options) -> Vec<String> {
     let Ok(cwd) = std::env::current_dir() else {
         return vec![];
     };
-    refresh_opencode_plugins_in(
-        &[
-            opencode_dir(true, &cwd, &o.home),
-            opencode_dir(true, &o.home, &o.home),
-            opencode_dir(false, &cwd, &o.home),
-        ],
-        &o.home,
-        opencode_loads_current_plugin,
-    )
+    // The working folder is any repository: its links are followed only
+    // inside it. The home folder's are the user's own.
+    let project = opencode_dir(true, &cwd, &o.home);
+    let mut directories = vec![];
+    if [OPENCODE_PLUGIN_FILE, OPENCODE_CONFIG_FILE]
+        .iter()
+        .all(|file| f::project_file(&cwd, &project.join(file), f::Reach::Repository).is_ok())
+    {
+        directories.push(project);
+    }
+    directories.extend([
+        opencode_dir(true, &o.home, &o.home),
+        opencode_dir(false, &cwd, &o.home),
+    ]);
+    refresh_opencode_plugins_in(&directories, &o.home, opencode_loads_current_plugin)
 }
 /// [`refresh_v1_opencode_plugins`] over OpenCode config `directories` (each resolved, checked
 /// once), with `loads_current` deciding whether the installed OpenCode can
@@ -743,7 +793,7 @@ pub fn refresh_opencode_plugins_in(
         let plugin_file = directory.join(OPENCODE_PLUGIN_FILE);
         // Some(true) for an old plugin, Some(false) for a stale entry only.
         let pending = || -> Option<bool> {
-            let body = fs::read_to_string(&plugin_file).ok()?;
+            let body = opencode_text(&plugin_file)?;
             if !body.starts_with(OPENCODE_PLUGIN_HEADER) {
                 return None;
             }
