@@ -177,9 +177,11 @@ pub(crate) fn named_root() -> Option<NamedPaths> {
 
 /// Whether a reader may look at `path` (GHSA-g6c9-j4vm-mwq4). A local path
 /// may always be looked at. One on another machine ([`is_unc_like`]) only
-/// while no scan is in progress (the paths the user gives), or when it lies
-/// inside the scan root and that root is itself on a network share the user
-/// chose. [`crate::inputs`], [`resolve_missing`] and the realpath cache call
+/// while no scan is in progress and it is on a share the user chose
+/// ([`crate::stored_paths::is_chosen`]: the working folder's, one in the
+/// arguments or the environment, or that of a folder given to
+/// [`share_home`]), or when it lies inside the scan root and that root is
+/// itself on a network share the user chose. [`crate::inputs`], [`resolve_missing`] and the realpath cache call
 /// this before any filesystem call, so a path a scanned file names never
 /// reaches another machine.
 pub fn may_look_at(path: &Path) -> bool {
@@ -194,7 +196,7 @@ pub fn may_look_at(path: &Path) -> bool {
     let scans = SCANS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    scans.is_empty()
+    (scans.is_empty() && crate::stored_paths::is_chosen(path))
         || scans
             .iter()
             .any(|root| is_unc_like(root) && lexically_within(root, path))
@@ -659,8 +661,15 @@ pub fn chosen_folder_leads_away(folder: &Path) -> bool {
 /// as spelled (made absolute, not resolved); `None` for a local folder.
 /// Links cannot move a folder off that share: [`resolve_missing`] and
 /// [`chosen_folder_leads_away`] refuse a link from it to another share.
+/// The share is recorded as the user's choice, so [`may_look_at`] admits it
+/// from here on: never call this with a folder that a file of the project
+/// names.
 pub fn share_home(folder: &Path) -> Option<String> {
-    share_of(&crate::detect_ignore::absolute_lexical(folder))
+    let share = share_of(&crate::detect_ignore::absolute_lexical(folder));
+    if let Some(share) = &share {
+        crate::stored_paths::choose_share(share);
+    }
+    share
 }
 /// Whether `path`, a path a repository named (a git pointer, a config
 /// value) or one git printed, is on another machine than the share `home`
