@@ -6,6 +6,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
+use std::rc::Rc;
 use std::sync::OnceLock;
 use tree_sitter::{Language, Node, Parser};
 
@@ -64,6 +65,18 @@ pub fn limited_revision(limits: &Limits) -> String {
         "{REVISION}+limits-{}-{}-{}-{}",
         limits.bytes, limits.calls, limits.symbols, limits.nodes
     )
+}
+
+/// The issue of a file whose declarations nest deeper, or have longer names,
+/// than [`too_nested`] allows.
+const NESTING_ISSUE: &str = "Declaration nesting limit reached";
+/// The longest qualified name whose declaration is entered, in bytes. Every
+/// symbol and call below it repeats the name.
+const MAX_SCOPE_BYTES: usize = 4096;
+
+/// Whether what stands below the declarations `scope` is left out.
+fn too_nested(scope: &[String]) -> bool {
+    scope.len() > 100 || scope.iter().map(String::len).sum::<usize>() > MAX_SCOPE_BYTES
 }
 
 /// The issues of `analysis` that its [`Limits`] caused (none for an
@@ -138,35 +151,47 @@ fn field<'a>(node: Node<'_>, name: &str, source: &'a [u8]) -> &'a str {
         .unwrap_or("")
 }
 
-fn pattern_names(node: Node<'_>, source: &[u8], out: &mut BTreeSet<String>) {
-    if matches!(
-        node.kind(),
-        "identifier" | "shorthand_property_identifier_pattern"
-    ) {
-        out.insert(value(node, source).to_string());
-        return;
-    }
-    if matches!(
-        node.kind(),
-        "attribute" | "member_expression" | "type_annotation" | "type_identifier" | "generic_type"
-    ) {
-        return;
-    }
-    for name in ["name", "pattern", "left"] {
-        if let Some(pattern) = node.child_by_field_name(name) {
-            pattern_names(pattern, source, out);
+/// The names a pattern binds. The pattern's nodes wait in a list, not on the
+/// thread's stack: a pattern nests as deep as its file wants. Each node read
+/// takes one from `budget`, which bounds functions nested in the default
+/// values of each other's parameters; at none left the rest is not read.
+fn pattern_names(pattern: Node<'_>, source: &[u8], out: &mut BTreeSet<String>, budget: &mut usize) {
+    let mut waiting = vec![pattern];
+    while let Some(node) = waiting.pop() {
+        if *budget == 0 {
             return;
         }
-    }
-    if matches!(node.kind(), "typed_parameter" | "typed_default_parameter") {
-        if let Some(pattern) = node.named_child(0) {
-            pattern_names(pattern, source, out);
+        *budget -= 1;
+        if matches!(
+            node.kind(),
+            "identifier" | "shorthand_property_identifier_pattern"
+        ) {
+            out.insert(value(node, source).to_string());
+            continue;
         }
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        pattern_names(child, source, out);
+        if matches!(
+            node.kind(),
+            "attribute"
+                | "member_expression"
+                | "type_annotation"
+                | "type_identifier"
+                | "generic_type"
+        ) {
+            continue;
+        }
+        if let Some(inner) = ["name", "pattern", "left"]
+            .iter()
+            .find_map(|name| node.child_by_field_name(name))
+        {
+            waiting.push(inner);
+            continue;
+        }
+        if matches!(node.kind(), "typed_parameter" | "typed_default_parameter") {
+            waiting.extend(node.named_child(0));
+            continue;
+        }
+        let mut cursor = node.walk();
+        waiting.extend(node.named_children(&mut cursor));
     }
 }
 
@@ -178,20 +203,26 @@ fn direct_token(node: Node<'_>, token: &str) -> bool {
 
 // A reassigned module attribute is no longer an unambiguous imported callable.
 // Conservatively withhold bindings in that lexical scope; do not infer data flow.
-fn assignment_names(node: Node<'_>, source: &[u8], out: &mut BTreeSet<String>) {
-    if matches!(
+fn assignment_names(
+    target: Node<'_>,
+    source: &[u8],
+    out: &mut BTreeSet<String>,
+    budget: &mut usize,
+) {
+    let mut node = target;
+    while matches!(
         node.kind(),
         "attribute" | "member_expression" | "subscript" | "subscript_expression"
     ) {
-        if let Some(object) = node
+        let Some(object) = node
             .child_by_field_name("object")
             .or_else(|| node.child_by_field_name("value"))
-        {
-            assignment_names(object, source, out);
-        }
-    } else {
-        pattern_names(node, source, out);
+        else {
+            return;
+        };
+        node = object;
     }
+    pattern_names(node, source, out, budget);
 }
 
 pub fn expanded_language(path: &str) -> Option<&'static str> {
@@ -282,6 +313,82 @@ fn limited_kind(nodes: bool, calls: bool, symbols: bool) -> Option<&'static str>
     }
 }
 
+/// The most Kotlin strings, each in a template of the one before, of a file
+/// that is parsed: the grammar pack's scanner ends the process at 512.
+const MAX_OPEN_STRINGS: usize = 200;
+
+/// How many strings of a Kotlin source are open at once, at most.
+fn open_kotlin_strings(source: &[u8]) -> usize {
+    enum Open {
+        /// Code, at the top or in `${..}`, with its open braces.
+        Code(usize),
+        /// A string, in one or in three quotes.
+        Text(bool),
+    }
+    let find = |from: usize, what: &[u8]| {
+        source[from.min(source.len())..]
+            .windows(what.len())
+            .position(|bytes| bytes == what)
+            .map_or(source.len(), |at| from + at + what.len())
+    };
+    let mut open = vec![Open::Code(0)];
+    let (mut strings, mut most, mut at) = (0usize, 0usize, 0);
+    while at < source.len() {
+        let rest = &source[at..];
+        let depth = open.len();
+        match open.last_mut() {
+            Some(Open::Text(triple)) => {
+                if rest.starts_with(b"${") {
+                    open.push(Open::Code(0));
+                    at += 2;
+                } else if !*triple && rest[0] == b'\\' {
+                    at += 2;
+                } else if rest.starts_with(if *triple { b"\"\"\"" } else { b"\"" })
+                    || !*triple && rest[0] == b'\n'
+                {
+                    at += if *triple { 3 } else { 1 };
+                    open.pop();
+                    strings -= 1;
+                } else {
+                    at += 1;
+                }
+            }
+            Some(Open::Code(braces)) => match rest[0] {
+                b'"' => {
+                    let triple = rest.starts_with(b"\"\"\"");
+                    at += if triple { 3 } else { 1 };
+                    open.push(Open::Text(triple));
+                    strings += 1;
+                    most = most.max(strings);
+                }
+                b'\'' if rest.get(1) == Some(&b'\\') => at = find(at + 3, b"'"),
+                b'\'' if rest.get(2) == Some(&b'\'') => at += 3,
+                b'/' if rest.starts_with(b"//") => at = find(at, b"\n"),
+                b'/' if rest.starts_with(b"/*") => at = find(at + 2, b"*/"),
+                b'{' => {
+                    *braces += 1;
+                    at += 1;
+                }
+                b'}' if *braces == 0 && depth > 1 => {
+                    open.pop();
+                    at += 1;
+                }
+                b'}' => {
+                    *braces = braces.saturating_sub(1);
+                    at += 1;
+                }
+                _ => at += 1,
+            },
+            None => return most,
+        }
+    }
+    most
+}
+
+/// How deep a scanner may recurse on the caller's stack, which may be a
+/// worker thread's 2 MiB; deeper ones run on a parse thread's.
+const SCANNER_DEPTH_HERE: usize = 1000;
+
 fn expanded(_path: &str, content: &str, language: &str, limits: &Limits) -> Result<Value> {
     use tree_sitter_language_pack::{ProcessConfig, StructureItem};
     let mut config = ProcessConfig::new(language);
@@ -293,6 +400,7 @@ fn expanded(_path: &str, content: &str, language: &str, limits: &Limits) -> Resu
         .map_err(|e| format!("Source analysis failed: {e}"))?;
     let mut symbols = Vec::new();
     let mut symbols_truncated = false;
+    let mut nesting_stopped = false;
     let mut stack: Vec<(&StructureItem, String)> = processed
         .structure
         .iter()
@@ -308,6 +416,10 @@ fn expanded(_path: &str, content: &str, language: &str, limits: &Limits) -> Resu
         } else {
             format!("{parent}.{local}")
         };
+        if name.len() > MAX_SCOPE_BYTES {
+            nesting_stopped = true;
+            continue;
+        }
         if !local.is_empty() {
             if symbols.len() >= limits.symbols {
                 symbols_truncated = true;
@@ -362,8 +474,8 @@ fn expanded(_path: &str, content: &str, language: &str, limits: &Limits) -> Resu
                 .or_else(|| node.child_by_field_name("name"))
                 .or_else(|| node.child_by_field_name("method"));
             if let Some(function) = function {
-                let callee = value(function, content.as_bytes());
-                if callee.len() <= 500 {
+                if function.byte_range().len() <= 500 {
+                    let callee = value(function, content.as_bytes());
                     if calls.len() >= limits.calls {
                         // Nothing else is collected from the walk.
                         calls_truncated = true;
@@ -383,6 +495,9 @@ fn expanded(_path: &str, content: &str, language: &str, limits: &Limits) -> Resu
     let mut issues = vec!["Compiler type and overload resolution are not performed".to_string()];
     if processed.metrics.error_count > 0 {
         issues.push("Source contains syntax errors".into());
+    }
+    if nesting_stopped {
+        issues.push(NESTING_ISSUE.into());
     }
     if symbols_truncated {
         issues.push(format!(
@@ -454,7 +569,26 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
     if legacy.is_none()
         && let Some(language) = expanded_language(path)
     {
-        let mut result = expanded(path, content, language, limits)?;
+        use graphicle::extractors::base::{MAX_SCANNER_DEPTH, scanner_depth};
+        if language == "kotlin" && open_kotlin_strings(content.as_bytes()) > MAX_OPEN_STRINGS {
+            return Ok(skipped(&format!(
+                "more than {MAX_OPEN_STRINGS} strings open in one another"
+            )));
+        }
+        // The scanners of these grammars recurse once per level.
+        let levels = scanner_depth(language, content.as_bytes());
+        if levels > MAX_SCANNER_DEPTH {
+            return Ok(skipped(&format!(
+                "more than {} nested comments or template strings",
+                grouped(MAX_SCANNER_DEPTH)
+            )));
+        }
+        let mut result = if levels > SCANNER_DEPTH_HERE {
+            graphicle::par::try_with_parse_stack(|| expanded(path, content, language, limits))
+                .map_err(|e| format!("Source analysis failed: {e}"))??
+        } else {
+            expanded(path, content, language, limits)?
+        };
         if language == "json"
             && let Some(config) = crate::bindings::configuration(content)
             && (config.get("compilerOptions").is_some() || config.get("extends").is_some())
@@ -494,8 +628,11 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
             );
         }
         let raw = content.as_bytes();
-        let mut stack = vec![(tree.root_node(), Vec::<String>::new(), Vec::<String>::new())];
+        // Names around a node, shared by all nodes of a level.
+        let none = Rc::new(Vec::<String>::new());
+        let mut stack = vec![(tree.root_node(), none.clone(), none)];
         let mut visited = 0;
+        let mut pattern_nodes = limits.nodes / 4;
         while let Some((node, scope, mod_path)) = stack.pop() {
             visited += 1;
             if visited > limits.nodes {
@@ -509,7 +646,7 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
             if ext == "rs" && kind == "mod_item" && node.child_by_field_name("body").is_some() {
                 let name = field(node, "name", raw);
                 if !name.is_empty() {
-                    child_mod_path.push(name.to_owned());
+                    Rc::make_mut(&mut child_mod_path).push(name.to_owned());
                 }
             }
             let definition = match kind {
@@ -529,7 +666,7 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
             if let Some(definition) = definition {
                 let name = field(node, "name", raw);
                 if !name.is_empty() {
-                    child_scope.push(name.to_owned());
+                    Rc::make_mut(&mut child_scope).push(name.to_owned());
                     push_within(
                         &mut symbols,
                         limits.symbols,
@@ -545,7 +682,7 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
             {
                 let name = field(node, "name", raw);
                 if !name.is_empty() {
-                    child_scope.push(name.to_owned());
+                    Rc::make_mut(&mut child_scope).push(name.to_owned());
                     push_within(
                         &mut symbols,
                         limits.symbols,
@@ -557,7 +694,7 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
             }
             if let Some(parameters) = node.child_by_field_name("parameters") {
                 let mut names = BTreeSet::new();
-                pattern_names(parameters, raw, &mut names);
+                pattern_names(parameters, raw, &mut names, &mut pattern_nodes);
                 for name in names {
                     shadowed.push(
                         json!({"name":name,"scope":child_scope.join("."),"kind":"parameter"}),
@@ -583,7 +720,7 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                     .is_some_and(|v| matches!(v.kind(), "arrow_function" | "function_expression"));
                 if !callable && let Some(target) = target {
                     let mut names = BTreeSet::new();
-                    assignment_names(target, raw, &mut names);
+                    assignment_names(target, raw, &mut names, &mut pattern_nodes);
                     for name in names {
                         shadowed
                             .push(json!({"name":name,"scope":scope.join("."),"kind":"assignment"}));
@@ -690,7 +827,7 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                 if kind == "mod_item" && node.child_by_field_name("body").is_none() {
                     let mut imp = json!({"module":field(node,"name",raw),"level":0,"names":[],"line":line,"namespace":field(node,"name",raw),"scope":scope.join(".")});
                     if !mod_path.is_empty() {
-                        imp["mod_path"] = json!(mod_path);
+                        imp["mod_path"] = json!(*mod_path);
                     }
                     push_within(&mut imports, limits.symbols, &mut imports_full, imp);
                 }
@@ -721,14 +858,19 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                     }
                     let mut imp = json!({"module":module,"level":0,"names":[],"line":line,"bindings":bindings,"scope":scope.join(".")});
                     if !mod_path.is_empty() {
-                        imp["mod_path"] = json!(mod_path);
+                        imp["mod_path"] = json!(*mod_path);
                     }
                     push_within(&mut imports, limits.symbols, &mut imports_full, imp);
                 }
             }
             if matches!(kind, "call" | "call_expression") {
-                let function = field(node, "function", raw);
-                if !function.is_empty() && function.len() < 500 {
+                // The length first: in a chain of calls each text holds the
+                // ones before it.
+                let function = node
+                    .child_by_field_name("function")
+                    .filter(|function| function.byte_range().len() < 500)
+                    .map_or("", |function| value(function, raw));
+                if !function.is_empty() {
                     if calls.len() < limits.calls {
                         calls.push(json!({"caller":scope.join("."),"callee":function,"line":line,"byte_start":node.start_byte(),"byte_end":node.end_byte(),"basis":"syntactic_call"}));
                     } else {
@@ -757,8 +899,12 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                     }
                 }
             }
-            if child_scope.len() > 100 || child_mod_path.len() > 100 {
-                issues.push("Declaration nesting limit reached".into());
+            if pattern_nodes == 0 {
+                nodes_stopped = true;
+                break;
+            }
+            if too_nested(&child_scope) || too_nested(&child_mod_path) {
+                issues.push(NESTING_ISSUE.into());
                 continue;
             }
             let mut cursor = node.walk();

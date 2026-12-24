@@ -1,7 +1,7 @@
 //! Onyx TextChunker/ChunkPayload adaptation (MIT; see NOTICE.md).
 //! Changes: preserve exact UTF-8 source bytes, expose continuation coordinates,
 //! and apply both character and token bounds rather than normalizing originals.
-use crate::{Result, cache, number, temporal, text};
+use crate::{Result, cache, contained, number, temporal, text};
 use serde_json::{Value, json};
 
 /// Most documents one request chunks. Past it, the documents its preference
@@ -75,6 +75,8 @@ pub fn chunks(request: &Value) -> Result<Value> {
     let over = documents.len().saturating_sub(MAX_DOCUMENTS);
     let (order, past_bound) = order.split_at(documents.len() - over);
     let mut omitted_documents = over;
+    // Documents whose layout panicked, by id.
+    let mut failed: Vec<String> = Vec::new();
     // Documents none of whose passages were kept.
     let mut left_out = past_bound.to_vec();
     // Each window of documents is hash-checked, laid out and turned into
@@ -137,11 +139,19 @@ pub fn chunks(request: &Value) -> Result<Value> {
             continue;
         }
         let rows = match ready.and_then(|ready| ready.rows) {
-            Some(rows) => rows?,
-            None => passages(
-                object, id, title, source_sha, content, scope, characters, tokens,
-            )?,
+            Some(rows) => rows,
+            None => contained(|| {
+                passages(
+                    object, id, title, source_sha, content, scope, characters, tokens,
+                )
+            }),
         };
+        let Some(rows) = rows else {
+            // This document alone has no passages; the others keep theirs.
+            failed.push(id.to_owned());
+            continue;
+        };
+        let rows = rows?;
         for row in rows {
             if emitted >= max_passages {
                 capped = true;
@@ -167,6 +177,10 @@ pub fn chunks(request: &Value) -> Result<Value> {
         result["document_limit_reached"] = json!(true);
         result["omitted_by_document_limit"] = json!(over);
     }
+    // Reported only when there is one, as the document bound above.
+    if !failed.is_empty() {
+        result["failed_documents"] = json!(failed);
+    }
     Ok(result)
 }
 
@@ -183,11 +197,11 @@ fn content_len(document: &Value) -> usize {
 
 /// A document's content hash and, when it matches the document's `sha256`,
 /// its passage rows (or the layout's error, reported only if the document is
-/// reached). `None` when the document has no content to read: the ordered
-/// pass reports why.
+/// reached; the inner `None` when it panicked). `None` when the document has no
+/// content to read: the ordered pass reports why.
 struct Prepared {
     sha: String,
-    rows: Option<Result<Vec<Value>>>,
+    rows: Option<Option<Result<Vec<Value>>>>,
 }
 
 fn prepare(document: &Value, scope: &str, characters: usize, tokens: usize) -> Option<Prepared> {
@@ -196,9 +210,11 @@ fn prepare(document: &Value, scope: &str, characters: usize, tokens: usize) -> O
     let sha = text::sha256(content.as_bytes());
     let field = |name: &str| object.get(name).and_then(Value::as_str);
     let rows = match (field("id"), field("title"), field("sha256")) {
-        (Some(id), Some(title), Some(source_sha)) if source_sha == sha => Some(passages(
-            object, id, title, source_sha, content, scope, characters, tokens,
-        )),
+        (Some(id), Some(title), Some(source_sha)) if source_sha == sha => Some(contained(|| {
+            passages(
+                object, id, title, source_sha, content, scope, characters, tokens,
+            )
+        })),
         _ => None,
     };
     Some(Prepared { sha, rows })

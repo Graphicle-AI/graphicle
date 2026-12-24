@@ -7,8 +7,34 @@ fn tokenizer() -> &'static CoreBPE {
     TOKENIZER.get_or_init(|| tiktoken_rs::cl100k_base().expect("bundled reference tokenizer"))
 }
 
+/// The longest text given to the tokenizer at once, in bytes. Its regular
+/// expression keeps a state per character of a run of white space, and gives
+/// up, which the tokenizer answers with a panic, at a million of them.
+const AT_ONCE: usize = 500_000;
+
+/// The cl100k tokens of `text`.
 pub fn count(text: &str) -> usize {
-    tokenizer().encode_ordinary(text).len()
+    if text.len() <= AT_ONCE {
+        return tokenizer().encode_ordinary(text).len();
+    }
+    PrefixCounts::new(text, AT_ONCE / 2).count(text.len())
+}
+
+/// The tokens of a stretch between two split positions ([`PrefixCounts`]):
+/// exact up to [`AT_ONCE`] bytes. A longer one is a single run without any
+/// place to split it, and is counted in cuts of that length.
+fn count_stretch(mut text: &str) -> usize {
+    let mut tokens = 0;
+    while text.len() > AT_ONCE {
+        let mut cut = AT_ONCE;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let (head, rest) = text.split_at(cut);
+        tokens += tokenizer().encode_ordinary(head).len();
+        text = rest;
+    }
+    tokens + tokenizer().encode_ordinary(text).len()
 }
 
 /// Token counts of prefixes of one text, each exactly `count(&text[..end])`.
@@ -97,7 +123,7 @@ impl<'a> PrefixCounts<'a> {
         while self.totals.len() <= index {
             let i = self.totals.len();
             let line = &self.text[self.starts[i - 1]..self.starts[i]];
-            self.totals.push(self.totals[i - 1] + count(line));
+            self.totals.push(self.totals[i - 1] + count_stretch(line));
         }
         self.totals[index]
     }
@@ -111,7 +137,7 @@ impl<'a> PrefixCounts<'a> {
         }
         let start = self.starts[index];
         let tail = if start < end {
-            count(&self.text[start..end])
+            count_stretch(&self.text[start..end])
         } else {
             0
         };

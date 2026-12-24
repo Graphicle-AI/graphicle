@@ -1,7 +1,7 @@
 //! Conservative bindings within an authorized source manifest. No files outside
 //! that manifest are consulted, and unresolved receivers remain unresolved.
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 fn s<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -18,65 +18,68 @@ fn visible(scope: &str, caller: &str) -> bool {
             .is_some_and(|r| r.starts_with('.'))
 }
 
-/// Strip JSONC comments/trailing commas without touching quoted content.
+/// Read JSONC: JSON with comments and trailing commas, quoted content
+/// untouched. A run of commas before a closing bracket is one trailing comma,
+/// however long it is and whatever comments stand in it.
 pub(crate) fn configuration(content: &str) -> Option<Value> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let chars: Vec<_> = content.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    let mut quoted = false;
-    while i < chars.len() {
-        let c = chars[i];
-        if quoted {
-            out.push(c);
-            if c == '\\' && i + 1 < chars.len() {
-                i += 1;
-                out.push(chars[i]);
-            } else if c == '"' {
-                quoted = false;
-            }
-        } else if c == '"' {
-            quoted = true;
-            out.push(c);
-        } else if c == '/' && chars.get(i + 1) == Some(&'/') {
-            i += 2;
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-            out.push('\n');
-        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
-            }
-            if i + 1 >= chars.len() {
-                return None;
-            }
-            i += 1;
-            out.push(' ');
-        } else if c == ','
-            && chars[i + 1..]
-                .iter()
-                .find(|c| !c.is_whitespace())
-                .is_some_and(|c| matches!(c, '}' | ']'))
-        {
-        } else {
-            out.push(c);
-        }
-        i += 1;
-    }
-    if quoted {
-        return None;
-    }
-    // A second pass also handles a comment between a trailing comma and `}`.
-    if let Ok(value) = serde_json::from_str::<Value>(&out) {
+    if let Ok(value) = serde_json::from_str::<Value>(content) {
         return Some(value);
     }
-    if out != content {
-        configuration(&out)
-    } else {
-        None
+    let mut out = String::with_capacity(content.len());
+    // Where the commas stand in `out` that nothing but white space has
+    // followed yet: all of them go if a closing bracket does.
+    let mut commas: Vec<usize> = Vec::new();
+    let mut chars = content.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                commas.clear();
+                out.push(c);
+                loop {
+                    let c = chars.next()?;
+                    out.push(c);
+                    match c {
+                        '\\' => out.push(chars.next()?),
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                out.push('\n');
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                while chars.next()? != '*' || chars.peek() != Some(&'/') {}
+                chars.next();
+                out.push(' ');
+            }
+            ',' => {
+                commas.push(out.len());
+                out.push(c);
+            }
+            _ => {
+                if matches!(c, '}' | ']') {
+                    // Blanked, not removed: a position stays a position, and
+                    // a long run costs no more than its length.
+                    for &comma in &commas {
+                        out.replace_range(comma..=comma, " ");
+                    }
+                }
+                if !c.is_whitespace() {
+                    commas.clear();
+                }
+                out.push(c);
+            }
+        }
     }
+    serde_json::from_str(&out).ok()
 }
 
 fn join(parent: &str, child: &str) -> Option<String> {
@@ -301,26 +304,81 @@ pub(crate) fn convention_alias_targets(
         .unwrap_or_default()
 }
 
-fn declaration(analysis: &Value, name: &str, caller: &str) -> Option<String> {
-    let mut matches: Vec<_> = items(analysis, "symbols")
-        .iter()
-        .filter(|v| {
-            let full = s(v, "name");
-            if full == name {
-                return true;
+/// The declared and the shadowed names of one analysis, by name: a file's
+/// calls are looked up against all of them.
+struct Names<'a> {
+    /// The full names of the declarations, by their full and their last name.
+    declared: HashMap<&'a str, Vec<&'a str>>,
+    /// The scopes in which a name is shadowed.
+    shadowed: HashMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> Names<'a> {
+    fn of(analysis: &'a Value) -> Self {
+        let mut declared: HashMap<&str, Vec<&str>> = HashMap::new();
+        for symbol in items(analysis, "symbols") {
+            let full = s(symbol, "name");
+            declared.entry(full).or_default().push(full);
+            if let Some((_, local)) = full.rsplit_once('.') {
+                declared.entry(local).or_default().push(full);
             }
-            let (scope, local) = full.rsplit_once('.').unwrap_or(("", full));
-            local == name && visible(scope, caller)
-        })
-        .collect();
-    matches.sort_by_key(|v| std::cmp::Reverse(s(v, "name").matches('.').count()));
-    let first = matches.first()?;
-    if matches.get(1).is_some_and(|second| {
-        s(second, "name").matches('.').count() == s(first, "name").matches('.').count()
-    }) {
-        return None;
+        }
+        let mut shadowed: HashMap<&str, Vec<&str>> = HashMap::new();
+        for binding in items(analysis, "shadowed_bindings") {
+            let scopes = shadowed.entry(s(binding, "name")).or_default();
+            let scope = s(binding, "scope");
+            if scopes.last() != Some(&scope) {
+                scopes.push(scope);
+            }
+        }
+        Self { declared, shadowed }
     }
-    Some(s(first, "name").to_string())
+
+    fn shadows(&self, name: &str, caller: &str) -> bool {
+        self.shadowed
+            .get(name)
+            .is_some_and(|scopes| scopes.iter().any(|scope| visible(scope, caller)))
+    }
+
+    fn declaration(&self, name: &str, caller: &str) -> Option<String> {
+        innermost(
+            self.declared.get(name).into_iter().flatten().copied(),
+            name,
+            caller,
+        )
+    }
+}
+
+/// The one declaration of `declared` (full names) that `name` means in
+/// `caller`: the innermost visible one, unless two stand equally deep.
+fn innermost<'a>(
+    declared: impl Iterator<Item = &'a str>,
+    name: &str,
+    caller: &str,
+) -> Option<String> {
+    let depth = |full: &str| full.matches('.').count();
+    let mut found: Option<(usize, &str)> = None;
+    let mut tied = false;
+    for full in declared {
+        let (scope, local) = full.rsplit_once('.').unwrap_or(("", full));
+        if full != name && (local != name || !visible(scope, caller)) {
+            continue;
+        }
+        match found {
+            Some((deepest, _)) if depth(full) < deepest => {}
+            Some((deepest, _)) if depth(full) == deepest => tied = true,
+            _ => {
+                found = Some((depth(full), full));
+                tied = false;
+            }
+        }
+    }
+    found.filter(|_| !tied).map(|(_, full)| full.to_string())
+}
+
+fn declaration(analysis: &Value, name: &str, caller: &str) -> Option<String> {
+    let declared = items(analysis, "symbols").iter().map(|v| s(v, "name"));
+    innermost(declared, name, caller)
 }
 
 /// `from pkg import name` binds the submodule `pkg.name` only when the package
@@ -366,7 +424,8 @@ fn exported(
     path: &str,
     name: &str,
     analyses: &serde_json::Map<String, Value>,
-    edges: &[Value],
+    names: &HashMap<&str, Names<'_>>,
+    edges: &HashMap<&str, Vec<&Value>>,
     visiting: &mut BTreeSet<(String, String)>,
     remaining: &mut usize,
 ) -> Option<BTreeSet<(String, String)>> {
@@ -376,14 +435,13 @@ fn exported(
     }
     *remaining -= 1;
     let analysis = analyses.get(path)?;
-    if items(analysis, "shadowed_bindings")
-        .iter()
-        .any(|v| s(v, "scope").is_empty() && s(v, "name") == name)
-    {
+    let known = names.get(path)?;
+    // Only what is shadowed at the top of the file hides an export.
+    if known.shadows(name, "") {
         return None;
     }
     let mut found = BTreeSet::new();
-    if let Some(local) = declaration(analysis, name, "") {
+    if let Some(local) = known.declaration(name, "") {
         found.insert((path.to_string(), local));
     }
     for import in items(analysis, "imports") {
@@ -397,9 +455,8 @@ fn exported(
             continue;
         };
         // A submodule edge binds a module object, never a symbol named `name`.
-        for edge in edges.iter().filter(|v| {
-            s(v, "source") == path
-                && v["line"] == import["line"]
+        for edge in edges.get(path).into_iter().flatten().filter(|v| {
+            v["line"] == import["line"]
                 && s(v, "module") == s(import, "module")
                 && v["kind"] == "imports"
                 && s(v, "submodule").is_empty()
@@ -408,6 +465,7 @@ fn exported(
                 s(edge, "target"),
                 original,
                 analyses,
+                names,
                 edges,
                 visiting,
                 remaining,
@@ -426,21 +484,27 @@ pub(crate) fn resolve_calls(
 ) -> (Vec<Value>, Vec<Value>) {
     let mut resolved = Vec::new();
     let mut unresolved = Vec::new();
+    let names: HashMap<&str, Names<'_>> = analyses
+        .iter()
+        .map(|(path, analysis)| (path.as_str(), Names::of(analysis)))
+        .collect();
+    let mut from: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for edge in edges {
+        from.entry(s(edge, "source")).or_default().push(edge);
+    }
     for (path, analysis) in analyses {
+        let known = &names[path.as_str()];
         for call in items(analysis, "calls") {
             let name = s(call, "callee");
             let caller = s(call, "caller");
             let head = name.split(['.', ':']).next().unwrap_or(name);
-            if items(analysis, "shadowed_bindings")
-                .iter()
-                .any(|v| s(v, "name") == head && visible(s(v, "scope"), caller))
-            {
+            if known.shadows(head, caller) {
                 unresolved.push(json!({"path":path,"caller":caller,"callee":name,"line":call["line"],"reason":"shadowed_or_dynamic_binding"}));
                 continue;
             }
             let mut candidates = BTreeSet::new();
             let mut incomplete_export = false;
-            if let Some(local) = declaration(analysis, name, caller) {
+            if let Some(local) = known.declaration(name, caller) {
                 candidates.insert((path.clone(), local));
             }
             if candidates.is_empty() {
@@ -451,11 +515,12 @@ pub(crate) fn resolve_calls(
                     {
                         continue;
                     }
-                    let targets: Vec<_> = edges
-                        .iter()
+                    let targets: Vec<_> = from
+                        .get(path.as_str())
+                        .into_iter()
+                        .flatten()
                         .filter(|edge| {
-                            s(edge, "source") == path
-                                && edge["line"] == import["line"]
+                            edge["line"] == import["line"]
                                 && s(edge, "module") == s(import, "module")
                                 && edge["kind"] == "imports"
                         })
@@ -508,7 +573,8 @@ pub(crate) fn resolve_calls(
                                 target,
                                 &imported,
                                 analyses,
-                                edges,
+                                &names,
+                                &from,
                                 &mut BTreeSet::new(),
                                 &mut 256,
                             ) {
