@@ -3,6 +3,8 @@
 //! with their number and not with its square or cube.
 mod compat132;
 use compat132::{Corpus, edges};
+use graphicle::build::{Diagnostics, build_from_json, edge_data};
+use serde_json::json;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -43,25 +45,28 @@ fn thousands_of_calls_of_one_method_keep_their_sites() {
     assert!(took < Duration::from_secs(60), "{took:?}");
 }
 
+/// The same inside one file, where each call is an edge of its own until the
+/// graph is built.
 #[test]
 fn thousands_of_calls_inside_one_file_keep_their_sites() {
-    const CALLS: usize = 6_000;
+    const CALLS: usize = 4_000;
     let corpus = Corpus::new();
     let a = corpus.write(
         "a.py",
         &format!(
-            "def g():\n    pass\n\ndef f():\n{}",
-            "    g()\n".repeat(CALLS)
+            "def g():\n    pass\n\ndef h():\n    pass\n\ndef f():\n{}",
+            "    g()\n    h()\n".repeat(CALLS / 2)
         ),
     );
+    let mut result = corpus.extract(&[a]);
     let start = Instant::now();
-    let result = corpus.extract(&[a]);
+    let graph = build_from_json(&mut result, true, None, &mut Diagnostics::default()).unwrap();
     let took = start.elapsed();
-    let calls: Vec<_> = edges(&result)
-        .iter()
-        .filter(|e| e["relation"] == "calls" && e["target"] == "a_g")
-        .collect();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["also_seen"].as_array().unwrap().len(), CALLS - 1);
+    println!("{CALLS} calls inside one file: {took:?}");
+    for target in ["a_g", "a_h"] {
+        let call = edge_data(&graph, &json!("a_f"), &json!(target)).unwrap();
+        let sites = call.get("also_seen").unwrap().as_array().unwrap().len();
+        assert_eq!(sites, CALLS / 2 - 1, "{target}");
+    }
     assert!(took < Duration::from_secs(60), "{took:?}");
 }

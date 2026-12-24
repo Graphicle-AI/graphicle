@@ -2383,6 +2383,94 @@ mod tests {
         fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
     }
 
+    /// actions/checkout v6 and later keep the token in a file outside the
+    /// checkout and name it, for the runner and for a container, in
+    /// `includeIf.gitdir:` entries: such a checkout keeps git. Any other
+    /// include is refused, and the file is held to the config's own rules.
+    #[test]
+    fn a_checkout_of_github_actions_keeps_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let text = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let repo = tmp.join("w/repo");
+        let git = repo.join(".git");
+        bare_git_folder(&git);
+        let temp = tmp.join("_temp");
+        fs::create_dir_all(&temp).unwrap();
+        let file = temp.join("git-credentials-6f0d7b0e-0001.config");
+        let gitdir = text(&git);
+        let config = |entries: &[(&str, &str)]| {
+            let mut out = "[core]\n\tbare = false\n".to_string();
+            for (section, path) in entries {
+                out += &format!("[{section}]\n\tpath = {path}\n");
+            }
+            fs::write(git.join("config"), out).unwrap();
+        };
+        let here = format!("includeIf \"gitdir:{gitdir}\"");
+        let worktrees = format!("includeIf \"gitdir:{gitdir}/worktrees/*\"");
+        let (here, named) = (here.as_str(), text(&file));
+        let entries = [
+            (here, named.as_str()),
+            (worktrees.as_str(), named.as_str()),
+            (
+                "includeIf \"gitdir:/github/workspace/.git\"",
+                "/github/runner_temp/git-credentials-6f0d7b0e-0001.config",
+            ),
+        ];
+        let token = "[http \"https://github.com/\"]\n\textraheader = AUTHORIZATION: basic eA==\n";
+        config(&entries);
+        // Before the file is written and after it is removed, and with it.
+        assert!(git_dir_is_local(&repo));
+        fs::write(&file, token).unwrap();
+        assert!(git_dir_is_local(&repo));
+        assert!(git_dir_is_local(&repo.join("sub")));
+
+        for refused in [
+            "[include]\n\tpath = more.config\n",
+            "[filter \"x\"]\n\tclean = sh -c true\n",
+            "[core]\n\texcludesFile = //graphicle-test.invalid/s/x\n",
+        ] {
+            fs::write(&file, format!("{token}{refused}")).unwrap();
+            assert!(!git_dir_is_local(&repo), "{refused}");
+        }
+        // It may not name a second one, nor be a folder.
+        fs::write(
+            &file,
+            format!("{token}[{here}]\n\tpath = {}\n", text(&file)),
+        )
+        .unwrap();
+        assert!(!git_dir_is_local(&repo));
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(!git_dir_is_local(&repo));
+        fs::remove_dir(&file).unwrap();
+        fs::write(&file, token).unwrap();
+        assert!(git_dir_is_local(&repo));
+
+        let other = text(&temp.join("other.config"));
+        let climbs = format!("{}/../_temp/git-credentials-1.config", text(&temp));
+        for (section, path) in [
+            ("include", named.as_str()),
+            ("includeIf \"onbranch:main\"", named.as_str()),
+            (here, other.as_str()),
+            (here, climbs.as_str()),
+            (here, "git-credentials-1.config"),
+            (here, "~/git-credentials-1.config"),
+            (here, "//graphicle-test.invalid/s/git-credentials-1.config"),
+        ] {
+            config(&[(section, path)]);
+            assert!(!git_dir_is_local(&repo), "{section}: {path}");
+        }
+        #[cfg(unix)]
+        {
+            let linked = temp.join("git-credentials-2.config");
+            std::os::unix::fs::symlink("//graphicle-test.invalid/s/x", &linked).unwrap();
+            let linked = text(&linked);
+            config(&[(here, linked.as_str())]);
+            assert!(!git_dir_is_local(&repo));
+        }
+    }
+
     /// A link to another machine anywhere in the git directory or the
     /// common directory (refs, packs, loose objects, `info/*`, `shallow`,
     /// `sharedindex.*`, logs, hooks), directly or behind a local link to a
@@ -3209,93 +3297,6 @@ mod wildcard_tests {
             ("mississippi", "m*iss*ppi"),
         ] {
             assert_eq!(wildcard(t, p), wildcard_reference(t, p), "{t:?} {p:?}");
-        }
-    }
-    /// actions/checkout v6 and later keep the token in a file outside the
-    /// checkout and name it, for the runner and for a container, in
-    /// `includeIf.gitdir:` entries: such a checkout keeps git. Any other
-    /// include is refused, and the file is held to the config's own rules.
-    #[test]
-    fn a_checkout_of_github_actions_keeps_git() {
-        let dir = tempfile::tempdir().unwrap();
-        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
-        let text = |path: &Path| path.to_string_lossy().replace('\\', "/");
-        let repo = tmp.join("w/repo");
-        let git = repo.join(".git");
-        bare_git_folder(&git);
-        let temp = tmp.join("_temp");
-        fs::create_dir_all(&temp).unwrap();
-        let file = temp.join("git-credentials-6f0d7b0e-0001.config");
-        let gitdir = text(&git);
-        let config = |entries: &[(&str, &str)]| {
-            let mut out = "[core]\n\tbare = false\n".to_string();
-            for (section, path) in entries {
-                out += &format!("[{section}]\n\tpath = {path}\n");
-            }
-            fs::write(git.join("config"), out).unwrap();
-        };
-        let here = format!("includeIf \"gitdir:{gitdir}\"");
-        let worktrees = format!("includeIf \"gitdir:{gitdir}/worktrees/*\"");
-        let (here, named) = (here.as_str(), text(&file));
-        let entries = [
-            (here, named.as_str()),
-            (worktrees.as_str(), named.as_str()),
-            (
-                "includeIf \"gitdir:/github/workspace/.git\"",
-                "/github/runner_temp/git-credentials-6f0d7b0e-0001.config",
-            ),
-        ];
-        let token = "[http \"https://github.com/\"]\n\textraheader = AUTHORIZATION: basic eA==\n";
-        config(&entries);
-        // Before the file is written and after it is removed, and with it.
-        assert!(git_dir_is_local(&repo));
-        fs::write(&file, token).unwrap();
-        assert!(git_dir_is_local(&repo));
-        assert!(git_dir_is_local(&repo.join("sub")));
-
-        for refused in [
-            "[include]\n\tpath = more.config\n",
-            "[filter \"x\"]\n\tclean = sh -c true\n",
-            "[core]\n\texcludesFile = //graphicle-test.invalid/s/x\n",
-        ] {
-            fs::write(&file, format!("{token}{refused}")).unwrap();
-            assert!(!git_dir_is_local(&repo), "{refused}");
-        }
-        // It may not name a second one, nor be a folder.
-        fs::write(
-            &file,
-            format!("{token}[{here}]\n\tpath = {}\n", text(&file)),
-        )
-        .unwrap();
-        assert!(!git_dir_is_local(&repo));
-        fs::remove_file(&file).unwrap();
-        fs::create_dir(&file).unwrap();
-        assert!(!git_dir_is_local(&repo));
-        fs::remove_dir(&file).unwrap();
-        fs::write(&file, token).unwrap();
-        assert!(git_dir_is_local(&repo));
-
-        let other = text(&temp.join("other.config"));
-        let climbs = format!("{}/../_temp/git-credentials-1.config", text(&temp));
-        for (section, path) in [
-            ("include", named.as_str()),
-            ("includeIf \"onbranch:main\"", named.as_str()),
-            (here, other.as_str()),
-            (here, climbs.as_str()),
-            (here, "git-credentials-1.config"),
-            (here, "~/git-credentials-1.config"),
-            (here, "//graphicle-test.invalid/s/git-credentials-1.config"),
-        ] {
-            config(&[(section, path)]);
-            assert!(!git_dir_is_local(&repo), "{section}: {path}");
-        }
-        #[cfg(unix)]
-        {
-            let linked = temp.join("git-credentials-2.config");
-            std::os::unix::fs::symlink("//graphicle-test.invalid/s/x", &linked).unwrap();
-            let linked = text(&linked);
-            config(&[(here, linked.as_str())]);
-            assert!(!git_dir_is_local(&repo));
         }
     }
 }
