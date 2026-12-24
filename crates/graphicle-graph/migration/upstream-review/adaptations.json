@@ -44,6 +44,13 @@
       "kind": "native_regression",
       "behavior": "Invalidate rejected semantic cache entries in the current file/prompt/mode so ordinary retries can recover.",
       "native_regression": "check_native_workflows.py: native semantic rejection followed by ordinary retry"
+    },
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "Text the engine prints holds no control characters but newline and tab, no escape sequences and no direction marks, whatever a label, a file name or a pull request's title holds; the prs view keeps its own colours and JSON its bytes.",
+      "native_regression": "tests/terminal_output.rs",
+      "oracle_adaptation": "None; upstream prints these characters as they are."
     }
   ],
   "graphify/cluster.py": [
@@ -209,6 +216,24 @@
       "behavior": "The section, def, callers and retrieve readers also refuse a file the scan leaves out as holding secrets (.env, a key), when a graph names it or a link in the project leads to it.",
       "native_regression": "tests/retrieve_reads.rs",
       "oracle_adaptation": "None; upstream reads any file inside the project."
+    }
+  ],
+  "graphify/callflow_html.py": [
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "A label reaches Mermaid as text: it is escaped twice, because Mermaid decodes a diagram once before it draws the labels as HTML; the page uses the strict level and allows no other markup than its own line breaks. A section's name is not written into an HTML comment. Mermaid is pinned to 11.17.2 with its integrity value.",
+      "native_regression": "tests/page_labels.rs",
+      "oracle_adaptation": "Five exact-context hunks in callflow_html.py; check_callflow_html.py compares with this adapted reference."
+    }
+  ],
+  "graphify/tree_html.py": [
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "The tree page loads D3 7.9.2 from cdn.jsdelivr.net with its integrity value, in place of the moving d3js.org/d3.v7.min.js.",
+      "native_regression": "tests/page_labels.rs::the_pages_load_pinned_libraries",
+      "oracle_adaptation": "One exact-context hunk in tree_html.py; check_tree_html.py compares with this adapted reference."
     }
   ]
 }

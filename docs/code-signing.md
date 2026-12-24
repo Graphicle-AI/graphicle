@@ -109,7 +109,7 @@ Homebrew formula say this when they install Graphicle.
 - **Google Workspace.** `--google-workspace` runs the `gws` CLI with your login
   to export Google Drive files.
 - **HTML views.** `graph.html` and the engine's other HTML views load their
-  scripts from unpkg.com, d3js.org and cdn.jsdelivr.net when you open them in
+  scripts from unpkg.com and cdn.jsdelivr.net when you open them in
   a browser. `--no-viz` skips `graph.html`.
 - **Updates from a feed.** `graphicle update --feed <url>` reads the release
   manifest from the HTTPS feed you name and, with `--output`, downloads the

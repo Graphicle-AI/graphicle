@@ -1035,7 +1035,6 @@ pub fn write_callflow_html(options: &CallflowOptions, now: Option<&str>) -> Resu
             "write_callflow_html:1756",
             &[
                 num.to_string(),
-                comment(&name),
                 esc(&sid),
                 num.to_string(),
                 esc(&name),

@@ -425,21 +425,28 @@ pub fn collapse(s: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+/// Text for a Mermaid label. It is escaped twice, where upstream escapes it
+/// once: Mermaid decodes a diagram's text before it reads it, and draws what
+/// is left as HTML.
 pub fn safe_mermaid(t: &str) -> String {
-    escape(
-        &collapse(
-            &t.replace('"', "'")
-                .replace(['`', '#', '{', '}'], "")
-                .replace('|', " ")
-                .replace("->>", " to ")
-                .replace("-->", " to ")
-                .replace("->", " to "),
-        ),
-        false,
-    )
+    let t = collapse(
+        &t.replace('"', "'")
+            .replace(['`', '#', '{', '}'], "")
+            .replace('|', " ")
+            .replace("->>", " to ")
+            .replace("-->", " to ")
+            .replace("->", " to "),
+    );
+    escape(&escape(&t, false), false)
 }
+/// Text for an HTML comment, which it cannot end: it holds no `<` or `>` and
+/// no two hyphens side by side.
 pub fn comment(t: &str) -> String {
-    t.replace("--", "- -").replace('\n', " ")
+    let mut t = t.replace(['\n', '<', '>'], " ");
+    while t.contains("--") {
+        t = t.replace("--", "- -");
+    }
+    t
 }
 pub fn digest(t: &str, len: usize) -> String {
     format!("{:x}", Sha1::digest(t.as_bytes()))[..len].into()

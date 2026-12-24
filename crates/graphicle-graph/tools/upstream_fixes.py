@@ -454,6 +454,34 @@ def _astro_mask_non_script(src: str) -> str:
             '            continue\n',
         ),
     ],
+    # Review 2026-12-24: a label reaches Mermaid as text (escaped twice, strict
+    # level, no other markup), a section's name is not written into a comment,
+    # and both pages load a pinned library with its integrity value.
+    'graphify/callflow_html.py': [
+        ('    return escape(text, quote=False)\n',
+         '    return escape(escape(text, quote=False), quote=False)\n'),
+        ('    return str(text or "").replace("--", "- -").replace("\\n", " ")\n',
+         '    text = str(text or "").replace("\\n", " ").replace("<", " ").replace(">", " ")\n'
+         '    while "--" in text:\n'
+         '        text = text.replace("--", "- -")\n'
+         '    return text\n'),
+        ('<!-- ====== {section_num}. {html_comment_text(name)} ====== -->',
+         '<!-- ====== Section {section_num} ====== -->'),
+        ('<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>',
+         '<script src="https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js"\n'
+         '  integrity="sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2"\n'
+         '  crossorigin="anonymous"></script>'),
+        ("    securityLevel: 'loose',\n",
+         "    securityLevel: 'strict',\n"
+         "    // Labels hold text and the page's own line breaks, nothing else.\n"
+         "    dompurifyConfig: { ALLOWED_TAGS: ['br', 'p', 'small'], ALLOWED_ATTR: [] },\n"),
+    ],
+    'graphify/tree_html.py': [
+        ('<script src="https://d3js.org/d3.v7.min.js"></script>',
+         '<script src="https://cdn.jsdelivr.net/npm/d3@7.9.2/dist/d3.min.js"\n'
+         '    integrity="sha384-LxfWGZyh6PaLjBRPf7NWiEYs9Mn0UQ6ZmqbLLZhxlOBBNWF2a2K0Pfc5efkrNnhQ"\n'
+         '    crossorigin="anonymous"></script>'),
+    ],
     # PR #3270 (head 00b70a31): solution folders (by project type GUID) are
     # not nodes; the `proj_path == proj_name` heuristic is gone.
     'graphify/extractors/sln.py': [

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Run original call-flow tests unchanged and compare complete native outputs."""
-import contextlib,datetime,functools,importlib.util,inspect,io,json,os,random,tempfile
+import contextlib,datetime,functools,inspect,io,json,os,random,sys,tempfile,types
 from pathlib import Path
 from unittest.mock import patch
 from parity import Native,SOURCE,upstream_tests
 from naming import NATIVE_FUNCTIONS,native_copies,native_fields,to_upstream
 from upstream_cli import in_process_graphify
+from upstream_fixes import oracle_source
 import graphify.callflow_html as reference
-spec=importlib.util.spec_from_file_location('_callflow_oracle',SOURCE/'graphify/callflow_html.py');oracle=importlib.util.module_from_spec(spec);spec.loader.exec_module(oracle)
+# The pinned module with the reviewed page changes (upstream_fixes.py).
+oracle=types.ModuleType('_callflow_oracle');oracle.__package__='graphify';oracle.__file__=str(SOURCE/'graphify/callflow_html.py');sys.modules[oracle.__name__]=oracle
+exec(compile(oracle_source('graphify/callflow_html.py'),'<pinned graphify/callflow_html.py with reviewed fixes>','exec'),oracle.__dict__)
 native=Native('callflow_html');counts={};files=0;errors=0;set_tie_normalizations=0
 native_home=os.environ.get('HOME')
 class Clock(datetime.datetime):
