@@ -893,7 +893,8 @@ class Memory:
             copies: Dict[str, List[str]] = {}
             for source_id in self._sessions(project):
                 copies.setdefault(source_id.split(":", 2)[2], []).append(source_id)
-            for memory_id, stored in copies.items():
+            for memory_id in sorted(copies):
+                stored = copies[memory_id]
                 source_id = stored[0]
                 if len(stored) > 1:
                     current = self._current(project, stored)
