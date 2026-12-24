@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/resolution.py
 //! Parser-derived import, alias, export and type facts.
 use super::engine_parser::Parsed;
@@ -635,24 +635,38 @@ pub fn ts_collect_type_refs(
         }
     }
 }
+/// The base names of a JS/TS heritage clause, a namespace-qualified one as
+/// written (`base.Animal`, Graphify 0.9.133, #6145).
 pub fn heritage_entries(n: Node<'_>, s: &[u8]) -> Vec<String> {
     named(n)
         .into_iter()
         .filter_map(|n| match n.kind_name() {
-            "identifier" | "type_identifier" | "nested_type_identifier" => Some(read_text(n, s)),
+            "identifier" | "type_identifier" | "nested_type_identifier" | "member_expression" => {
+                Some(read_text(n, s))
+            }
             "generic_type" => n
                 .child_by_field_name("name")
                 .or_else(|| {
                     first_child(
                         n,
-                        &["type_identifier", "nested_type_identifier", "identifier"],
+                        &[
+                            "type_identifier",
+                            "nested_type_identifier",
+                            "identifier",
+                            "member_expression",
+                        ],
                     )
                 })
                 .map(|n| read_text(n, s)),
             _ => None,
         })
-        .map(|s| s.rsplit('.').next().unwrap_or("").to_string())
-        .filter(|s| !s.is_empty())
+        // A name written over several lines reads as one on a single line.
+        .map(|name| name.split('.').map(str::trim).collect::<Vec<_>>().join("."))
+        // Dotted identifiers only: a call or an index in the path names none.
+        .filter(|name| {
+            name.split('.')
+                .all(|part| crate::extract_python::is_identifier(&part.replace('$', "_")))
+        })
         .collect()
 }
 /// The relation of a JS/TS use, as [`JsUse`] keeps it.
@@ -2561,6 +2575,10 @@ pub struct PythonSyntax {
     /// that leaves the name bound once the module has run (Graphify
     /// 0.9.130, #6030); empty for any other file.
     reexports: std::collections::BTreeSet<(i64, String)>,
+    /// For each statement of `bindings`' module-level `from` imports, whether
+    /// each of its names is still bound to it once the module has run; empty
+    /// for a relative import (Graphify 0.9.133, #6176).
+    bound: Vec<Vec<bool>>,
 }
 /// What a Python file's direct calls bind through its imports (Graphify
 /// 0.9.115, #5229): each module-level `from` import's local name, as
@@ -2572,6 +2590,10 @@ pub struct PythonImportBindings {
     pub path: PathBuf,
     pub imported: BTreeMap<String, (String, String, Option<PathBuf>)>,
     pub local_scopes: BTreeMap<String, Vec<(usize, usize)>>,
+    /// The names bound by a module-level absolute `from` import of a module
+    /// the scan does not hold, with that module (`python_unresolved_imports`,
+    /// Graphify 0.9.133, #6176); empty for a file outside the scan root.
+    pub unresolved: BTreeMap<String, String>,
 }
 /// The kind under which [`PythonSyntax`] is kept in the run cache.
 pub const PYTHON_SYNTAX: &str = "python_syntax";
@@ -2590,10 +2612,12 @@ struct StoredPythonSyntax {
     visit: super::resolution_types::PythonVisitFacts,
     bindings: super::resolution_types::PythonImportSyntax,
     reexports: std::collections::BTreeSet<(i64, String)>,
+    bound: Vec<Vec<bool>>,
 }
 /// 4: package re-exports (Graphify 0.9.130, #6030); 5: every module-level
-/// rebinding of a re-export counts (Graphify 0.9.132, #6079).
-const STORED_PYTHON_SYNTAX_FORMAT: u32 = 5;
+/// rebinding of a re-export counts (Graphify 0.9.132, #6079); 6: which
+/// module-level imports stay bound (Graphify 0.9.133, #6176).
+const STORED_PYTHON_SYNTAX_FORMAT: u32 = 6;
 impl PythonSyntax {
     /// The bytes the AST cache keeps for these facts, recorded for `path`.
     pub fn encode(&self, path: &Path) -> Option<Vec<u8>> {
@@ -2609,6 +2633,7 @@ impl PythonSyntax {
             visit: self.visit.clone(),
             bindings: self.bindings.clone(),
             reexports: self.reexports.clone(),
+            bound: self.bound.clone(),
         })
         .ok()
     }
@@ -2639,6 +2664,7 @@ impl PythonSyntax {
             visit: stored.visit,
             bindings: stored.bindings,
             reexports: stored.reexports,
+            bound: stored.bound,
         })
     }
 }
@@ -2909,6 +2935,25 @@ fn python_reexports(
     }
     out
 }
+/// [`PythonSyntax::bound`]: the module-level `from` imports in order.
+fn python_bound_imports(root: tree_sitter::Node<'_>, source: &[u8]) -> Vec<Vec<bool>> {
+    let mut bindings = None;
+    named(root)
+        .into_iter()
+        .filter(|n| n.kind_name() == "import_from_statement")
+        .filter_map(|node| Some((node, python_import_from_module(node, source)?.0)))
+        .map(|(node, level)| {
+            if level > 0 {
+                return vec![];
+            }
+            let bindings = bindings.get_or_insert_with(|| python_module_bindings(root, source));
+            python_imported_names(node, source)
+                .iter()
+                .map(|(_, local)| python_import_stays_bound(node, local, source, bindings))
+                .collect()
+        })
+        .collect()
+}
 pub fn python_syntax(path: &Path, parsed: &super::engine_parser::Parsed) -> PythonSyntax {
     let (visit, imports, calls, bindings) = super::resolution_types::record_python_syntax_full(
         Some(path),
@@ -2939,6 +2984,7 @@ pub fn python_syntax(path: &Path, parsed: &super::engine_parser::Parsed) -> Pyth
         visit,
         bindings,
         reexports,
+        bound: python_bound_imports(parsed.tree.root_node(), &parsed.source),
     }
 }
 /// The facts of every Python file, and each file's import bindings for its
@@ -2983,6 +3029,7 @@ pub fn collect_python(
             visit,
             bindings: (top_imports, local_imports),
             reexports,
+            bound,
         } = syntax;
         let mut file_bindings = PythonImportBindings {
             path: path.clone(),
@@ -2995,13 +3042,49 @@ pub fn collect_python(
                 .or_default()
                 .push((start, end));
         }
-        for (level, module, names) in top_imports {
+        let in_root = resolved(path).starts_with(resolved(root));
+        // The submodule file `from package import name` binds, if any.
+        let submodule = |package: &Path, imported: &str| {
+            let sub = package.join(format!("{imported}.py"));
+            let pkg = package.join(imported).join("__init__.py");
+            if crate::inputs::is_file(&sub) {
+                Some(sub)
+            } else if crate::inputs::is_file(&pkg) {
+                Some(pkg)
+            } else {
+                probe_declared_python_module_candidate(&package.join(imported))
+            }
+        };
+        for (index, (level, module, names)) in top_imports.into_iter().enumerate() {
             if level == 0 && ambiguous.contains(&make_id([module.as_str()])) {
                 continue;
             }
             let target = resolve_python_module_path(&module, path, root, level);
             let module = if level == 0 { module } else { String::new() };
-            for (imported, local) in names {
+            // A namespace package has no file, but its submodules do.
+            let namespace = (in_root && target.is_none() && !module.is_empty())
+                .then(|| resolve_python_namespace_dir(&module, path, root, 0))
+                .flatten();
+            for (at, (imported, local)) in names.into_iter().enumerate() {
+                let stays = bound
+                    .get(index)
+                    .and_then(|names| names.get(at))
+                    .copied()
+                    .unwrap_or(false);
+                let held = || {
+                    namespace.as_deref().is_some_and(|package| {
+                        submodule(package, &imported).is_some()
+                            && !ambiguous
+                                .contains(&make_id([format!("{module}.{imported}").as_str()]))
+                    })
+                };
+                if in_root && target.is_none() && !module.is_empty() && stays && !held() {
+                    file_bindings
+                        .unresolved
+                        .insert(local.clone(), module.clone());
+                } else {
+                    file_bindings.unresolved.remove(&local);
+                }
                 file_bindings
                     .imported
                     .insert(local, (imported, module.clone(), target.clone()));
@@ -3035,27 +3118,17 @@ pub fn collect_python(
                 continue;
             }
             for (imported, local) in names {
-                if let Some(p) = &package {
-                    let sub = p.join(format!("{imported}.py"));
-                    let pkg = p.join(&imported).join("__init__.py");
-                    if let Some(sub) = if crate::inputs::is_file(&sub) {
-                        Some(sub)
-                    } else if crate::inputs::is_file(&pkg) {
-                        Some(pkg)
+                if let Some(sub) = package.as_deref().and_then(|p| submodule(p, &imported)) {
+                    let imported_module = if module.is_empty() {
+                        imported.clone()
                     } else {
-                        probe_declared_python_module_candidate(&p.join(&imported))
-                    } {
-                        let imported_module = if module.is_empty() {
-                            imported.clone()
-                        } else {
-                            format!("{module}.{imported}")
-                        };
-                        if level == 0 && ambiguous.contains(&make_id([imported_module.as_str()])) {
-                            continue;
-                        }
-                        part.module_imports.push((path.clone(), sub, line, local));
+                        format!("{module}.{imported}")
+                    };
+                    if level == 0 && ambiguous.contains(&make_id([imported_module.as_str()])) {
                         continue;
                     }
+                    part.module_imports.push((path.clone(), sub, line, local));
+                    continue;
                 }
                 if let Some(t) = &target {
                     part.imports.push(

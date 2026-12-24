@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/engine.py
 //! Pinned language configurations and native import callbacks.
 use super::{
@@ -486,13 +486,49 @@ fn python_import(
             e["_python_import_module"] = json!(raw);
             e["_python_import_bindings"] = json!(pairs(python_import_bindings(n, s)));
         }
-        if let Some(p) = target.filter(|p| crate::inputs::is_file(p)) {
+        if let Some(p) = target.as_ref().filter(|p| crate::inputs::is_file(p)) {
             e["target_file"] = json!(p);
         }
         if type_only {
             e["type_only"] = json!(true);
         }
         edges.push(e);
+        // `from pkg import mod` / `from . import mod` can bind the submodule
+        // file `pkg/mod.py` (or `pkg/mod/__init__.py`), even when the
+        // package's `__init__.py` is empty: an edge to the submodule lets
+        // `mod.fn()` resolve (Graphify 0.9.133, #6197).
+        let base = raw.trim_start_matches('.');
+        let level = raw.len() - base.len();
+        for (imported, local) in python_import_bindings(n, s) {
+            if imported == "*" {
+                continue;
+            }
+            let module = if base.is_empty() {
+                imported.clone()
+            } else {
+                format!("{base}.{imported}")
+            };
+            let Some(path) = resolve_python_module_path(&module, &current, &root, level)
+                .filter(|p| crate::inputs::is_file(p))
+                .and_then(not_self)
+                .filter(|p| target.as_ref() != Some(p))
+            else {
+                continue;
+            };
+            let mut e = edge(&make_id([path.to_string_lossy().as_ref()]), "imports_from");
+            e["target_file"] = json!(path);
+            if local != imported {
+                e["local_alias"] = json!(local);
+            }
+            if !relative {
+                e["_python_import_module"] = json!(module);
+                e["_python_import_bindings"] = json!(pairs(vec![(imported, local)]));
+            }
+            if type_only {
+                e["type_only"] = json!(true);
+            }
+            edges.push(e);
+        }
     }
 }
 /// `_missing_relative_module_name` (0.9.78, #4157): the dotted module name,

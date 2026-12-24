@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/diagnostics.py
 //! Read-only graph-integrity and producer-suppression diagnostics.
 use crate::{Result, build, fsutil, python_compat, python_json, security};

@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/engine.py
 //! Statically linked parsers for the generic engine; no dynamic Python imports.
 use super::models::LanguageConfig;

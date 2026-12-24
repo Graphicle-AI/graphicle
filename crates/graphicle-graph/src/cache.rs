@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/cache.py, graphify/extract.py
 //! Port of graphify/cache.py: owned per-run cache state with explicit flush.
 //! The native release has its own AST version; semantic entries retain their
@@ -107,7 +107,15 @@ use std::{
 /// languages with another library's copy of their grammar until then
 /// ([`crate::grammar_packs::foreign_grammars`]), and what it kept is read
 /// again.
-pub const AST_CACHE_SCHEMA: i64 = 17;
+///
+/// 18 carries the extraction changes of Graphify 0.9.133: Java qualified
+/// constructor calls; Kotlin `super` calls, local objects, chained calls and
+/// callback parameters; Rust struct-literal and factory receivers with
+/// function return types; C# initializer calls; Pascal's text fallback;
+/// Objective-C dot receivers; Python submodule imports, local receivers and
+/// module-qualified annotations; and TypeScript static factory returns on
+/// class nodes.
+pub const AST_CACHE_SCHEMA: i64 = 18;
 /// Where an AST entry lists the `target_file` stamps that named an existing
 /// file when it was written; a hit whose target is gone is a miss (#4185).
 pub const CACHED_TARGETS_KEY: &str = "_cached_target_files";

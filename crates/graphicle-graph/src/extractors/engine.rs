@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/engine.py
 //! Generic, statically linked AST extraction engine.
 use super::{
@@ -321,6 +321,10 @@ pub(crate) struct Engine<'a, 't> {
     /// (Graphify 0.9.119, #5418).
     pub python_param_shadow: super::engine_scope::PythonParamShadow,
     pub python_lambda_shadow: super::engine_scope::PythonLambdaShadow,
+    pub python_receiver_locals: super::engine_scope::PythonReceiverLocals,
+    /// What this Python file's annotations name through its imports, read
+    /// once one needs it (Graphify 0.9.133, #6176).
+    pub python_annotations: Option<PythonAnnotationBindings>,
     /// Python: module-level `name = Ctor(...)` instances and their checkers
     /// (Graphify 0.9.102).
     pub python_module_instances:
@@ -384,6 +388,18 @@ pub(crate) struct Engine<'a, 't> {
     /// Kotlin: top-level `typealias Name = Type` -> `Type`, unqualified
     /// targets only (Graphify 0.9.131, #6106).
     pub kotlin_aliases: BTreeMap<String, String>,
+    /// Kotlin: this file's top-level `object`s, each type's written
+    /// supertypes by its path, and each extension function's receiver types
+    /// (Graphify 0.9.133, #6234).
+    pub kotlin_file_objects: BTreeSet<String>,
+    pub kotlin_type_bases: BTreeMap<String, BTreeSet<String>>,
+    pub kotlin_extensions: BTreeMap<String, BTreeSet<String>>,
+    /// Kotlin: the nodes of `object : T { ... }` literals (Graphify 0.9.133,
+    /// #6235).
+    pub kotlin_anonymous_owners: BTreeSet<String>,
+    /// Kotlin: each top-level type of this file, and whether it is a `fun
+    /// interface` (Graphify 0.9.133, #6237).
+    pub kotlin_local_types: BTreeMap<String, bool>,
     /// Kotlin: method -> the type it returns (aliases followed; an
     /// expression body returning `this` names its owner) and the methods
     /// that share an owner and name, built at the first receiver-call
@@ -861,7 +877,13 @@ impl<'a, 't> Engine<'a, 't> {
         }
         let fallback = self.labels.get(callee).cloned();
         let Some(owner) = scope.and_then(|s| self.method_owner.get(&s).cloned()) else {
-            return if require_method_owner { None } else { fallback };
+            // `super.m()` never means a file-wide namesake (Graphify 0.9.133,
+            // #6238).
+            return if require_method_owner || receiver == "super" {
+                None
+            } else {
+                fallback
+            };
         };
         let mut level = vec![owner];
         let mut seen = BTreeSet::new();
@@ -895,7 +917,7 @@ impl<'a, 't> Engine<'a, 't> {
             }
             level = next;
         }
-        fallback.filter(|f| !self.method_owner.contains_key(f))
+        fallback.filter(|f| receiver != "super" && !self.method_owner.contains_key(f))
     }
     pub fn text(&self, n: Node<'_>) -> String {
         read_text(n, self.source)
@@ -1084,6 +1106,56 @@ impl<'a, 't> Engine<'a, 't> {
                 n["origin_file"] = json!(self.path);
             }
             self.nodes.push(n);
+        }
+        id
+    }
+    /// `python_annotation_target` (Graphify 0.9.133, #6176): the node a type
+    /// name `written` in an annotation at `at` stands for. A name qualified
+    /// by an imported module is a stub of its own that remembers the module:
+    /// two modules can supply one type name in a single signature, and an
+    /// external module's never binds to a project class.
+    pub fn python_annotation_target(&mut self, written: &str, at: Node<'_>) -> String {
+        let source = self.source;
+        let (modules, replacements) = self.python_annotations.get_or_insert_with(|| {
+            let mut root = at;
+            while let Some(p) = root.parent() {
+                root = p;
+            }
+            python_annotation_bindings(root, source)
+        });
+        let written = if written.contains('.') {
+            written
+        } else {
+            replacements.get(written).map_or(written, String::as_str)
+        };
+        let Some((qualifier, name)) = written.rsplit_once('.') else {
+            let written = written.to_string();
+            return self.ensure(&written, true);
+        };
+        let name = name.to_string();
+        let (head, rest) = match qualifier.split_once('.') {
+            Some((head, rest)) => (head, format!(".{rest}")),
+            None => (qualifier, String::new()),
+        };
+        let Some(module) = modules.get(head).map(|module| format!("{module}{rest}")) else {
+            return self.ensure(&name, true);
+        };
+        use sha1::Digest;
+        let digest = format!(
+            "{:x}",
+            sha1::Sha1::digest(format!("{module}.{name}").as_bytes())
+        );
+        let id = make_id([
+            "python_qualified",
+            module.as_str(),
+            name.as_str(),
+            &digest[..8],
+        ]);
+        if self.seen.insert(id.clone()) {
+            self.nodes.push(
+                json!({"id":id,"label":name,"file_type":"code","source_file":"",
+                "source_location":"","origin_file":self.path,"_python_annotation_module":module}),
+            );
         }
         id
     }
@@ -1843,6 +1915,21 @@ impl<'a, 't> Engine<'a, 't> {
                 .entry(name.clone())
                 .or_insert_with(|| json!([]));
             overloads.as_array_mut().unwrap().push(info);
+        }
+        if self.is("kotlin")
+            && parent.is_none()
+            && n.parent().is_some_and(|p| p.parent().is_none())
+            && let Some(dot) = n
+                .child_by_field_name("name")
+                .and_then(|c| c.prev_sibling())
+                .filter(|c| c.kind_name() == ".")
+            && let Some(receiver) = dot.prev_named_sibling()
+        {
+            let receiver = self.text(receiver);
+            self.kotlin_extensions
+                .entry(id.clone())
+                .or_default()
+                .insert(receiver);
         }
         self.callable.insert(id.clone());
         // A PHP closure's node hangs off the file, but its `self::`/`$this`
@@ -2877,6 +2964,8 @@ pub fn extract_generic_with(
         python_shadow: None,
         python_param_shadow: Default::default(),
         python_lambda_shadow: Default::default(),
+        python_receiver_locals: Default::default(),
+        python_annotations: None,
         python_module_instances: BTreeMap::new(),
         js_exported: None,
         js_receiver_bindings: Default::default(),
@@ -2895,6 +2984,11 @@ pub fn extract_generic_with(
         kotlin_tables: None,
         kotlin_method_owner: None,
         kotlin_aliases: BTreeMap::new(),
+        kotlin_file_objects: BTreeSet::new(),
+        kotlin_type_bases: BTreeMap::new(),
+        kotlin_extensions: BTreeMap::new(),
+        kotlin_anonymous_owners: BTreeSet::new(),
+        kotlin_local_types: BTreeMap::new(),
         kotlin_returns: None,
         kotlin_factory_targets: Default::default(),
         python_module_rebound: [None, None],

@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/build.py, graphify/semantic_cleanup.py
 //! Native member-normalization dependency from graphify/build.py (187–258).
 //! The remainder of build.py is tracked separately and is not yet ported.

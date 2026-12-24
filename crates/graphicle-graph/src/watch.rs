@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/__main__.py, graphify/watch.py
 //! Incremental rebuilds, conservative reconciliation, and filesystem watching.
 use crate::extractors::resolution::resolved;
@@ -95,6 +95,73 @@ pub fn root_marker_value_for(path: &Path, out_dir: &str) -> Result<String> {
     Ok(marker.to_string_lossy().into_owned())
 }
 
+/// An unchanged Java or Kotlin file's `implements` edge in the resolution
+/// context: the member passes walk a type's interfaces through it, as a full
+/// build does, while the interface dispatch passes, which count implementers,
+/// never read it.
+pub(crate) const CONTEXT_IMPLEMENTS: &str = "context_implements";
+/// The relation an unchanged file's stored edge carries into the resolution
+/// context, or `None` when the context leaves that edge out.
+pub(crate) fn context_relation<'a>(relation: &'a str, source_file: &str) -> Option<&'a str> {
+    match relation {
+        // Import edges come too (0.9.91): a TS field inherited from an
+        // unchanged file is typed by that file's imports, as in a full
+        // build. Go `embeds` edges complete an unchanged interface's method
+        // set (Graphify 0.9.128, c4aa7646). An enum member (`case_of`) is no
+        // type and no call target.
+        "contains" | "method" | "inherits" | "imports" | "imports_from" | "embeds" | "case_of" => {
+            Some(relation)
+        }
+        "implements"
+            if [".java", ".kt", ".kts"]
+                .iter()
+                .any(|suffix| source_file.to_ascii_lowercase().ends_with(suffix)) =>
+        {
+            Some(CONTEXT_IMPLEMENTS)
+        }
+        _ => None,
+    }
+}
+
+/// The resolver markers an unchanged file's stored nodes carry into an
+/// incremental run's resolution context, for every path that builds one: a
+/// marker an extractor sets but this list omits is dropped, and an edge a
+/// full build finds goes missing after an update (Graphify 0.9.133, #6201).
+pub(crate) const CONTEXT_MARKERS: [&str; 32] = [
+    "_callable",
+    "_callable_class",
+    "_elixir_module",
+    "_kotlin_class",
+    "_rust_impl_key",
+    "_rust_declaration_count",
+    "_rust_ret",
+    "_ts_public_twin",
+    "_py_property",
+    "_java_ret",
+    "_java_type",
+    "_java_anonymous",
+    "_ts_fields",
+    "_ts_static_fields",
+    "_ts_static_returns",
+    "_ts_property_shape",
+    "_ts_required_direct_methods",
+    "_py_fixture",
+    "_cpp_qualified",
+    "_cpp_class_kind",
+    "_cpp_fields",
+    "_cpp_reconcile_files",
+    "_cpp_member_records",
+    "_cpp_lookup",
+    "_cpp_field_positions",
+    "_cpp_type_bindings",
+    "_cpp_include_positions",
+    "_cpp_include_paths",
+    "_py_return_type",
+    "_go_fields",
+    "_go_field_names",
+    "_go_package_path",
+];
+
 /// `.pending.lock`, opened to append. Windows also needs read access:
 /// `LockFileEx` refuses a handle that may only append. The output folder
 /// can come with the repository: a symbolic link at this name (or at the
@@ -111,21 +178,26 @@ fn open_marker_to_append(path: &Path) -> std::io::Result<File> {
     options.create(true).append(true);
     crate::fsutil::open_write_no_follow(path, &options)
 }
-/// `_deleted_import_partners` (Graphify 0.9.124, 8642931c, #5638):
-/// unchanged live files that import, re-export or include a deleted file,
-/// directly or through barrels. A full build re-extracts such an importer
-/// and gives it an unresolved placeholder; an incremental run must too.
-/// `deleted` holds identities as `identity` gives them.
-pub fn deleted_import_partners(
+/// `_invalidated_import_partners` (Graphify 0.9.124, 8642931c, #5638;
+/// 0.9.133, #6271): unchanged live files that import, re-export or include
+/// a deleted or edited-Java file, directly or through barrels, and the
+/// recorded peers of such a file's Java package, which need no import to use
+/// it. A deletion removes the endpoints of an importer's edges, which a full
+/// build gives an unresolved placeholder; a Java declaration edit can
+/// retarget a call while every old node remains. An unchanged SQL file whose
+/// edge (`contains` aside) ends in an invalidated file is one too: a full
+/// build leaves it on a sourceless stub (Graphify 0.9.133, #6276).
+/// `invalidated` holds identities as `identity` gives them.
+pub fn invalidated_import_partners(
     targets: &[PathBuf],
-    deleted: &BTreeSet<String>,
+    invalidated: &BTreeSet<String>,
     code_files: &[PathBuf],
     stored_nodes: &[Value],
     stored_edges: &[Value],
     identity: &dyn Fn(&str) -> Option<String>,
     exclude: &dyn Fn(&Path) -> bool,
 ) -> Vec<PathBuf> {
-    if deleted.is_empty() {
+    if invalidated.is_empty() {
         return vec![];
     }
     let mut corpus: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -139,6 +211,7 @@ pub fn deleted_import_partners(
         }
     }
     let mut node_source: BTreeMap<&str, String> = BTreeMap::new();
+    let mut java_packages: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for node in stored_nodes {
         if let (Some(id), Some(sf)) = (
             node.get("id").and_then(Value::as_str),
@@ -147,6 +220,14 @@ pub fn deleted_import_partners(
                 .filter(|s| !s.is_empty()),
         ) && let Some(key) = identity(sf)
         {
+            if key.to_lowercase().ends_with(".java")
+                && let Some(package) = node["_java_type"]["package"].as_str()
+            {
+                java_packages
+                    .entry(package)
+                    .or_default()
+                    .insert(key.clone());
+            }
             node_source.insert(id, key);
         }
     }
@@ -157,7 +238,12 @@ pub fn deleted_import_partners(
             _ => String::new(),
         }
     };
-    let mut affected = deleted.clone();
+    let mut affected = invalidated.clone();
+    for files in java_packages.into_values() {
+        if !files.is_disjoint(invalidated) {
+            affected.extend(files.into_iter().filter(|key| corpus.contains_key(key)));
+        }
+    }
     loop {
         let mut added = BTreeSet::new();
         for edge in stored_edges {
@@ -185,13 +271,33 @@ pub fn deleted_import_partners(
         }
         affected.extend(added);
     }
+    // Only the invalidated files' own nodes disappear, so this does not
+    // chain.
+    for edge in stored_edges {
+        if edge.get("relation").and_then(Value::as_str) == Some("contains") {
+            continue;
+        }
+        let raw_file = text(edge, "source_file");
+        if !raw_file.to_lowercase().ends_with(".sql") {
+            continue;
+        }
+        if let Some(edge_file) = identity(&raw_file)
+            && corpus.contains_key(&edge_file)
+            && !affected.contains(&edge_file)
+            && node_source
+                .get(text(edge, "target").as_str())
+                .is_some_and(|source| invalidated.contains(source))
+        {
+            affected.insert(edge_file);
+        }
+    }
     let have = targets
         .iter()
         .filter_map(|p| identity(&p.to_string_lossy()))
         .collect::<BTreeSet<_>>();
     affected
         .iter()
-        .filter(|k| !deleted.contains(*k) && !have.contains(*k))
+        .filter(|k| !invalidated.contains(*k) && !have.contains(*k))
         .filter_map(|k| corpus.get(k).cloned())
         .collect()
 }
@@ -252,8 +358,14 @@ pub fn added_import_partners(
         .filter_map(|p| identity(&p.to_string_lossy()))
         .collect::<BTreeSet<_>>();
     let mut names = BTreeSet::new();
+    let mut added_java = BTreeSet::new();
     for key in have.difference(&stored_sources) {
         let path = Path::new(key);
+        if path.extension().is_some_and(|e| e == "java")
+            && let Some(name) = path.file_name()
+        {
+            added_java.insert(name.to_string_lossy().into_owned());
+        }
         let suffix = path
             .extension()
             .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
@@ -288,6 +400,21 @@ pub fn added_import_partners(
     if names.is_empty() {
         return vec![];
     }
+    // A missing Java import can alias a same-named file of another package,
+    // whose node has a source, so the placeholder check alone misses the
+    // importer when the real file arrives (Graphify 0.9.133, #6236).
+    let java_aliases = stored_nodes
+        .iter()
+        .filter(|_| !added_java.is_empty())
+        .filter(|node| {
+            let text = |key: &str| node.get(key).and_then(Value::as_str).unwrap_or("");
+            text("label").ends_with(".java")
+                && Path::new(&text("source_file").replace('\\', "/"))
+                    .file_name()
+                    .is_some_and(|name| added_java.contains(name.to_string_lossy().as_ref()))
+        })
+        .filter_map(|node| node.get("id").and_then(Value::as_str))
+        .collect::<BTreeSet<_>>();
     let placeholders_all = placeholders.clone();
     let waiting = placeholders
         .into_iter()
@@ -308,6 +435,11 @@ pub fn added_import_partners(
         // the edge's own path segments between the root and the item name
         // the module (Graphify 0.9.127, #5725).
         let hit = target.is_some_and(|t| waiting.contains(t))
+            || (target.is_some_and(|t| java_aliases.contains(t))
+                && edge["relation"] == "imports"
+                && edge["source_file"]
+                    .as_str()
+                    .is_some_and(|sf| sf.ends_with(".java")))
             || (target.is_some_and(|t| placeholders_all.contains(t))
                 && edge
                     .get("_rust_use_module_path")
@@ -1020,6 +1152,254 @@ pub fn js_barrel_importers(
         .filter_map(|k| corpus.get(k).cloned())
         .collect()
 }
+/// `_kotlin_callback_partners` (Graphify 0.9.133, #6237): unchanged
+/// Kotlin files with a call a callback parameter may hide, when a type one of
+/// its inputs names appears, disappears or becomes an alias.
+pub fn kotlin_callback_partners(
+    targets: &[PathBuf],
+    deleted: &BTreeSet<String>,
+    code_files: &[PathBuf],
+    stored_nodes: &[Value],
+    identity: &dyn Fn(&str) -> Option<String>,
+    exclude: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    /// Kotlin names, backquoted ones whole.
+    static TOKEN_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"`[^`\n]+`|\w+").unwrap());
+    let is_kotlin = |path: &str| {
+        let path = path.to_lowercase();
+        path.ends_with(".kt") || path.ends_with(".kts")
+    };
+    let changed: Vec<&PathBuf> = targets
+        .iter()
+        .filter(|p| is_kotlin(&p.to_string_lossy()))
+        .collect();
+    let mut touched: BTreeSet<String> = deleted.iter().filter(|k| is_kotlin(k)).cloned().collect();
+    if changed.is_empty() && touched.is_empty() {
+        return vec![];
+    }
+    let source = |n: &Value| -> Option<String> {
+        n["source_file"]
+            .as_str()
+            .filter(|sf| !sf.is_empty())
+            .and_then(identity)
+    };
+    let inputs = |n: &Value| -> BTreeSet<String> {
+        n["_kotlin_callback_inputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
+    let callers: Vec<(&Value, BTreeSet<String>)> = stored_nodes
+        .iter()
+        .map(|n| (n, inputs(n)))
+        .filter(|(_, names)| !names.is_empty())
+        .collect();
+    if callers.is_empty() {
+        return vec![];
+    }
+    let watched: BTreeSet<&String> = callers.iter().flat_map(|(_, names)| names).collect();
+    touched.extend(
+        changed
+            .iter()
+            .filter_map(|p| identity(&p.to_string_lossy())),
+    );
+    let mut names: BTreeSet<String> = stored_nodes
+        .iter()
+        .filter(|n| build::truthy(&n["_callable_class"]))
+        .filter_map(|n| Some((n, n["label"].as_str()?.trim_matches('`').to_string())))
+        .filter(|(n, label)| {
+            watched.contains(label) && source(n).is_some_and(|key| touched.contains(&key))
+        })
+        .map(|(_, label)| label)
+        .collect();
+    // A Kotlin declaration need not match its file's name. A name found in
+    // the text only widens the run; the resolver still wants one class.
+    for path in changed {
+        if let Ok(text) = crate::extractors::base::read_source_text(path, false) {
+            names.extend(
+                TOKEN_RE
+                    .find_iter(&text)
+                    .map(|token| token.as_str().trim_matches('`').to_string())
+                    .filter(|token| watched.contains(token)),
+            );
+        }
+    }
+    let affected: BTreeSet<String> = callers
+        .iter()
+        .filter(|(_, inputs)| !names.is_disjoint(inputs))
+        .filter_map(|(n, _)| source(n))
+        .collect();
+    live_files(&affected, code_files, identity, exclude)
+}
+/// `_java_constructor_callers` (Graphify 0.9.133, #6254): unchanged Java
+/// files with a call to a type or constructor of a changed file: a new or
+/// removed constructor moves the call between the two.
+pub fn java_constructor_callers(
+    targets: &[PathBuf],
+    code_files: &[PathBuf],
+    stored_nodes: &[Value],
+    stored_edges: &[Value],
+    identity: &dyn Fn(&str) -> Option<String>,
+    exclude: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let changed: BTreeSet<String> = targets
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "java"))
+        .filter_map(|p| identity(&p.to_string_lossy()))
+        .collect();
+    if changed.is_empty() {
+        return vec![];
+    }
+    let java_source = |v: &Value| -> Option<String> {
+        v["source_file"]
+            .as_str()
+            .filter(|sf| sf.ends_with(".java"))
+            .and_then(identity)
+    };
+    let constructed: BTreeSet<&str> = stored_nodes
+        .iter()
+        .filter(|n| {
+            (build::truthy(&n["_java_type"]) || n["metadata"]["kind"] == "constructor")
+                && build::is_ast_tier(n)
+                && java_source(n).is_some_and(|key| changed.contains(&key))
+        })
+        .filter_map(|n| n["id"].as_str())
+        .collect();
+    if constructed.is_empty() {
+        return vec![];
+    }
+    let callers: BTreeSet<String> = stored_edges
+        .iter()
+        .filter(|e| {
+            e["relation"] == "calls"
+                && e["target"]
+                    .as_str()
+                    .is_some_and(|id| constructed.contains(id))
+                && build::is_ast_tier(e)
+        })
+        .filter_map(java_source)
+        .filter(|key| !changed.contains(key))
+        .collect();
+    let java: Vec<PathBuf> = code_files
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "java"))
+        .cloned()
+        .collect();
+    live_files(&callers, &java, identity, exclude)
+}
+/// The files of `code_files` whose identity is in `wanted`, in their order,
+/// without the excluded and the missing ones.
+fn live_files(
+    wanted: &BTreeSet<String>,
+    code_files: &[PathBuf],
+    identity: &dyn Fn(&str) -> Option<String>,
+    exclude: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    if wanted.is_empty() {
+        return vec![];
+    }
+    code_files
+        .iter()
+        .map(|p| crate::detect_ignore::absolute_lexical(p))
+        .filter(|p| {
+            identity(&p.to_string_lossy()).is_some_and(|key| wanted.contains(&key))
+                && !exclude(p)
+                && crate::inputs::is_file(p)
+        })
+        .collect()
+}
+/// `_incremental_partners`: the unchanged files an incremental run
+/// re-extracts along with `targets`, in the order they are extracted.
+///
+/// Chained widening: id-collision partners (Graphify 0.9.121) and Java
+/// constructor callers, then the importers of any deleted or edited Java
+/// file (`includes` partials too), then the importers waiting on a
+/// placeholder an added file may satisfy (0.9.125, #5651), the Go files of a
+/// changed file's package (0.9.132, #6123) and the Kotlin callers a changed
+/// type may decide, then the JS/TS and Python importers whose import an added
+/// file now resolves or shadows (0.9.126, #5724; 0.9.127, 4cb0331c), then the
+/// JS/TS importers of any barrel among them (0.9.124, #5636).
+#[allow(clippy::too_many_arguments)]
+pub fn incremental_partners(
+    targets: &[PathBuf],
+    deleted: &BTreeSet<String>,
+    code_files: &[PathBuf],
+    nodes: &[Value],
+    edges: &[Value],
+    identity: &dyn Fn(&str) -> Option<String>,
+    root: &Path,
+    exclude: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let collide = |widened: &[PathBuf]| {
+        id_collision_partners(
+            widened, deleted, code_files, nodes, identity, root, exclude, edges,
+        )
+    };
+    let mut collision = collide(targets);
+    let mut widened = targets.to_vec();
+    widened.extend(collision.iter().cloned());
+    let first = widened.len();
+    widened.extend(java_constructor_callers(
+        targets, code_files, nodes, edges, identity, exclude,
+    ));
+    let mut invalidated = deleted.clone();
+    invalidated.extend(
+        targets
+            .iter()
+            .filter(|p| p.to_string_lossy().to_lowercase().ends_with(".java"))
+            .filter_map(|p| identity(&p.to_string_lossy())),
+    );
+    widened.extend(invalidated_import_partners(
+        &widened,
+        &invalidated,
+        code_files,
+        nodes,
+        edges,
+        identity,
+        exclude,
+    ));
+    widened.extend(added_import_partners(
+        &widened, code_files, nodes, edges, identity, exclude,
+    ));
+    // Only the changed files: an importer the chain widened has the same
+    // declarations as last time, so it neither declares nor drops a name.
+    let go_package = go_package_partners(
+        targets, deleted, code_files, nodes, edges, identity, exclude, &widened,
+    );
+    let kotlin = kotlin_callback_partners(targets, deleted, code_files, nodes, identity, exclude);
+    widened.extend(go_package);
+    widened.extend(kotlin);
+    widened.extend(js_shadowed_importers(
+        &widened, code_files, nodes, edges, identity, exclude,
+    ));
+    widened.extend(py_shadowed_importers(
+        &widened, code_files, nodes, edges, identity, exclude,
+    ));
+    widened.extend(js_barrel_importers(
+        &widened, deleted, code_files, nodes, edges, identity, exclude,
+    ));
+    // A file the chain adds after the collision pass needs its own collision
+    // partners, or it is re-extracted alone and loses the salt a full build
+    // gives (Graphify 0.9.128, 9e1ea4f0). They go right after the first ones:
+    // names that several files declare are settled by the order the files are
+    // extracted in.
+    let later = widened.split_off(first);
+    if !later.is_empty() {
+        widened.extend(later.iter().cloned());
+        collision.extend(collide(&widened));
+    }
+    let lexical = |p: &PathBuf| crate::detect_ignore::absolute_lexical(p);
+    let mut seen: BTreeSet<PathBuf> = targets.iter().map(lexical).collect();
+    collision
+        .into_iter()
+        .chain(later)
+        .filter(|p| seen.insert(lexical(p)))
+        .collect()
+}
 /// `_salted_stub_holders` (Graphify 0.9.127, 3ede0a29, #5800): bare id ->
 /// the files that hold a path-salted sourceless stub of it. A type no file
 /// defines (Swift `Int`) is a sourceless stub; when two files of one batch
@@ -1565,8 +1945,8 @@ pub fn canonical_graph_key(data: &Value, topology: bool) -> Vec<u8> {
         .map(String::as_str)
         .filter(|k| *k != "built_at_commit")
         .collect::<Vec<_>>();
-    if !topology && !top.contains_key("directed") {
-        keys.push("directed");
+    if !topology {
+        keys.extend(IMPLIED_KEYS.into_iter().filter(|k| !top.contains_key(*k)));
     }
     keys.sort_unstable();
     let mut out = Vec::with_capacity(1 << 16);
@@ -1582,7 +1962,7 @@ pub fn canonical_graph_key(data: &Value, topology: bool) -> Vec<u8> {
             crate::extract_normalize::write_canonical(&directed, None, &mut out);
             continue;
         }
-        match &top[k] {
+        match top.get(k).unwrap_or(&NO_RECORDS) {
             Value::Array(items) if SORTED_ARRAYS.contains(&k) => {
                 let rewritten = topology && matches!(k, "nodes" | "links" | "edges");
                 let mut encoded = crate::par::map(items, workers, |item| {
@@ -1667,8 +2047,8 @@ pub fn canonical_graph_digest(data: &Value, topology: bool) -> [u8; 32] {
         .map(String::as_str)
         .filter(|k| *k != "built_at_commit")
         .collect::<Vec<_>>();
-    if !topology && !top.contains_key("directed") {
-        keys.push("directed");
+    if !topology {
+        keys.extend(IMPLIED_KEYS.into_iter().filter(|k| !top.contains_key(*k)));
     }
     keys.sort_unstable();
     let graph_meta = topology_graph_metadata(data, topology);
@@ -1676,7 +2056,7 @@ pub fn canonical_graph_digest(data: &Value, topology: bool) -> [u8; 32] {
         let entry = if !topology && k == "directed" {
             DigestEntry::Value(&directed)
         } else {
-            match &top[k] {
+            match top.get(k).unwrap_or(&NO_RECORDS) {
                 Value::Array(items) if SORTED_ARRAYS.contains(&k) => {
                     let rewritten = topology && matches!(k, "nodes" | "links" | "edges");
                     DigestEntry::Records(record_digests(
@@ -1854,6 +2234,12 @@ pub fn canonical_graph_key_owned(data: Value, topology: bool) -> Vec<u8> {
 /// The arrays `canonical_prepared` sorts; element order within them is not
 /// part of a graph's identity.
 const SORTED_ARRAYS: [&str; 4] = ["nodes", "links", "edges", "hyperedges"];
+/// The top-level keys the exact comparison reads even when a graph has none:
+/// `directed` is false, and an older graph left empty `hyperedges` out
+/// (Graphify 0.9.133, #6177). An explicit value that is no list still
+/// differs from an empty one.
+const IMPLIED_KEYS: [&str; 2] = ["directed", "hyperedges"];
+static NO_RECORDS: Value = Value::Array(Vec::new());
 fn canonical_prepared(data: Value, topology: bool) -> Value {
     let mut data = prepared_fields(data, topology);
     for k in SORTED_ARRAYS {
@@ -1869,6 +2255,9 @@ fn prepared_fields(mut data: Value, topology: bool) -> Value {
     }
     if !topology {
         data["directed"] = json!(data["directed"].as_bool().unwrap_or(false));
+        if data.get("hyperedges").is_none() {
+            data["hyperedges"] = json!([]);
+        }
     }
     if let Some(meta) = topology_graph_metadata(&data, topology) {
         data["graph"] = meta;
@@ -2806,7 +3195,7 @@ fn stream_candidate(bytes: &[u8]) -> Option<Candidate> {
         "links"
     };
     // `canonical_graph_digest(document, false)`: `built_at_commit` left out,
-    // `directed` always present as a boolean.
+    // `directed` always present as a boolean, `hyperedges` as a list.
     let directed = json!(
         document
             .entries
@@ -2826,6 +3215,9 @@ fn stream_candidate(bytes: &[u8]) -> Option<Candidate> {
         .filter(|(k, _)| k != "built_at_commit")
         .collect::<BTreeMap<_, _>>();
     entries.insert("directed".into(), StreamEntry::Value(directed));
+    entries
+        .entry("hyperedges".into())
+        .or_insert_with(|| StreamEntry::Records(vec![]));
     let full = digest_entries(entries.iter_mut().map(|(k, entry)| {
         (
             k.as_str(),
@@ -2967,7 +3359,7 @@ fn stamp_manifest(
     failed: &BTreeSet<String>,
 ) -> Result<()> {
     let mut files = detected["files"].as_object().cloned().unwrap_or_default();
-    let scan = files
+    let mut scan = files
         .values()
         .flat_map(|v| v.as_array().into_iter().flatten())
         .filter_map(Value::as_str)
@@ -2985,6 +3377,13 @@ fn stamp_manifest(
                 })
             });
         }
+    }
+    // Lock files steer JS/TS resolution but are no corpus files: their rows
+    // tell the next update whether one changed (Graphify 0.9.133, #6200).
+    let locks = items(detected, "resolution_inputs");
+    if !locks.is_empty() {
+        scan.extend(locks.iter().filter_map(Value::as_str).map(str::to_string));
+        files.insert("resolution_inputs".into(), json!(locks));
     }
     detect::save_manifest(
         &files,
@@ -3192,27 +3591,49 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                         .filter_map(Value::as_str)
                         .map(PathBuf::from),
                 );
-                changed.retain(|p| {
+                let may_differ = |p: &PathBuf| {
                     let p = absolute(&p.to_string_lossy());
                     let key = p.to_string_lossy().into_owned();
                     prior_failed.get(&key).is_none_or(|stat| {
                         crate::watch_gate::FileStat::of(&p).as_ref() != Some(stat)
                     })
-                });
+                };
+                changed.retain(may_differ);
                 let scanned: usize = detected["files"]
                     .as_object()
                     .into_iter()
                     .flat_map(|buckets| buckets.values())
                     .map(|bucket| bucket.as_array().map_or(0, Vec::len))
                     .sum();
-                if changed.iter().any(|p| is_resolution_input(p)) {
+                let moved_inputs: Vec<PathBuf> = items(&split, "changed_resolution_inputs")
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(&absolute)
+                    .filter(may_differ)
+                    .collect();
+                // The repositories around the changed inputs and their JS/TS
+                // files, when no file outside them can resolve differently
+                // (Graphify 0.9.133, #6200).
+                let scoped = (!moved_inputs.is_empty())
+                    .then(|| {
+                        let code = items(&detected["files"], "code")
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(PathBuf::from)
+                            .collect::<Vec<_>>();
+                        let roots = scoped_js_resolution_roots(&moved_inputs, &watch_root, &code)?;
+                        let targets = scoped_js_targets(&code, &roots)?;
+                        Some((roots.len(), targets))
+                    })
+                    .flatten();
+                if !moved_inputs.is_empty() && scoped.is_none() {
                     // An unchanged importer may resolve differently when its
                     // configuration changes: re-resolve the corpus (Graphify
                     // 0.9.104, #5017).
                     result.messages.push(
                         "JS/TS resolution inputs changed; rebuilding the full code graph.".into(),
                     );
-                } else if changed.is_empty() {
+                } else if changed.is_empty() && scoped.is_none() {
                     // Nothing differs from the manifest: the full update runs,
                     // finds nothing to change and records the early stop, so
                     // the next update stops before scanning extraction at all
@@ -3223,10 +3644,24 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                         );
                     }
                 } else {
-                    result.messages.push(format!(
-                        "Incremental: re-extracting {} of {scanned} scanned files that changed since the last build.",
-                        changed.len()
-                    ));
+                    if let Some((roots, targets)) = scoped {
+                        let mut seen = changed.iter().cloned().collect::<BTreeSet<_>>();
+                        changed.extend(
+                            moved_inputs
+                                .into_iter()
+                                .chain(targets)
+                                .filter(|p| seen.insert(p.clone())),
+                        );
+                        result.messages.push(format!(
+                            "Incremental: JS/TS resolution inputs changed in {roots} root(s); re-extracting {} of {scanned} scanned files.",
+                            changed.len()
+                        ));
+                    } else {
+                        result.messages.push(format!(
+                            "Incremental: re-extracting {} of {scanned} scanned files that changed since the last build.",
+                            changed.len()
+                        ));
+                    }
                     derived = Some(changed);
                     vouched = crate::watch_gate::record_vouches(out, &graph_seen);
                     if !vouched {
@@ -3417,123 +3852,21 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             Some(&code[..]),
             &deleted_ids.iter().map(PathBuf::from).collect::<Vec<_>>(),
         );
-        // Files whose ids collide with a changed or deleted one are salted
-        // apart only when extracted in one batch (Graphify 0.9.121).
-        let before_partners = targets.len();
-        let partners = id_collision_partners(
+        neighbour_partners = incremental_partners(
             &targets,
             &deleted_ids.iter().map(|d| d.replace('\\', "/")).collect(),
             &code,
             items_ref(&existing, "nodes"),
-            &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
-            &watch_root,
-            &|p: &Path| semantic_docs.contains(p),
             if existing.get("links").is_some() {
                 items_ref(&existing, "links")
             } else {
                 items_ref(&existing, "edges")
             },
-        );
-        targets.extend(partners);
-        let after_collision = targets.len();
-        // Importers of a deleted file keep their unresolved placeholders
-        // (Graphify 0.9.124, #5638).
-        let edges = if existing.get("links").is_some() {
-            items_ref(&existing, "links")
-        } else {
-            items_ref(&existing, "edges")
-        };
-        let importers = deleted_import_partners(
-            &targets,
-            &deleted_ids.iter().map(|d| d.replace('\\', "/")).collect(),
-            &code,
-            items_ref(&existing, "nodes"),
-            edges,
             &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
+            &watch_root,
             &|p: &Path| semantic_docs.contains(p),
         );
-        targets.extend(importers);
-        // Importers waiting on a placeholder an added file may satisfy
-        // (Graphify 0.9.125, #5651).
-        let added = added_import_partners(
-            &targets,
-            &code,
-            items_ref(&existing, "nodes"),
-            edges,
-            &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
-            &|p: &Path| semantic_docs.contains(p),
-        );
-        targets.extend(added);
-        // Unchanged Go files of a changed file's package whose
-        // same-package reference it adds or drops (Graphify 0.9.132,
-        // #6123); only the changed files declare anything new.
-        let go_package = go_package_partners(
-            &targets[..before_partners],
-            &deleted_ids.iter().map(|d| d.replace('\\', "/")).collect(),
-            &code,
-            items_ref(&existing, "nodes"),
-            edges,
-            &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
-            &|p: &Path| semantic_docs.contains(p),
-            &targets,
-        );
-        targets.extend(go_package);
-        // Importers whose import an added JS/TS file now resolves instead
-        // (Graphify 0.9.126, #5724).
-        let shadowed = js_shadowed_importers(
-            &targets,
-            &code,
-            items_ref(&existing, "nodes"),
-            edges,
-            &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
-            &|p: &Path| semantic_docs.contains(p),
-        );
-        targets.extend(shadowed);
-        // Python importers an added module or package now shadows or joins
-        // (Graphify 0.9.127, 4cb0331c).
-        let py_shadowed = py_shadowed_importers(
-            &targets,
-            &code,
-            items_ref(&existing, "nodes"),
-            edges,
-            &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
-            &|p: &Path| semantic_docs.contains(p),
-        );
-        targets.extend(py_shadowed);
-        // Importers that resolved through a changed or deleted JS/TS barrel
-        // (Graphify 0.9.124, #5636).
-        let barrel_importers = js_barrel_importers(
-            &targets,
-            &deleted_ids.iter().map(|d| d.replace('\\', "/")).collect(),
-            &code,
-            items_ref(&existing, "nodes"),
-            edges,
-            &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
-            &|p: &Path| semantic_docs.contains(p),
-        );
-        targets.extend(barrel_importers);
-        // A file the chain adds after the collision pass needs its own
-        // collision partners, or it is re-extracted alone and loses the
-        // salt a full build gives (Graphify 0.9.128, 9e1ea4f0).
-        if targets.len() > after_collision {
-            let later = id_collision_partners(
-                &targets,
-                &deleted_ids.iter().map(|d| d.replace('\\', "/")).collect(),
-                &code,
-                items_ref(&existing, "nodes"),
-                &|sf: &str| (!sf.is_empty()).then(|| sp.absolute_identity(sf, &project_root)),
-                &watch_root,
-                &|p: &Path| semantic_docs.contains(p),
-                edges,
-            );
-            // Right after the first collision pass, where upstream puts
-            // them: names that several files declare are settled by the
-            // order the files are extracted in.
-            let rest = targets.split_off(after_collision);
-            targets.extend(later);
-            targets.extend(rest);
-        }
-        neighbour_partners = targets[before_partners..].to_vec();
+        targets.extend(neighbour_partners.iter().cloned());
         let live = code
             .iter()
             .map(|p| sp.absolute_identity(&p.to_string_lossy(), &project_root))
@@ -3579,37 +3912,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                     c[k] = n[k].clone();
                 }
             }
-            for k in [
-                "_callable",
-                "_callable_class",
-                "_elixir_module",
-                "_rust_impl_key",
-                "_rust_declaration_count",
-                "_ts_public_twin",
-                "_py_property",
-                "_java_ret",
-                "_java_type",
-                "_java_anonymous",
-                "_ts_fields",
-                "_ts_static_fields",
-                "_ts_property_shape",
-                "_ts_required_direct_methods",
-                "_py_fixture",
-                "_cpp_qualified",
-                "_cpp_class_kind",
-                "_cpp_fields",
-                "_cpp_reconcile_files",
-                "_cpp_member_records",
-                "_cpp_lookup",
-                "_cpp_field_positions",
-                "_cpp_type_bindings",
-                "_cpp_include_positions",
-                "_cpp_include_paths",
-                "_py_return_type",
-                "_go_fields",
-                "_go_field_names",
-                "_go_package_path",
-            ] {
+            for k in CONTEXT_MARKERS {
                 // C++ lookup facts are kept even when empty: an empty field
                 // table still proves a class body (Graphify 0.9.105).
                 let value = &n[k];
@@ -3666,32 +3969,24 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
                 "edges"
             },
         ) {
-            // Import edges come too (0.9.91): a TS field inherited from an
-            // unchanged file is typed by that file's imports, as in a full build.
             // A `references` edge with context `return_type` comes too
             // (Graphify 0.9.96, #4726): it types a method result for member
             // calls in re-extracted files.
-            // Go `embeds` edges and `type_constraint` references complete
-            // an unchanged interface's method set, which interface dispatch
-            // matches against (Graphify 0.9.128, c4aa7646).
+            // Go `type_constraint` references complete an unchanged
+            // interface's method set, which interface dispatch matches
+            // against (Graphify 0.9.128, c4aa7646).
             let return_type = text(e, "relation") == "references"
                 && matches!(
                     text(e, "context").as_str(),
                     "return_type" | "type_constraint"
                 );
-            if !(return_type
-                || [
-                    "contains",
-                    "method",
-                    "inherits",
-                    "imports",
-                    "imports_from",
-                    "embeds",
-                    // An enum member is no type and no call target.
-                    "case_of",
-                ]
-                .contains(&text(e, "relation").as_str()))
-                || !build::is_ast_tier(e)
+            let relation = text(e, "relation");
+            let Some(relation) = context_relation(&relation, &text(e, "source_file"))
+                .or(return_type.then_some("references"))
+            else {
+                continue;
+            };
+            if !build::is_ast_tier(e)
                 || !live.contains(&sp.absolute_identity(&text(e, "source_file"), &project_root))
             {
                 continue;
@@ -3700,6 +3995,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
             for k in ["source", "target", "relation", "source_file"] {
                 c[k] = e[k].clone();
             }
+            c["relation"] = json!(relation);
             // An unconditional include still proves a C++ fold (Graphify
             // 0.9.106, dd8a3148).
             if build::truthy(&e["_cpp_include_proof"])
@@ -4955,9 +5251,9 @@ mod labels_file_tests {
 #[cfg(test)]
 mod digest_tests {
     use super::{
-        Candidate, GRAPH_VERSION_KEYS, SORTED_ARRAYS, canonical_graph_digest,
-        canonical_graph_key_owned, graph_topology_digest, prepared_record, record_view,
-        stream_candidate, topology_graph_metadata,
+        Candidate, GRAPH_VERSION_KEYS, IMPLIED_KEYS, NO_RECORDS, SORTED_ARRAYS,
+        canonical_graph_digest, canonical_graph_key_owned, graph_topology_digest, prepared_record,
+        record_view, stream_candidate, topology_graph_metadata,
     };
     use serde_json::{Value, json};
 
@@ -4976,8 +5272,8 @@ mod digest_tests {
             .map(String::as_str)
             .filter(|k| *k != "built_at_commit")
             .collect::<Vec<_>>();
-        if !topology && !top.contains_key("directed") {
-            keys.push("directed");
+        if !topology {
+            keys.extend(IMPLIED_KEYS.into_iter().filter(|k| !top.contains_key(*k)));
         }
         keys.sort_unstable();
         let mut bytes = Vec::new();
@@ -4997,7 +5293,7 @@ mod digest_tests {
                 h.update(&bytes);
                 continue;
             }
-            match &top[k] {
+            match top.get(k).unwrap_or(&NO_RECORDS) {
                 Value::Array(items) if SORTED_ARRAYS.contains(&k) => {
                     let rewritten = topology && matches!(k, "nodes" | "links" | "edges");
                     let mut digests = items
@@ -5184,20 +5480,200 @@ mod digest_tests {
 /// whether `path` steers JavaScript/TypeScript module resolution. Over
 /// approximate on purpose: a false positive only costs a slower update.
 pub fn is_resolution_input(path: &Path) -> bool {
+    is_js_config_file(path)
+        || path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy().to_lowercase();
+            name == "package.json" || JS_LOCKFILE_NAMES.contains(&name.as_str())
+        })
+}
+const JS_LOCKFILE_NAMES: [&str; 3] = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock"];
+/// `jsconfig.json`, `tsconfig.json` or `tsconfig.<name>.json`.
+fn is_js_config_file(path: &Path) -> bool {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    matches!(
-        name.as_str(),
-        "package.json" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "jsconfig.json"
-    ) || name
-        .strip_prefix("tsconfig")
-        .and_then(|rest| rest.strip_suffix(".json"))
-        .is_some_and(|mid| {
-            mid.is_empty()
-                || (mid.len() > 1 && mid.starts_with('.') && !mid[1..].contains(['/', '\\']))
-        })
+    name == "jsconfig.json"
+        || name
+            .strip_prefix("tsconfig")
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .is_some_and(|mid| {
+                mid.is_empty()
+                    || (mid.len() > 1 && mid.starts_with('.') && !mid[1..].contains(['/', '\\']))
+            })
+}
+/// `_has_js_workspace_marker` (Graphify 0.9.133, #6200): whether
+/// `directory` holds a JS/TS workspace or lock file; `None` when its
+/// `package.json` cannot be read, so the caller rebuilds everything.
+fn has_js_workspace_marker(directory: &Path) -> Option<bool> {
+    if crate::inputs::is_file(&directory.join("pnpm-workspace.yaml"))
+        || JS_LOCKFILE_NAMES
+            .iter()
+            .any(|name| crate::inputs::is_file(&directory.join(name)))
+    {
+        return Some(true);
+    }
+    let package = directory.join("package.json");
+    if !crate::inputs::is_file(&package) {
+        return Some(false);
+    }
+    let bytes = crate::fsutil::read_local(&package).ok()?;
+    let data: Value = serde_json::from_slice(&bytes).ok()?;
+    Some(data.as_object()?.contains_key("workspaces"))
+}
+/// Whether `path` is one of `roots` or inside one.
+fn inside_roots(path: &Path, roots: &BTreeSet<PathBuf>) -> bool {
+    path.ancestors().any(|dir| roots.contains(dir))
+}
+/// `_has_cross_root_tsconfig_dep`: whether a tsconfig or jsconfig outside
+/// `roots` points into one of them through `extends` or `references`; a file
+/// that cannot be read counts as one that does. Graphicle also follows the
+/// configurations of the watched tree those name (upstream looks one step
+/// ahead), and takes a `references` path as a path, whatever it starts with.
+fn has_cross_root_tsconfig_dep(
+    code_files: &[PathBuf],
+    watch_root: &Path,
+    roots: &BTreeSet<PathBuf>,
+) -> bool {
+    use crate::extractors::{resolution_js::strip_jsonc, resolution_paths::resolve_cached};
+    let mut pending = vec![];
+    for path in code_files.iter().filter(|p| is_js_config_file(p)) {
+        let Ok(config) = resolve_cached(path) else {
+            return true;
+        };
+        if !inside_roots(&config, roots) {
+            pending.push(config);
+        }
+    }
+    let mut seen: BTreeSet<PathBuf> = pending.iter().cloned().collect();
+    while let Some(config) = pending.pop() {
+        let Some(text) = crate::fsutil::read_local(&config)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        else {
+            return true;
+        };
+        let Some(data) = serde_json::from_str::<Value>(&text)
+            .or_else(|_| serde_json::from_str(&strip_jsonc(&text)))
+            .ok()
+            .filter(Value::is_object)
+        else {
+            return true;
+        };
+        let extends: Vec<&str> = match &data["extends"] {
+            Value::Array(list) => list.iter().filter_map(Value::as_str).collect(),
+            one => one.as_str().into_iter().collect(),
+        };
+        let references = data["references"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["path"].as_str());
+        let base = config.parent().unwrap_or(Path::new("")).to_path_buf();
+        // An `extends` of a scoped package is no path.
+        let named = extends.into_iter().filter(|e| !e.starts_with('@'));
+        for name in named.chain(references).filter(|r| !r.is_empty()) {
+            let Ok(target) = resolve_cached(&base.join(name)) else {
+                return true;
+            };
+            if inside_roots(&target, roots) {
+                return true;
+            }
+            if !target.starts_with(watch_root) {
+                continue;
+            }
+            // `extends` may leave `.json` out; a reference may name a folder.
+            let mut with_suffix = target.clone().into_os_string();
+            with_suffix.push(".json");
+            let next = [
+                target.clone(),
+                with_suffix.into(),
+                target.join("tsconfig.json"),
+            ]
+            .into_iter()
+            .find(|p| crate::inputs::is_file(p));
+            if let Some(next) = next {
+                let Ok(next) = resolve_cached(&next) else {
+                    return true;
+                };
+                if inside_roots(&next, roots) {
+                    return true;
+                }
+                if next.starts_with(watch_root) && seen.insert(next.clone()) {
+                    pending.push(next);
+                }
+            }
+        }
+    }
+    false
+}
+/// `_scoped_js_resolution_roots` (Graphify 0.9.133, #6200): the outermost
+/// workspace or repository below `watch_root` around each changed JS/TS
+/// resolution input, or `None` when the whole graph must be rebuilt.
+fn scoped_js_resolution_roots(
+    changed: &[PathBuf],
+    watch_root: &Path,
+    code_files: &[PathBuf],
+) -> Option<BTreeSet<PathBuf>> {
+    if has_js_workspace_marker(watch_root)? {
+        return None;
+    }
+    let mut roots: BTreeSet<PathBuf> = BTreeSet::new();
+    // Whether a folder is a root of its own, asked once however many inputs
+    // lie below it.
+    let mut marked: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    for input in changed {
+        let input = crate::extractors::resolution_paths::resolve_cached(input).ok()?;
+        let mut current = input
+            .parent()
+            .filter(|parent| parent.starts_with(watch_root) && *parent != watch_root)?;
+        // The outermost marker: a package inside a monorepo re-resolves the
+        // whole monorepo, and no sibling repository.
+        let mut best = None;
+        while current != watch_root {
+            let known = marked.get(current).copied();
+            let is_root = match known {
+                Some(known) => known,
+                None => {
+                    let found = has_js_workspace_marker(current)?
+                        || (crate::inputs::exists(&current.join(".git"))
+                            && crate::detect_ignore::find_vcs_root(current).as_deref()
+                                == Some(current));
+                    marked.insert(current.to_path_buf(), found);
+                    found
+                }
+            };
+            if is_root {
+                best = Some(current);
+            }
+            current = current.parent()?;
+        }
+        roots.insert(best?.to_path_buf());
+    }
+    if roots.is_empty()
+        || (changed.iter().any(|p| is_js_config_file(p))
+            && has_cross_root_tsconfig_dep(code_files, watch_root, &roots))
+    {
+        return None;
+    }
+    Some(roots)
+}
+/// `_scoped_js_targets`: the JS/TS files of `code_files` inside `roots`, or
+/// `None` when a path cannot be resolved.
+fn scoped_js_targets(code_files: &[PathBuf], roots: &BTreeSet<PathBuf>) -> Option<Vec<PathBuf>> {
+    let mut targets = vec![];
+    for path in code_files {
+        if !crate::extractors::models::JS_CACHE_BYPASS_SUFFIXES
+            .contains(&crate::rcfile::effective_suffix(path).as_str())
+        {
+            continue;
+        }
+        let resolved = crate::extractors::resolution_paths::resolve_cached(path).ok()?;
+        if inside_roots(&resolved, roots) {
+            targets.push(path.clone());
+        }
+    }
+    Some(targets)
 }
 
 #[cfg(all(test, unix))]

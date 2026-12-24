@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/engine.py
 //! Binding and receiver scopes from graphify/extractors/engine.py.
 use super::{base::read_text, engine_types::*, models::LanguageConfig};
@@ -384,6 +384,77 @@ pub fn python_global_names(func: Node<'_>, source: &[u8]) -> BTreeSet<String> {
         }
     }
     names
+}
+/// Each Python function's locals (comprehension targets left out), the names
+/// it declares `global` and those its own imports bind, by node id.
+pub type PythonReceiverLocals =
+    std::collections::HashMap<usize, (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>)>;
+/// `_python_receiver_bound_locally` (Graphify 0.9.133, #6169): whether the
+/// receiver `name` at `call` is a comprehension target, or a parameter or
+/// local of an enclosing function, so a value and never the module or class
+/// of that name imported at file level. Graphicle: an inner function's own
+/// `import name` is the module, whatever an outer function calls `name`.
+pub fn python_receiver_bound_locally(
+    call: Node<'_>,
+    name: &str,
+    source: &[u8],
+    cache: &mut PythonReceiverLocals,
+) -> bool {
+    let mut node = call;
+    while let Some(parent) = node.parent() {
+        match parent.kind_name() {
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => {
+                let clauses = named(parent)
+                    .into_iter()
+                    .filter(|c| c.kind_name() == "for_in_clause")
+                    .collect::<Vec<_>>();
+                // Python evaluates the first iterable in the enclosing scope.
+                let first_iterable = clauses.first() == Some(&node)
+                    && node.child_by_field_name("right").is_some_and(|right| {
+                        right.start_byte() <= call.start_byte()
+                            && call.start_byte() < right.end_byte()
+                    });
+                if !first_iterable {
+                    let mut names = BTreeSet::new();
+                    for clause in clauses {
+                        python_collect_assignment_targets(
+                            clause.child_by_field_name("left"),
+                            source,
+                            &mut names,
+                        );
+                    }
+                    if names.contains(name) {
+                        return true;
+                    }
+                }
+            }
+            "function_definition" if parent.child_by_field_name("body") == Some(node) => {
+                let (locals, globals, imports) = cache.entry(parent.id()).or_insert_with(|| {
+                    (
+                        python_local_bound_names_with(parent, source, false),
+                        python_global_names(parent, source),
+                        super::engine_calls::python_local_import_names(parent, source),
+                    )
+                });
+                if globals.contains(name) {
+                    return false;
+                }
+                if locals.contains(name) {
+                    return true;
+                }
+                if imports.contains(name) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        // A class body still closes over a surrounding function's locals.
+        node = parent;
+    }
+    false
 }
 pub fn python_module_bound_names(root: Node<'_>, source: &[u8]) -> BTreeSet<String> {
     python_module_bound_names_with(root, source, true)
@@ -1825,11 +1896,12 @@ pub fn csharp_receiver_is_declared(
     name: &str,
     call_byte: i64,
 ) -> bool {
-    let Some((bindings, base)) = table else {
+    let Some(table) = table else {
         return false;
     };
-    base.contains_key(name)
-        || bindings
+    table.fields.contains_key(name)
+        || table
+            .bindings
             .get(name)
             .into_iter()
             .flatten()
@@ -1868,15 +1940,47 @@ pub fn csharp_deferred_call(invocation: Node<'_>, source: &[u8]) -> Option<Cshar
     Some(CsharpBinding::Call(receiver, read_text(name, source), args))
 }
 pub type ScopedBindings = BTreeMap<String, Vec<(usize, usize, Option<CsharpBinding>)>>;
-/// Scoped bindings, and the base scope of class fields and properties: a
-/// field a local re-types is poisoned (`None`): it types nothing, but the
-/// name is still declared (Graphify 0.9.108, #5174).
-pub type CsharpReceiverTable = (ScopedBindings, BTreeMap<String, Option<String>>);
+/// Scoped bindings, and the base scope of class fields and properties,
+/// shared by every scope of the class: a field a local re-types is poisoned:
+/// it types nothing, but the name is still declared (Graphify 0.9.108,
+/// #5174).
+pub struct CsharpReceiverTable {
+    bindings: ScopedBindings,
+    poisoned: BTreeSet<String>,
+    fields: std::rc::Rc<BTreeMap<String, String>>,
+}
+/// `_csharp_initializer_values` (Graphify 0.9.133, #6262): the `= value`
+/// expressions of a field, property or event declaration, one per declarator.
+/// A property's `=> F()` is an accessor body, not an initializer.
+pub fn csharp_initializer_values(node: Node<'_>) -> Vec<Node<'_>> {
+    if node.kind_name() == "property_declaration" {
+        return node
+            .child_by_field_name("value")
+            .filter(|value| value.kind_name() != "arrow_expression_clause")
+            .into_iter()
+            .collect();
+    }
+    children(node)
+        .into_iter()
+        .filter(|c| c.kind_name() == "variable_declaration")
+        .flat_map(children)
+        .filter(|c| c.kind_name() == "variable_declarator")
+        .filter_map(|declarator| {
+            children(declarator)
+                .into_iter()
+                .skip_while(|c| c.kind_name() != "=")
+                .find(|c| c.is_named() && c.kind_name() != "comment")
+        })
+        .collect()
+}
+/// `method` may also be the value of a field, property or event initializer:
+/// a scope of its own with no parameters (Graphify 0.9.133, #6262).
 pub fn csharp_method_receiver_types(
     method: Node<'_>,
     source: &[u8],
-    fields: &BTreeMap<String, String>,
+    class_fields: &std::rc::Rc<BTreeMap<String, String>>,
 ) -> CsharpReceiverTable {
+    let fields: &BTreeMap<String, String> = class_fields;
     struct Bindings<'a> {
         bindings: ScopedBindings,
         poisoned: BTreeSet<String>,
@@ -1885,22 +1989,27 @@ pub fn csharp_method_receiver_types(
     impl Bindings<'_> {
         /// `name[]` carries the element type for `name[i].M()` (#4246); every
         /// binding shadows it too, so an untyped local still hides a field's.
+        /// With `poison`, a disagreeing field of the name is dropped for the
+        /// whole scope; a lambda's parameter hides it inside the lambda only
+        /// (Graphify 0.9.133, #6262).
         fn bind(
             &mut self,
             name: String,
             type_name: Option<CsharpBinding>,
             scope: Node<'_>,
             elem: Option<String>,
+            poison: bool,
         ) {
             if name.is_empty() {
                 return;
             }
             let element = format!("{name}[]");
             for (key, value) in [(name, type_name), (element, elem.map(CsharpBinding::Type))] {
-                if self
-                    .fields
-                    .get(&key)
-                    .is_some_and(|t| value.as_ref() != Some(&CsharpBinding::Type(t.clone())))
+                if poison
+                    && self
+                        .fields
+                        .get(&key)
+                        .is_some_and(|t| value.as_ref() != Some(&CsharpBinding::Type(t.clone())))
                 {
                     self.poisoned.insert(key.clone());
                 }
@@ -1911,7 +2020,7 @@ pub fn csharp_method_receiver_types(
                 ));
             }
         }
-        fn parameter(&mut self, n: Node<'_>, scope: Node<'_>, source: &[u8]) {
+        fn parameter(&mut self, n: Node<'_>, scope: Node<'_>, source: &[u8], poison: bool) {
             if let Some(name) = n.child_by_field_name("name") {
                 let ty = n.child_by_field_name("type");
                 self.bind(
@@ -1919,10 +2028,13 @@ pub fn csharp_method_receiver_types(
                     csharp_receiver_type_name(ty, source).map(CsharpBinding::Type),
                     scope,
                     csharp_element_type_name(ty, source),
+                    poison,
                 );
             }
         }
     }
+    let is_initializer = !method.kind_name().ends_with("_declaration");
+    let poison = !is_initializer;
     let mut out = Bindings {
         bindings: BTreeMap::new(),
         poisoned: BTreeSet::new(),
@@ -1932,22 +2044,39 @@ pub fn csharp_method_receiver_types(
     // local or parameter shadowing the field is seen wherever it is declared
     // (0.9.90): (loop variable, field, suffix, foreach node).
     let mut pending_loops = vec![];
-    let body = method.child_by_field_name("body");
+    // An initializer value can itself be a lambda, whose body and parameters
+    // are not a method's: the walk below binds them.
+    let own = |field: &str| {
+        method
+            .child_by_field_name(field)
+            .filter(|_| !is_initializer)
+    };
+    let body = own("body");
     let param_scope = body.unwrap_or(method);
-    if let Some(params) = method.child_by_field_name("parameters") {
+    if let Some(params) = own("parameters") {
         for p in children(params)
             .into_iter()
             .filter(|p| p.kind_name() == "parameter")
         {
-            out.parameter(p, param_scope, source)
+            out.parameter(p, param_scope, source, poison)
         }
     }
-    let mut stack: Vec<_> = body
-        .map(children)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|c| (c, param_scope))
-        .collect();
+    let mut stack: Vec<_> = if is_initializer {
+        vec![(method, method)]
+    } else if let Some(body) = body {
+        children(body)
+            .into_iter()
+            .map(|c| (c, param_scope))
+            .collect()
+    } else {
+        // A property or indexer: its accessor bodies and `=> F()` share the
+        // declaration's scope; an `= F()` initializer is a scope of its own.
+        own("accessors")
+            .into_iter()
+            .chain(own("value").filter(|v| v.kind_name() == "arrow_expression_clause"))
+            .map(|part| (part, param_scope))
+            .collect()
+    };
     while let Some((n, scope)) = stack.pop() {
         if matches!(
             n.kind_name(),
@@ -1960,16 +2089,16 @@ pub fn csharp_method_receiver_types(
             continue;
         }
         match n.kind_name() {
-            "lambda_expression" => {
+            "lambda_expression" | "anonymous_method_expression" => {
                 if let Some(params) = n.child_by_field_name("parameters") {
                     if params.kind_name() == "implicit_parameter" {
-                        out.bind(read_text(params, source), None, n, None)
+                        out.bind(read_text(params, source), None, n, None, false)
                     } else {
                         for p in children(params) {
                             if p.kind_name() == "parameter" {
-                                out.parameter(p, n, source)
+                                out.parameter(p, n, source, false)
                             } else if p.kind_name() == "implicit_parameter" {
-                                out.bind(read_text(p, source), None, n, None)
+                                out.bind(read_text(p, source), None, n, None, false)
                             }
                         }
                     }
@@ -1981,7 +2110,7 @@ pub fn csharp_method_receiver_types(
                         .into_iter()
                         .filter(|p| p.kind_name() == "parameter")
                     {
-                        out.parameter(p, n, source)
+                        out.parameter(p, n, source, poison)
                     }
                 }
             }
@@ -2033,6 +2162,7 @@ pub fn csharp_method_receiver_types(
                             type_name,
                             scope,
                             declared_elem.clone(),
+                            poison,
                         );
                     }
                 }
@@ -2061,6 +2191,7 @@ pub fn csharp_method_receiver_types(
                             loop_type.map(CsharpBinding::Type),
                             n,
                             None,
+                            poison,
                         ),
                     }
                 }
@@ -2076,6 +2207,7 @@ pub fn csharp_method_receiver_types(
                             .map(CsharpBinding::Type),
                         scope,
                         None,
+                        true,
                     )
                 }
             }
@@ -2083,7 +2215,10 @@ pub fn csharp_method_receiver_types(
         }
         let child_scope = if matches!(
             n.kind_name(),
-            "block" | "lambda_expression" | "local_function_statement"
+            "block"
+                | "lambda_expression"
+                | "anonymous_method_expression"
+                | "local_function_statement"
         ) {
             n
         } else {
@@ -2092,11 +2227,23 @@ pub fn csharp_method_receiver_types(
         stack.extend(children(n).into_iter().map(|c| (c, child_scope)));
     }
     for (name, field, suffix, node) in pending_loops {
-        let shadowed = out.bindings.get(&field).is_some_and(|scopes| {
-            scopes
-                .iter()
-                .any(|(start, end, _)| *start <= node.start_byte() && node.start_byte() < *end)
+        // `this.field` is never the local or parameter of that name.
+        let over = node
+            .child_by_field_name("right")
+            .map(|right| read_text(right, source))
+            .unwrap_or_default();
+        let through_this = over.strip_prefix("this").is_some_and(|rest| {
+            !rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
         });
+        let shadowed = !through_this
+            && out.bindings.get(&field).is_some_and(|scopes| {
+                scopes
+                    .iter()
+                    .any(|(start, end, _)| *start <= node.start_byte() && node.start_byte() < *end)
+            });
         let ty = if shadowed {
             None
         } else {
@@ -2105,30 +2252,43 @@ pub fn csharp_method_receiver_types(
                 .cloned()
                 .map(CsharpBinding::Type)
         };
-        out.bind(name, ty, node, None);
+        out.bind(name, ty, node, None, poison);
     }
-    let base = fields
-        .iter()
-        .map(|(k, v)| (k.clone(), (!out.poisoned.contains(k)).then(|| v.clone())))
-        .collect();
-    out.bindings.retain(|name, _| !out.poisoned.contains(name));
-    (out.bindings, base)
+    let Bindings {
+        mut bindings,
+        poisoned,
+        ..
+    } = out;
+    bindings.retain(|name, _| !poisoned.contains(name));
+    CsharpReceiverTable {
+        bindings,
+        poisoned,
+        fields: class_fields.clone(),
+    }
 }
+/// The type of receiver `name` at `call_byte`; a negative offset asks for the
+/// field itself (`this.x`), whatever local or parameter shares its name
+/// (Graphify 0.9.133, #6262).
 pub fn csharp_scoped_receiver_type(
     table: Option<&CsharpReceiverTable>,
     name: Option<&str>,
     call_byte: i64,
 ) -> Option<CsharpBinding> {
-    let (bindings, base) = table?;
+    let table = table?;
     let name = name.filter(|s| !s.is_empty())?;
-    let candidates: Vec<_> = bindings
+    let field = || table.fields.get(name).cloned().map(CsharpBinding::Type);
+    if call_byte < 0 {
+        return field();
+    }
+    let candidates: Vec<_> = table
+        .bindings
         .get(name)
         .into_iter()
         .flatten()
         .filter(|(start, end, _)| *start as i64 <= call_byte && call_byte < *end as i64)
         .collect();
     let Some(inner) = candidates.iter().map(|(start, end, _)| end - start).min() else {
-        return base.get(name).cloned().flatten().map(CsharpBinding::Type);
+        return field().filter(|_| !table.poisoned.contains(name));
     };
     let mut winners = candidates
         .iter()
@@ -2658,6 +2818,45 @@ pub fn ts_attach_class_fields(nodes: &mut [Value], fields: &TsFieldTable, path: 
             if !kept.is_empty() {
                 node[attr] = Value::Object(kept);
             }
+        }
+    }
+}
+/// `_ts_attach_static_returns` (Graphify 0.9.133, #6274): each class's
+/// static factory returns on its node as `_ts_static_returns`, `{class name:
+/// {method: return type}}`, so an update that does not re-extract the class's
+/// file still knows what `Svc.create()` returns. The class name is kept as
+/// written: labels can fold a class with a same-named const.
+pub fn ts_attach_static_returns(
+    nodes: &mut [Value],
+    returns: &BTreeMap<(String, String), String>,
+    path: &str,
+) {
+    let fold = |label: &str| {
+        label
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_lowercase()
+    };
+    let mut by_class: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
+    for ((class, method), ret) in returns {
+        by_class
+            .entry(fold(class))
+            .or_default()
+            .entry(class.clone())
+            .or_insert_with(|| json!({}))[method] = json!(ret);
+    }
+    if by_class.is_empty() {
+        return;
+    }
+    for node in nodes.iter_mut() {
+        if node["source_file"].as_str() != Some(path)
+            || !super::resolution::is_type_like_definition(node)
+        {
+            continue;
+        }
+        if let Some(found) = by_class.get(&fold(node["label"].as_str().unwrap_or(""))) {
+            node["_ts_static_returns"] = Value::Object(found.clone());
         }
     }
 }

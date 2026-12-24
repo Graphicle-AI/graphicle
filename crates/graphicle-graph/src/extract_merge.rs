@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extract.py
 //! Corpus normalization, collision-safe merges, and import alias repair.
 use crate::{
@@ -151,21 +151,23 @@ fn is_yaml_source(source_file: &str) -> bool {
 /// definition with its label, rewire the edges, and drop the stubs no edge
 /// names any more.
 pub fn rewire_unique_stubs(nodes: &mut Vec<Value>, edges: &mut [Value]) {
-    rewire_unique_stubs_with(nodes, &[], edges, None);
+    rewire_unique_stubs_with(nodes, &[], edges, None, &PythonOrigins::default());
 }
 /// [`rewire_unique_stubs`] over `nodes` followed by `lent` candidates that
 /// are never kept: the unchanged files' nodes of an incremental build, and
 /// a stub for each Rust `use` of this crate whose name nothing declares
 /// (#4439). `nodes` keeps exactly what the rewire over the whole view keeps.
 /// `root` bounds the walk up to a Rust file's `Cargo.toml` (Graphify 0.9.96,
-/// #4699).
+/// #4699). `python` says which names of a Python annotation come from a
+/// module the scan does not hold.
 pub fn rewire_unique_stubs_with(
     nodes: &mut Vec<Value>,
     lent: &[&Value],
     edges: &mut [Value],
     root: Option<&Path>,
+    python: &PythonOrigins,
 ) {
-    let map = rewire_unique_stub_edges_with(nodes, lent, edges, root);
+    let map = rewire_unique_stub_edges_with(nodes, lent, edges, root, python);
     if map.is_empty() {
         return;
     }
@@ -179,7 +181,27 @@ pub fn rewire_unique_stubs_with(
 /// Python member resolver runs it on copies of the `inherits` edges). Returns
 /// the stub -> definition map.
 pub fn rewire_unique_stub_edges(nodes: &[Value], edges: &mut [Value]) -> FxHashMap<String, String> {
-    rewire_unique_stub_edges_with(nodes, &[], edges, None)
+    rewire_unique_stub_edges_with(nodes, &[], edges, None, &PythonOrigins::default())
+}
+/// Where the names of Python annotations come from (Graphify 0.9.133, #6176).
+#[derive(Default)]
+pub struct PythonOrigins {
+    /// By resolved importing file: the names a module-level import takes from
+    /// a module its file cannot resolve.
+    pub unresolved: FxHashMap<PathBuf, BTreeMap<String, String>>,
+    /// Every scanned file an absolute module id answers to.
+    pub module_files: crate::extract_python::ModuleFiles,
+}
+impl PythonOrigins {
+    /// The one scanned file that answers to `module`.
+    fn file_of(&self, module: &str) -> Option<&str> {
+        let files = self.module_files.get(&make_id([module]))?;
+        let mut files = files.iter();
+        files
+            .next()
+            .filter(|_| files.next().is_none())
+            .map(String::as_str)
+    }
 }
 /// The crate each Rust file belongs to (Graphify 0.9.96, #4699): the
 /// package name of its nearest `Cargo.toml`, looking no higher than the scan
@@ -638,6 +660,7 @@ fn rewire_unique_stub_edges_with(
     lent: &[&Value],
     edges: &mut [Value],
     root: Option<&Path>,
+    python: &PythonOrigins,
 ) -> FxHashMap<String, String> {
     let view = || nodes.iter().chain(lent.iter().copied());
     // Rust (Graphify 0.9.96, #4699): the crates the corpus contains; a `use`
@@ -765,6 +788,11 @@ fn rewire_unique_stub_edges_with(
         }
     }
     let empty = vec![];
+    let absolute = |source: &str| match root {
+        Some(root) => resolved(&root.join(source)),
+        None => resolved(Path::new(source)),
+    };
+    let same_source = |source: &str, file: &str| absolute(source).as_path() == Path::new(file);
     let mut map = FxHashMap::default();
     // Every crate's `use crate::x::X` names the same bare stub id, but each
     // stub resolves within its own file's crate: a Rust edge takes its own
@@ -774,6 +802,26 @@ fn rewire_unique_stub_edges_with(
     for n in stubs {
         let id = s(n, "id");
         if id.is_empty() {
+            continue;
+        }
+        if let Some(module) = n["_python_annotation_module"]
+            .as_str()
+            .filter(|m| !m.is_empty())
+        {
+            // `models.Response` binds only to the definition of that name in
+            // the one scanned file `models` answers to (Graphify 0.9.133,
+            // #6176).
+            if let Some(file) = python.file_of(module) {
+                let held = defs
+                    .get(&node_label_key(s(n, "label"), false))
+                    .unwrap_or(&empty)
+                    .iter()
+                    .filter(|c| same_source(s(c, "source_file"), file))
+                    .collect::<Vec<_>>();
+                if let [only] = held.as_slice() {
+                    map.insert(id.to_string(), s(only, "id").to_string());
+                }
+            }
             continue;
         }
         if let Some(qualifier) = n["_cpp_qualifier"].as_str().filter(|q| !q.is_empty()) {
@@ -969,6 +1017,27 @@ fn rewire_unique_stub_edges_with(
                 continue;
             };
             let target = by_id.get(new.as_str());
+            // An annotation naming a type its file imports from a module the
+            // importer cannot see binds only to that module's own file, in
+            // another source root (Graphify 0.9.133, #6176).
+            if endpoint == "target"
+                && !python.unresolved.is_empty()
+                && s(e, "relation") == "references"
+                && matches!(
+                    s(e, "context"),
+                    "parameter_type" | "return_type" | "generic_arg"
+                )
+                && !sf.is_empty()
+                && let Some(names) = python.unresolved.get(&absolute(&sf))
+                && let Some(module) = names.get(by_id.get(old).map_or("", |n| s(n, "label")))
+                && python.file_of(module).is_none_or(|file| {
+                    target.is_none_or(|n| {
+                        s(n, "source_file").is_empty() || !same_source(s(n, "source_file"), file)
+                    })
+                })
+            {
+                continue;
+            }
             if scoped && target.is_some_and(|n| is_cs_file(&n["source_file"])) {
                 continue;
             }

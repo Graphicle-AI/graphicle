@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extract.py
 //! Complete native AST corpus extraction and cross-file assembly.
 pub mod per_file;
@@ -1810,6 +1810,7 @@ fn disambiguate<P: PerFile>(
 /// The cross-file passes that read the per-file results of one language at a
 /// time (PHP, Java, Go and Python types and imports, Bash sources, Kotlin
 /// imports), with the passes between them.
+#[allow(clippy::too_many_arguments)]
 fn language_passes<P: PerFile>(
     per: &mut [P],
     paths: &[PathBuf],
@@ -1818,6 +1819,7 @@ fn language_passes<P: PerFile>(
     root: &Path,
     options: &ExtractOptions,
     ambiguous: &extractors::resolution_facts::AmbiguousModules,
+    python: &merge::PythonOrigins,
 ) -> Result<()> {
     // Cross-file passes read the records of one language at a time; lend them
     // out of `per` instead of copying every record of that language. Files
@@ -1883,8 +1885,20 @@ fn language_passes<P: PerFile>(
     let profiled = crate::profile::span("assemble.python_imports");
     let (idx, py, pyp) = select(per, &exact(".py"));
     if !pyp.is_empty() {
-        let added =
-            types::cross_file_python_imports(&P::json_slice(&py), &pyp, nodes, edges, ambiguous);
+        // The root as the paths spell it (it may be reached through a link).
+        let walked = options.root.as_deref().or(options.cache_root.as_deref());
+        let walked = walked
+            .map(crate::detect_ignore::absolute_lexical)
+            .filter(|walked| pyp.iter().any(|p| p.starts_with(walked)));
+        let added = types::cross_file_python_imports(
+            &P::json_slice(&py),
+            &pyp,
+            nodes,
+            edges,
+            ambiguous,
+            &options.resolution_context_nodes,
+            walked.as_deref().unwrap_or(root),
+        );
         edges.extend(added);
     }
     restore(per, idx, py);
@@ -1954,7 +1968,7 @@ fn language_passes<P: PerFile>(
             .collect::<Vec<_>>();
         drop(fresh);
         let lent = use_stubs.iter().chain(context).collect::<Vec<_>>();
-        merge::rewire_unique_stubs_with(nodes, &lent, edges, Some(root));
+        merge::rewire_unique_stubs_with(nodes, &lent, edges, Some(root), python);
         // The rewire's scoping markers (Graphify 0.9.96, #4699).
         for n in nodes.iter_mut() {
             if let Some(n) = n.as_object_mut() {
@@ -2013,7 +2027,14 @@ fn language_passes<P: PerFile>(
     }
     // Java and Kotlin share one namespace (Graphify 0.9.100, #4874): before
     // the Kotlin-only resolver and before call evidence is built.
-    members::jvm_references(&*per, paths, nodes, edges);
+    members::jvm_references(
+        &*per,
+        paths,
+        nodes,
+        edges,
+        &options.resolution_context_nodes,
+        root,
+    );
     {
         let mut resolution_nodes = nodes.iter().collect::<Vec<_>>();
         if !options.resolution_context_nodes.is_empty() {
@@ -2440,8 +2461,14 @@ fn assemble_records(
         &module_files,
         root,
     ));
-    drop(python_bindings);
-    drop(module_files);
+    let python_origins = merge::PythonOrigins {
+        unresolved: python_bindings
+            .into_iter()
+            .filter(|b| !b.unresolved.is_empty())
+            .map(|b| (resolved(&b.path), b.unresolved))
+            .collect(),
+        module_files,
+    };
     drop(profiled);
     phase("symbol_resolution", t);
     let profiled = crate::profile::span("assemble.merge_decl_def");
@@ -2502,7 +2529,7 @@ fn assemble_records(
     });
     merge::canonicalize_namespaces(&mut nodes, &mut edges);
     drop(profiled);
-    per_dispatch!(&mut per, p => language_passes(&mut p[..], paths, &mut nodes, &mut edges, root, options, &ambiguous))?;
+    per_dispatch!(&mut per, p => language_passes(&mut p[..], paths, &mut nodes, &mut edges, root, options, &ambiguous, &python_origins))?;
     // From here on the edges are compact records (eight bytes per field,
     // values shared through the value table) instead of one serde map each:
     // the call edges bound below and the ~10^5-10^6 repointed Go imports are
@@ -2576,6 +2603,7 @@ fn assemble_records(
                 last = std::time::Instant::now();
             }
         };
+        let _crates = crate::symbol_resolution::crate_base(root);
         // A fresh sourceless stub does not hide an unchanged file's
         // definition of its id (Graphify 0.9.128, 5c5fbe0b).
         let ids = defined_ids(&nodes);
@@ -3486,7 +3514,7 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
                             .owner_of
                             .insert(target.to_string(), source.to_string());
                     }
-                    "inherits" | "implements" => index
+                    "inherits" | "implements" | crate::watch::CONTEXT_IMPLEMENTS => index
                         .supertypes
                         .entry(source.to_string())
                         .or_default()
@@ -3537,9 +3565,12 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         // C#: an unqualified call binds to a member of the caller's own type
         // first; a partial type's halves live in different files, so after
         // the merge a same-named method elsewhere must not hide the other
-        // half's member. Exactly one own-type candidate binds.
+        // half's member. Exactly one own-type candidate binds. A type calls
+        // for itself in a field or property initializer: its `method` edge to
+        // the callee does not stand for that call (Graphify 0.9.133, #6262).
         let mut own_type = vec![];
-        if cs.len() > 1 && rs(rc, "lang") == "csharp" && !csharp_new {
+        let mut type_calls_itself = false;
+        if rs(rc, "lang") == "csharp" && !csharp_new {
             let owners = method_owner.get_or_insert_with(|| {
                 edges
                     .iter()
@@ -3556,13 +3587,17 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
                     .map(|e| (rs(e, "target"), rs(e, "source")))
                     .collect::<FxHashMap<_, _>>()
             });
-            if let Some(owner) = owners.get(caller).or_else(|| members.get(caller)) {
-                own_type = cs
-                    .iter()
-                    .filter(|c| owners.get(c.as_str()) == Some(owner))
-                    .cloned()
-                    .collect();
-            }
+            let owner = owners
+                .get(caller)
+                .or_else(|| members.get(caller))
+                .copied()
+                .unwrap_or(caller);
+            own_type = cs
+                .iter()
+                .filter(|c| owners.get(c.as_str()) == Some(&owner))
+                .cloned()
+                .collect();
+            type_calls_itself = owner == caller && !own_type.is_empty();
         }
         let (target, evidence) = if cs.len() == 1 {
             (
@@ -3673,7 +3708,7 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
             // call-like edge makes this one redundant (Graphify 0.9.126,
             // #5249).
             let pair = pair_ids.pair(caller, &target);
-            let taken = if csharp_new {
+            let taken = if csharp_new || type_calls_itself {
                 call_pairs.contains(&pair)
             } else {
                 existing.contains(&pair)

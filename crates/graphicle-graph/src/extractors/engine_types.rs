@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/engine.py, graphify/extractors/python_scope.py
 //! Type, annotation and receiver helpers from the pinned generic engine.
 use super::base::{make_id, read_text};
@@ -190,9 +190,29 @@ pub fn python_collect_type_refs(
     generic: bool,
     out: &mut TypeRefs,
 ) {
-    let Some(n) = node else { return };
-    let skip = python_type_parameters_in_scope(n, source);
-    python_collect_type_refs_with(node, source, generic, out, &skip);
+    out.extend(
+        python_collect_written_type_refs(node, source, generic)
+            .into_iter()
+            .map(|(name, role)| (python_name_tail(&name).to_string(), role)),
+    );
+}
+/// [`python_collect_type_refs`] with each name as written: `mod.Response`
+/// keeps its module path (`_PythonQualifiedName`, Graphify 0.9.133, #6176).
+pub fn python_collect_written_type_refs(
+    node: Option<Node<'_>>,
+    source: &[u8],
+    generic: bool,
+) -> TypeRefs {
+    let mut out = vec![];
+    if let Some(n) = node {
+        let skip = python_type_parameters_in_scope(n, source);
+        python_collect_type_refs_with(node, source, generic, &mut out, &skip);
+    }
+    out
+}
+/// The last segment of a dotted Python name.
+fn python_name_tail(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or("")
 }
 fn python_collect_type_refs_with(
     node: Option<Node<'_>>,
@@ -210,12 +230,9 @@ fn python_collect_type_refs_with(
             }
         }
         "attribute" => {
-            let name = read_text(node, source)
-                .rsplit('.')
-                .next()
-                .unwrap_or("")
-                .to_owned();
-            if !python_noise(&name) {
+            let name = read_text(node, source);
+            let tail = python_name_tail(&name);
+            if !tail.is_empty() && !python_noise(tail) {
                 push(out, name, generic)
             }
         }
@@ -3658,7 +3675,16 @@ pub fn python_class_ref(node: Option<Node<'_>>, source: &[u8]) -> Option<String>
         _ => None,
     }
 }
-pub fn python_collect_param_refs(node: Option<Node<'_>>, source: &[u8]) -> TypeRefs {
+/// The type names of a function's annotated parameters.
+#[cfg(test)]
+fn python_collect_param_refs(node: Option<Node<'_>>, source: &[u8]) -> TypeRefs {
+    python_collect_written_param_refs(node, source)
+        .into_iter()
+        .map(|(name, role)| (python_name_tail(&name).to_string(), role))
+        .collect()
+}
+/// The type names of a function's annotated parameters, as written.
+pub fn python_collect_written_param_refs(node: Option<Node<'_>>, source: &[u8]) -> TypeRefs {
     let mut out = vec![];
     if let Some(n) = node {
         let skip = python_type_parameters_in_scope(n, source);
@@ -4824,4 +4850,232 @@ pub fn php_closure_rebinding<'t>(
         return None;
     }
     kind
+}
+/// `_kotlin_callback_type` (Graphify 0.9.133, #6237): the function type of
+/// the nearest parameter named like the bare callee, captured parameters
+/// included; `None` when there is none or it is no function type.
+fn kotlin_callback_type<'t>(call: Node<'t>, name: &str, source: &[u8]) -> Option<Node<'t>> {
+    let mut scope = call.parent();
+    while let Some(n) = scope {
+        if matches!(
+            n.kind_name(),
+            "function_declaration" | "anonymous_function" | "secondary_constructor"
+        ) {
+            let params = first_child(n, &["function_value_parameters"]);
+            for param in params.into_iter().flat_map(children) {
+                if param.kind_name() == "parameter"
+                    && super::engine_calls::kotlin_binding_name(param, source).as_deref()
+                        == Some(name)
+                {
+                    return first_child(param, &["function_type"]);
+                }
+            }
+        }
+        scope = n.parent();
+    }
+    None
+}
+/// `_kotlin_alias_target`: `name` through this file's type aliases; `None`
+/// for a cycle.
+pub(crate) fn kotlin_alias_target<'a>(
+    name: &'a str,
+    aliases: &'a BTreeMap<String, String>,
+) -> Option<&'a str> {
+    let mut name = name;
+    let mut seen = BTreeSet::new();
+    while let Some(next) = aliases.get(name) {
+        if !seen.insert(name) {
+            return None;
+        }
+        name = next;
+    }
+    Some(name)
+}
+/// Whether a Kotlin argument is a lambda, through labels, annotations and
+/// parentheses, but not through a call that invokes it.
+fn kotlin_is_lambda(expr: Option<Node<'_>>) -> bool {
+    let mut expr = expr;
+    while let Some(e) = expr.filter(|e| {
+        matches!(
+            e.kind_name(),
+            "parenthesized_expression" | "labeled_expression" | "annotated_expression"
+        )
+    }) {
+        expr = named(e).into_iter().rev().find(|c| !c.is_extra());
+    }
+    expr.is_some_and(|e| e.kind_name() == "lambda_literal")
+}
+/// `_kotlin_callback_inputs` (Graphify 0.9.133, #6237): whether a parameter
+/// of function type hides the class's method `name` at `call`. `None` rules
+/// the callback out; otherwise the input types only a class of another file
+/// can rule out, empty when the callback hides the method for certain.
+pub(crate) fn kotlin_callback_inputs(
+    call: Node<'_>,
+    name: &str,
+    source: &[u8],
+    local_types: &BTreeMap<String, bool>,
+    aliases: &BTreeMap<String, String>,
+) -> Option<Vec<String>> {
+    let callback = kotlin_callback_type(call, name, source)?;
+    if children(callback).iter().any(|c| c.kind_name() == ".") {
+        return None;
+    }
+    let slots = first_child(callback, &["function_type_parameters"])?;
+    let (args, trailing) = kotlin_call_args(call, source)?;
+    let inputs: Vec<Node<'_>> = named(slots).into_iter().filter(|c| !c.is_extra()).collect();
+    if args.len() + trailing != inputs.len() {
+        return None;
+    }
+    let input_type = |name: Option<String>, scope: Node<'_>| -> Option<String> {
+        let name = name.filter(|name| {
+            !name.is_empty() && !kotlin_type_parameters_in_scope(scope, source).contains(name)
+        })?;
+        if aliases.contains_key(&name) {
+            return kotlin_alias_target(&name, aliases).map(str::to_string);
+        }
+        let short = name.strip_prefix("kotlin.").unwrap_or(&name);
+        Some(if KOTLIN_LITERAL_TYPES.contains(&short) {
+            short.to_string()
+        } else {
+            name
+        })
+    };
+    let mut pending = vec![];
+    for (index, slot) in inputs.into_iter().enumerate() {
+        // A trailing lambda fills a slot after the parenthesized arguments.
+        let arg = args.get(index);
+        let expr = match arg {
+            // Function values take positional arguments.
+            Some((Some(_), _)) | Some((_, KotlinArg::Spread)) => return None,
+            Some((None, KotlinArg::Expr(expr))) => *expr,
+            None => None,
+        };
+        let expected = if slot.kind_name() == "parameter" {
+            Some(super::engine_calls::kotlin_declared_type(
+                slot, None, source,
+            ))
+        } else {
+            super::engine_calls::kotlin_type_name(Some(slot), source)
+        };
+        let Some(expected) = input_type(expected, callback).filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        if arg.is_none() || kotlin_is_lambda(expr) {
+            // A `fun interface` accepts a lambda by conversion.
+            if local_types.get(&expected) == Some(&true) {
+                continue;
+            }
+        } else if let Some(expr) = expr {
+            if let Some(literal) = kotlin_literal_type(expr, source) {
+                if kotlin_literal_fits(literal).contains(&expected.as_str()) {
+                    continue;
+                }
+            } else if matches!(
+                expr.kind_name(),
+                "identifier" | "simple_identifier" | "type_identifier"
+            ) {
+                let bound = super::engine_calls::kotlin_binding_type(
+                    call,
+                    &read_text(expr, source),
+                    source,
+                    false,
+                );
+                let actual = input_type(bound, call);
+                if actual.as_deref().is_none_or(|actual| {
+                    !KOTLIN_LITERAL_TYPES.contains(&actual) || actual == expected
+                }) {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        }
+        if KOTLIN_LITERAL_TYPES.contains(&expected.as_str()) || local_types.contains_key(&expected)
+        {
+            return None;
+        }
+        // Only a known class rules this argument out: an alias or a
+        // supertype such as CharSequence might accept it.
+        pending.push(expected);
+    }
+    Some(pending)
+}
+/// The module path behind each name a Python module binds by an absolute
+/// import, and the plain replacement (`Config = Local`, `Config =
+/// models.Config`) a later assignment gives an imported name.
+pub type PythonAnnotationBindings = (BTreeMap<String, String>, BTreeMap<String, String>);
+/// `_python_annotation_bindings` (Graphify 0.9.133, #6176).
+pub fn python_annotation_bindings(root: Node<'_>, source: &[u8]) -> PythonAnnotationBindings {
+    let mut modules = BTreeMap::new();
+    let mut replacements = BTreeMap::new();
+    for node in named(root) {
+        let node = if node.kind_name() == "decorated_definition" {
+            match node.child_by_field_name("definition") {
+                Some(definition) => definition,
+                None => continue,
+            }
+        } else {
+            node
+        };
+        match node.kind_name() {
+            "class_definition" | "function_definition" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    let name = read_text(name, source);
+                    modules.remove(&name);
+                    replacements.remove(&name);
+                }
+            }
+            kind @ ("import_statement" | "import_from_statement") => {
+                let prefix = if kind == "import_from_statement" {
+                    match super::resolution_facts::python_import_from_module(node, source) {
+                        Some((0, module)) => format!("{module}."),
+                        _ => continue,
+                    }
+                } else {
+                    String::new()
+                };
+                for (imported, local) in
+                    super::resolution_facts::python_imported_names(node, source)
+                {
+                    // An unaliased `import a.b` binds `a`, not `a.b`.
+                    let module = if prefix.is_empty() && imported.starts_with(&format!("{local}."))
+                    {
+                        local.clone()
+                    } else {
+                        format!("{prefix}{imported}")
+                    };
+                    replacements.remove(&local);
+                    modules.insert(local, module);
+                }
+            }
+            "expression_statement" => {
+                let Some(assignment) = named(node)
+                    .into_iter()
+                    .next()
+                    .filter(|a| a.kind_name() == "assignment")
+                else {
+                    continue;
+                };
+                let (Some(left), Some(right)) = (
+                    assignment
+                        .child_by_field_name("left")
+                        .filter(|l| l.kind_name() == "identifier"),
+                    assignment.child_by_field_name("right"),
+                ) else {
+                    continue;
+                };
+                let name = read_text(left, source);
+                replacements.remove(&name);
+                if modules.contains_key(&name)
+                    && matches!(right.kind_name(), "identifier" | "attribute")
+                {
+                    replacements.insert(name, read_text(right, source));
+                }
+            }
+            _ => {}
+        }
+    }
+    (modules, replacements)
 }

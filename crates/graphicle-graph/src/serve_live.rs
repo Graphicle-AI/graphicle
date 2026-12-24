@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/__main__.py, graphify/serve.py
 //! Opt-in `serve --watch`: the MCP server keeps its graph resident and applies
 //! file changes in memory within a fraction of a second, then runs the normal
@@ -144,37 +144,7 @@ fn context_where(g: &Graph, keep: impl Fn(&str) -> bool) -> (Vec<Value>, Vec<Val
                 c[k] = attr(g, i, k).clone();
             }
         }
-        for k in [
-            "_callable",
-            "_callable_class",
-            "_elixir_module",
-            "_rust_impl_key",
-            "_rust_declaration_count",
-            "_ts_public_twin",
-            "_py_property",
-            "_java_ret",
-            "_java_type",
-            "_java_anonymous",
-            "_ts_fields",
-            "_ts_static_fields",
-            "_ts_property_shape",
-            "_ts_required_direct_methods",
-            "_py_fixture",
-            "_cpp_qualified",
-            "_cpp_class_kind",
-            "_cpp_fields",
-            "_cpp_reconcile_files",
-            "_cpp_member_records",
-            "_cpp_lookup",
-            "_cpp_field_positions",
-            "_cpp_type_bindings",
-            "_cpp_include_positions",
-            "_cpp_include_paths",
-            "_py_return_type",
-            "_go_fields",
-            "_go_field_names",
-            "_go_package_path",
-        ] {
+        for k in crate::watch::CONTEXT_MARKERS {
             // C++ lookup facts are kept even when empty: an empty field
             // table still proves a class body (Graphify 0.9.105).
             let value = attr(g, i, k);
@@ -228,31 +198,22 @@ fn context_where(g: &Graph, keep: impl Fn(&str) -> bool) -> (Vec<Value>, Vec<Val
     let mut edges = vec![];
     for (u, v, e) in g.iter_edges() {
         let relation = e.attributes.get("relation").and_then(Value::as_str);
-        // Import edges come too (0.9.91): a TS field inherited from an
-        // unchanged file is typed by that file's imports, as in a full build.
         // A `references` edge with context `return_type` comes too
         // (Graphify 0.9.96, #4726): it types a method result for member
         // calls in re-extracted files.
-        // Go `embeds` edges and `type_constraint` references complete an
-        // unchanged interface's method set (Graphify 0.9.128, c4aa7646).
+        // Go `type_constraint` references complete an unchanged interface's
+        // method set (Graphify 0.9.128, c4aa7646).
         let context = e.attributes.get("context").and_then(Value::as_str);
         let return_type = relation == Some("references")
             && matches!(context, Some("return_type" | "type_constraint"));
-        if !(return_type
-            || relation.is_some_and(|r| {
-                [
-                    "contains",
-                    "method",
-                    "inherits",
-                    "imports",
-                    "imports_from",
-                    "embeds",
-                    // An enum member is no type and no call target.
-                    "case_of",
-                ]
-                .contains(&r)
-            }))
-            || !ast_tier(&e.attributes)
+        let source_file = e.attributes.get("source_file").and_then(Value::as_str);
+        let Some(relation) =
+            crate::watch::context_relation(relation.unwrap_or(""), source_file.unwrap_or(""))
+                .or(return_type.then_some("references"))
+        else {
+            continue;
+        };
+        if !ast_tier(&e.attributes)
             || !live(e.attributes.get("source_file").unwrap_or(&Value::Null))
         {
             continue;
@@ -274,7 +235,7 @@ fn context_where(g: &Graph, keep: impl Fn(&str) -> bool) -> (Vec<Value>, Vec<Val
         }
         // An include's line maps it to its byte position in the C++
         // type lookup (Graphify 0.9.106, 6edd017f).
-        if relation == Some("imports")
+        if relation == "imports"
             && let Some(location) = e
                 .attributes
                 .get("source_location")
@@ -284,7 +245,7 @@ fn context_where(g: &Graph, keep: impl Fn(&str) -> bool) -> (Vec<Value>, Vec<Val
         }
         // A package __init__.py's re-exports, for `pkg.Name()` calls
         // (Graphify 0.9.130, #6030).
-        if relation == Some("imports")
+        if relation == "imports"
             && let Some(names) = e
                 .attributes
                 .get("_python_reexport_names")
