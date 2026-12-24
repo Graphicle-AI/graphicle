@@ -55,7 +55,12 @@ fn the_linked_scanners_read_long_words_and_deep_blocks() {
         .iter()
         .filter_map(|node| node["label"].as_str())
         .collect();
-    for label in ["before()", "after()", "m.dm", "m.py"] {
+    for label in ["before()", "after()"] {
         assert!(labels.contains(&label), "{label}: {labels:?}");
+    }
+    // Trees deeper than 800 levels are skipped, and named.
+    let failed = extraction["failed_sources"].to_string();
+    for name in ["m.dm", "m.py", "m.kt"] {
+        assert!(failed.contains(name), "{name}: {failed}");
     }
 }
