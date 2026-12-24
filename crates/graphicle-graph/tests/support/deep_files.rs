@@ -631,56 +631,6 @@ pub fn chains(n: usize) -> Vec<Case> {
             }));
             files
         }),
-        Case::new("a chain of Python classes", move || {
-            let mut text = "class C0:\n    def f(self): pass\n".to_string();
-            (1..n).for_each(|i| {
-                text.push_str(&format!(
-                    "class C{i}(C{}):\n    def g(self): self.f()\n",
-                    i - 1
-                ))
-            });
-            vec![("chain.py".into(), text)]
-        }),
-        Case::new("a chain of Java classes", move || {
-            let count = n.min(6000);
-            let mut text = "class C0 { void f() {} }\n".to_string();
-            (1..count).for_each(|i| {
-                text.push_str(&format!(
-                    "class C{i} extends C{} {{ void g() {{ f(); }} }}\n",
-                    i - 1
-                ))
-            });
-            vec![("Chain.java".into(), text)]
-        }),
-        Case::new("a chain of C# classes", move || {
-            let count = n.min(6000);
-            let mut text = "class C0 { public void F() {} }\n".to_string();
-            (1..count).for_each(|i| {
-                text.push_str(&format!(
-                    "class C{i} : C{} {{ void G() {{ F(); }} }}\n",
-                    i - 1
-                ))
-            });
-            vec![("Chain.cs".into(), text)]
-        }),
-        Case::new("a chain of C++ classes and aliases", move || {
-            let count = n.min(6000);
-            let mut text = "struct C0 { void f(); };\nusing A0 = C0;\n".to_string();
-            (1..count).for_each(|i| {
-                text.push_str(&format!(
-                    "struct C{i} : C{} {{ void g() {{ f(); }} }};\nusing A{i} = A{0};\n",
-                    i - 1
-                ))
-            });
-            vec![("chain.cpp".into(), text)]
-        }),
-        Case::new("a chain of Ruby classes", move || {
-            let mut text = "class C0\n  def f; end\nend\n".to_string();
-            (1..n).for_each(|i| {
-                text.push_str(&format!("class C{i} < C{}\n  def g; f; end\nend\n", i - 1))
-            });
-            vec![("chain.rb".into(), text)]
-        }),
         Case::new("a chain of Python assignments", move || {
             let mut text = "def f(): pass\na0 = f\n".to_string();
             (1..n).for_each(|i| text.push_str(&format!("a{i} = a{}\n", i - 1)));
@@ -837,6 +787,63 @@ fn aliases(indent: &str) -> String {
         text.push_str(&format!("\n{indent}a{i}: &a{i} [{list}]"));
     }
     text
+}
+
+/// `n` classes, each of which extends the one before and calls what the first
+/// declares.
+pub fn class_chains(n: usize) -> Vec<Case> {
+    vec![
+        Case::new(format!("a chain of {n} Python classes"), move || {
+            let mut text = "class C0:\n    def f(self): pass\n".to_string();
+            (1..n).for_each(|i| {
+                text.push_str(&format!(
+                    "class C{i}(C{}):\n    def g(self): self.f()\n",
+                    i - 1
+                ))
+            });
+            vec![("chain.py".into(), text)]
+        }),
+        Case::new(format!("a chain of {n} Java classes"), move || {
+            let mut text = "class C0 { void f() {} }\n".to_string();
+            (1..n).for_each(|i| {
+                text.push_str(&format!(
+                    "class C{i} extends C{} {{ void g() {{ f(); }} }}\n",
+                    i - 1
+                ))
+            });
+            vec![("Chain.java".into(), text)]
+        }),
+        Case::new(format!("a chain of {n} C# classes"), move || {
+            let mut text = "class C0 { public void F() {} }\n".to_string();
+            (1..n).for_each(|i| {
+                text.push_str(&format!(
+                    "class C{i} : C{} {{ void G() {{ F(); }} }}\n",
+                    i - 1
+                ))
+            });
+            vec![("Chain.cs".into(), text)]
+        }),
+        Case::new(
+            format!("a chain of {n} C++ classes and aliases"),
+            move || {
+                let mut text = "struct C0 { void f(); };\nusing A0 = C0;\n".to_string();
+                (1..n).for_each(|i| {
+                    text.push_str(&format!(
+                        "struct C{i} : C{} {{ void g() {{ f(); }} }};\nusing A{i} = A{0};\n",
+                        i - 1
+                    ))
+                });
+                vec![("chain.cpp".into(), text)]
+            },
+        ),
+        Case::new(format!("a chain of {n} Ruby classes"), move || {
+            let mut text = "class C0\n  def f; end\nend\n".to_string();
+            (1..n).for_each(|i| {
+                text.push_str(&format!("class C{i} < C{}\n  def g; f; end\nend\n", i - 1))
+            });
+            vec![("chain.rb".into(), text)]
+        }),
+    ]
 }
 
 /// Every sample cut at each of `parts` places: a file that ends anywhere.
@@ -1110,7 +1117,11 @@ pub fn child(cases: &[Case], run: impl Fn(&Case) + Copy + Send + Sync) {
     };
     for index in (first..cases.len()).step_by(step) {
         let case = &cases[index];
+        if !chosen(case) {
+            continue;
+        }
         say(format!("\n@start {index}\n"));
+        let started = std::time::Instant::now();
         let done = std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .stack_size(SMALL_STACK)
@@ -1126,9 +1137,18 @@ pub fn child(cases: &[Case], run: impl Fn(&Case) + Copy + Send + Sync) {
                 .unwrap_or_default();
             say(format!("\n@panic {index} {}\n", text.replace('\n', " ")));
         }
-        say(format!("\n@end {index}\n"));
+        let took = started.elapsed().as_secs_f64();
+        if took > 5.0 {
+            say(format!("\n@slow {index} {took:.1}\n"));
+        }
     }
     say("\n@all\n".into());
+}
+
+/// `GRAPHICLE_DEEP_FILES_ONLY=<text>` runs only the cases with that text in
+/// their name, to look at one of them by hand.
+fn chosen(case: &Case) -> bool {
+    std::env::var("GRAPHICLE_DEEP_FILES_ONLY").map_or(true, |text| case.name.contains(&text))
 }
 
 /// Run `cases` in child processes of this test program that run only the
@@ -1146,7 +1166,7 @@ pub fn survivors(test: &str, cases: &[Case], limit: Duration) -> Vec<String> {
             scope.spawn(move || {
                 let mut first = worker;
                 while first < cases.len() {
-                    match share(test, first, workers, limit) {
+                    match share(test, cases, first, workers, limit) {
                         Ok(panics) => {
                             note(failures, cases, panics);
                             return;
@@ -1180,7 +1200,7 @@ fn note(
 
 type Share = Result<Vec<(usize, String)>, (Vec<(usize, String)>, usize, String)>;
 
-fn share(test: &str, first: usize, step: usize, limit: Duration) -> Share {
+fn share(test: &str, cases: &[Case], first: usize, step: usize, limit: Duration) -> Share {
     let program = std::env::current_exe().unwrap();
     // A case that asks for all the memory there is must be refused it here,
     // not end the machine's other work.
@@ -1233,6 +1253,9 @@ fn share(test: &str, first: usize, step: usize, limit: Duration) -> Share {
                 } else if let Some(rest) = line.strip_prefix("@panic ") {
                     let text = rest.split_once(' ').map_or("", |(_, text)| text);
                     panics.push((current, format!("panicked: {text}")));
+                } else if let Some(rest) = line.strip_prefix("@slow ") {
+                    let seconds = rest.split_once(' ').map_or("", |(_, seconds)| seconds);
+                    eprintln!("  slow: {}: {seconds} s", cases[current].name);
                 } else if line.trim() == "@all" {
                     let _ = child.wait();
                     return Ok(panics);

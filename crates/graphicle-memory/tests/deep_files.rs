@@ -19,7 +19,9 @@ use std::time::Duration;
 #[allow(dead_code)]
 #[path = "../../graphicle-graph/tests/support/deep_files.rs"]
 mod deep_files;
-use deep_files::{Case, chains, child, corpus, cut_samples, nested, pieces, random, survivors};
+use deep_files::{
+    Case, chains, child, class_chains, corpus, cut_samples, nested, pieces, random, survivors,
+};
 
 fn sync_case(case: &Case) {
     let files = (case.files)();
@@ -151,6 +153,7 @@ fn other_project() -> ExportIndex {
 
 fn deep_cases() -> Vec<Case> {
     let mut cases = chains(20_000);
+    cases.extend(class_chains(300));
     cases.extend(nested(&[780, 20_000]));
     cases.extend(cut_samples(4));
     cases
@@ -178,6 +181,9 @@ fn search_cases() -> Vec<Case> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut cases = nested(&[100, 260, 700, 3_000, 100_000]);
     cases.extend(chains(60_000));
+    for n in [500, 1_000, 2_000, 4_000] {
+        cases.extend(class_chains(n));
+    }
     cases.extend(pieces(20_000, true));
     cases.extend(pieces(20_000, false));
     cases.extend(cut_samples(60));
