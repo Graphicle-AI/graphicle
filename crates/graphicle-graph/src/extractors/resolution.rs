@@ -1082,7 +1082,7 @@ fn apply_pass_facts(
         bind_imported_references(nodes, edges, root, &facts);
     }
     // Read before the passes below consume the facts (Graphify 0.9.102, #4963).
-    let (default_imports, namespace_imports) = if js_member_calls.is_empty() {
+    let (default_imports, mut namespace_imports) = if js_member_calls.is_empty() {
         (FxHashMap::default(), FxHashMap::default())
     } else {
         (
@@ -1353,11 +1353,22 @@ fn apply_pass_facts(
         }
     }
     facts.free_star_exports();
+    // `export * as ns from './m'`: the module each runtime namespace export
+    // names, for member calls through it (Graphify 0.9.133, #6090).
+    let mut namespace_modules: FxHashMap<Key, P> = FxHashMap::default();
     for n in facts.namespace_exports() {
         let p = rs.get(n.file_path);
         let t = rs.get(n.target_path);
         let key = (p, names.id(n.exported_name));
         named.insert(key, key);
+        if !n.type_only {
+            exports.entry(key).or_default().insert(key);
+            if JS_CACHE_BYPASS_SUFFIXES
+                .contains(&crate::rcfile::effective_suffix(n.file_path).as_str())
+            {
+                namespace_modules.insert(key, t);
+            }
+        }
         if scoped_uses && !n.type_only {
             value_origins.entry(key).or_default().insert(key);
         }
@@ -1742,6 +1753,28 @@ fn apply_pass_facts(
             }
         }
     }
+    // An import of a namespace export, followed through barrels, reads like
+    // a namespace import of the module behind it (Graphify 0.9.133, #6090).
+    if !js_member_calls.is_empty() && !namespace_modules.is_empty() {
+        for i in facts.imports() {
+            if matches!(i.imported_name, "*" | "default")
+                || !JS_CACHE_BYPASS_SUFFIXES
+                    .contains(&crate::rcfile::effective_suffix(i.file_path).as_str())
+            {
+                continue;
+            }
+            let key = (rs.get(i.target_path), names.id(i.imported_name));
+            let (cs, _) = candidates(&key, &exports, &stars, &FxHashSet::default());
+            if cs.len() == 1
+                && let Some(module) = cs.iter().next().and_then(|key| namespace_modules.get(key))
+            {
+                let module = rs.path(*module).to_path_buf();
+                namespace_imports
+                    .entry((resolved(i.file_path), i.local_name.to_string()))
+                    .or_insert(module);
+            }
+        }
+    }
     // A member call through a namespace import or a whole-module require
     // (`import * as m from './m'; m.f()`) names the export `f` of that
     // module: the one symbol it resolves to, if any (Graphify 0.9.106,
@@ -1976,13 +2009,14 @@ fn apply_pass_facts(
         }
         let p = rs.get(u.file_path);
         let key = names.get(u.local_name).map(|name| (p, name));
+        let alias_of = |key: Key| {
+            (!scoped_aliases.is_empty())
+                .then(|| scoped_aliases.get(&(key, u.source_id.to_string())))
+                .flatten()
+                .or_else(|| aliases.get(&key))
+        };
         let target = key
-            .and_then(|key| {
-                (!scoped_aliases.is_empty())
-                    .then(|| scoped_aliases.get(&(key, u.source_id.to_string())))
-                    .flatten()
-                    .or_else(|| aliases.get(&key))
-            })
+            .and_then(alias_of)
             .and_then(|o| {
                 symbols.get(&origin(
                     o,
@@ -1994,11 +2028,27 @@ fn apply_pass_facts(
                 ))
             })
             .or_else(|| {
-                if matches!(u.relation, "inherits" | "implements") {
-                    key.and_then(|key| symbols.get(&key))
-                } else {
-                    None
+                if !matches!(u.relation, "inherits" | "implements") {
+                    return None;
                 }
+                // `extends ns.Base`: the export of the module `ns` imports
+                // whole, never a class of this file (Graphify 0.9.133,
+                // #6145).
+                if let Some((namespace, member)) = u.local_name.split_once('.') {
+                    let (module, imported) = *alias_of((p, names.get(namespace)?))?;
+                    if names.get("*") != Some(imported) {
+                        return None;
+                    }
+                    return symbols.get(&origin(
+                        &(module, names.get(member)?),
+                        &named,
+                        &stars,
+                        &symbols,
+                        &members,
+                        &mut FxHashSet::default(),
+                    ));
+                }
+                key.and_then(|key| symbols.get(&key))
             });
         let Some(target) = target else { return };
         let target = sym_id(*target, all, context_nodes);

@@ -214,6 +214,14 @@ pub fn find_unique_python_symbol(
 fn is_py(path: &Path) -> bool {
     crate::rcfile::effective_suffix(path) == ".py"
 }
+/// A stored `source_location` as text; empty when it says nothing.
+fn location_text(location: &Value) -> String {
+    if truthy(location) {
+        python_compat::string(location)
+    } else {
+        String::new()
+    }
+}
 pub fn resolve_python_import_guided_calls(
     per_file: &[Value],
     paths: &[PathBuf],
@@ -236,7 +244,19 @@ pub fn resolve_python_import_guided_calls_with(
     aliases_for: impl Fn(&Path) -> BTreeMap<String, ImportedSymbol>,
 ) -> Vec<Value> {
     let index = build_python_symbol_index(nodes);
-    let mut known = existing_edge_pairs(edges);
+    // One edge per call site (Graphify 0.9.133, #6220): the build folds the
+    // sites of a pair. A calls edge without a location covers its pair.
+    let mut known: HashSet<(String, String, String)> = edges
+        .iter()
+        .filter(|e| e["relation"] == "calls" && truthy(&e["source"]) && truthy(&e["target"]))
+        .map(|e| {
+            (
+                text(e, "source"),
+                text(e, "target"),
+                location_text(&e["source_location"]),
+            )
+        })
+        .collect();
     let mut by_file = HashMap::new();
     for (i, path) in paths.iter().enumerate().filter(|(_, path)| is_py(path)) {
         by_file.insert(
@@ -274,9 +294,16 @@ pub fn resolve_python_import_guided_calls_with(
                 continue;
             };
             let caller = text(call, "caller_nid");
-            if caller.is_empty()
-                || caller == target
-                || !known.insert((caller.clone(), target.clone(), "calls".into()))
+            if caller.is_empty() || caller == target {
+                continue;
+            }
+            let location = if truthy(&call["source_location"]) {
+                call["source_location"].clone()
+            } else {
+                json!(imported.source_location)
+            };
+            let pair = |location: String| (caller.clone(), target.clone(), location);
+            if known.contains(&pair(String::new())) || !known.insert(pair(location_text(&location)))
             {
                 continue;
             }
@@ -284,7 +311,7 @@ pub fn resolve_python_import_guided_calls_with(
                 &json!({"resolver":"python_import_guided","local_name":imported.local_name,"imported_name":imported.imported_name,"module_stem":imported.module_stem,"import_source_location":imported.source_location}),
             ));
             resolved.push(json!({"source":caller,"target":target,"relation":"calls","context":"import_guided_call","confidence":"EXTRACTED","confidence_score":1.0,
-                "source_file":get(call,"source_file",json!(file)),"source_location":if truthy(&call["source_location"]){call["source_location"].clone()}else{json!(imported.source_location)},"weight":1.0,"metadata":metadata}));
+                "source_file":get(call,"source_file",json!(file)),"source_location":location,"weight":1.0,"metadata":metadata}));
         }
     }
     resolved

@@ -321,6 +321,10 @@ pub(crate) struct Engine<'a, 't> {
     /// (Graphify 0.9.119, #5418).
     pub python_param_shadow: super::engine_scope::PythonParamShadow,
     pub python_lambda_shadow: super::engine_scope::PythonLambdaShadow,
+    pub python_receiver_locals: super::engine_scope::PythonReceiverLocals,
+    /// What this Python file's annotations name through its imports, read
+    /// once one needs it (Graphify 0.9.133, #6176).
+    pub python_annotations: Option<PythonAnnotationBindings>,
     /// Python: module-level `name = Ctor(...)` instances and their checkers
     /// (Graphify 0.9.102).
     pub python_module_instances:
@@ -1102,6 +1106,56 @@ impl<'a, 't> Engine<'a, 't> {
                 n["origin_file"] = json!(self.path);
             }
             self.nodes.push(n);
+        }
+        id
+    }
+    /// `python_annotation_target` (Graphify 0.9.133, #6176): the node a type
+    /// name `written` in an annotation at `at` stands for. A name qualified
+    /// by an imported module is a stub of its own that remembers the module:
+    /// two modules can supply one type name in a single signature, and an
+    /// external module's never binds to a project class.
+    pub fn python_annotation_target(&mut self, written: &str, at: Node<'_>) -> String {
+        let source = self.source;
+        let (modules, replacements) = self.python_annotations.get_or_insert_with(|| {
+            let mut root = at;
+            while let Some(p) = root.parent() {
+                root = p;
+            }
+            python_annotation_bindings(root, source)
+        });
+        let written = if written.contains('.') {
+            written
+        } else {
+            replacements.get(written).map_or(written, String::as_str)
+        };
+        let Some((qualifier, name)) = written.rsplit_once('.') else {
+            let written = written.to_string();
+            return self.ensure(&written, true);
+        };
+        let name = name.to_string();
+        let (head, rest) = match qualifier.split_once('.') {
+            Some((head, rest)) => (head, format!(".{rest}")),
+            None => (qualifier, String::new()),
+        };
+        let Some(module) = modules.get(head).map(|module| format!("{module}{rest}")) else {
+            return self.ensure(&name, true);
+        };
+        use sha1::Digest;
+        let digest = format!(
+            "{:x}",
+            sha1::Sha1::digest(format!("{module}.{name}").as_bytes())
+        );
+        let id = make_id([
+            "python_qualified",
+            module.as_str(),
+            name.as_str(),
+            &digest[..8],
+        ]);
+        if self.seen.insert(id.clone()) {
+            self.nodes.push(
+                json!({"id":id,"label":name,"file_type":"code","source_file":"",
+                "source_location":"","origin_file":self.path,"_python_annotation_module":module}),
+            );
         }
         id
     }
@@ -2910,6 +2964,8 @@ pub fn extract_generic_with(
         python_shadow: None,
         python_param_shadow: Default::default(),
         python_lambda_shadow: Default::default(),
+        python_receiver_locals: Default::default(),
+        python_annotations: None,
         python_module_instances: BTreeMap::new(),
         js_exported: None,
         js_receiver_bindings: Default::default(),

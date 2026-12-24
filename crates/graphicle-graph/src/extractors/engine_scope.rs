@@ -385,6 +385,72 @@ pub fn python_global_names(func: Node<'_>, source: &[u8]) -> BTreeSet<String> {
     }
     names
 }
+/// Each Python function's locals (comprehension targets left out) and the
+/// names it declares `global`, by node id.
+pub type PythonReceiverLocals =
+    std::collections::HashMap<usize, (BTreeSet<String>, BTreeSet<String>)>;
+/// `_python_receiver_bound_locally` (Graphify 0.9.133, #6169): whether the
+/// receiver `name` at `call` is a comprehension target, or a parameter or
+/// local of an enclosing function, so a value and never the module or class
+/// of that name imported at file level.
+pub fn python_receiver_bound_locally(
+    call: Node<'_>,
+    name: &str,
+    source: &[u8],
+    cache: &mut PythonReceiverLocals,
+) -> bool {
+    let mut node = call;
+    while let Some(parent) = node.parent() {
+        match parent.kind_name() {
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => {
+                let clauses = named(parent)
+                    .into_iter()
+                    .filter(|c| c.kind_name() == "for_in_clause")
+                    .collect::<Vec<_>>();
+                // Python evaluates the first iterable in the enclosing scope.
+                let first_iterable = clauses.first() == Some(&node)
+                    && node.child_by_field_name("right").is_some_and(|right| {
+                        right.start_byte() <= call.start_byte()
+                            && call.start_byte() < right.end_byte()
+                    });
+                if !first_iterable {
+                    let mut names = BTreeSet::new();
+                    for clause in clauses {
+                        python_collect_assignment_targets(
+                            clause.child_by_field_name("left"),
+                            source,
+                            &mut names,
+                        );
+                    }
+                    if names.contains(name) {
+                        return true;
+                    }
+                }
+            }
+            "function_definition" if parent.child_by_field_name("body") == Some(node) => {
+                let (locals, globals) = cache.entry(parent.id()).or_insert_with(|| {
+                    (
+                        python_local_bound_names_with(parent, source, false),
+                        python_global_names(parent, source),
+                    )
+                });
+                if globals.contains(name) {
+                    return false;
+                }
+                if locals.contains(name) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        // A class body still closes over a surrounding function's locals.
+        node = parent;
+    }
+    false
+}
 pub fn python_module_bound_names(root: Node<'_>, source: &[u8]) -> BTreeSet<String> {
     python_module_bound_names_with(root, source, true)
 }
@@ -2747,6 +2813,45 @@ pub fn ts_attach_class_fields(nodes: &mut [Value], fields: &TsFieldTable, path: 
             if !kept.is_empty() {
                 node[attr] = Value::Object(kept);
             }
+        }
+    }
+}
+/// `_ts_attach_static_returns` (Graphify 0.9.133, #6274): each class's
+/// static factory returns on its node as `_ts_static_returns`, `{class name:
+/// {method: return type}}`, so an update that does not re-extract the class's
+/// file still knows what `Svc.create()` returns. The class name is kept as
+/// written: labels can fold a class with a same-named const.
+pub fn ts_attach_static_returns(
+    nodes: &mut [Value],
+    returns: &BTreeMap<(String, String), String>,
+    path: &str,
+) {
+    let fold = |label: &str| {
+        label
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_lowercase()
+    };
+    let mut by_class: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
+    for ((class, method), ret) in returns {
+        by_class
+            .entry(fold(class))
+            .or_default()
+            .entry(class.clone())
+            .or_insert_with(|| json!({}))[method] = json!(ret);
+    }
+    if by_class.is_empty() {
+        return;
+    }
+    for node in nodes.iter_mut() {
+        if node["source_file"].as_str() != Some(path)
+            || !super::resolution::is_type_like_definition(node)
+        {
+            continue;
+        }
+        if let Some(found) = by_class.get(&fold(node["label"].as_str().unwrap_or(""))) {
+            node["_ts_static_returns"] = Value::Object(found.clone());
         }
     }
 }

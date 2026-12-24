@@ -190,9 +190,29 @@ pub fn python_collect_type_refs(
     generic: bool,
     out: &mut TypeRefs,
 ) {
-    let Some(n) = node else { return };
-    let skip = python_type_parameters_in_scope(n, source);
-    python_collect_type_refs_with(node, source, generic, out, &skip);
+    out.extend(
+        python_collect_written_type_refs(node, source, generic)
+            .into_iter()
+            .map(|(name, role)| (python_name_tail(&name).to_string(), role)),
+    );
+}
+/// [`python_collect_type_refs`] with each name as written: `mod.Response`
+/// keeps its module path (`_PythonQualifiedName`, Graphify 0.9.133, #6176).
+pub fn python_collect_written_type_refs(
+    node: Option<Node<'_>>,
+    source: &[u8],
+    generic: bool,
+) -> TypeRefs {
+    let mut out = vec![];
+    if let Some(n) = node {
+        let skip = python_type_parameters_in_scope(n, source);
+        python_collect_type_refs_with(node, source, generic, &mut out, &skip);
+    }
+    out
+}
+/// The last segment of a dotted Python name.
+fn python_name_tail(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or("")
 }
 fn python_collect_type_refs_with(
     node: Option<Node<'_>>,
@@ -210,12 +230,9 @@ fn python_collect_type_refs_with(
             }
         }
         "attribute" => {
-            let name = read_text(node, source)
-                .rsplit('.')
-                .next()
-                .unwrap_or("")
-                .to_owned();
-            if !python_noise(&name) {
+            let name = read_text(node, source);
+            let tail = python_name_tail(&name);
+            if !tail.is_empty() && !python_noise(tail) {
                 push(out, name, generic)
             }
         }
@@ -3658,7 +3675,16 @@ pub fn python_class_ref(node: Option<Node<'_>>, source: &[u8]) -> Option<String>
         _ => None,
     }
 }
-pub fn python_collect_param_refs(node: Option<Node<'_>>, source: &[u8]) -> TypeRefs {
+/// The type names of a function's annotated parameters.
+#[cfg(test)]
+fn python_collect_param_refs(node: Option<Node<'_>>, source: &[u8]) -> TypeRefs {
+    python_collect_written_param_refs(node, source)
+        .into_iter()
+        .map(|(name, role)| (python_name_tail(&name).to_string(), role))
+        .collect()
+}
+/// The type names of a function's annotated parameters, as written.
+pub fn python_collect_written_param_refs(node: Option<Node<'_>>, source: &[u8]) -> TypeRefs {
     let mut out = vec![];
     if let Some(n) = node {
         let skip = python_type_parameters_in_scope(n, source);

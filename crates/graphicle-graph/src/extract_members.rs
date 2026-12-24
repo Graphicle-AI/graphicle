@@ -56,9 +56,12 @@ fn upper(s: &str) -> bool {
 }
 /// `_names_its_type` (Graphify 0.9.129, #5928): a JS/TS `Type.method()`
 /// names the receiver's type in source, so it needs no type table: a corpus
-/// with no annotation (plain JS) still resolves it.
+/// with no annotation (plain JS) still resolves it. In `this.Type.method()`
+/// `Type` is a field, whatever its case (Graphify 0.9.133, #6124).
 fn names_its_type<R: Rec>(raw: &R) -> bool {
-    upper(rs(raw, "receiver")) && family(rs(raw, "source_file")) == Some("jsts")
+    upper(rs(raw, "receiver"))
+        && !truthy(at(raw, "ts_this_field"))
+        && family(rs(raw, "source_file")) == Some("jsts")
 }
 pub fn park<R: Rec>(node: Option<&mut Value>, callee: &str, receiver: &str, lang: &str, raw: &R) {
     let Some(n) = node else { return };
@@ -475,6 +478,23 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                 tables.insert(path, t);
                 if entry["factory"].is_object() {
                     factories.insert(path, &entry["factory"]);
+                }
+            }
+        }
+    }
+    // A class node carries its static returns too, so an update that did not
+    // re-extract the declaring file still sees them through the unchanged
+    // class's context node (Graphify 0.9.133, #6274).
+    if lang == "typescript" {
+        for n in nodes {
+            let classes = n.get("_ts_static_returns").and_then(Value::as_object);
+            for (class, methods) in classes.into_iter().flatten() {
+                for (method, ret) in methods.as_object().into_iter().flatten() {
+                    if let Some(ret) = ret.as_str().filter(|r| !r.is_empty()) {
+                        static_returns
+                            .entry((class.as_str(), method.as_str()))
+                            .or_insert(ret);
+                    }
                 }
             }
         }
@@ -1157,17 +1177,18 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
         if lang == "typescript" && property.is_none() && !legacy_receivers && !names_its_type(raw) {
             continue;
         }
-        let mut exact = upper(receiver) && property.is_none();
+        let names_type = upper(receiver) && (lang != "typescript" || names_its_type(raw));
+        let mut exact = names_type && property.is_none();
         let mut ty = String::new();
         let mut direct = None;
         // TS: the class whose field typed the receiver; the origin gate reads
         // that class's file (`class Child extends Base` need not import what
         // `Base` holds).
         let mut declaring: Option<String> = None;
-        let this_owner =
-            (lang == "typescript" && !upper(receiver) && truthy(at(raw, "ts_this_field")))
-                .then(|| class_of_method.get(caller).copied())
-                .flatten();
+        let this_field = lang == "typescript" && truthy(at(raw, "ts_this_field"));
+        let this_owner = this_field
+            .then(|| class_of_method.get(caller).copied())
+            .flatten();
         if let Some((name, _)) = &property {
             ty = name.clone();
         } else if let Some(owner) = this_owner {
@@ -1247,12 +1268,17 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
             }
             ty = receiver.into();
             exact = false;
-        } else if upper(receiver) {
+        } else if names_type {
             if lang == "typescript" && truthy(at(raw, "_js_type_receiver_shadowed")) {
                 // A parameter or local of that name, not the class (#5928).
                 continue;
             }
             ty = receiver.into();
+        } else if this_field && upper(receiver) {
+            // Only a known class can type a capitalized field: a parameter or
+            // local named `Host` says nothing about `this.Host` (Graphify
+            // 0.9.133, #6124).
+            continue;
         } else {
             ty = table_type(file, receiver);
             if ty.is_empty() && lang == "objc" {
@@ -1287,7 +1313,11 @@ fn typed_member_edges<'p, P: PerFile, E: Rec>(
                     // Table-typed only (an uppercase receiver also matches
                     // namespace aliases and npm default imports): park it for
                     // a merged graph (#3152).
-                    if property.is_none() && !upper(receiver) && family(file) == Some("jsts") {
+                    if property.is_none()
+                        && !names_type
+                        && !(truthy(at(raw, "_ts_new_receiver")) && upper(&ty))
+                        && family(file) == Some("jsts")
+                    {
                         parked.push((caller.to_string(), callee.to_string(), ty, raw));
                     }
                     continue;
@@ -4560,6 +4590,13 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
             if let Some(class) = typed_receiver_class(caller, receiver_type, module_instance) {
                 emit_call(raw, method_of(class, callee), true, &mut added);
             }
+            continue;
+        }
+        if raw.rec_get("_python_receiver_local").is_some_and(truthy) {
+            // A parameter or local of the caller (`def load(config):
+            // config.get()`) names a value of unknown type, not the imported
+            // module or class it shares a name with (Graphify 0.9.133,
+            // #6169).
             continue;
         }
         let target = if upper(receiver) {

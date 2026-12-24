@@ -1029,32 +1029,26 @@ impl<'a, 't> Engine<'a, 't> {
     pub(crate) fn function_types(&mut self, n: Node<'t>, id: &str, parent: Option<&str>) {
         let line = n.start_position().row + 1;
         if self.is("python") {
-            for (name, role) in
-                python_collect_param_refs(n.child_by_field_name("parameters"), self.source)
-            {
-                let target = self.ensure(&name, true);
-                if target != id {
-                    self.edge(
-                        id,
-                        &target,
-                        "references",
-                        line,
-                        Some(if role == "generic_arg" {
-                            "generic_arg"
-                        } else {
-                            "parameter_type"
-                        }),
-                        Value::Null,
-                    );
-                }
-            }
-            self.refs(
-                id,
+            let params =
+                python_collect_written_param_refs(n.child_by_field_name("parameters"), self.source);
+            let returns = python_collect_written_type_refs(
                 n.child_by_field_name("return_type"),
-                line,
-                "return_type",
+                self.source,
                 false,
             );
+            for (refs, context) in [(params, "parameter_type"), (returns, "return_type")] {
+                for (name, role) in refs {
+                    let target = self.python_annotation_target(&name, n);
+                    if target != id {
+                        let context = if role == "generic_arg" {
+                            "generic_arg"
+                        } else {
+                            context
+                        };
+                        self.edge(id, &target, "references", line, Some(context), Value::Null);
+                    }
+                }
+            }
             return;
         }
         let mut ps = n.child_by_field_name("parameters").or_else(|| {

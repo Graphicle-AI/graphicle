@@ -1003,43 +1003,52 @@ fn visit<'n>(n: Node<'_>, current: Option<&'n str>, context: PythonResolutionCon
         );
     }
 }
+/// `context` holds an incremental run's unchanged nodes (read only): they
+/// join the map of declared classes, so a re-extracted importer still finds a
+/// class of a file that was not re-extracted (Graphify 0.9.133, #6278). Their
+/// relative source files are joined to `root`, spelled as `paths` are.
 pub fn cross_file_python_imports(
     per_file: &[Value],
     paths: &[PathBuf],
     nodes: &mut Vec<Value>,
     edges: &mut [Value],
     ambiguous: &super::resolution_facts::AmbiguousModules,
+    context: &[Value],
+    root: &Path,
 ) -> Vec<Value> {
     let mut entities: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut bare = BTreeMap::new();
-    for result in per_file {
-        for n in result["nodes"].as_array().into_iter().flatten() {
-            let source = s(n, "source_file");
-            let label = s(n, "label");
-            if source.is_empty() {
-                continue;
-            }
-            let p = Path::new(source);
-            let stem = file_stem(p);
-            if !label.is_empty()
-                && !label.ends_with(')')
-                && !label.ends_with(".py")
-                && !label.starts_with('_')
-                && s(n, "file_type") != "rationale"
-            {
-                entities
-                    .entry(stem.clone())
-                    .or_default()
-                    .insert(label.into(), s(n, "id").into());
-                bare.entry(
-                    p.file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                )
-                .or_insert(stem);
-            }
+    let fresh = per_file
+        .iter()
+        .flat_map(|result| result["nodes"].as_array().into_iter().flatten())
+        .map(|n| (n, PathBuf::from(s(n, "source_file"))));
+    let unchanged = context
+        .iter()
+        .filter(|n| s(n, "source_file").to_lowercase().ends_with(".py"))
+        .map(|n| (n, root.join(s(n, "source_file"))));
+    for (n, p) in fresh.chain(unchanged) {
+        let label = s(n, "label");
+        if p.as_os_str().is_empty()
+            || label.is_empty()
+            || label.ends_with(')')
+            || label.ends_with(".py")
+            || label.starts_with('_')
+            || s(n, "file_type") == "rationale"
+        {
+            continue;
         }
+        let stem = file_stem(&p);
+        entities
+            .entry(stem.clone())
+            .or_default()
+            .insert(label.into(), s(n, "id").into());
+        bare.entry(
+            p.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .or_insert(stem);
     }
     // Borrow rather than clone every node; only stub lookups by id are needed.
     let by_id = nodes

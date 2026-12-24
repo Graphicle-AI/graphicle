@@ -2456,6 +2456,23 @@ impl<'a, 't> Engine<'a, 't> {
                                 }
                             }
                         }
+                        // A parameter or local of the calling function (or one
+                        // it closes over): a value, never the module or class
+                        // of that name (Graphify 0.9.133, #6169).
+                        if python
+                            && call.member
+                            && let Some(receiver) =
+                                call.receiver.as_deref().filter(|r| !r.is_empty())
+                            && (self.python_lambda_shadow.shadows(n, receiver, self.source)
+                                || python_receiver_bound_locally(
+                                    n,
+                                    receiver,
+                                    self.source,
+                                    &mut self.python_receiver_locals,
+                                ))
+                        {
+                            raw["_python_receiver_local"] = json!(true);
+                        }
                         if python && call.member {
                             self.python_member_stamps(n, caller, &call, &mut raw);
                         }
@@ -4040,6 +4057,7 @@ impl<'a, 't> Engine<'a, 't> {
             ts_static_returns = ts_static_factory_returns(root, self.source);
             if let Some(nodes) = out["nodes"].as_array_mut() {
                 ts_attach_class_fields(nodes, &fields, &self.path);
+                ts_attach_static_returns(nodes, &ts_static_returns, &self.path);
             }
         }
         if self.is("php") {

@@ -1810,6 +1810,7 @@ fn disambiguate<P: PerFile>(
 /// The cross-file passes that read the per-file results of one language at a
 /// time (PHP, Java, Go and Python types and imports, Bash sources, Kotlin
 /// imports), with the passes between them.
+#[allow(clippy::too_many_arguments)]
 fn language_passes<P: PerFile>(
     per: &mut [P],
     paths: &[PathBuf],
@@ -1818,6 +1819,7 @@ fn language_passes<P: PerFile>(
     root: &Path,
     options: &ExtractOptions,
     ambiguous: &extractors::resolution_facts::AmbiguousModules,
+    python: &merge::PythonOrigins,
 ) -> Result<()> {
     // Cross-file passes read the records of one language at a time; lend them
     // out of `per` instead of copying every record of that language. Files
@@ -1883,8 +1885,20 @@ fn language_passes<P: PerFile>(
     let profiled = crate::profile::span("assemble.python_imports");
     let (idx, py, pyp) = select(per, &exact(".py"));
     if !pyp.is_empty() {
-        let added =
-            types::cross_file_python_imports(&P::json_slice(&py), &pyp, nodes, edges, ambiguous);
+        // The root as the paths spell it (it may be reached through a link).
+        let walked = options.root.as_deref().or(options.cache_root.as_deref());
+        let walked = walked
+            .map(crate::detect_ignore::absolute_lexical)
+            .filter(|walked| pyp.iter().any(|p| p.starts_with(walked)));
+        let added = types::cross_file_python_imports(
+            &P::json_slice(&py),
+            &pyp,
+            nodes,
+            edges,
+            ambiguous,
+            &options.resolution_context_nodes,
+            walked.as_deref().unwrap_or(root),
+        );
         edges.extend(added);
     }
     restore(per, idx, py);
@@ -1954,7 +1968,7 @@ fn language_passes<P: PerFile>(
             .collect::<Vec<_>>();
         drop(fresh);
         let lent = use_stubs.iter().chain(context).collect::<Vec<_>>();
-        merge::rewire_unique_stubs_with(nodes, &lent, edges, Some(root));
+        merge::rewire_unique_stubs_with(nodes, &lent, edges, Some(root), python);
         // The rewire's scoping markers (Graphify 0.9.96, #4699).
         for n in nodes.iter_mut() {
             if let Some(n) = n.as_object_mut() {
@@ -2447,8 +2461,14 @@ fn assemble_records(
         &module_files,
         root,
     ));
-    drop(python_bindings);
-    drop(module_files);
+    let python_origins = merge::PythonOrigins {
+        unresolved: python_bindings
+            .into_iter()
+            .filter(|b| !b.unresolved.is_empty())
+            .map(|b| (resolved(&b.path), b.unresolved))
+            .collect(),
+        module_files,
+    };
     drop(profiled);
     phase("symbol_resolution", t);
     let profiled = crate::profile::span("assemble.merge_decl_def");
@@ -2509,7 +2529,7 @@ fn assemble_records(
     });
     merge::canonicalize_namespaces(&mut nodes, &mut edges);
     drop(profiled);
-    per_dispatch!(&mut per, p => language_passes(&mut p[..], paths, &mut nodes, &mut edges, root, options, &ambiguous))?;
+    per_dispatch!(&mut per, p => language_passes(&mut p[..], paths, &mut nodes, &mut edges, root, options, &ambiguous, &python_origins))?;
     // From here on the edges are compact records (eight bytes per field,
     // values shared through the value table) instead of one serde map each:
     // the call edges bound below and the ~10^5-10^6 repointed Go imports are
