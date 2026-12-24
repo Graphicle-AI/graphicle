@@ -1,0 +1,14 @@
+--- a/src/scanner.c
++++ b/src/scanner.c
+@@ -512,8 +512,10 @@
+   size += delimiter_count;
+ 
+   uint32_t iter = 1;
++  // Two bytes are written per iteration, so the guard must reserve two.
++  // `size < BUFFER_SIZE` lets the second byte land one past the end.
+   for (; iter < scanner->indents.size &&
+-         size < TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
++         size + 2 <= TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
+        ++iter) {
+     uint16_t indent_value = *array_get(&scanner->indents, iter);
+     buffer[size++] = (char)(indent_value & 0xFF);

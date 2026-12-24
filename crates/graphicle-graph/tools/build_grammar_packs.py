@@ -26,7 +26,7 @@ PACKS = {
     "elixir": ("tree-sitter-elixir", ["src"]),
     "powershell": ("tree-sitter-powershell", ["src"]),
     "zig": ("tree-sitter-zig", ["src"]),
-    "dm": ("tree-sitter-dm", ["src"]),
+    "dm": ("graphicle-tree-sitter-dm", ["grammar"]),
     "commonlisp": ("tree-sitter-commonlisp", ["src"]),
 }
 

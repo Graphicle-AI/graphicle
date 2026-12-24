@@ -1,0 +1,27 @@
+{
+  "url": "https://static.crates.io/crates/tree-sitter-ruby/tree-sitter-ruby-0.23.1.crate",
+  "sha256": "be0484ea4ef6bb9c575b4fdabde7e31340a8d2dbc7d52b321ac83da703249f95",
+  "files": {
+    "LICENSE": "ee006f02a3d856df282e409be2a86e24a65bb573a98b9c28343771141351bb6b",
+    "grammar/parser.c": "4ce468358b6f4e25a35c8cf6bc0eaf60665bc22d602f8c939323c2347255cd15",
+    "grammar/scanner.c": "88c1c036d5af7c22a1bc9cc5e50411d414ac9624afed676d42957c566ac4083d",
+    "grammar/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
+    "grammar/tree_sitter/array.h": "4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1",
+    "grammar/tree_sitter/parser.h": "a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a",
+    "heredoc-word-length.patch": "705234f3ecd2824720c927bd87eccda5f8b7625d90ce7d71bdf89a96fe96ec35"
+  },
+  "patched": {
+    "grammar/scanner.c": {
+      "upstream_sha256": "e7a6196d6e78bf4c6728502e924c867dee5d851c6253e43fcdb8ba169009bc58",
+      "patch": "heredoc-word-length.patch",
+      "patch_sha256": "705234f3ecd2824720c927bd87eccda5f8b7625d90ce7d71bdf89a96fe96ec35",
+      "patch_source": "tree-sitter-ruby ad907a69da0c8a4f7a943a7fe012712208da6dee (MIT), src/scanner.c, whose parser has the same tables; no release holds it"
+    }
+  },
+  "note": "crates.io tree-sitter-ruby 0.23.1. Every file is the crate's except grammar/scanner.c, which carries the patch, and LICENSE, which the crate leaves out: it is the repository's. The serializer kept the length of a heredoc word in one byte beside the whole word, so a word of 256 characters or more failed the assertion that ends the deserializer.",
+  "grammar": {
+    "repo": "https://github.com/tree-sitter/tree-sitter-ruby",
+    "version": "0.23.1",
+    "rev": "71bd32fb7607035768799732addba884a37a6210"
+  }
+}
