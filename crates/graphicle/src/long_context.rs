@@ -678,6 +678,13 @@ pub(crate) fn tell_packed(pack: &Value, name: &str, profile: &model::Profile) {
     );
 }
 
+/// Write a piece of a streamed answer on standard output, at once.
+fn write_piece(text: &str) {
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(text.as_bytes());
+    let _ = stdout.flush();
+}
+
 /// `graphicle ask --pack`.
 pub async fn ask(run: Run<'_>, question: &str) -> Result<()> {
     let (name, profile) = profile(&run)?;
@@ -712,11 +719,12 @@ pub async fn ask(run: Run<'_>, question: &str) -> Result<()> {
         tell_packed(&pack, &name, &profile);
     }
     let key = cache_key(&pack);
-    let mut stdout = std::io::stdout();
+    // A terminal gets the answer as it comes, without what it would act on:
+    // a sequence cut between two pieces waits for its end.
+    let mut cleaner = crate::printing::Cleaner::new(false);
     let mut show = |delta: &str| {
         if human {
-            let _ = stdout.write_all(delta.as_bytes());
-            let _ = stdout.flush();
+            write_piece(&cleaner.push(delta));
         }
     };
     let (result, _) = send(
@@ -731,6 +739,9 @@ pub async fn ask(run: Run<'_>, question: &str) -> Result<()> {
         &mut show,
     )
     .await?;
+    if human {
+        write_piece(&cleaner.finish());
+    }
     let done = result?;
     let mut tree = Tree::new(run.folder.clone());
     let checked: Vec<Value> = citations(&done.text)
@@ -746,8 +757,7 @@ pub async fn ask(run: Run<'_>, question: &str) -> Result<()> {
             "citations":checked,"invalid_citations":checked.iter().filter(|c| c["valid"] != true).count(),
             "usage":usage,"prompt_cache_key":model::prompt_cache_on(&profile).then_some(&key),
             "input_tokens_counted":counted,"pack":crate::code_pack::summary(&pack)});
-        println!("{}", serde_json::to_string_pretty(&output)?);
-        return Ok(());
+        return crate::cli::print(&output);
     }
     let mut tail = String::from("\n\n");
     let valid: Vec<&Value> = checked.iter().filter(|c| c["valid"] == true).collect();
@@ -962,8 +972,7 @@ pub async fn plan(run: Run<'_>, request: &str) -> Result<()> {
         let output = json!({"request":request,"plan":plan,"problems":problems,"model":done.model,
             "profile":name,"usage":usage,"prompt_cache_key":model::prompt_cache_on(&profile).then_some(&key),
             "input_tokens_counted":counted,"pack":crate::code_pack::summary(&pack)});
-        println!("{}", serde_json::to_string_pretty(&output)?);
-        return Ok(());
+        return crate::cli::print(&output);
     }
     let mut text = plan_markdown(request, &plan);
     if problems > 0 {

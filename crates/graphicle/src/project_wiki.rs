@@ -1891,8 +1891,7 @@ async fn write(store: &Store, config: &model::Config, args: WriteArgs, update: b
         return Ok(());
     }
     if !human {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
+        return crate::cli::print(&report);
     }
     print!("{}", write_text(&report));
     Ok(())
@@ -2052,8 +2051,7 @@ fn dry_run(
         "max_articles":max_articles,"budget":pack_budget,
         "profile":profile.as_ref().map(|(name, _)| name),"model":profile.as_ref().map(|(_, p)| &p.model)});
     if !human {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
+        return crate::cli::print(&report);
     }
     let mut text = format!("Wiki: {}\n\n", dir.display());
     for item in &items {

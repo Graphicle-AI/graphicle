@@ -350,8 +350,7 @@ pub async fn check(store: &Store, config: &model::Config, args: Args) -> Result<
         model_pass(store, config, &target, &dir, &args, &report, human).await?
     };
     if !human {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
+        return crate::cli::print(&report);
     }
     print!("{}", text(&report));
     Ok(())

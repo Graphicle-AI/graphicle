@@ -72,7 +72,7 @@ impl Ui {
             return None;
         }
         let mut error = std::io::stderr();
-        let _ = write!(error, "{question} ");
+        let _ = write!(error, "{}", crate::printing::plain(&format!("{question} ")));
         let _ = error.flush();
         let mut line = String::new();
         match std::io::stdin().read_line(&mut line) {
@@ -96,7 +96,7 @@ impl Ui {
     pub(crate) fn print(&self, report: &Value, render: impl Fn(&Value) -> String) -> Result<()> {
         if self.text {
             let mut out = std::io::stdout();
-            write!(out, "{}", render(report))?;
+            write!(out, "{}", crate::printing::shown(&render(report)))?;
             out.flush()?;
             Ok(())
         } else {

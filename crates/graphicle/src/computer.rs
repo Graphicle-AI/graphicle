@@ -849,9 +849,9 @@ pub async fn see(store: &crate::store::Store, config: &model::Config, args: Args
         serde_json::to_string_pretty(&report)? + "\n",
     )?;
     if human {
-        print!("{}", crate::fix::printable(&report_text(&report)));
+        print!("{}", report_text(&report));
     } else {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::cli::print(&report)?;
     }
     let wanted = match look_for {
         LookFor::Bug => "reproduced",
@@ -969,7 +969,7 @@ async fn drive(
                 eprintln!(
                     "graphicle: step {step}: acknowledged the safety check {} ({}) as --acknowledge-safety-checks asks",
                     check["code"].as_str().unwrap_or("?"),
-                    crate::fix::printable(check["message"].as_str().unwrap_or(""))
+                    check["message"].as_str().unwrap_or("")
                 );
                 acknowledged_all.push(json!({"step":step,"call_id":call_id,"check":check}));
             }

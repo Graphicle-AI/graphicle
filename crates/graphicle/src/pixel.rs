@@ -2042,7 +2042,7 @@ pub async fn pixel(run: Run<'_>, args: Args) -> Result<()> {
     if human {
         print!("{}", markdown(&report));
     } else {
-        println!("{report}");
+        crate::printing::json(&report.to_string())?;
     }
     Ok(())
 }

@@ -973,13 +973,7 @@ fn note_limited(synced: &Value, json: bool) {
 }
 /// Print a JSON value, pretty, on standard output.
 pub fn print(value: &Value) -> Result<()> {
-    use std::io::Write;
-    writeln!(
-        std::io::stdout(),
-        "{}",
-        serde_json::to_string_pretty(value)?
-    )?;
-    Ok(())
+    crate::printing::json(&serde_json::to_string_pretty(value)?)
 }
 fn arguments(path: Option<PathBuf>) -> Result<Value> {
     if let Some(path) = path {
@@ -1371,7 +1365,7 @@ where
             print!("{}", crate::spend::report_text(&report, &log));
         } else {
             report["log"] = json!(log);
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            print(&report)?;
         }
         return Ok(());
     }
@@ -2289,12 +2283,8 @@ where
                         pack["seconds"]
                     );
                 }
-                None => {
-                    use std::io::Write;
-                    let mut stdout = std::io::stdout().lock();
-                    stdout.write_all(text.as_bytes())?;
-                    stdout.flush()?;
-                }
+                None if format == "json" => crate::printing::json(&pack.to_string())?,
+                None => crate::printing::machine(&text)?,
             }
             Ok(())
         }
@@ -2693,12 +2683,10 @@ fn sessions(store: &Store, action: SessionsAction) -> Result<()> {
             )?)
         }
         SessionsAction::Context { project } => {
-            use std::io::Write;
             let project = local::project(store, &session, project.as_deref())?;
             let text =
                 store.session_start_context(&session.workspace, &session.capability, &project)?;
-            std::io::stdout().write_all(text.as_bytes())?;
-            Ok(())
+            crate::printing::machine(&text)
         }
     }
 }
