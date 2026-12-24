@@ -235,5 +235,14 @@
       "native_regression": "tests/page_labels.rs::the_pages_load_pinned_libraries",
       "oracle_adaptation": "One exact-context hunk in tree_html.py; check_tree_html.py compares with this adapted reference."
     }
+  ],
+  "graphify/extractors/fortran.py": [
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "A capital-F Fortran source is preprocessed by the extractor itself: #define, #undef and the conditionals are evaluated, every other directive is left out and no file is opened, where upstream runs cpp after taking out #include lines. Lines keep their numbers (cpp -P drops blank ones), and only the file's own macros are defined, so the graph is the same with and without cpp.",
+      "native_regression": "tests/fortran_preprocess.rs",
+      "oracle_adaptation": "None in upstream_fixes.py; check_fortran.py lets the reference extract from the port's text and compares that text with cpp's line by line."
+    }
   ]
 }

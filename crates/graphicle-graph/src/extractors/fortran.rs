@@ -2,15 +2,18 @@
 // Upstream: graphify/extractors/fortran.py
 //! Fortran definitions, signatures, imports, calls and optional C preprocessing.
 use super::base::{file_stem, make_id, read_text};
-use crate::{fsutil, io_compat, path_syntax, process};
+#[cfg(test)]
+use crate::process;
+use crate::{fsutil, io_compat, path_syntax};
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::Path, process::Command, time::Duration};
+use std::{collections::HashSet, path::Path};
 use tree_sitter::Node;
 
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     (0..node.child_count()).filter_map(move |i| node.child(i))
 }
 
+/// What upstream starts `cpp` with; this extractor starts no program.
 pub fn cpp_arguments(_path: &Path) -> std::io::Result<Vec<String>> {
     Ok(vec![
         "-w".into(),
@@ -52,17 +55,17 @@ pub fn strip_include_directives(source: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The preprocessed text of a capital-F source, or its own text without
+/// `#include` lines where preprocessing fails. Upstream runs `cpp`; here the
+/// directives are evaluated by [`super::fortran_preprocess`], which reads no
+/// file.
 pub fn cpp_preprocess(path: &Path) -> std::io::Result<Vec<u8>> {
     let safe = strip_include_directives(&super::base::read_source_bytes(path, true)?);
-    cpp_preprocess_with(path, safe, |args, input| {
-        process::capture_with_input(
-            Command::new("cpp").args(args),
-            Duration::from_secs(30),
-            Some(input.to_vec()),
-        )
-    })
+    Ok(super::fortran_preprocess::preprocess(&safe).unwrap_or(safe))
 }
 
+/// Upstream's order around its `cpp` call, kept for its test.
+#[cfg(test)]
 fn cpp_preprocess_with<F>(path: &Path, safe: Vec<u8>, mut run: F) -> std::io::Result<Vec<u8>>
 where
     F: FnMut(&[String], &[u8]) -> std::io::Result<process::Output>,
