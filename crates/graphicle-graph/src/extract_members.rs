@@ -6567,37 +6567,6 @@ thread_local! {
 }
 #[cfg(test)]
 mod native_tests;
-#[cfg(test)]
-mod kotlin_text_package_tests {
-    use super::kotlin_text_package;
-
-    #[test]
-    fn the_first_statement_names_the_package() {
-        for (text, package) in [
-            ("package a.b\nclass C", "a.b"),
-            ("\u{feff}package a.b; class C", "a.b"),
-            ("#!/usr/bin/env kotlin\n// é\npackage a", "a"),
-            (
-                "/* é /* nested */ package x */\n package  a.`in` // why\n",
-                "a.`in`",
-            ),
-            (
-                "@file:JvmName(\"A) \\\" package x\")\n@file:[Suppress(\"é\") B]\npackage a",
-                "a",
-            ),
-            ("@file:A(\"\"\"é\n\"\npackage x\"\"\")\npackage a", "a"),
-            ("class C\npackage a", ""),
-            ("packages.first()", ""),
-            ("/* open", ""),
-            ("@file:A(\"open", ""),
-            ("@file:A(\"\\", ""),
-            ("package", ""),
-            ("", ""),
-        ] {
-            assert_eq!(kotlin_text_package(text), package, "{text:?}");
-        }
-    }
-}
 
 /// `_resolve_csharp_constructor_calls` (Graphify 0.9.104, #5054): link a C#
 /// construction to the constructor overload it runs. `new X(a, b)` already
@@ -7235,4 +7204,36 @@ pub fn cpp_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &m
     drop(node_by_id);
     append(edges, added);
     apply_parks(nodes, parked, "cpp");
+}
+
+#[cfg(test)]
+mod kotlin_text_package_tests {
+    use super::kotlin_text_package;
+
+    #[test]
+    fn the_first_statement_names_the_package() {
+        for (text, package) in [
+            ("package a.b\nclass C", "a.b"),
+            ("\u{feff}package a.b; class C", "a.b"),
+            ("#!/usr/bin/env kotlin\n// é\npackage a", "a"),
+            (
+                "/* é /* nested */ package x */\n package  a.`in` // why\n",
+                "a.`in`",
+            ),
+            (
+                "@file:JvmName(\"A) \\\" package x\")\n@file:[Suppress(\"é\") B]\npackage a",
+                "a",
+            ),
+            ("@file:A(\"\"\"é\n\"\npackage x\"\"\")\npackage a", "a"),
+            ("class C\npackage a", ""),
+            ("packages.first()", ""),
+            ("/* open", ""),
+            ("@file:A(\"open", ""),
+            ("@file:A(\"\\", ""),
+            ("package", ""),
+            ("", ""),
+        ] {
+            assert_eq!(kotlin_text_package(text), package, "{text:?}");
+        }
+    }
 }
