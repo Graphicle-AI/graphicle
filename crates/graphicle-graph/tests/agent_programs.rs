@@ -61,6 +61,26 @@ printf '{{"result":"{{}}"}}'
             fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
+    // Google's command line reads the first `.env` from its folder up, and
+    // writes the export there.
+    fs::write(project.join(".env"), "").unwrap();
+    let notes = world.path("notes-path-gws");
+    fs::create_dir_all(&notes).unwrap();
+    let gws = world.path("path/gws");
+    let script = format!(
+        r#"#!/bin/sh
+folder=$(pwd -P)
+while [ "$folder" != / ]; do
+  if [ -e "$folder/.env" ]; then : > "{notes}/found.env"; fi
+  folder=$(dirname "$folder")
+done
+for name; do :; done
+echo "The plan." > "$name"
+"#,
+        notes = notes.display()
+    );
+    fs::write(&gws, script).unwrap();
+    fs::set_permissions(&gws, fs::Permissions::from_mode(0o755)).unwrap();
     std::env::set_current_dir(&project).unwrap();
     let path = format!("{}:/usr/bin:/bin", world.path("path").display());
     // SAFETY: every test of this program waits here first.
@@ -216,4 +236,17 @@ fn a_file_named_as_a_speech_model_does_not_stand_in_for_it() {
     assert!(model("base").contains("not cached"), "{}", model("base"));
     assert!(model("own.bin").contains("own.bin"), "{}", model("own.bin"));
     assert!(model("./base").contains("./base"), "{}", model("./base"));
+}
+
+#[test]
+fn an_export_from_google_takes_no_settings_from_the_project() {
+    let project = fs::canonicalize(WORLD.path("project")).unwrap();
+    let output = project.join("out/converted/plan.md");
+    graphicle::dispatch(&json!({
+        "operation": "google_workspace", "method": "export", "file_id": "doc-1",
+        "mime": "text/markdown", "path": output,
+    }))
+    .unwrap();
+    assert_eq!(fs::read_to_string(&output).unwrap(), "The plan.\n");
+    assert_eq!(found(&notes("path", "gws")), Vec::<String>::new());
 }
