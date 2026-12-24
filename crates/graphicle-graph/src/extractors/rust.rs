@@ -310,7 +310,10 @@ fn qualifier_type(path: Option<Node<'_>>, source: &[u8]) -> Option<String> {
 pub fn use_path_info(written: &str) -> Option<Value> {
     static COMMENTS: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(?s)/\*.*?\*/|//[^\n]*").unwrap());
-    let clean = COMMENTS.replace_all(written, " ");
+    let clean = COMMENTS.replace_all(written, |_: &regex::Captures<'_>| {
+        super::base::checkpoint();
+        " "
+    });
     let clean = clean.trim();
     let path = clean
         .split_once(" as ")

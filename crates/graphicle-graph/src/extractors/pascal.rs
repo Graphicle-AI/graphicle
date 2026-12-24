@@ -164,6 +164,7 @@ pub fn strip_comments(s: &str) -> String {
     };
     TOKEN
         .replace_all(s, |c: &regex::Captures| {
+            super::base::checkpoint();
             let t = &c[0];
             match t.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
                 Some(inner) => format!("'{}'", blank(inner)),
@@ -182,6 +183,7 @@ fn type_body(text: &str, start: usize) -> (usize, Vec<(&str, usize)>) {
     while pos < text.len()
         && let Some(token) = TYPE_BODY.captures_at(text, pos)
     {
+        super::base::checkpoint();
         let whole = token.get(0).unwrap();
         let word = token.name("end").or_else(|| token.name("record"));
         if word.is_some() && text[..whole.start()].ends_with('&') {
@@ -484,6 +486,7 @@ pub fn extract_regex(path: &Path) -> Value {
     let (iface, iface_off, imp, imp_off) = split_sections(&stripped);
     for (text, off) in [(iface, iface_off), (imp, imp_off)] {
         for m in USES.captures_iter(text) {
+            super::base::checkpoint();
             let n = line(&stripped, off + m.get(0).unwrap().start());
             for unit in split_uses(&m[1]) {
                 let id = pascal_paths::resolve_unit(path, &unit);
@@ -499,6 +502,7 @@ pub fn extract_regex(path: &Path) -> Value {
     while pos < stripped.len()
         && let Some(m) = TYPE.captures_at(&stripped, pos)
     {
+        super::base::checkpoint();
         let whole = m.get(0).unwrap();
         let bodyless = NO_TYPE_BODY.captures(&stripped[whole.end()..]);
         let after = bodyless
@@ -539,6 +543,7 @@ pub fn extract_regex(path: &Path) -> Value {
     let mut records = Vec::new();
     let mut bodies = Vec::new();
     for m in IMPL.captures_iter(imp) {
+        super::base::checkpoint();
         let start = m.get(0).unwrap().start();
         if type_spans.iter().any(|&(a, b)| a <= start && start < b) {
             continue;

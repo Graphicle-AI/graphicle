@@ -161,6 +161,7 @@ pub fn resolve_js_import_path(p: &Path) -> PathBuf {
 pub fn strip_jsonc(text: &str) -> String {
     let re = regex::Regex::new(r#"(?s)"(?:\\.|[^"\\])*"|/\*.*?\*/|//[^\n]*"#).unwrap();
     let stripped = re.replace_all(text, |c: &regex::Captures<'_>| {
+        super::base::checkpoint();
         if c[0].starts_with('"') {
             c[0].to_string()
         } else {

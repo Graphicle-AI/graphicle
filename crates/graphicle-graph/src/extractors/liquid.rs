@@ -417,6 +417,7 @@ fn inside(root: &Path, target: &Path) -> bool {
 pub fn strip_json_comments(text: &str) -> String {
     JSON_COMMENT
         .replace_all(text, |c: &regex::Captures<'_>| {
+            super::base::checkpoint();
             let m = &c[0];
             if m.starts_with('"') {
                 m.to_string()
@@ -1110,6 +1111,7 @@ impl Collector {
         let (mut last, mut current) = (0, line);
         let mut pos = 0;
         while pos <= text.len() {
+            super::base::checkpoint();
             let Some(m) = CE_USE.captures_at(text, pos) else {
                 break;
             };
@@ -1202,6 +1204,7 @@ impl Collector {
         let (mut last, mut current) = (0, 1);
         let mut pos = 0;
         while pos <= view.len() {
+            super::base::checkpoint();
             let Some(am) = CLASS_ATTR.captures_at(view, pos) else {
                 break;
             };
@@ -1696,6 +1699,7 @@ impl Collector {
         if text.contains("settings") {
             let mut pos = 0;
             while pos <= text.len() {
+                super::base::checkpoint();
                 let Some(m) = SETTING_USE.captures_at(text, pos) else {
                     break;
                 };
@@ -1725,6 +1729,7 @@ impl Collector {
         }
         let mut pos = 0;
         while pos <= text.len() {
+            super::base::checkpoint();
             let Some(m) = FILTER.captures_at(text, pos) else {
                 break;
             };
@@ -2089,6 +2094,7 @@ fn theme_sources(root: &Path, asset_suffixes: &[&str], liquid: bool) -> Vec<Path
 fn blank_js_comments(text: &str) -> String {
     JS_NOISE
         .replace_all(text, |c: &regex::Captures<'_>| {
+            super::base::checkpoint();
             let chunk = &c[0];
             if chunk.starts_with(['"', '\'', '`']) {
                 chunk.to_string()
