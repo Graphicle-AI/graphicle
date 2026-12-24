@@ -575,9 +575,12 @@ fn mask_keyed_line(text: &str, reader: Reader, masked: &mut Vec<String>) -> Stri
         // A value after a type, `:=` or `=>` is a string of code: often a name
         // or a word (`Kind::Secret => "secret"`).
         let in_code = found.name("typed").is_some() || found.name("code").is_some();
+        let before = &text[whole.start()..value.start()];
+        // A Makefile's `NAME := value` is read as `NAME=value`.
+        let before = if in_code { before.trim_end() } else { before };
         if (reader == Reader::Model || in_code)
             && !credential_value(
-                &text[whole.start()..value.start()],
+                before,
                 &text[value.start()..end],
                 found.name("v").is_none(),
                 &text[end..],
@@ -891,6 +894,11 @@ static TYPE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// A word of code that begins an expression.
+const EXPRESSION: [&str; 9] = [
+    "await", "new", "yield", "typeof", "lambda", "match", "if", "try", "not",
+];
+
 /// The start of a call, an index or a generic type: a name of words joined
 /// by `.`, `::`, `->` or `?.`, then `(`, `[` or `<`.
 static CALL: LazyLock<Regex> = LazyLock::new(|| {
@@ -908,7 +916,7 @@ fn code_value(before: &str, value: &str) -> bool {
         return false;
     }
     let bare = value.trim_end_matches([',', ';', ')', ']', '}', '?', '.']);
-    if bare.split('|').all(|part| TYPE.is_match(part)) {
+    if EXPRESSION.contains(&bare) || bare.split('|').all(|part| TYPE.is_match(part)) {
         return true;
     }
     let Some(call) = CALL.captures(value) else {

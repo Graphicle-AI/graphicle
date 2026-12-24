@@ -2557,6 +2557,7 @@ mod tests {
         };
         assert_eq!(ask("a.py"), Guard::Engine, "no project here");
         assert_eq!(ask("//files.invalid/s/x.py"), Guard::Quiet);
+        #[cfg(windows)]
         assert_eq!(ask(r"\\files.invalid\s\x.py"), Guard::Quiet);
         #[cfg(unix)]
         {

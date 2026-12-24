@@ -718,13 +718,7 @@ pub fn arguments(entry: &Value) -> Vec<&str> {
 /// computer than `data`, this store's canonical folder, is given as it is
 /// spelled, never looked at ([`named_away`]).
 pub fn store_of<'a>(args: impl IntoIterator<Item = &'a str>, data: &Path) -> PathBuf {
-    let args: Vec<&str> = args.into_iter().collect();
-    let named = args
-        .iter()
-        .position(|arg| *arg == "--data-dir")
-        .and_then(|at| args.get(at + 1))
-        .map(PathBuf::from);
-    match named {
+    match named_store(args) {
         Some(named) if named_away(data, &named) => named,
         Some(named) => named.canonical().unwrap_or(named),
         None => {
@@ -734,12 +728,22 @@ pub fn store_of<'a>(args: impl IntoIterator<Item = &'a str>, data: &Path) -> Pat
     }
 }
 
+/// The `--data-dir` of a `graphicle` command line, as it is spelled.
+fn named_store<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<PathBuf> {
+    let mut args = args.into_iter();
+    args.find(|arg| *arg == "--data-dir")?;
+    args.next().map(PathBuf::from)
+}
+
 /// Whether `data` (a data folder) is the store a `graphicle` command line
-/// with `args` opens. One on another computer than `data` is not, whatever
-/// it holds.
+/// with `args` opens. One on another computer than `data` ([`named_away`])
+/// is not, whatever it holds.
 pub fn same_store<'a>(args: impl IntoIterator<Item = &'a str>, data: &Path) -> bool {
     let data = data.canonical().unwrap_or_else(|_| data.to_path_buf());
-    store_of(args, &data) == data
+    let args: Vec<&str> = args.into_iter().collect();
+    // Asked first: on macOS and Linux the paths `//x` and `/x` are equal.
+    !named_store(args.iter().copied()).is_some_and(|named| named_away(&data, &named))
+        && store_of(args, &data) == data
 }
 
 /// Whether an MCP entry serves the data folder `data`.
