@@ -67,8 +67,9 @@ and passes your domain as the Host header to `127.0.0.1:8854`.
 1. Open `https://memory.example.com` and sign in with the workspace ID and the
    owner key.
 2. Under **Workspace access**, create a key for each person and each agent.
-   Each key has its own role, an optional expiry and an optional list of
-   projects it can read.
+   Each key has its own role and an optional expiry. It reads every project of
+   the workspace, also those you add later, except the ones you take away from
+   it.
 3. Copy each key when you create it. Graphicle keeps only a hash of it.
 
 Revoking a key also cancels its pending jobs. To use the command line on the
@@ -91,10 +92,12 @@ The old key stops working at once, and jobs it queued are cancelled. The new
 one is saved in `local-session.json`. Restart the running Graphicle programs,
 and give the new key to whatever used the old one.
 
-The members' keys, connections, saved credentials and sign-in settings stay as
-they are. Somebody who had the old key could have added some, so look through
-them now: the command lists the members' keys, the newest first. Revoke any you
-did not make.
+The members' keys, connections, model settings, search backends (Neo4j,
+Qdrant), the job queue's address, saved credentials and sign-in settings stay
+as they are. Somebody who had the old key could have added or changed some, so
+look through them now. Questions and source text go to the address a model
+setting names, so check those addresses too. The command lists the members'
+keys, the newest first: revoke any you did not make.
 
 ## 5. Add the team's repositories
 

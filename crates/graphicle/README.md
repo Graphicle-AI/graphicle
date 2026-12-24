@@ -241,10 +241,11 @@ again. The next time such a session's transcript is read (by the capture hook,
 which goes through the project's older sessions once, or by `graphicle sessions
 import`) its turns get their lasting ids, and memories that cite them follow.
 A copy of the store is made first, once, in the data folder's `backups`
-(`graphicle-before-turn-upgrade`). Rows of those kinds and repeated copies are
-removed once their text is in the turn it belongs to; a row a memory quotes, a
-turn the transcript no longer holds, and every session whose transcript is
-gone are kept as they are.
+(`graphicle-before-turn-upgrade`); it keeps the text as it was, also what you
+forget later, so delete it when you no longer need it. Rows of those kinds and
+repeated copies are removed once their text is in the turn it belongs to; a row
+a memory quotes, a turn the transcript no longer holds, and every session whose
+transcript is gone are kept as they are.
 
 ```sh
 graphicle sessions import --client claude-code   # or codex, muse, cursor, opencode; --path, --since-hours, --project
@@ -736,7 +737,9 @@ only), `standing: true` (the user's standing
 instructions and preferences), `outline_items` (opening sentences of related
 user turns) and `conflicts: true` (the user's "I've never …" sentence beside
 their other sentences on the subject, for a yes/no question about their own
-past). No model is called.
+past). These three are read from the JSONL sources only (captured sessions,
+stored conversations, imports), never from the project's files. No model is
+called.
 
 `compose` puts such parts into the packet of `context` itself, and into a
 `basic` answer, inside the same token budget: `{"standing": true, "conflicts":
