@@ -900,6 +900,10 @@ fn no_helper() -> Error {
     Error::bad("OCR/legacy document helper is not installed; use the Mac app build")
 }
 
+/// Why a PDF that [`graphicle::pdf_within_limits`] does not accept is not
+/// read, where no helper can try it.
+const PDF_REFUSED: &str = "The PDF cannot be read: it is damaged, needs a password, or states sizes, character maps or nested pages past the limits";
+
 /// The pause between two looks at a conversion process: 1 ms, doubling up
 /// to 20 ms, so a quick conversion is not held for a fixed tick.
 fn next_pause(pause: std::time::Duration) -> std::time::Duration {
@@ -1018,10 +1022,20 @@ pub fn extract_in_process(name: &str, bytes: &[u8]) -> Result<Value> {
             if !bytes.starts_with(b"%PDF-") {
                 return Err(Error::bad("Invalid PDF signature"));
             }
-            let text = std::panic::catch_unwind(|| pdf_text(bytes)).ok().flatten();
+            // Nothing in the file asks the reader below for more than real
+            // files do; the reader has no limits of its own.
+            let within_limits =
+                std::panic::catch_unwind(|| graphicle::pdf_within_limits(bytes)).unwrap_or(false);
+            let text = if within_limits {
+                std::panic::catch_unwind(|| pdf_text(bytes)).ok().flatten()
+            } else {
+                None
+            };
             if let Some((text, pages)) = text.filter(|(text, _)| !text.trim().is_empty()) {
                 unreadable = pages;
                 (bounded(text)?, "pdf-extract")
+            } else if !within_limits && helper().is_none() {
+                return Err(Error::bad(PDF_REFUSED));
             } else {
                 return native_document(name, bytes);
             }
@@ -1047,11 +1061,9 @@ pub fn extract_in_process(name: &str, bytes: &[u8]) -> Result<Value> {
 /// most of their characters name no letter: a font without a Unicode map
 /// gives private-use code points or NULs, which nobody can search or read. A
 /// stray symbol on a readable page stays, a NUL as U+FFFD (the store refuses
-/// text with one). `None` for a PDF that cannot be read.
+/// text with one). `None` for a PDF that cannot be read. Only for a PDF that
+/// [`graphicle::pdf_within_limits`] accepts.
 fn pdf_text(bytes: &[u8]) -> Option<(String, Vec<u32>)> {
-    if !graphicle::pdf_within_limits(bytes) {
-        return None;
-    }
     let unnamed = |c: char| matches!(c, '\0' | '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}');
     let text = pdf_extract::extract_text_from_mem(bytes).ok()?;
     if !text.contains(unnamed) {

@@ -104,6 +104,25 @@ fn a_pdf_without_any_readable_page_is_not_stored_as_symbols() {
     assert!(refused.message.contains("OCR"), "{refused}");
 }
 
+/// A PDF that is refused before it is read says so. The missing helper is the
+/// reason only where a page has no text for want of OCR.
+#[test]
+fn a_pdf_that_cannot_be_read_gives_that_as_the_reason() {
+    let valid = pdf(&[(LATIN, "FIRST PAGE")]);
+    let sized = String::from_utf8(valid.clone())
+        .unwrap()
+        .replace("/MediaBox", "/Columns 99999999999 /MediaBox");
+    let damaged = &valid[..valid.len() / 4];
+    for bytes in [sized.as_bytes(), damaged] {
+        let refused = extract_in_process("f.pdf", bytes).unwrap_err();
+        assert!(
+            refused.message.starts_with("The PDF cannot be read")
+                && !refused.message.contains("helper"),
+            "{refused}"
+        );
+    }
+}
+
 /// A glyph mapped to NUL refused the whole document.
 #[test]
 fn one_glyph_mapped_to_nul_does_not_refuse_the_document() {
