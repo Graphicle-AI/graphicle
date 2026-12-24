@@ -403,6 +403,17 @@ const SHEET_CELLS: u64 = 200_000;
 /// Most cells the rows of an OpenDocument part may hold in all.
 const OPEN_DOCUMENT_CELLS: u64 = 5_000_000;
 
+/// A reader that goes on wherever the spreadsheet library's own does, past a
+/// wrong end tag for one, so that both see the same cells.
+fn sheet_reader(xml: &[u8]) -> XmlReader<&[u8]> {
+    let mut reader = XmlReader::from_reader(xml);
+    let config = reader.config_mut();
+    config.check_end_names = false;
+    config.check_comments = false;
+    config.allow_unmatched_ends = true;
+    reader
+}
+
 /// Refuse a worksheet (`<row>` and `<c>`) whose cells lie so far apart that
 /// the reader's dense range would be huge. A row or a cell without an address
 /// follows the one before it. A part that is not `known` to be a worksheet is
@@ -432,7 +443,7 @@ fn sheet_coordinates(xml: &[u8], known: bool) -> Result<()> {
         }
         Ok(None)
     };
-    let mut reader = XmlReader::from_reader(xml);
+    let mut reader = sheet_reader(xml);
     let (mut row, mut column) = (0u64, 0u64);
     let (mut max_row, mut max_column) = (0u64, 0u64);
     let mut sheet = known;
@@ -455,12 +466,14 @@ fn sheet_coordinates(xml: &[u8], known: bool) -> Result<()> {
                 }
                 _ => {}
             },
-            Ok(Event::DocType(_)) => {
+            Ok(Event::DocType(_)) if known => {
                 return Err(Error::bad(
                     "Spreadsheet external entities are not supported",
                 ));
             }
             Ok(Event::Eof) => return Ok(()),
+            // A part that is no sheet may be anything.
+            Err(_) if !sheet => return Ok(()),
             Err(_) => return Err(Error::bad("Invalid spreadsheet XML")),
             _ => {}
         }
@@ -498,7 +511,7 @@ fn open_document_cells(xml: &[u8]) -> Result<()> {
             )
         })
     };
-    let mut reader = XmlReader::from_reader(xml);
+    let mut reader = sheet_reader(xml);
     let (mut rows, mut width, mut empty, mut total) = (1u64, 0u64, 0u64, 0u64);
     loop {
         match reader.read_event() {
@@ -554,6 +567,14 @@ fn sheets(bytes: &[u8]) -> Result<String> {
             });
             let mut xml = Vec::new();
             part.read_to_end(&mut xml)?;
+            // No spreadsheet program writes UTF-16, which hides the cells
+            // from the checks below.
+            if [b"\xff\xfe", b"\xfe\xff", b"<\0", b"\0<"]
+                .iter()
+                .any(|start| xml.starts_with(*start))
+            {
+                return Err(Error::bad("Invalid spreadsheet XML"));
+            }
             let markup = xml
                 .strip_prefix(b"\xef\xbb\xbf")
                 .unwrap_or(&xml)
@@ -565,11 +586,7 @@ fn sheets(bytes: &[u8]) -> Result<String> {
             if worksheet {
                 sheet_coordinates(&xml, true)?;
             } else if markup {
-                // Any other part may be odd in every way but this one.
-                match sheet_coordinates(&xml, false) {
-                    Err(error) if error.message.contains("limit reached") => return Err(error),
-                    _ => {}
-                }
+                sheet_coordinates(&xml, false)?;
             }
         }
     }

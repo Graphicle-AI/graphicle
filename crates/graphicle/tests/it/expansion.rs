@@ -136,9 +136,20 @@ fn a_sheet_that_would_unfold_into_a_huge_table_is_refused() {
             "{target}: {read:?}"
         );
     }
+    // The library reads on where a strict reader stops.
+    let broken = huge.replacen("<sheetData>", "</other><sheetData>", 1);
+    let declared = format!("<!DOCTYPE worksheet>{huge}");
+    for sheet in [&broken, &declared] {
+        let error = documents::extract("sheet.xlsx", &workbook("xl/data.bin", sheet)).unwrap_err();
+        assert!(error.message.contains("coordinate limit"), "{error}");
+    }
     let open_document = |rows: &str| {
         office(&[
             ("mimetype", "application/vnd.oasis.opendocument.spreadsheet"),
+            (
+                "META-INF/manifest.xml",
+                r#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/></manifest:manifest>"#,
+            ),
             (
                 "content.xml",
                 &format!(
