@@ -298,23 +298,7 @@ fn in_project(client: &str) -> bool {
 /// and on the absolute text, where Windows applies `..` before it follows
 /// any link (`local_link\..\away`).
 fn named_away(folder: Option<&Path>, path: &Path) -> bool {
-    let Some(folder) = folder else {
-        return false;
-    };
-    let home = graphicle::path_guard::share_home(folder);
-    let leads_away = |form: &Path| {
-        graphicle::path_guard::leaves_share(home.as_deref(), form)
-            || graphicle::path_guard::link_points_remote(form)
-    };
-    if leads_away(path) {
-        return true;
-    }
-    // JSON text is Unicode, so every named path is.
-    let Some(text) = as_text(path).to_str().map(graphicle::paths::normpath) else {
-        return true;
-    };
-    let lexical = PathBuf::from(text);
-    lexical != path && leads_away(&lexical)
+    folder.is_some_and(|folder| crate::agent_files::named_away(folder, path))
 }
 
 /// A project folder Graphicle recorded (in its store or its record of

@@ -562,7 +562,21 @@ fn build_index(
     manifests: &[PackageManifest],
     _source_of: &xrepo::SourceLoader<'_>,
 ) -> ExportIndex {
-    xrepo::exports(graph, &project.id, Some(&project.episode), manifests)
+    // A project whose exports cannot be read exports nothing; the others are
+    // linked all the same.
+    crate::jobs::contained("Reading a project's exports", || {
+        Ok(xrepo::exports(
+            graph,
+            &project.id,
+            Some(&project.episode),
+            manifests,
+        ))
+    })
+    .unwrap_or_else(|_| ExportIndex {
+        repo: project.id.clone(),
+        episode: Some(project.episode.clone()),
+        ..ExportIndex::default()
+    })
 }
 
 /// Read `project`'s graph, build its export index, and drop the graph.

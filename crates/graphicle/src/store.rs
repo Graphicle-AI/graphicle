@@ -1380,7 +1380,12 @@ impl Store {
                         None
                     };
                     let chunks = if document.chunk {
-                        chunk_rows(&document.path, content)
+                        // A file that cannot be cut is stored without its
+                        // search chunks; the others of the sync are not lost.
+                        crate::jobs::contained("Cutting a file", || {
+                            Ok(chunk_rows(&document.path, content))
+                        })
+                        .unwrap_or_default()
                     } else {
                         Vec::new()
                     };

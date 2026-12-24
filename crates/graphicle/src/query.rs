@@ -885,6 +885,10 @@ fn candidates_from<'a>(
     let mut coverage = json!({"source_documents":snapshot.documents.len(),"source_passages":source_passages,
         "passage_limit_reached":report["passage_limit_reached"],"omitted_documents":report["omitted_documents"],"omitted_documents_are":report["omitted_documents_are"],
         "omitted_reviewed_memories":omitted_memories,"stale_memories":stale,"unapproved_or_retired_memories":draft});
+    // Documents whose text could not be cut into passages.
+    if report["failed_documents"].is_array() {
+        coverage["failed_documents"] = report["failed_documents"].clone();
+    }
     // Past the per-question bounds the question chose the documents read.
     if report["selected_by_question"] == true {
         coverage["selected_by_question"] = json!(true);

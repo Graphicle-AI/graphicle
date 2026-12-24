@@ -233,6 +233,8 @@ pub(crate) fn skipped_file(relative: &str) -> bool {
 /// such a link in `root` or a folder above it is an error: the walk does not
 /// start.
 pub(crate) fn folder_walk(root: &Path) -> std::io::Result<ignore::WalkBuilder> {
+    // A project the user keeps on a network share is read there.
+    graphicle::path_guard::choose_folder(root);
     // The walk reads the parents' files from the real path of `root`.
     let real = root.canonical().unwrap_or_else(|_| root.to_path_buf());
     if let Some(file) = [root, real.as_path()]

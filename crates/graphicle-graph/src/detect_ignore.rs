@@ -118,10 +118,12 @@ pub fn parse_gitignore_line(raw: &str) -> String {
     }
     static INLINE: LazyLock<regex::Regex> =
         LazyLock::new(|| crate::regex_compat::compile(r"\s+#+[^\\].*$"));
-    static TRAILING: LazyLock<fancy_regex::Regex> =
-        LazyLock::new(|| fancy_regex::Regex::new(r"(?<!\\) +$").unwrap());
     let line = INLINE.replace_all(line, "").replace("\\#", "#");
-    paths::nfc(&TRAILING.replace_all(&line, ""))
+    // Spaces at the end go, but for one behind a backslash (upstream's
+    // `(?<!\\) +$`, without a step for each pair of spaces).
+    let kept = line.trim_end_matches(' ');
+    let escaped = kept.len() < line.len() && kept.ends_with('\\');
+    paths::nfc(&line[..kept.len() + usize::from(escaped)])
 }
 /// `_is_valid_git_marker` (Graphify 0.9.92, #4444): whether `dot_git` is a
 /// `.git` git itself would accept. A directory needs `HEAD`, `objects/` and
@@ -1840,6 +1842,10 @@ pub fn match_globstar_parts(
 pub fn match_anchored_ignore_pattern(path: &str, pattern: &str) -> bool {
     let path = path.split('/').map(str::to_owned).collect::<Vec<_>>();
     let pattern = pattern.split('/').map(str::to_owned).collect::<Vec<_>>();
+    // No path has as many parts, and each costs a call below.
+    if pattern.len() > 1_000 {
+        return false;
+    }
     if !pattern.iter().any(|p| p == "**") {
         return path.len() == pattern.len()
             && path.iter().zip(&pattern).all(|(a, b)| wildcard(a, b));

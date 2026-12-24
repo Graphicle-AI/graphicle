@@ -244,9 +244,16 @@ pub fn setup_report(
         "graph":synced["graph"],"git":repo.is_some(),"sync":synced,
         "seconds":seconds(started.elapsed())});
     if repo.is_none() {
-        project_report["note"] = json!(
-            "Not a Git repository: no Git hooks keep it fresh; run graphicle sync . after changes"
-        );
+        // Git may also have been left out because of the repository's settings.
+        project_report["note"] = match crate::git_run::Git::open(
+            &folder,
+            crate::git_run::GitUse::Query,
+        ) {
+            Err(reason) => json!(reason),
+            Ok(_) => json!(
+                "Not a Git repository: no Git hooks keep it fresh; run graphicle sync . after changes"
+            ),
+        };
     }
 
     // 6, found first: the switch replaces Graphify's entries and section in

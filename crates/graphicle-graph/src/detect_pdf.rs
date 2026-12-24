@@ -20,8 +20,9 @@ const MAX_CODES: u64 = 1 << 21;
 /// code.
 const MAX_TOTAL_CODES: u64 = 1 << 24;
 
-/// The text of each page, as `pdf_extract::extract_text_by_pages` gives it.
-pub(crate) fn text_by_pages(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {
+/// The PDF in `bytes`, decrypted where no password is needed, once its sizes,
+/// character maps and nesting are within limits.
+fn checked(bytes: &[u8]) -> std::result::Result<Document, String> {
     if !numbers_within_limits(bytes) {
         return Err("a size it states is out of range".into());
     }
@@ -36,6 +37,18 @@ pub(crate) fn text_by_pages(bytes: &[u8]) -> std::result::Result<Vec<String>, St
     if !crate::pdf_forms::nests_within_limits(&document) {
         return Err("its pages nest too deep".into());
     }
+    Ok(document)
+}
+
+/// Whether the PDF in `bytes` can be handed to a reader without limits of its
+/// own: it can be opened, and nothing in it asks for more than real files do.
+pub fn within_limits(bytes: &[u8]) -> bool {
+    checked(bytes).is_ok()
+}
+
+/// The text of each page, as `pdf_extract::extract_text_by_pages` gives it.
+pub(crate) fn text_by_pages(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {
+    let document = checked(bytes)?;
     let mut pages = Vec::new();
     loop {
         let mut text = String::new();

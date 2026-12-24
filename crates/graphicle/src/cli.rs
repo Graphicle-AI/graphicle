@@ -1019,6 +1019,9 @@ pub fn main_with(extensions: Extensions) -> i32 {
     crate::fresh::allow_background_builds();
     crate::update_notice::allow();
     tokio::runtime::Builder::new_multi_thread()
+        // Address space only until it is used: what a request makes a library
+        // do has more room than the usual two megabytes.
+        .thread_stack_size(8 << 20)
         .enable_all()
         .build()
         .expect("Failed building the Runtime")

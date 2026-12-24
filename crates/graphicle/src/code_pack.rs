@@ -5047,6 +5047,7 @@ fn read_git_text(path: &Path) -> Option<String> {
 
 /// A git checkout's HEAD commit, read from its files.
 pub fn git_head(folder: &Path) -> Option<String> {
+    graphicle::path_guard::choose_folder(folder);
     let mut git = folder.join(".git");
     if graphicle::path_guard::link_points_remote(&git) {
         return None;

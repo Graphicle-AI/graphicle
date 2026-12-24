@@ -481,7 +481,19 @@ pub fn with_lease_heartbeat<T>(
 /// moved on — the newer commit queued its own projection. The job's lease
 /// is renewed while it runs ([`with_lease_heartbeat`]).
 pub fn run_projection(store: &Store, job: &Job) -> Result<Value> {
-    with_lease_heartbeat(store, job, LEASE_HEARTBEAT, || project_job(store, job))
+    with_lease_heartbeat(store, job, LEASE_HEARTBEAT, || {
+        contained("Building the code graph", || project_job(store, job))
+    })
+}
+
+/// `work`, a panic in it told as an error: what one file or project makes a
+/// library do ends neither this process nor the work beside it.
+pub(crate) fn contained<T>(what: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| {
+        Err(Error::bad(format!(
+            "{what} stopped at something Graphicle could not read; please report it"
+        )))
+    })
 }
 
 fn project_job(store: &Store, job: &Job) -> Result<Value> {
@@ -723,7 +735,9 @@ pub fn enqueue_link(
 /// still fails the job, after the document step has run. The job's lease is
 /// renewed while it waits for the store and runs.
 pub fn run_link(store: &Store, job: &Job) -> Result<Value> {
-    with_lease_heartbeat(store, job, LINK_HEARTBEAT, || link_job(store, job))
+    with_lease_heartbeat(store, job, LINK_HEARTBEAT, || {
+        contained("Linking", || link_job(store, job))
+    })
 }
 
 /// The job still holds its lease (checked inside a write transaction).
@@ -747,14 +761,17 @@ fn link_job(store: &Store, job: &Job) -> Result<Value> {
     // The document step runs whatever the import step did: a project whose
     // graph cannot be read fails the import step for the workspace, but
     // leaves the other projects' documents linking.
-    let imports = crate::import_links::run(store, job);
-    let documents =
-        match crate::doc_links::relink(store, &job.workspace, &job.principal_hash, |db| {
+    let imports = contained("Linking the projects", || {
+        crate::import_links::run(store, job)
+    });
+    let documents = match contained("Linking the documents", || {
+        crate::doc_links::relink(store, &job.workspace, &job.principal_hash, |db| {
             leased(db, job)
-        }) {
-            Ok(summary) => summary,
-            Err(error) => json!({"error": error.message}),
-        };
+        })
+    }) {
+        Ok(summary) => summary,
+        Err(error) => json!({"error": error.message}),
+    };
     let mut result = imports?;
     result["documents"] = documents;
     Ok(result)

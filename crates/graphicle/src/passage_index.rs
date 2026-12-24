@@ -630,7 +630,21 @@ fn analyse_batch(
         let done = cache::par_map(
             &contents,
             Stemmer::default,
-            |stemmer, (path, sha, content)| analyse(path, sha, content, stemmer),
+            |stemmer, (path, sha, content)| {
+                // A panic at one file leaves that file without passages.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    analyse(path, sha, content, stemmer)
+                }))
+                .unwrap_or_else(|_| {
+                    *stemmer = Stemmer::default();
+                    Ok(Analysed {
+                        path: path.to_string(),
+                        sha: sha.to_string(),
+                        passages: Vec::new(),
+                        terms: HashMap::new(),
+                    })
+                })
+            },
         );
         for one in done {
             analysed.push(one?);

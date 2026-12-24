@@ -72,6 +72,7 @@ pub mod path_guard {
 }
 mod detect_manifest;
 mod detect_pdf;
+pub use detect_pdf::within_limits as pdf_within_limits;
 mod detect_types;
 pub mod diagnostics;
 pub mod diagnostics_report;

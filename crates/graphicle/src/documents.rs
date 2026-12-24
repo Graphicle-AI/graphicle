@@ -807,6 +807,9 @@ pub fn extract_in_process(name: &str, bytes: &[u8]) -> Result<Value> {
 /// stray symbol on a readable page stays, a NUL as U+FFFD (the store refuses
 /// text with one). `None` for a PDF that cannot be read.
 fn pdf_text(bytes: &[u8]) -> Option<(String, Vec<u32>)> {
+    if !graphicle::pdf_within_limits(bytes) {
+        return None;
+    }
     let unnamed = |c: char| matches!(c, '\0' | '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}');
     let text = pdf_extract::extract_text_from_mem(bytes).ok()?;
     if !text.contains(unnamed) {
