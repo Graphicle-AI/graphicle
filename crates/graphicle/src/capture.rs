@@ -40,6 +40,7 @@ use crate::{
     Error, Result, id, now,
     store::{Store, decode, one, repo, s},
 };
+use graphicle_memory::standing::quoted;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -672,7 +673,9 @@ impl Turns {
         };
         let text = clean(text, &mut draft.applied);
         if !text.trim().is_empty() {
-            draft.parts.push(format!("assistant: {}", text.trim()));
+            draft
+                .parts
+                .push(format!("assistant: {}", quoted(text.trim())));
             draft.answered = true;
         }
     }
@@ -741,7 +744,7 @@ impl Turns {
         };
         draft
             .parts
-            .push(format!("tool {name} output{marker}: {body}"));
+            .push(format!("tool {name} output{marker}: {}", quoted(&body)));
     }
 
     fn finish(self, session: &mut Session) {

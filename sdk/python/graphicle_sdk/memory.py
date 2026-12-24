@@ -147,6 +147,9 @@ _UNSUPPORTED = {
     "prompt": "prompt is not supported: add() makes no model call",
 }
 _DATE_LINE = "Conversation date: "
+# A line inside a turn that reads like a turn of the user.
+_USERS_LINE = re.compile(r"\n([ \t]*(?:\[[^\]\n]{0,80}\][ \t]*)?(?:user|human|me)(?:[ \t]*\([^\n]{1,80}?\))?"
+                         r"[ \t]*:[ \t])", re.IGNORECASE)
 # A turn's label as _render writes it: "role: " or "role (name): ".
 _LABEL = re.compile(r"([^\s:][^\n:]{0,60}?)( \([^\n()]{1,200}\))?: ")
 _USER_LABEL = re.compile(r"(?:\A|\n\n)((?:user|human)(?: \([^\n()]{1,200}\))?): ", re.IGNORECASE)
@@ -250,8 +253,8 @@ def _turns(messages: Any) -> List[Turn]:
         if not isinstance(role, str) or not role.strip():
             raise ValueError("Each message needs a role")
         name = message.get("name")
-        turns.append((role.strip(), name.strip() if isinstance(name, str) and name.strip() else None,
-                      content))
+        turns.append((_one_line(role.strip()),
+                      _one_line(name.strip()) if isinstance(name, str) and name.strip() else None, content))
     return turns
 
 
@@ -290,9 +293,22 @@ def _session_time(value: Any) -> Tuple[Optional[str], Optional[str]]:
     raise TypeError("timestamp must be a datetime, date, ISO 8601 text or Unix time")
 
 
+def _one_line(label: str) -> str:
+    """A role or a name on its turn's own line: a line break in it would open another turn."""
+    return " ".join(label.split()) if "\n" in label or "\r" in label else label
+
+
+def _quoted(role: str, content: str) -> str:
+    """What somebody other than the user said, or a tool's output: a later line of it that reads
+    like a turn of the user is marked as a quotation, as the service marks it, so that nobody's
+    words are taken for the user's."""
+    return content if role.lower() in ("user", "human", "me") else _USERS_LINE.sub(r"\n> \1", content)
+
+
 def _render(turns: Sequence[Turn], header: Optional[str]) -> str:
     text = f"{_DATE_LINE}{header}\n\n" if header else ""
     for role, name, content in turns:
+        content = _quoted(role, content)
         text += f"{role} ({name}): {content}\n\n" if name else f"{role}: {content}\n\n"
     return text
 

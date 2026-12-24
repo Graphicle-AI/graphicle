@@ -17,6 +17,7 @@ use crate::db::params;
 use crate::store::{Store, decode, one, repo, rows, s};
 use crate::{Error, Result, string};
 use axum::http::StatusCode;
+use graphicle_memory::standing;
 use serde_json::{Value, json};
 
 /// The source that holds a project's stored conversations.
@@ -59,6 +60,11 @@ fn turns(messages: &Value, applied: &mut Applied) -> Result<String> {
         if content.trim().is_empty() {
             continue;
         }
+        let content = if standing::is_user(&role) {
+            content.into()
+        } else {
+            standing::quoted(&content).into_owned()
+        };
         let speaker = if name.is_empty() {
             role
         } else {

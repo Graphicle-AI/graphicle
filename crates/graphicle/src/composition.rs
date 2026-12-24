@@ -120,9 +120,10 @@ fn refused() -> Error {
     )
 }
 
-/// The conversations of a snapshot that parts are read from: the project's
-/// files and its JSONL sources, not a remote service's documents, and none of
-/// the `untrusted` ids.
+/// The conversations of a snapshot that parts are read from: its JSONL
+/// sources (captured sessions, stored conversations and imports), not the
+/// project's files, which anybody who changes the repository writes, not a
+/// remote service's documents, and none of the `untrusted` ids.
 pub fn conversations(
     db: &Connection,
     repository: &str,
@@ -139,10 +140,7 @@ pub fn conversations(
     .collect();
     Ok(documents
         .iter()
-        .filter(|d| {
-            (d["source_kind"] == "repository_file" || imported.contains(s(d, "connector_id")))
-                && !untrusted.contains(s(d, "id"))
-        })
+        .filter(|d| imported.contains(s(d, "connector_id")) && !untrusted.contains(s(d, "id")))
         .cloned()
         .collect())
 }

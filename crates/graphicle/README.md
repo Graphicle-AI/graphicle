@@ -745,9 +745,10 @@ all. `outline` may be a number of items (1 to 200, `true` is 20), and `share`
 (0.05 to 0.6, a third by default) is the most of the budget the parts take
 together. The packet's `markdown` then holds the statements, quoted and dated,
 before the excerpts, and `composition` lists each with its source and byte
-range. They are read from the project's files and JSONL sources that the
-caller may read, never from a source synced from another service or marked
-untrusted, and they are quoted data, not permissions. In a `basic` answer the
+range. They are read from the JSONL sources that the caller may read (captured
+sessions, stored conversations, imports), never from the project's files, a
+source synced from another service or one marked untrusted, and they are
+quoted data, not permissions. In a `basic` answer the
 notes part does not apply (`observer_notes` reads notes there). The parts take
 their room from the excerpts: at 3,000 tokens the outline costs noticeably more
 of the evidence than at 8,000. It is off by default: its effect on answers has

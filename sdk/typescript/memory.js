@@ -19,6 +19,8 @@ const FORGET_BATCH = 1000;   // the service's per-request forget limit
 const WRITE_ATTEMPTS = 8;    // reads and writes of one session before a conflict is raised
 const READ_LINES = 400;
 const DATE_LINE = "Conversation date: ";
+// A line inside a turn that reads like a turn of the user.
+const USERS_LINE = /\n([ \t]*(?:\[[^\]\n]{0,80}\][ \t]*)?(?:user|human|me)(?:[ \t]*\([^\n]{1,80}?\))?[ \t]*:[ \t])/gi;
 // A turn's label as render() writes it: "role: " or "role (name): ".
 const LABEL = /^([^\s:][^\n:]{0,60}?)( \([^\n()]{1,200}\))?: /;
 const USER_LABEL = /(?:^|\n\n)((?:user|human)(?: \([^\n()]{1,200}\))?): /i;
@@ -115,6 +117,8 @@ function contentText(content) {
   return content.map(part => typeof part === "string" ? part : part?.type === "text" ? part.text : undefined)
     .filter(part => typeof part === "string").join("\n");
 }
+/** A role or a name on its turn's own line: a line break in it would open another turn. */
+const label = text => /[\n\r]/.test(strip(text)) ? oneLine(text) : strip(text);
 function turnsOf(messages) {
   let list = messages;
   if (typeof messages === "string") list = [{role: "user", content: messages}];
@@ -126,9 +130,9 @@ function turnsOf(messages) {
     if (!given(message.content)) continue;  // e.g. an assistant tool call without text
     const content = contentText(message.content);
     if (!strip(content)) continue;
-    const role = typeof message.role === "string" ? strip(message.role) : "";
+    const role = typeof message.role === "string" ? label(message.role) : "";
     if (!role) throw new TypeError("Each message needs a role");
-    const name = typeof message.name === "string" ? strip(message.name) : "";
+    const name = typeof message.name === "string" ? label(message.name) : "";
     turns.push([role, name, content]);
   }
   return turns;
@@ -176,9 +180,17 @@ function wellFormed(text) {
   if (/\p{Surrogate}/u.test(text)) throw new TypeError("Text must be well-formed Unicode");
   return text;
 }
+/** What somebody other than the user said, or a tool's output: a later line of it that reads like a
+ * turn of the user is marked as a quotation, so that nobody's words are taken for the user's. */
+function quoted(role, content) {
+  return ["user", "human", "me"].includes(role.toLowerCase()) ? content : content.replace(USERS_LINE, "\n> $1");
+}
 function render(turns, header) {
   let text = header ? `${DATE_LINE}${header}\n\n` : "";
-  for (const [role, name, content] of turns) text += name ? `${role} (${name}): ${content}\n\n` : `${role}: ${content}\n\n`;
+  for (const [role, name, said] of turns) {
+    const content = quoted(role, said);
+    text += name ? `${role} (${name}): ${content}\n\n` : `${role}: ${content}\n\n`;
+  }
   return wellFormed(text);
 }
 /** The exact session text Memory.add() stores for these messages. */
