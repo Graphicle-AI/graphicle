@@ -81,11 +81,13 @@ pub fn pi_guard(action: &str) -> Result<(Vec<String>, Vec<String>, i32)> {
     } else {
         "remove"
     };
-    let status = std::process::Command::new(pi)
-        .arg(verb)
-        .arg(&dir)
-        .status()
-        .map_err(crate::Error::from)?;
+    // Not in the working folder: see `agent_cli`.
+    let place = crate::agent_cli::Place::new().map_err(crate::Error::from)?;
+    let absolute = |path: &Path| std::path::absolute(path).map_err(crate::Error::from);
+    let mut command = std::process::Command::new(absolute(&pi)?);
+    command.arg(verb).arg(absolute(&dir)?);
+    place.enter(&mut command);
+    let status = command.status().map_err(crate::Error::from)?;
     Ok((vec![], vec![], status.code().unwrap_or(1)))
 }
 pub fn canonical(name: &str) -> &str {
@@ -677,8 +679,14 @@ pub fn opencode_loads_current_plugin() -> bool {
     let Some(exe) = opencode_executable() else {
         return false;
     };
+    // This runs before any command, so not in the working folder: OpenCode
+    // loads the plugins of the project it starts in (see `agent_cli`).
+    let (Ok(exe), Ok(place)) = (std::path::absolute(exe), crate::agent_cli::Place::new()) else {
+        return false;
+    };
     let mut command = std::process::Command::new(exe);
     command.arg("--version");
+    place.enter(&mut command);
     crate::process::capture(&mut command, std::time::Duration::from_secs(10)).is_ok_and(|out| {
         opencode_version_loads_current_plugin(&String::from_utf8_lossy(&out.stdout))
     })
