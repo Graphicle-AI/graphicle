@@ -549,7 +549,7 @@ pub fn parse_any_depth(path: &Path, language: Language) -> Option<Tree> {
     let decoded = super::base::decode_source(&source).0.into_owned();
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&language).ok()?;
-    let tree = parser.parse(&decoded, None)?;
+    let tree = super::base::parse(&mut parser, &decoded)?;
     Some(Tree::new(Parsed {
         tree,
         source: decoded,
@@ -570,7 +570,7 @@ fn parse_bytes_checked(
 ) -> std::result::Result<Parsed, Option<usize>> {
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&language).map_err(|_| None)?;
-    let tree = parser.parse(&source, None).ok_or(None)?;
+    let tree = super::base::parse(&mut parser, &source).ok_or(None)?;
     if let Some(depth) = super::base::too_deep(&tree) {
         return Err(Some(depth));
     }

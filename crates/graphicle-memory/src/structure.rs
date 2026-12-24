@@ -447,7 +447,8 @@ fn expanded(_path: &str, content: &str, language: &str, limits: &Limits) -> Resu
             &tree_sitter_language_pack::get_language(language).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-    let tree = parser.parse(content, None).ok_or("Source parse failed")?;
+    let tree =
+        graphicle::extractors::base::parse(&mut parser, content).ok_or("Source parse failed")?;
     let mut nodes = vec![tree.root_node()];
     let mut calls = Vec::new();
     let mut visited = 0;
@@ -618,8 +619,7 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
         parser
             .set_language(&language)
             .map_err(|_| "Parser grammar is incompatible")?;
-        let tree = parser
-            .parse(content, None)
+        let tree = graphicle::extractors::base::parse(&mut parser, content)
             .ok_or("Source parsing did not complete")?;
         if tree.root_node().has_error() {
             issues.push(

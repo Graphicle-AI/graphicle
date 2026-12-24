@@ -503,7 +503,65 @@ impl Drop for TooDeepScope {
     }
 }
 
-/// `parser.parse(source, None)`, or why there is no tree: `Err(Some(depth))`
+/// How long one parse may take: a file of ordinary code takes less than a
+/// second for a MiB, but some grammars read a text that never closes a comment
+/// or a bracket again from its start for every token.
+fn parse_time(bytes: usize) -> std::time::Duration {
+    std::time::Duration::from_secs(20 + 20 * (bytes >> 20) as u64)
+}
+
+/// `parser.parse(source, None)`, `None` also when the parser needs longer than
+/// [`parse_time`]: the file then counts as one that did not parse. Every parse
+/// of a file goes through here.
+pub fn parse(
+    parser: &mut tree_sitter::Parser,
+    source: impl AsRef<[u8]>,
+) -> Option<tree_sitter::Tree> {
+    let source = source.as_ref();
+    parse_for(parser, source, parse_time(source.len()))
+}
+
+fn parse_for(
+    parser: &mut tree_sitter::Parser,
+    source: &[u8],
+    limit: std::time::Duration,
+) -> Option<tree_sitter::Tree> {
+    let started = std::time::Instant::now();
+    let mut watch = |_: &tree_sitter::ParseState| Go::unless(started.elapsed() > limit);
+    let tree = parser.parse_with_options(
+        &mut |at, _| source.get(at..).unwrap_or_default(),
+        None,
+        Some(tree_sitter::ParseOptions::new().progress_callback(&mut watch)),
+    );
+    if tree.is_none() {
+        // The next parse would go on with this one.
+        parser.reset();
+        log::warn!("a file was not parsed within {} s", limit.as_secs());
+    }
+    tree
+}
+
+/// What the runtime's progress callback answers: whether to stop, up to 0.25,
+/// and whether to go on since.
+trait Go {
+    fn unless(stop: bool) -> Self;
+}
+impl Go for bool {
+    fn unless(stop: bool) -> Self {
+        stop
+    }
+}
+impl Go for std::ops::ControlFlow<()> {
+    fn unless(stop: bool) -> Self {
+        if stop {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+}
+
+/// [`parse`], or why there is no tree: `Err(Some(depth))`
 /// for a tree that nests deeper than [`MAX_TREE_DEPTH`] (refused, and noted
 /// for the file being extracted), `Err(None)` when the parser produced none.
 /// For the tree an extractor walks; a speculative re-parse whose refusal
@@ -513,7 +571,7 @@ pub fn parse_checked(
     parser: &mut tree_sitter::Parser,
     source: impl AsRef<[u8]>,
 ) -> std::result::Result<tree_sitter::Tree, Option<usize>> {
-    let tree = parser.parse(source, None).ok_or(None)?;
+    let tree = parse(parser, source).ok_or(None)?;
     if let Some(depth) = too_deep(&tree) {
         note_too_deep(None, depth);
         return Err(Some(depth));
@@ -521,7 +579,7 @@ pub fn parse_checked(
     Ok(tree)
 }
 
-/// `parser.parse(source, None)`, refusing (`None`, noted for the file being
+/// [`parse`], refusing (`None`, noted for the file being
 /// extracted) a tree that nests deeper than [`MAX_TREE_DEPTH`]: every
 /// extractor that walks a tree recursively parses through this.
 pub fn parse_within_depth(
@@ -541,7 +599,7 @@ pub fn parse_or_decline(
     parser: &mut tree_sitter::Parser,
     source: impl AsRef<[u8]>,
 ) -> Option<tree_sitter::Tree> {
-    let tree = parser.parse(source, None)?;
+    let tree = parse(parser, source)?;
     too_deep(&tree).is_none().then_some(tree)
 }
 
@@ -844,6 +902,25 @@ pub(crate) fn ts_index<T: TryFrom<I>, I>(index: I) -> Option<T> {
 
 #[cfg(test)]
 mod tests {
+    /// A parse that takes longer than its limit gives no tree, and the parser
+    /// reads the next text from its start.
+    #[test]
+    fn a_parse_past_its_time_gives_no_tree() {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        let long = "x = f(1, 2)\n".repeat(20_000);
+        let none = std::time::Duration::ZERO;
+        assert!(super::parse_for(&mut parser, long.as_bytes(), none).is_none());
+        let tree = super::parse(&mut parser, "y = 1\n").unwrap();
+        assert_eq!(tree.root_node().end_byte(), 6);
+        assert!(!tree.root_node().has_error());
+        let tree = super::parse(&mut parser, &long).unwrap();
+        assert_eq!(tree.root_node().end_byte(), long.len());
+        assert!(super::parse_time(0) >= std::time::Duration::from_secs(10));
+    }
+
     use super::*;
     #[test]
     fn full_relative_path_survives_stem_creation() {

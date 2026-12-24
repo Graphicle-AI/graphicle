@@ -1739,9 +1739,7 @@ pub fn escape_csharp_contextual_names(source: &[u8]) -> Option<Vec<u8>> {
         .set_language(&tree_sitter_c_sharp::LANGUAGE.into())
         .ok()?;
     let mut has_error = |bytes: &[u8]| {
-        parser
-            .parse(bytes, None)
-            .is_none_or(|t| t.root_node().has_error())
+        crate::extractors::base::parse(&mut parser, bytes).is_none_or(|t| t.root_node().has_error())
     };
     if !has_error(source) {
         return None;
@@ -1801,14 +1799,20 @@ pub fn normalize_csharp_verbatim_interpolation(source: &[u8]) -> Option<Vec<u8>>
     parser
         .set_language(&tree_sitter_c_sharp::LANGUAGE.into())
         .ok()?;
-    if !parser.parse(source, None)?.root_node().has_error() {
+    if !crate::extractors::base::parse(&mut parser, source)?
+        .root_node()
+        .has_error()
+    {
         return None;
     }
     let mut masked = source.to_vec();
     for start in offsets {
         masked[start..start + 2].fill(b' ');
     }
-    (!parser.parse(&masked, None)?.root_node().has_error()).then_some(masked)
+    (!crate::extractors::base::parse(&mut parser, &masked)?
+        .root_node()
+        .has_error())
+    .then_some(masked)
 }
 /// `_ejs_mask_non_script`: blank an EJS template down to the JavaScript a
 /// parser can read. Code tags (`<% %>`, `<%_ %>`) and JS `<script>` bodies are
