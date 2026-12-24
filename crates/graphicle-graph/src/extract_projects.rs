@@ -22,9 +22,23 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
+/// Whether a source that a project's own file leads to may be read for it: a
+/// regular file on this machine that no link leads out of `boundary`, the
+/// folder being extracted. The scan leaves out such links, so what is beside
+/// a view or below its project is held to the same rule.
+fn readable(path: &Path, boundary: Option<&Path>) -> bool {
+    crate::fsutil::may_follow(path)
+        && std::fs::metadata(path).is_ok_and(|file| file.is_file())
+        && boundary.is_none_or(|root| crate::detect_ignore::resolves_under_root(path, root))
+}
 fn read(path: &Path, kind: &str) -> Result<String> {
-    let bytes = std::fs::read(path).map_err(|_| format!("cannot read {}", path.display()))?;
-    if bytes.len() > 2 * 1024 * 1024 {
+    use std::io::Read;
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
+        .map_err(|_| format!("cannot read {}", path.display()))?;
+    if bytes.len() as u64 > LIMIT {
         return Err(format!("{kind} file too large").into());
     }
     let source = String::from_utf8_lossy(&bytes).into_owned();
@@ -476,13 +490,13 @@ pub fn binding_refs(value: &str) -> (Option<String>, Option<String>) {
         converter.filter(|p| !p.is_empty()),
     )
 }
-pub fn codebehind_path(path: &Path) -> Option<PathBuf> {
+pub fn codebehind_path(path: &Path, boundary: Option<&Path>) -> Option<PathBuf> {
     let expected = path.with_extension(format!(
         "{}.cs",
         path.extension().unwrap_or_default().to_string_lossy()
     ));
     if crate::inputs::exists(&expected) {
-        return Some(expected);
+        return readable(&expected, boundary).then_some(expected);
     }
     let name = expected.file_name()?.to_string_lossy().to_lowercase();
     crate::inputs::listing(path.parent().unwrap_or(Path::new(".")));
@@ -498,13 +512,15 @@ pub fn codebehind_path(path: &Path) -> Option<PathBuf> {
                 && !crate::fsutil::entry_points_remote(e)
         })
         .map(|e| e.path())
+        .filter(|path| readable(path, boundary))
         .min_by(|a, b| a.file_name().cmp(&b.file_name()))
 }
 pub fn codebehind_symbols(
     path: &Path,
     class: Option<&str>,
+    boundary: Option<&Path>,
 ) -> (Option<Value>, BTreeMap<String, Value>, Vec<Value>) {
-    let Some(cb) = codebehind_path(path) else {
+    let Some(cb) = codebehind_path(path, boundary) else {
         return (None, BTreeMap::new(), vec![]);
     };
     // Its content is read: noted, since the scan may not list it.
@@ -655,7 +671,9 @@ pub fn csharp_viewmodels(path: &Path, boundary: Option<&Path>) -> BTreeMap<Strin
                     && !crate::detect_types::is_noise_dir(&name, None)
                 {
                     dirs.push(e.path());
-                } else if name.ends_with(".cs") {
+                } else if name.ends_with(".cs")
+                    && readable(&e.path(), Some(boundary.unwrap_or(&root)))
+                {
                     files.push(e.path());
                 }
             }
@@ -775,7 +793,7 @@ fn xaml(path: &Path, boundary: Option<&Path>) -> Result<Value> {
         .attributes()
         .find(|a| a.name() == "Class" && !a.value().is_empty())
         .map(|a| a.value().trim());
-    let (class, methods, method_edges) = codebehind_symbols(path, class_name);
+    let (class, methods, method_edges) = codebehind_symbols(path, class_name, boundary);
     if let Some(name) = class_name {
         let id = if let Some(c) = &class {
             out.existing_node(c);
