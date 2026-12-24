@@ -67,24 +67,49 @@ pub fn chosen_folder_leads_away(folder: &Path) -> bool {
     fsutil::chosen_folder_leads_away(folder)
 }
 
-/// The shares the user named to start this process: in its arguments (a
-/// path, or `--option=path`) and its environment (`USERPROFILE`,
-/// `GRAPHICLE_OUT`). The file names Git's hook hands to the rebuild are the
-/// repository's.
+/// Whether an environment variable of this name holds a folder or a file the
+/// user set: a home, a folder of the system, a setting of Graphicle's. Others
+/// can repeat what a repository says (`GRAPHICLE_CHANGED`, the file names
+/// Git's hook hands to the rebuild; `GIT_AUTHOR_NAME` in a hook of Git's).
+fn names_a_folder(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    !name.starts_with("GRAPHICLE_CHANGED")
+        && (name.starts_with("GRAPHICLE_")
+            || ["_HOME", "_DIR", "_ROOT"]
+                .iter()
+                .any(|end| name.ends_with(end))
+            || [
+                "HOME",
+                "USERPROFILE",
+                "HOMESHARE",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "PROGRAMDATA",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_CONFIG_SYSTEM",
+                "PWD",
+                "TEMP",
+                "TMP",
+                "TMPDIR",
+            ]
+            .contains(&name.as_str()))
+}
+
+/// The shares the user named to start this process: in the options of its
+/// command line that take a path (`--graph X`, `--folder=X`) and in its
+/// environment ([`names_a_folder`]). An argument without an option is a path
+/// only by the command's definition: the engine's command line asks
+/// `cli::path_arguments`, and another program names the folder it was given
+/// ([`choose_folder`]). The text of a question is never one.
 fn given_at_start() -> &'static BTreeSet<String> {
     static GIVEN: OnceLock<BTreeSet<String>> = OnceLock::new();
     GIVEN.get_or_init(|| {
-        let arguments = std::env::args_os().skip(1).flat_map(|argument| {
-            let value = argument
-                .to_str()
-                .and_then(|text| text.split_once('='))
-                .map(|(_, value)| value.into());
-            std::iter::once(argument).chain(value)
-        });
+        let arguments: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
         let environment = std::env::vars_os()
-            .filter(|(name, _)| !name.to_string_lossy().starts_with("GRAPHICLE_CHANGED"))
+            .filter(|(name, _)| names_a_folder(&name.to_string_lossy()))
             .map(|(_, value)| value);
-        arguments
+        option_paths(&arguments)
+            .into_iter()
             .chain(environment)
             .map(PathBuf::from)
             .filter(|path| fsutil::is_unc_like(path))
@@ -93,8 +118,29 @@ fn given_at_start() -> &'static BTreeSet<String> {
     })
 }
 
+/// The values of the options among `arguments` that take a path in this
+/// command line or in that of the `graphicle` program.
+fn option_paths(arguments: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    const PROGRAM_OPTIONS: [&str; 5] = ["config", "config-path", "data-dir", "folder", "project"];
+    let takes_path = |option: &str| {
+        crate::cli::PATH_OPTIONS.contains(&option) || PROGRAM_OPTIONS.contains(&option)
+    };
+    let mut found = vec![];
+    for (at, argument) in arguments.iter().enumerate() {
+        let Some(option) = argument.to_str().and_then(|text| text.strip_prefix("--")) else {
+            continue;
+        };
+        match option.split_once('=') {
+            Some((name, value)) if takes_path(name) => found.push(value.into()),
+            None if takes_path(option) => found.extend(arguments.get(at + 1).cloned()),
+            _ => {}
+        }
+    }
+    found
+}
+
 /// Whether `path` is local or on a share the user chose in this process: the
-/// share of the working folder, one named in the arguments or the
+/// share of the working folder, one named in the options or the
 /// environment, or one of a folder named since ([`choose_folder`]). Judged on
 /// its text alone.
 pub fn is_chosen(path: &Path) -> bool {
@@ -446,6 +492,49 @@ mod tests {
         // Naming a local folder chooses no share.
         choose_folder(Path::new("/work/repo"));
         assert!(!is_chosen(Path::new("//work/repo/a.py")));
+    }
+
+    #[test]
+    fn text_in_arguments_and_environment_chooses_no_share() {
+        let paths = |line: &[&str]| {
+            let line: Vec<std::ffi::OsString> = line.iter().map(Into::into).collect();
+            option_paths(&line)
+        };
+        let share = "//nas/work/repo";
+        for line in [
+            &["ask", share][..],
+            &["explain", share, "--seed", share],
+            &["recall", "--query=//nas/work/repo", "--label", share],
+        ] {
+            assert!(paths(line).is_empty(), "{line:?}");
+        }
+        for line in [
+            &["graph", "query", "x", "--graph", share][..],
+            &["mcp", "--data-dir=//nas/work/repo"],
+            &["--config", share, "ask", "x"],
+            &["review", "--folder", share],
+        ] {
+            assert_eq!(paths(line), [share], "{line:?}");
+        }
+        for name in [
+            "USERPROFILE",
+            "HomeShare",
+            "GRAPHICLE_OUT",
+            "CLAUDE_PROJECT_DIR",
+            "XDG_CONFIG_HOME",
+            "Temp",
+        ] {
+            assert!(names_a_folder(name), "{name}");
+        }
+        for name in [
+            "GRAPHICLE_CHANGED",
+            "GRAPHICLE_CHANGED_JSON",
+            "GIT_AUTHOR_NAME",
+            "GIT_REFLOG_ACTION",
+            "CLAUDE_FILE_PATHS",
+        ] {
+            assert!(!names_a_folder(name), "{name}");
+        }
     }
 
     #[test]

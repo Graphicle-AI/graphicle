@@ -66,6 +66,34 @@ fn questions(times: usize) -> Vec<Value> {
     ]
 }
 
+/// Lists longer than a question takes are refused by name, for the filters of
+/// a query and for the relations of `affected`; as many as it takes are used.
+fn assert_lists_have_a_limit(ask: &mut dyn FnMut(&Value) -> Value) {
+    let names = |n: usize| (0..n).map(|i| format!("r{i}")).collect::<Vec<_>>();
+    for (tool, field, subject, refusal) in [
+        (
+            "query_graph",
+            "context_filter",
+            "question",
+            "context filters",
+        ),
+        ("affected", "relations", "target", "relations"),
+    ] {
+        let mut text = |n: usize| {
+            let mut arguments = json!({field: names(n)});
+            arguments[subject] = json!("gamma");
+            let answer = ask(&request(tool, arguments));
+            let text = answer["result"]["content"][0]["text"].as_str();
+            text.unwrap_or_else(|| panic!("{answer}")).to_string()
+        };
+        let refused = format!("error: more than 100 {refusal}; name fewer");
+        for n in [101, 100_000] {
+            assert_eq!(text(n), refused);
+        }
+        assert!(!text(100).starts_with("error"), "{tool}");
+    }
+}
+
 fn short() -> Value {
     request("get_node", json!({"label":"alpha.beta.gamma.alpha.beta"}))
 }
@@ -112,6 +140,7 @@ fn a_very_long_name_is_answered_over_stdio() {
         );
         assert_found(&ask(&short()));
     }
+    assert_lists_have_a_limit(&mut ask);
 }
 
 #[test]
@@ -142,7 +171,7 @@ fn a_very_long_name_is_answered_over_http() {
             break rest.split('/').next().unwrap().to_string();
         }
     };
-    let ask = |body: &Value| -> Value {
+    let mut ask = |body: &Value| -> Value {
         let body = body.to_string();
         let mut stream = TcpStream::connect(&address).expect("the server ended");
         stream
@@ -172,4 +201,5 @@ fn a_very_long_name_is_answered_over_http() {
         );
         assert_found(&ask(&short()));
     }
+    assert_lists_have_a_limit(&mut ask);
 }

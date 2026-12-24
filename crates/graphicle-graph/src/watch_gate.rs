@@ -237,11 +237,15 @@ impl State {
 /// resolution then reads the workspace's member packages, which may lie
 /// beside the project (`resolution_js::find_workspace_root`). The
 /// package.json is read from disk, never from a running extraction's
-/// cache, and any one that names `workspaces` counts.
-fn workspace_above(watch_root: &Path) -> bool {
+/// cache, and any one that names `workspaces` counts. A link to another
+/// machine is not followed: resolution does not follow it either.
+pub(crate) fn workspace_above(watch_root: &Path) -> bool {
+    use crate::fsutil::{may_follow, read_local};
     watch_root.ancestors().skip(1).any(|dir| {
-        dir.join("pnpm-workspace.yaml").exists()
-            || std::fs::read(detect_manifest::os_path(&dir.join("package.json")))
+        let workspace = dir.join("pnpm-workspace.yaml");
+        let manifest = detect_manifest::os_path(&dir.join("package.json"));
+        (may_follow(&workspace) && workspace.exists())
+            || read_local(Path::new(&manifest))
                 .is_ok_and(|bytes| bytes.windows(12).any(|w| w == b"\"workspaces\""))
     })
 }

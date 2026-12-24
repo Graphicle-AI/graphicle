@@ -23,7 +23,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
     sync::OnceLock,
 };
@@ -46,7 +46,7 @@ const JS_EXTS: &[&str] = &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs",
 const JS_STRIP_DIRS: &[&str] = &["src", "lib"];
 const JS_BUILD_DIRS: &[&str] = &["dist", "lib", "build", "out", "esm", "cjs"];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ecosystem {
     Python,
@@ -184,11 +184,45 @@ impl ExportIndex {
 }
 
 fn owns(ecosystem: Ecosystem, root: &str, module_path: &str) -> bool {
+    module_path
+        .strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(separator(ecosystem)))
+}
+
+fn separator(ecosystem: Ecosystem) -> char {
     match ecosystem {
-        Ecosystem::Python => module_path == root || module_path.starts_with(&format!("{root}.")),
-        Ecosystem::Node | Ecosystem::Go => {
-            module_path == root || module_path.starts_with(&format!("{root}/"))
+        Ecosystem::Python => '.',
+        Ecosystem::Node | Ecosystem::Go => '/',
+    }
+}
+
+/// Every root that would own `module_path` ([`owns`]), the longest first.
+fn roots_above(ecosystem: Ecosystem, module_path: &str) -> impl Iterator<Item = &str> {
+    let shorter = module_path.rmatch_indices(separator(ecosystem));
+    std::iter::once(module_path).chain(shorter.map(|(at, _)| &module_path[..at]))
+}
+
+/// Which package an import root belongs to: the first that names it, so a
+/// module's owner is found without asking each package for each import.
+struct Owners<'a>(HashMap<(Ecosystem, &'a str), usize>);
+
+impl<'a> Owners<'a> {
+    fn of(packages: &'a [PackageIdentity]) -> Self {
+        let mut first = HashMap::new();
+        for (at, package) in packages.iter().enumerate() {
+            for root in &package.import_roots {
+                first
+                    .entry((package.ecosystem, root.as_str()))
+                    .or_insert(at);
+            }
         }
+        Self(first)
+    }
+    /// The place of the first package that owns `module_path`.
+    fn find(&self, ecosystem: Ecosystem, module_path: &str) -> Option<usize> {
+        roots_above(ecosystem, module_path)
+            .filter_map(|root| self.0.get(&(ecosystem, root)).copied())
+            .min()
     }
 }
 
@@ -738,6 +772,10 @@ fn split_requirement(spec: &str) -> Option<(String, String)> {
 }
 
 fn parse_pyproject(relpath: &str, text: &str) -> Option<PackageIdentity> {
+    // The parser takes tables thousands deep, which no stack holds.
+    if !graphicle::toml_within_limits(text) {
+        return None;
+    }
     let doc: toml::Value = toml::from_str(text).ok()?;
     let root = dir_of(relpath);
     let mut dependencies = BTreeMap::new();
@@ -1777,60 +1815,148 @@ fn go_imports(text: &str) -> Vec<ImportSpec> {
     }
     // Qualified identifiers `alias.Name` turn a whole-package import into a
     // named one; Go exports are the capitalised identifiers.
-    for (alias, at) in aliases {
-        // A name too long for a pattern (a line without an import's shape)
-        // keeps its whole-package import.
-        let Ok(pattern) = Regex::new(&format!(
-            r"\b{}\.([A-Z][A-Za-z0-9_]*)",
-            regex::escape(&alias)
-        )) else {
+    let mut names = go_names(text, aliases.iter().map(|(alias, _)| alias.as_str()));
+    let mut room = MAX_GO_NAMES;
+    for (alias, at) in &aliases {
+        let Some(found) = names.get_mut(alias.as_str()).filter(|n| !n.is_empty()) else {
             continue;
         };
-        let mut names: Vec<String> = pattern
-            .captures_iter(text)
-            .map(|c| c[1].to_string())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        if !names.is_empty() {
-            names.sort();
-            out[at].shape = ImportShape::Named(names);
-        }
+        // An import past the limit keeps its whole-package shape.
+        let Some(left) = room.checked_sub(found.len()) else {
+            continue;
+        };
+        room = left;
+        out[*at].shape = ImportShape::Named(found.iter().map(|name| name.to_string()).collect());
     }
     out
 }
 
+/// The most names the imports of one Go file take together: a package is
+/// imported once, so its names count once in a file that compiles.
+const MAX_GO_NAMES: usize = 1_000_000;
+/// The most imports of one Go file whose name is not a word (a folder such as
+/// `yaml-lib`, whose package has another name): each is looked for by itself.
+const MAX_ODD_ALIASES: usize = 100;
+
+/// For each of `aliases` the exported names that stand behind it in `text`
+/// (`alias.Name`), read in one pass.
+fn go_names<'t>(
+    text: &'t str,
+    aliases: impl Iterator<Item = &'t str>,
+) -> HashMap<&'t str, BTreeSet<&'t str>> {
+    static WORD: OnceLock<Regex> = OnceLock::new();
+    let word = WORD.get_or_init(|| Regex::new(r"\w+").unwrap());
+    // Each alias with the end of its last name: `A.A.B` names `A` alone.
+    let mut found: HashMap<&str, (BTreeSet<&str>, usize)> = HashMap::new();
+    let mut odd = 0;
+    for alias in aliases {
+        if found.contains_key(alias) {
+            continue;
+        }
+        let whole = word.find(alias).is_some_and(|w| w.len() == alias.len());
+        let mut names = BTreeSet::new();
+        if !whole {
+            odd += 1;
+            // One too long for a pattern (a line without an import's shape)
+            // keeps its whole-package import.
+            let pattern = format!(r"\b{}\.([A-Z][A-Za-z0-9_]*)", regex::escape(alias));
+            if odd <= MAX_ODD_ALIASES
+                && let Ok(pattern) = Regex::new(&pattern)
+            {
+                let matches = pattern.captures_iter(text);
+                names.extend(matches.filter_map(|c| c.get(1)).map(|name| name.as_str()));
+            }
+        }
+        // An alias that is no word equals none that the pass below meets.
+        found.insert(alias, (names, 0));
+    }
+    let bytes = text.as_bytes();
+    for before in word.find_iter(text) {
+        let start = before.end() + 1;
+        if bytes.get(before.end()) != Some(&b'.')
+            || !bytes.get(start).is_some_and(u8::is_ascii_uppercase)
+        {
+            continue;
+        }
+        if let Some((names, end)) = found.get_mut(before.as_str())
+            && before.start() >= *end
+        {
+            let name = bytes[start..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_');
+            *end = start + name.count();
+            names.insert(&text[start..*end]);
+        }
+    }
+    found
+        .into_iter()
+        .map(|(alias, (names, _))| (alias, names))
+        .collect()
+}
+
+/// The longest module path of an import, in bytes: no file system has a
+/// longer path.
+const MAX_MODULE_PATH: usize = 4_096;
+
 fn imports_of(ecosystem: Ecosystem, text: &str) -> Vec<ImportSpec> {
-    match ecosystem {
+    let mut specs = match ecosystem {
         Ecosystem::Python => python_imports(text),
         Ecosystem::Node => js_imports(text),
         Ecosystem::Go => go_imports(text),
-    }
+    };
+    specs.retain(|spec| spec.module.len() <= MAX_MODULE_PATH);
+    specs
 }
 
-/// Whether a parsed import statement is the one behind the external stub node
-/// the extractor produced.
-fn spec_matches_target(
-    ecosystem: Ecosystem,
-    spec: &ImportSpec,
-    target_id: &str,
-    target_label: &str,
-) -> bool {
-    match ecosystem {
-        Ecosystem::Python => {
-            let id = spec.module.replace('.', "_");
-            id == target_id || target_id == spec.module
+/// The import statements of one file by the external stub node the extractor
+/// produced for each: by the node's id and by its label.
+#[derive(Default)]
+struct Imports {
+    specs: Vec<ImportSpec>,
+    by_id: HashMap<String, Vec<usize>>,
+    by_label: HashMap<String, Vec<usize>>,
+}
+
+impl Imports {
+    fn of(ecosystem: Ecosystem, text: &str) -> Self {
+        let mut out = Self {
+            specs: imports_of(ecosystem, text),
+            ..Self::default()
+        };
+        for (at, spec) in out.specs.iter().enumerate() {
+            let module = spec.module.clone();
+            let (ids, labels) = match ecosystem {
+                Ecosystem::Python => (vec![module.replace('.', "_"), module], vec![]),
+                Ecosystem::Node => {
+                    let package = node_package_of(&module);
+                    let id = sanitize_go_id(&package);
+                    let id = format!("ref_{}", id.trim_start_matches('_'));
+                    (vec![id], vec![package, module])
+                }
+                Ecosystem::Go => {
+                    let id = format!("go_pkg_{}", sanitize_go_id(&module));
+                    (vec![id], vec![module])
+                }
+            };
+            for id in ids {
+                out.by_id.entry(id).or_default().push(at);
+            }
+            for label in labels {
+                out.by_label.entry(label).or_default().push(at);
+            }
         }
-        Ecosystem::Node => {
-            let package = node_package_of(&spec.module);
-            package == target_label
-                || target_id == format!("ref_{}", sanitize_go_id(&package).trim_start_matches('_'))
-                || spec.module == target_label
-        }
-        Ecosystem::Go => {
-            format!("go_pkg_{}", sanitize_go_id(&spec.module)) == target_id
-                || target_label == spec.module
-        }
+        out
+    }
+    /// The statements behind the stub node `id` labelled `label`, in the
+    /// file's order.
+    fn behind(&self, id: &str, label: &str) -> Vec<ImportSpec> {
+        let by_id = self.by_id.get(id).into_iter().flatten();
+        let by_label = self.by_label.get(label).into_iter().flatten();
+        let places: BTreeSet<usize> = by_id.chain(by_label).copied().collect();
+        places
+            .into_iter()
+            .map(|at| self.specs[at].clone())
+            .collect()
     }
 }
 
@@ -2175,7 +2301,14 @@ pub(crate) fn read_below(root: &Path, relpath: &str) -> Option<Vec<u8>> {
 struct Importer<'a> {
     repo: &'a str,
     episode: Option<&'a str>,
-    packages: Vec<PackageIdentity>,
+    packages: &'a [PackageIdentity],
+    owners: Owners<'a>,
+}
+
+/// A repository whose exports imports are linked against.
+struct Exporter<'a> {
+    index: &'a ExportIndex,
+    owners: Owners<'a>,
 }
 
 impl Importer<'_> {
@@ -2190,11 +2323,7 @@ impl Importer<'_> {
             .find_map(|p| {
                 if ecosystem == Ecosystem::Go {
                     // `require example.com/mod v1` covers every package below it.
-                    p.dependencies
-                        .iter()
-                        .filter(|(dep, _)| owns(Ecosystem::Go, dep, &key))
-                        .max_by_key(|(dep, _)| dep.len())
-                        .map(|(_, constraint)| constraint.clone())
+                    roots_above(ecosystem, &key).find_map(|dep| p.dependencies.get(dep).cloned())
                 } else {
                     p.dependencies.get(&key).cloned()
                 }
@@ -2205,14 +2334,7 @@ impl Importer<'_> {
     }
     /// Whether one of the importer's own packages owns `module_path`.
     fn owns_module(&self, ecosystem: Ecosystem, module_path: &str) -> bool {
-        self.packages
-            .iter()
-            .filter(|p| p.ecosystem == ecosystem)
-            .any(|p| {
-                p.import_roots
-                    .iter()
-                    .any(|root| owns(ecosystem, root, module_path))
-            })
+        self.owners.find(ecosystem, module_path).is_some()
     }
     /// Whether the importer's manifests say anything about dependencies.
     fn knows_dependencies(&self, ecosystem: Ecosystem) -> bool {
@@ -2245,18 +2367,28 @@ pub fn link(
     indexes: &[ExportIndex],
     source_of: &SourceLoader<'_>,
 ) -> LinkReport {
+    let packages = package_identities(manifests);
     let importer = Importer {
         repo,
         episode,
-        packages: package_identities(manifests),
+        packages: &packages,
+        owners: Owners::of(&packages),
     };
-    let indexes: Vec<&ExportIndex> = indexes.iter().filter(|i| i.repo != repo).collect();
+    let exporters: Vec<Exporter<'_>> = indexes
+        .iter()
+        .filter(|i| i.repo != repo)
+        .map(|index| Exporter {
+            index,
+            owners: Owners::of(&index.packages),
+        })
+        .collect();
+    let mut recovery: HashMap<Ecosystem, Recovery<'_>> = HashMap::new();
     let mut report = LinkReport {
         repo: repo.to_string(),
         episode: episode.map(str::to_string),
         ..Default::default()
     };
-    let mut sources: BTreeMap<String, Option<Vec<ImportSpec>>> = BTreeMap::new();
+    let mut sources: BTreeMap<String, Option<Imports>> = BTreeMap::new();
     let mut seen_edges: BTreeSet<(String, String, String)> = BTreeSet::new();
     let mut seen_unresolved: BTreeSet<(String, String, Option<String>, String)> = BTreeSet::new();
     // (source node, external target) pairs; a multigraph may repeat them.
@@ -2288,7 +2420,7 @@ pub fn link(
             match text {
                 Some(text) => {
                     report.files_with_source += 1;
-                    let specs = crate::contained(|| imports_of(ecosystem, &text));
+                    let specs = crate::contained(|| Imports::of(ecosystem, &text));
                     if specs.is_none() {
                         report.failed_files.push(relpath.clone());
                     }
@@ -2308,23 +2440,22 @@ pub fn link(
             relpath: Some(relpath.clone()),
         };
         let candidates: Vec<ImportSpec> = match specs {
-            Some(specs) => specs
-                .iter()
-                .filter(|s| spec_matches_target(ecosystem, s, &target_id, &target_label))
-                .cloned()
-                .collect(),
+            Some(specs) => specs.behind(&target_id, &target_label),
             None => vec![],
         };
         let recovered = candidates.is_empty();
         let candidates = if recovered {
-            recover_specs(ecosystem, &indexes, &target_id, &target_label)
+            recovery
+                .entry(ecosystem)
+                .or_insert_with(|| Recovery::of(ecosystem, &exporters))
+                .specs(&target_id, &target_label)
         } else {
             candidates
         };
         for spec in candidates {
             resolve_spec(
                 &importer,
-                &indexes,
+                &exporters,
                 ecosystem,
                 &from,
                 &spec,
@@ -2339,44 +2470,56 @@ pub fn link(
 }
 
 /// Without source text the module path is recovered from the stub id when
-/// exactly one exported module path maps onto it.
-fn recover_specs(
+/// exactly one exported module path maps onto it: the exported module paths
+/// by the stub's id (Node: its label).
+struct Recovery<'a> {
     ecosystem: Ecosystem,
-    indexes: &[&ExportIndex],
-    target_id: &str,
-    target_label: &str,
-) -> Vec<ImportSpec> {
-    let mut matches: BTreeSet<String> = BTreeSet::new();
-    for index in indexes {
-        for module_path in index.modules.keys() {
-            let hit = match ecosystem {
-                Ecosystem::Python => module_path.replace('.', "_") == target_id,
-                Ecosystem::Node => module_path == target_label,
-                Ecosystem::Go => format!("go_pkg_{}", sanitize_go_id(module_path)) == target_id,
+    modules: HashMap<String, BTreeSet<&'a str>>,
+}
+
+impl<'a> Recovery<'a> {
+    fn of(ecosystem: Ecosystem, exporters: &[Exporter<'a>]) -> Self {
+        let mut modules: HashMap<String, BTreeSet<&str>> = HashMap::new();
+        for module_path in exporters.iter().flat_map(|e| e.index.modules.keys()) {
+            let key = match ecosystem {
+                Ecosystem::Python => module_path.replace('.', "_"),
+                Ecosystem::Node => module_path.clone(),
+                Ecosystem::Go => format!("go_pkg_{}", sanitize_go_id(module_path)),
             };
-            if hit {
-                matches.insert(module_path.clone());
-            }
+            modules.entry(key).or_default().insert(module_path);
         }
+        Self { ecosystem, modules }
     }
-    if matches.is_empty() && ecosystem == Ecosystem::Node && !target_label.is_empty() {
-        matches.insert(target_label.to_string());
+
+    fn specs(&self, target_id: &str, target_label: &str) -> Vec<ImportSpec> {
+        let node = self.ecosystem == Ecosystem::Node;
+        let key = if node { target_label } else { target_id };
+        let mut matches: Vec<&str> = self
+            .modules
+            .get(key)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        if matches.is_empty() && node && !target_label.is_empty() {
+            matches.push(target_label);
+        }
+        matches
+            .into_iter()
+            .map(|module| ImportSpec {
+                module: module.to_string(),
+                shape: ImportShape::Whole,
+                line: 0,
+                alias: None,
+            })
+            .collect()
     }
-    matches
-        .into_iter()
-        .map(|module| ImportSpec {
-            module,
-            shape: ImportShape::Whole,
-            line: 0,
-            alias: None,
-        })
-        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_spec(
     importer: &Importer<'_>,
-    indexes: &[&ExportIndex],
+    exporters: &[Exporter<'_>],
     ecosystem: Ecosystem,
     from: &EdgeEnd,
     spec: &ImportSpec,
@@ -2418,9 +2561,12 @@ fn resolve_spec(
             });
         }
     };
-    let claimants: Vec<(&ExportIndex, &PackageIdentity)> = indexes
+    let claimants: Vec<(&ExportIndex, &PackageIdentity)> = exporters
         .iter()
-        .filter_map(|index| index.claims(ecosystem, &spec.module).map(|p| (*index, p)))
+        .filter_map(|exporter| {
+            let owner = exporter.owners.find(ecosystem, &spec.module)?;
+            Some((exporter.index, exporter.index.packages.get(owner)?))
+        })
         .collect();
     if claimants.is_empty() {
         let declared = importer.declares(ecosystem, &package);
@@ -3639,6 +3785,102 @@ mod tests {
         assert_eq!(go[1].module, "github.com/o/r/v2");
         assert_eq!(go[1].alias.as_deref(), Some("r"));
         assert_eq!(go[1].shape, ImportShape::Named(vec!["New".into()]));
+    }
+
+    /// The names behind each alias are those a search for `alias.Name` finds,
+    /// one search for each import.
+    #[test]
+    fn go_names_are_those_of_one_search_for_each_alias() {
+        let searched = |text: &str, alias: &str| -> Vec<String> {
+            let pattern = format!(r"\b{}\.([A-Z][A-Za-z0-9_]*)", regex::escape(alias));
+            let pattern = Regex::new(&pattern).unwrap();
+            let names: BTreeSet<_> = pattern
+                .captures_iter(text)
+                .map(|found| found[1].to_string())
+                .collect();
+            names.into_iter().collect()
+        };
+        let text = "a.B a.B_c1 xa.C a.a.D é.E éa.F a.é.G A.A.B A.B.A.C a-b.H a-b.H.I b.J. K.\n\
+            (yaml.Marshal) yaml .X yaml. Y yaml.z yaml.Z\u{e9} _.N x_.O 1.P a..Q .R \u{301}a.S a\u{301}.T";
+        let aliases = [
+            "a", "A", "B", "D", "é", "éa", "a-b", "b", "yaml", "_", "x_", "1", "", "-", "a.a",
+            "missing", "a\u{301}", "a",
+        ];
+        let read = go_names(text, aliases.into_iter());
+        for alias in aliases {
+            let names: Vec<String> = read[alias].iter().map(|n| n.to_string()).collect();
+            assert_eq!(names, searched(text, alias), "{alias:?}");
+        }
+        // Imports of one name each take its names; past the limit the import
+        // stays one of the whole package.
+        let twice = "import a \"x.y/1\"\nimport a \"x.y/2\"\nvar _ = a.B\n";
+        for spec in go_imports(twice) {
+            assert_eq!(spec.shape, ImportShape::Named(vec!["B".into()]));
+        }
+        let many: String = (0..2_000)
+            .map(|i| format!("import a \"x.y/{i}\"\n"))
+            .chain((0..1_000).map(|i| format!("a.B{i}\n")))
+            .collect();
+        let named = go_imports(&many)
+            .iter()
+            .filter(|spec| matches!(spec.shape, ImportShape::Named(_)))
+            .count();
+        assert_eq!(named, 1_000);
+    }
+
+    /// The package that owns a module path is the first with a root at or
+    /// above it, as [`ExportIndex::claims`] finds it package by package.
+    #[test]
+    fn owners_are_found_as_package_by_package() {
+        let package = |ecosystem, roots: &[&str]| PackageIdentity {
+            ecosystem,
+            name: String::new(),
+            version: None,
+            root: String::new(),
+            manifest: String::new(),
+            import_roots: roots.iter().map(|r| r.to_string()).collect(),
+            dependencies: BTreeMap::new(),
+            exports_map: BTreeMap::new(),
+            main: None,
+            source_prefix: None,
+        };
+        let index = ExportIndex {
+            packages: vec![
+                package(Ecosystem::Go, &["x.y/a/b"]),
+                package(Ecosystem::Go, &["x.y/a", "x.y/c"]),
+                package(Ecosystem::Python, &["a", "x"]),
+                package(Ecosystem::Node, &["@s/p", "x.y"]),
+                package(Ecosystem::Go, &["x.y", ""]),
+            ],
+            ..Default::default()
+        };
+        let owners = Owners::of(&index.packages);
+        for ecosystem in [Ecosystem::Go, Ecosystem::Python, Ecosystem::Node] {
+            for path in [
+                "x.y/a/b/c",
+                "x.y/a/b",
+                "x.y/a/bc",
+                "x.y/a",
+                "x.y",
+                "x",
+                "x.yz",
+                "a.b.c",
+                "a",
+                "ab",
+                "@s/p/q",
+                "@s/p",
+                "@s",
+                "",
+                "/x",
+                ".a",
+            ] {
+                assert_eq!(
+                    owners.find(ecosystem, path).map(|at| &index.packages[at]),
+                    index.claims(ecosystem, path),
+                    "{ecosystem:?} {path}"
+                );
+            }
+        }
     }
 
     #[test]

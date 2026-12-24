@@ -521,6 +521,9 @@ pub fn format_affected(
     depth: i64,
     root: Option<&Path>,
 ) -> Result<String> {
+    if relations.len() > crate::serve_text::MAX_FILTERS {
+        return Ok("error: more than 100 relations; name fewer".into());
+    }
     let Some(seed) = resolve_seed(graph, query, root)? else {
         return Ok(format!(
             "No unique node match for {}",
@@ -530,7 +533,14 @@ pub fn format_affected(
     let hits = affected_nodes(graph, &seed, relations, depth)?;
     let mut lines = vec![
         format!("Affected nodes for {}", node_label(graph, &seed)?),
-        format!("Relations: {}", relations.join(", ")),
+        format!(
+            "Relations: {}",
+            relations
+                .iter()
+                .map(|relation| crate::serve_text::named(relation))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         format!("Depth: {depth}"),
     ];
     if hits.is_empty() {

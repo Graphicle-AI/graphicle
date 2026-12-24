@@ -57,6 +57,8 @@ mod detect_ignore;
 /// How deep a PDF's pages and forms nest, asked before its text is read.
 #[doc(hidden)]
 pub mod pdf_forms;
+mod pdf_open;
+mod pdf_unpack;
 /// The checks that keep a path a scanned repository names from reaching
 /// another machine (GHSA-g6c9-j4vm-mwq4), for the program as well.
 pub mod path_guard {
@@ -184,6 +186,8 @@ mod serve_prs;
 /// `importers`, `tests`, `outline` (Graphify 0.9.127, dcea6295).
 pub mod terminal_text;
 pub mod terse;
+mod toml_text;
+pub use toml_text::within_limits as toml_within_limits;
 // Internal search/traversal stages shared with first-party extension crates;
 // not part of the documented API.
 #[doc(hidden)]
@@ -211,6 +215,7 @@ mod watch_reconcile;
 pub mod wiki;
 #[cfg(windows)]
 mod win;
+mod workbook_limits;
 
 #[cfg(test)]
 mod hardening_tests;

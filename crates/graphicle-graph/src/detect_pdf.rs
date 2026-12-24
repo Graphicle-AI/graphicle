@@ -4,7 +4,10 @@
 //! (`/W`) and a predictor's row (`/Columns`) say, and the font reader adds one
 //! entry for each code of a character map's ranges. A small file can ask for
 //! terabytes that way, and a refused allocation ends the process. Such a file
-//! is reported as one that cannot be read.
+//! is reported as one that cannot be read, and so is one that unpacks to more
+//! than is read of a document: while it is opened ([`crate::pdf_open`]), or
+//! page by page ([`crate::pdf_forms`]).
+use crate::pdf_unpack::unpacked;
 use pdf_extract::{Dictionary, Document, Object, OutputError, PlainTextOutput};
 
 /// The largest field width of a cross-reference stream (real ones are at
@@ -15,7 +18,7 @@ const MAX_COLUMNS: i64 = 1 << 20;
 /// Colour components and bits of a sample.
 const MAX_SAMPLE: i64 = 64;
 /// The codes the ranges of one character map may name: more than Unicode has.
-const MAX_CODES: u64 = 1 << 21;
+pub(crate) const MAX_CODES: u64 = 1 << 21;
 /// The codes of all fonts' maps together: 256 fonts that map every two-byte
 /// code.
 const MAX_TOTAL_CODES: u64 = 1 << 24;
@@ -26,6 +29,7 @@ fn checked(bytes: &[u8]) -> std::result::Result<Document, String> {
     if !numbers_within_limits(bytes) {
         return Err("a size it states is out of range".into());
     }
+    crate::pdf_open::within_limits(bytes)?;
     let error = |e: pdf_extract::Error| OutputError::from(e).to_string();
     let mut document = Document::load_mem(bytes).map_err(error)?;
     if document.is_encrypted() {
@@ -35,7 +39,7 @@ fn checked(bytes: &[u8]) -> std::result::Result<Document, String> {
         return Err("a character map in it names too many codes".into());
     }
     if !crate::pdf_forms::nests_within_limits(&document) {
-        return Err("its pages nest too deep".into());
+        return Err("its pages nest too deep or take too much to read".into());
     }
     Ok(document)
 }
@@ -67,7 +71,7 @@ fn is_space(byte: u8) -> bool {
 }
 
 /// `bytes` after white space and comments.
-fn after_space(mut bytes: &[u8]) -> &[u8] {
+pub(crate) fn after_space(mut bytes: &[u8]) -> &[u8] {
     loop {
         bytes = &bytes[bytes.iter().take_while(|b| is_space(**b)).count()..];
         if bytes.first() != Some(&b'%') {
@@ -107,7 +111,7 @@ fn name(bytes: &[u8]) -> (Vec<u8>, &[u8]) {
 
 /// The integer `bytes` begins with (a larger one than `i64` holds counts as
 /// the largest), and what comes after.
-fn integer(bytes: &[u8]) -> Option<(i64, &[u8])> {
+pub(crate) fn integer(bytes: &[u8]) -> Option<(i64, &[u8])> {
     let sign = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
     let digits = bytes[sign..]
         .iter()
@@ -180,11 +184,8 @@ fn character_maps_within_limits(document: &Document) -> bool {
             let codes = *known
                 .entry(*id)
                 .or_insert_with(|| match document.get_object(*id) {
-                    Ok(Object::Stream(stream)) => codes_of(
-                        &stream
-                            .decompressed_content()
-                            .unwrap_or_else(|_| stream.content.clone()),
-                    ),
+                    Ok(Object::Stream(stream)) => unpacked(stream, crate::pdf_forms::MAX_MAP)
+                        .map_or(u64::MAX, |map| codes_of(&map)),
                     _ => 0,
                 });
             total = total.saturating_add(codes);
@@ -199,7 +200,7 @@ fn character_maps_within_limits(document: &Document) -> bool {
 /// The codes the `beginbfrange` sections of the character map `map` name;
 /// `u64::MAX` for a section spelled in a way no producer writes (a comment or
 /// a string in parentheses where a code belongs), whose size is not known.
-fn codes_of(map: &[u8]) -> u64 {
+pub(crate) fn codes_of(map: &[u8]) -> u64 {
     const BEGIN: &[u8] = b"beginbfrange";
     let mut codes = 0u64;
     let mut rest = map;

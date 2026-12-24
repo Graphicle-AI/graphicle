@@ -843,3 +843,27 @@ fn a_tracked_file_behind_a_linked_folder_is_not_read() {
     assert_eq!(synced["files"], 2, "{synced}");
     assert!(!synced.to_string().contains("linked"), "{synced}");
 }
+
+/// A folder whose ignore file holds a line that is no pattern is left out of
+/// a sync, which names the file and goes on; in the synced folder itself the
+/// file stops the sync, with its name.
+#[test]
+fn a_sync_names_the_ignore_file_it_does_not_read() {
+    let mut f = Fixture::new(Limits::default());
+    let braces = format!("{}a{}", "{".repeat(100_000), "}".repeat(100_000));
+    f.write("a.py", "def a():\n    return 1\n");
+    f.write("odd/b.py", "def b():\n    return 1\n");
+    f.write("odd/.gitignore", &braces);
+    let synced = f.sync().unwrap();
+    assert_eq!(synced["files"], 1, "{synced}");
+    assert_eq!(
+        synced["skipped"],
+        json!([{"path":"odd/.gitignore","reason":"The folder is not read: its ignore file has a line that is no ignore pattern (line 1 is longer than 4,096 bytes); take the line out"}])
+    );
+    f.write(".ignore", "{a,".repeat(60));
+    let error = f.sync().unwrap_err().to_string();
+    assert!(
+        error.contains(".ignore has a line that is no ignore pattern (line 1 holds"),
+        "{error}"
+    );
+}

@@ -411,15 +411,14 @@ impl Configuration {
                 .to_lowercase()
                 .as_str(),
         );
-        if local.is_file() && !allow {
+        // It comes with the project, so a link there to another machine is not
+        // followed (GHSA-g6c9-j4vm-mwq4).
+        let local = Some(local)
+            .filter(|local| !crate::fsutil::chosen_folder_leads_away(local) && local.is_file());
+        if let Some(local) = local.filter(|_| !allow) {
             d.stderr.push(format!("[graphicle] WARNING: ignoring project-local {} (custom providers control where your corpus and API key are sent). Set GRAPHICLE_ALLOW_LOCAL_PROVIDERS=1 to load it.",local.display()))
         }
-        let sources = if allow {
-            vec![local, global]
-        } else {
-            vec![global]
-        };
-        for path in sources {
+        for path in local.filter(|_| allow).into_iter().chain([global]) {
             let Some(data) = std::fs::read_to_string(path)
                 .ok()
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())

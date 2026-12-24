@@ -1,14 +1,17 @@
 // Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/detect.py
 //! Native Office/PDF readers used by the translated discovery pipeline.
-use crate::{Result, fsutil, google_workspace, paths};
-use calamine::{Cell, Data, DataRef, Reader, Xlsx, XlsxError, open_workbook};
+use crate::{
+    Result, fsutil, google_workspace, paths,
+    workbook_limits::{self, MAX_CELLS, Workbook},
+};
+use calamine::{Cell, Data, DataRef, Reader, XlsxError};
 use roxmltree::Node;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
-    io::{BufReader, Read},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -329,7 +332,9 @@ impl Rendered {
     }
     /// Count `cells` cells of `text`, before they are written.
     fn add(&mut self, text: &str, cells: usize) -> Result<()> {
-        let bytes = (text.len() as u64 + 3).saturating_mul(cells as u64);
+        self.take((text.len() as u64 + 3).saturating_mul(cells as u64))
+    }
+    fn take(&mut self, bytes: u64) -> Result<()> {
         self.bytes = self.bytes.saturating_add(bytes);
         if self.bytes > self.limit {
             return Err("rendered table text cap".into());
@@ -372,6 +377,7 @@ fn docx_table_lines(
         if before > MAX_COLUMNS {
             return Err("Invalid DOCX grid offset".into());
         }
+        rendered.add("", before)?;
         let empty: std::rc::Rc<str> = "".into();
         let mut grid = vec![empty.clone(); before];
         for cell in row.children().filter(|n| docx_is(*n, "tc")) {
@@ -421,6 +427,7 @@ fn sheet_dimensions(path: &Path) -> HashMap<String, u32> {
             .filter_map(|n| Some((attr(n, "Id")?, attr(n, "Target")?)))
             .collect();
         let mut out = HashMap::new();
+        let mut widths = HashMap::new();
         for sheet in wb.descendants().filter(|n| named(*n, "sheet")) {
             if let (Some(name), Some(target)) = (
                 attr(sheet, "name"),
@@ -431,28 +438,37 @@ fn sheet_dimensions(path: &Path) -> HashMap<String, u32> {
                 } else {
                     paths::normpath(&format!("xl/{target}"))
                 };
-                if let Ok(xml) = xml_member(&mut archive, &part)
-                    && let Ok(doc) = parse_xml_part(&xml)
-                    && let Some(reference) = doc
-                        .descendants()
-                        .find(|n| named(*n, "dimension"))
-                        .and_then(|n| attr(n, "ref"))
-                {
-                    let last = reference.rsplit(':').next().unwrap_or(reference);
-                    let col =
-                        last.chars()
-                            .filter(|c| c.is_ascii_alphabetic())
-                            .fold(0u32, |n, c| {
-                                n.saturating_mul(26)
-                                    .saturating_add(c.to_ascii_uppercase() as u32 - 'A' as u32 + 1)
-                            });
-                    out.insert(name.into(), col.min(16384));
+                let width = widths
+                    .entry(part)
+                    .or_insert_with_key(|part| stated_width(&mut archive, part));
+                if let Some(width) = width {
+                    out.insert(name.into(), *width);
                 }
             }
         }
         Ok(out)
     };
     parse().unwrap_or_default()
+}
+/// The last column that the worksheet `part` says it uses. It says so before
+/// the cells, which are not read here.
+fn stated_width(archive: &mut zip::ZipArchive<File>, part: &str) -> Option<u32> {
+    let mut start = Vec::new();
+    let member = archive.by_name(part).ok()?;
+    member.take(1 << 20).read_to_end(&mut start).ok()?;
+    let start = String::from_utf8_lossy(&start);
+    let element = format!("<dimension {}/>", workbook_limits::dimension(&start)?);
+    let element = parse_xml_part(&element).ok()?;
+    let reference = attr(element.root_element(), "ref")?;
+    let last = reference.rsplit(':').next().unwrap_or(reference);
+    let column = last
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .fold(0u32, |n, c| {
+            n.saturating_mul(26)
+                .saturating_add(c.to_ascii_uppercase() as u32 - 'A' as u32 + 1)
+        });
+    Some(column.min(16384))
 }
 fn cell_string(value: &Data) -> String {
     match value {
@@ -499,11 +515,8 @@ fn cell_string(value: &Data) -> String {
 }
 /// The non-empty cells of a sheet in row and column order, a cell given twice
 /// in the order the sheet gives it; none for a chart or another part that is
-/// no worksheet.
-fn sheet_cells<'a>(
-    workbook: &'a mut Xlsx<BufReader<File>>,
-    name: &str,
-) -> Result<Vec<Cell<DataRef<'a>>>> {
+/// no worksheet. An error past [`MAX_CELLS`].
+fn sheet_cells<'a>(workbook: &'a mut Workbook, name: &str) -> Result<Vec<Cell<DataRef<'a>>>> {
     let mut reader = match workbook.worksheet_cells_reader(name) {
         Ok(reader) => reader,
         Err(XlsxError::NotAWorksheet(_)) => return Ok(vec![]),
@@ -512,6 +525,9 @@ fn sheet_cells<'a>(
     let mut cells = Vec::new();
     while let Some(cell) = reader.next_cell().map_err(crate::Error::from)? {
         if !matches!(cell.get_value(), DataRef::Empty) {
+            if cells.len() == MAX_CELLS {
+                return Err("the sheet has more than 16,777,216 cells".into());
+            }
             cells.push(cell);
         }
     }
@@ -523,7 +539,7 @@ pub fn xlsx_to_markdown(path: &Path, limits: DocumentLimits) -> String {
         return String::new();
     }
     let convert = || -> Result<String> {
-        let mut workbook: Xlsx<_> = open_workbook(path).map_err(|e: XlsxError| e.to_string())?;
+        let mut workbook = workbook_limits::open(path)?;
         let dimensions = sheet_dimensions(path);
         let mut sections = Vec::new();
         let mut rendered = Rendered::new(limits);
@@ -645,6 +661,8 @@ fn table_header_ranges(path: &Path) -> HashMap<String, (u32, u32, u32)> {
     };
     read().unwrap_or_default()
 }
+/// The most bytes of the nodes and edges made of one workbook's structure.
+const MAX_STRUCTURE: u64 = 256 << 20;
 pub fn xlsx_extract_structure(path: &Path, limits: DocumentLimits) -> Value {
     let empty = || json!({"nodes":[],"edges":[]});
     // Upstream's unused structure helper lacked the guards used by both live
@@ -652,7 +670,7 @@ pub fn xlsx_extract_structure(path: &Path, limits: DocumentLimits) -> Value {
     if !zip_within_caps(path, limits) {
         return empty();
     }
-    let mut workbook: Xlsx<_> = match open_workbook(path) {
+    let mut workbook = match workbook_limits::open(path) {
         Ok(v) => v,
         Err(_) => return empty(),
     };
@@ -678,6 +696,16 @@ pub fn xlsx_extract_structure(path: &Path, limits: DocumentLimits) -> Value {
         .collect::<String>();
     let node = |id: &str, label: &str| json!({"id":id,"label":label,"file_type":"document","source_file":source,"source_location":null});
     let edge = |src: &str, tgt: &str| json!({"source":src,"target":tgt,"relation":"contains","confidence":"EXTRACTED","source_file":source,"source_location":null,"weight":1.0});
+    // A sheet's name stands in the id of each of its tables, a table's in that
+    // of each header, and a row of headers can belong to many tables.
+    let mut taken = Rendered {
+        bytes: 0,
+        limit: MAX_STRUCTURE,
+    };
+    let mut fits = |id: &str, label: &str| {
+        let bytes = 512 + 2 * (id.len() + label.len() + source.len());
+        taken.take(bytes as u64).is_ok()
+    };
     let mut nodes = vec![node(
         &file,
         &path.file_name().unwrap_or_default().to_string_lossy(),
@@ -686,6 +714,9 @@ pub fn xlsx_extract_structure(path: &Path, limits: DocumentLimits) -> Value {
     let mut seen = HashSet::from([file.clone()]);
     for name in workbook.sheet_names().to_vec() {
         let sheet = structure_id(&[&stem, &name]);
+        if !fits(&sheet, &name) {
+            return empty();
+        }
         if seen.insert(sheet.clone()) {
             nodes.push(node(&sheet, &format!("{name} (sheet)")));
         }
@@ -708,39 +739,44 @@ pub fn xlsx_extract_structure(path: &Path, limits: DocumentLimits) -> Value {
                 Ok(cells) => cells
                     .into_iter()
                     .filter(|cell| header_rows.contains(&cell.get_position().0))
-                    .map(|cell| (cell.get_position(), Data::from(cell.get_value().clone())))
+                    .map(|cell| (cell.get_position(), cell.get_value().clone()))
                     .collect::<BTreeMap<_, _>>(),
                 Err(_) => continue,
             }
         };
         for table_name in table_names {
             let id = structure_id(&[&stem, &name, &table_name]);
+            if !fits(&id, &table_name) {
+                return empty();
+            }
             if seen.insert(id.clone()) {
                 nodes.push(node(&id, &table_name));
             }
             edges.push(edge(&sheet, &id));
             // Read actual cells from the first row of the table reference.
             // Table metadata may retain old names after a header is edited.
-            let headers = header_ranges
-                .get(&table_name)
-                .map(|&(row, left, right)| {
-                    cells
-                        .range((row, left)..=(row, right))
-                        .filter(|(_, cell)| match cell {
-                            Data::Empty => false,
-                            Data::Bool(v) => *v,
-                            Data::Int(v) => *v != 0,
-                            Data::Float(v) => *v != 0.0,
-                            Data::String(v) => !v.is_empty(),
-                            _ => true,
-                        })
-                        .map(|(_, cell)| cell_string(cell))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            for header in headers {
+            let Some(&(row, left, right)) = header_ranges.get(&table_name) else {
+                continue;
+            };
+            for (_, cell) in cells.range((row, left)..=(row, right)) {
+                let filled = match cell {
+                    DataRef::Empty => false,
+                    DataRef::Bool(v) => *v,
+                    DataRef::Int(v) => *v != 0,
+                    DataRef::Float(v) => *v != 0.0,
+                    DataRef::String(v) => !v.is_empty(),
+                    DataRef::SharedString(v) => !v.is_empty(),
+                    _ => true,
+                };
+                if !filled {
+                    continue;
+                }
+                let header = cell_string(&cell.clone().into());
                 if !header.is_empty() {
                     let cid = structure_id(&[&stem, &table_name, &header]);
+                    if !fits(&cid, &header) {
+                        return empty();
+                    }
                     if seen.insert(cid.clone()) {
                         nodes.push(node(&cid, &header));
                     }

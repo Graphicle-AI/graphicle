@@ -65,6 +65,13 @@
       "behavior": "Text the engine prints holds no control characters but newline and tab, no escape sequences and no direction marks, whatever a label, a file name or a pull request's title holds; the prs view keeps its own colours and JSON its bytes.",
       "native_regression": "tests/terminal_output.rs",
       "oracle_adaptation": "None; upstream prints these characters as they are."
+    },
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "Of the arguments of a command only those it defines as paths choose a network share to read from. The hook for a call that is not allowed yet follows no link to another machine, for a file a shell command reads either.",
+      "native_regression": "cli::tests::a_path_is_told_from_text_by_the_command; cli/tests/chosen_shares.rs; cli/tests/hook_paths.rs",
+      "oracle_adaptation": "None; the compared runs name no network path."
     }
   ],
   "graphify/cluster.py": [
@@ -97,6 +104,20 @@
       "behavior": "A Word table's gridBefore is limited to 16,384 columns as its gridSpan is, and the text of all tables of one document to the document's limit of unpacked bytes; a sheet is read from the cells it holds; a PDF whose stated sizes are out of range counts as unreadable.",
       "native_regression": "shipped_paths_tests::numbers_in_a_word_table_are_limited; shipped_paths_tests::cells_far_apart_make_no_grid; detect_pdf::tests",
       "oracle_adaptation": "None; ordinary documents read the same."
+    },
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "A PDF is read only when what it takes to read has limits: 128 MiB for one cross-reference or object stream and 512 MiB (with four times the file) for all that is kept while it is opened, 6,291,456 values, 8,388,607 listed objects, 16 objects between a stream and its length, 256 MiB for the content of a page, a form or a font, 1 GiB for what a page holds at once and for the text of all pages, 100,000 pages. A larger one is named and contributes no text.",
+      "native_regression": "tests/pdf_limits.rs; pdf_unpack::tests",
+      "oracle_adaptation": "None; the limits lie far above every compared input, whose output is unchanged."
+    },
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "An XLSX workbook is read only when its cell styles, sheets and tables, each with a copy of the longest text it can name, take at most 512 MiB, when it has at most 8,388,608 shared strings and 16,777,216 filled cells in a sheet, and when its sheets do not have its parts read more than twice over. openpyxl shares the texts the reader here copies.",
+      "native_regression": "tests/workbook_limits.rs; workbook_limits::tests",
+      "oracle_adaptation": "None; the limits lie far above every compared input, whose output is unchanged."
     }
   ],
   "graphify/reflect.py": [
@@ -242,6 +263,13 @@
       "behavior": "A name in a question is looked up by a loop over its enclosing names. A name of more than 8,192 bytes, a question of more than 65,536 bytes and more than 100 seeds are answered with a message that says so; of a name with more than 64 dots no owner is followed, and the search scores the first 1,000 distinct words of a question. Graphify has no such limits.",
       "native_regression": "cli/tests/long_names.rs",
       "oracle_adaptation": "None; the limits lie far above every compared input, whose output is unchanged."
+    },
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "More than 100 context filters of query_graph and more than 100 relations of affected are answered with a message that says so.",
+      "native_regression": "cli/tests/long_names.rs",
+      "oracle_adaptation": "None; the limits lie far above every compared input, whose output is unchanged."
     }
   ],
   "graphify/mcp_ingest.py": [
@@ -278,6 +306,13 @@
       "behavior": "The section, def, callers and retrieve readers also refuse a file the scan leaves out as holding secrets (.env, a key), when a graph names it or a link in the project leads to it.",
       "native_regression": "tests/retrieve_reads.rs",
       "oracle_adaptation": "None; upstream reads any file inside the project."
+    },
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "For a graph in no output folder of the configured name, a .graphicle_root marker is taken only when it names the graph's folder, a folder below it or one beside it in the folder that holds it; at the top of a checkout only the checkout. Graphify takes any folder there.",
+      "native_regression": "tests/retrieve_reads.rs; a_marker_beside_a_graph_elsewhere_names_a_folder_near_it",
+      "oracle_adaptation": "None; the compared graphs lie in the output folder or beside their sources."
     }
   ],
   "graphify/callflow_html.py": [
@@ -313,6 +348,38 @@
       "reviewed_utc": "2026-12-24",
       "behavior": "Chains that the text of files spells out have a limit: 800 embedded interfaces (Go), 800 re-exports and 200,000 steps per name (JavaScript, TypeScript), 100 `extends` of a tsconfig, 100 bases of a Solidity contract, 64 route mounts, 800 dots of a C# name. What lies past it is left unresolved. Interfaces that embed each other in pairs, and modules that star-export each other in pairs, are visited once per name instead of once per way.",
       "native_regression": "tests/deep_files.rs",
+      "oracle_adaptation": "None; the limits lie far above every compared input, whose output is unchanged."
+    },
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "A go.mod, conf.py, pubspec.yaml or workspace manifest that is a link to another machine is not read, and the module resolver of --precise looks at no file there.",
+      "native_regression": "tests/linked_inputs.rs; shipped_paths_tests::a_file_beside_the_sources_is_not_read_through_a_link_to_another_machine",
+      "oracle_adaptation": "None; the compared inputs hold no such link."
+    }
+  ],
+  "graphify/manifest_ingest.py": [
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "A pyproject.toml whose tables and arrays nest more than 80 deep, the parts of dotted keys and of the table's header included, is an unreadable manifest: the TOML parser limits each of them alone. So is a pom.xml whose entities expand to more than 8 MiB; Python's expat refuses such a document too, by its growth.",
+      "native_regression": "toml_text::tests; tests/deep_files.rs; tests/xml_depth_scan.rs",
+      "oracle_adaptation": "None; the limits lie far above every compared input, whose output is unchanged."
+    },
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "An XML document (a pom.xml, a project file, XAML, a part of an Office file) is parsed only with at most 1,024 attributes on an element, 8,388,608 tags and attributes, and 2,147,483,648 comparisons of its names: the parser compares each attribute of an element with those before it.",
+      "native_regression": "tests/xml_depth_scan.rs; tests/workbook_limits.rs",
+      "oracle_adaptation": "None; the limits lie far above every compared input, whose output is unchanged."
+    }
+  ],
+  "graphify/cargo_introspect.py": [
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "A Cargo.toml whose tables and arrays nest more than 80 deep, the parts of dotted keys and of the table's header included, is an unreadable manifest.",
+      "native_regression": "toml_text::tests; tests/deep_files.rs",
       "oracle_adaptation": "None; the limits lie far above every compared input, whose output is unchanged."
     }
   ]

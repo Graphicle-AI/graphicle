@@ -25,8 +25,8 @@ use std::time::Duration;
 #[path = "../../graphicle-graph/tests/support/deep_files.rs"]
 mod deep_files;
 use deep_files::{
-    Case, chains, child, class_chains, corpus, cut_samples, long_blocks, nested, pieces, random,
-    survivors,
+    Case, chains, child, class_chains, corpus, cut_samples, dotted_tables, long_blocks, nested,
+    pieces, random, survivors,
 };
 
 fn sync_case(case: &Case) {
@@ -160,6 +160,7 @@ fn other_project() -> ExportIndex {
 fn deep_cases() -> Vec<Case> {
     let mut cases = chains(20_000);
     cases.extend(class_chains(300));
+    cases.extend(dotted_tables());
     cases.extend(nested(&[780, 20_000]));
     cases.extend(cut_samples(4));
     cases

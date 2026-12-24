@@ -93,3 +93,61 @@ fn a_pom_with_a_document_type_and_shallow_entities_reads() {
     assert!(result["error"].is_null(), "{result}");
     assert!(!result["nodes"].as_array().unwrap().is_empty(), "{result}");
 }
+
+/// Entities that make gigabytes of a small POM are refused before they are
+/// written out: a long one named often, and one of many in one another.
+#[test]
+fn entities_that_expand_to_gigabytes_are_refused_before_parsing() {
+    let long = format!("<!ENTITY a \"{}\">", "x".repeat(500_000));
+    let ladder: String = (1..=2)
+        .map(|i| format!("<!ENTITY l{i} \"{}\">", format!("&l{};", i - 1).repeat(15)))
+        .collect();
+    let ladder = format!("<!ENTITY l0 \"{}\">{ladder}", "x".repeat(200_000));
+    for (entities, body) in [(long, "&a;".repeat(100_000)), (ladder, "&l2;".repeat(400))] {
+        let text = format!(
+            "<!DOCTYPE project [{entities}]><project><artifactId>a</artifactId><x>{body}</x></project>\n"
+        );
+        let result = extract_pom("pom-expansion", text);
+        let error = result["error"].as_str().unwrap_or("");
+        assert!(error.contains("expand to more than 8 MiB"), "{result}");
+        assert_eq!(result["content_failure"], true, "{result}");
+    }
+}
+
+/// The parser compares each attribute of an element with those before it, and
+/// all namespaces in scope with one another where an element declares one.
+#[test]
+fn many_attributes_and_namespaces_are_refused_before_parsing() {
+    let many = |name: &str, count: usize| -> String {
+        (0..count).map(|n| format!(" {name}{n}='v'")).collect()
+    };
+    let namespaces = many("xmlns:n", 900);
+    let project = |attributes: &str, body: &str| {
+        format!("<project{attributes}><artifactId>a</artifactId>{body}</project>")
+    };
+    let element = "<x xmlns:m='v'/>";
+    let entity = format!(
+        "<!DOCTYPE project [<!ENTITY e \"{}\">]>",
+        element.repeat(100)
+    );
+    for (reason, text) in [
+        (
+            "more than 1,024 attributes",
+            project(&many("a", 100_000), ""),
+        ),
+        (
+            "too many namespaces and",
+            project(&namespaces, &element.repeat(30_000)),
+        ),
+        (
+            "for its entities",
+            entity + &project(&namespaces, &"&e;".repeat(300)),
+        ),
+    ] {
+        let result = extract_pom("pom-attributes", text);
+        let error = result["error"].as_str().unwrap_or("");
+        assert!(error.contains(reason), "{result}");
+    }
+    let result = extract_pom("pom-attributes", project(&namespaces, element));
+    assert!(result["error"].is_null(), "{result}");
+}

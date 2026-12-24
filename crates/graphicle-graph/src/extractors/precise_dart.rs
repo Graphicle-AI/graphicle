@@ -41,8 +41,10 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 /// `name:` of a pubspec, if it declares one at top level.
-fn pubspec_name(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join("pubspec.yaml")).ok()?;
+pub(crate) fn pubspec_name(dir: &Path) -> Option<String> {
+    // Not through a link to another machine (GHSA-g6c9-j4vm-mwq4).
+    let bytes = crate::fsutil::read_local(&dir.join("pubspec.yaml")).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
     text.lines().find_map(|l| {
         let rest = l.strip_prefix("name:")?;
         let name = rest.split('#').next()?.trim().trim_matches(['"', '\'']);

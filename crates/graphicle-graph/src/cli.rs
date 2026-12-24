@@ -450,17 +450,92 @@ pub fn run(args: &[String]) -> Output {
 /// it: its help, messages and installed files name `program` (see
 /// [`PROGRAM`]).
 pub fn run_as(program: &'static str, args: &[String]) -> Output {
-    // A folder on a network share named here is the user's choice, as one in
-    // the arguments of the process is (`stored_paths::is_chosen`).
-    for arg in args {
-        let value = arg.split_once('=').map_or("", |(_, value)| value);
-        for named in [arg.as_str(), value].map(Path::new) {
-            if crate::fsutil::is_unc_like(named) {
-                crate::stored_paths::choose_folder(named);
-            }
-        }
+    // A folder on a network share named here is the user's choice
+    // (`stored_paths::is_chosen`).
+    for path in path_arguments(args) {
+        crate::stored_paths::choose_folder(Path::new(&path));
     }
     with_program(program, || run_program(args))
+}
+/// The options whose value is a path, whatever the command.
+pub(crate) const PATH_OPTIONS: [&str; 17] = [
+    "analysis",
+    "answer-file",
+    "cached",
+    "dir",
+    "extract-path",
+    "graph",
+    "labels",
+    "memory-dir",
+    "new",
+    "out",
+    "output",
+    "previous",
+    "prompt-file",
+    "report",
+    "root",
+    "sections",
+    "socket",
+];
+/// The arguments of a command line that are paths by the command's
+/// definition. The question of `query`, the name of `explain`, `path`,
+/// `affected` or `def` and an option such as `--seed` are text, whatever they
+/// look like: an agent repeats them from an answer, and the answer from the
+/// repository.
+pub(crate) fn path_arguments(args: &[String]) -> Vec<String> {
+    let Some((command, rest)) = args.split_first() else {
+        return vec![];
+    };
+    let command = command.as_str();
+    // These read `--graph` themselves and take nothing else.
+    if command == "prs" || crate::terse::TERSE_COMMANDS.contains(&command) {
+        let next = rest.iter().skip(1);
+        return rest
+            .iter()
+            .zip(next)
+            .filter(|(option, _)| *option == "--graph")
+            .map(|(_, value)| value.clone())
+            .chain(
+                rest.iter()
+                    .filter_map(|arg| arg.strip_prefix("--graph=").map(str::to_owned)),
+            )
+            .collect();
+    }
+    // `graphicle-graph <folder>` extracts the folder.
+    if crate::fsutil::is_unc_like(Path::new(command)) {
+        let options = path_arguments(&[&["extract".to_string()], rest].concat());
+        return std::iter::once(command.to_owned()).chain(options).collect();
+    }
+    let Ok(a) = Args::parse(rest, literal_arguments(command).min(rest.len())) else {
+        return vec![];
+    };
+    let positional = match command {
+        "extract" | "update" | "watch" | "check-update" | "cluster-only" | "label" | "serve"
+        | "benchmark" | "cache-check" => 0..1,
+        "merge-graphs" | "merge-chunks" | "merge-driver" => 0..a.pos.len(),
+        "global" if a.positional(0) == Some("add") => 1..2,
+        "export" if a.positional(0) == Some("callflow-html") => 1..2,
+        _ => 0..0,
+    };
+    let named = a.pos.iter().skip(positional.start).take(positional.len());
+    named
+        .chain(
+            PATH_OPTIONS
+                .iter()
+                .filter_map(|k| a.values.get(*k))
+                .flatten(),
+        )
+        .cloned()
+        .collect()
+}
+/// How many arguments after `command` are taken as they are, an option's
+/// spelling included.
+fn literal_arguments(command: &str) -> usize {
+    match command {
+        "query" | "explain" | "section" | "affected" | "retrieve" => 1,
+        "path" => 2,
+        _ => 0,
+    }
 }
 /// Commands whose free-text arguments may contain a help flag.
 const FREE_TEXT_COMMANDS: [&str; 7] = [
@@ -572,12 +647,7 @@ fn run_into(args: &[String], out: &mut Output) -> Result<()> {
         out.exit_code = answer.code;
         return Ok(());
     }
-    let literal = match command {
-        "query" | "explain" | "section" | "affected" | "retrieve" => 1,
-        "path" => 2,
-        _ => 0,
-    };
-    let a = Args::parse(&args[1..], literal.min(args.len() - 1))?;
+    let a = Args::parse(&args[1..], literal_arguments(command).min(args.len() - 1))?;
     if a.flag("precise") {
         crate::extract::PRECISE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -743,6 +813,75 @@ mod tests {
         PROGRAM, program, program_text, run, run_as, same_but_program, text_for_program,
         with_program,
     };
+
+    /// Only what a command defines as a path can choose a share: a question, a
+    /// name or a seed is text.
+    #[test]
+    fn a_path_is_told_from_text_by_the_command() {
+        let share = "//nas/work/repo";
+        let graph = "//nas/work/repo/.graphicle/graph.json";
+        let of = |line: &[&str]| {
+            super::path_arguments(&line.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        for text in [
+            &["query", share][..],
+            &["query", "x", "--seed", share],
+            &["query", "x", "--context", share, "--exclude", share],
+            &["explain", share],
+            &["explain", "--graph=//nas/work/x"],
+            &["path", share, share],
+            &["affected", share, "--relation", share],
+            &["section", share],
+            &["retrieve", share],
+            &["def", share],
+            &["callers", share, "--depth", "2"],
+            &["chain", share, share],
+            &["outline", share],
+            &["prs", share, "--repo", share, "--base", share],
+            &["save-result", "--question", share, "--answer", share],
+            &["save-result", "--nodes", share, share],
+            &["clone", share],
+            &["add", share],
+            &["global", "remove", share],
+            &["export", share],
+            &["install", share],
+            &[],
+        ] {
+            assert_eq!(of(text), Vec::<String>::new(), "{text:?}");
+        }
+        for (line, paths) in [
+            (&["extract", share][..], &[share][..]),
+            (&["extract", ".", "--out", share], &[".", share]),
+            (&[share, "--code-only"], &[share]),
+            (&["extract", ".", "--as", share, "--model", share], &["."]),
+            (&["update", share], &[share]),
+            (&["watch", share, "--debounce", "1"], &[share]),
+            (&["serve", graph], &[graph]),
+            (&["serve", "--watch", "--root", share], &[share]),
+            (&["query", "x", "--graph", graph], &[graph]),
+            (
+                &["explain", share, "--graph=//nas/g.json"],
+                &["//nas/g.json"],
+            ),
+            (&["def", share, "--graph", graph], &[graph]),
+            (&["outline", "--graph=//nas/g.json", "x"], &["//nas/g.json"]),
+            (&["prs", "7", "--graph", graph], &[graph]),
+            (
+                &["merge-graphs", graph, graph, "--out", share],
+                &[graph, graph, share],
+            ),
+            (&["merge-driver", "a", graph, "b"], &["a", graph, "b"]),
+            (&["global", "add", graph, "--as", share], &[graph]),
+            (&["export", "callflow-html", share], &[share]),
+            (
+                &["export", "wiki", "--graph", graph, "--dir", share],
+                &[share, graph],
+            ),
+            (&["cache-check", "list", "--root", share], &["list", share]),
+        ] {
+            assert_eq!(of(line), paths, "{line:?}");
+        }
+    }
 
     /// An embedding executable's name reaches help, usage errors and
     /// `--version`, only for its own run, and only where a command is named.

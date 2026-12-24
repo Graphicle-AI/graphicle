@@ -51,6 +51,24 @@ pub fn forget_sphinx_folders() {
     SPHINX_TXT.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
+/// The text of a `conf.py`: a regular file of at most
+/// [`crate::security::MAX_TEXT_BYTES`], not reached through a link to another
+/// machine (GHSA-g6c9-j4vm-mwq4).
+fn configuration(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let limit = crate::security::MAX_TEXT_BYTES as u64;
+    let file = crate::fsutil::open_local(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// A `.txt` file is a reStructuredText page when a Sphinx `conf.py` in one of
 /// its directories declares `.txt` sources (Django's documentation does).
 pub fn is_sphinx_txt(path: &Path) -> bool {
@@ -60,7 +78,7 @@ pub fn is_sphinx_txt(path: &Path) -> bool {
         let mut cache = SPHINX_TXT.lock().unwrap_or_else(|e| e.into_inner());
         let hit = *cache.entry(d.to_path_buf()).or_insert_with(|| {
             crate::inputs::content(&d.join("conf.py"));
-            std::fs::read_to_string(d.join("conf.py")).is_ok_and(|conf| {
+            configuration(&d.join("conf.py")).is_some_and(|conf| {
                 conf.lines()
                     .any(|l| l.trim_start().starts_with("source_suffix") && l.contains(".txt"))
             })
