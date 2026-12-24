@@ -857,6 +857,100 @@ async fn a_wiki_keeps_its_settings_and_never_replaces_a_file_it_did_not_write() 
     server.abort();
 }
 
+/// The wiki's own place in the project is not used through a link, which a
+/// repository can carry: nothing is read or written where it leads, and no
+/// model is asked. A folder named with `--out` is the user's choice.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_linked_wiki_folder_is_not_written_through() {
+    use std::os::unix::fs::symlink;
+    let mock = Mock::default();
+    let (url, server) = serve(mock.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    models(root, &url);
+    let project = repository(root);
+    let synced = run(root, &project, &["sync", project.to_str().unwrap()]).await;
+    assert!(synced.status.success());
+    let outside = root.join("outside");
+    let engine = project.join(".graphicle");
+    for (case, linked) in [".graphicle", ".graphicle/wiki", ".graphicle/wiki/written"]
+        .into_iter()
+        .enumerate()
+    {
+        if engine.symlink_metadata().is_ok() {
+            std::fs::rename(&engine, root.join(format!("before{case}"))).unwrap();
+        }
+        let link = project.join(linked);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(outside.join("wiki/written")).unwrap();
+        symlink(&outside, &link).unwrap();
+        for args in [
+            &["wiki", "build", "--json"][..],
+            &["wiki", "build", "--dry-run", "--json"],
+            &["wiki", "update", "--json"],
+            &["wiki", "check", "--no-model", "--json"],
+        ] {
+            let output = run(root, &project, args).await;
+            let err = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(!output.status.success(), "{linked} {args:?}");
+            assert!(err.contains("symbolic link"), "{linked} {args:?}: {err}");
+            assert!(err.contains(linked), "{linked} {args:?}: {err}");
+        }
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "{linked}");
+        assert_eq!(
+            std::fs::read_dir(outside.join("wiki")).unwrap().count(),
+            1,
+            "{linked}"
+        );
+        let written = outside.join("wiki/written");
+        assert_eq!(std::fs::read_dir(written).unwrap().count(), 0, "{linked}");
+    }
+    assert!(mock.requests.lock().unwrap().is_empty());
+
+    let named = project.join("named");
+    symlink(&outside, &named).unwrap();
+    let built = printed(
+        &run(
+            root,
+            &project,
+            &["wiki", "build", "--out", "named", "--json"],
+        )
+        .await,
+    );
+    assert_eq!(built["result"], "done", "{built}");
+    assert!(outside.join("manifest.json").is_file());
+    server.abort();
+}
+
+/// A post-commit hook that is a link is left alone, as setup leaves it: the
+/// file it names may be another project's.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_linked_commit_hook_is_left_alone() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    models(root, "http://127.0.0.1:9/v1");
+    let project = repository(root);
+    let synced = run(root, &project, &["sync", project.to_str().unwrap()]).await;
+    assert!(synced.status.success());
+    let theirs = root.join("theirs.sh");
+    std::fs::write(&theirs, "#!/bin/sh\necho theirs\n").unwrap();
+    let hooks = project.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::os::unix::fs::symlink(&theirs, hooks.join("post-commit")).unwrap();
+    for state in ["on", "off"] {
+        let output = run(root, &project, &["wiki", "hook", state]).await;
+        let err = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!output.status.success(), "{state}");
+        assert!(err.contains("symbolic link"), "{state}: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&theirs).unwrap(),
+            "#!/bin/sh\necho theirs\n"
+        );
+    }
+}
+
 /// A key with a memory namespace writes and checks its wiki only in its
 /// namespace's folder: naming any folder with `--out`, such as the shared
 /// wiki's, is refused before anything is read or written.

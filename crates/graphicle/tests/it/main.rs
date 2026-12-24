@@ -114,6 +114,7 @@ mod store_compat;
 mod structured_memory;
 mod symbol_links;
 mod temporal_graph;
+mod terminal_text;
 mod ux_terminal;
 mod wiki;
 mod workflows;

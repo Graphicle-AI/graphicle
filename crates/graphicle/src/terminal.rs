@@ -90,6 +90,12 @@ impl Style {
     pub fn plain() -> Self {
         Self { color: false }
     }
+    /// Whether this style writes colour codes.
+    pub(crate) fn is_coloured(self) -> bool {
+        self.color
+    }
+    /// A `code` used here is one the printing keeps
+    /// ([`graphicle::terminal_text::COLOURS`]).
     fn paint(self, code: &str, text: &str) -> String {
         if self.color {
             format!("\x1b[{code}m{text}\x1b[0m")
@@ -133,17 +139,22 @@ pub fn emit_text(
     json: bool,
     render: impl FnOnce(&Value, Style) -> String,
 ) -> Result<String> {
-    let text = if human(json) {
-        render(value, Style::detect())
+    if human(json) {
+        let text = render(value, Style::detect());
+        say(&text)?;
+        Ok(text)
     } else {
-        serde_json::to_string_pretty(value)?
-    };
-    say(&text)?;
-    Ok(text)
+        let text = serde_json::to_string_pretty(value)?;
+        crate::printing::json(&text)?;
+        Ok(text)
+    }
 }
 
-/// Print `text` on standard output, ending with one newline.
+/// Print `text` on standard output, ending with one newline: without what a
+/// terminal would act on, but for [`Style`]'s colours
+/// ([`crate::printing::shown`]).
 pub fn say(text: &str) -> Result<()> {
+    let text = crate::printing::shown(text);
     let mut out = std::io::stdout().lock();
     out.write_all(text.as_bytes())?;
     if !text.ends_with('\n') {
@@ -5834,6 +5845,24 @@ mod tests {
         assert!(!human_with(true, Some("text"), false));
         assert!(!human_with(false, Some("json"), true));
         assert!(human_with(false, Some("other"), true));
+    }
+
+    /// What is printed keeps the colours of a view, and no other sequence.
+    #[test]
+    fn a_view_keeps_its_colours_when_it_is_printed() {
+        let style = Style { color: true };
+        for text in [
+            style.bold("x"),
+            style.dim("x"),
+            style.good("x"),
+            style.warn("x"),
+            style.bad("x"),
+        ] {
+            assert_eq!(crate::printing::styled(&text), text);
+            assert_eq!(crate::printing::plain(&text), "x");
+        }
+        let name = style.good("a\u{1b}[2Jb\u{1b}]52;c;eA==\u{7}");
+        assert_eq!(crate::printing::styled(&name), style.good("ab"));
     }
 
     #[test]

@@ -6,6 +6,11 @@
 // tests/it/grammar_copies.rs fails when another order links others.
 extern crate graphicle_memory as _;
 
+// First: its `print!`, `println!`, `eprint!` and `eprintln!` take the place
+// of the standard ones in every module after it.
+#[macro_use]
+pub mod printing;
+
 pub mod agent_detect;
 pub mod agent_files;
 pub mod agent_instructions;

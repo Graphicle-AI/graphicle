@@ -91,6 +91,12 @@ overwrite each other. The export does replace that short
 `written/`: open `written/index.md` directly, or delete the export's
 `index.md` and run `graphicle wiki update` to write the pointer again.
 
+A folder of this place that is a symbolic link (`.graphicle`,
+`.graphicle/wiki` or `.graphicle/wiki/written`) is refused, since a cloned
+repository can carry one: `wiki build`, `update` and `check` stop and name
+it. To keep the wiki on another disk, name the folder with `--out`, or set
+`GRAPHICLE_OUT` to where the output folder is.
+
 `--out DIR` writes the wiki elsewhere, for example `docs/wiki` to keep it in
 the repository. In a folder that `graphicle sync` reads, the articles are
 also sources of recall: an excerpt of an article carries the note "written

@@ -235,8 +235,8 @@ fn path_parts(path: &str) -> std::result::Result<Vec<&str>, String> {
 
 /// The file `path` (as the model wrote it) names inside `root`, or why it is
 /// refused: an empty, absolute or Windows path, `..`, any spelling of
-/// `.git`, or a symlink (on the way or at the end) that leads outside `root`
-/// or into a `.git`.
+/// `.git`, or a symlink (on the way or at the end) that leads to another
+/// machine, outside `root` or into a `.git`.
 pub fn safe_path(root: &Path, path: &str) -> std::result::Result<PathBuf, String> {
     let parts = path_parts(path)?;
     let real_root = root
@@ -245,6 +245,11 @@ pub fn safe_path(root: &Path, path: &str) -> std::result::Result<PathBuf, String
     let full = parts
         .iter()
         .fold(root.to_path_buf(), |p, part| p.join(part));
+    // Before anything follows a link of the path: on Windows, looking at a
+    // file on another machine signs in there.
+    if graphicle::path_guard::link_points_remote(&full) {
+        return Err("a symlink that leads to another machine".into());
+    }
     // The deepest part of the path that exists, the file itself included,
     // must resolve inside the repository and outside its .git.
     let mut probe = full.clone();
@@ -1091,47 +1096,10 @@ pub fn run_test(dir: &Path, command: &str, timeout: Duration, scrub: &Scrub) -> 
 }
 
 /// Text from a model or a test, safe to print to a terminal: escape
-/// sequences and control characters other than newlines and tabs removed.
+/// sequences and control characters other than newlines and tabs removed
+/// ([`crate::printing::plain`]).
 pub fn printable(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\u{1b}' => match chars.peek() {
-                // CSI: parameters, then one final byte from @ to ~.
-                Some('[') => {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                // OSC, DCS and the like: to BEL or ESC \.
-                Some(']' | 'P' | '^' | '_' | 'X') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\u{7}' {
-                            break;
-                        }
-                        if c == '\u{1b}' {
-                            if chars.peek() == Some(&'\\') {
-                                chars.next();
-                            }
-                            break;
-                        }
-                    }
-                }
-                _ => {
-                    chars.next();
-                }
-            },
-            '\n' | '\t' => out.push(c),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
+    crate::printing::plain(text)
 }
 
 /// git, as `fix` runs it: with hooks turned off (an empty hooks folder),
@@ -2464,7 +2432,7 @@ pub async fn fix(run: Run<'_>, options: Options) -> Result<()> {
         report["focus"] = focus.clone();
     }
     if !human {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::cli::print(&report)?;
     } else {
         print!("{}", printable(&report_text(&report)));
     }
@@ -2753,6 +2721,26 @@ mod tests {
             assert!(safe_path(&root, "inside").is_ok());
             assert!(safe_path(&root, "g/config").is_err());
             assert!(safe_path(&root, "g").is_err());
+        }
+    }
+
+    /// A link that leads to another machine is refused as such: nothing on
+    /// the way there is looked at.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_through_a_link_to_another_machine_is_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.go"), "package a\n").unwrap();
+        // A target that begins with two slashes stands for another machine;
+        // here it is a folder and a file of the repository itself.
+        symlink(format!("/{}/src", root.display()), root.join("away")).unwrap();
+        symlink(format!("/{}/src/a.go", root.display()), root.join("b.go")).unwrap();
+        for path in ["away/a.go", "away/new.go", "b.go"] {
+            let refused = safe_path(&root, path).unwrap_err();
+            assert!(refused.contains("another machine"), "{path}: {refused}");
         }
     }
 

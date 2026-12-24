@@ -287,6 +287,30 @@ pub fn citations(text: &str) -> Vec<Citation> {
     found
 }
 
+/// The bytes of the file `path` of the project's `folder`, for a path that
+/// a text, a model or a saved list names. `None` for a path that leaves the
+/// folder: absolute, with `..`, or through a link that leads out of it or to
+/// another machine (only the links are read then, nothing behind them:
+/// [`graphicle::path_guard`]). A link to another place in the folder is
+/// followed, and `folder` itself may be one: the user chose it.
+pub(crate) fn read_in_folder(folder: &Path, path: &str) -> Option<Vec<u8>> {
+    use graphicle::path_guard::{read_local, resolve_missing};
+    use std::path::Component;
+    let relative = Path::new(path);
+    if !relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    let root = resolve_missing(folder).ok()?;
+    let real = resolve_missing(&root.join(relative)).ok()?;
+    if !real.starts_with(&root) {
+        return None;
+    }
+    read_local(&real).ok()
+}
+
 /// Line counts of the working tree's files, read once each.
 pub struct Tree {
     folder: Option<PathBuf>,
@@ -301,19 +325,17 @@ impl Tree {
         }
     }
 
-    /// The number of lines of `path`, if it is a file of the tree.
+    /// The number of lines of `path`, if it is a file of the tree
+    /// ([`read_in_folder`]).
     pub fn lines(&mut self, path: &str) -> Option<usize> {
         if let Some(hit) = self.lines.get(path) {
             return *hit;
         }
-        let count = self.folder.as_ref().and_then(|folder| {
-            let relative = Path::new(path);
-            if relative.is_absolute() || path.split('/').any(|part| part == "..") {
-                return None;
-            }
-            let text = std::fs::read(folder.join(relative)).ok()?;
-            Some(String::from_utf8_lossy(&text).lines().count())
-        });
+        let count = self
+            .folder
+            .as_ref()
+            .and_then(|folder| read_in_folder(folder, path))
+            .map(|text| String::from_utf8_lossy(&text).lines().count());
         self.lines.insert(path.to_string(), count);
         count
     }
@@ -430,7 +452,8 @@ fn user_text(run: &Run<'_>, request: &Request<'_>, pack: &Value) -> String {
     );
     for path in read.unwrap_or_else(|_| paths.into_iter().collect()) {
         if let Some(folder) = &run.folder
-            && let Ok(source) = std::fs::read_to_string(folder.join(path))
+            && let Some(source) = read_in_folder(folder, path)
+            && let Ok(source) = String::from_utf8(source)
         {
             secrets.read(&source);
         }
@@ -678,6 +701,13 @@ pub(crate) fn tell_packed(pack: &Value, name: &str, profile: &model::Profile) {
     );
 }
 
+/// Write a piece of a streamed answer on standard output, at once.
+fn write_piece(text: &str) {
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(text.as_bytes());
+    let _ = stdout.flush();
+}
+
 /// `graphicle ask --pack`.
 pub async fn ask(run: Run<'_>, question: &str) -> Result<()> {
     let (name, profile) = profile(&run)?;
@@ -712,11 +742,12 @@ pub async fn ask(run: Run<'_>, question: &str) -> Result<()> {
         tell_packed(&pack, &name, &profile);
     }
     let key = cache_key(&pack);
-    let mut stdout = std::io::stdout();
+    // A terminal gets the answer as it comes, without what it would act on:
+    // a sequence cut between two pieces waits for its end.
+    let mut cleaner = crate::printing::Cleaner::new(false);
     let mut show = |delta: &str| {
         if human {
-            let _ = stdout.write_all(delta.as_bytes());
-            let _ = stdout.flush();
+            write_piece(&cleaner.push(delta));
         }
     };
     let (result, _) = send(
@@ -731,6 +762,9 @@ pub async fn ask(run: Run<'_>, question: &str) -> Result<()> {
         &mut show,
     )
     .await?;
+    if human {
+        write_piece(&cleaner.finish());
+    }
     let done = result?;
     let mut tree = Tree::new(run.folder.clone());
     let checked: Vec<Value> = citations(&done.text)
@@ -746,8 +780,7 @@ pub async fn ask(run: Run<'_>, question: &str) -> Result<()> {
             "citations":checked,"invalid_citations":checked.iter().filter(|c| c["valid"] != true).count(),
             "usage":usage,"prompt_cache_key":model::prompt_cache_on(&profile).then_some(&key),
             "input_tokens_counted":counted,"pack":crate::code_pack::summary(&pack)});
-        println!("{}", serde_json::to_string_pretty(&output)?);
-        return Ok(());
+        return crate::cli::print(&output);
     }
     let mut tail = String::from("\n\n");
     let valid: Vec<&Value> = checked.iter().filter(|c| c["valid"] == true).collect();
@@ -962,8 +995,7 @@ pub async fn plan(run: Run<'_>, request: &str) -> Result<()> {
         let output = json!({"request":request,"plan":plan,"problems":problems,"model":done.model,
             "profile":name,"usage":usage,"prompt_cache_key":model::prompt_cache_on(&profile).then_some(&key),
             "input_tokens_counted":counted,"pack":crate::code_pack::summary(&pack)});
-        println!("{}", serde_json::to_string_pretty(&output)?);
-        return Ok(());
+        return crate::cli::print(&output);
     }
     let mut text = plan_markdown(request, &plan);
     if problems > 0 {
@@ -1159,6 +1191,40 @@ mod tests {
         let line = crate::spend::line(&usage_json(&done, Some(&price)));
         assert!(line.starts_with("1,000 tokens in, 100 out; $"), "{line}");
     }
+    /// A cited file is read inside the project's folder only: a link to
+    /// another file of the project is followed, one that leaves the folder
+    /// or leads to another machine is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_cited_link_out_of_the_folder_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::TempDir::new().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let folder = top.join("project");
+        std::fs::create_dir_all(folder.join("docs")).unwrap();
+        std::fs::create_dir_all(top.join("outside")).unwrap();
+        std::fs::write(folder.join("real.md"), "a\nb\n").unwrap();
+        let private = top.join("outside/private.md");
+        std::fs::write(&private, "a\nb\nc\n").unwrap();
+        symlink("../real.md", folder.join("docs/inside.md")).unwrap();
+        symlink(&private, folder.join("docs/outside.md")).unwrap();
+        symlink(top.join("outside"), folder.join("linked")).unwrap();
+        // A target that begins with two slashes stands for another machine.
+        symlink(format!("/{}", private.display()), folder.join("away.md")).unwrap();
+        let mut tree = Tree::new(Some(folder.clone()));
+        assert_eq!(tree.lines("real.md"), Some(2));
+        assert_eq!(tree.lines("docs/inside.md"), Some(2));
+        for path in ["docs/outside.md", "linked/private.md", "away.md"] {
+            assert_eq!(tree.lines(path), None, "{path}");
+            assert!(!tree.exists(path), "{path}");
+        }
+        // The folder itself may be a link: the user chose it.
+        symlink(&folder, top.join("chosen")).unwrap();
+        let mut tree = Tree::new(Some(top.join("chosen")));
+        assert_eq!(tree.lines("docs/inside.md"), Some(2));
+        assert_eq!(tree.lines("docs/outside.md"), None);
+    }
+
     #[test]
     fn the_cache_key_names_the_project_commit_and_prefix_only() {
         let pack = json!({"project":"my repo/\u{fc}","commit":"0123456789abcdef",

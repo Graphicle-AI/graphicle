@@ -103,13 +103,24 @@ pub struct Output {
     pub exit_code: i32,
 }
 impl Output {
+    /// Text for people and agents: labels and file names in it can come from
+    /// any repository, so nothing a terminal acts on is kept
+    /// ([`crate::terminal_text`]). JSON goes to [`Self::json`].
     pub fn line(&mut self, s: impl AsRef<str>) {
-        self.stdout.push_str(s.as_ref());
+        self.stdout
+            .push_str(&crate::terminal_text::plain(s.as_ref()));
         self.stdout.push('\n');
     }
+    /// [`Self::line`] for a message.
     pub fn warn(&mut self, s: impl AsRef<str>) {
-        self.stderr.push_str(s.as_ref());
+        self.stderr
+            .push_str(&crate::terminal_text::plain(s.as_ref()));
         self.stderr.push('\n');
+    }
+    /// JSON text, byte for byte.
+    pub fn json(&mut self, text: impl AsRef<str>) {
+        self.stdout.push_str(text.as_ref());
+        self.stdout.push('\n');
     }
     pub fn diagnostics(&mut self, d: build::Diagnostics) {
         for s in d.stdout {
@@ -120,7 +131,7 @@ impl Output {
         }
     }
     pub fn value(&mut self, v: &Value) {
-        self.line(crate::serve_text::json_text(v, Some(2), true));
+        self.json(crate::serve_text::json_text(v, Some(2), true));
     }
 }
 #[derive(Default, Clone)]
