@@ -19,21 +19,46 @@ macro_rules! pattern {
         static $name: LazyLock<Regex> = LazyLock::new(|| regex_compat::compile($text));
     };
 }
-pattern!(TOKEN, r"(?s)'(?:''|[^'])*'|\{[^}]*\}|\(\*.*?\*\)|//[^\n]*");
+// The first alternative is a Delphi 12 multiline string (Graphify 0.9.133,
+// #6257).
+pattern!(
+    TOKEN,
+    r"(?s)'''[^\S\n]*\n.*?\n[^\S\n]*'''|'(?:''|[^'\n])*'|\{[^}]*\}|\(\*.*?\*\)|//[^\n]*"
+);
 pattern!(
     MODULE,
     r"(?i)\b(unit|program|library)\s+([A-Za-z_][\w.]*)\s*;"
 );
 pattern!(USES, r"(?is)\buses\b\s*([^;]+);");
+macro_rules! type_header {
+    () => {
+        r"\b(?P<name>[A-Za-z_]\w*)(?:\s*<[^>]+>)?\s*=\s*(?:packed\s+)?(?P<kind>class|interface|record)\b(?:\s+(?:abstract|sealed)\b)?(?:\s*\(\s*(?P<bases>[^)]*)\s*\))?"
+    };
+}
+macro_rules! method_declaration {
+    () => {
+        r"\b(?:procedure|function|constructor|destructor|operator)\s+(?P<method>[A-Za-z_]\w*)(?:\s*\([^)]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;"
+    };
+}
+pattern!(TYPE, concat!("(?i)", type_header!()));
+// What follows the header of a type without a body: `;`, or `of TBase;`
+// after `class` (Graphify 0.9.133, #6257).
 pattern!(
-    TYPE,
-    r"(?i)\b(?P<name>[A-Za-z_]\w*)(?:\s*<[^>]+>)?\s*=\s*(?:packed\s+)?(?P<kind>class|interface|record)\b(?:\s*\(\s*(?P<bases>[^)]*)\s*\))?"
+    NO_TYPE_BODY,
+    r"(?i)^\s*(?P<class_of>of\s+[A-Za-z_][\w.]*(?:\s*<[^>]+>)?\s*)?;"
+);
+// The tokens that nest, end or fill a type body. `&record` and `&end` are
+// escaped names, which `type_body` skips.
+pattern!(
+    TYPE_BODY,
+    concat!(
+        "(?i)",
+        type_header!(),
+        r"|(?P<record>\brecord\b)|[:=]\s*(?:packed\s+)?object\b|(?P<end>\bend\b)|",
+        method_declaration!()
+    )
 );
 pattern!(END, r"(?i)\bend\s*;");
-pattern!(
-    METHOD,
-    r"(?i)\b(?:procedure|function|constructor|destructor|operator)\s+(?P<name>[A-Za-z_]\w*)(?:\s*\([^)]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;"
-);
 pattern!(
     IMPL,
     r"(?i)\b(?:procedure|function|constructor|destructor|operator)\s+(?P<qual>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\s*<[^>]+>)?(?:\s*\([^)]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;"
@@ -128,19 +153,62 @@ const KEYWORDS: &[&str] = &[
 fn trim(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\x1c'..='\x1f'))
 }
+/// Blanks comments and the contents of strings, keeping newlines and every
+/// character's place. The quotes stay, so `uses Foo in 'Foo.pas'` still
+/// splits on `in` (Graphify 0.9.133, #6257).
 pub fn strip_comments(s: &str) -> String {
+    let blank = |t: &str| -> String {
+        t.chars()
+            .map(|c| if c == '\n' { '\n' } else { ' ' })
+            .collect()
+    };
     TOKEN
         .replace_all(s, |c: &regex::Captures| {
             let t = &c[0];
-            if t.starts_with('\'') {
-                t.to_string()
-            } else {
-                t.chars()
-                    .map(|c| if c == '\n' { '\n' } else { ' ' })
-                    .collect()
+            match t.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+                Some(inner) => format!("'{}'", blank(inner)),
+                None => blank(t),
             }
         })
         .into_owned()
+}
+/// `_pascal_type_body` (Graphify 0.9.133, #6257): the end of the type body
+/// that starts at `start`, nested types balanced, and the `(name, offset)` of
+/// each method declared at its own depth.
+fn type_body(text: &str, start: usize) -> (usize, Vec<(&str, usize)>) {
+    let mut depth = 1;
+    let mut methods = vec![];
+    let mut pos = start;
+    while pos < text.len()
+        && let Some(token) = TYPE_BODY.captures_at(text, pos)
+    {
+        let whole = token.get(0).unwrap();
+        let word = token.name("end").or_else(|| token.name("record"));
+        if word.is_some() && text[..whole.start()].ends_with('&') {
+            pos = whole.end();
+            continue;
+        }
+        pos = whole.end();
+        if token.name("end").is_some() {
+            depth -= 1;
+            if depth == 0 {
+                return match END
+                    .find_at(text, whole.start())
+                    .filter(|end| end.start() == whole.start())
+                {
+                    Some(end) => (end.end(), methods),
+                    None => (text.len(), vec![]),
+                };
+            }
+        } else if let Some(method) = token.name("method") {
+            if depth == 1 {
+                methods.push((method.as_str(), whole.start()));
+            }
+        } else if !NO_TYPE_BODY.is_match(&text[pos..]) {
+            depth += 1;
+        }
+    }
+    (text.len(), vec![])
 }
 pub fn split_sections(s: &str) -> (&str, usize, &str, usize) {
     if let (Some(a), Some(b)) = (INTERFACE.find(s), IMPLEMENTATION.find(s)) {
@@ -423,39 +491,58 @@ pub fn extract_regex(path: &Path) -> Value {
             }
         }
     }
-    let (search, off) = if iface.is_empty() {
-        (stripped.as_str(), 0)
-    } else {
-        (iface, iface_off)
-    };
+    // Types of both sections. The spans of the implementation's own types are
+    // kept, so a method declared inside one is not read as a routine below
+    // (Graphify 0.9.133, #6257).
+    let mut type_spans: Vec<(usize, usize)> = Vec::new();
     let mut pos = 0;
-    while pos < search.len() {
-        let Some(m) = TYPE.captures_at(search, pos) else {
-            break;
-        };
+    while pos < stripped.len()
+        && let Some(m) = TYPE.captures_at(&stripped, pos)
+    {
         let whole = m.get(0).unwrap();
+        let bodyless = NO_TYPE_BODY.captures(&stripped[whole.end()..]);
+        let after = bodyless
+            .as_ref()
+            .map(|suffix| whole.end() + suffix.get(0).unwrap().end());
+        if let Some(after) = after
+            && bodyless.is_some_and(|suffix| suffix.name("class_of").is_some())
+        {
+            // `TBaseClass = class of TBase;` names a class reference.
+            pos = after;
+            continue;
+        }
         let name = &m["name"];
-        let n = line(&stripped, off + whole.start());
+        let n = line(&stripped, whole.start());
         let id = make_id([out.stem.as_str(), name]);
         out.node(&id, name, n);
         out.edge(&out.module.clone(), &id, "contains", n, None);
         for base in split_bases(m.name("bases").map_or("", |m| m.as_str())) {
             out.inherit(&id, &base, n);
         }
-        let end = END.find_at(search, whole.end());
-        let body = end.map_or("", |e| &search[whole.end()..e.start()]);
-        for mm in METHOD.captures_iter(body) {
-            let name = &mm["name"];
-            let n = line(&stripped, off + whole.end() + mm.get(0).unwrap().start());
+        if let Some(after) = after {
+            // A one-line or forward declaration.
+            pos = after;
+            continue;
+        }
+        let (end, methods) = type_body(&stripped, whole.end());
+        if whole.start() >= imp_off {
+            type_spans.push((whole.start() - imp_off, end - imp_off));
+        }
+        for (name, at) in methods {
+            let n = line(&stripped, at);
             let mid = make_id([id.as_str(), name]);
             out.node(&mid, &format!("{name}()"), n);
             out.edge(&id, &mid, "method", n, None);
         }
-        pos = end.map_or(search.len(), |m| m.end());
+        pos = end;
     }
     let mut records = Vec::new();
     let mut bodies = Vec::new();
     for m in IMPL.captures_iter(imp) {
+        let start = m.get(0).unwrap().start();
+        if type_spans.iter().any(|&(a, b)| a <= start && start < b) {
+            continue;
+        }
         let qualified = &m["qual"];
         let n = line(&stripped, imp_off + m.get(0).unwrap().start());
         let (container, relation, label, name) =

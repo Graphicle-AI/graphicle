@@ -5794,7 +5794,10 @@ fn rust_mod_path_matches(segments: &[&str], file: &str) -> bool {
 /// a `use`-imported `Boxed::make()`, binds the one `make` of the one type
 /// of that name in the caller's crate: a module path must name the type's
 /// file, a bare type must be declared in the caller's file or imported by
-/// it. Ambiguous or external types bind nothing.
+/// it. Ambiguous or external types bind nothing. A method called on a struct
+/// literal (`Type {}.method()`) names its type the same way (Graphify
+/// 0.9.133, #6243), and one called on a factory call (`Type::new().method()`,
+/// `make().method()`) has the type the factory returns (#6245).
 pub fn rust_associated_fn_calls<P: PerFile, E: Rec>(
     per: &[P],
     nodes: &[Value],
@@ -5802,14 +5805,30 @@ pub fn rust_associated_fn_calls<P: PerFile, E: Rec>(
 ) {
     let raw = raw_calls_of(per)
         .filter(|rc| {
-            truthy(at(*rc, "is_scoped_call"))
-                && !rs(*rc, "scope_qualifier").is_empty()
-                && !rs(*rc, "callee").is_empty()
+            !rs(*rc, "callee").is_empty()
                 && !rs(*rc, "caller_nid").is_empty()
                 && rs(*rc, "source_file").ends_with(".rs")
         })
         .collect::<Vec<_>>();
-    if raw.is_empty() {
+    let qualifier_of = |rc: &P::R| {
+        let scoped = match rs(rc, "scope_qualifier") {
+            "" => None,
+            written => truthy(at(rc, "is_scoped_call")).then_some(written),
+        };
+        scoped
+            .unwrap_or_else(|| rs(rc, "rust_receiver_qualifier"))
+            .to_string()
+    };
+    let direct = raw
+        .iter()
+        .map(|rc| (*rc, qualifier_of(rc)))
+        .filter(|(_, qualifier)| !qualifier.is_empty())
+        .collect::<Vec<_>>();
+    let chained = raw
+        .into_iter()
+        .filter(|rc| !rs(*rc, "rust_chain_factory_callee").is_empty())
+        .collect::<Vec<_>>();
+    if direct.is_empty() && chained.is_empty() {
         return;
     }
     let edges_ro: &[E] = edges;
@@ -5820,7 +5839,15 @@ pub fn rust_associated_fn_calls<P: PerFile, E: Rec>(
         .collect::<FxHashSet<_>>();
     type CrateKey = (Option<String>, String);
     // Each file's crate is looked up on disk once, not once per node or call.
-    let mut roots: FxHashMap<&str, Option<String>> = FxHashMap::default();
+    let roots: RefCell<FxHashMap<String, Option<String>>> = RefCell::default();
+    let crate_of = |file: &str| -> Option<String> {
+        if let Some(root) = roots.borrow().get(file) {
+            return root.clone();
+        }
+        let root = crate::symbol_resolution::rust_crate_root(file);
+        roots.borrow_mut().insert(file.to_string(), root.clone());
+        root
+    };
     let mut crate_nodes: FxHashMap<CrateKey, Vec<&str>> = FxHashMap::default();
     let mut crate_decls: FxHashMap<CrateKey, Vec<&str>> = FxHashMap::default();
     let mut nid_to_file: FxHashMap<&str, &str> = FxHashMap::default();
@@ -5834,13 +5861,7 @@ pub fn rust_associated_fn_calls<P: PerFile, E: Rec>(
             continue;
         }
         nid_to_file.insert(id, file);
-        let key = (
-            roots
-                .entry(file)
-                .or_insert_with(|| crate::symbol_resolution::rust_crate_root(file))
-                .clone(),
-            s(n, "label").to_string(),
-        );
+        let key = (crate_of(file), s(n, "label").to_string());
         crate_nodes.entry(key.clone()).or_default().push(id);
         if contains_targets.contains(id) {
             crate_decls.entry(key).or_default().push(id);
@@ -5878,77 +5899,130 @@ pub fn rust_associated_fn_calls<P: PerFile, E: Rec>(
     let mut seen = pairs(edges_ro, true);
     let mut added = vec![];
     let empty: Vec<&str> = vec![];
-    for rc in raw {
-        let segments = rs(rc, "scope_qualifier")
+    // The nodes of the one type `qualifier` names in `caller_file`.
+    let owners_of = |qualifier: &str, caller_file: &str| -> Vec<&str> {
+        let segments = qualifier
             .split("::")
             .map(|seg| seg.split('<').next().unwrap_or("").trim())
             .filter(|seg| !seg.is_empty())
             .collect::<Vec<_>>();
         let Some((&type_name, mod_segments)) = segments.split_last() else {
-            continue;
+            return vec![];
         };
         if !type_name.chars().next().is_some_and(char::is_uppercase) || type_name == "Self" {
-            continue;
+            return vec![];
         }
-        let caller_file = rs(rc, "source_file");
-        let key = (
-            roots
-                .entry(caller_file)
-                .or_insert_with(|| crate::symbol_resolution::rust_crate_root(caller_file))
-                .clone(),
-            type_name.to_string(),
-        );
+        let key = (crate_of(caller_file), type_name.to_string());
         let decls = crate_decls.get(&key).unwrap_or(&empty);
         let all_type_nodes = crate_nodes.get(&key).unwrap_or(&empty);
-        let owners: Vec<&str> = if !mod_segments.is_empty() {
+        let file_of = |id: &str| nid_to_file.get(id).copied().unwrap_or("");
+        if !mod_segments.is_empty() {
             let matching = decls
                 .iter()
                 .copied()
-                .filter(|id| {
-                    rust_mod_path_matches(mod_segments, nid_to_file.get(id).copied().unwrap_or(""))
-                })
+                .filter(|id| rust_mod_path_matches(mod_segments, file_of(id)))
                 .collect::<Vec<_>>();
-            if matching.len() != 1 {
-                continue;
-            }
-            if decls.len() <= 1 {
-                all_type_nodes.clone()
-            } else {
-                let decl_file = nid_to_file.get(matching[0]).copied().unwrap_or("");
-                all_type_nodes
-                    .iter()
-                    .copied()
-                    .filter(|id| nid_to_file.get(id).copied().unwrap_or("") == decl_file)
-                    .collect()
-            }
-        } else {
-            let [decl] = decls[..] else {
-                continue;
+            let [decl] = matching[..] else {
+                return vec![];
             };
-            let decl_file = nid_to_file.get(decl).copied().unwrap_or("");
-            let imports = imported.get(caller_file);
-            let is_imported =
-                |id: Option<&str>| id.is_some_and(|id| imports.is_some_and(|i| i.contains(id)));
-            if decl_file != caller_file
-                && !is_imported(Some(decl))
-                && !is_imported(file_nid_by_path.get(decl_file).copied())
-            {
+            if decls.len() <= 1 {
+                return all_type_nodes.clone();
+            }
+            return all_type_nodes
+                .iter()
+                .copied()
+                .filter(|id| file_of(id) == file_of(decl))
+                .collect();
+        }
+        let [decl] = decls[..] else {
+            return vec![];
+        };
+        let imports = imported.get(caller_file);
+        let is_imported =
+            |id: Option<&str>| id.is_some_and(|id| imports.is_some_and(|i| i.contains(id)));
+        if file_of(decl) != caller_file
+            && !is_imported(Some(decl))
+            && !is_imported(file_nid_by_path.get(file_of(decl)).copied())
+        {
+            return vec![];
+        }
+        all_type_nodes.clone()
+    };
+    let methods_of = |owners: &[&str], name: &str| -> BTreeSet<&str> {
+        owners
+            .iter()
+            .filter_map(|owner| methods.get(&(*owner, name.to_string())))
+            .flatten()
+            .copied()
+            .collect()
+    };
+    fn one(found: BTreeSet<&str>) -> Option<&str> {
+        found.first().copied().filter(|_| found.len() == 1)
+    }
+    for (rc, qualifier) in direct {
+        let owners = owners_of(&qualifier, rs(rc, "source_file"));
+        if let Some(target) = one(methods_of(&owners, rs(rc, "callee"))) {
+            emit(&mut added, &mut seen, rc, target, "calls", true);
+        }
+    }
+    let callers = chained
+        .iter()
+        .map(|rc| rs(*rc, "caller_nid"))
+        .collect::<FxHashSet<_>>();
+    // What each such caller calls, the calls bound above included.
+    let mut called: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let known = edges_ro
+        .iter()
+        .filter(|e| rs(*e, "relation") == "calls")
+        .map(|e| (rs(e, "source"), rs(e, "target")))
+        .chain(added.iter().map(|e| (s(e, "source"), s(e, "target"))));
+    for (src, tgt) in known {
+        if callers.contains(src) {
+            called.entry(src.into()).or_default().insert(tgt.into());
+        }
+    }
+    for rc in chained {
+        let caller_file = rs(rc, "source_file");
+        let factory = rs(rc, "rust_chain_factory_callee");
+        let found = match rs(rc, "rust_chain_factory_qualifier") {
+            "" => called
+                .get(rs(rc, "caller_nid"))
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .filter(|id| {
+                    by_id
+                        .get(id)
+                        .is_some_and(|n| s(n, "label").trim_matches(['(', ')']) == factory)
+                })
+                .collect(),
+            qualifier => methods_of(&owners_of(qualifier, caller_file), factory),
+        };
+        let Some(factory) = one(found) else {
+            continue;
+        };
+        let Some(ret) = by_id
+            .get(factory)
+            .and_then(|n| n["_rust_ret"].as_str())
+            .filter(|ret| !ret.is_empty())
+        else {
+            continue;
+        };
+        let key = (crate_of(caller_file), ret.to_string());
+        let decls = crate_decls.get(&key).unwrap_or(&empty);
+        let mut owners = crate_nodes.get(&key).unwrap_or(&empty).clone();
+        if decls.len() != 1 {
+            // Several types of that name: the one beside the factory.
+            let file = nid_to_file.get(factory).copied().unwrap_or("");
+            let beside = |id: &&str| nid_to_file.get(*id).copied().unwrap_or("") == file;
+            if decls.iter().filter(|id| beside(id)).count() != 1 {
                 continue;
             }
-            all_type_nodes.clone()
-        };
-        let callee = rs(rc, "callee").to_string();
-        let mut candidates: BTreeSet<&str> = BTreeSet::new();
-        for owner in owners {
-            if let Some(found) = methods.get(&(owner, callee.clone())) {
-                candidates.extend(found.iter().copied());
-            }
+            owners.retain(beside);
         }
-        if candidates.len() != 1 {
-            continue;
+        if let Some(target) = one(methods_of(&owners, rs(rc, "callee"))) {
+            emit(&mut added, &mut seen, rc, target, "calls", false);
         }
-        let target = candidates.into_iter().next().unwrap();
-        emit(&mut added, &mut seen, rc, target, "calls", true);
     }
     drop(seen);
     append(edges, added);

@@ -289,11 +289,37 @@ pub fn resolve_python_import_guided_calls_with(
     }
     resolved
 }
+thread_local! {
+    /// The scan root the resolvers running on this thread read a relative
+    /// source file from ([`crate_base`]).
+    static CRATE_BASE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Until dropped, [`rust_crate_root`] on this thread joins a relative source
+/// file to a scan root: an incremental run's unchanged nodes keep relative
+/// paths beside the fresh files' absolute ones, and both are of one crate.
+pub(crate) struct CrateBase(Option<PathBuf>);
+pub(crate) fn crate_base(root: &Path) -> CrateBase {
+    CrateBase(CRATE_BASE.replace(Some(root.to_path_buf())))
+}
+impl Drop for CrateBase {
+    fn drop(&mut self) {
+        CRATE_BASE.set(self.0.take());
+    }
+}
 /// `_rust_crate_root` (Graphify 0.9.101): the crate a Rust file belongs to,
 /// the nearest directory holding a `Cargo.toml`, else the directory above the
 /// nearest `src`; `None` for a flat layout.
 pub(crate) fn rust_crate_root(source_file: &str) -> Option<String> {
-    let path = Path::new(source_file);
+    let base = CRATE_BASE.with_borrow(Clone::clone);
+    let joined;
+    let path = match &base {
+        Some(base) => {
+            joined = base.join(source_file);
+            joined.as_path()
+        }
+        None => Path::new(source_file),
+    };
     for parent in path.ancestors().skip(1) {
         if crate::inputs::is_file(&parent.join("Cargo.toml")) {
             return Some(parent.to_string_lossy().into_owned());

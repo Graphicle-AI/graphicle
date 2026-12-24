@@ -513,6 +513,9 @@ struct Extractor<'source, 'tree> {
     selectors: HashMap<(String, String, Vec<String>, usize), String>,
     siblings: HashMap<String, HashSet<String>>,
     calls: HashSet<(String, String)>,
+    /// A dot read of a getter and a message to it each keep their own first
+    /// location (Graphify 0.9.133, #6253).
+    accesses: HashSet<(String, String)>,
     /// Each container's method names by the id they fold to (Graphify
     /// 0.9.118).
     method_groups: std::collections::BTreeMap<String, BTreeSet<String>>,
@@ -972,7 +975,12 @@ impl<'tree> Extractor<'_, 'tree> {
         }
     }
     fn call_edge(&mut self, caller: &str, target: &str, line: usize, access: bool) {
-        if caller != target && self.calls.insert((caller.into(), target.into())) {
+        let seen = if access {
+            &mut self.accesses
+        } else {
+            &mut self.calls
+        };
+        if caller != target && seen.insert((caller.into(), target.into())) {
             self.edge(
                 caller,
                 target,
@@ -1001,8 +1009,24 @@ impl<'tree> Extractor<'_, 'tree> {
         node: Node<'_>,
         body: &BodyScope<'_>,
         locals: &mut HashMap<String, String>,
+        dots: &mut HashMap<String, &'static str>,
     ) -> Result<()> {
         let (caller, container) = (body.caller, body.container);
+        // Which getters a name before a dot reads: the class's own instance
+        // ones (`-`), its class ones (`+`) or none (`""`), by lexical scope:
+        // the file-wide type table can hold a same-named local of another
+        // method (Graphify 0.9.133, #6252).
+        let mut inner_dots;
+        let dots = if matches!(
+            node.kind(),
+            "compound_statement" | "for_statement" | "block_literal"
+        ) {
+            inner_dots = dots.clone();
+            &mut inner_dots
+        } else {
+            dots
+        };
+        self.declare_dot_receivers(node, body.class_name, dots);
         // A block or a `for` opens a scope; a capitalized local declared in
         // it shadows a class of that name until the scope ends (#6104).
         let mut scoped;
@@ -1128,15 +1152,38 @@ impl<'tree> Extractor<'_, 'tree> {
                 }
             }
             "field_expression" => {
-                for field in children(node).filter(|n| n.kind() == "field_identifier") {
-                    let target = make_id([container, read(field, self.source).as_str()]);
-                    if self
-                        .siblings
-                        .get(container)
-                        .is_some_and(|s| s.contains(&target))
-                    {
-                        self.call_edge(caller, &target, line, true);
-                    }
+                // Only the immediate receiver of a dot can prove the owner;
+                // the walk still descends, so `self.child.name` keeps
+                // `self.child` (Graphify 0.9.133, #6252).
+                let mut receiver = node.child_by_field_name("argument");
+                while let Some(r) = receiver.filter(|r| {
+                    r.kind() == "parenthesized_expression" && r.named_child_count() == 1
+                }) {
+                    receiver = r.named_child(0);
+                }
+                let text = |field: &str| {
+                    node.child_by_field_name(field)
+                        .map(|n| read(n, self.source))
+                        .unwrap_or_default()
+                };
+                let name = text("field");
+                if let Some(receiver) = receiver.filter(|r| r.kind() == "identifier")
+                    && text("operator") == "."
+                    && !name.is_empty()
+                    && let Some(sigil) = dots
+                        .get(&read(receiver, self.source))
+                        .filter(|sigil| !sigil.is_empty())
+                    && let Some(target) = self
+                        .selectors
+                        .get(&(container.to_string(), sigil.to_string(), vec![name], 0))
+                        .filter(|target| {
+                            self.siblings
+                                .get(container)
+                                .is_some_and(|s| s.contains(*target))
+                        })
+                        .cloned()
+                {
+                    self.call_edge(caller, &target, line, true);
                 }
             }
             "selector_expression" => {
@@ -1161,9 +1208,98 @@ impl<'tree> Extractor<'_, 'tree> {
             _ => {}
         }
         for n in children(node) {
-            self.walk_calls(n, body, locals)?;
+            self.walk_calls(n, body, locals, dots)?;
         }
         Ok(())
+    }
+    /// What `node` declares for the dots after it: a parameter or local that
+    /// is one pointer to the class itself reads its instance getters, any
+    /// other hides the name (Graphify 0.9.133, #6252).
+    fn declare_dot_receivers(
+        &self,
+        node: Node<'_>,
+        class_name: Option<&str>,
+        dots: &mut HashMap<String, &'static str>,
+    ) {
+        match node.kind() {
+            "method_parameter" => {
+                let name = children(node).find(|c| c.kind() == "identifier");
+                let declared = children(node).find(|c| c.kind() == "method_type");
+                if let (Some(name), Some(declared), Some(class)) = (name, declared, class_name) {
+                    let own = self.is_instance_pointer(declared, class);
+                    dots.insert(read(name, self.source), if own { "-" } else { "" });
+                }
+            }
+            kind @ ("declaration" | "parameter_declaration" | "for_statement") => {
+                let ty = node.child_by_field_name("type");
+                // Fast enumeration puts the declarator directly on the `for`.
+                let declarators: Vec<_> = if kind == "for_statement" && ty.is_some() {
+                    children(node)
+                        .find(|c| matches!(c.kind(), "identifier" | "pointer_declarator"))
+                        .into_iter()
+                        .collect()
+                } else {
+                    let mut cursor = node.walk();
+                    node.children_by_field_name("declarator", &mut cursor)
+                        .collect()
+                };
+                let same_class = class_name
+                    .is_some_and(|class| ty.is_some_and(|ty| read(ty, self.source) == class));
+                for declarator in declarators {
+                    let declarator = if declarator.kind() == "init_declarator" {
+                        declarator.child_by_field_name("declarator")
+                    } else {
+                        Some(declarator)
+                    };
+                    let Some(declarator) = declarator else {
+                        continue;
+                    };
+                    if let Some(name) =
+                        cpp_declarator_name(declarator, self.source).filter(|s| !s.is_empty())
+                    {
+                        let pointer = declarator.kind() == "pointer_declarator"
+                            && declarator
+                                .child_by_field_name("declarator")
+                                .is_some_and(|inner| inner.kind() == "identifier");
+                        dots.insert(name, if pointer && same_class { "-" } else { "" });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    /// `_is_instance_pointer`: whether a method parameter's type is one
+    /// pointer to `class`, whatever its qualifiers.
+    fn is_instance_pointer(&self, method_type: Node<'_>, class: &str) -> bool {
+        let Some(ty) = children(method_type).find(|c| c.kind() == "type_name") else {
+            return false;
+        };
+        if method_type.has_error() {
+            return false;
+        }
+        let mut parts: Vec<_> = children(ty)
+            .filter(|c| {
+                c.is_named()
+                    && !matches!(
+                        c.kind(),
+                        "type_qualifier" | "protocol_qualifier" | "comment"
+                    )
+            })
+            .collect();
+        // The grammar can parse these leading specifiers as type names.
+        if parts.len() == 3
+            && matches!(
+                read(parts[0], self.source).as_str(),
+                "nonnull" | "null_unspecified"
+            )
+        {
+            parts.remove(0);
+        }
+        matches!(parts[..], [name, pointer]
+            if name.kind() == "type_identifier"
+                && read(name, self.source) == class
+                && pointer.kind() == "abstract_pointer_declarator"
+                && pointer.child_by_field_name("declarator").is_none())
     }
 }
 /// What the message-send pass knows about one method body (#6104).
@@ -1172,6 +1308,8 @@ struct BodyScope<'a> {
     container: &'a str,
     /// The method's sigil, `-` or `+`.
     kind: &'a str,
+    /// The name of the class that holds the method.
+    class_name: Option<&'a str>,
     declared: &'a HashMap<usize, (String, String)>,
     /// Class label -> id, for the classes this file declares.
     classes: &'a HashMap<String, String>,
@@ -1238,6 +1376,7 @@ pub fn extract_objc(path: &Path) -> Result<Value> {
         selectors: HashMap::new(),
         siblings: HashMap::new(),
         calls: HashSet::new(),
+        accesses: HashSet::new(),
         method_groups: Default::default(),
     };
     scan_method_groups(
@@ -1262,6 +1401,17 @@ pub fn extract_objc(path: &Path) -> Result<Value> {
             Some((
                 n["label"].as_str()?.to_string(),
                 n["id"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    let class_names: HashMap<String, String> = ex
+        .nodes
+        .iter()
+        .filter(|n| n["_callable_class"] == true)
+        .filter_map(|n| {
+            Some((
+                n["id"].as_str()?.to_string(),
+                n["label"].as_str()?.to_string(),
             ))
         })
         .collect();
@@ -1295,16 +1445,22 @@ pub fn extract_objc(path: &Path) -> Result<Value> {
             .find(|n| matches!(n.kind(), "+" | "-"))
             .map(|n| n.kind())
             .unwrap_or("-");
+        let class_name = class_names.get(&body.container).map(String::as_str);
         let scope = BodyScope {
             caller: &body.id,
             container: &body.container,
             kind,
+            class_name,
             declared: &declared,
             classes: &classes,
             bases: &bases,
             names: &names,
         };
-        ex.walk_calls(body.node, &scope, &mut HashMap::new())?;
+        let mut dots = HashMap::from([("self".to_string(), kind)]);
+        if let Some(class) = class_name {
+            dots.insert(class.to_string(), "+");
+        }
+        ex.walk_calls(body.node, &scope, &mut HashMap::new(), &mut dots)?;
     }
     let mut result = json!({"nodes":ex.nodes,"edges":ex.edges,"raw_calls":ex.raw_calls,"input_tokens":0,"output_tokens":0});
     if !ex.types.is_empty() {

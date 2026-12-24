@@ -2576,6 +2576,7 @@ fn assemble_records(
                 last = std::time::Instant::now();
             }
         };
+        let _crates = crate::symbol_resolution::crate_base(root);
         // A fresh sourceless stub does not hide an unchanged file's
         // definition of its id (Graphify 0.9.128, 5c5fbe0b).
         let ids = defined_ids(&nodes);

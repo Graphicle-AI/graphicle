@@ -263,6 +263,38 @@ fn macro_arg_calls(token_tree: Node<'_>, source: &[u8]) -> Vec<(String, usize)> 
     found.sort_by_key(|(_, line)| *line);
     found
 }
+/// `_rust_unwrap_receiver` (Graphify 0.9.133, #6243): a receiver without the
+/// parentheses and references around it.
+fn unwrap_receiver(mut node: Node<'_>) -> Option<Node<'_>> {
+    loop {
+        node = match node.kind() {
+            "parenthesized_expression" => named(node).next()?,
+            "reference_expression" => node.child_by_field_name("value")?,
+            _ => return Some(node),
+        };
+    }
+}
+/// `_rust_return_type` (Graphify 0.9.133, #6245): the bare outer type a
+/// function returns, `Self` as its impl type; `None` for a builtin
+/// (`Result<Foo, E>` is not a `Foo`) or a type with no name of its own.
+fn return_type(function: Node<'_>, source: &[u8], self_type: Option<&str>) -> Option<String> {
+    let ty = function.child_by_field_name("return_type").filter(|t| {
+        matches!(
+            t.kind(),
+            "type_identifier" | "scoped_type_identifier" | "generic_type" | "reference_type"
+        )
+    });
+    let mut ret = qualifier_type(ty, source)?;
+    if ret == "Self" {
+        ret = type_last_segment(self_type.filter(|s| !s.is_empty())?);
+    }
+    (!ret.is_empty() && !RUST_BUILTIN_TYPES.contains(&ret.as_str())).then_some(ret)
+}
+/// The first path segment of `a::b::C<T>`, without generic arguments.
+fn first_segment(path: &str) -> &str {
+    let first = path.split("::").next().unwrap_or("");
+    trim(first.split('<').next().unwrap_or(""))
+}
 fn qualifier_type(path: Option<Node<'_>>, source: &[u8]) -> Option<String> {
     let last = type_last_segment(&read_text(path?, source));
     (last.chars().next().is_some_and(char::is_uppercase)
@@ -608,6 +640,11 @@ struct Extractor<'source, 'tree> {
     /// (bare impl type, method name) -> the method nodes this file's `impl`
     /// blocks define, for in-file `Type::f()` / `Self::f()` / `self.f()`.
     impl_methods: HashMap<(String, String), BTreeSet<String>>,
+    /// The return types a method (by bare impl type and name) and a free
+    /// function (by name) declare in this file, for `Foo::new().bar()` and
+    /// `make_foo().bar()` (Graphify 0.9.133, #6245).
+    impl_rets: HashMap<(String, String), BTreeSet<String>>,
+    fn_rets: HashMap<String, BTreeSet<String>>,
     pairs: HashSet<(String, String)>,
     raw_calls: Vec<Value>,
     /// Every name this file defines as a type (struct/enum/trait/union/alias):
@@ -651,7 +688,91 @@ struct Extractor<'source, 'tree> {
     /// calls so a parsed call to the same target wins (Graphify 0.9.101).
     macro_arg_edges: Vec<Value>,
 }
+/// What a call's receiver expression says about its type (Graphify
+/// 0.9.133): the type whose in-file method is called, the written path of a
+/// struct literal, and the factory call of `Foo::new().bar()` (its path, ""
+/// for a free function, and its name).
+#[derive(Default)]
+struct ReceiverHint {
+    qualifier: Option<String>,
+    literal: Option<String>,
+    factory: Option<(String, String)>,
+}
 impl<'tree> Extractor<'_, 'tree> {
+    /// Whether a path starting with `first` stays in this crate as far as
+    /// the file's imports say.
+    fn local_root(&self, first: &str) -> bool {
+        self.use_roots.get(first).is_none_or(|roots| {
+            roots
+                .iter()
+                .all(|r| matches!(r.as_str(), "crate" | "super" | "self"))
+        })
+    }
+    /// `Foo {}.bar()`, `(&Foo {}).bar()` (Graphify 0.9.133, #6243) and
+    /// `Foo::new().bar()`, `make_foo().bar()` (#6245).
+    fn receiver_hint(&self, receiver: Node<'_>, self_type: Option<&str>) -> ReceiverHint {
+        let mut hint = ReceiverHint::default();
+        let Some(receiver) = unwrap_receiver(receiver) else {
+            return hint;
+        };
+        let text = |n: Option<Node<'_>>| n.map(|n| read_text(n, self.source)).unwrap_or_default();
+        let only = |rets: Option<&BTreeSet<String>>| {
+            rets.filter(|r| r.len() == 1)
+                .and_then(|r| r.first().cloned())
+        };
+        let own_type = self_type.unwrap_or("").to_string();
+        if receiver.kind() == "struct_expression" {
+            let name = receiver.child_by_field_name("name");
+            let written = trim(&text(name)).to_string();
+            match qualifier_type(name, self.source) {
+                Some(ty) if ty == "Self" => {
+                    hint.qualifier = Some(own_type.clone());
+                    hint.literal = Some(own_type);
+                }
+                Some(ty) if self.local_root(first_segment(&written)) => {
+                    if !written.contains("::") || first_segment(&written) == "self" {
+                        hint.qualifier = Some(ty);
+                    }
+                    hint.literal = Some(written);
+                }
+                _ => {}
+            }
+        } else if receiver.kind() == "call_expression"
+            && let Some(function) = receiver.child_by_field_name("function")
+        {
+            if function.kind() == "scoped_identifier" {
+                let factory = text(function.child_by_field_name("name"));
+                let path = function.child_by_field_name("path");
+                let mut written = trim(&text(path)).to_string();
+                let mut ty = qualifier_type(path, self.source);
+                if ty.as_deref() == Some("Self") {
+                    ty = Some(own_type.clone());
+                    written = own_type;
+                }
+                if !factory.is_empty()
+                    && !written.is_empty()
+                    && self.local_root(first_segment(&written))
+                {
+                    if let Some(ty) = ty.filter(|t| !t.is_empty())
+                        && (!written.contains("::") || first_segment(&written) == "self")
+                    {
+                        hint.qualifier = only(
+                            self.impl_rets
+                                .get(&(type_last_segment(&ty), factory.clone())),
+                        );
+                    }
+                    hint.factory = Some((written, factory));
+                }
+            } else if function.kind() == "identifier" {
+                let factory = read_text(function, self.source);
+                if !factory.is_empty() && !is_language_builtin(&factory) {
+                    hint.qualifier = only(self.fn_rets.get(&factory));
+                    hint.factory = Some((String::new(), factory));
+                }
+            }
+        }
+        hint
+    }
     /// `name_use`: mark the last edge with the name as written (#4439) for a
     /// path of this crate, record where the bound name comes from, and mark
     /// a plain `pub use` of another crate's item as a re-export (Graphify
@@ -834,6 +955,21 @@ impl<'tree> Extractor<'_, 'tree> {
                         self.edge(&self.file.clone(), &id, "contains", line, None);
                         id
                     };
+                    if let Some(ret) = return_type(node, self.source, parent_type) {
+                        if let Some(n) =
+                            self.nodes.iter_mut().rev().find(|n| n["id"] == id.as_str())
+                        {
+                            n["_rust_ret"] = json!(ret);
+                        }
+                        if parent.is_none_or(str::is_empty) {
+                            self.fn_rets.entry(name.clone()).or_default().insert(ret);
+                        } else if let Some(owner) = parent_type.filter(|s| !s.is_empty()) {
+                            self.impl_rets
+                                .entry((type_last_segment(owner), name.clone()))
+                                .or_default()
+                                .insert(ret);
+                        }
+                    }
                     self.signatures(node, &id, line);
                     if node.kind() == "function_item"
                         && let Some(body) = node.child_by_field_name("body")
@@ -1242,6 +1378,7 @@ impl<'tree> Extractor<'_, 'tree> {
             let mut scoped = false;
             let mut is_self = false;
             let mut qualifier: Option<String> = None;
+            let mut hint = ReceiverHint::default();
             if let Some(function) = node.child_by_field_name("function") {
                 match function.kind() {
                     "identifier" => name = Some(read_text(function, self.source)),
@@ -1250,9 +1387,12 @@ impl<'tree> Extractor<'_, 'tree> {
                         name = function
                             .child_by_field_name("field")
                             .map(|n| read_text(n, self.source));
-                        is_self = function
-                            .child_by_field_name("value")
-                            .is_some_and(|n| n.kind() == "self");
+                        let receiver = function.child_by_field_name("value");
+                        is_self = receiver.is_some_and(|n| n.kind() == "self");
+                        if let Some(receiver) = receiver.filter(|_| !is_self) {
+                            hint = self.receiver_hint(receiver, self_type);
+                            qualifier = hint.qualifier.take();
+                        }
                     }
                     "scoped_identifier" => {
                         scoped = true;
@@ -1291,7 +1431,11 @@ impl<'tree> Extractor<'_, 'tree> {
                     let mut target = owned
                         .filter(|owned| owned.len() == 1)
                         .and_then(|owned| owned.first().cloned());
-                    if target.is_none() && qualifier.is_some() {
+                    if target.is_none()
+                        && qualifier.is_some()
+                        && hint.literal.is_none()
+                        && hint.factory.is_none()
+                    {
                         // `Enum::Variant(x)` constructs a value: the variant node.
                         target = self
                             .labels
@@ -1340,29 +1484,27 @@ impl<'tree> Extractor<'_, 'tree> {
                         .and_then(|f| f.child_by_field_name("path"))
                         .map(|p| read_text(p, self.source))
                         .unwrap_or_default();
-                    let first = trim(
-                        qualifier
-                            .split("::")
-                            .next()
-                            .unwrap_or("")
-                            .split('<')
-                            .next()
-                            .unwrap_or(""),
-                    );
-                    let local = self.use_roots.get(first).is_none_or(|roots| {
-                        roots
-                            .iter()
-                            .all(|r| matches!(r.as_str(), "crate" | "super" | "self"))
-                    });
-                    if local && !qualifier.is_empty() {
+                    if !qualifier.is_empty() && self.local_root(first_segment(&qualifier)) {
                         self.raw_calls.push(json!({"caller_nid":caller,"callee":name,"is_member_call":false,"is_scoped_call":true,"scope_qualifier":qualifier,"source_file":self.path,"source_location":format!("L{}",node.start_position().row+1)}));
                     }
-                } else if !TRAIT_METHOD_BLOCKLIST.contains(&name.to_lowercase().as_str()) {
+                } else if hint.factory.is_some()
+                    || !TRAIT_METHOD_BLOCKLIST.contains(&name.to_lowercase().as_str())
+                {
+                    // A chained factory call has its receiver's one type, so
+                    // even `Foo::new().build()` is safe to leave to the
+                    // corpus pass (Graphify 0.9.133, #6245).
                     let mut call = json!({"caller_nid":caller,"callee":name,"is_member_call":member,"source_file":self.path,"source_location":format!("L{}",node.start_position().row+1)});
                     if let Some(typ) = self_type.filter(|s| is_self && !s.is_empty()) {
                         call["rust_self_type"] = json!(typ);
                         if let Some(key) = self_key.filter(|s| !s.is_empty()) {
                             call["rust_self_impl_key"] = json!(key);
+                        }
+                    } else if let Some(literal) = hint.literal.filter(|l| !l.is_empty()) {
+                        call["rust_receiver_qualifier"] = json!(literal);
+                    } else if let Some((path, factory)) = hint.factory {
+                        call["rust_chain_factory_callee"] = json!(factory);
+                        if !path.is_empty() {
+                            call["rust_chain_factory_qualifier"] = json!(path);
                         }
                     }
                     self.raw_calls.push(call);
@@ -1524,6 +1666,8 @@ pub fn extract_rust(path: &Path) -> Value {
         labels: HashMap::new(),
         method_labels: HashMap::new(),
         impl_methods: HashMap::new(),
+        impl_rets: HashMap::new(),
+        fn_rets: HashMap::new(),
         pairs: HashSet::new(),
         raw_calls: vec![],
         local_types: HashSet::new(),
