@@ -747,6 +747,7 @@ pub fn bash_read_target(cmd: &str, cwd: &str) -> Option<std::path::PathBuf> {
     .collect();
     let expansion = regex::Regex::new(r"[$`~*?\[\]{}]").unwrap();
     let exts = DATA["_HOOK_SOURCE_EXTS"].as_array();
+    let home = crate::stored_paths::Home::of(&project_dir());
     for (name, args, _piped) in bash_commands(cmd) {
         if !BASH_READERS.contains(&name.as_str()) {
             continue;
@@ -815,7 +816,9 @@ pub fn bash_read_target(cmd: &str, cwd: &str) -> Option<std::path::PathBuf> {
             } else {
                 resolved(Path::new(&p))
             };
-            if p.is_file() && p.starts_with(&root) && !outs.iter().any(|o| p.starts_with(o)) {
+            // The call is not allowed yet: a link to another machine is not
+            // followed to see whether it is a file.
+            if p.starts_with(&root) && !outs.iter().any(|o| p.starts_with(o)) && home.is_file(&p) {
                 return Some(p);
             }
         }
@@ -1065,16 +1068,19 @@ fn project_dir() -> std::path::PathBuf {
 fn names_another_machine(kind: &str, t: &Map<String, Value>, cwd: &str) -> bool {
     let project = project_dir();
     let home = crate::fsutil::share_home(&project);
-    let base = if cwd.is_empty() {
-        project
-    } else {
-        std::path::PathBuf::from(cwd)
-    };
+    // A relative path is looked at from the call's folder, the project's and
+    // the one this process runs in.
+    let mut bases = vec![project, std::path::PathBuf::new()];
+    if !cwd.is_empty() {
+        bases.push(cwd.into());
+    }
     let away = |text: &str| {
-        let path = base.join(text.replace('\\', "/"));
         crate::fsutil::leaves_share(home.as_deref(), Path::new(text))
-            || crate::fsutil::leaves_share(home.as_deref(), &path)
-            || crate::fsutil::link_points_remote(&path)
+            || bases.iter().any(|base| {
+                let path = base.join(text.replace('\\', "/"));
+                crate::fsutil::leaves_share(home.as_deref(), &path)
+                    || crate::fsutil::link_points_remote(&path)
+            })
     };
     let field = |key: &str| payload_text(t, key);
     // Every word of a shell command: which one is a path is not decided here.
