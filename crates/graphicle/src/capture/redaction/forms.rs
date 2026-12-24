@@ -772,7 +772,7 @@ fn elements(text: &str) -> Vec<(usize, usize)> {
 /// `password: |` and the lines of its block, which are indented further.
 static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?i)(?:^|\n|\\n)(?P<indent>[ \t]*(?:-[ \t]+)?)[A-Za-z0-9_.-]*?",
+        r"(?i)(?:^|\n|\\n|\x22)(?P<indent>[ \t]*(?:-[ \t]+)?)[A-Za-z0-9_.-]*?",
         r"(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key)",
         r"[ \t]*:[ \t]*[|>][+-]?[0-9]?[ \t]*(?P<end>\r\n|\n|\\r\\n|\\n)",
     ))
