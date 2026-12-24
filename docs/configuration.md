@@ -886,7 +886,15 @@ the document in its request: at most 24 MiB over HTTP and 16 MiB as an MCP or
 command-line argument, base64 included, whatever `limits.document_bytes`
 says. A larger document can be synced from a folder. The document converter
 runs with at most 1 GiB of memory and 30 seconds of processor time per
-document.
+document. A document that needs more is not converted, and a sync lists it
+under `skipped` with the reason.
+
+**Spreadsheets.** A sheet is read when it spans at most 200,000 cells from its
+first filled cell to its last, the empty cells between them included: 20,000
+rows of 10 columns, for example. Cells that have only a format do not count. A
+file may have at most 200 sheets, and the tables of an `.ods` file at most
+5,000,000 cells together. These limits have no setting; a spreadsheet past one
+of them is not converted.
 
 `graphicle sync` sends a large project in batches. The size of one request (at
 most 5,000 manifest entries and 64 MiB of text) is internal and is never a
