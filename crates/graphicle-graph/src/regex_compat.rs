@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/blade.py
 //! Character classes matching Python 3.12's Unicode-15 regular expressions.
 use crate::unicode15::WORD_RANGES;

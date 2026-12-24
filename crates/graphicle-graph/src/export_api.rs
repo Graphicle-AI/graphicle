@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/export.py
 use crate::{Result, build::Diagnostics, export::*, exporters::common::*, graph::Graph};
 use serde_json::{Value, json};
