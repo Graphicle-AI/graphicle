@@ -32,18 +32,40 @@ pub fn configuration(
     config.validate()?;
     Ok(config)
 }
+/// Whether the configuration of whoever runs this process sends the same
+/// variable's key to the same address as `profile` does. The key then goes
+/// where they send it themselves.
+pub(crate) fn operators_own(base: &model::Config, profile: &model::Profile) -> bool {
+    base.models.values().any(|own| {
+        own.key_env == profile.key_env
+            && own.base_url == profile.base_url
+            && own.protocol == profile.protocol
+    })
+}
+/// The key of `profile`, a profile of the workspace's [`configuration`] over
+/// `base`: a saved credential, or the environment variable that a profile of
+/// `base` names ([`operators_own`]). `None` for a profile without a key.
+pub fn credential(
+    store: &Store,
+    workspace: &str,
+    base: &model::Config,
+    profile: &model::Profile,
+) -> Result<Option<String>> {
+    let Some(reference) = profile.key_env.as_deref() else {
+        return Ok(None);
+    };
+    if !crate::vault::saved(reference) && operators_own(base, profile) {
+        return crate::vault::environment(reference).map(Some);
+    }
+    store.resolve_credential(workspace, reference).map(Some)
+}
 pub fn status(store: &Store, workspace: &str, token: &str, base: &model::Config) -> Result<Value> {
     store.authorized(workspace, token, "read", |_, _| Ok(()))?;
     let config = configuration(store, workspace, base)?;
     let mut value = config.status();
     for item in value["models"].as_array_mut().unwrap() {
         let profile = &config.models[s(item, "name")];
-        item["credentials_available"] = json!(
-            profile
-                .key_env
-                .as_deref()
-                .is_none_or(|r| store.resolve_credential(workspace, r).is_ok())
-        );
+        item["credentials_available"] = json!(credential(store, workspace, base, profile).is_ok());
     }
     Ok(value)
 }
@@ -57,9 +79,7 @@ pub fn configure(
     store.authorized(workspace, token, "admin", |_, _| Ok(()))?;
     let name = string(args, "name", 100)?;
     let profile: model::Profile = serde_json::from_value(args["profile"].clone())?;
-    if let Some(reference) = &profile.key_env {
-        store.resolve_credential(workspace, reference)?;
-    }
+    credential(store, workspace, base, &profile)?;
     let mut config = configuration(store, workspace, base)?;
     config.models.insert(name.into(), profile.clone());
     config.validate()?;

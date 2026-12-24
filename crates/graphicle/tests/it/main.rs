@@ -66,6 +66,7 @@ mod invalidation;
 mod jobs_bounds;
 mod large_workspace;
 mod lean_replies;
+mod local_access;
 mod local_inference;
 mod long_context_cache;
 mod many_projects;

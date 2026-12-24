@@ -123,6 +123,21 @@ fn validate_acl(db: &Connection, workspace: &str, acl: &Value) -> Result<()> {
     }
     Ok(())
 }
+/// What a request for a new source must hold whatever the store says: a
+/// configuration of its kind, and a credential of the workspace
+/// ([`crate::vault::saved`]) when it names one.
+pub fn check_new(args: &Value) -> Result<()> {
+    validate_config(string(args, "kind", 30)?, &args["config"])?;
+    match args["credential_ref"]
+        .as_str()
+        .or(args["credential_env"].as_str())
+    {
+        Some(reference) if !crate::vault::saved(reference) => {
+            Err(Error::bad(crate::vault::NOT_SAVED))
+        }
+        _ => Ok(()),
+    }
+}
 fn validate_config(kind: &str, config: &Value) -> Result<()> {
     let mut allowed = match kind {
         "github" => vec![

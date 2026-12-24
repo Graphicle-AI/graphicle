@@ -175,6 +175,9 @@ const KINDS: &[(&str, &str)] = &[
     ("link", "read"),
     (crate::observer::KIND, "propose"),
 ];
+/// The kinds only the service queues ([`enqueue_projection`] and
+/// [`enqueue_link`]): their payload is trusted when they run.
+const INTERNAL_KINDS: &[&str] = &["project", "link"];
 /// Whether `kind` is a job kind of the core.
 pub fn core_kind(kind: &str) -> bool {
     KINDS.iter().any(|(name, _)| *name == kind)
@@ -1130,6 +1133,12 @@ fn expire_leases(db: &Connection, stamp: &str) -> Result<()> {
 pub fn check(args: &Value, config: &model::Config) -> Result<&'static str> {
     let kind = string(args, "kind", 30)?;
     crate::archived::check(crate::archived::Surface::Workflow, args)?;
+    // A sync queues these itself, with the labels of its commit.
+    if INTERNAL_KINDS.contains(&kind) {
+        return Err(Error::bad(format!(
+            "{kind} jobs are queued by a sync, never by a request"
+        )));
+    }
     if crate::ingestion::interactive(kind) {
         return Err(Error::bad(format!(
             "{kind} is an interactive operation; call it directly, it is never queued"
@@ -1844,11 +1853,8 @@ impl Worker {
         if s(&job.payload, "model_key") != model::key(profile) {
             return Err(Error::conflict("Model configuration changed after queuing"));
         }
-        let credential = profile
-            .key_env
-            .as_deref()
-            .map(|reference| self.store.resolve_credential(&job.workspace, reference))
-            .transpose()?;
+        let credential =
+            crate::settings::credential(&self.store, &job.workspace, &self.config, profile)?;
         let namespace = guarded_read(&self.store, job, |_, p, _| {
             Ok(p.memory_scope().bind().map(str::to_owned))
         })?;
@@ -2045,11 +2051,8 @@ impl Worker {
             .iter()
             .map(|t| graphicle_memory::text::count(t))
             .sum::<usize>();
-        let credential = profile
-            .key_env
-            .as_deref()
-            .map(|reference| self.store.resolve_credential(&job.workspace, reference))
-            .transpose()?;
+        let credential =
+            crate::settings::credential(&self.store, &job.workspace, &self.config, profile)?;
         let call_id = id();
         let mut request = json!({"model":model::key(profile),"input":texts,"scope":job.repository});
         if query {

@@ -89,10 +89,15 @@ final class GraphicleDelegate: NSObject, NSApplicationDelegate {
 
     private func receive(_ text: String) {
         errors = String((errors + text).suffix(4000))
+        // The service names its address once, first. Later output can quote
+        // text of a source, so it never changes where the access key is sent.
+        guard currentURL == nil else { return }
         for line in errors.split(separator: "\n") {
-            if let range = line.range(of: "Graphicle is ready at "),
-               let url = URL(string: String(line[range.upperBound...])) {
+            if line.hasPrefix("Graphicle is ready at "),
+               let url = URL(string: String(line.dropFirst("Graphicle is ready at ".count))),
+               url.scheme == "http", url.host == "127.0.0.1" {
                 currentURL = url
+                return
             }
         }
     }

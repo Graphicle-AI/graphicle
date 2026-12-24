@@ -312,6 +312,80 @@ pub fn open_url_command(url: &str) -> Option<Command> {
     Some(command)
 }
 
+/// Whether the other end `peer` of a connection to `server`, both on this
+/// computer, belongs to another account than this process's, as far as the
+/// system tells. Linux lists the account of every socket; elsewhere, and for
+/// a peer it does not list (one behind a container's proxy), the answer is
+/// no. The system's own account (root) counts as this one.
+#[cfg(target_os = "linux")]
+pub fn another_accounts_connection(
+    peer: std::net::SocketAddr,
+    server: std::net::SocketAddr,
+) -> bool {
+    let own = unsafe { libc::geteuid() };
+    ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .filter_map(|table| std::fs::read_to_string(table).ok())
+        .find_map(|table| socket_account(&table, peer, server))
+        .is_some_and(|account| account != 0 && account != own)
+}
+#[cfg(not(target_os = "linux"))]
+pub fn another_accounts_connection(
+    _peer: std::net::SocketAddr,
+    _server: std::net::SocketAddr,
+) -> bool {
+    false
+}
+
+/// The account that owns the socket from `local` to `remote` in `table`
+/// (Linux's `/proc/net/tcp` or `tcp6`), where an IPv4 address can stand in
+/// its IPv6 form.
+#[cfg(any(target_os = "linux", test))]
+fn socket_account(
+    table: &str,
+    local: std::net::SocketAddr,
+    remote: std::net::SocketAddr,
+) -> Option<u32> {
+    // The kernel prints each 32-bit word of an address as this computer
+    // stores it.
+    let words = |bytes: &[u8]| -> String {
+        bytes
+            .chunks_exact(4)
+            .map(|word| {
+                format!(
+                    "{:08X}",
+                    u32::from_ne_bytes(word.try_into().unwrap_or_default())
+                )
+            })
+            .collect()
+    };
+    let forms = |address: std::net::SocketAddr| -> Vec<String> {
+        let addresses = match address.ip() {
+            std::net::IpAddr::V4(ip) => {
+                vec![words(&ip.octets()), words(&ip.to_ipv6_mapped().octets())]
+            }
+            std::net::IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+                Some(v4) => vec![words(&v4.octets()), words(&ip.octets())],
+                None => vec![words(&ip.octets())],
+            },
+        };
+        addresses
+            .into_iter()
+            .map(|ip| format!("{ip}:{:04X}", address.port()))
+            .collect()
+    };
+    let (local, remote) = (forms(local), forms(remote));
+    table.lines().skip(1).find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [_, from, to, _, _, _, _, account, ..] = fields[..] else {
+            return None;
+        };
+        (local.iter().any(|form| form == from) && remote.iter().any(|form| form == to))
+            .then(|| account.parse().ok())
+            .flatten()
+    })
+}
+
 /// Whether ANSI escapes reach standard output: always on macOS and Linux;
 /// on Windows once virtual-terminal processing is on for it (enabled on the
 /// first call), else the caller writes plain text.
@@ -532,6 +606,61 @@ mod tests {
         assert!(reserved_name("com1 .log"));
         assert!(!reserved_name("console"));
         assert!(!reserved_name(".con"));
+    }
+
+    #[test]
+    fn a_connections_account_is_read_from_the_systems_table() {
+        // As Linux prints it on this computer's byte order: a server on
+        // 127.0.0.1:8854, the two ends of a connection from port 50000, a
+        // connection of the same port to another address, and one whose
+        // IPv4 addresses stand in IPv6 form.
+        let word = |bytes: [u8; 4]| format!("{:08X}", u32::from_ne_bytes(bytes));
+        let local = word([127, 0, 0, 1]);
+        let mapped = format!("{0}{0}{1}{local}", word([0; 4]), word([0, 0, 0xff, 0xff]));
+        let other = word([127, 0, 0, 2]);
+        let row = |from: &str, to: &str, account: u32| {
+            format!(
+                "   0: {from} {to} 01 00000000:00000000 00:00000000 00000000  {account}        0 1 1\n"
+            )
+        };
+        let v4 = [
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n".to_string(),
+            row(&format!("{local}:2296"), "00000000:0000", 1000),
+            row(&format!("{local}:C350"), &format!("{other}:2296"), 1002),
+            row(&format!("{local}:2296"), &format!("{local}:C350"), 1000),
+            row(&format!("{local}:C350"), &format!("{local}:2296"), 1001),
+        ]
+        .concat();
+        let v6 = [
+            "  sl  local_address remote_address st\n".to_string(),
+            row(&format!("{mapped}:C351"), &format!("{mapped}:2296"), 1003),
+        ]
+        .concat();
+        let server = "127.0.0.1:8854".parse().unwrap();
+        let account = |table: &str, port: u16| {
+            socket_account(table, format!("127.0.0.1:{port}").parse().unwrap(), server)
+        };
+        assert_eq!(account(&v4, 50000), Some(1001));
+        assert_eq!(account(&v6, 50001), Some(1003));
+        assert_eq!(account(&v4, 50001), None);
+        assert_eq!(account("", 50000), None);
+        // This process's own connection is never another account's.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(address).unwrap();
+        assert!(!another_accounts_connection(
+            client.local_addr().unwrap(),
+            address
+        ));
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            socket_account(
+                &std::fs::read_to_string("/proc/net/tcp").unwrap(),
+                client.local_addr().unwrap(),
+                address
+            ),
+            Some(unsafe { libc::geteuid() })
+        );
     }
 
     #[test]

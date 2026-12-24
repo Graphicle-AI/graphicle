@@ -170,6 +170,8 @@ impl Store {
             Ok(json!({"removed":n>0}))
         })
     }
+    /// The credential a workspace's setting refers to ([`saved`]). The name of
+    /// an environment variable is refused, also in a setting stored before.
     pub fn resolve_credential(&self, workspace: &str, reference: &str) -> Result<String> {
         if let Some(identifier) = reference.strip_prefix("secret:") {
             return self.secret(workspace, identifier);
@@ -191,19 +193,36 @@ impl Store {
             }
             return self.secret(workspace, s(&account, "token_secret"));
         }
-        if reference.is_empty()
-            || reference.len() > 100
-            || !reference
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        {
-            return Err(Error::bad("Invalid credential reference"));
-        }
-        std::env::var(reference)
-            .ok()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| Error::bad("Credential is unavailable; add it in Connections"))
+        Err(Error::bad(NOT_SAVED))
     }
+}
+
+/// What a reference to anything but a saved credential is answered with.
+pub const NOT_SAVED: &str = "This is not a saved credential. Save it under Connections (or with credential.store) and use its secret: reference. The name of an environment variable counts only in the configuration file of whoever runs Graphicle";
+
+/// Whether `reference` names a credential of a workspace: one saved in its
+/// vault (`secret:ID`) or a connected account (`oauth:ID`). Only these are
+/// taken from a workspace's own settings, which name the address the
+/// credential is sent to as well: a variable of this process's environment
+/// belongs to whoever runs it, not to the workspace.
+pub fn saved(reference: &str) -> bool {
+    reference.starts_with("secret:") || reference.starts_with("oauth:")
+}
+
+/// The value of the environment variable `name`, for a reference that comes
+/// from the configuration of whoever runs this process, never for one that a
+/// workspace stored ([`saved`]).
+pub fn environment(name: &str) -> Result<String> {
+    if name.is_empty()
+        || name.len() > 100
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return Err(Error::bad("Invalid credential reference"));
+    }
+    std::env::var(name)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| Error::bad("Credential is unavailable; add it in Connections"))
 }
 
 #[cfg(all(test, unix))]

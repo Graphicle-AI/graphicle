@@ -123,23 +123,21 @@ pub(crate) fn profile(run: &Run<'_>) -> Result<(String, model::Profile)> {
 /// vault, with `key_env` `secret:ID` (or `oauth:ID` for a connected
 /// account), rather than in the environment variable `key_env` names.
 pub(crate) fn saved_in_app(profile: &model::Profile) -> bool {
-    profile.key_env.as_deref().is_some_and(|reference| {
-        reference.starts_with("secret:") || reference.starts_with("oauth:")
-    })
+    profile.key_env.as_deref().is_some_and(crate::vault::saved)
 }
 
 /// The key of `profile`, found where `ask` and `doctor` find it: a key saved
 /// in the app ([`saved_in_app`]) from the workspace's vault, any other from
-/// the environment variable `key_env` names. `None` for a profile without a
-/// key. The key is only sent to the provider, never printed or written.
+/// the environment variable that a profile of the configuration file names
+/// ([`crate::settings::credential`]). `None` for a profile without a key. The
+/// key is only sent to the provider, never printed or written.
 pub(crate) fn credential(run: &Run<'_>, profile: &model::Profile) -> Result<Option<String>> {
-    match profile.key_env.as_deref() {
-        Some(reference) if saved_in_app(profile) => run
-            .store
-            .resolve_credential(&run.session.workspace, reference)
-            .map(Some),
-        _ => model::environment_credential(profile),
+    if profile.key_env.is_none()
+        || (!saved_in_app(profile) && crate::settings::operators_own(run.config, profile))
+    {
+        return model::environment_credential(profile);
     }
+    crate::settings::credential(run.store, &run.session.workspace, run.config, profile)
 }
 
 /// The pack's budget: `asked`, else the profile's input limit less

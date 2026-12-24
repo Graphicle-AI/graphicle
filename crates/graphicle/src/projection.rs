@@ -79,6 +79,7 @@ pub fn status(store: &Store, workspace: &str, token: &str) -> Result<Value> {
     store.authorized(workspace,token,"admin",|db,_|Ok(json!({"cleanups":rows(db,"SELECT id,scope,kind,state,attempts,reason,error,created_at,updated_at FROM am_projection_cleanup WHERE workspace_id=? ORDER BY updated_at DESC LIMIT 200",[workspace])?})))
 }
 pub fn retry(store: &Store, workspace: &str, token: &str, args: &Value) -> Result<Value> {
+    store.authorized(workspace, token, "admin", |_, _| Ok(()))?;
     if let Some(reference) = args["credential_ref"].as_str() {
         store.resolve_credential(workspace, reference)?;
     }

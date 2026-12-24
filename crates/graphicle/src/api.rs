@@ -7,9 +7,12 @@ use crate::{
     store::{Store, repo, rows, s},
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::{Body, to_bytes},
-    extract::{DefaultBodyLimit, FromRequestParts, MatchedPath, Path, Query, RawPathParams, State},
+    extract::{
+        ConnectInfo, DefaultBodyLimit, FromRequestParts, MatchedPath, Path, Query, RawPathParams,
+        State,
+    },
     http::{HeaderMap, Request, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -17,6 +20,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,6 +42,8 @@ pub struct App {
     pub instance_secret: Option<Arc<String>>,
     /// The background jobs this server's own worker runs.
     pub jobs: crate::serve_jobs::ServeJobs,
+    /// Where a running `serve` listens; `None` for a router without a socket.
+    pub address: Option<SocketAddr>,
 }
 impl App {
     pub fn new(store: Store, config: model::Config, hosts: Vec<String>) -> Result<Self> {
@@ -51,6 +57,7 @@ impl App {
             local_session: Arc::new(Mutex::new(None)),
             instance_secret: None,
             jobs: Default::default(),
+            address: None,
         })
     }
     pub fn hosted(mut self, origin: &str) -> Result<Self> {
@@ -612,8 +619,19 @@ async fn health(
     }
     Json(health)
 }
-async fn local_session(State(app): State<App>, Json(args): Json<Value>) -> Result<Json<Value>> {
+async fn local_session(
+    State(app): State<App>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Json(args): Json<Value>,
+) -> Result<Json<Value>> {
     use subtle::ConstantTimeEq;
+    // A browser's command line, with the ticket in its address, can be read
+    // by the other accounts of some systems. The ticket stays valid.
+    if let (Some(Extension(ConnectInfo(peer))), Some(address)) = (peer, app.address)
+        && crate::platform::another_accounts_connection(peer, address)
+    {
+        return Err(Error::denied());
+    }
     let ticket = string(&args, "ticket", 100)?;
     let mut pending = app.local_session.lock().map_err(|_| Error::denied())?;
     if !pending.as_ref().is_some_and(|(key, time, _)| {
@@ -665,11 +683,43 @@ async fn workspace_models(
         &app.worker.config,
     )?))
 }
-async fn create_workspace(State(app): State<App>, Json(args): Json<Value>) -> Result<Json<Value>> {
+/// The header that carries the secret of this server's record in its data
+/// folder ([`crate::terminal::record_server`]).
+pub const INSTANCE_HEADER: &str = "x-graphicle-instance";
+/// What a request for a workspace without a proof is answered with.
+const CREATION_NEEDS_OWNER: &str = "Only somebody who owns a workspace here can create another one. New here? Run `graphicle open` in a terminal: it creates your workspace and signs you in";
+/// Whether a request comes from somebody who already runs a workspace of this
+/// local server: it holds the owner key of the workspace `owner_of`, or the
+/// secret that only the data folder's owner can read. Every account of the
+/// computer reaches a local server, so the address alone proves nothing.
+fn owns_a_workspace(app: &App, headers: &HeaderMap, args: &Value) -> bool {
+    use subtle::ConstantTimeEq;
+    if let (Some(secret), Some(given)) = (&app.instance_secret, headers.get(INSTANCE_HEADER)) {
+        return bool::from(secret.as_bytes().ct_eq(given.as_bytes()));
+    }
+    let (Some(workspace), Ok(key)) = (args["owner_of"].as_str(), token(headers)) else {
+        return false;
+    };
+    app.worker
+        .store
+        .workspace(workspace, key)
+        .is_ok_and(|found| found["credential_role"] == "owner")
+}
+async fn create_workspace(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(args): Json<Value>,
+) -> Result<Json<Value>> {
     if app.public_origin.is_some() {
         return Err(Error::bad(
             "This server uses administrator-created workspaces. Ask your workspace owner for access.",
         ));
+    }
+    if !owns_a_workspace(&app, &headers, &args) {
+        return Err(Error {
+            message: CREATION_NEEDS_OWNER.into(),
+            ..Error::denied()
+        });
     }
     Ok(Json(
         app.worker
@@ -1487,7 +1537,10 @@ pub(crate) fn dispatch(
         "deletion.verify" => crate::deletion::verify(store, workspace, capability, args),
         "deletion.receipts" => crate::deletion::list(store, workspace, capability),
         "deletion.state" => crate::deletion::state_api(store, workspace, capability, args),
-        "connector.add" => store.connector_add(workspace, capability, args),
+        "connector.add" => {
+            crate::connectors::check_new(args)?;
+            store.connector_add(workspace, capability, args)
+        }
         "connector.list" => store.connector_list(workspace, capability, args),
         "document.versions" => store.document_versions(workspace, capability, args),
         "connector.sharing" => store.connector_sharing(workspace, capability, args),

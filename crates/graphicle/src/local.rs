@@ -1527,9 +1527,40 @@ pub fn spawn_graph_build(directory: &Path, repository: &str) -> Result<()> {
     crate::platform::spawn_detached(&mut command)?;
     Ok(())
 }
+/// Open `url`, an `http` address, in the default browser.
+///
+/// The address can hold a one-time sign-in, and every account of a Mac can
+/// read a command line, so it reaches the system through a pipe there. On
+/// Linux the browser is started with its address, and the server checks whose
+/// connection redeems the sign-in instead
+/// ([`crate::platform::another_accounts_connection`]). Windows does not show
+/// command lines to other accounts.
+#[cfg(target_os = "macos")]
 pub fn open_url(url: &str) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    let mut command = crate::platform::program("open");
+    use std::io::Write;
+    let failed = || Error::bad("Could not open the app URL");
+    let web = url.starts_with("http://") || url.starts_with("https://");
+    if !web || url.contains(['"', '\\']) || url.chars().any(char::is_control) {
+        return Err(failed());
+    }
+    let mut child = crate::platform::program("osascript")
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .map(|mut script| script.write_all(format!("open location \"{url}\"\n").as_bytes()));
+    if !child.wait()?.success() || !matches!(written, Some(Ok(()))) {
+        return Err(failed());
+    }
+    Ok(())
+}
+/// Open `url` in the default browser.
+#[cfg(not(target_os = "macos"))]
+pub fn open_url(url: &str) -> Result<()> {
     #[cfg(target_os = "windows")]
     let mut command = crate::platform::open_url_command(url)
         .ok_or_else(|| Error::bad("Could not open the app URL"))?;

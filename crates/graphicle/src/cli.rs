@@ -3271,6 +3271,7 @@ async fn serve(store: Store, config: model::Config, options: ServeOptions) -> Re
     // this secret, which the data folder's `server.json` keeps.
     let secret = format!("{}{}", crate::id(), crate::id());
     app.instance_secret = Some(std::sync::Arc::new(secret.clone()));
+    app.address = Some(actual);
     let directory = app.worker.store.directory.to_path_buf();
     if let Err(error) = crate::terminal::record_server(&directory, actual.port(), &secret) {
         eprintln!("graphicle: could not record the server ({})", error.message);
@@ -3313,7 +3314,8 @@ async fn serve(store: Store, config: model::Config, options: ServeOptions) -> Re
     for task in extension_tasks {
         background.push(tokio::spawn(task));
     }
-    let result = axum::serve(listener, api::router(app))
+    let service = api::router(app).into_make_service_with_connect_info::<SocketAddr>();
+    let result = axum::serve(listener, service)
         .with_graceful_shutdown(shutdown)
         .await;
     for worker in workers {

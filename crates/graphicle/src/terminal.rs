@@ -2363,8 +2363,8 @@ pub fn model_state(
     let profile = effective.models.get(&name)?;
     let key_available = match (&profile.key_env, store) {
         (None, _) => true,
-        (Some(key), Some((store, session))) => {
-            store.resolve_credential(&session.workspace, key).is_ok()
+        (Some(_), Some((store, session))) => {
+            crate::settings::credential(store, &session.workspace, config, profile).is_ok()
         }
         (Some(key), None) => std::env::var(key).is_ok_and(|v| !v.is_empty()),
     };
