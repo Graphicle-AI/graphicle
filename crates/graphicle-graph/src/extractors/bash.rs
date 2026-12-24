@@ -233,16 +233,22 @@ fn inside_expansion(node: Node<'_>) -> bool {
 fn call_allowed(node: Node<'_>) -> bool {
     let mut current = node.parent();
     while let Some(n) = current {
-        match n.kind() {
-            "process_substitution" => return false,
-            "command_substitution" if n.parent().is_some_and(|p| p.kind() == "command_name") => {
-                return false;
-            }
-            _ => (),
+        if hides_calls(n) {
+            return false;
         }
         current = n.parent();
     }
     true
+}
+/// Whether no command below `node` emits a call edge ([`call_allowed`]). A
+/// walk downwards carries the answer along: asking each command for its
+/// parents walks from the root for every one of them.
+fn hides_calls(node: Node<'_>) -> bool {
+    match node.kind() {
+        "process_substitution" => true,
+        "command_substitution" => node.parent().is_some_and(|p| p.kind() == "command_name"),
+        _ => false,
+    }
 }
 /// The folders (absolute text) and the blocked variables at one `source`
 /// line (#5563).
@@ -1096,17 +1102,19 @@ impl<'tree> Extractor<'tree, '_> {
         node: Node<'tree>,
         caller: &str,
         seen: &mut HashSet<(String, String)>,
+        allowed: bool,
     ) {
+        let allowed = allowed && !hides_calls(node);
         for child in children(node) {
             if child.kind() == "function_definition" {
                 continue;
             }
             if child.kind() == "command" && self.gha && has_error_child(child) {
-                self.walk_calls(child, caller, seen);
+                self.walk_calls(child, caller, seen, allowed);
                 continue;
             }
             if child.kind() == "command"
-                && call_allowed(child)
+                && allowed
                 && let Some(name_node) =
                     child.child_by_field_name("name").or_else(|| child.child(0))
                 && let Some(name) = self
@@ -1127,7 +1135,7 @@ impl<'tree> Extractor<'tree, '_> {
             {
                 if self.defined.contains(&name) {
                     if !self.declarations {
-                        self.walk_calls(child, caller, seen);
+                        self.walk_calls(child, caller, seen, allowed);
                         continue;
                     }
                     let target = make_id([self.stem.as_str(), name.as_str()]);
@@ -1151,7 +1159,7 @@ impl<'tree> Extractor<'tree, '_> {
                     self.raw_calls.push(json!({"language":"bash","callee":name,"caller_nid":caller,"source_file":self.path_text,"source_location":format!("L{}",self.line_of(child.start_position().row))}));
                 }
             }
-            self.walk_calls(child, caller, seen);
+            self.walk_calls(child, caller, seen, allowed);
         }
     }
 }
@@ -1395,10 +1403,10 @@ pub fn extract_bash_source(source: &[u8], options: BashSource<'_>) -> Result<Val
         ex.source_command(&raw, line)?;
     }
     ex.in_function_body = false;
-    ex.walk_calls(tree.root_node(), &entry, &mut HashSet::new());
+    ex.walk_calls(tree.root_node(), &entry, &mut HashSet::new(), true);
     for (caller, body) in ex.bodies.clone() {
         if let Some(body) = body {
-            ex.walk_calls(body, &caller, &mut HashSet::new());
+            ex.walk_calls(body, &caller, &mut HashSet::new(), call_allowed(body));
         }
     }
     let mut result = json!({"nodes":ex.nodes,"edges":ex.edges,"raw_calls":ex.raw_calls,"bash_sources":ex.bash_sources,"bash_var_sources":ex.bash_var_sources});
