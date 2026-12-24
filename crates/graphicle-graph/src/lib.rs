@@ -197,6 +197,8 @@ mod win;
 
 #[cfg(test)]
 mod hardening_tests;
+#[cfg(test)]
+mod shipped_paths_tests;
 
 // The original package exposes these operations at its top-level API.
 // Native linking replaces its lazy Python import mechanism.
