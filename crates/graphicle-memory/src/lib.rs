@@ -49,6 +49,12 @@ pub fn dispatch(request: Value) -> Result<Value> {
     })
 }
 
+/// What `work` on one file returns, or `None` when it panicked: the file is
+/// reported, and the work on the others goes on.
+pub(crate) fn contained<T>(work: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(work)).ok()
+}
+
 fn dispatch_inner(mut request: Value) -> Result<Value> {
     if let Some(operation) = request
         .get("operation")

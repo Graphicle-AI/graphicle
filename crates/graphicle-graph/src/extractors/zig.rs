@@ -8,7 +8,7 @@ use std::{collections::HashSet, path::Path};
 use tree_sitter::Node;
 
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..node.child_count()).filter_map(move |i| node.child(i))
+    super::base::each_child(node)
 }
 struct Extractor<'tree, 'source> {
     source: &'source [u8],

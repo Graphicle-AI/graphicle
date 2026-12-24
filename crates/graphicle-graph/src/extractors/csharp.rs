@@ -783,7 +783,9 @@ impl CsharpNameResolver {
             target,
         )))
         .to_string();
-        if base.is_empty() {
+        // One call per part of a dotted name, which a directive can spell as
+        // long as it likes; no name has as many parts as a tree has levels.
+        if base.is_empty() || base.matches('.').count() > super::base::MAX_TREE_DEPTH {
             return None;
         }
         let Some((prefix, name)) = base.rsplit_once('.') else {

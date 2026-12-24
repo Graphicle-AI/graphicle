@@ -558,6 +558,10 @@ pub struct LinkReport {
     /// Importing files whose text the loader supplied.
     pub files_with_source: usize,
     pub files_without_source: usize,
+    /// Importing files whose imports could not be read (a panic, caught at
+    /// the file): linked by id alone, as a file without its text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_files: Vec<String>,
     /// External imports not reported as unresolved: the importer's own
     /// packages (the extractor left them unresolved), the language's standard
     /// library, and — when the importer declares dependencies at all —
@@ -936,11 +940,18 @@ fn parse_setup_cfg(relpath: &str, text: &str) -> Option<PackageIdentity> {
 fn export_target(value: &Value) -> Option<String> {
     match value {
         Value::String(target) => Some(target.clone()),
-        Value::Object(conditions) => ["import", "require", "default", "node", "browser", "types"]
-            .iter()
-            .filter_map(|k| conditions.get(*k))
-            .find_map(export_target)
-            .or_else(|| conditions.values().find_map(export_target)),
+        Value::Object(conditions) => {
+            // The known conditions in their order, then the others: each is
+            // asked once. Asked twice, nested conditions doubled the work
+            // with every level.
+            const KNOWN: [&str; 6] = ["import", "require", "default", "node", "browser", "types"];
+            let known = KNOWN.iter().filter_map(|k| conditions.get(*k));
+            let others = conditions
+                .iter()
+                .filter(|(k, _)| !KNOWN.contains(&k.as_str()))
+                .map(|(_, value)| value);
+            known.chain(others).find_map(export_target)
+        }
         Value::Array(items) => items.iter().find_map(export_target),
         _ => None,
     }
@@ -1096,13 +1107,14 @@ pub fn package_identities(manifests: &[PackageManifest]) -> Vec<PackageIdentity>
     let mut out = Vec::new();
     for manifest in manifests {
         let relpath = norm(&manifest.relpath);
-        let parsed = match file_name(&relpath) {
+        let parsed = crate::contained(|| match file_name(&relpath) {
             "pyproject.toml" => parse_pyproject(&relpath, &manifest.text),
             "setup.cfg" => parse_setup_cfg(&relpath, &manifest.text),
             "package.json" => parse_package_json(&relpath, &manifest.text),
             "go.mod" => parse_go_mod(&relpath, &manifest.text),
             _ => None,
-        };
+        })
+        .flatten();
         if let Some(identity) = parsed {
             // pyproject wins over setup.cfg for the same directory; merge roots.
             if let Some(existing) = out.iter_mut().find(|p: &&mut PackageIdentity| {
@@ -1591,8 +1603,33 @@ fn js_regexes() -> &'static (Regex, Regex, Regex) {
     })
 }
 
-fn line_of(text: &str, offset: usize) -> usize {
-    text[..offset].matches('\n').count() + 1
+/// The lines of places in a text, asked in the order they stand in it, so a
+/// text of many imports is read through once.
+struct Lines<'a> {
+    text: &'a [u8],
+    at: usize,
+    line: usize,
+}
+
+impl<'a> Lines<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text: text.as_bytes(),
+            at: 0,
+            line: 1,
+        }
+    }
+    /// The 1-based line of the byte `offset`.
+    fn of(&mut self, offset: usize) -> usize {
+        let offset = offset.min(self.text.len());
+        if offset < self.at {
+            (self.at, self.line) = (0, 1);
+        }
+        let passed = &self.text[self.at..offset];
+        self.line += passed.iter().filter(|&&byte| byte == b'\n').count();
+        self.at = offset;
+        self.line
+    }
 }
 
 fn js_clause_names(clause: &str) -> ImportShape {
@@ -1601,9 +1638,13 @@ fn js_clause_names(clause: &str) -> ImportShape {
         return ImportShape::Whole;
     }
     let mut names = Vec::new();
-    let mut whole = false;
-    if let (Some(open), Some(close)) = (clause.find('{'), clause.rfind('}')) {
-        for item in clause[open + 1..close].split(',') {
+    // The expression that finds clauses reads comments and strings too, so a
+    // brace may close before one opens (`// import } { from 'x'`): such a
+    // clause names nothing.
+    if let Some((_, rest)) = clause.split_once('{')
+        && let Some((inside, _)) = rest.rsplit_once('}')
+    {
+        for item in inside.split(',') {
             let item = item.trim();
             let item = item.strip_prefix("type ").unwrap_or(item).trim();
             let name = item.split_whitespace().next().unwrap_or("");
@@ -1611,14 +1652,7 @@ fn js_clause_names(clause: &str) -> ImportShape {
                 names.push(name.to_string());
             }
         }
-        let outside = format!("{}{}", &clause[..open], &clause[close + 1..]);
-        if outside.contains('*') || outside.split(',').any(|s| !s.trim().is_empty()) {
-            whole = true;
-        }
-    } else {
-        whole = true;
     }
-    let _ = whole;
     if names.is_empty() {
         ImportShape::Whole
     } else if names.iter().any(|n| n == "*") {
@@ -1633,6 +1667,7 @@ fn js_imports(text: &str) -> Vec<ImportSpec> {
     let mut out = Vec::new();
     let bare =
         |spec: &str| !(spec.starts_with('.') || spec.starts_with('/') || spec.starts_with("node:"));
+    let mut lines = Lines::new(text);
     for captures in import_re.captures_iter(text) {
         let spec = &captures[2];
         if !bare(spec) {
@@ -1645,11 +1680,12 @@ fn js_imports(text: &str) -> Vec<ImportSpec> {
         out.push(ImportSpec {
             module: spec.to_string(),
             shape,
-            line: line_of(text, captures.get(0).unwrap().start()),
+            line: lines.of(captures.get(0).map_or(0, |found| found.start())),
             alias: None,
         });
     }
     for re in [require_re, dynamic_re] {
+        let mut lines = Lines::new(text);
         for captures in re.captures_iter(text) {
             let spec = &captures[1];
             if !bare(spec) {
@@ -1658,7 +1694,7 @@ fn js_imports(text: &str) -> Vec<ImportSpec> {
             out.push(ImportSpec {
                 module: spec.to_string(),
                 shape: ImportShape::Whole,
-                line: line_of(text, captures.get(0).unwrap().start()),
+                line: lines.of(captures.get(0).map_or(0, |found| found.start())),
                 alias: None,
             });
         }
@@ -1742,11 +1778,14 @@ fn go_imports(text: &str) -> Vec<ImportSpec> {
     // Qualified identifiers `alias.Name` turn a whole-package import into a
     // named one; Go exports are the capitalised identifiers.
     for (alias, at) in aliases {
-        let pattern = Regex::new(&format!(
+        // A name too long for a pattern (a line without an import's shape)
+        // keeps its whole-package import.
+        let Ok(pattern) = Regex::new(&format!(
             r"\b{}\.([A-Z][A-Za-z0-9_]*)",
             regex::escape(&alias)
-        ))
-        .unwrap();
+        )) else {
+            continue;
+        };
         let mut names: Vec<String> = pattern
             .captures_iter(text)
             .map(|c| c[1].to_string())
@@ -1835,7 +1874,7 @@ impl Version {
     }
     fn bump(&self, index: usize) -> Version {
         let mut parts: Vec<u64> = (0..=index).map(|i| self.part(i)).collect();
-        parts[index] += 1;
+        parts[index] = parts[index].saturating_add(1);
         Version { parts, pre: None }
     }
     fn matches_prefix(&self, prefix: &Version) -> bool {
@@ -2078,30 +2117,59 @@ pub fn no_sources(_: &str) -> Option<String> {
 
 /// Load sources from files below `root`.
 pub fn sources_below(root: &Path) -> impl Fn(&str) -> Option<String> + '_ {
-    move |relpath: &str| {
-        if relpath.split('/').any(|seg| seg == "..") {
-            return None;
-        }
-        std::fs::read_to_string(join_below(root, relpath)?).ok()
-    }
+    move |relpath: &str| String::from_utf8(read_below(root, relpath)?).ok()
 }
 
-/// `root.join(relpath)` for a relpath from graph JSON. On Windows only when
-/// every component is a plain name (a leading `./` aside), so that a drive or
-/// UNC prefix (`C:/x`, `//host/share`), a rooted path or `..` (also spelt with
-/// `\`) cannot leave `root`. On Linux and macOS it is `root.join(relpath)`.
+/// `root.join(relpath)` for a relpath from graph JSON, only when every
+/// component is a plain name (a leading `./` aside), so that a rooted path or
+/// `..` cannot leave `root`: a project file may refer to one outside it. On
+/// Windows that also refuses a drive or UNC prefix (`C:/x`, `//host/share`)
+/// and `..` spelt with `\`.
 pub(crate) fn join_below(root: &Path, relpath: &str) -> Option<std::path::PathBuf> {
-    #[cfg(windows)]
-    {
-        use std::path::Component;
-        let below = Path::new(relpath)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
-        if !below {
+    use std::path::Component;
+    Path::new(relpath)
+        .components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        .then(|| root.join(relpath))
+}
+
+/// The largest source file [`read_below`] reads, in bytes: the most one
+/// request may hold.
+const MAX_SOURCE_BYTES: u64 = crate::MAX_REQUEST_BYTES as u64;
+
+/// The bytes of the source file `relpath` names below `root` ([`join_below`]);
+/// `None` for one that a link leads out of `root`, that is no regular file or
+/// that is larger than [`MAX_SOURCE_BYTES`].
+pub(crate) fn read_below(root: &Path, relpath: &str) -> Option<Vec<u8>> {
+    use graphicle::path_guard::{may_follow, resolve_missing};
+    use std::io::Read;
+    let path = join_below(root, relpath)?;
+    if !may_follow(&path) {
+        return None;
+    }
+    // Only a link below the root can lead out of it.
+    let mut part = root.to_path_buf();
+    let linked = Path::new(relpath).components().any(|name| {
+        part.push(name);
+        std::fs::symlink_metadata(&part).is_ok_and(|meta| meta.file_type().is_symlink())
+    });
+    if linked {
+        let real = resolve_missing(&path).ok()?;
+        if !real.starts_with(resolve_missing(root).ok()?) {
             return None;
         }
     }
-    Some(root.join(relpath))
+    let file = std::fs::metadata(&path).ok()?;
+    if !file.is_file() || file.len() > MAX_SOURCE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(MAX_SOURCE_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(bytes)
 }
 
 struct Importer<'a> {
@@ -2220,7 +2288,11 @@ pub fn link(
             match text {
                 Some(text) => {
                     report.files_with_source += 1;
-                    Some(imports_of(ecosystem, &text))
+                    let specs = crate::contained(|| imports_of(ecosystem, &text));
+                    if specs.is_none() {
+                        report.failed_files.push(relpath.clone());
+                    }
+                    specs
                 }
                 None => {
                     report.files_without_source += 1;

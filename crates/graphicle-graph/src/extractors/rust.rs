@@ -12,7 +12,7 @@ use std::{
 };
 use tree_sitter::Node;
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..node.child_count()).filter_map(move |i| node.child(i))
+    super::base::each_child(node)
 }
 fn named(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     children(node).filter(|n| n.is_named())

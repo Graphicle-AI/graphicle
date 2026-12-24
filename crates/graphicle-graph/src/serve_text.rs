@@ -18,6 +18,27 @@ pub struct QueryOptions<'a> {
     /// docs-first corpus (Graphify 0.9.106, #5084).
     pub demote_docs: bool,
 }
+/// The longest question that is answered, in bytes, and what a longer one is
+/// answered with.
+const MAX_QUESTION_BYTES: usize = 65_536;
+const LONG_QUESTION: &str =
+    "error: the question is longer than 65,536 bytes; ask it in fewer words";
+/// The most explicit start nodes of one question: each is looked up in the
+/// whole graph.
+const MAX_SEEDS: usize = 100;
+const MANY_SEEDS: &str = "error: more than 100 seeds; name fewer start nodes";
+/// A name as an answer repeats it: one too long to be looked up
+/// ([`crate::serve_find::MAX_NAME_BYTES`]) by its beginning.
+pub(crate) fn named(name: &str) -> &str {
+    if name.len() <= crate::serve_find::MAX_NAME_BYTES {
+        return name;
+    }
+    let end = name
+        .char_indices()
+        .nth(200)
+        .map_or(name.len(), |(at, _)| at);
+    &name[..end]
+}
 /// The answer of a query whose question matched no node.
 pub const QUERY_NO_MATCH: &str = "No matching nodes found.";
 use crate::{Result, graph::Graph, security, serve_search::*};
@@ -490,6 +511,12 @@ pub fn query_text(
     q: &str,
     context: QueryOptions<'_>,
 ) -> Result<String> {
+    if q.len() > MAX_QUESTION_BYTES {
+        return Ok(LONG_QUESTION.into());
+    }
+    if context.seeds.is_some_and(|seeds| seeds.len() > MAX_SEEDS) {
+        return Ok(MANY_SEEDS.into());
+    }
     // Explicit start nodes: an external ranker (embeddings, a learned
     // retriever, grep) can choose where the traversal begins. Each value
     // resolves as `affected` resolves its seed (node id, unique label, or a
@@ -513,8 +540,9 @@ pub fn query_text(
                         }
                     }
                     None => {
-                        if !unresolved.contains(&value.as_str()) {
-                            unresolved.push(value.as_str());
+                        let shown = named(value);
+                        if !unresolved.contains(&shown) {
+                            unresolved.push(shown);
                         }
                     }
                 },
@@ -528,7 +556,11 @@ pub fn query_text(
             }
             return Ok(format!(
                 "No unique node match for --seed: {}",
-                values.join(", ")
+                values
+                    .iter()
+                    .map(|value| named(value))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
         return render_query(g, index, q, &start, context, true, &unresolved, None);

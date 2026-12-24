@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path};
 use tree_sitter::Node;
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..node.child_count()).filter_map(move |i| node.child(i))
+    super::base::each_child(node)
 }
 fn last_child(node: Node<'_>) -> Option<Node<'_>> {
     node.child(node.child_count().checked_sub(1)?)

@@ -1,0 +1,27 @@
+{
+  "url": "https://static.crates.io/crates/tree-sitter-dm/tree-sitter-dm-0.25.1.crate",
+  "sha256": "6e7cb9dcfcd10c84ec03e3a0717a1d6fc7d6454ae5e54d03e3b17cc25564e4f6",
+  "files": {
+    "LICENSE": "b2945576e94aaff0fcd7c04b8e36c25ff11689fe023166331dd070e7bfcee6eb",
+    "grammar/parser.c": "434002938e8faef3016255dca69c600bc6d71626ee951c70821fc4450f4e96ba",
+    "grammar/scanner.c": "02cd16a1a72ad1935192421d63673089027975687847fa3d0e0b969ade0d5748",
+    "grammar/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
+    "grammar/tree_sitter/array.h": "31e60a1bff6f715afacce03b5b70efe42b58371b4f9595dd4af52a577ff9608c",
+    "grammar/tree_sitter/parser.h": "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2",
+    "serialize-buffer-overflow.patch": "f08dd93cea730bae7852ed9510f79a6609ceec163491bd233d7c2961e3054093"
+  },
+  "patched": {
+    "grammar/scanner.c": {
+      "upstream_sha256": "d9f9851e706d7af4a533e5a2861bebaac88e3730d6cd500e29fa2db9d081dea1",
+      "patch": "serialize-buffer-overflow.patch",
+      "patch_sha256": "f08dd93cea730bae7852ed9510f79a6609ceec163491bd233d7c2961e3054093",
+      "patch_source": "as tree-sitter-language-pack 1.20.0, patches/python/serialize-buffer-overflow.patch (MIT), for the Python scanner this one was made from"
+    }
+  },
+  "note": "crates.io tree-sitter-dm 0.25.1. Every file is the crate's except grammar/scanner.c, which carries the patch: its serializer wrote two bytes per indent level under `size < TREE_SITTER_SERIALIZATION_BUFFER_SIZE`, one byte past the 1,024-byte buffer on a deep indent stack with an odd number of open string delimiters.",
+  "grammar": {
+    "repo": "https://github.com/FeudeyTF/tree-sitter-dm",
+    "version": "0.25.1",
+    "rev": "8e2b7af2a88ba19ad7a6dbe761334d1c7f27461c"
+  }
+}

@@ -756,25 +756,32 @@ pub fn normalize_cpp_cli(source: &[u8]) -> Option<Vec<u8>> {
         r"(?:\b(?:public|private|protected)\s+)?\binterface\s+(?=class\b)",
     ] {
         let re = fancy_regex::Regex::new(pat).unwrap();
-        out = re
-            .replace_all(&out, |c: &fancy_regex::Captures| {
-                blank_text(c.get(0).unwrap().as_str())
-            })
-            .into_owned();
+        out = replaced(&re, out, |c: &fancy_regex::Captures| {
+            blank_text(c.get(0).map_or("", |found| found.as_str()))
+        });
     }
     out = regex::Regex::new(r"\bgcnew\b")
         .unwrap()
         .replace_all(&out, "new  ")
         .into_owned();
     let re = fancy_regex::Regex::new(r"(?<=[A-Za-z0-9_>])[\^%](?=\s*[,)\]>;])").unwrap();
-    out = re.replace_all(&out, " ").into_owned();
+    out = replaced(&re, out, " ");
     let re=fancy_regex::Regex::new(r"(\b[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+|\b[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*|\b[A-Z](?=[\^%])|\b(?:bool|char|wchar_t|short|int|long|float|double|unsigned|signed)|>)[\^%](?=\s+[A-Za-z_])").unwrap();
-    out = re.replace_all(&out, "$1 ").into_owned();
+    out = replaced(&re, out, "$1 ");
     out = regex::Regex::new(r"\[\s*(?:assembly|module)\s*:[^\[\]]*\]")
         .unwrap()
         .replace_all(&out, |c: &regex::Captures| blank_text(&c[0]))
         .into_owned();
     Some(out.into_bytes())
+}
+/// `text` with every match of `re` replaced; `text` as it is when the
+/// expression gives up after its number of steps, which `replace_all` answers
+/// with a panic.
+fn replaced(re: &fancy_regex::Regex, text: String, by: impl fancy_regex::Replacer) -> String {
+    match re.try_replacen(&text, 0, by) {
+        Ok(std::borrow::Cow::Owned(out)) => out,
+        _ => text,
+    }
 }
 /// `_normalize_cpp_export_macros`: blank ALL-CAPS export macros between
 /// `class`/`struct` and the type name (`class MODULE_API Widget : Base`),
@@ -1227,7 +1234,17 @@ fn csharp_blank_byte(b: u8) -> u8 {
 /// stops before its newline. The holes of an interpolated string are walked
 /// as code, so a quote inside `{...}` does not end the string.
 fn csharp_token_end(source: &[u8], i: usize) -> usize {
+    csharp_token_end_at(source, i, 0)
+}
+/// [`csharp_token_end`] inside `depth` holes. The bytes are read before there
+/// is a tree, so nothing else bounds how deep holes and strings nest
+/// (`$"{$"{$"{`): past the depth limit of trees the rest of the file is the
+/// string's.
+fn csharp_token_end_at(source: &[u8], i: usize, depth: usize) -> usize {
     let n = source.len();
+    if depth > crate::extractors::base::MAX_TREE_DEPTH {
+        return n;
+    }
     let at = |j: usize| source.get(j).copied();
     if source[i..].starts_with(b"//") {
         return find_bytes(source, b"\n", i).unwrap_or(n);
@@ -1270,17 +1287,17 @@ fn csharp_token_end(source: &[u8], i: usize) -> usize {
         } else if interpolated && source[j..].starts_with(b"{{") {
             j += 2;
         } else if interpolated && ch == b'{' {
-            let mut depth = 1i64;
+            let mut braces = 1i64;
             j += 1;
-            while j < n && depth != 0 {
-                let end = csharp_token_end(source, j);
+            while j < n && braces != 0 {
+                let end = csharp_token_end_at(source, j, depth + 1);
                 if end > j {
                     j = end;
                     continue;
                 }
                 match source[j] {
-                    b'{' => depth += 1,
-                    b'}' => depth -= 1,
+                    b'{' => braces += 1,
+                    b'}' => braces -= 1,
                     _ => {}
                 }
                 j += 1;

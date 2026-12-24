@@ -92,6 +92,7 @@ each crate's LICENSE and in crates/graphicle-graph/licenses/vendor/):
   network_partitions (graspologic-native 1.2.5), MIT: Copyright (c) Microsoft
     Corporation; it started from CWTS networkanalysis, MIT: Copyright (c) 2018
     Centre for Science and Technology Studies (CWTS), Leiden University.
+  tree-sitter-dm 0.25.1, patched, MIT: Copyright (c) 2025 FeudeyTF.
   tree-sitter-erlang a260cb65, Apache-2.0.
   tree-sitter-groovy v0.1.2, MIT as declared by its author, Amaan Qureshi; no
     upstream licence file (see crates/graphicle-graph/NOTICE.md).
@@ -104,6 +105,7 @@ each crate's LICENSE and in crates/graphicle-graph/licenses/vendor/):
     patch comes from tree-sitter-language-pack, MIT, Copyright 2025-2026
     Kreuzberg, Inc.
   tree-sitter-r 0e6ef774, MIT: Copyright (c) 2025 tree-sitter-r authors.
+  tree-sitter-ruby 0.23.1, patched, MIT: Copyright (c) 2016 Rob Rix.
   tree-sitter-solidity 1.2.13, MIT: Copyright (c) 2020 Joran Honig.
   tree-sitter-sql 0.3.11, MIT: Copyright (c) 2021 Derek Stride.
   tree-sitter-vb-dotnet 0.3.0, MIT: Copyright (c) 2025 CodeAnt AI; Copyright (c)

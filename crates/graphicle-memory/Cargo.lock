@@ -1477,6 +1477,7 @@ dependencies = [
  "flate2",
  "foldhash 0.2.0",
  "glob",
+ "graphicle-tree-sitter-dm",
  "graphicle-tree-sitter-erlang",
  "graphicle-tree-sitter-groovy",
  "graphicle-tree-sitter-hcl",
@@ -1485,6 +1486,7 @@ dependencies = [
  "graphicle-tree-sitter-php",
  "graphicle-tree-sitter-python",
  "graphicle-tree-sitter-r",
+ "graphicle-tree-sitter-ruby",
  "graphicle-tree-sitter-solidity",
  "graphicle-tree-sitter-sql",
  "graphicle-tree-sitter-vb-dotnet",
@@ -1534,7 +1536,6 @@ dependencies = [
  "tree-sitter-c-sharp",
  "tree-sitter-commonlisp",
  "tree-sitter-cpp",
- "tree-sitter-dm",
  "tree-sitter-elixir",
  "tree-sitter-fortran",
  "tree-sitter-go",
@@ -1547,7 +1548,6 @@ dependencies = [
  "tree-sitter-objc",
  "tree-sitter-ocaml",
  "tree-sitter-powershell",
- "tree-sitter-ruby",
  "tree-sitter-rust",
  "tree-sitter-scala",
  "tree-sitter-swift",
@@ -1578,6 +1578,14 @@ dependencies = [
  "toml",
  "tree-sitter",
  "tree-sitter-language-pack",
+]
+
+[[package]]
+name = "graphicle-tree-sitter-dm"
+version = "0.25.1"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
 ]
 
 [[package]]
@@ -1639,6 +1647,14 @@ dependencies = [
 [[package]]
 name = "graphicle-tree-sitter-r"
 version = "0.11.0"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "graphicle-tree-sitter-ruby"
+version = "0.23.1"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -4700,16 +4716,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tree-sitter-dm"
-version = "0.25.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e7cb9dcfcd10c84ec03e3a0717a1d6fc7d6454ae5e54d03e3b17cc25564e4f6"
-dependencies = [
- "cc",
- "tree-sitter-language",
-]
-
-[[package]]
 name = "tree-sitter-elixir"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4842,16 +4848,6 @@ name = "tree-sitter-powershell"
 version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3faf304d44b9ddd4a7d97804bb8de7daf564336dd5a526dc6de5b39238243022"
-dependencies = [
- "cc",
- "tree-sitter-language",
-]
-
-[[package]]
-name = "tree-sitter-ruby"
-version = "0.23.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be0484ea4ef6bb9c575b4fdabde7e31340a8d2dbc7d52b321ac83da703249f95"
 dependencies = [
  "cc",
  "tree-sitter-language",

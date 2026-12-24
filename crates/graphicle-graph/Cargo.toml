@@ -83,7 +83,9 @@ graphicle-tree-sitter-kotlin = { path = "vendor/tree-sitter-kotlin" }
 graphicle-tree-sitter-php = { path = "vendor/tree-sitter-php" }
 tree-sitter-c = "=0.24.2"
 tree-sitter-cpp = "=0.23.4"
-tree-sitter-ruby = "=0.23.1"
+# tree-sitter-ruby 0.23.1 with upstream's later fix for long heredoc words
+# (vendor/tree-sitter-ruby/SOURCE.json; tests/patched_grammars.rs).
+tree-sitter-ruby = { package = "graphicle-tree-sitter-ruby", path = "vendor/tree-sitter-ruby" }
 tree-sitter-c-sharp = "=0.23.5"
 tree-sitter-scala = "=0.26.2"
 tree-sitter-swift = "=0.7.3"
@@ -114,7 +116,9 @@ graphicle-tree-sitter-vb-dotnet = { path = "vendor/tree-sitter-vb-dotnet" }
 graphicle-tree-sitter-solidity = { path = "vendor/tree-sitter-solidity" }
 graphicle-tree-sitter-r = { path = "vendor/tree-sitter-r" }
 graphicle-tree-sitter-erlang = { path = "vendor/tree-sitter-erlang" }
-tree-sitter-dm = { version = "=0.25.1", optional = true }
+# tree-sitter-dm 0.25.1 with the same scanner fix as tree-sitter-python
+# (vendor/tree-sitter-dm/SOURCE.json; tests/patched_grammars.rs).
+tree-sitter-dm = { package = "graphicle-tree-sitter-dm", path = "vendor/tree-sitter-dm", optional = true }
 tree-sitter-commonlisp = { version = "=0.4.1", optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
 lru = "0.18.2"

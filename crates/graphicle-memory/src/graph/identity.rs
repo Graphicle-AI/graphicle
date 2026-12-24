@@ -270,9 +270,8 @@ impl Loader<'_> {
                 let source = match options.sources.get(relpath) {
                     Some(text) => std::borrow::Cow::Borrowed(text.as_str()),
                     None => {
-                        let path =
-                            super::cross_repo_imports::join_below(options.root.as_ref()?, relpath)?;
-                        let bytes = std::fs::read(path).ok()?;
+                        let bytes =
+                            super::cross_repo_imports::read_below(options.root.as_ref()?, relpath)?;
                         std::borrow::Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
                     }
                 };

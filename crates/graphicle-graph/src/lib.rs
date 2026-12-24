@@ -66,8 +66,8 @@ pub mod path_guard {
         GIT_SAFE_ARGS, forget_link_checks, is_unc_like, leaves_share, link_points_remote,
         may_follow, may_look_at, read_local, resolve_missing, share_home,
     };
-    pub use crate::install_fs::{Reach, project_file};
     pub use crate::git_run::{CheckedGit, GitUse};
+    pub use crate::install_fs::{Reach, project_file};
     pub use crate::stored_paths::{choose_folder, chosen_folder_leads_away, names_secret};
 }
 mod detect_manifest;

@@ -3,7 +3,7 @@
 //! Pascal-specific path resolution from resolution.py. This does not claim
 //! completion of the remaining JavaScript/Python/C resolvers in that file.
 use super::base::{file_stem, make_id};
-use crate::{fsutil, path_syntax};
+use crate::{fsutil, par::held, path_syntax};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -104,7 +104,7 @@ fn mapping(root: &Path, classes: bool) -> HashMap<String, String> {
 pub fn resolve_unit(path: &Path, name: &str) -> String {
     let root = project_root(path);
     let key = fsutil::path_string(&root);
-    let mut cache = UNITS.lock().unwrap();
+    let mut cache = held(&UNITS);
     let map = cache.entry(key).or_insert_with(|| mapping(&root, false));
     map.get(&name.to_lowercase())
         .cloned()
@@ -114,13 +114,13 @@ pub fn resolve_class(path: &Path, name: &str) -> Option<String> {
     let unit = name.strip_prefix(['T', 'I']).unwrap_or(name);
     let root = project_root(path);
     let key = fsutil::path_string(&root);
-    let mut cache = CLASSES.lock().unwrap();
+    let mut cache = held(&CLASSES);
     let map = cache.entry(key).or_insert_with(|| mapping(&root, true));
     map.get(&unit.to_lowercase())
         .filter(|s| !s.is_empty())
         .map(|stem| make_id([stem.as_str(), name]))
 }
 pub fn clear() {
-    UNITS.lock().unwrap().clear();
-    CLASSES.lock().unwrap().clear();
+    held(&UNITS).clear();
+    held(&CLASSES).clear();
 }

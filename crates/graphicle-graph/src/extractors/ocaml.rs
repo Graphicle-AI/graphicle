@@ -10,7 +10,7 @@ use std::{
 };
 use tree_sitter::Node;
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..node.child_count()).filter_map(move |i| node.child(i))
+    super::base::each_child(node)
 }
 /// The `object ... end` body of a class binding: an `object_expression` in an
 /// implementation, a `class_body_type` in an interface. A parametric class
@@ -334,6 +334,12 @@ pub fn extract_ocaml(path: &Path) -> Value {
     };
     if let Err(error) = parser.set_language(&language) {
         return json!({"nodes":[],"edges":[],"error":error.to_string()});
+    }
+    // The scanner recurses once per comment opened in a comment.
+    let comments = crate::extractors::base::scanner_depth("ocaml", &source);
+    if comments > crate::extractors::base::MAX_SCANNER_DEPTH {
+        crate::extractors::base::note_too_deep(None, comments);
+        return json!({"nodes":[],"edges":[],"error":crate::extractors::base::TOO_DEEP_ERROR});
     }
     let Some(tree) = crate::extractors::base::parse_within_depth(&mut parser, &source) else {
         return json!({"nodes":[],"edges":[],"error":"OCaml parse cancelled"});

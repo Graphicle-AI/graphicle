@@ -73,6 +73,14 @@ provenance are in `vendor/tree-sitter-python/`; the pack's MIT licence, which
 covers the patch (Copyright 2025-2026 Kreuzberg, Inc.), is in
 `licenses/vendor/tree-sitter-python__patch__tree-sitter-language-pack-1.20.0__LICENSE.txt`.
 
+The DM and Ruby parsers retain the generated C grammars of `tree-sitter-dm`
+0.25.1 (MIT) and `tree-sitter-ruby` 0.23.1 (MIT) with a native Rust binding, and
+each external scanner carries one fix: DM's writes its indentation within the
+buffer, as Python's above, and Ruby's keeps the length of a long heredoc word,
+as upstream does since. Licenses, patches and checksummed provenance are in
+`vendor/tree-sitter-{dm,ruby}/`; `tools/vendor_patched_grammars.py` reproduces
+them from the published crates.
+
 The Kotlin and PHP parsers likewise retain the exact generated C grammars of
 `tree-sitter-kotlin` 1.1.0 (MIT, Amaan Qureshi; its public ABI headers come from
 the MIT-licensed `tree-sitter-java` 0.23.5) and `tree-sitter-php` 0.24.1 (MIT),

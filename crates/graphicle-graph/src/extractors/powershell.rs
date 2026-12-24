@@ -15,7 +15,7 @@ use tree_sitter::Node;
 static USING_EXTENSION: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\.(psm1|psd1|ps1|dll|exe)$").unwrap());
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..node.child_count()).filter_map(move |i| node.child(i))
+    super::base::each_child(node)
 }
 fn child<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     children(node).find(|n| n.kind() == kind)

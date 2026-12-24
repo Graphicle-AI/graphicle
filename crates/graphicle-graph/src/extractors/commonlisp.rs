@@ -147,7 +147,7 @@ fn cl_id<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
     make_id(parts.iter().map(String::as_str))
 }
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..node.child_count()).filter_map(move |i| node.child(i))
+    super::base::each_child(node)
 }
 struct Extractor<'tree, 'source> {
     source: &'source [u8],

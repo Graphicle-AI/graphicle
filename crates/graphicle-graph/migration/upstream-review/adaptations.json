@@ -22,6 +22,13 @@
       "behavior": "EJS templates (Graphify 0.9.88, #3811) read inline <script> types with the same reviewed attribute parser as Astro and Svelte, so a quoted JavaScript type (type=\"module\", type=\"text/javascript\") keeps its body instead of being masked by the backtracking negative lookahead upstream shares between the three maskers.",
       "native_regression": "tests/compat_0_9_88_languages.rs; ejs_masker_keeps_lines_and_neutralises_output_tags",
       "oracle_adaptation": "One exact-context hunk against Graphify 0.9.88 extract.py makes _ejs_mask_non_script call _astro_script_is_javascript (added by the Astro hunk) instead of _NON_JS_SCRIPT_TYPE_RE; the pinned archive is unchanged."
+    },
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "A pass over all files that fails on some of them runs again without those, which are listed in failed_sources. An OCaml file with more than 50,000 nested comments is listed there too, since the scanner of that grammar recurses once per level. YAML whose aliases stand for more than 200,000 values beyond twice what is written is refused. The code-behind and .cs files that a view or project names are read under the scan's rules: below the scanned folder, regular files of bounded size.",
+      "native_regression": "extract::tests::a_pass_that_fails_on_some_files_runs_without_them; tests/deep_files.rs; tests/project_file_links.rs",
+      "oracle_adaptation": "None; the limits lie far above every compared input, whose output is unchanged."
     }
   ],
   "graphify/cache.py": [
@@ -221,6 +228,13 @@
       "url": "https://github.com/Graphify-Labs/graphify/issues/3041",
       "behavior": "Invalidate pinned and LRU graph contexts when learning sidecars are created, changed or deleted.",
       "native_regression": "learning_sidecar_invalidates_both_pinned_and_lru_contexts"
+    },
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "A name in a question is looked up by a loop over its enclosing names. A name of more than 8,192 bytes, a question of more than 65,536 bytes and more than 100 seeds are answered with a message that says so; of a name with more than 64 dots no owner is followed, and the search scores the first 1,000 distinct words of a question. Graphify has no such limits.",
+      "native_regression": "cli/tests/long_names.rs",
+      "oracle_adaptation": "None; the limits lie far above every compared input, whose output is unchanged."
     }
   ],
   "graphify/mcp_ingest.py": [
@@ -284,6 +298,15 @@
       "behavior": "A capital-F Fortran source is preprocessed by the extractor itself: #define, #undef and the conditionals are evaluated, every other directive is left out and no file is opened, where upstream runs cpp after taking out #include lines. Lines keep their numbers (cpp -P drops blank ones), and only the file's own macros are defined, so the graph is the same with and without cpp.",
       "native_regression": "tests/fortran_preprocess.rs",
       "oracle_adaptation": "None in upstream_fixes.py; check_fortran.py lets the reference extract from the port's text and compares that text with cpp's line by line."
+    }
+  ],
+  "graphify/extractors/resolution.py": [
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "Chains that the text of files spells out have a limit: 800 embedded interfaces (Go), 800 re-exports and 200,000 steps per name (JavaScript, TypeScript), 100 `extends` of a tsconfig, 100 bases of a Solidity contract, 64 route mounts, 800 dots of a C# name. What lies past it is left unresolved. Interfaces that embed each other in pairs, and modules that star-export each other in pairs, are visited once per name instead of once per way.",
+      "native_regression": "tests/deep_files.rs",
+      "oracle_adaptation": "None; the limits lie far above every compared input, whose output is unchanged."
     }
   ]
 }

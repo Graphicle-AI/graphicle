@@ -1,0 +1,13 @@
+[package]
+name = "graphicle-tree-sitter-dm"
+version = "0.25.1"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Native binding to tree-sitter-dm 0.25.1 with a fix for its scanner's serializer overflow"
+
+[dependencies]
+tree-sitter-language = "0.1"
+
+[build-dependencies]
+cc = "1"

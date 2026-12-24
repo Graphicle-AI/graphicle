@@ -1,0 +1,13 @@
+[package]
+name = "graphicle-tree-sitter-ruby"
+version = "0.23.1"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Native binding to tree-sitter-ruby 0.23.1 with upstream's fix for long heredoc words in its scanner"
+
+[dependencies]
+tree-sitter-language = "0.1"
+
+[build-dependencies]
+cc = "1"

@@ -47,6 +47,14 @@ pub fn spawn_parse_thread<T: Send + 'static>(
     })
 }
 
+/// `lock`'s value, also when a thread panicked while it held it: the maps
+/// guarded this way hold only whole entries, and one file's panic must not
+/// fail every later file of the process.
+pub(crate) fn held<T: ?Sized>(lock: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// `scope.spawn(f)` with [`PARSE_STACK`], or the system's refusal (out of
 /// memory or threads): a caller runs the work another way instead of
 /// panicking, as [`pool`] and [`with_parse_stack`] do.
@@ -184,6 +192,26 @@ pub fn try_with_parse_stack<T: Send>(f: impl FnOnce() -> T + Send) -> std::io::R
     on_parse_thread(f).map_err(|(_, e)| e)
 }
 
+/// What the tests read on their own thread after a call that ran on another:
+/// taken there and added here.
+struct Notes {
+    #[cfg(test)]
+    native_runs: Vec<&'static str>,
+}
+impl Notes {
+    fn take() -> Self {
+        Self {
+            #[cfg(test)]
+            native_runs: crate::extract_members::NATIVE_RUNS
+                .with(|runs| std::mem::take(&mut *runs.borrow_mut())),
+        }
+    }
+    fn add(self) {
+        #[cfg(test)]
+        crate::extract_members::NATIVE_RUNS.with(|runs| runs.borrow_mut().extend(self.native_runs));
+    }
+}
+
 /// `f` on a [`PARSE_STACK`] thread (this one when it has it), or `f` back
 /// with the system's refusal of the thread.
 fn on_parse_thread<T: Send, F: FnOnce() -> T + Send>(f: F) -> Result<T, (F, std::io::Error)> {
@@ -200,11 +228,14 @@ fn on_parse_thread<T: Send, F: FnOnce() -> T + Send>(f: F) -> Result<T, (F, std:
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
-            taken.map(|(f, carried)| carried.run(f))
+            taken.map(|(f, carried)| (carried.run(f), Notes::take()))
         });
         match spawned {
             Ok(handle) => match handle.join() {
-                Ok(Some(out)) => Ok(out),
+                Ok(Some((out, notes))) => {
+                    notes.add();
+                    Ok(out)
+                }
                 Ok(None) => unreachable!("the parse thread takes the work once"),
                 Err(e) => std::panic::resume_unwind(e),
             },

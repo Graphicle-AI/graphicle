@@ -41,6 +41,8 @@ type ByName<'g> = FxHashMap<String, FxHashMap<&'g str, Vec<(usize, &'g str)>>>;
 const EXTENSIONS: &[&str] = &["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"];
 /// Limit on re-export and inheritance chains.
 const MAX_HOPS: usize = 16;
+/// Aliases of one lookup are counted up to this number (`Summary::binding`).
+const HOPS: usize = 8;
 /// A declaration and its graph node may start a few lines apart (decorators,
 /// modifiers, multi-line signatures).
 const LINE_SLACK: usize = 3;
@@ -169,7 +171,7 @@ impl<'a> Reader<'_, 'a> {
         }
     }
     fn binding(&self, ident: &IdentifierReference<'a>, depth: usize) -> Option<Binding> {
-        if depth > 4 {
+        if depth % HOPS > 4 || depth / HOPS >= 8 {
             return None;
         }
         let decl = self.declaration(ident)?;
@@ -203,42 +205,46 @@ impl<'a> Reader<'_, 'a> {
                         line: self.line(d.span.start),
                     }),
                     Some(Expression::NewExpression(new)) => {
-                        Binding::Instance(self.class_ref(&new.callee)?, false)
+                        Binding::Instance(self.class_ref(&new.callee, depth)?, false)
                     }
                     Some(Expression::Identifier(other)) if d.type_annotation.is_none() => {
                         self.binding(other, depth + 1)?
                     }
                     _ => Binding::Instance(
-                        self.annotated(&d.type_annotation.as_ref()?.type_annotation)?,
+                        self.annotated(&d.type_annotation.as_ref()?.type_annotation, depth)?,
                         true,
                     ),
                 }
             }
             AstKind::FormalParameter(p) => Binding::Instance(
-                self.annotated(&p.type_annotation.as_ref()?.type_annotation)?,
+                self.annotated(&p.type_annotation.as_ref()?.type_annotation, depth)?,
                 true,
             ),
             _ => return None,
         })
     }
     /// The class a `new` callee or type name names.
-    fn class_ref(&self, callee: &Expression<'a>) -> Option<Ref> {
+    fn class_ref(&self, callee: &Expression<'a>, depth: usize) -> Option<Ref> {
         match callee.get_inner_expression() {
-            Expression::Identifier(ident) => self.class_of(ident),
+            Expression::Identifier(ident) => self.class_of(ident, depth),
             _ => None,
         }
     }
-    fn class_of(&self, ident: &IdentifierReference<'a>) -> Option<Ref> {
-        match self.binding(ident, 0)? {
+    /// `depth` is the depth of the [`Self::binding`] that asks (0: none does):
+    /// the lookup of a class starts a new count of aliases, but only so many
+    /// follow one another, because two values can be made of each other
+    /// (`const a = new b(); const b = new a()`).
+    fn class_of(&self, ident: &IdentifierReference<'a>, depth: usize) -> Option<Ref> {
+        match self.binding(ident, (depth / HOPS + 1) * HOPS)? {
             Binding::Class(r) | Binding::Decl(r @ Ref::Import { .. }) => Some(r),
             _ => None,
         }
     }
     /// `C`, `C | null`, `C | undefined` as a class reference.
-    fn annotated(&self, ty: &TSType<'a>) -> Option<Ref> {
+    fn annotated(&self, ty: &TSType<'a>, depth: usize) -> Option<Ref> {
         match ty {
             TSType::TSTypeReference(r) => match &r.type_name {
-                TSTypeName::IdentifierReference(ident) => self.class_of(ident),
+                TSTypeName::IdentifierReference(ident) => self.class_of(ident, depth),
                 _ => None,
             },
             TSType::TSUnionType(u) => {
@@ -250,13 +256,13 @@ impl<'a> Reader<'_, 'a> {
                             if found.is_some() {
                                 return None;
                             }
-                            found = Some(self.annotated(other)?);
+                            found = Some(self.annotated(other, depth)?);
                         }
                     }
                 }
                 found
             }
-            TSType::TSParenthesizedType(p) => self.annotated(&p.type_annotation),
+            TSType::TSParenthesizedType(p) => self.annotated(&p.type_annotation, depth),
             _ => None,
         }
     }
@@ -379,10 +385,10 @@ impl<'a> Reader<'_, 'a> {
                 if let Some(Expression::NewExpression(new)) =
                     p.value.as_ref().map(Expression::get_inner_expression)
                 {
-                    return Some((self.class_ref(&new.callee)?, false));
+                    return Some((self.class_ref(&new.callee, 0)?, false));
                 }
                 return Some((
-                    self.annotated(&p.type_annotation.as_ref()?.type_annotation)?,
+                    self.annotated(&p.type_annotation.as_ref()?.type_annotation, 0)?,
                     true,
                 ));
             }
@@ -407,7 +413,7 @@ impl<'a> Reader<'_, 'a> {
                     }
                     Expression::Super(_) => {
                         let (_, class) = self.enclosing_class(node)?;
-                        let base = self.class_ref(class.super_class.as_ref()?)?;
+                        let base = self.class_ref(class.super_class.as_ref()?, 0)?;
                         Some(Target::Method { class: base, name })
                     }
                     Expression::Identifier(ident) => match self.binding(ident, 0)? {
@@ -466,7 +472,7 @@ impl<'a> Reader<'_, 'a> {
                 AstKind::NewExpression(new) => {
                     let callers = self.callers(node.id());
                     if !callers.is_empty()
-                        && let Some(class) = self.class_ref(&new.callee)
+                        && let Some(class) = self.class_ref(&new.callee, 0)
                     {
                         out.sites.push(Site {
                             callers,
@@ -480,7 +486,7 @@ impl<'a> Reader<'_, 'a> {
                         out.classes.push(ClassInfo {
                             name: id.name.to_string(),
                             line: self.line(c.span.start),
-                            base: c.super_class.as_ref().and_then(|e| self.class_ref(e)),
+                            base: c.super_class.as_ref().and_then(|e| self.class_ref(e, 0)),
                         });
                     }
                 }

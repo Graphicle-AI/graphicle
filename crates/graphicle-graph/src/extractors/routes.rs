@@ -88,6 +88,9 @@ const DJANGO: &str = "urlpatterns";
 const MAX_DEPTH: usize = 8;
 /// Paths kept per route when its routers are mounted many ways.
 const MAX_PATHS: usize = 16;
+/// Routers mounted one in the other between a route and its application; a
+/// route below more has no path.
+const MAX_MOUNTS: usize = 64;
 /// A prefix this pass cannot read (see the module docs).
 const UNKNOWN: &str = "{}";
 
@@ -2095,7 +2098,7 @@ impl Corpus {
         let mut out = vec![];
         if kind == Kind::Flask {
             let mut prefixes = vec![];
-            self.flask(&key, &mut vec![], &mut via, &mut prefixes);
+            self.flask(&key, &mut vec![], &mut via, &mut prefixes, &mut 10_000);
             out.extend(
                 prefixes
                     .into_iter()
@@ -2123,7 +2126,7 @@ impl Corpus {
         via: &mut Vec<usize>,
         out: &mut Vec<(String, Key)>,
     ) {
-        if out.len() >= MAX_PATHS {
+        if out.len() >= MAX_PATHS || chain.len() >= MAX_MOUNTS {
             return;
         }
         let (kind, own) = match self.router(key) {
@@ -2169,10 +2172,12 @@ impl Corpus {
         chain: &mut Vec<Key>,
         via: &mut Vec<usize>,
         out: &mut Vec<(Option<String>, Key)>,
+        steps: &mut usize,
     ) {
-        if out.len() >= MAX_PATHS {
+        if out.len() >= MAX_PATHS || chain.len() >= MAX_MOUNTS || *steps == 0 {
             return;
         }
+        *steps -= 1;
         let own = self.router(key).and_then(|d| d.prefix.clone());
         let own = own.as_ref().and_then(|p| self.prefix(key.0, p, via));
         let mounts = self.live_mounts(key, chain);
@@ -2186,7 +2191,7 @@ impl Corpus {
             // A registration's url_prefix replaces the blueprint's own.
             let prefix = m.prefix.clone().or_else(|| own.clone());
             let mut parents = vec![];
-            self.flask(&m.parent, chain, via, &mut parents);
+            self.flask(&m.parent, chain, via, &mut parents, steps);
             out.extend(
                 parents
                     .into_iter()
