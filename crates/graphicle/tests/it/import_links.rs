@@ -963,6 +963,64 @@ fn a_project_that_moves_on_during_the_link_is_left_to_the_next_job() {
     assert_eq!(aside(&db, true, || drop(f.link_full()), true), rows);
 }
 
+/// A project is linked again at the same episode after an update, and the
+/// resolver may then tell its unresolved imports otherwise. The rows of the
+/// earlier release must not stay beside the same edges.
+#[test]
+fn unresolved_imports_told_otherwise_replace_the_stored_ones() {
+    let Shared { f, lib, users, .. } = shared();
+    let db = f.store.connect().unwrap();
+    let told = link_rows(&db, true);
+    let update = || {
+        db.execute(
+            "UPDATE gf_cross_link_state SET format='xrepo-link-1/0.1.28'",
+            [],
+        )
+        .unwrap();
+    };
+    // Equal ones are not written again.
+    let all = link_rows(&db, false);
+    update();
+    f.link();
+    assert_eq!(link_rows(&db, false), all);
+
+    // Another reason; other candidates, and one import more; and imports of
+    // a project that has none.
+    db.execute(
+        "UPDATE gf_cross_unresolved SET reason='told_before' WHERE source_repository_id=?",
+        [&users[0]],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE gf_cross_unresolved SET candidates='[\"before\"]' WHERE source_repository_id=?",
+        [&users[1]],
+    )
+    .unwrap();
+    const COLUMNS: &str = "source_node_id,source_stable_id,relpath,line,module_path,symbol,package,reason,candidates,\
+         exporter_episodes,version_constraint,exporter_version,created_at,workspace_id";
+    for into in [&users[1], &lib] {
+        db.execute(
+            &format!(
+                "INSERT INTO gf_cross_unresolved(source_repository_id,source_episode,{COLUMNS}) \
+                 SELECT s.repository_id,s.episode,{theirs} FROM gf_cross_unresolved u JOIN gf_cross_link_state s ON s.repository_id=?1 \
+                 WHERE u.source_repository_id=?2 AND u.valid_to_episode IS NULL LIMIT 1",
+                theirs = COLUMNS
+                    .split(',')
+                    .map(|column| format!("u.{}", column.trim()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            [into, &users[0]],
+        )
+        .unwrap();
+    }
+    assert_eq!(link_rows(&db, true).len(), told.len() + 2);
+    update();
+    f.link();
+    assert_eq!(link_rows(&db, true), told);
+    assert!(state_of(&f, &f.key).finished);
+}
+
 // ---------------------------------------------------------------------------
 // The workspace changes under a pass, and another pass has read the change
 

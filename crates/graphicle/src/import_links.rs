@@ -828,6 +828,63 @@ fn same_cross_edges(
     Ok(previous == next)
 }
 
+/// Whether the live unresolved imports of `source` are `unresolved`.
+fn same_unresolved(
+    db: &Connection,
+    source: &str,
+    unresolved: &[xrepo::UnresolvedImport],
+) -> Result<bool> {
+    const FIELDS: &[&str] = &[
+        "source_node_id",
+        "source_stable_id",
+        "relpath",
+        "line",
+        "module_path",
+        "symbol",
+        "package",
+        "reason",
+        "candidates",
+        "version_constraint",
+        "exporter_version",
+    ];
+    let stored = rows(
+        db,
+        "SELECT source_node_id,source_stable_id,relpath,line,module_path,symbol,package,reason,candidates,\
+         version_constraint,exporter_version FROM gf_cross_unresolved \
+         WHERE source_repository_id=? AND valid_to_episode IS NULL",
+        [source],
+    )?;
+    if stored.len() != unresolved.len() {
+        return Ok(false);
+    }
+    let mut previous: Vec<String> = stored
+        .iter()
+        .map(|row| json!(FIELDS.iter().map(|field| &row[*field]).collect::<Vec<_>>()).to_string())
+        .collect();
+    let mut next: Vec<String> = unresolved
+        .iter()
+        .map(|import| {
+            json!([
+                import.node_id,
+                import.stable_id,
+                import.relpath,
+                import.line,
+                import.module_path,
+                import.symbol,
+                import.package,
+                import.reason,
+                json!(import.candidates).to_string(),
+                import.version_constraint,
+                import.exporter_version,
+            ])
+            .to_string()
+        })
+        .collect();
+    previous.sort_unstable();
+    next.sort_unstable();
+    Ok(previous == next)
+}
+
 fn record_packages(db: &Connection, workspace: &str, project: &Linked) -> Result<()> {
     for package in &project.surface.packages {
         db.execute(
@@ -1108,8 +1165,10 @@ fn persist(
         ));
     }
     // Unresolved imports are per importing project; they are written again
-    // when it moved, when a pair was linked again, or when a project they
-    // name moved.
+    // when it moved, when a pair was linked again, when a project they name
+    // moved, or when they are others than before: a project that did not
+    // change is linked again after an update, by a resolver that may tell
+    // more of them.
     let exporters = json!(exporters).to_string();
     let written = rows(
         db,
@@ -1119,7 +1178,7 @@ fn persist(
     let stale = written.iter().any(|row| {
         s(row, "source_episode") != importer.episode || s(row, "exporter_episodes") != exporters
     });
-    if rewritten || stale || (written.is_empty() && !report.unresolved.is_empty()) {
+    if rewritten || stale || !same_unresolved(db, &importer.id, &report.unresolved)? {
         db.execute(
             "UPDATE gf_cross_unresolved SET valid_to_episode=?,valid_to_repository_id=? \
              WHERE source_repository_id=? AND valid_to_episode IS NULL",
@@ -1484,6 +1543,17 @@ fn stored_link(db: &Connection, projects: &[Linked], at: usize) -> Result<Option
     }
     let live = live_edges(db, &importer.id)?;
     let open = live_unresolved(db, &importer.id)?;
+    // Rows of another episode of its own are not what this link wrote, even
+    // when their numbers agree.
+    if live
+        .values()
+        .flatten()
+        .map(|(source, ..)| source)
+        .chain(open.iter().map(|import| &import.source_episode))
+        .any(|source| *source != importer.episode)
+    {
+        return Ok(None);
+    }
     let edges: usize = live.values().flatten().map(|(_, _, edges)| edges).sum();
     let unresolved: usize = open.iter().map(|import| import.imports).sum();
     if row["edges"].as_u64() != Some(edges as u64)
