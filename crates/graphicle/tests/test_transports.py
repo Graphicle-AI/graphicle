@@ -74,8 +74,10 @@ class Service:
 
     def connect(self, kind, **config):
         config.setdefault("acl", {"workspace_readers": True, "credentials": []})
+        saved = self.call("credential.store", name=f"Fixture {kind}",
+                          value=self.env["GRAPHICLE_FIXTURE_CREDENTIAL"])["credential_ref"]
         return self.call("connector.add", name=f"Fixture {kind}", kind=kind, config=config,
-                         credential_env="GRAPHICLE_FIXTURE_CREDENTIAL")["id"]
+                         credential_ref=saved)["id"]
 
     def read(self, identifier):
         return self.call("read", source_id=identifier, line_count=400)["quote"]
