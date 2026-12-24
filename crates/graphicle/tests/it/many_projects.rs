@@ -460,6 +460,45 @@ fn an_interrupt_ends_a_waiting_sync_at_once() {
     );
 }
 
+/// A link job lost with its process is asked for again, also when another
+/// process finds that out first: it says nothing about the links.
+#[test]
+fn a_waiting_sync_asks_again_for_a_link_job_lost_elsewhere() {
+    let desk = Desk::new();
+    desk.workspace();
+    desk.work();
+    let store = desk.store();
+    let db = store.connect().unwrap();
+    db.execute(
+        "UPDATE am_jobs SET state='running',lease_token='elsewhere',lease_until='2999-01-01T00:00:00.000000Z' WHERE kind='link'",
+        [],
+    )
+    .unwrap();
+    let folder = desk.project("one", "def run():\n    return 3\n", &[]);
+    let mut sync =
+        crate::fork_guard::spawn(&mut desk.command(&["sync", &folder, "--wait", "--json"]))
+            .unwrap();
+    let mut lines = BufReader::new(sync.stderr.take().unwrap()).lines();
+    loop {
+        let line = lines.next().expect("the sync ended without waiting");
+        if line.unwrap().contains("to link the imports") {
+            break;
+        }
+    }
+    let lost = db
+        .execute(
+            "UPDATE am_jobs SET state='failed',error='Worker lease expired; inference billing may be unknown',lease_token=NULL,lease_until=NULL WHERE kind='link' AND state='running'",
+            [],
+        )
+        .unwrap();
+    assert!(lost > 0);
+    let said: Vec<String> = lines.map_while(Result::ok).collect();
+    let output = sync.wait_with_output().unwrap();
+    assert!(output.status.success(), "{said:?} {output:?}");
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["links"]["status"], "linked", "{reply:#}");
+}
+
 /// `graphicle status` prints one line while links are unfinished, and only
 /// then; its JSON never changes for it.
 #[test]

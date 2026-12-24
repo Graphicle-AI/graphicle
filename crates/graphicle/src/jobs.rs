@@ -940,8 +940,11 @@ fn still_valid(db: &Connection, job: &Job) -> Result<(Principal, Value)> {
     Ok((p, repository))
 }
 
+/// The error of a job whose process stopped without finishing it.
+pub(crate) const LEASE_EXPIRED: &str = "Worker lease expired; inference billing may be unknown";
+
 fn expire_leases(db: &Connection, stamp: &str) -> Result<()> {
-    db.execute("UPDATE am_jobs SET state=CASE WHEN attempt<max_attempts THEN 'retry' ELSE 'failed' END,error='Worker lease expired; inference billing may be unknown',lease_token=NULL,lease_until=NULL,updated_at=? WHERE state='running' AND lease_until<?",params![stamp,stamp])?;
+    db.execute("UPDATE am_jobs SET state=CASE WHEN attempt<max_attempts THEN 'retry' ELSE 'failed' END,error=?,lease_token=NULL,lease_until=NULL,updated_at=? WHERE state='running' AND lease_until<?",params![LEASE_EXPIRED,stamp,stamp])?;
     Ok(())
 }
 

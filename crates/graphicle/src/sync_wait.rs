@@ -244,8 +244,6 @@ fn open_jobs(store: &Store, session: &Session, repository: &str) -> Result<BTree
 fn links(store: &Store, session: &Session, repository: &str) -> Result<Value> {
     let started = Instant::now();
     let mut open = open_jobs(store, session, repository)?;
-    // Jobs whose process died while it ran them.
-    let mut orphaned: BTreeSet<String> = BTreeSet::new();
     let mut last = Value::Null;
     let mut finished = 0usize;
     let mut said = false;
@@ -270,7 +268,6 @@ fn links(store: &Store, session: &Session, repository: &str) -> Result<Value> {
                 }
                 // The process that ran it is gone: leasing finds that out.
                 "running" if s(&row, "lease_until") < now().as_str() => {
-                    orphaned.insert(id.clone());
                     owners.insert(s(&row, "repository_id").to_string());
                 }
                 "running" => {}
@@ -278,14 +275,17 @@ fn links(store: &Store, session: &Session, repository: &str) -> Result<Value> {
                     open.remove(&id);
                     finished += 1;
                     last = serde_json::from_str(s(&row, "result")).unwrap_or(Value::Null);
-                    // What moved on while it ran is another job's.
+                    // What moved on while it ran is another job's: also of
+                    // one seen finished here, as a finished job is queued
+                    // again under its id.
                     if let Some(next) = last["followed_by"].as_str() {
                         open.insert(next.to_string());
                     }
                 }
-                // Its attempts are used up, by processes that died: that says
-                // nothing about the links, so they are asked for once more.
-                "failed" if orphaned.remove(&id) => {
+                // Its last attempt ended with the process that ran it: that
+                // says nothing about the links, so they are asked for once
+                // more.
+                "failed" if s(&row, "error") == jobs::LEASE_EXPIRED => {
                     open.remove(&id);
                     open.insert(request(store, session, repository)?);
                 }
