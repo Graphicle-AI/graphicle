@@ -219,6 +219,30 @@ fn an_edit_is_told_the_decisions_linked_to_its_file_once() {
     );
 }
 
+/// Claude Code runs the hook before it asks for the permission. On macOS and
+/// Linux `//x` is `/x`, so the project's own file, spelled as Windows spells
+/// one on another computer, would get its decision as soon as the hook
+/// looked at it: it does not, through a link neither.
+#[cfg(unix)]
+#[test]
+fn an_edit_of_a_file_on_another_computer_is_not_looked_at() {
+    let f = Fixture::new(&[("src/upload.md", "Uploads retry twice.")]);
+    f.decision("Upload retries", "Uploads retry twice.", "src/upload.md");
+    f.settings(json!({"decisions_before_edits":true}));
+    let edit = |session: &str, path: &str| {
+        f.hook(
+            "before-edit",
+            json!({"session_id":session,"hook_event_name":"PreToolUse","tool_name":"Edit",
+                "tool_input":{"file_path":path}}),
+        )
+    };
+    let away = format!("/{}", f.root.join("src/upload.md").display());
+    assert_eq!(edit("e-1", &away), "");
+    std::os::unix::fs::symlink(&away, f.root.join("link.md")).unwrap();
+    assert_eq!(edit("e-1", "link.md"), "");
+    assert!(edit("e-1", "src/upload.md").contains("Upload retries"));
+}
+
 #[test]
 fn the_hook_before_an_edit_is_installed_only_while_it_is_on() {
     let f = Fixture::new(&[("a.md", "Text.")]);
