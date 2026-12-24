@@ -82,6 +82,12 @@ pub fn resolve_under_root(path: &Path, root: &Path) -> Option<PathBuf> {
     let root = fsutil::resolve_missing(root).ok()?;
     path.starts_with(root).then_some(path)
 }
+/// Whether `path`, whose own name the secret-file filter passes, is a link to
+/// a file (`real`, resolved) it refuses: `notes.md -> .env` is not sent. A
+/// file the caller names by its sensitive name is the caller's choice.
+fn links_to_secret(path: &Path, real: &Path) -> bool {
+    crate::detect::is_sensitive(real) && !crate::detect::is_sensitive(path)
+}
 pub fn neutralise_sentinels(text: &str) -> String {
     static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(&format!(r"(?im)</?untrusted_source\b[^>]*>|<\|[A-Za-z0-9_.\-]{{1,64}}\|>|<<SYS>>|<</SYS>>|\[/?(?:INST|SYSTEM)\]|^[{0}]*###?[{0}]*(?:system|instruction)s?[{0}]*:?[{0}]*$",fsutil::PY_WHITESPACE)).unwrap()
@@ -158,6 +164,13 @@ pub fn read_files(
             ));
             continue;
         };
+        if links_to_secret(p, &safe) {
+            d.stderr.push(format!(
+                "[graphicle] skipping {}: symlink to a sensitive file",
+                p.display()
+            ));
+            continue;
+        }
         // The whole text and the characters of it that are shown.
         let text: Result<(std::sync::Arc<str>, usize, usize)> = match unit {
             Unit::Slice(s) => packer.source.unit_source_text(&s.path).map(|text| {
@@ -197,7 +210,9 @@ pub fn dispatched_source(
 ) -> BTreeMap<PathBuf, String> {
     let mut out: BTreeMap<PathBuf, String> = BTreeMap::new();
     for unit in units {
-        let Some(safe) = resolve_under_root(unit_path(unit), root) else {
+        let Some(safe) = resolve_under_root(unit_path(unit), root)
+            .filter(|safe| !links_to_secret(unit_path(unit), safe))
+        else {
             continue;
         };
         let text = match unit {
@@ -244,6 +259,11 @@ pub fn bind_node_evidence(
         } else {
             root.join(p)
         };
+        // The source is the model's word: not looked at on another machine
+        // (GHSA-g6c9-j4vm-mwq4).
+        if !crate::stored_paths::admitted(Some(root), &p) {
+            continue;
+        }
         let Some(text) = fsutil::resolve_missing(&p)
             .ok()
             .and_then(|p| by_path.get(&p))
@@ -326,6 +346,13 @@ pub fn build_image_refs(
             ));
             continue;
         };
+        if links_to_secret(p, &path) {
+            d.stderr.push(format!(
+                "[graphicle] skipping image {}: symlink to a sensitive file",
+                p.display()
+            ));
+            continue;
+        }
         let rel = relative(p, root);
         let ext = p
             .extension()

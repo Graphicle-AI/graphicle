@@ -377,6 +377,24 @@ pub fn collect_files(
     let patterns = crate::detect_ignore::load_ignore_file(root, true, &mut warnings)?;
     let negation = patterns.iter().any(|(_, p)| p.starts_with('!'));
     let mut cache = HashMap::new();
+    // A link is judged by the file it leads to as well as by its own name: a
+    // secret file or an ignored one does not come in through it.
+    let mut hidden_cache = HashMap::new();
+    let real_root = resolved(root);
+    let mut hidden_target = |path: &Path| {
+        let real = resolved(path);
+        let Ok(rel) = real.strip_prefix(&real_root) else {
+            return crate::detect_types::is_sensitive(&real);
+        };
+        root.join(rel) != path
+            && (crate::detect_types::is_sensitive(&real)
+                || crate::detect_ignore::is_ignored(
+                    &root.join(rel),
+                    root,
+                    &patterns,
+                    &mut hidden_cache,
+                ))
+    };
     let mut dirs = vec![(target.to_path_buf(), BTreeSet::new())];
     let mut files = vec![];
     if !follow_symlinks
@@ -427,6 +445,7 @@ pub fn collect_files(
                 && !crate::detect_ignore::is_ignored(&path, root, &patterns, &mut cache)
                 && !crate::detect_types::is_installed_rule_file(&path)
                 && inside(&path)
+                && !((follow_symlinks || path.is_symlink()) && hidden_target(&path))
             {
                 files.push(path);
             }
