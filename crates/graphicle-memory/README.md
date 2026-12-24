@@ -51,7 +51,9 @@ need no network.
 ## Interfaces
 
 - **Rust.** The `graphicle` program calls the library directly. Errors are
-  typed (`Error`, `ErrorKind`).
+  typed (`Error`, `ErrorKind`). A crate that depends on the library names the
+  parser runtime of this repository in its own `Cargo.toml`
+  ([how](../graphicle-graph/README.md#native-integration)).
 - **JSON lines.** `graphicle-memory --jsonl` reads one request per line and
   writes one response per line, with bounded framing shared with the graph
   engine. Operations named `graph.*` are forwarded to the engine.

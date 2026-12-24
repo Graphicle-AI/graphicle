@@ -41,7 +41,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const CONTRACT: &str = "graphicle.deletion.v1";
 pub const STATE_CONTRACT: &str = "graphicle.state.v2";
 mod by_name;
+mod originals;
 pub(crate) use by_name::{erase_absent, forget_naming};
+pub(crate) use originals::remove_left as remove_left_originals;
 
 const RECEIPTS: &str = "am_deletion_receipts";
 const TOMBSTONES: &str = "am_forgotten_sources";

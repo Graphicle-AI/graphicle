@@ -508,6 +508,14 @@ impl Store {
                 error.message
             );
         }
+        // Files earlier releases kept of documents that were forgotten. Tried
+        // again next time, too.
+        if !beside_sqlite && let Err(error) = crate::deletion::remove_left_originals(&store) {
+            eprintln!(
+                "graphicle: stored files of forgotten documents were not removed: {}",
+                error.message
+            );
+        }
         Ok(store)
     }
 

@@ -1121,3 +1121,96 @@ fn a_forgotten_documents_original_is_not_stored_again() {
     import(&uploads, "another").unwrap();
     assert_eq!(originals(), 1);
 }
+
+/// The file of a forgotten document that an earlier release stored again goes
+/// when the store is opened, with a receipt; every other file stays.
+#[test]
+fn files_kept_of_forgotten_documents_go_when_the_store_opens() {
+    use base64::Engine;
+    let f = Fixture::new();
+    let (uploads, again) = (f.connector("Uploads"), f.connector("Uploads"));
+    let other = f.connector("Other");
+    let store = |connector: &str, id: &str| {
+        let page = format!("<html><body><p>The {id} entrance is closed.</p></body></html>");
+        let page = base64::engine::general_purpose::STANDARD.encode(page);
+        f.store
+            .import_binary(
+                &f.workspace,
+                &f.key,
+                &f.args(json!({"connector_id":connector,"name":"page.html","source_id":id,"base64":page})),
+            )
+            .unwrap();
+    };
+    let rename = |from: String, to: String| {
+        let db = f.store.connect().unwrap();
+        let changed = db
+            .execute(
+                "UPDATE am_original_documents SET source_id=? WHERE source_id=?",
+                graphicle_runtime::params![to, from],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    };
+    let name = |connector: &str, id: &str| format!("connector:{connector}:{id}");
+    let files = |store: &Store| -> Vec<String> {
+        let db = store.connect().unwrap();
+        let rows = graphicle_runtime::store::rows(
+            &db,
+            "SELECT source_id FROM am_original_documents ORDER BY source_id",
+            [],
+        );
+        let rows = rows.unwrap();
+        rows.iter()
+            .map(|row| s(row, "source_id").to_string())
+            .collect()
+    };
+    for id in ["west", "north", "east"] {
+        store(&uploads, id);
+    }
+    store(&other, "west");
+    // As if they had been stored again after the deletion below: one under
+    // the same source, one under another source of its name.
+    rename(name(&uploads, "west"), "away".into());
+    rename(name(&uploads, "north"), "far away".into());
+    f.maintain(
+        "source.forget",
+        json!({"connector_id":uploads,"document_ids":["west","north"]}),
+    );
+    rename("away".into(), name(&uploads, "west"));
+    rename("far away".into(), name(&again, "north"));
+    let db = f.store.connect().unwrap();
+    db.execute(
+        "UPDATE am_original_documents SET connector_id=? WHERE source_id=?",
+        graphicle_runtime::params![again, name(&again, "north")],
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(files(&f.store).len(), 4);
+
+    let receipts = || {
+        deletion::list(&f.store, &f.workspace, &f.key).unwrap()["receipts"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let before = receipts().len();
+    let mut kept = vec![name(&uploads, "east"), name(&other, "west")];
+    kept.sort();
+    for _ in 0..2 {
+        let opened = Store::open(f.store.directory.as_path()).unwrap();
+        assert_eq!(files(&opened), kept);
+        assert_eq!(receipts().len(), before + 1);
+    }
+    let checked = deletion::verify(
+        &f.store,
+        &f.workspace,
+        &f.key,
+        &json!({"receipt_id":receipts()[0]["id"]}),
+    )
+    .unwrap();
+    let receipt = &checked["receipt"];
+    assert_eq!(checked["verified_local"], true, "{checked:#}");
+    assert_eq!(receipt["requested_by"], "upgrade");
+    assert_eq!(receipt["removed"]["rows"]["am_original_documents"], 2);
+    assert!(!receipt.to_string().contains("north"), "{receipt:#}");
+}

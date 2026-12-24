@@ -462,6 +462,17 @@ bounds input and output at 64 MiB, drains oversized frames and treats closed
 output pipes as normal termination. These boundaries do not claim that every
 internal algorithm is panic-free.
 
+Graphicle's programs build with the copies of the tree-sitter runtime in `vendor/`,
+which hold the change listed in [NOTICE.md](NOTICE.md), through
+`[patch.crates-io]`. Cargo reads this table only in the workspace it builds. A
+crate of yours that depends on this library, or on `graphicle-memory`, gets the
+runtime from crates.io unless its own `Cargo.toml` names the copy as well:
+
+```toml
+[patch.crates-io]
+tree-sitter = { path = "path/to/graphicle/crates/graphicle-graph/vendor/tree-sitter-0.27.0" }
+```
+
 ## Verification
 
 The comparison suite binds every receipt to an immutable binary, the complete
