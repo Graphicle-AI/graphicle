@@ -503,9 +503,12 @@ mod transport {
         stream.flush()
     }
     /// One request and its reply; `None` on any failure (the caller then
-    /// works locally).
+    /// works locally), also when another user of the computer listens there.
     pub fn exchange(path: &Path, request: &Value) -> Option<Value> {
         let stream = UnixStream::connect(path).ok()?;
+        if !same_user(&stream) {
+            return None;
+        }
         let timeout = std::env::var("GRAPHICLE_SOCKET_TIMEOUT")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
