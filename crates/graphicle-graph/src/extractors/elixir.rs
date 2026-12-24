@@ -11,7 +11,7 @@ use std::{
 };
 use tree_sitter::Node;
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..node.child_count()).filter_map(move |i| node.child(i))
+    super::base::each_child(node)
 }
 /// `_call_keyword`: the identifier a call starts with (`def`, `defmodule`).
 fn call_keyword(node: Node<'_>, source: &[u8]) -> Option<String> {

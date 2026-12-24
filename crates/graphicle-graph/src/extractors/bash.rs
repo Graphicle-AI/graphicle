@@ -215,17 +215,7 @@ pub fn bash_assignment_base_with(
     })
 }
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..node.child_count()).filter_map(move |i| node.child(i))
-}
-fn inside_expansion(node: Node<'_>) -> bool {
-    let mut current = node.parent();
-    while let Some(n) = current {
-        if matches!(n.kind(), "command_substitution" | "process_substitution") {
-            return true;
-        }
-        current = n.parent();
-    }
-    false
+    super::base::each_child(node)
 }
 /// Whether a command emits call edges (Graphify 0.9.123, #5561): a `$(fn)`
 /// used as a statement's command name and process substitutions do not;
@@ -744,8 +734,9 @@ impl<'tree> Extractor<'tree, '_> {
         }
         Ok(())
     }
-    fn command(&mut self, node: Node<'tree>, parent_id: &str) -> Result<()> {
-        if inside_expansion(node) || (self.gha && has_error_child(node)) {
+    /// `expanded` as for [`Extractor::walk`].
+    fn command(&mut self, node: Node<'tree>, parent_id: &str, expanded: bool) -> Result<()> {
+        if expanded || (self.gha && has_error_child(node)) {
             return Ok(());
         }
         let Some(name_node) = node.child_by_field_name("name").or_else(|| node.child(0)) else {
@@ -992,7 +983,10 @@ impl<'tree> Extractor<'tree, '_> {
         }
         Some(resolved)
     }
-    fn walk(&mut self, node: Node<'tree>, parent_id: &str) -> Result<()> {
+    /// `expanded`: `node` stands in a command or process substitution.
+    fn walk(&mut self, node: Node<'tree>, parent_id: &str, expanded: bool) -> Result<()> {
+        let expanded =
+            expanded || matches!(node.kind(), "command_substitution" | "process_substitution");
         if node.kind() == "function_definition" {
             if let Some(name) = self.function_name(node).filter(|s| !s.is_empty()) {
                 if !self.declarations {
@@ -1003,7 +997,7 @@ impl<'tree> Extractor<'tree, '_> {
                     self.bodies.push((self.entry.clone(), body));
                     if let Some(body) = body {
                         let file = self.file.clone();
-                        self.walk(body, &file)?;
+                        self.walk(body, &file, expanded)?;
                     }
                     return Ok(());
                 }
@@ -1027,7 +1021,7 @@ impl<'tree> Extractor<'tree, '_> {
                 let body = children(node).find(|n| n.kind() == "compound_statement");
                 self.bodies.push((id.clone(), body));
                 if let Some(body) = body {
-                    self.walk(body, &id)?;
+                    self.walk(body, &id, expanded)?;
                 }
             }
             return Ok(());
@@ -1044,7 +1038,7 @@ impl<'tree> Extractor<'tree, '_> {
                 }
             }
             for child in children(node) {
-                self.walk(child, parent_id)?;
+                self.walk(child, parent_id, expanded)?;
             }
             return Ok(());
         }
@@ -1059,7 +1053,7 @@ impl<'tree> Extractor<'tree, '_> {
             return Ok(());
         }
         if node.kind() == "command" {
-            return self.command(node, parent_id);
+            return self.command(node, parent_id, expanded);
         }
         if node.kind() == "declaration_command" {
             if !self.declarations {
@@ -1093,7 +1087,7 @@ impl<'tree> Extractor<'tree, '_> {
             return Ok(());
         }
         for child in children(node) {
-            self.walk(child, parent_id)?;
+            self.walk(child, parent_id, expanded)?;
         }
         Ok(())
     }
@@ -1380,7 +1374,7 @@ pub fn extract_bash_source(source: &[u8], options: BashSource<'_>) -> Result<Val
     // `var_bases` is tracked in source order inside `walk` (#5563), so each
     // `source` line sees the folders set before it; `source` lines inside
     // function bodies see the state at the end of the file.
-    ex.walk(tree.root_node(), &file)?;
+    ex.walk(tree.root_node(), &file, false)?;
     // What this file leaves set for a script that sources it (Graphify
     // 0.9.127, #5574): the top-level state once the file has run. A
     // variable assigned or unset anywhere below the top level (a branch, a

@@ -10,7 +10,7 @@ use std::{
 };
 use tree_sitter::Node;
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..node.child_count()).filter_map(move |i| node.child(i))
+    super::base::each_child(node)
 }
 /// The `object ... end` body of a class binding: an `object_expression` in an
 /// implementation, a `class_body_type` in an interface. A parametric class

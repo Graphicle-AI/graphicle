@@ -2350,8 +2350,8 @@ pub fn python_underscore_salted_nid(
 pub fn cpp_is_method_declarator(decl: tree_sitter::Node<'_>) -> bool {
     decl.kind() == "function_declarator"
         || (matches!(decl.kind(), "pointer_declarator" | "reference_declarator")
-            && (0..decl.child_count())
-                .filter_map(|i| decl.child(i as _))
+            && children(decl)
+                .into_iter()
                 .any(|c| c.kind() == "function_declarator"))
 }
 /// `_underscore_salted_nid`: a name with no colliding sibling keeps its plain

@@ -99,7 +99,7 @@ pub fn is_foundation_enum_header(head: &[u8]) -> bool {
     ENUM_ONLY_HEADER.is_match(&text)
 }
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..node.child_count()).filter_map(move |i| node.child(i))
+    super::base::each_child(node)
 }
 fn trim(text: &str) -> &str {
     text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\x1c'..='\x1f'))

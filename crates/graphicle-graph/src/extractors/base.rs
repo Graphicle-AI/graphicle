@@ -194,6 +194,18 @@ pub fn file_stem(path: &Path) -> String {
     posix_join(&parts)
 }
 
+/// The children of `node`, in order. They are read with a cursor:
+/// `Node::child(i)` counts from the first child for every `i`, and in a file
+/// that does not parse one node can have a child for each token.
+pub fn each_child(node: tree_sitter::Node<'_>) -> impl Iterator<Item = tree_sitter::Node<'_>> {
+    let mut cursor = node.walk();
+    let mut more = cursor.goto_first_child();
+    std::iter::from_fn(move || {
+        let child = more.then(|| cursor.node());
+        more = more && cursor.goto_next_sibling();
+        child
+    })
+}
 pub fn read_text(node: tree_sitter::Node<'_>, source: &[u8]) -> String {
     read_text_range(node.start_byte(), node.end_byte(), source)
 }

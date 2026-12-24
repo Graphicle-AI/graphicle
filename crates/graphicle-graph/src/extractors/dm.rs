@@ -15,7 +15,7 @@ fn trim(text: &str) -> &str {
     text.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
 }
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..node.child_count()).filter_map(move |i| node.child(i))
+    super::base::each_child(node)
 }
 fn child<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     children(node).find(|n| n.kind() == kind)

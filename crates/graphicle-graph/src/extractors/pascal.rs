@@ -584,7 +584,7 @@ pub fn extract_regex(path: &Path) -> Value {
     out.finish()
 }
 fn children(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..n.child_count()).filter_map(move |i| n.child(i))
+    super::base::each_child(n)
 }
 fn proc_name(n: Node<'_>, source: &[u8]) -> Option<String> {
     n.child_by_field_name("name")
@@ -890,7 +890,7 @@ fn parse_health(root: tree_sitter::Node<'_>) -> (usize, i64) {
             }
             continue;
         }
-        stack.extend((0..node.child_count()).filter_map(|i| node.child(i)));
+        stack.extend(children(node));
     }
     if covered == 0 {
         (0, 1)

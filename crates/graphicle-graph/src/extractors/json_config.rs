@@ -66,7 +66,7 @@ fn python_space(c: char) -> bool {
 }
 
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..node.child_count()).filter_map(move |index| node.child(index))
+    super::base::each_child(node)
 }
 
 fn string_text(node: Node<'_>, source: &[u8]) -> String {
