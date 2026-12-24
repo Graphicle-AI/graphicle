@@ -143,13 +143,15 @@ fn catalogue_name(name: &str) -> &str {
     }
 }
 pub fn model_path(name: &str, env: &Environment) -> Result<PathBuf> {
-    let path = Path::new(name);
-    if path.is_file() {
-        return Ok(path.to_path_buf());
-    }
+    let named = Path::new(name);
     let name = catalogue_name(name);
     let entry = &MODELS["models"][name];
     if entry.is_null() {
+        // A file is taken only where no model has that name: one called
+        // `base` in the working folder does not stand in for the model.
+        if named.is_file() {
+            return Ok(named.to_path_buf());
+        }
         return Err(format!(
             "ValueError: unknown native Whisper model {name:?}; use a model name or a local GGML .bin file"
         ).into());

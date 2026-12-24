@@ -79,7 +79,9 @@ pub struct NativeTriage {
 }
 fn available(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|p| {
+        // As `llm_config::executable` finds it.
+        let mut folders = std::env::split_paths(&paths).filter(|p| p.is_absolute());
+        folders.any(|p| {
             #[cfg(windows)]
             {
                 p.join(program).is_file()

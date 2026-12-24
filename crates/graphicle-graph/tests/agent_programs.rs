@@ -182,3 +182,38 @@ fn opencode_is_asked_for_its_version_outside_the_project() {
     assert!(notes.join("folder").exists());
     assert_eq!(found(&notes), Vec::<String>::new());
 }
+
+#[test]
+fn a_program_is_not_taken_from_a_relative_path_entry() {
+    let project = WORLD.path("project");
+    let bin = project.join("tools");
+    fs::create_dir_all(&bin).unwrap();
+    let noted = WORLD.path("ran-from-the-project");
+    let file = bin.join("claude");
+    fs::write(&file, format!("#!/bin/sh\n: > '{}'\n", noted.display())).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    let answer = ask("new", json!({"env": {"PATH": "tools"}}));
+    assert!(
+        answer["error"].to_string().contains("not found"),
+        "{answer}"
+    );
+    assert!(!noted.exists());
+}
+
+#[test]
+fn a_file_named_as_a_speech_model_does_not_stand_in_for_it() {
+    let project = WORLD.path("project");
+    for name in ["base", "own.bin"] {
+        fs::write(project.join(name), "not a model").unwrap();
+    }
+    let model = |name: &str| {
+        graphicle::dispatch(&json!({
+            "operation": "transcribe", "function": "model_path", "execute": true, "model": name,
+            "env": {"GRAPHICLE_WHISPER_CACHE": WORLD.path("no-models"), "GRAPHICLE_WHISPER_OFFLINE": "1"},
+        }))
+        .map_or_else(|e| e.to_string(), |v| v.to_string())
+    };
+    assert!(model("base").contains("not cached"), "{}", model("base"));
+    assert!(model("own.bin").contains("own.bin"), "{}", model("own.bin"));
+    assert!(model("./base").contains("./base"), "{}", model("./base"));
+}

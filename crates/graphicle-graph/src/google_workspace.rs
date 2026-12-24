@@ -177,7 +177,9 @@ pub fn read_google_shortcut(path: &Path) -> Result<Shortcut> {
     })
 }
 fn executable(name: &str) -> Option<PathBuf> {
+    // No program is taken from a relative entry, a folder of the project.
     std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|folder| folder.is_absolute())
         .map(|p| p.join(name))
         .find(|p| {
             if !p.is_file() {
