@@ -439,6 +439,16 @@ pub fn run(args: &[String]) -> Output {
 /// it: its help, messages and installed files name `program` (see
 /// [`PROGRAM`]).
 pub fn run_as(program: &'static str, args: &[String]) -> Output {
+    // A folder on a network share named here is the user's choice, as one in
+    // the arguments of the process is (`stored_paths::is_chosen`).
+    for arg in args {
+        let value = arg.split_once('=').map_or("", |(_, value)| value);
+        for named in [arg.as_str(), value].map(Path::new) {
+            if crate::fsutil::is_unc_like(named) {
+                crate::stored_paths::choose_folder(named);
+            }
+        }
+    }
     with_program(program, || run_program(args))
 }
 /// Commands whose free-text arguments may contain a help flag.
