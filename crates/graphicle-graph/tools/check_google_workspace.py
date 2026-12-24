@@ -72,7 +72,7 @@ Path(sys.argv[sys.argv.index('-o')+1]).write_bytes(control.get('body','').encode
                 invocation=json.loads(log.read_text());argv=invocation['argv']
                 assert argv[:3]==['drive','files','export']
                 assert json.loads(argv[argv.index('--params')+1])=={'fileId':'doc-123','mimeType':mime}
-                assert Path(invocation['cwd'])==out.resolve() and '/' not in argv[-1]
+                assert not Path(invocation['cwd']).is_relative_to(root.resolve()) and '/' not in argv[-1]
         for stderr,stdout in [('denied',''),('', 'fallback output'),('x'*1201,''),('é'*1201,'')]:
             control.write_text(json.dumps({'returncode':1,'stderr':stderr,'stdout':stdout}))
             path=root/'failure.md'

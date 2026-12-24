@@ -180,15 +180,18 @@ impl Texts {
     /// own file, outside the store's transaction: it is cleaned before the
     /// store commits, so a cache that cannot be cleaned stops the deletion
     /// instead of leaving a receipt that is not true.
+    ///
+    /// The receipt gives the number of texts, which are the caller's, not of
+    /// the entries that went: other workspaces share the file, and the number
+    /// would tell whether one of them had embedded the same text.
     pub(crate) fn remove(&self) -> Result<Value> {
-        Ok(
-            json!({"texts":self.0.len(),"entries_removed":embedding_cache::forget_texts(&self.0)?.unwrap_or(0)}),
-        )
+        embedding_cache::forget_texts(&self.0)?;
+        Ok(json!({"texts":self.0.len(),"cleaned":true}))
     }
 }
 
-/// What a receipt says of the cache: how many entries went, or that this
-/// process was given none.
+/// What a receipt says of the cache: that it was cleaned of the texts, or
+/// that this process was given none.
 pub(crate) fn report(texts: Option<&Texts>) -> Result<Value> {
     texts.map_or_else(|| Ok(json!("not_configured")), Texts::remove)
 }
