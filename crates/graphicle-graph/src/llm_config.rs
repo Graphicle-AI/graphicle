@@ -661,7 +661,9 @@ pub fn executable(name: &str, env: &Environment) -> Option<PathBuf> {
         return p.is_file().then_some(p);
     }
     let path = env_value(env, "PATH");
-    for directory in std::env::split_paths(path) {
+    // A relative entry (`.`, `bin`) names a folder of whatever project the
+    // command runs in: no program is taken from there.
+    for directory in std::env::split_paths(path).filter(|folder| folder.is_absolute()) {
         let p = directory.join(name);
         if p.is_file() {
             #[cfg(unix)]

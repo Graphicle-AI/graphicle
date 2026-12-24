@@ -374,11 +374,13 @@ pub fn strict(flag: bool) -> bool {
     }
 }
 pub fn touch_query(graph: &Path) {
+    let out = graph.parent().unwrap_or(Path::new("."));
+    let cache = out.join("cache");
+    if crate::fsutil::own_output_folder(out, &cache).is_err() {
+        return;
+    }
     let _ = crate::paths::write_output_text(
-        &graph
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join("cache/last_query_stamp"),
+        &cache.join("last_query_stamp"),
         &SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
@@ -423,10 +425,24 @@ fn payload_text(d: &Map<String, Value>, key: &str) -> String {
         _ => String::new(),
     }
 }
-/// Best-effort removal of per-session hook markers older than a day.
+/// The folder of the per-session hook markers; `None` where it is, or lies
+/// below, a link in the output folder ([`crate::fsutil::own_output_folder`]):
+/// no marker is kept then.
+fn hook_sessions() -> Option<std::path::PathBuf> {
+    let dir = out().join("cache/hook_sessions");
+    crate::fsutil::own_output_folder(&out(), &dir).ok()?;
+    Some(dir)
+}
+/// Best-effort removal of per-session hook markers older than a day. Only the
+/// markers' own names go; upstream removes every old file of the folder.
 fn gc_hook_session_markers(dir: &Path) {
     if let Ok(it) = fs::read_dir(dir) {
         for e in it.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if !(name.ends_with(".nudges") || name.ends_with(".denied")) {
+                continue;
+            }
             if e.metadata()
                 .and_then(|m| m.modified())
                 .is_ok_and(|t| t.elapsed().unwrap_or_default() > Duration::from_secs(86400))
@@ -447,10 +463,9 @@ pub fn reset_hook_session(session: &str) -> std::io::Result<()> {
     if key.is_empty() {
         return Ok(());
     }
-    let dir = out().join("cache/hook_sessions");
-    if !dir.is_dir() {
+    let Some(dir) = hook_sessions().filter(|dir| dir.is_dir()) else {
         return Ok(());
-    }
+    };
     let own = regex::Regex::new(&format!(
         r"^(?:{key}(?:-[0-9a-f]{{16}})?\.nudges|{key}\.denied)$",
         key = regex::escape(&key)
@@ -472,10 +487,9 @@ pub fn mark_denied(session: &str) -> bool {
     if sid.is_empty() {
         return false;
     }
-    let dir = out().join("cache/hook_sessions");
-    if fs::create_dir_all(&dir).is_err() {
+    let Some(dir) = hook_sessions().filter(|dir| fs::create_dir_all(dir).is_ok()) else {
         return false;
-    }
+    };
     if OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -515,10 +529,9 @@ pub fn nudge_allowed(payload: &Map<String, Value>) -> bool {
         key.push('-');
         key.extend(digest.iter().take(8).map(|b| format!("{b:02x}")));
     }
-    let dir = out().join("cache/hook_sessions");
-    if fs::create_dir_all(&dir).is_err() {
+    let Some(dir) = hook_sessions().filter(|dir| fs::create_dir_all(dir).is_ok()) else {
         return !stamp;
-    }
+    };
     let marker = dir.join(format!("{key}.nudges"));
     let count = crate::fsutil::read_local(&marker)
         .ok()
@@ -1039,10 +1052,54 @@ pub fn search_is_outside_project(t: &Map<String, Value>) -> bool {
         .iter()
         .all(|p| !crate::extractors::resolution::resolved(Path::new(p)).starts_with(&root))
 }
+/// The project's folder, for the hook commands.
+fn project_dir() -> std::path::PathBuf {
+    std::env::var_os("CLAUDE_PROJECT_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| ".".into(), Into::into)
+}
+/// Whether one of the paths a tool call names is on another machine than the
+/// project's share: spelled so, or through a link on the way. The hook runs
+/// before the user allowed the call, and on Windows a look at such a path
+/// signs in there with the user's account, so none is taken.
+fn names_another_machine(kind: &str, t: &Map<String, Value>, cwd: &str) -> bool {
+    let project = project_dir();
+    let home = crate::fsutil::share_home(&project);
+    let base = if cwd.is_empty() {
+        project
+    } else {
+        std::path::PathBuf::from(cwd)
+    };
+    let away = |text: &str| {
+        let path = base.join(text.replace('\\', "/"));
+        crate::fsutil::leaves_share(home.as_deref(), Path::new(text))
+            || crate::fsutil::leaves_share(home.as_deref(), &path)
+            || crate::fsutil::link_points_remote(&path)
+    };
+    let field = |key: &str| payload_text(t, key);
+    // Every word of a shell command: which one is a path is not decided here.
+    let command = field("command");
+    let mut words = command
+        .split(|c: char| c.is_whitespace() || "'\"<>|&;()=,".contains(c))
+        .filter(|word| crate::fsutil::is_unc_like(Path::new(word)));
+    (!cwd.is_empty() && crate::fsutil::leaves_share(home.as_deref(), Path::new(cwd)))
+        || words.any(|word| crate::fsutil::leaves_share(home.as_deref(), Path::new(word)))
+        // A search's pattern is no path; a file listing's is.
+        || ["file_path", "path", "pattern"]
+            .into_iter()
+            .filter(|key| *key != "pattern" || kind == "read")
+            .map(field)
+            .any(|text| !text.is_empty() && away(&text))
+}
+/// Whether the project has a graph, asked without following a link to another
+/// machine out of the output folder.
+fn has_graph(graph: &Path) -> bool {
+    crate::stored_paths::check_graph_file(graph).is_ok() && graph.is_file()
+}
 pub fn run(kind: &str, data: &Value, strict_flag: bool) -> String {
     let graph = out().join("graph.json");
     if kind == "gemini" {
-        return if graph.is_file() {
+        return if has_graph(&graph) {
             json!({"decision":"allow","additionalContext":crate::cli::program_text(DATA["_GEMINI_NUDGE_TEXT"].as_str().unwrap_or(""))}).to_string()
         } else {
             json!({"decision":"allow"}).to_string()
@@ -1062,7 +1119,7 @@ pub fn run(kind: &str, data: &Value, strict_flag: bool) -> String {
         {
             return String::new();
         }
-        if reset_hook_session(&payload_text(d, "session_id")).is_err() || !graph.is_file() {
+        if reset_hook_session(&payload_text(d, "session_id")).is_err() || !has_graph(&graph) {
             return String::new();
         }
         return nudge_for_out(
@@ -1073,6 +1130,9 @@ pub fn run(kind: &str, data: &Value, strict_flag: bool) -> String {
     let Some(t) = input.as_object() else {
         return String::new();
     };
+    if names_another_machine(kind, t, &payload_text(d, "cwd")) || !has_graph(&graph) {
+        return String::new();
+    }
     // A Bash file read (`cat`, `head`, `sed -n`, ...) is a Read by another
     // name: it takes the read path with the file as its target, the same
     // nudge and budget, and is never denied (Graphify 0.9.103). A reader wins
@@ -1116,7 +1176,7 @@ pub fn run(kind: &str, data: &Value, strict_flag: bool) -> String {
             && d.get("tool_name")
                 .is_none_or(|v| v.is_null() || v == "Grep");
         let is_bash_search = !cmd.is_empty() && bash_search(&cmd);
-        if !(is_grep_tool || is_bash_search) || !graph.is_file() {
+        if !(is_grep_tool || is_bash_search) {
             return String::new();
         }
         // The search nudge softens like Read's when the graph may be stale:

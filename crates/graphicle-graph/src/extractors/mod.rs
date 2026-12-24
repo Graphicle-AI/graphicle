@@ -30,6 +30,7 @@ pub mod erlang;
 /// Opt-in `--precise` evidence levels on call edges.
 pub mod evidence;
 pub mod fortran;
+mod fortran_preprocess;
 pub mod go;
 pub mod json_config;
 pub mod julia;

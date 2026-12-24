@@ -93,6 +93,14 @@ impl Runtime {
         let out = output_dir
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(&default_dir);
+        // Not through a link in the output folder; the user may name one.
+        if out == default_dir {
+            crate::fsutil::own_output_folder(
+                Path::new(paths::OUT_DIR.as_str()),
+                &out.join("downloads"),
+            )
+            .map_err(|e| format!("OSError: {e}"))?;
+        }
         std::fs::create_dir_all(out).map_err(|e| format!("OSError: {e}"))?;
         let audio = if is_url(input) {
             self.downloader.download(input, &out.join("downloads"), d)?

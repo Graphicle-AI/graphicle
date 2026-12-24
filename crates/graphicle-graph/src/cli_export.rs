@@ -8,13 +8,30 @@ use crate::{
     paths,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 fn partition(v: &Value) -> cluster::Communities {
     v.as_object()
         .into_iter()
         .flatten()
         .filter_map(|(k, v)| Some((k.parse().ok()?, v.as_array()?.clone())))
         .collect()
+}
+/// The folder option `name` names, or `folder` in the output folder `out`:
+/// that one is not written to, or cleared, through a link
+/// ([`crate::fsutil::own_output_folder`]). A folder the user names is theirs
+/// to choose.
+fn default_folder(a: &Args, name: &str, out: &Path, folder: &str) -> Result<PathBuf> {
+    let default = out.join(folder);
+    if a.get(name).is_none()
+        && let Err(error) = crate::fsutil::own_output_folder(out, &default)
+    {
+        return Err(format!("{error}; remove the link, or name a folder with --{name}").into());
+    }
+    Ok(a.path(name, default))
 }
 pub fn run(a: &Args, out: &mut Output) -> Result<()> {
     let kind = a.require(0, "export <format> [--graph PATH]")?;
@@ -174,7 +191,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
             }
         }
         "obsidian" => {
-            let target = a.path("dir", Path::new(paths::OUT_DIR.as_str()).join("obsidian"));
+            let target = default_folder(a, "dir", Path::new(paths::OUT_DIR.as_str()), "obsidian")?;
             let n = export::to_obsidian(
                 &g,
                 &comm,
@@ -203,7 +220,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
             if gods.is_empty() {
                 gods = crate::analyze::god_nodes(&g, 10, None)?;
             }
-            let target = a.path("output", dir.join("wiki"));
+            let target = default_folder(a, "output", dir, "wiki")?;
             let (n, messages) = crate::wiki::to_wiki(
                 &g,
                 &cluster::communities_to_json(&comm),

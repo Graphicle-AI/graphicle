@@ -361,6 +361,7 @@ impl TerseGraph {
 /// `load_graph`: the graph at `path` (the engine's size cap applies), or the
 /// message to print.
 pub fn load_graph(path: &Path) -> Result<TerseGraph, String> {
+    crate::stored_paths::check_graph_file(path).map_err(|e| format!("error: {e}"))?;
     if !path.is_file() {
         return Err(format!("error: {}", crate::cli::graph_not_found(path)));
     }

@@ -82,7 +82,8 @@ pub fn node_value(g: &Graph, i: usize) -> Value {
 }
 
 /// `_resolve_inside`: the file `source_file` names, or `None` when it is on
-/// another machine or resolves outside `root`.
+/// another machine, resolves outside `root`, or is one the scan leaves out
+/// as holding secrets (`.env`, a key), whatever name a graph gives it.
 pub(crate) fn resolve_inside(source_file: &str, root: &Path) -> Option<PathBuf> {
     let named = Path::new(source_file);
     if crate::fsutil::is_unc_like(named) || crate::fsutil::is_unc_like(root) {
@@ -98,7 +99,9 @@ pub(crate) fn resolve_inside(source_file: &str, root: &Path) -> Option<PathBuf> 
     }
     let resolved = candidate.canonicalize().ok()?;
     let root = root.canonicalize().ok()?;
-    (resolved.starts_with(&root) && !crate::fsutil::is_unc_like(&resolved)).then_some(resolved)
+    let below = resolved.strip_prefix(&root).ok()?;
+    (!crate::fsutil::is_unc_like(&resolved) && !crate::detect_types::is_sensitive(below))
+        .then_some(resolved)
 }
 
 /// The most bytes a section read (and a lookup command's) reads from one

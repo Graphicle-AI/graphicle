@@ -928,6 +928,7 @@ pub struct Output {
 pub fn write_callflow_html(options: &CallflowOptions, now: Option<&str>) -> Result<Output> {
     let paths = resolve_paths(&serde_json::to_value(options).unwrap())?;
     let graph = get(&paths, "graph", "");
+    crate::stored_paths::check_graph_file(Path::new(&graph))?;
     if !Path::new(&graph).exists() {
         return Err(format!(
             "{program} output not found: {graph}. Run {program} first or pass --graph /path/to/graph.json.",
@@ -1035,7 +1036,6 @@ pub fn write_callflow_html(options: &CallflowOptions, now: Option<&str>) -> Resu
             "write_callflow_html:1756",
             &[
                 num.to_string(),
-                comment(&name),
                 esc(&sid),
                 num.to_string(),
                 esc(&name),

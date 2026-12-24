@@ -188,6 +188,8 @@ pub mod serve_text;
 pub mod session;
 /// Saved query snapshots of built graphs and search indexes.
 pub mod snapshot;
+#[allow(dead_code)]
+mod stored_paths;
 pub mod swift_dispatch;
 pub mod symbol_resolution;
 pub mod transcribe;

@@ -34,13 +34,16 @@ struct OwnedFiles<'a> {
 impl<'a> OwnedFiles<'a> {
     fn write(&mut self, name: &str, content: &str) -> Result<bool> {
         let target = self.out.join(name);
-        if target.exists() && !self.owned.contains(name) {
+        let folder = target.parent().unwrap_or(self.out);
+        // A folder of the vault that is a link (`.obsidian`) holds other
+        // files than the vault's, whatever the manifest says.
+        if (target.exists() && !self.owned.contains(name))
+            || fsutil::own_output_folder(self.out, folder).is_err()
+        {
             self.skipped.push(name.into());
             return Ok(false);
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(crate::Error::from)?
-        }
+        fs::create_dir_all(folder).map_err(crate::Error::from)?;
         paths::write_output_text_if_changed(&target, content)?;
         self.written.push(name.into());
         Ok(true)
@@ -110,8 +113,9 @@ pub fn to_obsidian(
 ) -> Result<usize> {
     fs::create_dir_all(out).map_err(crate::Error::from)?;
     let manifest = out.join(".graphicle_obsidian_manifest.json");
-    let prior = fs::read_to_string(&manifest)
-        .ok()
+    let prior = crate::stored_paths::present(&manifest)
+        .then(|| fs::read_to_string(&manifest).ok())
+        .flatten()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
     let owned = if let Some(prior) = prior {
         prior

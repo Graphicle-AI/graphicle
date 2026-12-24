@@ -42,8 +42,7 @@ def adapt_llm_oracle(module):
 # where the #2963 hunk did. wiki.py: PR 3095 (index rows link to the slug each
 # article was written under, #3032/#3033) landed in 0.9.88.
 _UNCHANGED = {'graphify/build.py', 'graphify/dedup.py', 'graphify/extractors/engine.py',
-              'graphify/extractors/rust.py', 'graphify/extractors/terraform.py', 'graphify/llm.py',
-              'graphify/wiki.py'}
+              'graphify/extractors/rust.py', 'graphify/extractors/terraform.py', 'graphify/llm.py'}
 
 
 def adapted_modules():
@@ -441,6 +440,47 @@ def _astro_mask_non_script(src: str) -> str:
             '        sub_partition = _partition(subgraph)\n',
             '        sub_partition = _partition(subgraph, resolution=resolution)\n',
         ),
+    ],
+    # Review 2026-12-24: the sweep of the wiki folder removes only articles an
+    # earlier run wrote (their last line), never a note of the user's.
+    'graphify/wiki.py': [
+        (
+            '        if old_article.name in produced:\n'
+            '            continue\n',
+            '        if old_article.name in produced:\n'
+            '            continue\n'
+            '        last = (old_article.read_text(encoding="utf-8").rstrip().splitlines() or [""])[-1]\n'
+            '        if not (last.startswith("*Part of the ") and " knowledge wiki. See " in last):\n'
+            '            continue\n',
+        ),
+    ],
+    # Review 2026-12-24: a label reaches Mermaid as text (escaped twice, strict
+    # level, no other markup), a section's name is not written into a comment,
+    # and both pages load a pinned library with its integrity value.
+    'graphify/callflow_html.py': [
+        ('    return escape(text, quote=False)\n',
+         '    return escape(escape(text, quote=False), quote=False)\n'),
+        ('    return str(text or "").replace("--", "- -").replace("\\n", " ")\n',
+         '    text = str(text or "").replace("\\n", " ").replace("<", " ").replace(">", " ")\n'
+         '    while "--" in text:\n'
+         '        text = text.replace("--", "- -")\n'
+         '    return text\n'),
+        ('<!-- ====== {section_num}. {html_comment_text(name)} ====== -->',
+         '<!-- ====== Section {section_num} ====== -->'),
+        ('<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>',
+         '<script src="https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js"\n'
+         '  integrity="sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2"\n'
+         '  crossorigin="anonymous"></script>'),
+        ("    securityLevel: 'loose',\n",
+         "    securityLevel: 'strict',\n"
+         "    // Labels hold text and the page's own line breaks, nothing else.\n"
+         "    dompurifyConfig: { ALLOWED_TAGS: ['br', 'p', 'small'], ALLOWED_ATTR: [] },\n"),
+    ],
+    'graphify/tree_html.py': [
+        ('<script src="https://d3js.org/d3.v7.min.js"></script>',
+         '<script src="https://cdn.jsdelivr.net/npm/d3@7.9.2/dist/d3.min.js"\n'
+         '    integrity="sha384-LxfWGZyh6PaLjBRPf7NWiEYs9Mn0UQ6ZmqbLLZhxlOBBNWF2a2K0Pfc5efkrNnhQ"\n'
+         '    crossorigin="anonymous"></script>'),
     ],
     # PR #3270 (head 00b70a31): solution folders (by project type GUID) are
     # not nodes; the `proj_path == proj_name` heuristic is gone.

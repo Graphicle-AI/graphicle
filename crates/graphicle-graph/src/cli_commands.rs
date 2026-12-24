@@ -50,7 +50,7 @@ pub fn retrieve(a: &Args, out: &mut Output) -> Result<()> {
         if a.flag("explain") {
             value["ranking"] = crate::retrieve::ranking_json(&ranking, 200);
         }
-        out.line(value.to_string());
+        out.json(value.to_string());
     } else {
         out.line(crate::retrieve::render_text(question, &items, budget));
     }

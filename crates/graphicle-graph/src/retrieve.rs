@@ -29,7 +29,6 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -111,17 +110,16 @@ fn relation_weight(relation: &str) -> f64 {
     }
 }
 
-/// The scan root for a graph: `.graphicle_root` next to it, else the parent
-/// of its `.graphicle` directory.
+/// The scan root for a graph, as the section reader takes it
+/// ([`crate::sections::section_root`]): a `.graphicle_root` marker that came
+/// with the project cannot name a folder outside it.
 pub fn root_for(graph: &Path) -> Option<PathBuf> {
-    let dir = graph.parent()?;
-    if let Ok(text) = fs::read_to_string(dir.join(".graphicle_root")) {
-        let p = PathBuf::from(text.trim());
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    dir.parent().map(Path::to_path_buf)
+    let root = crate::sections::section_root(graph);
+    Some(if root.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        root
+    })
 }
 
 /// Ranked evidence for `question`, best first (not yet budgeted), and file
@@ -502,7 +500,9 @@ pub fn retrieve_ranked<'g>(
                     }
                     let hi = end.min(l.len());
                     end = hi;
-                    Some(l[start - 1..hi].join("\n"))
+                    Some(crate::security::redact_secrets(
+                        &l[start - 1..hi].join("\n"),
+                    ))
                 })
             };
             let mut item = Evidence {
@@ -555,34 +555,56 @@ pub fn retrieve_ranked<'g>(
     (out, ranking)
 }
 
-/// Reads `rel` under `root`, refusing paths that leave it.
+/// The lines of `rel` under `root`, read with the section reader's guards
+/// ([`crate::sections::resolve_inside`]): a path that leaves the root and a
+/// file the scan leaves out as holding secrets are refused. Private keys are
+/// taken out here, where the whole file is at hand; other secrets go from
+/// the lines that are quoted.
 fn read_source(root: &Path, rel: &str) -> Option<Vec<String>> {
-    let root = root.canonicalize().ok()?;
-    let path = if Path::new(rel).is_absolute() {
-        PathBuf::from(rel)
-    } else {
-        root.join(rel)
-    };
-    let path = path.canonicalize().ok()?;
-    if !path.starts_with(&root) {
-        return None;
-    }
-    let meta = fs::metadata(&path).ok()?;
-    if meta.len() > 8 << 20 {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&fs::read(&path).ok()?).into_owned();
+    let path = crate::sections::resolve_inside(rel, root)?;
+    let text = crate::sections::read_bounded(&path).ok()?;
     // Code is quoted verbatim except for control characters (terminal
     // escapes); tabs stay.
-    Some(
-        text.lines()
-            .map(|l| {
-                l.chars()
-                    .filter(|c| *c == '\t' || (*c > '\x1f' && *c != '\x7f'))
-                    .collect()
-            })
-            .collect(),
-    )
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|l| {
+            l.chars()
+                .filter(|c| *c == '\t' || (*c > '\x1f' && *c != '\x7f'))
+                .collect()
+        })
+        .collect();
+    hide_private_keys(&mut lines);
+    Some(lines)
+}
+
+/// Replace the lines of each private key, from its first line to its last; a
+/// first line without a last one takes only the key text right below it, so
+/// code that names one stays.
+fn hide_private_keys(lines: &mut [String]) {
+    const HIDDEN: &str = "[redacted]";
+    let mut at = 0;
+    while at < lines.len() {
+        let begins = lines[at].contains("-----BEGIN ") && lines[at].contains("PRIVATE KEY");
+        if !begins {
+            at += 1;
+            continue;
+        }
+        let ends = |l: &String| l.contains("-----END ") && l.contains("PRIVATE KEY");
+        let key_text = |l: &String| {
+            l.len() >= 40
+                && l.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+/= \t\"',\\".contains(c))
+        };
+        let rest = &lines[at..];
+        let count = match rest.iter().position(ends) {
+            Some(last) => last + 1,
+            None => 1 + rest[1..].iter().take_while(|l| key_text(l)).count(),
+        };
+        for line in &mut lines[at..at + count] {
+            *line = HIDDEN.into();
+        }
+        at += count;
+    }
 }
 
 fn render_item(e: &Evidence) -> String {

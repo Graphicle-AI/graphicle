@@ -63,6 +63,11 @@ fn lookups_print_names_without_control_sequences() {
         &["path", "a", "b"],
         &["affected", "a"],
         &["retrieve", "setup"],
+        // Ambiguous and unknown names are quoted back.
+        &["explain", "setup"],
+        &["section", "setup\u{1b}[2J"],
+        &["path", "setup", "nothing\u{1b}[2J"],
+        &["affected", "nothing\u{1b}[2J"],
         &["no-such-command\u{1b}[2J"],
     ] {
         let mut args = command.to_vec();
@@ -82,4 +87,34 @@ fn json_keeps_its_bytes() {
     let value: Value =
         serde_json::from_str(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", out.stdout));
     assert!(value.to_string().contains("eA=="), "{value}");
+}
+
+#[test]
+fn tool_answers_are_cleaned_as_the_programs_output() {
+    let world = world();
+    let server = graphicle::serve::Server::new(std::path::Path::new(&world.graph));
+    let call = |method: &str, params: Value| {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let answer = server.rpc(&request).unwrap();
+        let part = |name: &str| answer["result"][name][0]["text"].as_str().map(String::from);
+        part("content")
+            .or(part("contents"))
+            .unwrap_or_else(|| panic!("{answer}"))
+    };
+    for (tool, arguments) in [
+        ("query_graph", json!({"question": "setup"})),
+        ("get_node", json!({"label": "a"})),
+        ("get_node", json!({"label": "nothing\u{1b}[2J\u{202e}"})),
+        ("get_neighbors", json!({"label": "a"})),
+        ("shortest_path", json!({"source": "a", "target": "b"})),
+        ("god_nodes", json!({})),
+        ("no_such_tool\u{1b}[2J", json!({})),
+    ] {
+        let text = call("tools/call", json!({"name": tool, "arguments": arguments}));
+        assert!(!acts(&text), "{tool}: {text:?}");
+    }
+    let report = std::path::Path::new(&world.graph).with_file_name("GRAPH_REPORT.md");
+    fs::write(report, format!("# {LABEL}\n")).unwrap();
+    let text = call("resources/read", json!({"uri": "graphicle-graph://report"}));
+    assert!(!acts(&text) && text.contains("Setup one"), "{text:?}");
 }

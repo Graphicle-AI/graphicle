@@ -628,6 +628,11 @@ pub fn to_wiki(
         if produced.contains(name.as_ref()) {
             continue;
         }
+        // Only an earlier run's article: a note of the user's stays, where
+        // upstream removes every other `.md` file of the folder.
+        if !is_article(&entry.path()) {
+            continue;
+        }
         match produced_by_fold.get(&crate::dedup_strings::casefold(&name)) {
             None => std::fs::remove_file(entry.path())?,
             Some(wanted) if wanted.as_str() != name => {
@@ -644,6 +649,16 @@ pub fn to_wiki(
         }
     }
     Ok((communities.len() + god_articles.len(), warnings))
+}
+/// Whether a file ends as the articles written here do (and as Graphify's
+/// do): `*Part of the ... knowledge wiki. See [index](index.md) to navigate.*`.
+/// A link or a file that cannot be read is none.
+fn is_article(path: &Path) -> bool {
+    crate::fsutil::read_text_no_follow(path).is_ok_and(|text| {
+        text.trim_end().lines().next_back().is_some_and(|line| {
+            line.starts_with("*Part of the ") && line.contains(" knowledge wiki. See ")
+        })
+    })
 }
 /// `Path.samefile`: both paths name one file.
 fn same_entry(a: &Path, b: &Path) -> bool {
