@@ -666,7 +666,7 @@ pub fn enqueue_link(
         let principal = link_principal(db, p, s(&waiting, "principal_hash"))?;
         if principal != s(&waiting, "principal_hash") {
             db.execute(
-                "UPDATE am_jobs SET principal_hash=? WHERE id=?",
+                "UPDATE am_jobs SET principal_hash=? WHERE id=? AND memory_namespace IS NULL",
                 params![principal, s(&waiting, "id")],
             )?;
         }

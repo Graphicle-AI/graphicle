@@ -1533,7 +1533,8 @@ pub(crate) fn revoke_credential(
     // answers everybody's request for them: it goes on under the owner's key.
     db.execute(
         "UPDATE am_jobs SET principal_hash=(SELECT capability_hash FROM workspaces WHERE id=?1),state='queued',lease_token=NULL,lease_until=NULL,updated_at=?2 \
-         WHERE kind='link' AND state IN ('queued','retry','running') AND principal_hash IN (SELECT capability_hash FROM credentials WHERE id=?3)",
+         WHERE kind='link' AND memory_namespace IS NULL AND state IN ('queued','retry','running') \
+         AND principal_hash IN (SELECT capability_hash FROM credentials WHERE id=?3)",
         params![workspace, now(), credential],
     )?;
     // A queued job never retains the authority of a revoked credential.
