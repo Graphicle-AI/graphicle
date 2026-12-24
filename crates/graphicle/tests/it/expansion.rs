@@ -83,6 +83,74 @@ fn rejects_external_entities_and_archive_traversal() {
     let bytes = office(&[("../word/document.xml", "<p>escape</p>")]);
     assert!(documents::extract("bad.docx", &bytes).is_err());
 }
+/// A sheet that a few bytes make huge is refused before it is laid out:
+/// distant cells, in a part of any name and without addresses of their own,
+/// and repeated cells and rows of an OpenDocument sheet.
+#[test]
+fn a_sheet_that_would_unfold_into_a_huge_table_is_refused() {
+    let workbook = |target: &str, sheet: &str| {
+        office(&[
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="One" sheetId="1" r:id="r1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                &format!(
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{target}"/></Relationships>"#
+                ),
+            ),
+            (&format!("xl/{target}"), sheet),
+            // Cells of several sheets, which say nothing about one of them.
+            (
+                "xl/calcChain.xml",
+                r#"<calcChain><c r="A1048576" i="1"/><c r="XFD1" i="2"/></calcChain>"#,
+            ),
+        ])
+    };
+    let cells = "<c><v>1</v></c>".repeat(300);
+    let small = format!(
+        r#"<worksheet><sheetData><row r="1">{cells}</row><row r="600"><c r="A600"><v>7</v></c></row></sheetData></worksheet>"#
+    );
+    let huge = format!(
+        r#"<worksheet><sheetData><row r="1">{cells}</row><row r="1048576"><c><v>7</v></c></row></sheetData></worksheet>"#
+    );
+    for target in ["worksheets/sheet1.xml", "elsewhere/data.bin"] {
+        let error = documents::extract("sheet.xlsx", &workbook(target, &huge)).unwrap_err();
+        assert!(
+            error.message.contains("coordinate limit"),
+            "{target}: {error}"
+        );
+        documents::extract("sheet.xlsx", &workbook(target, &small)).unwrap();
+    }
+    let open_document = |rows: &str| {
+        office(&[
+            ("mimetype", "application/vnd.oasis.opendocument.spreadsheet"),
+            (
+                "content.xml",
+                &format!(
+                    r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="One">{rows}</table:table></office:spreadsheet></office:body></office:document-content>"#
+                ),
+            ),
+        ])
+    };
+    let filled = r#"<table:table-cell office:value-type="string"><text:p>quince</text:p></table:table-cell>"#;
+    let tail = r#"<table:table-cell table:number-columns-repeated="16384"/>"#;
+    // As a program writes an ordinary sheet: empty to the end each way.
+    let ordinary = format!(
+        r#"<table:table-row>{filled}{tail}</table:table-row><table:table-row table:number-rows-repeated="1048575">{tail}</table:table-row>"#
+    );
+    let read = documents::extract("sheet.ods", &open_document(&ordinary)).unwrap();
+    assert!(s(&read, "text").contains("quince"), "{read}");
+    let wide = format!(r#"<table:table-row>{tail}{filled}</table:table-row>"#).repeat(400);
+    let deep = format!(
+        r#"<table:table-row table:number-rows-repeated="1048576">{filled}{filled}{filled}{filled}{filled}</table:table-row>"#
+    );
+    for rows in [wide, deep] {
+        let error = documents::extract("sheet.ods", &open_document(&rows)).unwrap_err();
+        assert!(error.message.contains("cell limit"), "{error}");
+    }
+}
 #[test]
 fn binary_original_follows_permissions_and_cascade_deletion() {
     let (_dir, store, ws, token, project) = fixture();

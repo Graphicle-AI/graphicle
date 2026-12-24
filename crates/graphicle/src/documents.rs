@@ -397,63 +397,176 @@ fn html_text(bytes: &[u8]) -> Result<String> {
         .map_err(|_| Error::bad("HTML conversion failed"))?;
     bounded(text)
 }
+/// Most cells a spreadsheet's part may lay out, empty ones between the filled
+/// ones included.
+const SHEET_CELLS: u64 = 200_000;
+/// Most cells the rows of an OpenDocument part may hold in all.
+const OPEN_DOCUMENT_CELLS: u64 = 5_000_000;
+
+/// Refuse a worksheet (`<row>` and `<c>`) whose cells lie so far apart that
+/// the reader's dense range would be huge. A row or a cell without an address
+/// follows the one before it. A part that is not `known` to be a worksheet is
+/// read as one from its `<sheetData>` on: other parts (the calculation chain)
+/// have a `<c>` of their own.
+fn sheet_coordinates(xml: &[u8], known: bool) -> Result<()> {
+    let invalid = || Error::bad("Invalid spreadsheet coordinate");
+    let address = |element: &quick_xml::events::BytesStart<'_>| -> Result<Option<(u64, u64)>> {
+        for attribute in element.attributes() {
+            let attribute = attribute.map_err(|_| invalid())?;
+            if attribute.key.as_ref() != b"r" {
+                continue;
+            }
+            let (mut column, mut row) = (0u64, 0u64);
+            for b in attribute.value.iter() {
+                if b.is_ascii_alphabetic() {
+                    column = column
+                        .saturating_mul(26)
+                        .saturating_add((b.to_ascii_uppercase() - b'A' + 1) as u64);
+                } else if b.is_ascii_digit() {
+                    row = row.saturating_mul(10).saturating_add((b - b'0') as u64);
+                } else {
+                    return Err(invalid());
+                }
+            }
+            return Ok(Some((column, row)));
+        }
+        Ok(None)
+    };
+    let mut reader = XmlReader::from_reader(xml);
+    let (mut row, mut column) = (0u64, 0u64);
+    let (mut max_row, mut max_column) = (0u64, 0u64);
+    let mut sheet = known;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) => match e.local_name().as_ref() {
+                b"sheetData" => sheet = true,
+                _ if !sheet => {}
+                b"row" => {
+                    row = address(&e)?.map_or(row.saturating_add(1), |(_, row)| row);
+                    column = 0;
+                }
+                b"c" => {
+                    (column, row) = address(&e)?.unwrap_or((column.saturating_add(1), row));
+                    max_row = max_row.max(row);
+                    max_column = max_column.max(column);
+                    if max_row.saturating_mul(max_column) > SHEET_CELLS {
+                        return Err(Error::bad("Spreadsheet coordinate limit reached"));
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::DocType(_)) => {
+                return Err(Error::bad(
+                    "Spreadsheet external entities are not supported",
+                ));
+            }
+            Ok(Event::Eof) => return Ok(()),
+            Err(_) => return Err(Error::bad("Invalid spreadsheet XML")),
+            _ => {}
+        }
+    }
+}
+
+/// Refuse an OpenDocument sheet whose repeated rows and cells would unfold
+/// into a huge table. Empty cells at the end of a row take no room.
+fn open_document_cells(xml: &[u8]) -> Result<()> {
+    let repeated = |element: &quick_xml::events::BytesStart<'_>, name: &[u8]| -> u64 {
+        element
+            .attributes()
+            .flatten()
+            .find(|attribute| attribute.key.local_name().as_ref() == name)
+            .and_then(|attribute| {
+                std::str::from_utf8(&attribute.value)
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(1)
+    };
+    let filled = |element: &quick_xml::events::BytesStart<'_>| {
+        element.attributes().flatten().any(|attribute| {
+            matches!(
+                attribute.key.local_name().as_ref(),
+                b"formula"
+                    | b"value"
+                    | b"value-type"
+                    | b"string-value"
+                    | b"date-value"
+                    | b"time-value"
+                    | b"boolean-value"
+            )
+        })
+    };
+    let mut reader = XmlReader::from_reader(xml);
+    let (mut rows, mut width, mut empty, mut total) = (1u64, 0u64, 0u64, 0u64);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) => match e.local_name().as_ref() {
+                b"table-row" => {
+                    (rows, width, empty) = (repeated(&e, b"number-rows-repeated"), 0, 0);
+                }
+                b"table-cell" | b"covered-table-cell" => {
+                    let cells = repeated(&e, b"number-columns-repeated").min(16_384);
+                    if filled(&e) {
+                        width = width.saturating_add(empty).saturating_add(cells);
+                        empty = 0;
+                        total = total
+                            .saturating_add(width.min(16_384).saturating_mul(rows.min(1_048_576)));
+                        if total > OPEN_DOCUMENT_CELLS {
+                            return Err(Error::bad("Spreadsheet cell limit reached"));
+                        }
+                        // Counted: the row goes on from here.
+                        width = 0;
+                    } else {
+                        empty = empty.saturating_add(cells);
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::DocType(_)) => {
+                return Err(Error::bad(
+                    "Spreadsheet external entities are not supported",
+                ));
+            }
+            Ok(Event::Eof) => return Ok(()),
+            Err(_) => return Err(Error::bad("Invalid spreadsheet XML")),
+            _ => {}
+        }
+    }
+}
+
 fn sheets(bytes: &[u8]) -> Result<String> {
     if bytes.starts_with(b"PK") {
         let mut zipped = archive(bytes)?;
-        // Reject oversized sparse XLSX coordinates before Calamine constructs a
-        // dense range. A post-allocation cell count would be too late.
+        // Reject oversized sparse coordinates and repeated cells before
+        // Calamine constructs a dense range. A post-allocation cell count
+        // would be too late. A worksheet can be a part of any name.
         for i in 0..zipped.len() {
             let mut part = zipped
                 .by_index(i)
                 .map_err(|_| Error::bad("Invalid spreadsheet archive"))?;
-            let worksheet = part
-                .name()
-                .is_ok_and(|name| name.starts_with("xl/worksheets/") && name.ends_with(".xml"));
-            if !worksheet {
-                continue;
-            }
+            let (worksheet, content) = part.name().map_or((false, false), |name| {
+                (
+                    name.starts_with("xl/worksheets/") && name.ends_with(".xml"),
+                    name == "content.xml",
+                )
+            });
             let mut xml = Vec::new();
             part.read_to_end(&mut xml)?;
-            let mut reader = XmlReader::from_reader(xml.as_slice());
-            let mut max_row = 0u64;
-            let mut max_column = 0u64;
-            loop {
-                match reader.read_event() {
-                    Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == b"c" => {
-                        for attribute in e.attributes() {
-                            let a = attribute
-                                .map_err(|_| Error::bad("Invalid spreadsheet coordinate"))?;
-                            if a.key.as_ref() == b"r" {
-                                let mut col = 0u64;
-                                let mut row = 0u64;
-                                for b in a.value.iter() {
-                                    if b.is_ascii_alphabetic() {
-                                        col = col.saturating_mul(26).saturating_add(
-                                            (b.to_ascii_uppercase() - b'A' + 1) as u64,
-                                        );
-                                    } else if b.is_ascii_digit() {
-                                        row = row
-                                            .saturating_mul(10)
-                                            .saturating_add((b - b'0') as u64);
-                                    } else {
-                                        return Err(Error::bad("Invalid spreadsheet coordinate"));
-                                    }
-                                }
-                                max_row = max_row.max(row);
-                                max_column = max_column.max(col);
-                                if max_row.saturating_mul(max_column) > 200000 {
-                                    return Err(Error::bad("Spreadsheet coordinate limit reached"));
-                                }
-                            }
-                        }
-                    }
-                    Ok(Event::DocType(_)) => {
-                        return Err(Error::bad(
-                            "Spreadsheet external entities are not supported",
-                        ));
-                    }
-                    Ok(Event::Eof) => break,
-                    Err(_) => return Err(Error::bad("Invalid spreadsheet XML")),
+            let markup = xml
+                .strip_prefix(b"\xef\xbb\xbf")
+                .unwrap_or(&xml)
+                .trim_ascii_start()
+                .starts_with(b"<");
+            if content {
+                open_document_cells(&xml)?;
+            } else if worksheet {
+                sheet_coordinates(&xml, true)?;
+            } else if markup {
+                // Any other part may be odd in every way but this one.
+                match sheet_coordinates(&xml, false) {
+                    Err(error) if error.message.contains("limit reached") => return Err(error),
                     _ => {}
                 }
             }
