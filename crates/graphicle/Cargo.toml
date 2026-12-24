@@ -80,6 +80,11 @@ tower = { version = "0.5", features = ["util"] }
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1.31", default-features = false }
 
+# tree-sitter 0.27.0 with a limit for what its error recovery copies
+# (../graphicle-graph/vendor/tree-sitter-0.27.0/SOURCE.json; tests/patched_runtime.rs of the engine).
+[patch.crates-io]
+tree-sitter = { path = "../graphicle-graph/vendor/tree-sitter-0.27.0" }
+
 # Build footprint: release programs carry no symbol table or debug
 # information, and development and test builds keep line tables only (file
 # and line in backtraces and panics, no variable or type information), so

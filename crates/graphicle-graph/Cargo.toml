@@ -181,6 +181,11 @@ default-members = [".", "cli"]
 # one lock cannot hold this tree-sitter 0.25.10 pin and its 0.27.
 exclude = ["vendor", "memory"]
 
+# tree-sitter 0.25.10 with a limit for what its error recovery copies
+# (vendor/tree-sitter-0.25.10/SOURCE.json; tests/patched_runtime.rs).
+[patch.crates-io]
+tree-sitter = { path = "vendor/tree-sitter-0.25.10" }
+
 # Build footprint: the released executable carries no symbol table or debug
 # information, and development and test builds keep line tables only (file
 # and line in backtraces and panics), so trying Graphicle does not take a

@@ -32,6 +32,7 @@ and licenses/vendor/):
   network_partitions (graspologic-native 1.2.5), MIT: Copyright (c) Microsoft
     Corporation; it started from CWTS networkanalysis, MIT: Copyright (c) 2018
     Centre for Science and Technology Studies (CWTS), Leiden University.
+  tree-sitter 0.25.10 and 0.27.0, patched, MIT: Copyright (c) 2018 Max Brunsfeld.
   tree-sitter-dm 0.25.1, patched, MIT: Copyright (c) 2025 FeudeyTF.
   tree-sitter-erlang a260cb65, Apache-2.0.
   tree-sitter-groovy v0.1.2, MIT as declared by its author, Amaan Qureshi; no
