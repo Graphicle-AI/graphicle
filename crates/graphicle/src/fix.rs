@@ -235,8 +235,8 @@ fn path_parts(path: &str) -> std::result::Result<Vec<&str>, String> {
 
 /// The file `path` (as the model wrote it) names inside `root`, or why it is
 /// refused: an empty, absolute or Windows path, `..`, any spelling of
-/// `.git`, or a symlink (on the way or at the end) that leads outside `root`
-/// or into a `.git`.
+/// `.git`, or a symlink (on the way or at the end) that leads to another
+/// machine, outside `root` or into a `.git`.
 pub fn safe_path(root: &Path, path: &str) -> std::result::Result<PathBuf, String> {
     let parts = path_parts(path)?;
     let real_root = root
@@ -245,6 +245,11 @@ pub fn safe_path(root: &Path, path: &str) -> std::result::Result<PathBuf, String
     let full = parts
         .iter()
         .fold(root.to_path_buf(), |p, part| p.join(part));
+    // Before anything follows a link of the path: on Windows, looking at a
+    // file on another machine signs in there.
+    if graphicle::path_guard::link_points_remote(&full) {
+        return Err("a symlink that leads to another machine".into());
+    }
     // The deepest part of the path that exists, the file itself included,
     // must resolve inside the repository and outside its .git.
     let mut probe = full.clone();
@@ -2716,6 +2721,26 @@ mod tests {
             assert!(safe_path(&root, "inside").is_ok());
             assert!(safe_path(&root, "g/config").is_err());
             assert!(safe_path(&root, "g").is_err());
+        }
+    }
+
+    /// A link that leads to another machine is refused as such: nothing on
+    /// the way there is looked at.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_through_a_link_to_another_machine_is_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.go"), "package a\n").unwrap();
+        // A target that begins with two slashes stands for another machine;
+        // here it is a folder and a file of the repository itself.
+        symlink(format!("/{}/src", root.display()), root.join("away")).unwrap();
+        symlink(format!("/{}/src/a.go", root.display()), root.join("b.go")).unwrap();
+        for path in ["away/a.go", "away/new.go", "b.go"] {
+            let refused = safe_path(&root, path).unwrap_err();
+            assert!(refused.contains("another machine"), "{path}: {refused}");
         }
     }
 

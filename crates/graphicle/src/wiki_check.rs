@@ -129,14 +129,12 @@ pub struct Files<'a> {
 impl Files<'_> {
     /// A file of the working tree whose bytes are the ones last synced: a
     /// file the sync leaves out (ignored, private or too large) or that
-    /// changed since is never read, so never sent to a model.
+    /// changed since is never read, so never sent to a model; nor is one
+    /// that a link places outside the folder.
     pub fn read(&self, path: &str) -> Option<String> {
         let folder = self.folder?;
-        if Path::new(path).is_absolute() || path.split('/').any(|part| part == "..") {
-            return None;
-        }
         let synced = self.heads.get(path)?;
-        let bytes = std::fs::read(folder.join(path)).ok()?;
+        let bytes = long_context::read_in_folder(folder, path)?;
         (&graphicle_memory::text::sha256(&bytes) == synced)
             .then(|| String::from_utf8_lossy(&bytes).into_owned())
     }
