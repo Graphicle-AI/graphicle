@@ -1706,6 +1706,59 @@ fn a_program_can_ask_whether_linking_is_finished() {
     assert_eq!(behind(&state_of(&f, &f.key)), ["one"]);
 }
 
+/// A `link` job that ran for a key that may not read every project stored
+/// nothing: the workspace is not linked because it is complete.
+#[test]
+fn a_link_job_of_a_restricted_key_does_not_finish_the_links() {
+    let f = Fixture::new();
+    let [lib, one, hidden] = ["lib", "one", "hidden"].map(|name| f.register(name));
+    f.commit(&lib, &python("lib", "def load():\n    return 1\n", &[]));
+    f.commit(
+        &one,
+        &python(
+            "one",
+            "from lib.core import load\n\ndef run():\n    return load()\n",
+            &["lib"],
+        ),
+    );
+    f.commit(
+        &hidden,
+        &python("hidden", "def walk():\n    return 1\n", &[]),
+    );
+    let reader = f
+        .store
+        .grant(
+            &f.workspace,
+            &f.key,
+            &json!({"role": "reader", "label": "limited"}),
+        )
+        .unwrap();
+    f.store
+        .graph_access(
+            &f.workspace,
+            &f.key,
+            &json!({"repository_id": hidden, "credential_id": reader["id"], "state": "revoked"}),
+        )
+        .unwrap();
+    f.project_all();
+    let db = f.store.connect().unwrap();
+    let hash = graphicle_memory::text::sha256(s(&reader, "capability").as_bytes());
+    db.execute(
+        "UPDATE am_jobs SET principal_hash=? WHERE kind='link'",
+        [&hash],
+    )
+    .unwrap();
+    let ran = f.link_all();
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert_eq!(ran[0]["hidden_repositories"], 1, "{}", ran[0]);
+    assert!(link_rows(&db, true).is_empty());
+    let state = state_of(&f, &f.key);
+    assert!(!state.finished && !state.started, "{state:?}");
+    f.link();
+    let state = state_of(&f, &f.key);
+    assert!(state.finished && state.started, "{state:?}");
+}
+
 #[test]
 fn a_workspace_with_nothing_to_link_or_never_linked_is_not_behind() {
     let f = Fixture::new();

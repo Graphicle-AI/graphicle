@@ -1401,8 +1401,6 @@ pub fn linking(db: &Connection, p: &Principal) -> Result<Linking> {
         db,
         "SELECT (SELECT count(*) FROM gf_cross_link_state WHERE workspace_id=?1) AS stored,\
          (SELECT count(*) FROM am_jobs j JOIN repo_projects r ON r.id=j.repository_id WHERE r.workspace_id=?1 \
-          AND j.memory_namespace IS NULL AND j.kind='link' AND j.state='complete') AS done,\
-         (SELECT count(*) FROM am_jobs j JOIN repo_projects r ON r.id=j.repository_id WHERE r.workspace_id=?1 \
           AND j.memory_namespace IS NULL AND j.kind='link' AND j.state IN ('queued','retry','running')) AS open",
         [workspace],
     )?
@@ -1415,9 +1413,22 @@ pub fn linking(db: &Connection, p: &Principal) -> Result<Linking> {
             .map(|project| project.id.clone()),
     );
     if !some("stored") {
-        // Never linked, or its projects export nothing: only the job tells.
+        // Never linked, or its projects export nothing: only a job tells. One
+        // that ran for a key that may not read every project stored nothing,
+        // whatever it found.
+        let done = rows(
+            db,
+            "SELECT j.result FROM am_jobs j JOIN repo_projects r ON r.id=j.repository_id WHERE r.workspace_id=? \
+             AND j.memory_namespace IS NULL AND j.kind='link' AND j.state='complete'",
+            [workspace],
+        )?
+        .iter()
+        .any(|job| {
+            let result: Value = serde_json::from_str(s(job, "result")).unwrap_or_default();
+            result["hidden_repositories"].as_u64().unwrap_or(0) == 0
+        });
         return Ok(Linking {
-            finished: some("done") && !some("open") && behind.is_empty(),
+            finished: done && !some("open") && behind.is_empty(),
             started: false,
             behind: Vec::new(),
         });
