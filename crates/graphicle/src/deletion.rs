@@ -1187,17 +1187,15 @@ pub fn delete_memories(
         }
     }
     let keys: Vec<String> = removed.iter().cloned().collect();
-    let mut cache_entries = 0;
+    // How many entries went is not told: the cache is shared, and the number
+    // would say whether somebody else has embedded the same text.
     if let Some(mut cached) = crate::cached_texts::Texts::when_cached() {
         for identifier in &keys {
             cached.memory(db, identifier)?;
         }
-        cache_entries = cached.remove()?["entries_removed"].as_u64().unwrap_or(0) as usize;
+        cached.remove()?;
     }
     let mut counts = BTreeMap::new();
-    if cache_entries > 0 {
-        counts.insert("am_embedding_cache".to_string(), cache_entries);
-    }
     let mut revisions = 0usize;
     let mut claims = 0usize;
     let mut vectors = 0usize;
