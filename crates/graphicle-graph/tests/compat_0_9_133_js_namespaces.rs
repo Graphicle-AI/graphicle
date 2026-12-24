@@ -172,6 +172,32 @@ fn dollar_prefixed_heritage_name_resolves() {
     ));
 }
 
+/// Graphicle: a base wrapped before its dot is the same base.
+#[test]
+fn a_qualified_heritage_name_may_span_lines() {
+    let result = run(&[
+        (
+            "src/base.ts",
+            "export class Animal {}\nexport interface Walker { walk(): void; }\n",
+        ),
+        (
+            "src/derived.ts",
+            "import * as base from './base';\nexport class Dog extends base\n  .Animal {}\nexport interface Fast extends base\n  .Walker { run(): void; }\n",
+        ),
+    ]);
+    for (source, target) in [("Dog", "Animal"), ("Fast", "Walker")] {
+        assert!(
+            heritage(
+                &result,
+                ("src/derived.ts", source),
+                ("src/base.ts", target),
+                "inherits"
+            ),
+            "{source}"
+        );
+    }
+}
+
 #[test]
 fn capitalized_this_field_is_not_a_type_qualified_call() {
     let result = run(&[

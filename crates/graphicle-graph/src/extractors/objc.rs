@@ -1456,7 +1456,8 @@ pub fn extract_objc(path: &Path) -> Result<Value> {
             bases: &bases,
             names: &names,
         };
-        let mut dots = HashMap::from([("self".to_string(), kind)]);
+        let own = if kind == "+" { "+" } else { "-" };
+        let mut dots = HashMap::from([("self".to_string(), own)]);
         if let Some(class) = class_name {
             dots.insert(class.to_string(), "+");
         }

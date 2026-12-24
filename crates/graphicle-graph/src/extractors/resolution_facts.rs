@@ -660,6 +660,8 @@ pub fn heritage_entries(n: Node<'_>, s: &[u8]) -> Vec<String> {
                 .map(|n| read_text(n, s)),
             _ => None,
         })
+        // A name written over several lines reads as one on a single line.
+        .map(|name| name.split('.').map(str::trim).collect::<Vec<_>>().join("."))
         // Dotted identifiers only: a call or an index in the path names none.
         .filter(|name| {
             name.split('.')
