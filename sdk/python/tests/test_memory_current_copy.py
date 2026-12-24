@@ -285,6 +285,80 @@ class CurrentCopyTests(unittest.TestCase):
         self.assertEqual(self.count(lambda: reader.context("workshop", user_id="sam")),
                          ["files", "read", "read", "document.versions", "document.versions", "context"])
 
+    def whole_windows(self):
+        """Let the service return each document as one passage, as it does for short sessions, also
+        the same text from two of them."""
+        def context(arguments):
+            asked, docs = set(arguments["question"].lower().split()), self.service.docs
+            rows = []
+            for key in sorted(docs, key=lambda key: key.split(":", 2)[::-1]):
+                text = docs[key]["content"]
+                if asked & set(text.lower().split()):
+                    size = len(text.encode())
+                    rows.append({"id": key, "sha256": docs[key]["sha256"], "title": "Conversation", "text": text,
+                                 "byte_start": 0, "byte_end": size, "total_bytes": size})
+            rows = rows[:arguments["limit"]]
+            return {"evidence": rows,
+                    "sources": [{"id": row["id"], "metadata": docs[row["id"]]["metadata"]} for row in rows]}
+        self.service.context = context
+
+    def test_a_copy_that_only_grew_gives_one_excerpt(self):
+        grown = "user: The workshop is Monday\n\nuser: Bring chairs\n\n"
+        for grew in ("first", "second"):
+            self.setUp()
+            self.whole_windows()
+            self.copy()
+            self.store(getattr(self, grew), grown)
+            hits = Memory(self.client).search("workshop", user_id="sam")["results"]
+            self.assertEqual([hit["memory"] for hit in hits], [grown])
+
+    def test_repeats_from_a_second_copy_do_not_take_the_place_of_other_sessions(self):
+        self.whole_windows()
+        ids = [self.id] + [self.writer.add(f"The workshop needs {what}", user_id="sam")["results"][0]["id"]
+                           for what in ("chairs", "tables")]
+        self.copy()
+        for memory_id in ids[1:]:
+            document = self.service.docs[f"connector:{self.first}:{memory_id}"]
+            self.project.import_documents(self.second, [
+                dict(id=memory_id, **{name: document[name] for name in ("title", "content", "metadata")})])
+        reader = Memory(self.client)
+        hits = reader.search("workshop", user_id="sam", top_k=3)["results"]
+        self.assertEqual({hit["id"] for hit in hits}, set(ids))
+        # Not all places were taken: there is nothing more to look for.
+        self.assertEqual(self.count(lambda: reader.search("workshop", user_id="sam", top_k=20)).count("context"), 1)
+
+    def test_without_a_record_of_versions_the_copy_imported_last_is_current(self):
+        def no_record(_arguments):
+            raise GraphicleError(400, "Unknown operation")
+        self.service.document_versions = no_record
+        self.copy()
+        for connector, text in [(self.second, "user: The workshop is Friday\n\n"),
+                                (self.first, "user: The workshop is Sunday\n\n")]:
+            self.store(connector, text)
+            self.assertEqual(self.reads(history_too=False), [[text]] * 9)
+
+    def test_a_key_that_found_no_connector_yet_looks_again(self):
+        self.service.may_list_connectors = False
+        documents, self.service.docs = self.service.docs, {}
+        reader = Memory(self.client)
+        reader.context("workshop", user_id="sam", compose=False)
+        self.service.docs = documents
+        self.service.may_list_connectors = True
+        self.copy()
+        self.store(self.second, "user: The workshop is Friday\n\n")
+        self.service.may_list_connectors = False
+        self.assertEqual(reader.search("Monday", user_id="sam"), {"results": []})
+
+    def test_a_ready_context_names_no_more_sources_than_a_request_may(self):
+        self.copy()
+        asked = []
+        reader = Memory(self.client)
+        with patch.object(Memory, "_other_copies", lambda *_: [f"connector:c1:{n}" for n in range(1500)]), \
+                patch.object(self.service, "context", lambda arguments: asked.append(arguments) or {
+                    "filter": {"exclude": arguments["exclude"]}, "composition": {}, "markdown": ""}):
+            reader.context("workshop", user_id="sam")
+        self.assertEqual(len(asked[0]["exclude"]), 1000)
+
     def test_reads_write_nothing(self):
         self.copy()
         self.store(self.second, "user: The workshop is Friday\n\n")

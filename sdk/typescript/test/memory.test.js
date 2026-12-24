@@ -381,6 +381,27 @@ test("copies with one text answer with the metadata written last, and filters lo
   }
 });
 
+test("repeats from a second copy take no place, and a copy that only grew gives one excerpt", async t => {
+  const memory = await open(t);
+  const {id, project, first, second} = await twice(memory);
+  const ids = [id];
+  for (const what of ["chairs", "tables"]) {
+    const {results: [added]} = await memory.add(`The workshop needs ${what}`, {user_id: "sam"});
+    ids.push(added.id);
+    const [from, to] = added.source_id?.includes(second) ? [second, first] : [first, second];
+    const {title, quote, metadata} = await project.read(`connector:${from}:${added.id}`);
+    await project.command("connector.import", {connector_id: to, documents: [{id: added.id, title, content: quote, metadata}]});
+  }
+  const {results} = await fresh(memory).search("workshop", {user_id: "sam", top_k: 3});
+  assert.deepEqual(new Set(results.map(hit => hit.id)), new Set(ids));
+
+  const {metadata} = await project.read(`connector:${second}:${id}`);
+  const grown = "user: The workshop is Monday\n\nuser: Bring lamps\n\n";
+  await project.command("connector.import", {connector_id: second, documents: [{id, title: "Conversation", content: grown, metadata}]});
+  const {results: hits} = await fresh(memory).search("Monday", {user_id: "sam"});
+  assert.deepEqual(hits.map(hit => hit.memory), [grown]);
+});
+
 test("requests of a read with one session connector, with two, and for a key that may not list them", async t => {
   const {service, memory} = await fake(t);
   const count = async read => { service.calls.length = 0; await read(); return service.calls.map(([operation]) => operation); };

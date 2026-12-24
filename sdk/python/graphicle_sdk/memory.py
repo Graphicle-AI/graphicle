@@ -139,6 +139,7 @@ SCOPES = ("user_id", "agent_id", "run_id")
 _IDENTITY = frozenset(SCOPES) | {"actor_id"}
 _DIGEST = re.compile(r"[0-9a-f]{32}")
 _MAX_EXCERPTS = 40  # the service's per-request excerpt limit
+_MAX_EXCLUDED = 1000  # the most sources one request can leave out
 _WRITE_ATTEMPTS = 8  # reads and writes of one session before a conflict is raised
 _FORGET_BATCH = 1000  # the service's per-request forget limit
 _UNSUPPORTED = {
@@ -718,9 +719,10 @@ class Memory:
         Two connectors can hold one session (see _copies), and an SDK before 0.1.28 edited one copy
         only. The copy with the newest entry in the service's record of versions is current: an entry
         is written the first time a copy gets a text, so importing it again unchanged does not count,
-        while ``observed_at`` moves with every import. Of copies with that same text, which can differ
-        in metadata, the one imported last is taken; nothing else records a change of metadata. The
-        smaller evidence id settles a tie.
+        while ``observed_at`` moves with every import. Of copies whose newest entries are as old, or
+        that have none, and of copies with that same text, which can differ in metadata, the one
+        imported last is taken; nothing else records a change of metadata. The smaller evidence id
+        settles a tie.
 
         One case the record cannot tell: an edit back to an earlier text writes no entry, so a copy
         that was edited after another one's last new text, but back to an old text, loses to it.
@@ -736,7 +738,8 @@ class Memory:
             if window is not None and self._is_session_document(window):
                 stored[source_id] = window
         if len({window.get("sha256") for window in stored.values()}) > 1:
-            changed = {source_id: self._changed(project, source_id) for source_id in stored}
+            changed = {source_id: (self._changed(project, source_id), str(window.get("observed_at") or ""))
+                       for source_id, window in stored.items()}
             text = stored[max(stored, key=lambda source_id: changed[source_id])].get("sha256")
             stored = {source_id: window for source_id, window in stored.items() if window.get("sha256") == text}
         if not stored:
@@ -764,7 +767,8 @@ class Memory:
             return self._connector_ids(project)
         except GraphiclePermissionError:  # may read but not list connectors
             known = list(dict.fromkeys(source.split(":", 2)[1] for source in self._sessions(project)))
-            self._readable[project.id] = known
+            if known:
+                self._readable[project.id] = known
             return known
 
     def _current_first(self, project: Project, copies: Sequence[str]) -> List[str]:
@@ -1112,7 +1116,7 @@ class Memory:
             limit = min(wanted, _MAX_EXCERPTS)
             results, dropped = self._excerpts(project, question, scope, where, limit, explain, copies, current)
             if dropped and len(results) < wanted and limit < _MAX_EXCERPTS:
-                # Outdated copies took places, or other sessions did, as a service older than 0.1.29
+                # Second copies took places, or other sessions did, as a service older than 0.1.29
                 # does not apply `where`: look through the most excerpts one request returns.
                 results, _ = self._excerpts(project, question, scope, where, _MAX_EXCERPTS, explain, copies, current)
             return {"results": results[:wanted]}
@@ -1144,6 +1148,8 @@ class Memory:
         packet = project.context(question, **self._context_options(scope, where, limit))
         sources = {source.get("id"): source for source in packet.get("sources") or []}
         self._find_current(project, [str(e.get("id", "")) for e in packet.get("evidence") or []], copies, current)
+        spans = [(e.get("id"), e.get("byte_start") or 0, e.get("byte_end") or 0) for e in packet.get("evidence") or []]
+        repeated = int(len(spans) >= limit)  # a repeat took the place of another excerpt only when all were taken
         results: List[Dict[str, Any]] = []
         seen = set()
         dropped = 0
@@ -1159,6 +1165,10 @@ class Memory:
                 if excerpt is None:  # outdated
                     dropped += 1
                     continue
+                if any(held == excerpt["id"] and first <= (excerpt.get("byte_start") or 0)
+                       and (excerpt.get("byte_end") or 0) <= last for held, first, last in spans):
+                    dropped += repeated  # part of an excerpt of the current copy itself
+                    continue
                 excerpt.update(title=copy[1].get("title"), recorded_at=copy[1].get("recorded_at"))
                 source = dict(source, metadata=copy[1].get("metadata"), observed_at=copy[1].get("observed_at"))
             stored = source.get("metadata") or {}
@@ -1167,6 +1177,7 @@ class Memory:
                 continue
             span = (memory_id, excerpt.get("sha256"), excerpt.get("byte_start"), excerpt.get("byte_end"))
             if span in seen:  # the same words from a second copy of the session
+                dropped += repeated
                 continue
             seen.add(span)
             opening = (excerpt["text"] if excerpt.get("byte_start") == 0
@@ -1225,13 +1236,14 @@ class Memory:
         may not list connectors lists the sources instead, once). With more connectors: one listing
         of the sources (a request per 500), what _current asks for each session among the hits that
         is stored more than once, one whole read of the current copy (a request per 400 lines) when an
-        excerpt came from a copy with another text, and one more context request when outdated excerpts
-        were left out and too few results remain.
+        excerpt came from a copy with another text, and one more context request when excerpts of
+        second copies were left out and too few results remain.
         """
         found = {source_id: self._session_id(project, source_id) for source_id in hits}
         holders = {source_id.split(":", 2)[1] for source_id, memory_id in found.items() if memory_id}
-        if holders.difference(self._connectors.get(project.id) or holders):
-            self._connectors.pop(project.id, None)  # listed before another connector was added
+        for listed in (self._connectors, self._readable):
+            if holders.difference(listed.get(project.id) or holders):
+                listed.pop(project.id, None)  # listed before another connector was added
         if not holders or len(holders) < 2 and len(holders.union(self._session_connectors(project))) < 2:
             return
         if not copies:
@@ -1302,7 +1314,7 @@ class Memory:
             if len(self._session_connectors(project)) > 1:
                 outdated = self._other_copies(project)
                 if outdated:
-                    options["exclude"] = outdated
+                    options["exclude"] = outdated[:_MAX_EXCLUDED]
             packet = project.context(question, **options)
             # An older service ignores the condition, and its text cannot be narrowed afterwards.
             applied = packet.get("filter") or {}

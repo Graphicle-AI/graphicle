@@ -14,6 +14,7 @@ const SCHEMA = "graphicle.memory-session.v1";
 const SCOPES = ["user_id", "agent_id", "run_id"];
 const DIGEST = /^[0-9a-f]{32}$/;
 const MAX_EXCERPTS = 40;     // the service's per-request excerpt limit
+const MAX_EXCLUDED = 1000;   // the most sources one request can leave out
 const FORGET_BATCH = 1000;   // the service's per-request forget limit
 const WRITE_ATTEMPTS = 8;    // reads and writes of one session before a conflict is raised
 const READ_LINES = 400;
@@ -577,9 +578,9 @@ export class Memory {
    * Two connectors can hold one session (see #copies), and an SDK before 0.1.28 edited one copy
    * only. The copy with the newest entry in the service's record of versions is current: an entry
    * is written the first time a copy gets a text, so importing it again unchanged does not count,
-   * while observed_at moves with every import. Of copies with that same text, which can differ in
-   * metadata, the one imported last is taken; nothing else records a change of metadata. The smaller
-   * evidence id settles a tie.
+   * while observed_at moves with every import. Of copies whose newest entries are as old, or that
+   * have none, and of copies with that same text, which can differ in metadata, the one imported
+   * last is taken; nothing else records a change of metadata. The smaller evidence id settles a tie.
    *
    * One case the record cannot tell: an edit back to an earlier text writes no entry, so a copy
    * that was edited after another one's last new text, but back to an old text, loses to it.
@@ -597,7 +598,9 @@ export class Memory {
     // The first of the greatest: `stored` is in the order of the ids.
     const last = (list, at) => list.reduce((most, copy) => most === undefined || at(copy) > at(most) ? copy : most, undefined);
     if (new Set(stored.map(copy => copy.window.sha256)).size > 1) {
-      for (const copy of stored) copy.changed = await this.#changed(project, copy.source, request);
+      for (const copy of stored) {
+        copy.changed = `${await this.#changed(project, copy.source, request)}\0${copy.window.observed_at ?? ""}`;
+      }
       const text = last(stored, copy => copy.changed).window.sha256;
       stored = stored.filter(copy => copy.window.sha256 === text);
     }
@@ -634,7 +637,7 @@ export class Memory {
       if (!(error instanceof GraphicleError) || error.status !== 403) throw error;
       // May read but not list connectors.
       const found = [...new Set((await this.#sessions(project, request)).map(source => splitSource(source).connector))];
-      this.#readable.set(project.id, found);
+      if (found.length) this.#readable.set(project.id, found);
       return found;
     }
   }
@@ -665,15 +668,17 @@ export class Memory {
    * list connectors lists the sources instead, once). With more connectors: one listing of the
    * sources (a request per 500), what #current asks for each session among the hits that is stored
    * more than once, one whole read of the current copy (a request per 400 lines) when an excerpt came
-   * from a copy with another text, and one more context request when outdated excerpts were left out
-   * and too few results remain. */
+   * from a copy with another text, and one more context request when excerpts of second copies were
+   * left out and too few results remain. */
   async #findCurrent(project, hits, found, request) {
     const sessions = hits.filter(source => sessionId(project, source));
     const holders = new Set(sessions.map(source => splitSource(source).connector));
     if (!holders.size) return;
-    const listed = this.#connectors.get(project.id);
-    if (listed && [...holders].some(connector => !listed.includes(connector))) {
-      this.#connectors.delete(project.id);  // listed before another connector was added
+    for (const cached of [this.#connectors, this.#readable]) {
+      const listed = cached.get(project.id);
+      if (listed && [...holders].some(connector => !listed.includes(connector))) {
+        cached.delete(project.id);  // listed before another connector was added
+      }
     }
     if (holders.size < 2 && new Set([...holders, ...await this.#sessionConnectors(project, request)]).size < 2) return;
     found.copies ??= await this.#copiesBySession(project, request);
@@ -844,7 +849,7 @@ export class Memory {
       const limit = Math.min(wanted, MAX_EXCERPTS), found = {copies: undefined, current: new Map()};
       let {results, dropped} = await this.#excerpts(project, question, scope, where, limit, Boolean(asked.explain), found, request);
       if (dropped && results.length < wanted && limit < MAX_EXCERPTS) {
-        // Outdated copies took places, or other sessions did, as a service older than 0.1.29 does not
+        // Second copies took places, or other sessions did, as a service older than 0.1.29 does not
         // apply `where`: look through the most excerpts one request returns.
         ({results} = await this.#excerpts(project, question, scope, where, MAX_EXCERPTS, Boolean(asked.explain), found, request));
       }
@@ -866,6 +871,8 @@ export class Memory {
     const sources = new Map((packet.sources ?? []).map(source => [source.id, source]));
     await this.#findCurrent(project, (packet.evidence ?? []).map(excerpt => String(excerpt.id ?? "")), found, request);
     const results = [], seen = new Set();
+    // A repeat took the place of another excerpt only when all were taken.
+    const repeated = (packet.evidence ?? []).length >= limit ? 1 : 0;
     let dropped = 0;
     for (const [index, hit] of (packet.evidence ?? []).entries()) {
       let excerpt = hit;
@@ -876,6 +883,9 @@ export class Memory {
       if (copy && copy.source !== excerpt.id) {
         excerpt = await this.#asCurrent(project, copy, excerpt, request);
         if (!excerpt) { dropped++; continue; }  // outdated
+        // Part of an excerpt of the current copy itself.
+        if (packet.evidence.some(own => own.id === excerpt.id && own.byte_start <= excerpt.byte_start
+          && excerpt.byte_end <= own.byte_end)) { dropped += repeated; continue; }
         const {title, recorded_at, metadata, observed_at, quote} = copy.window;
         excerpt = {...excerpt, title, recorded_at};
         source = {...source, metadata, observed_at};
@@ -884,7 +894,7 @@ export class Memory {
       const stored = source.metadata ?? {};
       if (!inScope(stored, scope) || (where && !holds(where, stored))) { dropped++; continue; }
       const span = JSON.stringify([id, excerpt.sha256, excerpt.byte_start, excerpt.byte_end]);
-      if (seen.has(span)) continue;  // the same words from a second copy of the session
+      if (seen.has(span)) { dropped += repeated; continue; }  // the same words from a second copy of the session
       seen.add(span);
       const opening = excerpt.byte_start === 0 ? excerpt.text : first;
       const record = {...source, sha256: excerpt.sha256, title: excerpt.title, recorded_at: excerpt.recorded_at};
@@ -929,7 +939,7 @@ export class Memory {
       if (given(max_tokens)) Object.assign(args, {max_tokens, max_chars: Math.min(64000, Math.max(2000, max_tokens * 4))});
       if ((await this.#sessionConnectors(project, request)).length > 1) {
         const outdated = await this.#otherCopies(project, request);
-        if (outdated.length) args.exclude = outdated;
+        if (outdated.length) args.exclude = outdated.slice(0, MAX_EXCLUDED);
       }
       const packet = await project.context(question, {...args, compose}, request);
       // An older service ignores the condition, and its text cannot be narrowed afterwards.
