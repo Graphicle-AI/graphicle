@@ -509,15 +509,24 @@ fn undo_file(path: &Path, targets: &[Target], all: bool, data: &Path) -> Result<
                         if gone {
                             text = None;
                             // The `version` that `connect` gave Cursor's
-                            // file: when the file did not state one before,
-                            // or when nothing else is left of a file that
-                            // `connect` made or that has no backup.
+                            // file: when the file did not state one before
+                            // and has the hooks it had then (hooks added
+                            // since rely on it), or when nothing else is
+                            // left of a file that `connect` made or that
+                            // has no backup.
                             let backup = agent_files::backup_path(path);
                             let backed_up = backup.is_file();
                             let alone = document == json!({"version":1});
+                            let hooks = |of: &Value| {
+                                of.get("hooks")
+                                    .map(pruned)
+                                    .filter(|left| *left != json!({}))
+                            };
                             let ours = (alone && (created || !backed_up))
-                                || agent_detect::json_file(&backup)
-                                    .is_some_and(|saved| saved.get("version").is_none());
+                                || agent_detect::json_file(&backup).is_some_and(|saved| {
+                                    saved.get("version").is_none()
+                                        && hooks(&saved) == hooks(&document)
+                                });
                             if client == "cursor"
                                 && ours
                                 && document["version"] == 1

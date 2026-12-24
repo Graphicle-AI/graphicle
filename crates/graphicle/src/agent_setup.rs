@@ -1353,14 +1353,18 @@ fn claude_program(program: &str, on_path: impl FnOnce() -> bool) -> String {
 
 /// The program of a Cursor hook on Windows: as [`claude_program`], but a
 /// quoted path is called with PowerShell's `&`, since Cursor uses no other
-/// shell and PowerShell alone would take the path as a value.
+/// shell and PowerShell alone would take the path as a value. A path with a
+/// `$` or a backtick, which mean something between double quotes, is
+/// single-quoted.
 #[cfg(any(windows, test))]
 fn cursor_program(program: &str, on_path: impl FnOnce() -> bool) -> String {
     let spelled = claude_program(program, on_path);
-    if spelled.starts_with('"') {
-        format!("& {spelled}")
-    } else {
-        spelled
+    match spelled.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        Some(path) if path.contains(['$', '`']) && !path.contains('\'') => {
+            format!("& '{path}'")
+        }
+        Some(_) => format!("& {spelled}"),
+        None => spelled,
     }
 }
 
@@ -2511,6 +2515,20 @@ mod tests {
 
     /// Cursor runs hooks through PowerShell only: a quoted program needs the
     /// call operator, and the command still reads back as ours.
+    #[test]
+    fn a_cursor_program_with_a_dollar_or_a_backtick_is_taken_as_written() {
+        for (program, called) in [
+            (
+                r"D:\$tools\bin\graphicle.exe",
+                "& 'D:/$tools/bin/graphicle.exe'",
+            ),
+            (r"D:\a`b c\graphicle.exe", "& 'D:/a`b c/graphicle.exe'"),
+        ] {
+            assert_eq!(cursor_program(program, || false), called);
+            assert_eq!(crate::terminal::words(called), [program.replace('\\', "/")]);
+        }
+    }
+
     #[test]
     fn a_quoted_cursor_program_is_called_in_powershell() {
         let program = r"D:\Profiles\Jo Smith\bin\graphicle.exe";

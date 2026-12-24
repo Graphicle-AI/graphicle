@@ -2329,3 +2329,25 @@ fn cursors_hooks_file_without_a_version_comes_back_as_it_was() {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
     }
 }
+
+/// The `version` that `connect cursor --hooks` added stays while a hook
+/// added since needs it.
+#[test]
+fn cursors_hooks_file_keeps_its_version_for_hooks_added_since() {
+    let m = Machine::new();
+    m.graphicle(&["sync", "."]);
+    let file = m.home.join(".cursor/hooks.json");
+    write(&file, "{}\n");
+    m.graphicle(&["connect", "cursor", "--hooks"]);
+    let mut hooks = read_json(&file);
+    hooks["hooks"]["stop"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"command":"./audit.sh"}));
+    write(&file, &hooks.to_string());
+    m.graphicle(&["disconnect", "cursor"]);
+    assert_eq!(
+        read_json(&file),
+        json!({"version":1,"hooks":{"stop":[{"command":"./audit.sh"}]}})
+    );
+}
