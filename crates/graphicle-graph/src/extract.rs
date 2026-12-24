@@ -4001,6 +4001,46 @@ pub fn dispatch(r: &Value) -> Result<Value> {
 mod tests {
     use super::*;
 
+    /// A run over all files that stops on some of them is made again without
+    /// those, which are named; one that no single file explains fails alone.
+    #[test]
+    fn a_pass_that_fails_on_some_files_runs_without_them() {
+        let paths: Vec<PathBuf> = (0..9).map(|i| PathBuf::from(format!("f{i}.py"))).collect();
+        let run = |stops: &(dyn Fn(&[PathBuf]) -> bool + Sync), paths: &[PathBuf]| {
+            isolated(
+                paths,
+                &ExtractOptions::default(),
+                |paths, _| {
+                    assert!(!stops(paths), "a pass stops");
+                    Ok(json!({"nodes": paths, "failed_sources": ["other.py"]}))
+                },
+                add_failed_sources,
+            )
+        };
+        let has = |paths: &[PathBuf], name: &str| paths.iter().any(|p| p.ends_with(name));
+        let whole = run(&|_| false, &paths).unwrap();
+        assert_eq!(whole["nodes"].as_array().unwrap().len(), 9);
+        assert_eq!(whole["failed_sources"], json!(["other.py"]));
+        for culprits in [
+            vec!["f3.py"],
+            vec!["f0.py", "f8.py"],
+            vec!["f4.py", "f5.py"],
+        ] {
+            let result = run(&|paths| culprits.iter().any(|c| has(paths, c)), &paths).unwrap();
+            let mut failed: Vec<_> = result["failed_sources"].as_array().unwrap()[1..].to_vec();
+            failed.sort_by_key(|path| path.to_string());
+            assert_eq!(json!(failed), json!(culprits));
+            assert_eq!(
+                result["nodes"].as_array().unwrap().len(),
+                9 - culprits.len()
+            );
+        }
+        let one = run(&|paths| has(paths, "f0.py"), &paths[..1]).unwrap();
+        assert_eq!(one["failed_sources"], json!(["other.py", "f0.py"]));
+        assert!(run(&|paths| has(paths, "f0.py") && has(paths, "f8.py"), &paths).is_err());
+        assert!(run(&|_| true, &paths).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn relocated_cache_preserves_walked_roots_and_file_symlinks() {
