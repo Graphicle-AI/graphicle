@@ -50,6 +50,7 @@ pub fn run(command: &str, a: &Args, out: &mut Output) -> Result<()> {
         )
         .into());
     }
+    crate::stored_paths::check_output_folder(&dir)?;
     let mut raw = read_graph(&graph)?;
     let directed = raw["directed"].as_bool().unwrap_or(false);
     let mut d = build::Diagnostics::default();

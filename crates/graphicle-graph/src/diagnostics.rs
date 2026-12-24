@@ -348,6 +348,7 @@ pub fn diagnose_extraction(
     }))
 }
 pub fn read_json_file(path: &Path, max_bytes: Option<u64>) -> Result<Value> {
+    crate::stored_paths::check_graph_file(path)?;
     security::check_graph_file_size_cap_with(
         path,
         max_bytes.unwrap_or_else(security::max_graph_file_bytes),

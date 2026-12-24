@@ -10,6 +10,7 @@ use crate::{
     fsutil, ids, paths,
     python_compat::{self, scalar_key},
     record::Record,
+    stored_paths,
 };
 use serde_json::{Value, json};
 use std::{
@@ -520,10 +521,12 @@ pub fn norm_source_file(value: &Value, root: Option<&Path>) -> Result<Value> {
     {
         if let Ok(relative) = Path::new(&p).strip_prefix(root) {
             p = fsutil::path_string(relative);
-        } else if let (Ok(path), Ok(root)) = (
-            fsutil::resolve_missing(Path::new(&p)),
-            fsutil::resolve_missing(root),
-        ) && let Ok(relative) = path.strip_prefix(root)
+        } else if stored_paths::admitted(Some(root), Path::new(&p))
+            && let (Ok(path), Ok(root)) = (
+                fsutil::resolve_missing(Path::new(&p)),
+                fsutil::resolve_missing(root),
+            )
+            && let Ok(relative) = path.strip_prefix(root)
         {
             p = fsutil::path_string(relative);
         }
@@ -549,9 +552,14 @@ pub fn abs_identity(value: &Value, root: Option<&Path>) -> Result<Option<String>
     } else {
         PathBuf::from(&p)
     };
-    Ok(Some(fsutil::path_string(
-        &fsutil::resolve_missing(&path).unwrap_or(path),
-    )))
+    // A source on another machine, which a stored graph or a model's answer
+    // names, keeps its text and is not looked at (GHSA-g6c9-j4vm-mwq4).
+    let path = if stored_paths::admitted(root, &path) {
+        fsutil::resolve_missing(&path).unwrap_or(path)
+    } else {
+        path
+    };
+    Ok(Some(fsutil::path_string(&path)))
 }
 /// `_prune_identity`: a prune entry's path with only the scan root
 /// resolved. A symlinked root is another spelling of the same corpus, but a
@@ -573,7 +581,7 @@ pub fn prune_identity(value: &Value, root: Option<&Path>) -> Result<Option<Strin
             path = base.join(&path);
         } else if let Ok(suffix) = path.strip_prefix(&base) {
             path = base.join(suffix);
-        } else {
+        } else if stored_paths::admitted(Some(root), &path) {
             let found = path.ancestors().skip(1).find_map(|parent| {
                 let resolved = fsutil::resolve_missing(parent).ok()?;
                 (resolved == base).then(|| path.strip_prefix(parent).ok().map(|s| base.join(s)))?
@@ -720,19 +728,17 @@ pub fn qualify_csharp_method_labels_in_nodes(nodes: &mut [Value], edges: &[Value
 pub fn infer_merge_root(path: &Path, output_name: &str) -> Option<PathBuf> {
     let parent = path.parent().unwrap_or(Path::new("."));
     let marker = parent.join(".graphicle_root");
-    if marker.exists()
-        && let Ok(text) = std::fs::read_to_string(&marker)
+    // The marker can come with the repository: a folder it names on another
+    // machine, or through a link to one, is not looked at
+    // (GHSA-g6c9-j4vm-mwq4).
+    if let Some(root) = stored_paths::root_marker(parent)
+        && stored_paths::Home::of(parent).is_dir(&root)
     {
-        let text = text
-            .trim_start_matches('\u{feff}')
-            .trim_matches(dedup_strings::whitespace);
-        if !text.is_empty() && Path::new(text).is_dir() {
-            return fsutil::resolve_missing(Path::new(text)).ok();
-        }
+        return fsutil::resolve_missing(&root).ok();
     }
     if parent.file_name().is_some_and(|n| n == output_name)
-        || marker.exists()
-        || parent.join("manifest.json").exists()
+        || stored_paths::present(&marker)
+        || stored_paths::present(&parent.join("manifest.json"))
     {
         return fsutil::resolve_missing(parent.parent().unwrap_or(Path::new("."))).ok();
     }

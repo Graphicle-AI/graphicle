@@ -515,5 +515,10 @@ pub fn resolved_against_root(path: &str, root: &Path) -> std::path::PathBuf {
     } else {
         root.join(p)
     };
+    // The name can come from a model's answer: one on another machine than
+    // the project's is kept as spelled, not looked at (GHSA-g6c9-j4vm-mwq4).
+    if !crate::stored_paths::admitted(Some(root), &p) {
+        return p;
+    }
     crate::fsutil::resolve_missing(&p).unwrap_or(p)
 }

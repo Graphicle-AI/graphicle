@@ -433,13 +433,8 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
     // The output folder can come with the repository: one that is, holds or
     // lies below a link to another machine is not used, before anything is
     // made, read or written there (GHSA-g6c9-j4vm-mwq4).
-    if crate::fsutil::output_leads_away(&dir) {
-        return Err(format!(
-            "{} leads to another machine; nothing is read or written there",
-            dir.display()
-        )
-        .into());
-    }
+    // Nor a link to a folder of other files.
+    crate::stored_paths::check_output_folder(&dir)?;
     fs::create_dir_all(&dir).map_err(crate::Error::from)?;
     let effective_excludes = if a.all("exclude").is_empty() {
         crate::watch::build_excludes(&dir)

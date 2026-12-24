@@ -51,9 +51,10 @@ mod detect_ignore;
 pub mod path_guard {
     pub use crate::detect_ignore::git_dir_is_local;
     pub use crate::fsutil::{
-        GIT_SAFE_ARGS, chosen_folder_leads_away, forget_link_checks, is_unc_like, leaves_share,
-        link_points_remote, may_follow, may_look_at, read_local, resolve_missing, share_home,
+        GIT_SAFE_ARGS, forget_link_checks, is_unc_like, leaves_share, link_points_remote,
+        may_follow, may_look_at, read_local, resolve_missing, share_home,
     };
+    pub use crate::stored_paths::{choose_folder, chosen_folder_leads_away, names_secret};
 }
 mod detect_manifest;
 mod detect_types;
@@ -175,6 +176,7 @@ pub mod serve_text;
 pub mod session;
 /// Saved query snapshots of built graphs and search indexes.
 pub mod snapshot;
+mod stored_paths;
 pub mod swift_dispatch;
 pub mod symbol_resolution;
 pub mod transcribe;

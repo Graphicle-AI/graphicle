@@ -254,7 +254,7 @@ pub fn fetch_worktrees(commands: &dyn Commands) -> BTreeMap<String, String> {
     }
 }
 pub fn load_graph_json(path: &Path, cap: Option<u64>) -> Option<Value> {
-    if !path.exists() {
+    if crate::stored_paths::check_graph_file(path).is_err() || !path.exists() {
         return None;
     }
     security::check_graph_file_size_cap_with(

@@ -2796,6 +2796,7 @@ fn rebuild_unwarmed(path: &Path, options: &RebuildOptions) -> Result<RebuildResu
     // replaced a folder above it), or an output folder that is or holds
     // one, is not rebuilt, before anything is queued or locked there
     // (GHSA-g6c9-j4vm-mwq4).
+    crate::stored_paths::choose_folder(path);
     refuse_folder_leading_away(path)?;
     refuse_output_leading_away(&out)?;
     let mut opts = options.clone();
@@ -3075,12 +3076,16 @@ fn read_graph(path: &Path) -> Result<Value> {
 /// graph.json.
 fn parse_graph(path: &Path) -> Result<Value> {
     let b = fs::read(path).map_err(crate::Error::from)?;
-    let v = serde_json::from_slice::<Value>(&b).map_err(|e| {
+    let mut v = serde_json::from_slice::<Value>(&b).map_err(|e| {
         format!(
             "Cannot read {}: {e}. Refusing to overwrite; repair the graph and retry.",
             path.display()
         )
     })?;
+    crate::stored_paths::drop_remote_sources(
+        &mut v,
+        &crate::stored_paths::Home::of(path.parent().unwrap_or(Path::new(""))),
+    );
     if !v.is_object() || !v["nodes"].is_array() {
         return Err(format!("Invalid graph at {}; refusing to overwrite", path.display()).into());
     }
@@ -4732,16 +4737,10 @@ fn watch_snapshot(root: &Path, ignore: &mut detect::IgnoreState, ignores: &mut S
     out
 }
 /// An error when the output folder `out` is, holds, or lies below a link to
-/// another machine ([`crate::fsutil::output_leads_away`]).
+/// another machine, or is a link to a folder of other files
+/// ([`crate::stored_paths::check_output_folder`]).
 fn refuse_output_leading_away(out: &Path) -> Result<()> {
-    if crate::fsutil::output_leads_away(out) {
-        return Err(format!(
-            "{} leads to another machine; nothing is read or written there",
-            out.display()
-        )
-        .into());
-    }
-    Ok(())
+    crate::stored_paths::check_output_folder(out)
 }
 /// An error when the folder `path` leads to another machine through a link
 /// on the way ([`crate::fsutil::chosen_folder_leads_away`]).
@@ -4764,6 +4763,7 @@ pub fn watch(
     if !debounce.is_finite() || debounce < 0.0 {
         return Err("debounce must be a finite nonnegative number".into());
     }
+    crate::stored_paths::choose_folder(path);
     refuse_folder_leading_away(path)?;
     let root = resolved(path);
     refuse_folder_leading_away(&root)?;

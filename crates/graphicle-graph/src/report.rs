@@ -81,9 +81,9 @@ pub fn safe_community_name(label: &str) -> String {
 /// watch); a missing or malformed ledger gives zeros.
 pub fn load_report_token_cost(out: &std::path::Path) -> serde_json::Value {
     let zero = serde_json::json!({"input": 0, "output": 0});
-    let Some(cost) = std::fs::read_to_string(out.join("cost.json"))
+    let Some(cost) = crate::fsutil::read_chosen(&out.join("cost.json"))
         .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|t| serde_json::from_slice::<serde_json::Value>(&t).ok())
         .filter(serde_json::Value::is_object)
     else {
         return zero;
@@ -101,7 +101,7 @@ pub fn load_learning_for_report(path: &Path) -> Option<Value> {
     (|| -> Result<Option<Value>> {
         let overlay = reflect::load_learning_overlay(path)?;
         let mem = path.parent().unwrap_or(Path::new(".")).join("memory");
-        let dead_ends = if mem.is_dir() {
+        let dead_ends = if crate::stored_paths::present(&mem) && mem.is_dir() {
             reflect::aggregate_lessons(
                 &reflect::load_memory_docs(&mem)?,
                 None,

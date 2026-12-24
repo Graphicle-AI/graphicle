@@ -487,6 +487,30 @@ pub fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
+/// Whether a folder in Graphicle's output folder `out` is Graphicle's own to
+/// write in and to clear: no part below `out` on the way to `folder` is a
+/// symbolic link (a Windows junction included). A repository can ship such a
+/// link (`.graphicle/wiki -> ../../notes`), and what lies behind it is not
+/// this project's. `out` itself may be a link, one the user made to keep the
+/// output elsewhere, and so may a folder the user names. A part that does
+/// not exist yet is fine. The error names the link.
+pub fn own_output_folder(out: &Path, folder: &Path) -> io::Result<()> {
+    let below = folder.strip_prefix(out).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not below {}", folder.display(), out.display()),
+        )
+    })?;
+    let mut part = out.to_path_buf();
+    for name in below.components() {
+        part.push(name);
+        if is_link(&part) {
+            return Err(link_not_written(&part));
+        }
+    }
+    Ok(())
+}
+
 /// Open `path` for writing as `requested` says (create, truncate, append),
 /// without following a symbolic link at its last part: a link there (a
 /// junction too) is refused, never written through, so a name in an output

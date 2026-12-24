@@ -565,6 +565,8 @@ pub fn format_affected(
     Ok(lines.join("\n"))
 }
 pub fn load_graph(path: &Path) -> Result<Graph> {
+    use crate::stored_paths::{Home, check_graph_file, drop_remote_sources};
+    check_graph_file(path)?;
     let parse = || -> Result<Value> {
         let bytes = std::fs::read(path).map_err(crate::Error::from)?;
         serde_json::from_slice(&bytes).map_err(crate::Error::from)
@@ -576,6 +578,7 @@ pub fn load_graph(path: &Path) -> Result<Graph> {
             crate::cli::program()
         )
     })?;
+    drop_remote_sources(&mut data, &Home::of(path.parent().unwrap_or(Path::new(""))));
     let object = data
         .as_object_mut()
         .ok_or("Graph input must be an object")?;

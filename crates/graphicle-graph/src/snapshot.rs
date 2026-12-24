@@ -91,7 +91,9 @@ pub(crate) fn timing() -> bool {
 /// `<graph dir>/cache/query/<file>.<variant>.snap`, when the cache dir exists.
 pub fn path_for(graph: &Path, variant: Variant) -> Option<PathBuf> {
     let cache = graph.parent()?.join("cache");
-    if !cache.is_dir() {
+    // Not through a link to another machine in the output folder, which can
+    // come with the repository (GHSA-g6c9-j4vm-mwq4).
+    if !crate::fsutil::may_use_output(&cache.join("query")) || !cache.is_dir() {
         return None;
     }
     let name = graph.file_name()?.to_string_lossy();
@@ -148,7 +150,9 @@ pub(crate) fn load(
     let Ok(key) = header(graph, variant) else {
         return build();
     };
-    if let Ok(bytes) = fs::read(&snap)
+    // A link at the name is no snapshot of this build's.
+    if !crate::fsutil::is_link(&snap)
+        && let Ok(bytes) = fs::read(&snap)
         && let Some(body) = bytes
             .strip_prefix(MAGIC.as_slice())
             .and_then(|rest| rest.strip_prefix(key.as_slice()))

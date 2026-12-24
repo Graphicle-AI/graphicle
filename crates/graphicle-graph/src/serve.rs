@@ -1,7 +1,14 @@
 // Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/__main__.py, graphify/serve.py
 //! Native graph query service and MCP stdio boundary.
-use crate::{Result, graph::Graph, paths, security, serve_find, serve_search::*, serve_text::*};
+use crate::{
+    Result,
+    graph::Graph,
+    paths, security, serve_find,
+    serve_search::*,
+    serve_text::*,
+    stored_paths::{self, Home},
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -21,6 +28,7 @@ pub fn load_graph(path: &Path) -> Result<Graph> {
 /// The resolved graph path after the checks `load_graph` applies first.
 fn checked_graph_path(path: &Path) -> Result<PathBuf> {
     let path = crate::extractors::resolution::resolved(path);
+    stored_paths::check_graph_file(&path)?;
     if path.extension().and_then(|s| s.to_str()) != Some("json") {
         return Err(format!("Graph path must be a .json file, got: {}", path.display()).into());
     }
@@ -42,6 +50,8 @@ fn read_graph_file(path: &Path) -> Result<Graph> {
     if !data.is_object() {
         return Err("Graph JSON must be an object".into());
     }
+    let home = Home::of(path.parent().unwrap_or(Path::new("")));
+    stored_paths::drop_remote_sources(&mut data, &home);
     if data.get("links").is_none() {
         data["links"] = data.get_mut("edges").map(Value::take).unwrap_or(json!([]));
     }
@@ -230,14 +240,21 @@ impl GraphContextCache {
         }
     }
     fn stamp(path: &Path) -> Result<ContextStamp> {
+        stored_paths::check_graph_file(path)?;
         let meta = path
             .metadata()
             .map_err(|e| format!("graph.json not found: {}: {e}", path.display()))?;
         let learning = path.with_file_name(crate::reflect::LEARNING_SIDECAR_NAME);
-        let learning = match learning.metadata() {
-            Ok(meta) => Some(meta.into()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
+        // Beside a graph outside an output folder, a link to another machine
+        // counts as no sidecar.
+        let learning = if crate::fsutil::chosen_folder_leads_away(&learning) {
+            None
+        } else {
+            match learning.metadata() {
+                Ok(meta) => Some(meta.into()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            }
         };
         Ok(ContextStamp {
             graph: meta.into(),
@@ -862,8 +879,22 @@ impl Server {
         }
     }
     pub fn select(&self, project: Option<&str>) -> Result<(PathBuf, Arc<GraphContext>)> {
+        let project = project.filter(|s| !s.is_empty());
+        // A client may name any project on this computer, not a folder on
+        // another one: opening it signs in there with this server's account
+        // (GHSA-g6c9-j4vm-mwq4). The share the served graph is on, or that
+        // the server was started with, is the user's choice.
+        if let Some(project) = project
+            && !Home::of(self.default_graph.parent().unwrap_or(Path::new("")))
+                .admits(Path::new(project))
+        {
+            return Err(format!(
+                "project_path {project} is on another machine; start the server in that \
+                 project, or with its graph file"
+            )
+            .into());
+        }
         let path = project
-            .filter(|s| !s.is_empty())
             .map(|p| {
                 Path::new(p)
                     .join(paths::OUT_DIR.as_str())
