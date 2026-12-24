@@ -779,7 +779,7 @@ fn behind_a_link(
             when_free(store, || {
                 store.transaction(|db| {
                     Ok(db.execute(
-                        "UPDATE am_jobs SET lease_until=? WHERE id=? AND kind='link' AND state='running' AND lease_until=?",
+                        "UPDATE am_jobs SET lease_until=? WHERE id=? AND memory_namespace IS NULL AND kind='link' AND state='running' AND lease_until=?",
                         params![now(), job, lease],
                     )?)
                 })
@@ -788,7 +788,8 @@ fn behind_a_link(
         }
         if say && !said && started.elapsed() > LINK_HEARTBEAT + BEAT_WAIT {
             eprintln!(
-                "graphicle: waiting for a sign of life from the graphicle process that links the imports, about a minute at most..."
+                "graphicle: waiting for another graphicle process to link the imports, or for {} seconds without a sign of life from it...",
+                silence.as_secs()
             );
             said = true;
         }
