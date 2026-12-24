@@ -1367,7 +1367,7 @@ class Memory:
             results: List[Dict[str, Any]] = []
             if project is None or wanted == 0:
                 return {"results": results}
-            for memory_id, copies in self._copies_by_session(project).items():
+            for memory_id, copies in sorted(self._copies_by_session(project).items()):
                 source_id = self._current_first(project, copies)[0]
                 try:
                     document = _settled(lambda: project.read_document(source_id))
