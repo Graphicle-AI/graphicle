@@ -217,6 +217,19 @@ fn hook_folders(payload: &Value) -> impl Iterator<Item = &str> {
         .flatten()
         .chain(std::iter::once(&payload["cwd"]))
         .filter_map(Value::as_str)
+        .map(|folder| match cfg!(windows) {
+            true => without_url_slash(folder),
+            false => folder,
+        })
+}
+
+/// A Windows folder as the system spells it: Cursor's editor gives the path
+/// of its address, `/c:/Users/me/app`, which no folder has.
+fn without_url_slash(folder: &str) -> &str {
+    match folder.as_bytes() {
+        [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => &folder[1..],
+        _ => folder,
+    }
 }
 
 /// The one of the hook's folders that `transcript` lies under the name of.
@@ -285,6 +298,20 @@ mod tests {
         assert!(!alone(&name, &app, LISTED));
         assert!(!alone(&name, &root.join("team/app/web"), LISTED));
         assert!(!alone(&name, &app, 0));
+    }
+
+    #[test]
+    fn a_windows_folder_loses_the_slash_of_its_address() {
+        for (given, folder) in [
+            ("/c:/Users/me/app", "c:/Users/me/app"),
+            ("c:\\Users\\me", "c:\\Users\\me"),
+            ("//host/share/app", "//host/share/app"),
+            ("/home/me", "/home/me"),
+            ("/", "/"),
+            ("", ""),
+        ] {
+            assert_eq!(without_url_slash(given), folder);
+        }
     }
 
     #[test]
