@@ -355,7 +355,8 @@ class CurrentCopyTests(unittest.TestCase):
         reader = Memory(self.client)
         with patch.object(Memory, "_other_copies", lambda *_: [f"connector:c1:{n}" for n in range(1500)]), \
                 patch.object(self.service, "context", lambda arguments: asked.append(arguments) or {
-                    "filter": {"exclude": arguments["exclude"]}, "composition": {}, "markdown": ""}):
+                    "filter": {name: arguments[name] for name in ("where", "exclude")},
+                    "composition": {}, "markdown": ""}):
             reader.context("workshop", user_id="sam")
         self.assertEqual(len(asked[0]["exclude"]), 1000)
 
