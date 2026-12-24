@@ -33,6 +33,9 @@ pub(crate) fn text_by_pages(bytes: &[u8]) -> std::result::Result<Vec<String>, St
     if !character_maps_within_limits(&document) {
         return Err("a character map in it names too many codes".into());
     }
+    if !crate::pdf_forms::nests_within_limits(&document) {
+        return Err("its pages nest too deep".into());
+    }
     let mut pages = Vec::new();
     loop {
         let mut text = String::new();

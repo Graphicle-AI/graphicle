@@ -668,3 +668,37 @@ fn outside_a_scan_only_a_named_share_is_looked_at() {
         "{found}"
     );
 }
+
+/// A page that draws a form that draws itself: without a limit the reader's
+/// stack runs out, which ends the process.
+#[test]
+fn a_pdf_form_that_draws_itself_is_not_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("f.pdf");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 99 99] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /A 5 0 R >> >> >>",
+        "<< /Length 5 >>\nstream\n/A Do\nendstream",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 9 9] /Resources << /XObject << /A 5 0 R >> >> /Length 5 >>\nstream\n/A Do\nendstream",
+    ];
+    let (mut text, mut places) = (String::from("%PDF-1.4\n"), vec![]);
+    for (index, object) in objects.iter().enumerate() {
+        places.push(text.len());
+        text.push_str(&format!("{} 0 obj\n{object}\nendobj\n", index + 1));
+    }
+    let start = text.len();
+    text.push_str("xref\n0 6\n0000000000 65535 f \n");
+    for place in places {
+        text.push_str(&format!("{place:010} 00000 n \n"));
+    }
+    text.push_str(&format!(
+        "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+    ));
+    fs::write(&path, &text).unwrap();
+    assert!(pdf_extract::Document::load_mem(text.as_bytes()).is_ok());
+    assert_eq!(
+        crate::detect::extract_pdf_text(&path, crate::detect::DocumentLimits::default()),
+        ""
+    );
+}
