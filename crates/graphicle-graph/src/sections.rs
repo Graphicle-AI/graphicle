@@ -138,10 +138,37 @@ pub(crate) fn read_bounded(path: &Path) -> std::io::Result<String> {
     })
 }
 
+/// Whether a root marker beside a graph that lies in no output folder of the
+/// configured name (`--graph examples/graph.json`, or `--graph graph.json`
+/// in the output folder itself) may name `root`: the graph's own `folder`, a
+/// folder below it or one beside it, below the folder that holds it, as an
+/// output folder of another name has (`graphicle-out/` beside `src/`). A
+/// folder that is the top of a checkout has the project in it, not beside
+/// it. An output folder the user configured by its full path is theirs, and
+/// so is its marker.
+fn marker_stays_near(root: &Path, folder: &Path) -> bool {
+    let real = |path: &Path| crate::extractors::resolution::resolved(path);
+    let folder = real(&crate::detect_ignore::absolute_lexical(folder));
+    let output = Path::new(crate::paths::OUT_DIR.as_str());
+    if output.is_absolute() && real(output) == folder {
+        return true;
+    }
+    let checkout = [".git", ".hg", ".svn", ".jj"]
+        .iter()
+        .any(|name| std::fs::symlink_metadata(folder.join(name)).is_ok());
+    let around = match folder.parent() {
+        Some(parent) if !checkout && parent.parent().is_some() => parent,
+        _ => &folder,
+    };
+    real(root).starts_with(around)
+}
+
 /// `section_root`: the folder section reads are confined to, for the graph
 /// at `gp`. For a graph in `<project>/.graphicle` a root marker may only
 /// narrow the root to a folder inside the project, never widen it, so a
-/// committed marker cannot open the rest of the disk to reads.
+/// committed marker cannot open the rest of the disk to reads. For a graph
+/// elsewhere it may name a folder near the graph ([`marker_stays_near`]);
+/// upstream takes any.
 pub fn section_root(gp: &Path) -> PathBuf {
     let root = crate::cli_commands::graph_root_for(gp);
     let output = Path::new(crate::paths::OUT_DIR.as_str());
@@ -170,6 +197,8 @@ pub fn section_root(gp: &Path) -> PathBuf {
         if !inside {
             return project.to_path_buf();
         }
+    } else if !marker_stays_near(&root, parent) {
+        return parent.to_path_buf();
     }
     root
 }

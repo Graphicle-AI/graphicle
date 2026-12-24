@@ -84,3 +84,39 @@ fn secret_files_are_not_read_and_secrets_are_redacted() {
     assert!(text.contains("session = 1"), "{text}");
     assert!(text.contains("last = 2"), "{text}");
 }
+
+/// A graph that lies in no output folder of the usual name takes a marker
+/// beside it only for a folder near it: its own, one below it, or one beside
+/// it in the folder that holds both, never one above.
+#[test]
+fn a_marker_beside_a_graph_elsewhere_names_a_folder_near_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = graphicle::extractors::resolution::resolved(dir.path());
+    let project = base.join("project");
+    let examples = project.join("examples");
+    for folder in [&examples, &project.join("src"), &examples.join("sub")] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    let root = |folder: &Path, marker: &Path| {
+        fs::write(folder.join(".graphicle_root"), marker.display().to_string()).unwrap();
+        graphicle::sections::section_root(&folder.join("graph.json"))
+    };
+    for near in [
+        &examples,
+        &examples.join("sub"),
+        &project,
+        &project.join("src"),
+    ] {
+        assert_eq!(&root(&examples, near), near);
+    }
+    for far in [&base, base.parent().unwrap(), Path::new("/")] {
+        assert_eq!(root(&examples, far), examples);
+    }
+    // A graph at the top of a checkout: what lies beside it is another
+    // project.
+    fs::create_dir(base.join("other")).unwrap();
+    assert_eq!(root(&project, &base.join("other")), base.join("other"));
+    fs::create_dir(project.join(".git")).unwrap();
+    assert_eq!(root(&project, &base.join("other")), project);
+    assert_eq!(root(&project, &project.join("src")), project.join("src"));
+}
