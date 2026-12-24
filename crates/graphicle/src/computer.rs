@@ -808,6 +808,14 @@ pub async fn see(store: &crate::store::Store, config: &model::Config, args: Args
             started.format("%Y%m%dT%H%M%SZ")
         ))
     });
+    // The current folder may be a repository's: a folder the user did not
+    // name is not one a link of it leads to.
+    if args.out.is_none() && out.is_symlink() {
+        return Err(Error::bad(format!(
+            "{} is a symbolic link: name the folder with --out",
+            out.display()
+        )));
+    }
     std::fs::create_dir_all(&out)
         .map_err(|e| Error::bad(format!("Cannot make {}: {e}", out.display())))?;
     let out = out.canonicalize().unwrap_or(out);

@@ -292,7 +292,7 @@ fn deterministic(store: &Store, target: &Target, dir: &Path, args: &Args) -> Res
                 None => gone.push(json!({"article":slug})),
             }
             let path = dir.join(format!("{slug}.md"));
-            let Ok(text) = std::fs::read_to_string(&path) else {
+            let Ok(text) = project_wiki::read_file(&path) else {
                 missing.push(json!({"article":slug}));
                 continue;
             };
@@ -382,7 +382,7 @@ pub fn proposal_name(path: &str, first: usize) -> String {
 /// Write the patch `text` proposed for `path` from line `first` in the
 /// folder `proposals`; its path. It goes through a new file renamed into
 /// place, so a symbolic link committed at its name is replaced, never
-/// followed.
+/// followed; `proposals` itself is refused when it is a link.
 pub fn write_proposal(proposals: &Path, path: &str, first: usize, text: &str) -> Result<PathBuf> {
     write_proposal_mode(proposals, path, first, text, false)
 }
@@ -394,6 +394,12 @@ fn write_proposal_mode(
     text: &str,
     private: bool,
 ) -> Result<PathBuf> {
+    if proposals.is_symlink() {
+        return Err(Error::bad(format!(
+            "{} is a symbolic link, and Graphicle writes no patch through it: remove the link",
+            proposals.display()
+        )));
+    }
     std::fs::create_dir_all(proposals)?;
     if private {
         project_wiki::restrict_dir(proposals)?;
@@ -1156,6 +1162,52 @@ mod tests {
         // Changed since the sync.
         std::fs::write(dir.path().join("a.py"), "x = 2\n").unwrap();
         assert_eq!(files.read("a.py"), None);
+    }
+
+    /// A synced file that is now a link out of the folder is not read, even
+    /// when the bytes there are the ones last synced.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_folder_is_not_read() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::TempDir::new().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let folder = top.join("project");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(top.join("a.py"), "x = 1\n").unwrap();
+        std::fs::write(folder.join("b.py"), "x = 1\n").unwrap();
+        symlink(top.join("a.py"), folder.join("a.py")).unwrap();
+        symlink("b.py", folder.join("c.py")).unwrap();
+        symlink(format!("/{}/b.py", folder.display()), folder.join("d.py")).unwrap();
+        let synced = graphicle_memory::text::sha256(b"x = 1\n");
+        let files = Files {
+            folder: Some(&folder),
+            heads: ["a.py", "b.py", "c.py", "d.py"]
+                .map(|path| (path.to_string(), synced.clone()))
+                .into(),
+        };
+        assert_eq!(files.read("a.py"), None);
+        assert_eq!(files.read("d.py"), None);
+        assert_eq!(files.read("b.py").as_deref(), Some("x = 1\n"));
+        assert_eq!(files.read("c.py").as_deref(), Some("x = 1\n"));
+    }
+
+    /// Patches are not written through a linked `proposals` folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_proposals_folder_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let proposals = dir.path().join("proposals");
+        std::os::unix::fs::symlink(&outside, &proposals).unwrap();
+        for private in [false, true] {
+            let refused = write_proposal_mode(&proposals, "docs/a.md", 1, "x", private)
+                .unwrap_err()
+                .message;
+            assert!(refused.contains("symbolic link"), "{refused}");
+        }
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
     }
 
     #[test]

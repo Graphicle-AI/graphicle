@@ -318,6 +318,49 @@ pub fn namespace_folder_name(namespace: &str) -> String {
     format!("{prefix}~{}", &hash[..12])
 }
 
+/// The engine's output folder of a project in `folder`: `GRAPHICLE_OUT` when
+/// it is set, else `.graphicle`.
+fn engine_folder(folder: &Path) -> PathBuf {
+    folder.join(
+        std::env::var("GRAPHICLE_OUT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| ".graphicle".into()),
+    )
+}
+
+/// Refuse the wiki's own place `dir` for a project in `folder` when a folder
+/// of it is a symbolic link (a Windows junction too), which a repository can
+/// carry: the wiki would be read and written wherever it leads. The
+/// project's folder itself, and an output folder that `GRAPHICLE_OUT` puts
+/// elsewhere, are the user's choice. Nothing behind a link is looked at.
+fn refuse_linked_place(folder: &Path, dir: &Path) -> Result<()> {
+    let within = |base: &Path| {
+        dir.strip_prefix(base).ok().filter(|rest| {
+            rest.components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+        })
+    };
+    let engine = engine_folder(folder);
+    let Some((base, rest)) = within(folder)
+        .map(|rest| (folder, rest))
+        .or_else(|| within(&engine).map(|rest| (engine.as_path(), rest)))
+    else {
+        return Err(Error::bad("The wiki's folder is not a plain path"));
+    };
+    let mut path = base.to_path_buf();
+    for part in rest.components() {
+        path.push(part);
+        if path.is_symlink() {
+            return Err(Error::bad(format!(
+                "{} is a symbolic link, and Graphicle neither reads nor writes the wiki through it: remove the link, name the folder with --out, or set GRAPHICLE_OUT",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The wiki's folder: `out`, else `.graphicle/wiki/written` (the engine's
 /// output folder, `GRAPHICLE_OUT` when set) in the project's folder, or
 /// `.graphicle/wiki/namespaces/<folder>/written` for a key with a memory
@@ -331,11 +374,7 @@ pub fn folder_of(target: &Target, out: Option<&Path>) -> Result<(PathBuf, bool)>
             "This project has no synced folder here: name the wiki's folder with --out",
         ));
     };
-    let engine = std::env::var("GRAPHICLE_OUT")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| ".graphicle".into());
-    let wiki = folder.join(engine).join("wiki");
+    let wiki = engine_folder(folder).join("wiki");
     Ok(match &target.namespace {
         Some(namespace) => (
             wiki.join("namespaces")
@@ -352,7 +391,9 @@ pub fn folder_of(target: &Target, out: Option<&Path>) -> Result<(PathBuf, bool)>
 /// namespace's private memory, so it may only go to the namespace's own
 /// folder: a folder of its choosing could be a shared wiki's, with the
 /// shared manifest. Every wiki command that takes `--out` (`build`,
-/// `update`, `check`) resolves its folder here.
+/// `update`, `check`) resolves its folder here. The wiki's own place is
+/// refused when a folder of it is a symbolic link; one the user names with
+/// `--out` may be one.
 pub fn wiki_folder(target: &Target, out: Option<&Path>) -> Result<(PathBuf, bool)> {
     if out.is_some()
         && let Some(namespace) = &target.namespace
@@ -363,7 +404,23 @@ pub fn wiki_folder(target: &Target, out: Option<&Path>) -> Result<(PathBuf, bool
             FOLDER
         )));
     }
-    folder_of(target, out)
+    let (dir, default_place) = folder_of(target, out)?;
+    if default_place && let Some(folder) = &target.folder {
+        refuse_linked_place(folder, &dir)?;
+    }
+    Ok((dir, default_place))
+}
+
+/// Read a file of the wiki; a symbolic link at its name is refused, not
+/// followed: this program writes none.
+pub(crate) fn read_file(path: &Path) -> std::io::Result<String> {
+    if path.is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is a symbolic link: remove it", path.display()),
+        ));
+    }
+    std::fs::read_to_string(path)
 }
 
 /// One code symbol of an area.
@@ -829,7 +886,7 @@ impl Manifest {
     /// refused: its names become paths.
     pub fn load(dir: &Path) -> Result<Option<Self>> {
         let path = dir.join(MANIFEST);
-        let text = match std::fs::read_to_string(&path) {
+        let text = match read_file(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -954,7 +1011,7 @@ fn write_atomic_mode(path: &Path, text: &str, private: bool) -> Result<()> {
 
 /// Write `text` to `path` unless it already holds it; whether it wrote.
 fn write_if_changed_mode(path: &Path, text: &str, private: bool) -> Result<bool> {
-    if std::fs::read_to_string(path).ok().as_deref() == Some(text) {
+    if read_file(path).ok().as_deref() == Some(text) {
         #[cfg(unix)]
         if private {
             use std::os::unix::fs::PermissionsExt;
@@ -977,8 +1034,12 @@ pub fn is_article(text: &str) -> bool {
 }
 
 /// Whether this program may write `path`: it does not exist, or it is a
-/// file of the wiki this program wrote.
+/// file of the wiki this program wrote. A symbolic link is not, and is not
+/// followed.
 pub fn ours(path: &Path) -> bool {
+    if path.is_symlink() {
+        return false;
+    }
     match std::fs::read(path) {
         Ok(bytes) => std::str::from_utf8(&bytes).is_ok_and(is_article),
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
@@ -1671,7 +1732,7 @@ async fn write(store: &Store, config: &model::Config, args: WriteArgs, update: b
         .collect();
     for slug in &removed {
         let path = dir.join(format!("{slug}.md"));
-        if std::fs::read_to_string(&path).is_ok_and(|text| is_article(&text)) {
+        if read_file(&path).is_ok_and(|text| is_article(&text)) {
             std::fs::remove_file(&path)?;
         }
         manifest.articles.remove(slug);
@@ -1861,7 +1922,7 @@ async fn write(store: &Store, config: &model::Config, args: WriteArgs, update: b
     if default_place
         && !entries.is_empty()
         && let Some(parent) = dir.parent()
-        && !parent.join("index.md").exists()
+        && parent.join("index.md").symlink_metadata().is_err()
     {
         write_atomic_mode(&parent.join("index.md"), POINTER, private)?;
     }
@@ -2277,8 +2338,26 @@ fn hook(store: &Store, config: &model::Config, args: HookArgs) -> Result<()> {
         .ok_or_else(|| Error::bad(format!("{} is not in a Git repository", folder.display())))?;
     let hooks = repository.hooks.map_err(Error::bad)?;
     let path = hooks.join("post-commit");
-    let existing = std::fs::read_to_string(&path).ok();
     let on = args.state == "on";
+    // As setup leaves it: the file it names may serve other repositories.
+    if path.is_symlink() {
+        return Err(Error::bad(format!(
+            "{} is a symbolic link, so graphicle leaves it alone; in the file it names, {}",
+            path.display(),
+            if on {
+                format!(
+                    "add this line yourself: graphicle wiki update --project {} --quiet >/dev/null 2>&1 &",
+                    crate::git_hooks::quote(&folder.to_string_lossy())
+                )
+            } else {
+                format!(
+                    "remove the lines from {} to {HOOK_END} yourself",
+                    HOOK_START.trim_end()
+                )
+            }
+        )));
+    }
+    let existing = std::fs::read_to_string(&path).ok();
     let block = if on {
         // The cap must hold before a hook runs it.
         if !(args.max_cost.is_finite() && args.max_cost > 0.0) {
@@ -2750,6 +2829,76 @@ mod tests {
         // Reported usage counts at its price: 0.1 + 0.02.
         budget.add(&done(Some(100_000), Some(10_000)), 0.4);
         assert!((budget.spent - 0.92).abs() < 1e-12);
+    }
+
+    /// The wiki's own place is refused when a folder of it is a link, which
+    /// a repository can carry; the project's folder may be one, and so may a
+    /// folder the user names.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_wiki_folder_is_refused() {
+        use std::os::unix::fs::symlink;
+        for (linked, namespace) in [
+            (".graphicle", None),
+            (".graphicle/wiki", None),
+            (".graphicle/wiki/written", None),
+            (".graphicle/wiki/namespaces", Some("dev-a")),
+            (".graphicle/wiki/namespaces/dev-a", Some("dev-a")),
+            (".graphicle/wiki/namespaces/dev-a/written", Some("dev-a")),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let project = dir.path().join("project");
+            let outside = dir.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let link = project.join(linked);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let mut target = target_of(namespace);
+            target.folder = Some(project.clone());
+            assert!(wiki_folder(&target, None).is_ok(), "{linked}");
+            // To a folder, to nothing, and to another machine.
+            for to in [
+                outside.clone(),
+                dir.path().join("nothing"),
+                PathBuf::from(format!("/{}", outside.display())),
+            ] {
+                symlink(&to, &link).unwrap();
+                let refused = wiki_folder(&target, None).unwrap_err().message;
+                assert!(refused.contains("symbolic link"), "{linked}: {refused}");
+                assert!(refused.contains(linked), "{linked}: {refused}");
+                std::fs::remove_file(&link).unwrap();
+            }
+            // The project's folder itself is the user's choice.
+            let chosen = dir.path().join("chosen");
+            symlink(&project, &chosen).unwrap();
+            target.folder = Some(chosen);
+            assert!(wiki_folder(&target, None).is_ok(), "{linked}");
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let named = dir.path().join("named");
+        symlink(dir.path(), &named).unwrap();
+        assert!(wiki_folder(&target_of(None), Some(&named)).is_ok());
+    }
+
+    /// A link at the manifest's or an article's name is not read through,
+    /// and an article is not written over it.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_of_the_wiki_is_not_read() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::TempDir::new().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        let wiki = dir.path().join("wiki");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(&wiki).unwrap();
+        Manifest::default().save(&elsewhere, "p").unwrap();
+        symlink(elsewhere.join(MANIFEST), wiki.join(MANIFEST)).unwrap();
+        let refused = Manifest::load(&wiki).unwrap_err().message;
+        assert!(refused.contains("symbolic link"), "{refused}");
+        let article = elsewhere.join("a.md");
+        std::fs::write(&article, render("a", &json!({"reply":{}}), &[])).unwrap();
+        assert!(ours(&article));
+        symlink(&article, wiki.join("a.md")).unwrap();
+        assert!(!ours(&wiki.join("a.md")));
     }
 
     #[test]
