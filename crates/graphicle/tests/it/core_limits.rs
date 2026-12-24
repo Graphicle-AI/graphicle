@@ -797,3 +797,49 @@ fn two_hard_links_to_one_file_are_both_read() {
     assert_eq!(synced["files"], 2, "{synced}");
     assert_eq!(synced["bytes"], 2 * source.len(), "{synced}");
 }
+
+/// Git's index can name a file in a folder that is a link on disk (it was
+/// added before the link stood there, or the index came with the folder). The
+/// sync reads such a file no more than the walk does: it lies outside.
+#[cfg(unix)]
+#[test]
+fn a_tracked_file_behind_a_linked_folder_is_not_read() {
+    let mut f = Fixture::new(Limits::default());
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&f.root)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    f.write(".gitignore", "kept/\nlinked/\n");
+    f.write("kept/own.txt", "the project's own notes\n");
+    f.write("linked/deep/notes.txt", "a placeholder\n");
+    git(&[
+        "add",
+        "-f",
+        ".gitignore",
+        "kept/own.txt",
+        "linked/deep/notes.txt",
+    ]);
+    let elsewhere = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(elsewhere.path().join("deep")).unwrap();
+    std::fs::write(
+        elsewhere.path().join("deep/notes.txt"),
+        "somebody else's private notes\n",
+    )
+    .unwrap();
+    std::fs::rename(f.root.join("linked"), f.root.join("moved")).unwrap();
+    std::fs::remove_file(f.root.join("moved/deep/notes.txt")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), f.root.join("linked")).unwrap();
+    let synced = f.sync().unwrap();
+    assert_eq!(synced["tracked_ignored"], 1, "{synced}");
+    assert_eq!(synced["files"], 2, "{synced}");
+    assert!(!synced.to_string().contains("linked"), "{synced}");
+}

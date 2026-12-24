@@ -331,6 +331,7 @@ pub(crate) fn tracked_ignored(root: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
     let mut dot_ignore = DotIgnore::new(root);
+    let mut folders = OwnFolders::new(root);
     listed
         .split(|byte| *byte == 0)
         .filter_map(|path| std::str::from_utf8(path).ok())
@@ -341,6 +342,7 @@ pub(crate) fn tracked_ignored(root: &Path) -> Vec<PathBuf> {
                     .any(|part| SKIPPED_NAMES.contains(&part))
                 && !skipped_file(relative)
         })
+        .filter(|relative| folders.hold(relative))
         .filter(|relative| !dot_ignore.ignores(relative))
         .map(|relative| root.join(relative))
         // No link on the way leads to another machine (GHSA-g6c9-j4vm-mwq4):
@@ -350,6 +352,48 @@ pub(crate) fn tracked_ignored(root: &Path) -> Vec<PathBuf> {
                 && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
         })
         .collect()
+}
+
+/// Which folders below a project's folder are its own, looked at once each. A
+/// name that Git lists comes from the repository's index, which can hold a
+/// folder that is a link on disk: the file then lies elsewhere, and the walk
+/// follows no link.
+struct OwnFolders {
+    root: PathBuf,
+    seen: std::collections::HashMap<PathBuf, bool>,
+}
+
+impl OwnFolders {
+    fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            seen: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Whether `relative` is a plain name in folders of the project, none of
+    /// them a link.
+    fn hold(&mut self, relative: &str) -> bool {
+        use std::path::Component;
+        let path = Path::new(relative);
+        if !path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return false;
+        }
+        let mut folder = self.root.clone();
+        path.parent()
+            .into_iter()
+            .flat_map(Path::components)
+            .all(|part| {
+                folder.push(part);
+                // A linked folder ends the way, so nothing below it is looked at.
+                *self.seen.entry(folder.clone()).or_insert_with(|| {
+                    std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir())
+                })
+            })
+    }
 }
 
 /// The `.ignore` files of a folder, read once each: the walk honours them
