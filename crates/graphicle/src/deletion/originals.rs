@@ -41,7 +41,7 @@ fn left(db: &Connection) -> Result<Vec<Value>> {
 
 /// See the module documentation. Returns how many files were removed.
 pub(crate) fn remove_left(store: &Store) -> Result<usize> {
-    if store.read(left)?.is_empty() {
+    if store.read(|db| left(db))?.is_empty() {
         return Ok(0);
     }
     let removed = store.transaction(|db| {
