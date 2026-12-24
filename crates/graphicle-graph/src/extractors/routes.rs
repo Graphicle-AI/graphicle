@@ -1691,7 +1691,7 @@ fn freshly_mounts(path: &Path) -> bool {
     let Some((tag, language)) = language(path) else {
         return false;
     };
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(bytes) = crate::fsutil::read_local(path) else {
         return false;
     };
     MOUNT_TEXT.is_match(&bytes)
@@ -2295,7 +2295,7 @@ impl StoredMounts {
         self.routes
             && changed
                 .iter()
-                .any(|p| self.files.contains(&lexical(p)) || (p.is_file() && freshly_mounts(p)))
+                .any(|p| self.files.contains(&lexical(p)) || freshly_mounts(p))
     }
 }
 

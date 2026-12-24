@@ -702,3 +702,78 @@ fn a_pdf_form_that_draws_itself_is_not_read() {
         ""
     );
 }
+
+/// A manifest that is asked for beside the scanned files or above the project
+/// is not read through a link to another machine, and is through any other
+/// (`go.mod` and `conf.py`: tests/linked_inputs.rs).
+#[test]
+fn a_file_beside_the_sources_is_not_read_through_a_link_to_another_machine() {
+    let p = Project::new();
+    let write = |name: &str, text: &str| {
+        let path = p.elsewhere.join(name);
+        fs::write(&path, text).unwrap();
+        path
+    };
+    let linked = |name: &str, target: &Path, ask: &dyn Fn() -> bool| {
+        let link = p.root.join(name);
+        let mut found = vec![];
+        for spelled in [remote(target), text(target)] {
+            symlink(spelled, &link).unwrap();
+            crate::fsutil::forget_link_checks();
+            found.push(ask());
+            fs::remove_file(&link).unwrap();
+        }
+        assert_eq!(found, [false, true], "{name}");
+    };
+    fs::create_dir(p.root.join("lib")).unwrap();
+    for (name, text) in [
+        ("pnpm-workspace.yaml", "packages: []\n"),
+        ("package.json", r#"{"workspaces":["lib"]}"#),
+    ] {
+        let file = write(name, text);
+        linked(name, &file, &|| {
+            crate::watch_gate::workspace_above(&p.root.join("lib"))
+        });
+    }
+    let providers = write("providers.json", "{}");
+    linked("providers.json", &providers, &|| {
+        let mut said = crate::build::Diagnostics::default();
+        let mut settings = crate::llm_config::Configuration::builtins(Default::default());
+        let (none, local) = (p.root.join("none"), p.root.join("providers.json"));
+        settings.load_custom(&none, &local, &mut said);
+        !said.stderr.is_empty()
+    });
+    let pubspec = write("pubspec.yaml", "name: shop\n");
+    linked("pubspec.yaml", &pubspec, &|| {
+        crate::extractors::precise_dart::pubspec_name(&p.root).is_some()
+    });
+}
+
+/// The module resolver of `--precise` looks at no file on another machine,
+/// whether an import names it or a package or a configuration is a link.
+#[cfg(feature = "precise-js")]
+#[test]
+fn an_import_of_a_file_on_another_machine_is_not_looked_for() {
+    let p = Project::new();
+    let module = p.elsewhere.join("a.js");
+    fs::write(&module, "export function far() { return 1; }\n").unwrap();
+    let calls = |import: &str| {
+        crate::fsutil::forget_link_checks();
+        let path = p.root.join("b.js");
+        fs::write(
+            &path,
+            format!(
+                "import {{ far }} from '{import}';\nexport function near() {{ return far(); }}\n"
+            ),
+        )
+        .unwrap();
+        crate::extractors::precise_js::resolves(&path, import)
+    };
+    assert!(!calls(&remote(&p.elsewhere.join("a"))));
+    assert!(calls(&text(&p.elsewhere.join("a"))));
+    symlink(remote(&p.elsewhere), p.root.join("linked")).unwrap();
+    assert!(!calls("./linked/a"));
+    fs::remove_file(p.root.join("linked")).unwrap();
+    symlink(&p.elsewhere, p.root.join("linked")).unwrap();
+    assert!(calls("./linked/a"));
+}

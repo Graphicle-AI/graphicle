@@ -646,7 +646,9 @@ fn oxc_depth_bound(tree: &tree_sitter::Tree, stop: usize) -> usize {
 }
 
 fn summarize_file(path: &Path, key: String) -> Option<Summary> {
-    let source = std::fs::read_to_string(path).ok()?;
+    // Read as the extractors read it: not through a link to another machine.
+    let source = super::parse_cache::read(path).ok()?;
+    let source = std::str::from_utf8(&source).ok()?.to_owned();
     // A file nested past the depth limit is skipped here too (the main pass
     // has skipped it already when it was extracted in this run).
     if let Some(depth) = too_deep(path, &source) {
@@ -723,10 +725,53 @@ fn summarize_all(files: &[(PathBuf, String)]) -> Vec<Summary> {
     slots.into_iter().map(|(_, s)| s).collect()
 }
 
-fn resolver(tsconfig: Option<PathBuf>) -> oxc_resolver::Resolver {
+/// The files the module resolver looks at: those of this computer or of the
+/// share the user chose. An import can name any path, and a package or a
+/// `tsconfig.json` can be a link; one that leads to another machine is not
+/// there for the resolver ([`crate::fsutil::may_follow`],
+/// GHSA-g6c9-j4vm-mwq4).
+struct LocalFiles;
+
+impl LocalFiles {
+    fn admit(path: &Path) -> std::io::Result<&Path> {
+        if crate::fsutil::may_follow(path) {
+            Ok(path)
+        } else {
+            Err(std::io::ErrorKind::NotFound.into())
+        }
+    }
+}
+
+impl oxc_resolver::FileSystem for LocalFiles {
+    fn new() -> Self {
+        Self
+    }
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        std::fs::read(Self::admit(path)?)
+    }
+    fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+        oxc_resolver::FileSystemOs::read_to_string(Self::admit(path)?)
+    }
+    fn metadata(&self, path: &Path) -> std::io::Result<oxc_resolver::FileMetadata> {
+        oxc_resolver::FileSystemOs::metadata(Self::admit(path)?)
+    }
+    fn symlink_metadata(&self, path: &Path) -> std::io::Result<oxc_resolver::FileMetadata> {
+        oxc_resolver::FileSystemOs::symlink_metadata(Self::admit(path)?)
+    }
+    fn read_link(&self, path: &Path) -> Result<PathBuf, oxc_resolver::ResolveError> {
+        oxc_resolver::FileSystemOs::read_link(Self::admit(path)?)
+    }
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        oxc_resolver::FileSystemOs::canonicalize(Self::admit(path)?)
+    }
+}
+
+type Resolver = oxc_resolver::ResolverGeneric<LocalFiles>;
+
+fn resolver(tsconfig: Option<PathBuf>) -> Resolver {
     use oxc_resolver::{ResolveOptions, TsconfigDiscovery, TsconfigOptions, TsconfigReferences};
     let strings = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-    oxc_resolver::Resolver::new(ResolveOptions {
+    Resolver::new(ResolveOptions {
         extensions: strings(&[
             ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json",
         ]),
@@ -748,6 +793,14 @@ fn resolver(tsconfig: Option<PathBuf>) -> oxc_resolver::Resolver {
         symlinks: true,
         ..ResolveOptions::default()
     })
+}
+
+/// Whether the module `spec` that the file `from` imports is found
+/// (asked by src/shipped_paths_tests.rs, which are tests for Unix).
+#[cfg(all(test, unix))]
+pub(crate) fn resolves(from: &Path, spec: &str) -> bool {
+    let folder = from.parent().unwrap_or(from);
+    resolver(None).resolve(folder, spec).is_ok()
 }
 
 /// Graph nodes by file and name, and methods by class.
@@ -829,10 +882,10 @@ impl<'g> Index<'g> {
 struct Resolve<'a> {
     summaries: &'a [Summary],
     by_path: FxHashMap<PathBuf, usize>,
-    resolver: oxc_resolver::Resolver,
+    resolver: Resolver,
     /// The scan root's tsconfig.json, for files whose nearest tsconfig does
     /// not carry the project's `paths` (what `tsc -p <root>` sees).
-    root_resolver: Option<oxc_resolver::Resolver>,
+    root_resolver: Option<Resolver>,
     modules: FxHashMap<(usize, String), Option<usize>>,
 }
 
@@ -848,7 +901,7 @@ impl Resolve<'_> {
             .find_map(|resolver| {
                 let resolved = resolver.resolve(dir, spec).ok()?;
                 let path = resolved.path();
-                let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                let path = super::resolution::resolved(path);
                 self.by_path.get(&path).copied()
             });
         self.modules.insert(key, found);
@@ -960,7 +1013,7 @@ pub fn resolve(
         .iter()
         .filter_map(|(p, key)| {
             let i = *key_index.get(key.as_str())?;
-            Some((p.canonicalize().unwrap_or_else(|_| p.clone()), i))
+            Some((super::resolution::resolved(p), i))
         })
         .collect();
     let mut r = Resolve {
@@ -968,7 +1021,7 @@ pub fn resolve(
         by_path,
         resolver: resolver(None),
         root_resolver: Some(root.join("tsconfig.json"))
-            .filter(|p| p.is_file())
+            .filter(|p| crate::inputs::is_file(p))
             .map(|p| resolver(Some(p))),
         modules: FxHashMap::default(),
     };

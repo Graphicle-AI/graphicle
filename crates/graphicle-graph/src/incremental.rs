@@ -224,9 +224,15 @@ fn configuration(paths: &[PathBuf], root: &Path) -> Result<Vec<(String, String)>
     configs
         .into_iter()
         .map(|p| {
-            let hash = match std::fs::read(&p) {
+            // One that is a link to another machine is read by no pass.
+            let hash = match crate::fsutil::read_local(&p) {
                 Ok(b) => format!("{:x}", Sha256::digest(b)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "missing".into(),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || crate::fsutil::is_refusal(&e) =>
+                {
+                    "missing".into()
+                }
                 Err(e) => return Err(e.into()),
             };
             Ok((cache::relative(&p, root)?, hash))

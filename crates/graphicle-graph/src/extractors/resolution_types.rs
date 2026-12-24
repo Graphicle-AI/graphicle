@@ -57,7 +57,7 @@ fn go_package_clause(path: &Path) -> Option<String> {
     static PACKAGE: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
         regex::bytes::Regex::new(r"(?m)^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
     });
-    let source = std::fs::read(path).ok()?;
+    let source = crate::fsutil::read_local(path).ok()?;
     let clean = COMMENT.replace_all(&source, &b" "[..]);
     let m = PACKAGE.captures(&clean)?;
     Some(String::from_utf8_lossy(&m[1]).into_owned())
@@ -1654,10 +1654,15 @@ impl GoMod {
         });
         let gm = dir.join("go.mod");
         crate::inputs::content(&gm);
-        if !gm.is_file() {
+        // Not through a link to another machine (GHSA-g6c9-j4vm-mwq4): the
+        // scan lists no `go.mod`, so nothing asked before.
+        if !crate::inputs::is_file(&gm) {
             return GoMod::Absent;
         }
-        let Ok(raw) = std::fs::read_to_string(gm) else {
+        let Some(raw) = crate::fsutil::read_local(&gm)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        else {
             return GoMod::Unusable;
         };
         MODULE
