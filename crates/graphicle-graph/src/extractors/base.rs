@@ -557,11 +557,15 @@ pub fn in_time() {
     let step = STEPS.get().wrapping_add(1);
     STEPS.set(step);
     if step & 0xff == 0 {
-        give_up_when_late();
+        checkpoint();
     }
 }
 
-fn give_up_when_late() {
+/// [`in_time`] with a look at the clock each time. Called for each match of a
+/// pattern in a loop: where one alternative finds no end (an open comment)
+/// and another matches, every match is found only after a look at the whole
+/// rest of the text.
+pub fn checkpoint() {
     if FILE_ENDS
         .get()
         .is_some_and(|ends| std::time::Instant::now() > ends)

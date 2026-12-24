@@ -192,6 +192,7 @@ static P: LazyLock<Patterns> = LazyLock::new(|| Patterns {
 fn captures<'a>(pattern: &Regex, text: &'a str) -> Result<Vec<fancy_regex::Captures<'a>>> {
     pattern
         .captures_iter(text)
+        .inspect(|_| super::base::checkpoint())
         .map(|r| r.map_err(crate::Error::from))
         .collect()
 }

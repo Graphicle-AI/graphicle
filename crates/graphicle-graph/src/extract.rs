@@ -4463,21 +4463,31 @@ mod tests {
     #[test]
     fn a_file_past_its_time_is_left_out() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("Many.java");
         let fields = (0..400)
             .map(|i| format!("  Other{i} field{i};\n"))
             .collect::<String>();
-        std::fs::write(&path, format!("class Many {{\n{fields}}}\n")).unwrap();
-        {
-            let _over = extractors::base::FileTime::of(std::time::Duration::ZERO);
-            let refused = extract_file_here(&path, None);
-            assert_eq!(refused["error"], "reading the file takes too long");
-            assert_eq!(refused[CONTENT_FAILURE], true);
-            assert_eq!(refused["nodes"], json!([]));
+        for (name, text, nodes) in [
+            ("Many.java", format!("class Many {{\n{fields}}}\n"), 400),
+            // Read by patterns: the clock is looked at for each match.
+            ("one.css", ".a:hover { color: red }\n".into(), 1),
+            ("one.dart", "// A class.\nclass A {}\n".into(), 1),
+        ] {
+            let path = temp.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            {
+                let _over = extractors::base::FileTime::of(std::time::Duration::ZERO);
+                let refused = extract_file_here(&path, None);
+                assert_eq!(
+                    refused["error"], "reading the file takes too long",
+                    "{name}"
+                );
+                assert_eq!(refused[CONTENT_FAILURE], true);
+                assert_eq!(refused["nodes"], json!([]));
+            }
+            let read = extract_file_here(&path, None);
+            assert!(read.get("error").is_none(), "{name}: {}", read["error"]);
+            assert!(read["nodes"].as_array().unwrap().len() > nodes, "{name}");
         }
-        let read = extract_file_here(&path, None);
-        assert!(read.get("error").is_none(), "{}", read["error"]);
-        assert!(read["nodes"].as_array().unwrap().len() > 400);
     }
 
     /// The failed sources whose failure their content decides: a YAML file

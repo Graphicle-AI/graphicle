@@ -104,6 +104,7 @@ fn blank_pseudos(prelude: &str) -> String {
     let bytes = work.as_bytes();
     let mut pos = 0;
     while pos <= work.len() {
+        super::base::checkpoint();
         let Some(m) = PSEUDO.captures_at(&work, pos) else {
             break;
         };
@@ -174,6 +175,7 @@ fn tokens(view: &str) -> Vec<(usize, &str)> {
         if !candidate {
             continue;
         }
+        super::base::in_time();
         let Some(m) = TOKEN.find(&view[i..]) else {
             continue;
         };

@@ -58,7 +58,10 @@ fn go_package_clause(path: &Path) -> Option<String> {
         regex::bytes::Regex::new(r"(?m)^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
     });
     let source = std::fs::read(path).ok()?;
-    let clean = COMMENT.replace_all(&source, &b" "[..]);
+    let clean = COMMENT.replace_all(&source, |_: &regex::bytes::Captures<'_>| {
+        super::base::checkpoint();
+        &b" "[..]
+    });
     let m = PACKAGE.captures(&clean)?;
     Some(String::from_utf8_lossy(&m[1]).into_owned())
 }

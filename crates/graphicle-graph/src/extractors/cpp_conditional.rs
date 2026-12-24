@@ -67,6 +67,7 @@ fn tokens(source: &[u8]) -> Vec<Token> {
     let mut out = vec![];
     let mut pos = 0;
     while let Some(c) = TOKEN.captures_at(source, pos) {
+        super::base::checkpoint();
         let m = c.get(0).unwrap();
         pos = m.end();
         if let Some(delimiter) = c.get(1) {
@@ -316,6 +317,7 @@ pub fn comment_and_literal_spans(source: &[u8]) -> Vec<(usize, usize)> {
     let mut spans = vec![];
     let mut pos = 0;
     while pos <= source.len() {
+        super::base::checkpoint();
         let Some(c) = TOKEN.captures_at(source, pos) else {
             break;
         };
