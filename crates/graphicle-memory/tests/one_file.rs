@@ -1,9 +1,9 @@
 //! What becomes of a file that is too deep, too long or odd: it is kept and
 //! named, and an ordinary file beside it reads as it always did.
+use graphicle::graph::Graph;
 use graphicle_memory::graph::cross_repo_imports::{
     ExportIndex, PackageManifest, link, package_identities, sources_below,
 };
-use graphicle_memory::graph::graph::Graph;
 use graphicle_memory::structure::analyze;
 use graphicle_memory::text;
 use serde_json::{Value, json};
