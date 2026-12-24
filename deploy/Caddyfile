@@ -1,3 +1,10 @@
+# Caddy's administration port is off: Caddy shares the network of the app, which
+# calls the addresses a workspace's owner sets. After a change to this file,
+# restart Caddy instead of reloading it.
+{
+	admin off
+}
+
 {$GRAPHICLE_DOMAIN} {
 	encode zstd gzip
 	request_body {

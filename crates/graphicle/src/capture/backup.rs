@@ -1,12 +1,14 @@
 //! The copy of the store made before stored turns are changed.
 use crate::store::Store;
 use crate::{Error, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 impl Store {
     /// The backup taken once per store before the turns earlier releases
     /// captured are changed: `graphicle-before-turn-upgrade` in the data
-    /// folder's `backups`. Taken now when there is none; its path.
+    /// folder's `backups`. Taken now when there is none; its path. The user is
+    /// told of it: it holds the turns as they were, also what is masked,
+    /// removed or forgotten in the store from then on.
     pub fn backup_before_upgrade(&self) -> Result<PathBuf> {
         let folder = crate::offboard::backup_path(self)?;
         let suffix = folder
@@ -19,6 +21,7 @@ impl Store {
         if path.is_file() {
             return Ok(path);
         }
+        remove_stopped(&folder);
         // Under its own name until it is whole and checked: a stopped backup
         // is never taken for one.
         let partial = folder.join(format!("turn-upgrade-{}.partial", crate::id()));
@@ -34,6 +37,65 @@ impl Store {
         } else {
             std::fs::rename(&partial, &path)?;
         }
+        eprintln!(
+            "graphicle: a copy of the store as it was before its captured turns are changed is at {}. It keeps their text unchanged, also what you forget later: delete it when you no longer need it",
+            path.display()
+        );
         Ok(path)
+    }
+}
+
+/// Removes the copies of backups that were stopped: ours by name, and older
+/// than any backup that may still run.
+fn remove_stopped(folder: &Path) {
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let ours = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("turn-upgrade-"))
+            .and_then(|rest| rest.strip_suffix(".partial"))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        let old = std::fs::symlink_metadata(entry.path()).is_ok_and(|file| {
+            file.is_file()
+                && file
+                    .modified()
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > day))
+        });
+        if ours && old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_backup_goes_with_the_next_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let kept = store.backup_before_upgrade().unwrap();
+        let folder = kept.parent().unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 60 * 60);
+        let place = |name: &str, aged: bool| {
+            let path = folder.join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            if aged {
+                file.set_modified(old).unwrap();
+            }
+            path
+        };
+        let stopped = place(&format!("turn-upgrade-{}.partial", crate::id()), true);
+        let running = place(&format!("turn-upgrade-{}.partial", crate::id()), false);
+        let another = place("turn-upgrade-my notes.partial", true);
+        // Nothing is taken again while the backup is there.
+        assert_eq!(store.backup_before_upgrade().unwrap(), kept);
+        assert!(stopped.exists());
+        std::fs::rename(&kept, folder.join("elsewhere")).unwrap();
+        assert_eq!(store.backup_before_upgrade().unwrap(), kept);
+        assert!(kept.is_file() && !stopped.exists());
+        assert!(running.exists() && another.exists());
     }
 }

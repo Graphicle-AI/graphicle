@@ -35,10 +35,21 @@ pub struct Statement {
 
 /// A speaker label opening a line, optionally after a bracketed tag such as
 /// `[March-15-2024 | Turn 0]`. A chat role may have its speaker's name beside
-/// it: `user (Ana): `.
+/// it: `user (Ana): `. The last two forms are the other labels a stored
+/// conversation has: a tool call and its output, whatever the tool's name
+/// holds (`tool mcp__docs2__read output: `), and a role of any one word, with
+/// or without a name (`agent-2: `, `observation (web): `). Without them such
+/// a line would go on with the user's turn above it.
 static TURN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*(?:\[[^\]\n]{0,80}\][ \t]*)?(?:((?i:user|human|me|assistant|ai|bot|model|system|tool|function|developer))[ \t]*\([^\n]{1,80}?\)|([A-Za-z][A-Za-z .'_-]{0,40}?))[ \t]*:[ \t]")
-        .unwrap()
+    Regex::new(concat!(
+        r"(?m)^[ \t]*(?:\[[^\]\n]{0,80}\][ \t]*)?(?:",
+        r"((?i:user|human|me|assistant|ai|bot|model|system|tool|function|developer))[ \t]*\([^\n]{1,80}?\)",
+        r"|([A-Za-z][A-Za-z .'_-]{0,40}?)",
+        r"|(?i:tool)[ \t][^\n]+?",
+        r"|\p{L}[\p{L}\p{N}._-]*(?:[ \t]\([^\n]+?\))?",
+        r")[ \t]*:[ \t]"
+    ))
+    .unwrap()
 });
 static INSTRUCTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:please[ ,]+)?(?:always|never|from now on|make sure (?:to|you)|whenever i ask|when i ask|remember to|do not ever|don't ever)\b").unwrap()
@@ -66,6 +77,26 @@ pub fn quoted(text: &str) -> std::borrow::Cow<'_, str> {
 /// Whether a conversation's `role` is the user's own.
 pub fn is_user(role: &str) -> bool {
     user_label(role)
+}
+
+/// The label of a conversation's turn: `role` or `role (name)`. A role that
+/// would not be read as a label again ([`TURN`]) stands as the name of a
+/// `speaker`, so that its turn is not taken for the end of another one.
+pub fn speaker(role: &str, name: &str) -> String {
+    let label = if name.is_empty() {
+        role.to_string()
+    } else {
+        format!("{role} ({name})")
+    };
+    let line = format!("{label}: ");
+    if TURN
+        .find(&line)
+        .is_some_and(|found| found.end() == line.len())
+    {
+        label
+    } else {
+        format!("speaker ({label})")
+    }
 }
 
 fn user_label(label: &str) -> bool {

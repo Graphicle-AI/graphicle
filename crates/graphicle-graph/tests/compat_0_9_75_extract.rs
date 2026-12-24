@@ -1322,13 +1322,17 @@ mod symbolless {
     fn warnings(fx: &Fixture, files: &[(&str, &str)]) -> Vec<String> {
         let _ = log::set_logger(&CAPTURE);
         log::set_max_level(log::LevelFilter::Warn);
-        WARNINGS.with(|w| w.borrow_mut().clear());
         let paths = files
             .iter()
             .map(|(rel, text)| fx.write(rel, text))
             .collect::<Vec<_>>();
-        fx.extract(&paths);
-        WARNINGS.with(|w| w.borrow().clone())
+        // An extraction moves to a thread with the parse stack, and warnings
+        // are kept per thread: it is called on such a thread.
+        graphicle::par::with_parse_stack(|| {
+            WARNINGS.with(|w| w.borrow_mut().clear());
+            fx.extract(&paths);
+            WARNINGS.with(|w| w.borrow().clone())
+        })
     }
 
     fn symbolless(warnings: &[String]) -> Vec<&String> {

@@ -98,6 +98,10 @@ impl Place {
             Some(Self { dir, alone: true })
         })
     }
+    /// The folder, to take what a program wrote there.
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
     /// Start `command` here. Call it after the command's own variables are
     /// set: the ones that name the folder Graphicle was started for go.
     pub fn enter(&self, command: &mut Command) {

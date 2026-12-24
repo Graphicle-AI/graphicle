@@ -1670,7 +1670,7 @@ where
             renewed["access_key"] = json!("saved in the private local session file");
             renewed["data_directory"] = json!(store.directory.as_ref());
             renewed["next"] = json!(
-                "Restart running Graphicle programs and agents, and give the new key to whatever used the old one. Members' keys (other_keys, newest first), connections, saved credentials and sign-in settings stay: somebody who had the old key could have added some, so look through them now"
+                "Restart running Graphicle programs and agents, and give the new key to whatever used the old one. Members' keys (other_keys, newest first), connections, model settings, search backends, the job queue's address, saved credentials and sign-in settings stay: somebody who had the old key could have added or changed some, so look through them now"
             );
             print(&renewed)
         }

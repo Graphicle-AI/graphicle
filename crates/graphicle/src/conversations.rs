@@ -37,7 +37,8 @@ fn label(value: &Value, what: &str, max: usize, applied: &mut Applied) -> Result
 }
 
 /// The turns of `messages`, each `role: text` or `role (name): text` and a
-/// blank line; a message left empty by the policy is dropped.
+/// blank line ([`standing::speaker`]); a message left empty by the policy is
+/// dropped.
 fn turns(messages: &Value, applied: &mut Applied) -> Result<String> {
     let messages = messages
         .as_array()
@@ -65,11 +66,7 @@ fn turns(messages: &Value, applied: &mut Applied) -> Result<String> {
         } else {
             standing::quoted(&content).into_owned()
         };
-        let speaker = if name.is_empty() {
-            role
-        } else {
-            format!("{role} ({name})")
-        };
+        let speaker = standing::speaker(&role, &name);
         text.push_str(&format!("{speaker}: {content}\n\n"));
     }
     Ok(text)

@@ -585,18 +585,66 @@ pub fn stats(db: &Connection, repository: &str) -> Result<Value> {
             "created_at": r["created_at"],
         })),
         "retention_defaults": Retention::from_env(),
-        "bytes_note": "content_bytes sums the text columns of the rows (+16 bytes/row); database_bytes_all_repositories is the SQLite file size, shared by every repository.",
+        "bytes_note": "content_bytes sums the text columns of the rows (+16 bytes/row); database_bytes_all_repositories is the SQLite file size, shared by every repository; only the workspace's owner is told.",
     }))
 }
 
 impl Store {
-    /// `graph.stats` (read): size and timing summary for one repository.
+    /// `graph.stats` (read): size and timing summary for one repository. The
+    /// links to projects the caller may not read are not counted, and the
+    /// size of the whole database is told to the owner only.
     pub fn graph_stats(&self, workspace: &str, token: &str, repository: &str) -> Result<Value> {
         self.authorized(workspace, token, "read", |db, p| {
             let repository = repo(db, p, repository)?;
-            stats(db, s(&repository, "id"))
+            let repository = s(&repository, "id");
+            let mut stats = stats(db, repository)?;
+            let hidden = hidden_cross_edges(db, p, repository)?;
+            for (count, field) in hidden.into_iter().zip(["rows", "content_bytes"]) {
+                let table = &mut stats["tables"]["cross_edges"][field];
+                *table = json!(table.as_i64().unwrap_or(0) - count);
+                if field == "content_bytes" {
+                    stats[field] = json!(stats[field].as_i64().unwrap_or(0) - count);
+                }
+            }
+            if p.role != "owner" {
+                stats["database_bytes_all_repositories"] = Value::Null;
+            }
+            Ok(stats)
         })
     }
+}
+
+/// The rows and content bytes, as [`stats`] counts them, of the cross-project
+/// edges between `repository` and projects that `p` may not read.
+fn hidden_cross_edges(
+    db: &Connection,
+    p: &crate::store::Principal,
+    repository: &str,
+) -> Result<[i64; 2]> {
+    let (_, table, filter, columns) = TABLES
+        .iter()
+        .find(|(name, ..)| *name == "cross_edges")
+        .expect("the table is listed");
+    let lengths = columns
+        .iter()
+        .map(|c| format!("coalesce(length({c}),0)"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let mut hidden = [0, 0];
+    for row in rows(
+        db,
+        &format!(
+            "SELECT CASE WHEN source_repository_id=?1 THEN target_repository_id ELSE source_repository_id END AS other, \
+             count(*) AS n,sum({lengths})+count(*)*16 AS bytes FROM {table} WHERE {filter} GROUP BY 1"
+        ),
+        [repository],
+    )? {
+        if !crate::graph_projection::repo_readable(db, p, s(&row, "other"))? {
+            hidden[0] += row["n"].as_i64().unwrap_or(0);
+            hidden[1] += row["bytes"].as_i64().unwrap_or(0);
+        }
+    }
+    Ok(hidden)
 }
 
 #[cfg(test)]

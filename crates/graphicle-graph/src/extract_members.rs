@@ -6409,16 +6409,27 @@ pub fn rust_associated_fn_calls<P: PerFile, E: Rec>(
         .iter()
         .map(|rc| rs(*rc, "caller_nid"))
         .collect::<FxHashSet<_>>();
-    // What each such caller calls, the calls bound above included.
-    let mut called: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // What each such caller calls by which name, the calls bound above
+    // included: a function may hold thousands of chains.
+    let label_of = |id: &str| {
+        by_id
+            .get(id)
+            .map(|n| s(n, "label").trim_matches(['(', ')']).to_string())
+    };
+    let mut called: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let known = edges_ro
         .iter()
         .filter(|e| rs(*e, "relation") == "calls")
         .map(|e| (rs(e, "source"), rs(e, "target")))
         .chain(added.iter().map(|e| (s(e, "source"), s(e, "target"))));
     for (src, tgt) in known {
-        if callers.contains(src) {
-            called.entry(src.into()).or_default().insert(tgt.into());
+        if callers.contains(src)
+            && let Some(label) = label_of(tgt)
+        {
+            called
+                .entry((src.into(), label))
+                .or_default()
+                .insert(tgt.into());
         }
     }
     for rc in chained {
@@ -6426,15 +6437,10 @@ pub fn rust_associated_fn_calls<P: PerFile, E: Rec>(
         let factory = rs(rc, "rust_chain_factory_callee");
         let found = match rs(rc, "rust_chain_factory_qualifier") {
             "" => called
-                .get(rs(rc, "caller_nid"))
+                .get(&(rs(rc, "caller_nid").into(), factory.into()))
                 .into_iter()
                 .flatten()
                 .map(String::as_str)
-                .filter(|id| {
-                    by_id
-                        .get(id)
-                        .is_some_and(|n| s(n, "label").trim_matches(['(', ')']) == factory)
-                })
                 .collect(),
             qualifier => methods_of(&owners_of(qualifier, caller_file), factory),
         };

@@ -215,16 +215,19 @@ pub fn run_gws_export(
         .parse::<i64>()
         .map_err(crate::Error::from)?;
     let params = json!({"fileId":file_id,"mimeType":mime_type});
-    let result = process::capture(
-        Command::new(executable)
-            .args(["drive", "files", "export", "--params"])
-            .arg(params.to_string())
-            .arg("-o")
-            .arg(output.file_name().ok_or("Missing output name")?)
-            .current_dir(parent),
-        Duration::from_secs(timeout.max(0) as u64),
-    )
-    .map_err(|e| format!("gws export failed for {file_id}: {e}"))?;
+    // It writes below the folder it starts in, and reads its settings from
+    // the first `.env` there or above: that folder is not the project's.
+    let place = crate::agent_cli::Place::new().map_err(crate::Error::from)?;
+    let name = output.file_name().ok_or("Missing output name")?;
+    let mut command = Command::new(executable);
+    command
+        .args(["drive", "files", "export", "--params"])
+        .arg(params.to_string())
+        .arg("-o")
+        .arg(name);
+    place.enter(&mut command);
+    let result = process::capture(&mut command, Duration::from_secs(timeout.max(0) as u64))
+        .map_err(|e| format!("gws export failed for {file_id}: {e}"))?;
     if !result.success {
         let bytes = if result.stderr.is_empty() {
             &result.stdout
@@ -239,6 +242,10 @@ pub fn run_gws_export(
             message.into()
         };
         return Err(format!("gws export failed for {file_id}: {message}").into());
+    }
+    let written = place.path().join(name);
+    if written.is_file() {
+        std::fs::copy(written, &output).map_err(crate::Error::from)?;
     }
     Ok(())
 }

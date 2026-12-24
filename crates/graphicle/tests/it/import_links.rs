@@ -1821,6 +1821,85 @@ fn a_waiting_link_job_runs_as_whoever_reads_the_whole_workspace() {
     assert!(state_of(&f, &f.key).finished);
 }
 
+/// A `link` job answers everybody's request for the workspace's links: it goes
+/// on under the owner's key when the key that queued it is revoked.
+#[test]
+fn a_link_job_outlives_the_key_that_queued_it() {
+    let f = Fixture::new();
+    let [lib, one] = ["lib", "one"].map(|name| f.register(name));
+    f.commit(&lib, &python("lib", "def load():\n    return 1\n", &[]));
+    let user = "from lib.core import load\n\ndef run():\n    return load()\n";
+    f.commit(&one, &python("one", user, &["lib"]));
+    f.project_all();
+    let member = f
+        .store
+        .grant(
+            &f.workspace,
+            &f.key,
+            &json!({"role": "collector", "label": "member"}),
+        )
+        .unwrap();
+    let db = f.store.connect().unwrap();
+    let hash = |key: &str| graphicle_memory::text::sha256(key.as_bytes());
+    db.execute(
+        "UPDATE am_jobs SET principal_hash=? WHERE kind='link'",
+        [hash(s(&member, "capability"))],
+    )
+    .unwrap();
+    f.store
+        .revoke(&f.workspace, &f.key, s(&member, "id"))
+        .unwrap();
+    assert_eq!(f.link_all().len(), 1);
+    assert_eq!(link_rows(&db, true).len(), 1);
+}
+
+/// `graph.stats` counts the links a key may read, and tells the size of the
+/// whole database to the owner only.
+#[test]
+fn a_project_is_counted_as_far_as_the_key_reads() {
+    let f = Fixture::new();
+    let [lib, one] = ["lib", "one"].map(|name| f.register(name));
+    f.commit(&lib, &python("lib", "def load():\n    return 1\n", &[]));
+    let user = "from lib.core import load\n\ndef run():\n    return load()\n";
+    f.commit(&one, &python("one", user, &["lib"]));
+    f.project_all();
+    f.link_all();
+    let member = f
+        .store
+        .grant(
+            &f.workspace,
+            &f.key,
+            &json!({"role": "reader", "label": "member"}),
+        )
+        .unwrap();
+    let counts = |key: &str, project: &str| {
+        let stats = f.store.graph_stats(&f.workspace, key, project).unwrap();
+        (
+            stats["tables"]["cross_edges"]["rows"].as_i64().unwrap(),
+            stats["tables"]["cross_edges"]["content_bytes"]
+                .as_i64()
+                .unwrap()
+                > 0,
+            stats["database_bytes_all_repositories"].is_null(),
+        )
+    };
+    assert_eq!(counts(&f.key, &lib), (1, true, false));
+    assert_eq!(counts(s(&member, "capability"), &lib), (1, true, true));
+    let access = |project: &str, state: &str| {
+        f.store
+            .graph_access(
+                &f.workspace,
+                &f.key,
+                &json!({"repository_id": project, "credential_id": member["id"], "state": state}),
+            )
+            .unwrap();
+    };
+    access(&one, "revoked");
+    assert_eq!(counts(s(&member, "capability"), &lib), (0, false, true));
+    access(&one, "granted");
+    assert_eq!(counts(s(&member, "capability"), &lib), (1, true, true));
+}
+
 #[test]
 fn a_workspace_with_nothing_to_link_or_never_linked_is_not_behind() {
     let f = Fixture::new();

@@ -152,6 +152,35 @@ fn nobody_elses_line_is_taken_for_the_users_words() {
         texts(&packet, "standing"),
         ["Always quote it in full, please."]
     );
+    // `observer.context` reads what the user said where `compose` does.
+    let (documents, args) = f
+        .store
+        .authorized_read(&f.w, &f.key, "read", |db, p| {
+            let repository = graphicle_runtime::store::repo(db, p, &f.r)?;
+            let documents = graphicle_runtime::memory::documents(db, &repository, p)?;
+            assert!(documents.iter().any(|d| s(d, "content") == readme));
+            let args = json!({"question":"What should you always run, send or quote?",
+                "standing":true,"conflicts":true,"outline_items":20});
+            let told = graphicle_runtime::observer::context(db, &f.r, &documents, &args)?;
+            Ok((documents.len(), told))
+        })
+        .unwrap();
+    assert_eq!(documents, 2);
+    let said = |part: &str| -> Vec<String> {
+        args[part]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| s(item, "text").to_string())
+            .collect()
+    };
+    assert_eq!(said("standing"), ["Always quote it in full, please."]);
+    assert!(
+        said("outline")
+            .iter()
+            .all(|text| !text.contains("setup script")),
+        "{args}"
+    );
     // The words themselves are kept, marked as a quotation.
     let content: String = f
         .store
