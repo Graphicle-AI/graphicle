@@ -782,10 +782,12 @@ impl Store {
             if !crate::memory::acl_allows(&connector["config"]["acl"],p){return Err(Error::denied());}
             let source_id=args["source_id"].as_str().unwrap_or(name);
             if source_id.is_empty()||source_id.len()>500{return Err(Error::bad("Invalid document source ID"));}
+            let document=json!({"id":source_id,"title":name,"content":parsed["text"],"source_timestamp":args["source_timestamp"],"metadata":{"original_sha256":parsed["original_sha256"],"parser":parsed["parser"],"original_bytes":bytes.len(),"coordinates":parsed["coordinates"]}});
+            if crate::connectors::forgotten_here(db,&connector,&crate::connectors::namesakes(db,&connector)?,&document)?{return Err(Error::conflict("This document was forgotten, so it is not stored again. Import it with another source_id if it is another document"));}
             let full_id=format!("connector:{}:{source_id}",s(&connector,"id"));
             crate::connectors::original_room(db,s(&repository,"id"),&full_id,s(&parsed,"original_sha256"),bytes.len(),self.limits()?.retained_original_bytes)?;
             let scan=id();
-            crate::connectors::stage(db,&connector,&scan,&json!({"id":source_id,"title":name,"content":parsed["text"],"source_timestamp":args["source_timestamp"],"metadata":{"original_sha256":parsed["original_sha256"],"parser":parsed["parser"],"original_bytes":bytes.len(),"coordinates":parsed["coordinates"]}}))?;
+            crate::connectors::stage(db,&connector,&scan,&document)?;
             crate::connectors::snapshot_room(db,&connector,&scan)?;
             crate::connectors::activate(db,&connector,&scan,false,&std::collections::BTreeSet::new())?;
             crate::doc_links::after_sync(db,s(&repository,"id"),s(&connector,"id"),p)?;

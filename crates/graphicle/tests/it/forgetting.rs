@@ -1076,3 +1076,48 @@ async fn pruning_erases_the_text_of_documents_their_provider_deleted() {
     let back = f.import(&chat, &[("gone", gone.as_str())]);
     assert_eq!(back["imported"], 1, "{back:#}");
 }
+
+/// A forgotten document's original file is not stored again by an import of
+/// the same document, in its own source or in one of the same name.
+#[test]
+fn a_forgotten_documents_original_is_not_stored_again() {
+    use base64::Engine;
+    let f = Fixture::new();
+    let uploads = f.connector("Uploads");
+    let page = base64::engine::general_purpose::STANDARD
+        .encode("<html><body><p>The west entrance is closed.</p></body></html>");
+    let import = |connector: &str, id: &str| {
+        f.store.import_binary(
+            &f.workspace,
+            &f.key,
+            &f.args(
+                json!({"connector_id":connector,"name":"page.html","source_id":id,"base64":page}),
+            ),
+        )
+    };
+    let originals = || {
+        f.store
+            .connect()
+            .unwrap()
+            .query_row("SELECT count(*) FROM am_original_documents", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    import(&uploads, "plan").unwrap();
+    assert_eq!(originals(), 1);
+    f.maintain(
+        "source.forget",
+        json!({"connector_id":uploads,"document_ids":["plan"]}),
+    );
+    assert_eq!(originals(), 0);
+    let again = f.connector("Uploads");
+    for connector in [&uploads, &again] {
+        let refused = import(connector, "plan").unwrap_err().message;
+        assert!(refused.contains("was forgotten"), "{refused}");
+        assert_eq!(originals(), 0);
+    }
+    // Another document is another matter.
+    import(&uploads, "another").unwrap();
+    assert_eq!(originals(), 1);
+}

@@ -470,18 +470,11 @@ impl Store {
             let documents=args["documents"].as_array().filter(|v|v.len()<=5000).ok_or_else(||Error::bad("Expected at most 5,000 documents"))?;
             let mode=args["mode"].as_str().unwrap_or("delta");if !["delta","snapshot"].contains(&mode){return Err(Error::bad("Use delta or snapshot import mode"));}
             let scan=id();let mut seen=BTreeSet::new();let mut skipped=0;
-            // Sources of one name are one source to the callers that look it up by
-            // name (`reuse`): what was forgotten in one is not stored again by another
-            // that does not hold it.
-            let namesakes=rows(db,"SELECT id FROM am_connectors WHERE repository_id=? AND kind='jsonl' AND name=? AND id!=?",params![s(&repository,"id"),s(&connector,"name"),s(&connector,"id")])?;
+            let namesakes=namesakes(db,&connector)?;
             for (index,doc) in documents.iter().enumerate() {
                 let document=string(doc,"id",500)?;
                 if !seen.insert(document){return Err(Error::bad("Duplicate imported document ID"));}
-                let mut forgotten=crate::deletion::forgotten_document(db,s(&connector,"id"),doc)?;
-                if !forgotten && !namesakes.is_empty() && one(db,"SELECT id FROM am_connector_docs WHERE connector_id=? AND id=?",params![s(&connector,"id"),document])?.is_none() {
-                    for other in &namesakes {forgotten|=crate::deletion::forgotten(db,s(other,"id"),document)?;}
-                }
-                if forgotten {skipped+=1;continue;}
+                if forgotten_here(db,&connector,&namesakes,doc)? {skipped+=1;continue;}
                 // A caller that read a document and writes a changed copy names the text it
                 // read, so that it cannot undo a write that came between.
                 if let Some(expected)=doc["expected_sha256"].as_str() {
@@ -503,6 +496,51 @@ impl Store {
             Ok(reply)
         })
     }
+}
+/// The other JSONL sources with the name of `connector` in its project.
+/// Sources of one name are one source to the callers that look it up by name
+/// (`reuse`).
+pub(crate) fn namesakes(db: &Connection, connector: &Value) -> Result<Vec<Value>> {
+    rows(
+        db,
+        "SELECT id FROM am_connectors WHERE repository_id=? AND kind='jsonl' AND name=? AND id!=?",
+        params![
+            s(connector, "repository_id"),
+            s(connector, "name"),
+            s(connector, "id")
+        ],
+    )
+}
+/// Whether an incoming document of `connector` was forgotten and must not be
+/// stored again: in this source, or in one of its [`namesakes`] while this
+/// one does not hold it.
+pub(crate) fn forgotten_here(
+    db: &Connection,
+    connector: &Value,
+    namesakes: &[Value],
+    doc: &Value,
+) -> Result<bool> {
+    let own = s(connector, "id");
+    let document = s(doc, "id");
+    if crate::deletion::forgotten_document(db, own, doc)? {
+        return Ok(true);
+    }
+    if namesakes.is_empty()
+        || one(
+            db,
+            "SELECT id FROM am_connector_docs WHERE connector_id=? AND id=?",
+            params![own, document],
+        )?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    for other in namesakes {
+        if crate::deletion::forgotten(db, s(other, "id"), document)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 /// How every refusal of one connector document for its size or structure
 /// starts: a connector sync lists such a document under `skipped` with the
@@ -2206,6 +2244,10 @@ pub fn keep_original(
     let source = format!("connector:{}:{document}", s(remote.connector, "id"));
     // No room is about this document; any other failure here is the store's.
     jobs::guarded(&remote.worker.store, remote.job, |db, _, _| {
+        // Forgotten while it was fetched: its file is not kept either.
+        if crate::deletion::forgotten(db, s(remote.connector, "id"), document)? {
+            return Ok(Ok(()));
+        }
         let room = original_room(
             db,
             &remote.job.repository,
