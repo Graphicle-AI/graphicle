@@ -5,9 +5,9 @@
 use graphicle_memory::text::sha256;
 use graphicle_runtime::{
     db::{Connection, TransactionBehavior},
-    import_links, jobs, model,
+    graph_projection, import_links, jobs, model,
     serve_jobs::{self, ServeJobs},
-    store::{Store, s},
+    store::{Store, authorize_hash, s},
     sync_wait,
 };
 use serde_json::{Value, json};
@@ -817,7 +817,6 @@ fn one_link_job_of_a_workspace_runs_at_a_time_and_other_workspaces_go_on() {
     // No way to take a job offers the waiting one.
     assert!(f.store.lease_job().unwrap().is_none());
     assert!(f.store.peek_ready_kind().unwrap().is_none());
-    assert!(f.store.lease_link(&f.workspace).unwrap().is_none());
     assert!(f.store.lease_job_of_kind(&apart, "link").unwrap().is_none());
 
     let elsewhere = f.store.create_workspace("Elsewhere").unwrap();
@@ -845,11 +844,7 @@ fn one_link_job_of_a_workspace_runs_at_a_time_and_other_workspaces_go_on() {
 
     let result = jobs::run_link(&f.store, &running);
     f.store.finish_job(&running, result).unwrap();
-    let next = f
-        .store
-        .lease_link(&f.workspace)
-        .unwrap()
-        .expect("the job that waited");
+    let next = f.store.lease_job().unwrap().expect("the job that waited");
     assert_eq!(next.repository, apart);
 }
 
@@ -872,8 +867,7 @@ fn a_drain_leaves_its_link_to_a_process_that_is_linking() {
 
     let result = jobs::run_link(&f.store, &running);
     f.store.finish_job(&running, result).unwrap();
-    let ran = jobs::run_waiting_links(&f.store, &f.workspace).unwrap();
-    assert_eq!(kinds(&ran), ["link"], "{ran:?}");
+    assert_eq!(f.link_all().len(), 1);
     assert!(link_states(&f).is_empty(), "{:?}", link_states(&f));
     assert!(state_of(&f, &f.key).finished);
 }
@@ -967,6 +961,357 @@ fn a_project_that_moves_on_during_the_link_is_left_to_the_next_job() {
     assert!(links[0].get("changed_during_run").is_none(), "{}", links[0]);
     let rows = link_rows(&db, true);
     assert_eq!(aside(&db, true, || drop(f.link_full()), true), rows);
+}
+
+// ---------------------------------------------------------------------------
+// The workspace changes under a pass, and another pass has read the change
+
+/// Take `project` out of the workspace, and put it back: a pass that begins in
+/// between reads the workspace as it was before the project came, while the
+/// rows are those of a pass that has linked it.
+struct Hidden<'a> {
+    workspace: &'a str,
+    project: &'a str,
+}
+
+impl<'a> Hidden<'a> {
+    fn new(f: &'a Fixture, project: &'a str) -> Self {
+        let elsewhere = f.store.create_workspace("Elsewhere").unwrap();
+        let hidden = Self {
+            workspace: &f.workspace,
+            project,
+        };
+        hidden
+            .move_to(&f.store.connect().unwrap(), s(&elsewhere, "id"))
+            .unwrap();
+        hidden
+    }
+    fn move_to(&self, db: &Connection, workspace: &str) -> graphicle_runtime::Result<()> {
+        db.execute(
+            "UPDATE repo_projects SET workspace_id=? WHERE id=?",
+            [workspace, self.project],
+        )?;
+        Ok(())
+    }
+    fn back(&self, db: &Connection) -> graphicle_runtime::Result<()> {
+        self.move_to(db, self.workspace)
+    }
+}
+
+/// Run a pass, with `change` in the transaction of its write number `at`,
+/// before that writes.
+fn link_with_change(
+    f: &Fixture,
+    at: usize,
+    change: &dyn Fn(&Connection) -> graphicle_runtime::Result<()>,
+) -> Value {
+    let writes = Cell::new(0);
+    let summary = import_links::link(&f.store, &f.workspace, &f.principal(), &|db| {
+        writes.set(writes.get() + 1);
+        if writes.get() == at {
+            change(db)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(writes.get() >= at, "{} writes: {summary}", writes.get());
+    summary
+}
+
+/// Keep the files `project` has now in a table `name`.
+fn keep_files(db: &Connection, project: &str, name: &str) {
+    db.execute_batch(&format!(
+        "CREATE TABLE {name} AS SELECT * FROM repo_heads WHERE repository_id='{project}';"
+    ))
+    .unwrap();
+}
+
+/// Put `project` at the files kept as `name`, as a sync does.
+fn put_files(db: &Connection, project: &str, name: &str) -> graphicle_runtime::Result<()> {
+    db.execute("DELETE FROM repo_heads WHERE repository_id=?", [project])?;
+    db.execute(&format!("INSERT INTO repo_heads SELECT * FROM {name}"), [])?;
+    db.execute(
+        "UPDATE repo_projects SET generation=generation+1 WHERE id=?",
+        [project],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn a_project_that_comes_in_under_a_pass_keeps_the_links_into_it() {
+    let f = Fixture::new();
+    let other = f.register("other");
+    f.commit(&other, &python("other", "def walk():\n    return 1\n", &[]));
+    let user = f.register("user");
+    f.commit(
+        &user,
+        &python(
+            "user",
+            "from late.core import load\n\ndef run():\n    return load()\n",
+            &["late"],
+        ),
+    );
+    let late = f.register("late");
+    f.commit(&late, &python("late", "def load():\n    return 1\n", &[]));
+    f.project_all();
+    f.link_all();
+    let db = f.store.connect().unwrap();
+    let linked = link_rows(&db, true);
+    assert!(linked.iter().any(|row| row.contains(late.as_str())));
+
+    // The packages are written first, then `user`, which finds no `late`.
+    let hidden = Hidden::new(&f, &late);
+    let summary = link_with_change(&f, 2, &|db| hidden.back(db));
+    assert_eq!(link_rows(&db, true), linked, "{summary}");
+    assert_eq!(
+        ids(&summary["changed_during_run"]),
+        BTreeSet::from([user]),
+        "{summary}"
+    );
+    assert!(summary["followed_by"].is_string(), "{summary}");
+    assert_eq!(f.link_all().len(), 1);
+    assert_eq!(link_rows(&db, true), linked);
+    assert!(state_of(&f, &f.key).finished);
+}
+
+#[test]
+fn a_project_nested_in_another_under_a_pass_keeps_what_it_owns() {
+    let f = Fixture::new();
+    let db = f.store.connect().unwrap();
+    let sub = python("sublib", "def load():\n    return 1\n", &[]);
+    let mono = f.register("mono");
+    let mut files = python("mono", "def walk():\n    return 1\n", &[]);
+    files.extend(
+        sub.iter()
+            .map(|(path, text)| (format!("sub/{path}"), text.clone())),
+    );
+    f.commit(&mono, &files);
+    let user = f.register("user");
+    f.commit(
+        &user,
+        &python(
+            "user",
+            "from sublib.core import load\n\ndef run():\n    return load()\n",
+            &["sublib"],
+        ),
+    );
+    let nested = f.register("nested");
+    f.commit(&nested, &sub);
+    for (project, path) in [(&mono, "/work/mono"), (&nested, "/work/mono/sub")] {
+        db.execute(
+            "INSERT INTO repo_folders(workspace_id,folder_key,repository_id,path,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+            [
+                f.workspace.as_str(),
+                path,
+                project.as_str(),
+                path,
+                "2026-01-01",
+                "2026-01-01",
+            ],
+        )
+        .unwrap();
+    }
+    f.project_all();
+    f.link_all();
+    let linked = link_rows(&db, true);
+    assert!(
+        linked
+            .iter()
+            .any(|row| row.starts_with("gf_cross_edges") && row.contains(nested.as_str())),
+        "{linked:?}"
+    );
+    assert!(state_of(&f, &f.key).finished);
+
+    // `mono` exports its whole tree again: that is written first.
+    let hidden = Hidden::new(&f, &nested);
+    let summary = link_with_change(&f, 1, &|db| hidden.back(db));
+    assert_eq!(link_rows(&db, true), linked, "{summary}");
+    assert!(summary["followed_by"].is_string(), "{summary}");
+    assert_eq!(f.link_all().len(), 1);
+    assert_eq!(link_rows(&db, true), linked);
+    assert!(state_of(&f, &f.key).finished);
+}
+
+/// A pass that read `lib` before it changed is overtaken by one that linked
+/// the change, and stops after its first write.
+#[test]
+fn an_older_pass_does_not_put_back_an_older_index() {
+    let Shared { f, lib, .. } = shared();
+    let db = f.store.connect().unwrap();
+    keep_files(&db, &lib, "files_before");
+    f.commit(&lib, &python("lib", "def save():\n    return 1\n", &[]));
+    f.project_all();
+    f.link_all();
+    keep_files(&db, &lib, "files_after");
+    let stored = || -> (String, String) {
+        db.query_row(
+            "SELECT episode,export_index FROM gf_cross_link_state WHERE repository_id=?",
+            [&lib],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    let (after, rows) = (stored(), link_rows(&db, true));
+
+    put_files(&db, &lib, "files_before").unwrap();
+    let writes = Cell::new(0);
+    let stopped = import_links::link(&f.store, &f.workspace, &f.principal(), &|db| {
+        writes.set(writes.get() + 1);
+        if writes.get() > 1 {
+            return Err(graphicle_runtime::Error::conflict("stopped here"));
+        }
+        put_files(db, &lib, "files_after")
+    });
+    assert_eq!(stopped.unwrap_err().message, "stopped here");
+    assert_eq!(stored(), after);
+    assert_eq!(link_states(&f), ["queued"], "what it left is read again");
+    f.link_all();
+    assert_eq!((stored(), link_rows(&db, true)), (after, rows));
+    assert!(state_of(&f, &f.key).finished);
+}
+
+/// A sync goes back to earlier files while the `link` job of the change runs:
+/// the links stored still are those of the earlier files, but the job may be
+/// about to store the others.
+#[test]
+fn a_sync_back_while_a_link_runs_is_linked_after_it() {
+    let Shared { f, lib, .. } = shared();
+    let db = f.store.connect().unwrap();
+    let before = link_rows(&db, true);
+    f.commit(&lib, &python("lib", "def save():\n    return 1\n", &[]));
+    f.project_all();
+    let running = f
+        .store
+        .lease_job_excluding(&["project"])
+        .unwrap()
+        .expect("a link job");
+    f.commit(&lib, &python("lib", "def load():\n    return 1\n", &[]));
+    assert_eq!(link_states(&f), ["queued", "running"]);
+    let result = jobs::run_link(&f.store, &running);
+    f.store.finish_job(&running, result).unwrap();
+    f.link_all();
+    assert_eq!(link_rows(&db, true), before);
+    assert!(state_of(&f, &f.key).finished);
+}
+
+/// The same under a pass that ends early: the change makes a pull request's
+/// copy superfluous, and then one project alone has nothing to link.
+#[test]
+fn a_sync_back_under_a_pass_keeps_the_links_into_a_copy() {
+    let f = Fixture::new();
+    let db = f.store.connect().unwrap();
+    let app = f.register("app");
+    f.commit(
+        &app,
+        &python(
+            "app",
+            "from tools.core import load\n\ndef run():\n    return load()\n",
+            &["tools"],
+        ),
+    );
+    let copy = f.register("copy");
+    let tools = python("tools", "def load():\n    return 1\n", &[]);
+    f.commit(&copy, &tools);
+    f.store
+        .mark_pr_scratch(&f.workspace, &f.key, &copy)
+        .unwrap();
+    f.project_all();
+    f.link_all();
+    let linked = link_rows(&db, true);
+    assert!(linked.iter().any(|row| row.contains(copy.as_str())));
+    keep_files(&db, &app, "files_before");
+    let episode = f
+        .store
+        .read(|db| graph_projection::current_episode(db, &app))
+        .unwrap();
+
+    // Now the project itself is `tools`.
+    f.commit(&app, &tools);
+    f.project_all();
+    let running = f
+        .store
+        .lease_job_excluding(&["project"])
+        .unwrap()
+        .expect("a link job");
+    let summary = link_with_change(&f, 1, &|db| {
+        put_files(db, &app, "files_before")?;
+        let p = authorize_hash(db, &f.workspace, &f.principal(), "read")?;
+        import_links::enqueue_when_behind(db, &app, &p, &episode)?;
+        Ok(())
+    });
+    assert_eq!(link_rows(&db, true), linked, "{summary}");
+    f.store.finish_job(&running, Ok(json!({}))).unwrap();
+    assert_eq!(f.link_all().len(), 1, "{summary}");
+    assert_eq!(link_rows(&db, true), linked);
+}
+
+/// Random changes while other passes run beside the jobs, as `graph.link`
+/// does: once the jobs are done, the rows are those of a relink from nothing.
+fn random_changes_beside_other_passes(seed: u64, steps: usize) {
+    let f = Fixture::new();
+    let db = f.store.connect().unwrap();
+    let mut dice = Dice(seed);
+    let mut projects: Vec<(String, Model)> = Vec::new();
+    let mut passes = 0;
+    for step in 0..steps {
+        let comes = step % 3 == 0 && projects.len() < PACKAGES.len();
+        let pause = Duration::from_millis(dice.roll(60) as u64);
+        std::thread::scope(|scope| {
+            let beside = scope.spawn(|| {
+                std::thread::sleep(pause);
+                (0..3)
+                    .filter(|_| f.store.graph_link(&f.workspace, &f.key).is_ok())
+                    .count()
+            });
+            if comes {
+                let at = projects.len();
+                let mut model = Model::new(&mut dice, PACKAGES[at], at % 3 == 2);
+                for _ in 0..4 {
+                    apply(&mut dice, &mut model, Change::Import);
+                }
+                let id = f.register(&format!("project-{at}"));
+                f.commit(&id, &model.files());
+                projects.push((id, model));
+            }
+            for _ in 0..1 + dice.roll(2) {
+                let at = dice.roll(projects.len());
+                let (id, model) = &mut projects[at];
+                let before = model.clone();
+                let change = CHANGES[dice.roll(CHANGES.len())];
+                apply(&mut dice, model, change);
+                f.commit(id, &model.files());
+                f.project_all();
+                if dice.roll(3) == 0 {
+                    // Back again: no graph is built for that.
+                    *model = before;
+                    f.commit(id, &model.files());
+                }
+            }
+            f.project_all();
+            f.link_all();
+            passes += beside.join().unwrap();
+        });
+        f.link_all();
+        let rows = link_rows(&db, true);
+        assert_eq!(
+            rows,
+            aside(&db, true, || drop(f.link_full()), true),
+            "seed {seed}, step {step}"
+        );
+        let state = state_of(&f, &f.key);
+        assert!(state.finished, "seed {seed}, step {step}: {state:?}");
+    }
+    assert!(passes > steps, "{passes} passes ran beside the jobs");
+}
+
+#[test]
+fn random_changes_beside_other_passes_leave_the_rows_of_a_relink_seed_1() {
+    random_changes_beside_other_passes(0x9E37_79B9_7F4A_7C15, 24);
+}
+
+#[test]
+fn random_changes_beside_other_passes_leave_the_rows_of_a_relink_seed_2() {
+    random_changes_beside_other_passes(0xD1B5_4A32_D192_ED03, 24);
 }
 
 #[test]
