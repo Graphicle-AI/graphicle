@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.132 (2229fd58), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/__init__.py, graphify/__main__.py
 //! Graphicle graph engine: code and document knowledge graphs. It ports a
 //! pinned Graphify release (see NOTICE.md); migration coverage is explicit.
@@ -210,8 +210,8 @@ pub use wiki::to_wiki;
 /// This package's version: `--version`, the MCP server version and the
 /// stamp beside installed skills.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const UPSTREAM_COMMIT: &str = "2229fd5871a460d383406b889fe3ba1f7108a418";
-pub const UPSTREAM_VERSION: &str = "0.9.132";
+pub const UPSTREAM_COMMIT: &str = "93060102f482ff4c757344187fe51b0192bdc3ad";
+pub const UPSTREAM_VERSION: &str = "0.9.133";
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub fn dispatch(request: &Value) -> Result<Value> {

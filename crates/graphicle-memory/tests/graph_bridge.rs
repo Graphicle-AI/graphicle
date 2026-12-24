@@ -58,10 +58,10 @@ fn completed_engine_reports_coverage_and_rejects_unknown_operations() {
     let based_on = &info["based_on"];
     assert_eq!(based_on["complete_port"], true);
     assert_eq!(based_on["application_modules"], 112);
-    assert_eq!(based_on["upstream_version"], "0.9.132");
+    assert_eq!(based_on["upstream_version"], "0.9.133");
     assert_eq!(
         based_on["upstream_commit"],
-        "2229fd5871a460d383406b889fe3ba1f7108a418"
+        "93060102f482ff4c757344187fe51b0192bdc3ad"
     );
     assert_eq!(
         dispatch(json!({"operation":"graph.not_implemented"}))
