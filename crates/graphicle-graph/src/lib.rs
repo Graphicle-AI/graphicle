@@ -46,6 +46,9 @@ mod dedup_strings;
 pub mod detect;
 mod detect_documents;
 mod detect_ignore;
+/// How deep a PDF's pages and forms nest, asked before its text is read.
+#[doc(hidden)]
+pub mod pdf_forms;
 /// The checks that keep a path a scanned repository names from reaching
 /// another machine (GHSA-g6c9-j4vm-mwq4), for the program as well.
 pub mod path_guard {
