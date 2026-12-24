@@ -1348,8 +1348,9 @@ pub(crate) const GRAPH_WAIT: std::time::Duration = std::time::Duration::from_sec
 /// `run --wait` do before they queue: drain its projection work
 /// (`jobs::drain_projection`), and wait up to five minutes for a projection
 /// another process holds. The links are made here too, unless another process
-/// is linking the workspace, which then makes them next. Only a `queued` or `running` projection is waited
-/// for; any other report is returned as it is (a sync re-queues a failed
+/// is linking the workspace, which then makes them next. Only a `queued` or
+/// `running` projection is waited for; any other report is returned as it is
+/// (a sync re-queues a failed
 /// projection of its head set first). With `progress`, one line on standard
 /// error when a build starts and one when it ends. Returns
 /// [`graph_report`]'s report, with `status` `built` when the episode was

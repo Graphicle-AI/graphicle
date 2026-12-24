@@ -405,14 +405,20 @@ pub fn enqueue_projection(
     Ok(json!({"id":job_id,"state":"queued","kind":"project","episode":episode,"replayed":false}))
 }
 
-/// How often a running `project` job renews its 240 s lease: a projection that takes longer than the lease is then
-/// neither failed by its own lease check nor taken over by another process.
+/// How often a running `project` job renews its 240 s lease: a projection that
+/// takes longer than the lease is then neither failed by its own lease check
+/// nor taken over by another process.
 pub const LEASE_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How often a running `link` job renews its lease, besides at every project
 /// it writes. A sync that finds one running waits for a sign that its process
 /// lives ([`behind_a_link`]), so this is about how long it waits for it.
 pub const LINK_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long the process of a `link` job may give no sign of life before a sync
+/// that waits behind it takes it for dead ([`behind_a_link`]): longer than
+/// the releases up to 0.1.28 take between two, a minute.
+const LINK_SILENCE: std::time::Duration = std::time::Duration::from_secs(75);
 
 /// How long a lease lasts unless it is renewed.
 const LEASE: std::time::Duration = std::time::Duration::from_secs(240);
@@ -727,13 +733,16 @@ fn link_ahead(db: &Connection, repository: &str) -> Result<Option<(String, Strin
 /// that runs it, which takes what waits when it has finished
 /// ([`run_waiting_links`]), but only once that process has shown that it
 /// lives: it renewed its lease, or it finished. One that was killed leaves its
-/// lease behind, and this process may be the only one there is, so it waits
-/// until that lease has run out and then does the work itself.
+/// lease behind, and this process may be the only one there is, so after
+/// `silence` without a sign of life it ends that lease and does the work
+/// itself. Should the other process live after all, it finds its lease gone
+/// at its next write and stops.
 fn behind_a_link(
     store: &Store,
     repository: &str,
     stopped: &dyn Fn() -> bool,
     say: bool,
+    silence: std::time::Duration,
 ) -> Result<bool> {
     const LOOK: std::time::Duration = std::time::Duration::from_millis(250);
     let started = std::time::Instant::now();
@@ -760,14 +769,26 @@ fn behind_a_link(
             Some(_) => {}
             None => seen = Some(ahead),
         }
-        // No lease lasts longer; one that does was written by a machine whose
-        // clock is ahead.
-        if stopped() || started.elapsed() > LEASE + LINK_HEARTBEAT {
+        if stopped() {
             return Ok(false);
+        }
+        if started.elapsed() > silence
+            && let Some((job, lease)) = &seen
+        {
+            // Only the lease seen all the while: a renewed one stays.
+            when_free(store, || {
+                store.transaction(|db| {
+                    Ok(db.execute(
+                        "UPDATE am_jobs SET lease_until=? WHERE id=? AND kind='link' AND state='running' AND lease_until=?",
+                        params![now(), job, lease],
+                    )?)
+                })
+            })?;
+            return Ok(true);
         }
         if say && !said && started.elapsed() > LINK_HEARTBEAT + BEAT_WAIT {
             eprintln!(
-                "graphicle: waiting for another graphicle process to link the imports, at most until its lease ends..."
+                "graphicle: waiting for a sign of life from the graphicle process that links the imports, about a minute at most..."
             );
             said = true;
         }
@@ -907,7 +928,7 @@ fn drain(
     for owner in &linked {
         while !stopped() {
             let Some(job) = when_free(store, || store.lease_job_of_kind(owner, "link"))? else {
-                if behind_a_link(store, owner, &stopped, say)? {
+                if behind_a_link(store, owner, &stopped, say, LINK_SILENCE)? {
                     continue;
                 }
                 break;
@@ -2136,6 +2157,49 @@ fn validate_output(schema: &Value, value: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sync behind a `link` job leaves its own to that process when it
+    /// renews its lease, and ends the lease of one that gives no sign of life.
+    #[test]
+    fn a_link_job_whose_process_is_silent_is_taken_over() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let ws = store.create_workspace("Links").unwrap();
+        let workspace = s(&ws, "id").to_string();
+        let owner = s(&ws, "capability").to_string();
+        let [first, second] = ["first", "second"].map(|key| {
+            let project = store
+                .register(&workspace, &owner, &json!({"project_key":key,"name":key}))
+                .unwrap();
+            store
+                .authorized(&workspace, &owner, "read", |db, p| {
+                    enqueue_link(db, s(&project, "id"), p, key)
+                })
+                .unwrap();
+            // The first runs; the second then waits behind it.
+            let leased = store.lease_link(&workspace).unwrap();
+            assert_eq!(leased.is_some(), key == "first");
+            (s(&project, "id").to_string(), leased)
+        });
+        let running = first.1.unwrap();
+        let look = |silence| behind_a_link(&store, &second.0, &|| false, false, silence).unwrap();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(600));
+                store.transaction(|db| renew(db, &running)).unwrap();
+            });
+            assert!(!look(Duration::from_secs(60)), "its process lives");
+        });
+        let began = Instant::now();
+        assert!(look(Duration::from_secs(1)), "nothing from it for a second");
+        assert!(began.elapsed() >= Duration::from_secs(1));
+        let taken = store.lease_job_of_kind(&second.0, "link").unwrap();
+        assert!(taken.is_some(), "its lease has ended");
+        let error = store.transaction(|db| leased(db, &running)).unwrap_err();
+        assert!(error.message.contains("lease expired"), "{}", error.message);
+    }
 
     #[test]
     fn namespace_job_active_detects_deleted_job_and_revoked_key() {

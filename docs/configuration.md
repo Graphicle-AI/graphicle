@@ -1035,8 +1035,8 @@ One `link` job of a workspace runs at a time. A `graphicle sync` alone returns
 with its links made. One that comes in while another process links builds its
 project's graph and leaves its links to that process, which makes them next;
 it returns as soon as that process has shown that it still runs. When the
-process was killed, the sync waits until its lease has expired, within four
-minutes, and makes the links itself. `graphicle sync --wait` always returns
+process was killed, the sync waits 75 seconds for a sign of life and then makes
+the links itself. `graphicle sync --wait` always returns
 when the project's graph and the workspace's links are done. A `graph_link`
 call does not wait for a running job: both link, and neither undoes what the
 other linked. `graphicle status` has a line `Links` while the links are not
