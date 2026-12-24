@@ -364,7 +364,8 @@ words, builtins and ambiguous names never link. Conversations stored by the
 Python SDK's `Memory` facade and captured agent sessions are not read for
 links. The links are kept up to date by the workspace's `link` job, which runs
 after each graph build and connector sync (`graphicle sync` and `graphicle
-mcp` run it) and recomputes only the documents a change can reach: a changed
+mcp` run it, unless another process is linking the workspace, which then runs
+it next) and recomputes only the documents a change can reach: a changed
 document, a name it uses that changed, or the file a link points into.
 `graphicle call graph.link` runs it on request, and a store opened by a newer
 version that links differently queues it once. That job runs with the next

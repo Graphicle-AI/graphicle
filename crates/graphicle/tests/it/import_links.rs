@@ -770,6 +770,138 @@ fn a_link_renews_its_lease_with_every_project() {
     assert!(until() > leased);
 }
 
+/// `lib` changed and its `link` job is leased, as by a process that links;
+/// then `apart` changed, and its own `link` job waits behind it.
+fn one_behind_another() -> (Shared, jobs::Job) {
+    let shared = shared();
+    let f = &shared.f;
+    f.commit(
+        &shared.lib,
+        &python("lib", "def save():\n    return 1\n", &[]),
+    );
+    f.project_all();
+    let running = f
+        .store
+        .lease_job_excluding(&["project"])
+        .unwrap()
+        .expect("a link job");
+    f.commit(
+        &shared.apart,
+        &python("apart", "def run():\n    return 2\n", &[]),
+    );
+    (shared, running)
+}
+
+fn link_states(f: &Fixture) -> Vec<String> {
+    let db = f.store.connect().unwrap();
+    let mut states: Vec<String> = db
+        .prepare("SELECT state FROM am_jobs WHERE kind='link' AND state<>'complete'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    states.sort();
+    states
+}
+
+fn kinds(ran: &[Value]) -> Vec<&str> {
+    ran.iter().map(|job| s(job, "kind")).collect()
+}
+
+#[test]
+fn one_link_job_of_a_workspace_runs_at_a_time_and_other_workspaces_go_on() {
+    let (Shared { f, apart, .. }, running) = one_behind_another();
+    f.project_all();
+    assert_eq!(link_states(&f), ["queued", "running"]);
+    // No way to take a job offers the waiting one.
+    assert!(f.store.lease_job().unwrap().is_none());
+    assert!(f.store.peek_ready_kind().unwrap().is_none());
+    assert!(f.store.lease_link(&f.workspace).unwrap().is_none());
+    assert!(f.store.lease_job_of_kind(&apart, "link").unwrap().is_none());
+
+    let elsewhere = f.store.create_workspace("Elsewhere").unwrap();
+    let elsewhere = Fixture {
+        dir: TempDir::new().unwrap(),
+        store: f.store.clone(),
+        workspace: s(&elsewhere, "id").to_string(),
+        key: s(&elsewhere, "capability").to_string(),
+    };
+    let lib = elsewhere.register("lib");
+    elsewhere.commit(&lib, &python("lib", "def load():\n    return 1\n", &[]));
+    elsewhere.project_all();
+    assert_eq!(
+        f.store.peek_ready_kind().unwrap().as_deref(),
+        Some("link"),
+        "a worker finds the other workspace's job behind the waiting one"
+    );
+    let other = f.store.lease_job().unwrap().expect("its link job");
+    assert_eq!(
+        (other.kind.as_str(), other.workspace.as_str()),
+        ("link", elsewhere.workspace.as_str())
+    );
+    let result = jobs::run_link(&f.store, &other);
+    f.store.finish_job(&other, result).unwrap();
+
+    let result = jobs::run_link(&f.store, &running);
+    f.store.finish_job(&running, result).unwrap();
+    let next = f
+        .store
+        .lease_link(&f.workspace)
+        .unwrap()
+        .expect("the job that waited");
+    assert_eq!(next.repository, apart);
+}
+
+/// A drain that finds a link running whose process lives leaves its own to
+/// that process, which takes it when it has finished.
+#[test]
+fn a_drain_leaves_its_link_to_a_process_that_is_linking() {
+    let (Shared { f, apart, .. }, running) = one_behind_another();
+    let began = std::time::Instant::now();
+    let ran = jobs::with_lease_heartbeat(&f.store, &running, Duration::from_millis(500), || {
+        jobs::drain_projection(&f.store, &apart).unwrap()
+    });
+    assert_eq!(kinds(&ran), ["project"], "{ran:?}");
+    assert!(
+        began.elapsed() < Duration::from_secs(60),
+        "it needs a sign of life, not the end of the link: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(link_states(&f), ["queued", "running"]);
+
+    let result = jobs::run_link(&f.store, &running);
+    f.store.finish_job(&running, result).unwrap();
+    let ran = jobs::run_waiting_links(&f.store, &f.workspace).unwrap();
+    assert_eq!(kinds(&ran), ["link"], "{ran:?}");
+    assert!(link_states(&f).is_empty(), "{:?}", link_states(&f));
+    assert!(state_of(&f, &f.key).finished);
+}
+
+/// The lease of a process that died is waited out, not taken for a process
+/// that links: this drain may be the only one there is.
+#[test]
+fn a_drain_links_when_the_lease_of_a_dead_process_has_ended() {
+    let (Shared { f, apart, .. }, dead) = one_behind_another();
+    let until = (chrono::Utc::now() + chrono::Duration::seconds(5))
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    f.store
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE am_jobs SET lease_until=? WHERE id=?",
+            [&until, &dead.id],
+        )
+        .unwrap();
+    let ran = jobs::drain_projection(&f.store, &apart).unwrap();
+    assert!(graphicle_runtime::now() > until);
+    // Its own job, then the one whose process died.
+    assert_eq!(kinds(&ran), ["project", "link", "link"], "{ran:?}");
+    assert!(ran.iter().all(|job| job["ok"] == true), "{ran:?}");
+    assert!(link_states(&f).is_empty(), "{:?}", link_states(&f));
+    assert!(state_of(&f, &f.key).finished);
+}
+
 #[test]
 fn a_project_that_moves_on_during_the_link_is_left_to_the_next_job() {
     let Shared {
