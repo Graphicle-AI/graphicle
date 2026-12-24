@@ -8,24 +8,47 @@
 //! follows, so each value is looked at ([`written_out`]): a variable, a
 //! placeholder, a word of a sentence or of a program's help is none. Only
 //! the credential goes; the option, the name and the user stay.
+//!
+//! The options that hold a credential for some programs only are read in
+//! [`super::commands`], the forms whose name stands apart from its value
+//! (`["NAME"] = "x"`, `ENV NAME x`) in [`super::settings`].
+use super::commands::{command_options, program_at};
+use super::settings;
 use super::{
-    DESCRIBED, MARKER, NET_MARKER, WORDS, credential_userinfo, has_digit, has_lower, has_upper,
-    line_break, quoted_end,
+    CALL, DESCRIBED, MARKER, NET_MARKER, WORDS, has_digit, has_lower, has_upper, line_break,
+    quoted_end,
 };
 use regex::Regex;
 use std::sync::LazyLock;
 
 /// Where a value stands in the text, and whether it is in quotes.
 #[derive(Clone, Copy, Debug)]
-struct Found {
-    start: usize,
-    end: usize,
-    quoted: bool,
+pub(super) struct Found {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) quoted: bool,
+}
+
+impl Found {
+    /// What stands between quotes.
+    pub(super) fn quoted(start: usize, end: usize) -> Option<Found> {
+        (end > start).then_some(Found {
+            start,
+            end,
+            quoted: true,
+        })
+    }
+
+    /// The value as far as `end`.
+    pub(super) fn until(self, end: usize) -> Option<Found> {
+        let end = self.end.min(end);
+        (end > self.start).then_some(Found { end, ..self })
+    }
 }
 
 /// Where a form's credentials stand in a text, as byte ranges.
 type Rule = fn(&str) -> Vec<(usize, usize)>;
-const RULES: [Rule; 7] = [
+const RULES: [Rule; 13] = [
     options,
     command_options,
     piped,
@@ -33,6 +56,12 @@ const RULES: [Rule; 7] = [
     netrc,
     elements,
     blocks,
+    settings::named_keys,
+    settings::members,
+    settings::calls,
+    settings::pairs,
+    settings::statements,
+    settings::accounts,
 ];
 
 /// `text` with every credential in one of these forms masked.
@@ -62,20 +91,66 @@ pub(super) fn mask(text: &str, masked: &mut Vec<String>) -> String {
     out.unwrap_or_else(|| text.to_string())
 }
 
+/// The longest value, and the longest command line, that is looked at: a
+/// text may hold as many names as it has room for, each before a value that
+/// runs to its end.
+pub(super) const LONGEST: usize = 8 * 1024;
+
 /// The value at `from`: in quotes (escaped ones too, as JSON writes them)
 /// through its closing quote, else a shell word, which ends at white space,
-/// a quote, an escaped line break or what ends a command.
-fn value_at(text: &str, from: usize) -> Option<Found> {
+/// a quote, an escaped line break or what ends a command. None when it is
+/// longer than [`LONGEST`].
+pub(super) fn value_at(text: &str, from: usize) -> Option<Found> {
+    Values::new(text).at(from)
+}
+
+/// The values of a text, read from its start to its end. A word without
+/// white space that holds many names (`a_pass=$,a_pass=$,…`) is the end of
+/// each one's value: its own end is looked for once.
+pub(super) struct Values<'a> {
+    text: &'a str,
+    /// The last word longer than [`LONGEST`].
+    long: std::ops::Range<usize>,
+}
+
+impl<'a> Values<'a> {
+    pub(super) fn new(text: &'a str) -> Self {
+        Values { text, long: 0..0 }
+    }
+
+    /// [`value_at`].
+    pub(super) fn at(&mut self, from: usize) -> Option<Found> {
+        let bytes = self.text.as_bytes();
+        let quoted = matches!(bytes.get(from), Some(b'"' | b'\'' | b'\\'));
+        if !quoted && self.long.contains(&from) && bytes[from - 1] != b'\\' {
+            let whole = self.long.end - from <= LONGEST;
+            return whole.then_some(Found {
+                start: from,
+                end: self.long.end,
+                quoted: false,
+            });
+        }
+        let limit = self
+            .text
+            .floor_char_boundary(self.text.len().min(from + LONGEST));
+        let found = read_value(&self.text[..limit], from)?;
+        if found.end < limit || limit == self.text.len() {
+            return Some(found);
+        }
+        if !found.quoted {
+            self.long = from..read_value(self.text, from).map_or(limit, |found| found.end);
+        }
+        None
+    }
+}
+
+/// The value at `from`, however long it is.
+fn read_value(text: &str, from: usize) -> Option<Found> {
     let bytes = text.as_bytes();
     let escapes = bytes[from..].iter().take_while(|b| **b == b'\\').count();
     if let Some(quote @ (b'"' | b'\'')) = bytes.get(from + escapes) {
         let start = from + escapes + 1;
-        let end = quoted_end(text, start, *quote, escapes);
-        return (end > start).then_some(Found {
-            start,
-            end,
-            quoted: true,
-        });
+        return Found::quoted(start, quoted_end(text, start, *quote, escapes));
     }
     let mut end = from;
     let mut chars = text[from..].char_indices().peekable();
@@ -215,10 +290,102 @@ const PROSE: &[&str] = &[
     "yet",
 ];
 
-/// A placeholder: capitals only (`TOKEN`, `API_KEY`), or `your-token-here`.
+/// Words that follow the name of an option in a sentence about it (`add
+/// --token support`).
+const SAID: &[&str] = &[
+    "against",
+    "all",
+    "alone",
+    "always",
+    "any",
+    "being",
+    "between",
+    "both",
+    "change",
+    "changes",
+    "check",
+    "checks",
+    "combined",
+    "each",
+    "either",
+    "entry",
+    "every",
+    "everywhere",
+    "example",
+    "examples",
+    "failed",
+    "fails",
+    "fix",
+    "fixed",
+    "flow",
+    "handler",
+    "handling",
+    "however",
+    "like",
+    "missing",
+    "mode",
+    "never",
+    "nor",
+    "once",
+    "other",
+    "over",
+    "override",
+    "overrides",
+    "parser",
+    "parsing",
+    "please",
+    "same",
+    "since",
+    "some",
+    "support",
+    "supported",
+    "than",
+    "these",
+    "they",
+    "those",
+    "together",
+    "twice",
+    "under",
+    "unless",
+    "until",
+    "usage",
+    "validation",
+    "worked",
+];
+
+/// Words that join a sentence, not a command line.
+const JOINS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from", "if", "in", "into",
+    "is", "not", "of", "on", "or", "over", "so", "that", "the", "then", "this", "to", "was",
+    "when", "which", "while", "with", "without",
+];
+
+/// Whether the word `found` after an option is one of a sentence about it:
+/// `add --token support`, `the --password check for …`, `--token doesn't …`.
+fn said(text: &str, found: Found) -> bool {
+    let held = &text[found.start..found.end];
+    let rest = &text[found.end..];
+    if found.quoted {
+        return false;
+    }
+    if SAID.contains(&held.trim_end_matches(['.', ',', ':'])) || rest.starts_with("'t ") {
+        return true;
+    }
+    let next = rest.strip_prefix(' ').unwrap_or_default();
+    let next = next
+        .split(|c: char| !c.is_ascii_lowercase())
+        .next()
+        .unwrap_or_default();
+    held.bytes().all(|b| b.is_ascii_lowercase())
+        && JOINS.contains(&next)
+        && rest[1 + next.len()..].starts_with(' ')
+}
+
+/// A placeholder: capitals only (`TOKEN`, `API_KEY`), or `your-token-here`,
+/// or a type as a program's help has it (`stringArray`).
 static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:[A-Z][A-Z_]*|(?i:(?:your|my|the|some|an?)[_ -].*(?:pass|key|token|secret|credential|here).*)|(?i:pass|pwd|foo|bar|baz|value|example)|\.{2,}|…)$",
+        r"^(?:[A-Z][A-Z_]*|(?i:(?:your|my|the|some|an?)[_ -].*(?:pass|key|token|secret|credential|here).*)|(?i:pass|pwd|foo|bar|baz|value|example)|(?:string|int)(?:Array|Slice)|\.{2,}|…)$",
     )
     .unwrap()
 });
@@ -232,10 +399,17 @@ static FILE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// A reference to where the credential is kept (`env:NAME`, `op://…`).
+pub(super) static KEPT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?i:arn|vault|ssm|op|env|file|ref|secretref):|://").unwrap());
+
+/// A place to fill in, inside a value (`sk_test_<your-key>`).
+static SLOT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[A-Za-z][A-Za-z0-9 _.-]*>").unwrap());
+
 /// Whether `value` stands for a credential instead of being one: a variable
 /// or template, a placeholder, a type or description, a file, or a small
 /// number.
-fn stands_for(value: &str) -> bool {
+pub(super) fn stands_for(value: &str) -> bool {
     let variable = value
         .strip_prefix('$')
         .is_some_and(|name| !name.starts_with(|c: char| c.is_ascii_digit()));
@@ -247,22 +421,27 @@ fn stands_for(value: &str) -> bool {
         || DESCRIBED.is_match(value)
         || PLACEHOLDER.is_match(value)
         || FILE.is_match(value)
+        || SLOT.is_match(value)
         || (value.len() <= 3 && value.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Words rather than a value: with white space and no digit.
-fn prose(value: &str) -> bool {
+pub(super) fn prose(value: &str) -> bool {
     value.contains(char::is_whitespace) && !has_digit(value)
 }
 
 /// Whether the value `found` in `text` is a credential written out.
-fn written_out(text: &str, found: Found) -> bool {
+pub(super) fn written_out(text: &str, found: Found) -> bool {
     let rest = &text[found.start..];
     if rest.starts_with(MARKER) || rest.starts_with(NET_MARKER) {
         return false;
     }
     let value = &text[found.start..found.end];
-    let word = value.trim_end_matches(['.', ',', ':', '!', '?']);
+    // A marker inside, or no letter and no digit: the rest of something else.
+    if !found.quoted && (value.contains("[credential") || !value.contains(char::is_alphanumeric)) {
+        return false;
+    }
+    let word = value.trim_end_matches(['.', ',', ':', '!', '?', ';', '}', ']']);
     let sentence = !found.quoted && PROSE.contains(&word.to_ascii_lowercase().as_str());
     !(word.is_empty() || sentence || stands_for(value) || stands_for(word))
 }
@@ -280,9 +459,44 @@ static OPTION: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Words before `token` in an option of a program that reads or writes text
 /// by tokens (`--max-token 4096`, `--eos-token </s>`).
-const TEXT_TOKENS: &[&str] = &[
-    "max", "min", "num", "pad", "eos", "bos", "unk", "mask", "stop", "start", "end", "special",
-    "per", "image", "first", "last", "next",
+pub(super) const TEXT_TOKENS: &[&str] = &[
+    "max",
+    "min",
+    "num",
+    "pad",
+    "eos",
+    "bos",
+    "unk",
+    "mask",
+    "stop",
+    "start",
+    "end",
+    "special",
+    "per",
+    "image",
+    "first",
+    "last",
+    "next",
+    "sep",
+    "cls",
+    "separator",
+    "padding",
+    "initializer",
+    "placeholder",
+    "audio",
+    "video",
+    "input",
+    "output",
+    "eot",
+    "begin",
+    "think",
+];
+
+/// First words of an option that asks for a password, or does without one,
+/// and takes none (`--ask-password`, `--no-password`, `--disabled-password`).
+const SWITCHES: &[&str] = &[
+    "allow", "ask", "disable", "disabled", "empty", "enable", "generate", "hide", "no", "print",
+    "prompt", "random", "require", "show", "skip", "with", "without",
 ];
 
 /// Whether an option's name (with its dashes) says that a credential follows.
@@ -293,6 +507,9 @@ fn names_credential(option: &str) -> bool {
     let parts: Vec<&str> = name.split(['-', '_']).collect();
     let last = parts.last().copied().unwrap_or_default();
     let before = parts.len().checked_sub(2).map(|at| parts[at]);
+    if parts.len() > 1 && SWITCHES.contains(&parts[0]) {
+        return false;
+    }
     match last {
         "password" | "passwd" | "passphrase" => true,
         "token" => !before.is_some_and(|word| TEXT_TOKENS.contains(&word)),
@@ -303,10 +520,39 @@ fn names_credential(option: &str) -> bool {
     }
 }
 
+/// Whether `--password` and `--secret` of the program `name`, with a word
+/// after them, take something else: PostgreSQL's and MySQL's programs ask for
+/// the password (the word is a database), and a container's secret is given
+/// by its name.
+fn takes_no_credential(name: &str, option: &str) -> bool {
+    match option {
+        "--password" => {
+            name.starts_with("mysql")
+                || name.starts_with("mariadb")
+                || name.starts_with("pg_")
+                || [
+                    "psql",
+                    "createdb",
+                    "dropdb",
+                    "createuser",
+                    "dropuser",
+                    "vacuumdb",
+                    "reindexdb",
+                    "clusterdb",
+                    "pgbench",
+                ]
+                .contains(&name)
+        }
+        "--secret" => ["docker", "podman", "nerdctl", "buildah", "docker-compose"].contains(&name),
+        _ => false,
+    }
+}
+
 /// `--password x`, `--api-key=x`, `-storepass x`, and OpenSSL's
 /// `-passin pass:x`.
 fn options(text: &str) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
+    let mut values = Values::new(text);
     let mut from = 0;
     while let Some(found) = OPTION.captures_at(text, from) {
         let (option, separator) = (&found["o"], &found["s"]);
@@ -317,7 +563,7 @@ fn options(text: &str) -> Vec<(usize, usize)> {
         if !openssl && !names_credential(option) {
             continue;
         }
-        let Some(mut value) = value_at(text, whole.end()) else {
+        let Some(mut value) = values.at(whole.end()) else {
             continue;
         };
         if openssl {
@@ -327,6 +573,10 @@ fn options(text: &str) -> Vec<(usize, usize)> {
             }
         }
         let held = &text[value.start..value.end];
+        // What a value holds is no option, unless it is the next one.
+        if separator == "=" || !held.starts_with('-') {
+            from = from.max(value.end);
+        }
         // A list of arguments (`["--token", "x"]`), not a call that describes
         // the option (`add_argument("--token", help="The token")`).
         if separator.contains(',') && (!value.quoted || prose(held)) {
@@ -335,171 +585,29 @@ fn options(text: &str) -> Vec<(usize, usize)> {
         // A program's help: the description in the next column.
         let described = separator.len() > 1
             && separator.trim().is_empty()
-            && held.bytes().all(|b| b.is_ascii_alphabetic());
+            && held.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-');
         // `docker build --secret id=…` names a secret; a private key is
-        // usually a file.
+        // usually a file, and `--pwd` a folder.
         let elsewhere = (option == "--secret"
-            && ["id=", "type=", "src=", "source="]
+            && ["id=", "type=", "src=", "source=", "target="]
                 .iter()
-                .any(|part| held.starts_with(part)))
-            || (option.ends_with("private-key") && !(has_digit(held) && held.len() >= 32));
-        if !described && !elsewhere && written_out(text, value) {
+                .any(|part| held.starts_with(part) || held.contains(&format!(",{part}"))))
+            || (option.ends_with("private-key") && !(has_digit(held) && held.len() >= 32))
+            || (option.ends_with("pwd") && held.starts_with(['/', '.', '~']))
+            || KEPT.is_match(held)
+            || (!value.quoted && text[value.end..].starts_with('<'));
+        if described || elsewhere || said(text, value) || !written_out(text, value) {
+            continue;
+        }
+        let start = found.name("o").expect("the option's name").start();
+        let program = if separator.trim().is_empty() && matches!(option, "--password" | "--secret")
+        {
+            program_at(text, start)
+        } else {
+            None
+        };
+        if program.is_none_or(|name| !takes_no_credential(name, option)) {
             ranges.push((value.start, value.end));
-        }
-    }
-    ranges
-}
-
-/// Where the command that `from` lies in ends: at `;`, `|`, `&&` or a line
-/// break outside quotes and not after a continuation, at most 8 KiB on.
-fn command_end(text: &str, from: usize) -> usize {
-    let bytes = text.as_bytes();
-    let limit = text.len().min(from + 8192);
-    // The open quote and the backslashes that escape it.
-    let mut quote: Option<(u8, usize)> = None;
-    let mut at = from;
-    while at < limit {
-        let escapes = bytes[at..limit].iter().take_while(|b| **b == b'\\').count();
-        let next = bytes.get(at + escapes).copied();
-        match next {
-            Some(mark @ (b'"' | b'\'')) => {
-                quote = match quote {
-                    None => Some((mark, escapes)),
-                    Some((open, level)) if open == mark && escapes <= level => None,
-                    open => open,
-                };
-            }
-            // An escaped line break, unless the line goes on after it.
-            Some(b'n') if escapes == 1 && quote.is_none() => return at,
-            Some(b'\n') if escapes == 0 && quote.is_none() => return at,
-            Some(b';' | b'|') if escapes == 0 && quote.is_none() => return at,
-            Some(b'&') if quote.is_none() && bytes.get(at + escapes + 1) == Some(&b'&') => {
-                return at;
-            }
-            _ => {}
-        }
-        at += escapes + 1;
-    }
-    let mut end = limit;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
-}
-
-/// How a program takes a credential on its command line.
-struct Program {
-    /// The word its command line must hold before the option.
-    after: Option<&'static str>,
-    /// The option, through what separates it from the value.
-    option: Regex,
-    /// The value is `user:password`.
-    pair: bool,
-}
-
-/// The programs whose short options take a credential, and those options.
-static PROGRAMS: LazyLock<Vec<(Regex, Program)>> = LazyLock::new(|| {
-    let program = |names: &str, after: Option<&'static str>, option: &str, pair: bool| {
-        (
-            Regex::new(&format!(
-                r#"(?:^|\\[nrt]|[^A-Za-z0-9_.-])(?:{names})(?:\.exe)?[ \t"',\\]"#
-            ))
-            .unwrap(),
-            Program {
-                after,
-                option: Regex::new(&format!(r#"[\s"'](?:{option})"#)).unwrap(),
-                pair,
-            },
-        )
-    };
-    let spaced = |option: &str| format!("{option}{AFTER_OPTION}");
-    vec![
-        program(
-            "curl",
-            None,
-            &format!("-[A-Za-z]*[uU](?:{AFTER_OPTION})?|--(?:proxy-)?user{AFTER_OPTION}"),
-            true,
-        ),
-        program("http|https|xh", None, &spaced("(?:-a|--auth)"), true),
-        // `-p` with nothing after it asks for the password.
-        program(
-            "mysql(?:dump|admin|import|show|check|sh|pump)?|mariadb(?:-[a-z]+)?|7z[ar]?",
-            None,
-            "-p",
-            false,
-        ),
-        program("sshpass", None, "-p[ \\t]*", false),
-        program(
-            "docker|podman|nerdctl|buildah|skopeo|helm|oras|crane|az|oc|cf",
-            Some("login"),
-            &spaced("-p"),
-            false,
-        ),
-        program(
-            "mongo(?:sh|dump|restore|export|import|stat|top)?",
-            None,
-            &spaced("-p"),
-            false,
-        ),
-        program("redis-cli", None, &spaced("-a"), false),
-        program("sqlcmd|bcp|mosquitto_(?:pub|sub)", None, "-P[ \\t]*", false),
-        program("zip|unzip", None, &spaced("-P"), false),
-        program("ldap[a-z]+", None, "-w[ \\t]*", false),
-    ]
-});
-
-/// `curl -u user:pass`, `mysql -pX`, `sshpass -p X`, `docker login -p X`.
-fn command_options(text: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    for (names, program) in PROGRAMS.iter() {
-        let mut from = 0;
-        while let Some(name) = names.find_at(text, from) {
-            // The character after the name may begin the first option.
-            let begin = name.end() - 1;
-            let end = command_end(text, begin);
-            from = end.max(name.end());
-            let command = &text[begin..end];
-            let mut at = match program.after {
-                None => 0,
-                Some(word) => match command.find(word) {
-                    Some(found) => found + word.len(),
-                    None => continue,
-                },
-            };
-            while let Some(option) = program.option.find_at(command, at) {
-                at = option.end().max(option.start() + 1);
-                let Some(mut value) = value_at(text, begin + option.end()) else {
-                    continue;
-                };
-                if value.end > end + 1 {
-                    continue;
-                }
-                if program.pair {
-                    let held = &text[value.start..value.end];
-                    let Some(colon) = held.find(':') else {
-                        continue;
-                    };
-                    let (user, password) = (&held[..colon], &held[colon + 1..]);
-                    if password.starts_with("//") {
-                        continue;
-                    }
-                    if password.is_empty() {
-                        // A token given as the user name.
-                        if user.len() > 15 && credential_userinfo(user) && !stands_for(user) {
-                            ranges.push((value.start, value.start + colon));
-                        }
-                        continue;
-                    }
-                    value.start += colon + 1;
-                }
-                if written_out(text, value) {
-                    ranges.push((value.start, value.end));
-                    at = at.max(value.end.saturating_sub(begin)).min(command.len());
-                }
-            }
-            while !text.is_char_boundary(from) {
-                from += 1;
-            }
         }
     }
     ranges
@@ -535,7 +643,7 @@ static PASS: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Names whose `pass` is a run over something, not a password.
-const RUNS: &[&str] = &[
+pub(super) const RUNS: &[&str] = &[
     "all",
     "analysis",
     "backward",
@@ -599,8 +707,14 @@ static CONNECTION: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// A value of a flag or a count (`FIRST_PASS=true`).
-fn plain(value: &str) -> bool {
+/// The version of a package (`"pgpass": "^1.0.5"`).
+static VERSION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[~^<>=v]{0,3}[0-9]{1,4}(?:\.(?:[0-9]{1,6}|x|\*)){1,3}(?:-[a-z]+(?:\.[0-9]+)?)?$")
+        .unwrap()
+});
+
+/// A value of a flag, a count (`FIRST_PASS=true`) or a version.
+pub(super) fn plain(value: &str) -> bool {
     let value = value.trim_end_matches([',', ';', ')', '}']);
     [
         "true", "false", "yes", "no", "on", "off", "none", "null", "ok",
@@ -608,15 +722,21 @@ fn plain(value: &str) -> bool {
     .iter()
     .any(|word| value.eq_ignore_ascii_case(word))
         || (value.len() < 6 && value.bytes().all(|b| b.is_ascii_digit()))
+        || VERSION.is_match(value)
 }
 
 /// `DB_PASS=x`, `MYSQL_PWD=x`, `smtpPass: "x"`, `Server=…;Pwd=x;`.
 fn passes(text: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut values = Values::new(text);
     for found in PASS.captures_iter(text) {
         let whole = found.get(0).expect("the whole match");
         let name = found.name("name").expect("the name");
-        let Some(value) = value_at(text, whole.end()) else {
+        // A name in the value of the one before.
+        if ranges.last().is_some_and(|(_, end)| whole.end() < *end) {
+            continue;
+        }
+        let Some(value) = values.at(whole.end()) else {
             continue;
         };
         let held = &text[value.start..value.end];
@@ -693,7 +813,10 @@ fn pass_holds(name: &str, value: &str, quoted: bool, line: &str) -> bool {
     if has_upper(name) && !has_lower(name) {
         return true;
     }
+    // `user_pass: dict[str, str]` is a type.
+    let code = !quoted && !has_digit(value) && CALL.is_match(value);
     HOLDERS.contains(&part.as_str())
+        && !code
         && (quoted
             || has_digit(value)
             || !value
@@ -742,7 +865,12 @@ fn elements(text: &str) -> Vec<(usize, usize)> {
         .find_iter(text)
         .filter_map(|before| value_at(text, before.end()))
         .filter(|value| {
-            value.quoted && !plain(&text[value.start..value.end]) && written_out(text, *value)
+            let held = &text[value.start..value.end];
+            // `value="'.csrf_token().'"` is put together by code.
+            value.quoted
+                && !plain(held)
+                && !held.starts_with(['\'', '"'])
+                && written_out(text, *value)
         })
         .map(|value| (value.start, value.end))
         .collect();

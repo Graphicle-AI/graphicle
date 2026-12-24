@@ -18,9 +18,12 @@
 //!    and a bare value that is a type or a call (`password: string`,
 //!    `token = next_token()`) stays ([`code_value`]);
 //!    before them the forms without a `name = value` ([`forms`]): options of
-//!    a command line (`curl -u user:…`, `--password …`, `mysql -p…`), names
+//!    a command line (`curl -u user:…`, `--password …`, `mysql -p…`), a
+//!    program's own ones only where a command starts ([`commands`]), names
 //!    in `_PASS` and `_PWD`, a connection string's `Pwd`, `.netrc` lines, XML
-//!    elements and YAML blocks;
+//!    elements and YAML blocks, and the names that stand apart from their
+//!    value ([`settings`]): `["NAME"] = "…"`, `setenv("NAME", "…")`, a `name`
+//!    and a `value` in JSON or YAML, `ENV NAME …`, `PASSWORD '…'` in SQL;
 //! 3. `Bearer` tokens and `Basic` credentials;
 //! 4. presigned-URL parameters (`AWSAccessKeyId`, `Signature`,
 //!    `X-Amz-Credential`, `X-Amz-Signature`, `X-Amz-Security-Token`, their
@@ -57,7 +60,9 @@ use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
 
+mod commands;
 mod forms;
+mod settings;
 
 /// What a masked credential becomes.
 pub(crate) const MARKER: &str = "[credential redacted]";
@@ -344,8 +349,13 @@ fn mask_cookies(text: &str, rule: &Regex, masked: &mut Vec<String>) -> String {
                 .iter()
                 .any(|next| whole.as_str().contains(next))
         {
-            // The option is another command's.
-            from = whole.start() + "curl".len();
+            // The option is another command's, and so it is for every `curl`
+            // before that command.
+            let other = [" && ", " || ", " | ", "; "]
+                .iter()
+                .filter_map(|next| whole.as_str().rfind(next))
+                .max();
+            from = whole.start() + other.unwrap_or_default().max("curl".len());
             continue;
         }
         let single = found.name("set").is_some();
@@ -479,6 +489,37 @@ fn quoted_end(text: &str, from: usize, quote: u8, escapes: usize) -> usize {
     at
 }
 
+/// Names of [`KEYED`] that code gives to objects, labels and settings as often
+/// as to a key written out.
+static VARIED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(?:(?P<key>(?:encryption|signing|master|account|jwt|hmac)[_-]?key|key[_-]?base)|passphrase)",
+        r#"(?:\\*["'])?[ \t]*[:=][ \t]*(?:\\*["'])?$"#,
+    ))
+    .unwrap()
+});
+
+/// A shell's variable in quotes (`PGPASSWORD="$DB_PASSWORD"`, `"${TOKEN}"`,
+/// `"${TOKEN:-}"`). In small letters `$ecret` may be a password.
+static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:\$[A-Z_][A-Z0-9_]{2,}|\$\{[A-Za-z_][A-Za-z0-9_]*",
+        r"(?:\}|:?[=+-](?:\$\{?[A-Za-z0-9_]+\}?)?\}?))$",
+    ))
+    .unwrap()
+});
+
+/// Whether the value of a shell's `${NAME:-value}` holds none: it is empty,
+/// another variable, or the message of `${NAME:?message}`.
+fn shell_default(before: &str, value: &str) -> bool {
+    before.starts_with('{')
+        && before.ends_with(':')
+        && (value.starts_with('?')
+            || value
+                .strip_prefix(['-', '=', '+'])
+                .is_some_and(|value| value.is_empty() || value.starts_with(['}', '$'])))
+}
+
 /// Mask the values of [`KEYED`]: a quoted value through its own closing
 /// quote ([`quoted_end`], so an escaped quote inside, at any level of
 /// escaping, does not end it), a bare value as matched. A bare scheme word
@@ -572,13 +613,34 @@ fn mask_keyed_line(text: &str, reader: Reader, masked: &mut Vec<String>) -> Stri
         {
             continue;
         }
+        // `MYSQL_ALLOW_EMPTY_PASSWORD=yes` is a switch.
+        if ["true", "false", "yes", "no"]
+            .iter()
+            .any(|word| text[value.start()..end].eq_ignore_ascii_case(word))
+        {
+            continue;
+        }
         // A value after a type, `:=` or `=>` is a string of code: often a name
         // or a word (`Kind::Secret => "secret"`).
         let in_code = found.name("typed").is_some() || found.name("code").is_some();
         let before = &text[whole.start()..value.start()];
         // A Makefile's `NAME := value` is read as `NAME=value`.
         let before = if in_code { before.trim_end() } else { before };
-        if (reader == Reader::Model || in_code)
+        let held = &text[value.start()..end];
+        if shell_default(before, held) || VARIABLE.is_match(held) {
+            continue;
+        }
+        // `signingKey: Jwk | undefined`, `masterKey = keys.master` are code,
+        // `"account_key": "The key of the account"` is a label.
+        let bare = found.name("v").is_some();
+        let named = VARIED.captures(before).is_some_and(|name| {
+            if bare {
+                !before.ends_with('=')
+            } else {
+                name.name("key").is_some()
+            }
+        });
+        if (reader == Reader::Model || in_code || named)
             && !credential_value(
                 before,
                 &text[value.start()..end],
@@ -937,7 +999,7 @@ fn code_value(before: &str, value: &str) -> bool {
 /// `client_secret`, `credentials: "same-origin"`, `xxxx`).
 static DESCRIBED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?i)^(?:(?:[a-z]+[_. -])*(?:pass(?:word|wd)|token|secret|key|credential|string|str|text|bytes",
+        r"(?i)^(?:(?:[a-z]+[_. -])*(?:pass(?:word|wd|phrase)|token|secret|key|credential|string|str|text|bytes",
         r"|bytearray|number|int|integer|bool|boolean|any|object|none|null|nil|undefined|true|false",
         r"|required|optional|hidden|include|omit|same-origin|bearer|basic|env)s?|[x*.•-]+)$",
     ))
@@ -948,6 +1010,15 @@ static DESCRIBED: LazyLock<Regex> = LazyLock::new(|| {
 /// `settings.SECRET_KEY`, `vault/path`): a name, not a value. Not by `-`, as passphrases are.
 static WORDS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^_*[A-Za-z]+(?:[._/:]+[A-Za-z]+)+$").unwrap());
+
+/// Rules for a field in a form (`'password' => 'required|min:8'`), and how a
+/// model keeps one (`'password' => 'hashed'`).
+static CHECKED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:[a-z_]+(?::[^|\s]*)?\|)*(?:required|nullable|sometimes|confirmed|hashed|encrypted|(?:min|max|size):[0-9]+)(?:\|[a-z_]+(?::[^|\s]*)?)*$",
+    )
+    .unwrap()
+});
 
 /// Names of algorithms and types that hold digits (`base64UrlEncoded`,
 /// `EMPTY_SHA256_DIGEST`, `Uint8Array`), which say nothing of a value.
@@ -978,6 +1049,7 @@ fn credential_value(before: &str, value: &str, quoted: bool, after: &str) -> boo
     if quoted {
         return !(DESCRIBED.is_match(value)
             || WORDS.is_match(value)
+            || CHECKED.is_match(value)
             || (spaced && (!has_digit(value) || value.split_whitespace().count() >= 4)));
     }
     if spaced {
@@ -2366,6 +2438,9 @@ mod tests {
             "mkdir -p build/out && docker run -p 8080:80 -u 1000:1000 app",
             "docker login -u me ghcr.io",
             "ssh -p 2222 host; psql -p 5432; cp -p a b",
+            "docker run -d --name mongo -p 27017:27017 mongo:7",
+            "docker run -d --name mysql -p3306:3306 mysql:8",
+            "docker run --name login-api -p 8080:80 login-api:dev",
             // Names that end in the same letters.
             "PWD=/home/me/app OLDPWD=/home/me",
             "pwd = os.getcwd()",
@@ -2405,6 +2480,417 @@ mod tests {
             changed.join("\n")
         );
     }
+
+    /// Every text of `texts` that either reader changes, with what it becomes.
+    fn all_stay(texts: &[&str]) {
+        let mut changed = Vec::new();
+        for text in texts {
+            for (reader, out) in [("store", masked(text)), ("model", sent(text))] {
+                if out != *text {
+                    changed.push(format!("{reader}: {text}\n    -> {out}"));
+                }
+            }
+        }
+        let count = changed.len();
+        assert!(
+            changed.is_empty(),
+            "{count} changed:\n{}",
+            changed.join("\n")
+        );
+    }
+
+    /// Every `Fake9Pass` in `texts` is masked and nothing else is, for the
+    /// store; a model does not get it either.
+    fn all_go(texts: &[&str]) {
+        let mut wrong = Vec::new();
+        for text in texts {
+            let out = masked(text);
+            if out != text.replace("Fake9Pass", MARKER) {
+                wrong.push(format!("{text}\n    -> {out}"));
+            }
+            if masked(&out) != out {
+                wrong.push(format!("{out}\n    -> {}", masked(&out)));
+            }
+            if sent(text).contains("Fake9") {
+                wrong.push(format!("model: {text}\n    -> {}", sent(text)));
+            }
+        }
+        let count = wrong.len();
+        assert!(wrong.is_empty(), "{count} wrong:\n{}", wrong.join("\n"));
+    }
+
+    /// The options `-p`, `-P`, `-u`, `-a` and `-w` of everyday commands:
+    /// ports, folders, projects, user ids and paths.
+    #[test]
+    fn options_of_ordinary_commands_stay() {
+        all_stay(&[
+            // Ports, with a program's name as a container's, an image's or a
+            // folder's.
+            "docker run --rm --name redis-cli -a stdout -p 6379:6379 redis:7",
+            "docker run --name mysql -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -p 3306:3306 -d mysql:8",
+            "docker run --name db -v ./mysql -p3307:3306 mysql -port 3307",
+            "docker run -d \\\n  --name mysql \\\n  -p3306:3306 \\\n  -v /srv/mysql:/var/lib/mysql \\\n  mysql:8",
+            r#"{"command":"docker run -d \\\n  --name mongo \\\n  -p 27017:27017 \\\n  mongo:7"}"#,
+            r#"["docker","run","--name","mysql","-p3306:3306","mysql:8"]"#,
+            r#"subprocess.run(["docker", "run", "-d", "--name", "mongo", "-p", "27017:27017", "mongo:7"])"#,
+            "podman run -d --name mysql -p3306:3306 docker.io/library/mysql:8",
+            "podman run --name mongo -p 127.0.0.1:27017:27017/tcp mongo",
+            "nerdctl run -d --name curl -u 1000:1000 -p 8080:80 app",
+            "docker run --network login -p 8080:80 web",
+            "docker compose -p login up -d && docker compose -p mysql exec web ls -p shop",
+            "docker compose -p shop ps; docker compose --profile login -p shop up",
+            "docker exec -it web login -p 8080",
+            "docker build -t login -p 1 . && docker push me/login",
+            "kubectl port-forward svc/mysql 3306:3306 -p 3306",
+            "kubectl port-forward deploy/mongo -p 27018:27017",
+            "kubectl logs -p mysql -p previous1",
+            "kubectl patch svc mongo -p '{\"spec\":{\"type\":\"NodePort\"}}'",
+            "helm upgrade --install login ./chart -p 8080",
+            "minikube service mongo -p cluster2",
+            // Other options of the same letters.
+            "ssh -p 2222 me@host.example && scp -P 2222 a.txt me@host.example:",
+            "sshpass -e ssh -p 2222 me@host.example",
+            "sshpass -f pw.txt scp -P 2222 a.txt me@host.example:/srv",
+            "sshpass -p \"$SSHPASS\" rsync -e 'ssh -p 2222' -a src/ me@host.example:/srv",
+            "psql -h localhost -p 5432 -U app shop",
+            "pg_dump -p 5433 -U app -Fc shop > shop.dump",
+            "redis-cli -h cache -p 6379 --scan",
+            "mysql -h 127.0.0.1 -P 3307 -u root -p shop",
+            "mysqldump -u root -p shop > shop.sql",
+            "mysqldump -h db -P3306 -u root -p --single-transaction shop",
+            "mysql -u root -e \"SELECT total -paid9 FROM bills\" shop",
+            "mysqladmin ping -h localhost -port=3306",
+            "mongosh --port 27017 -u admin -p --authenticationDatabase admin",
+            "mongo -p 27017",
+            "mkdir -p mysql -p mongo/data1 && cp -rp mysql -p2 backup1",
+            "sudo apt-get install -y zip unzip -P trusted1 curl -u 1000:1000",
+            "brew services start mysql -p3306",
+            "cd services/redis-cli -a x1 && ls",
+            "lsof -i -P -n | grep mongo -a 27017",
+            "nc -zv -p 3306 mysql -p3306",
+            "tar -czpf mysql.tgz mysql -P1",
+            "zip -r out.zip dist -x '*.map' && unzip -o out.zip -d dist2",
+            "docker login ghcr.io -u me; docker run -p 8080:80 web",
+            "curl -sSfL https://h.example/x -o out-u:1 -A agent-u:v1",
+            "curl -s localhost:9200/_cat -HAccept:text/plain1",
+            "curl https://h.example/x; docker run -u 1000:1000 web",
+            "useradd -u 1001 -p '' app; id -u app",
+            "ps -u mysql -p 4711; kill 4711",
+            "make -C mysql -p1 all; patch -p1 < mysql.patch",
+            "npm run mysql -p 3306; cargo run -p login -- -p 8080",
+            "git commit -m 'mongo: publish it with -p 27018:27017'",
+            // What follows the command in the same line of JSON.
+            r#"{"command":"mysql -u root shop","description":"Show -ports9 of the server"}"#,
+            r#"{"command":"cd app && mysql -u root shop","description":"-p9999 is the port"}"#,
+            r#"{"command":"docker login ghcr.io","description":"then use -p 8080 for the port"}"#,
+            r#"["mysql", "-u", "root", "-p", "shop"]"#,
+            r#"{"name":"mysql","args":["-p3306:3306","-pfolder9"]}"#,
+            // Sentences.
+            "The mongo container needs -p 27017:27017, the mysql one -p3306:3306.",
+            "`mysql` runs in the container that `docker run -p3306:3306` starts.",
+            "Use mysql, docker run -p3306:3306 publishes the port.",
+            "Add --token support, then fix --password handling and --api-key parsing.",
+            // Long options that take no value, or something else.
+            "psql -U app --password shop && pg_dump --no-password shop > a.sql",
+            "mysql -u root --password shop < dump.sql",
+            "createdb --no-password shop2",
+            "adduser --system --disabled-password appuser1",
+            "adduser --disabled-password --gecos '' deploy",
+            "wget --ask-password https://h.example/file",
+            "gh auth status --show-token github1",
+            "docker service create --name web --secret db-cred-v2 -p 443:443 web",
+            "podman run --secret db-cred-v2,type=env,target=DB web",
+            "singularity exec --pwd /data1 image.sif ls",
+            "python invert.py --placeholder_token cat1 --initializer_token toy1",
+            "  --secret stringArray   Secret to expose to the build",
+            "  --service-account-token    Auto-mount the token of the account",
+            "deploy --token-secret env:DEPLOY_TOKEN --client-secret k8s@<provider>:<name>",
+            "docker run -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -e MYSQL_RANDOM_ROOT_PASSWORD=true mysql",
+            "It prefers --password over the environment, and rejects --token combined with it.",
+            "The --password check for the owner, a --token that is old, --token doesn't override it.",
+            r#"spawn("docker", ["run", "-d", "--name", "mysql", "-p3306:3306", "mysql:8"])"#,
+        ]);
+    }
+
+    /// The same options where the program that takes a credential is started.
+    #[test]
+    fn a_programs_credentials_go_wherever_it_is_started() {
+        all_go(&[
+            "mysql -uroot -pFake9Pass shop",
+            "$ mysql -pFake9Pass",
+            "root@4f1c:/# mysql -uroot -pFake9Pass",
+            "➜  shop git:(main) mysql -uroot -pFake9Pass",
+            "➜  shop git:(main) ✗ mysql -uroot -pFake9Pass",
+            "cd app && mysql -pFake9Pass",
+            "cat a.sql | mysql -pFake9Pass",
+            "echo $(mysql -pFake9Pass -e x)",
+            "ls; (mysql -pFake9Pass)",
+            "- `mysql -pFake9Pass`",
+            "1. mysql -pFake9Pass",
+            "sudo mysql -pFake9Pass",
+            "sudo -u postgres -E mysql -pFake9Pass",
+            "env LANG=C TZ=UTC mysql -pFake9Pass",
+            "LANG=C mysql -pFake9Pass",
+            "db:\n\t@mysql -uroot -pFake9Pass shop",
+            "C:\\xampp\\mysql\\bin>mysql -uroot -pFake9Pass",
+            "PS C:\\Users\\me> .\\mysql.exe -uroot -pFake9Pass",
+            "[root@db ~]# mysql -uroot -pFake9Pass",
+            "// mysql -uroot -pFake9Pass",
+            "alias db='mysql -uroot -pFake9Pass'",
+            "find . -name '*.json' -exec curl -u me:Fake9Pass -T {} https://h \\;",
+            "ssh me@h.example -p 2222 mysql -uroot -pFake9Pass",
+            "gcloud compute ssh db1 --zone a -- mysql -uroot -pFake9Pass",
+            "time mysql -pFake9Pass",
+            "timeout 10s mysql -pFake9Pass",
+            "until mysqladmin ping -pFake9Pass; do sleep 1; done",
+            "if ! mysql -pFake9Pass -e x; then",
+            "/usr/local/mysql/bin/mysql -uroot -pFake9Pass",
+            r#"& "C:\Program Files\MySQL\bin\mysql.exe" -uroot -pFake9Pass"#,
+            "docker exec -it db mysql -uroot -pFake9Pass",
+            "docker exec db mysqldump -uroot -p'Fake9Pass' shop > a.sql",
+            "docker compose -f dev.yml exec -T db mysql -pFake9Pass",
+            "docker run -it --rm --network shop mysql:8 mysql -h db -uroot -pFake9Pass",
+            "docker run -d --name mongo -p 27017:27017 mongo:7 && docker exec mongo mongosh -u root -p Fake9Pass",
+            "kubectl exec -it deploy/db -n shop -- mysql -uroot -pFake9Pass",
+            "ssh -p 2222 me@h.example mysql -uroot -pFake9Pass",
+            "ssh me@h.example 'mysql -uroot -pFake9Pass'",
+            "bash -c \"cd app; redis-cli -p 6379 -a Fake9Pass ping\"",
+            "sshpass -p Fake9Pass ssh -p 2222 me@h.example",
+            "sshpass -p Fake9Pass mysql -uroot -pFake9Pass",
+            "docker login -u me -p Fake9Pass r.example:5000 && docker run -p 5000:5000 r",
+            "docker --context prod login r.example -u me -p Fake9Pass",
+            "helm registry login r.example -u me -p Fake9Pass",
+            "az login --service-principal -u app -p Fake9Pass --tenant t",
+            "az acr login -n reg -u me -p Fake9Pass",
+            "RUN zip -P Fake9Pass out.zip a && curl -u me:Fake9Pass https://h",
+            "HEALTHCHECK --interval=5s CMD mysqladmin ping -pFake9Pass",
+            r#"test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-pFake9Pass"]"#,
+            "command: [mysql, -uroot, -pFake9Pass]",
+            r#"["docker", "exec", container, "mysql", "-uroot", "-pFake9Pass"]"#,
+            "spawn('docker', [\n  'exec',\n  'db',\n  'mysql',\n  '-uroot',\n  '-pFake9Pass',\n])",
+            r#"{"command":"mongodump","args":["-u","root","-p","Fake9Pass"]}"#,
+            "Command::new(\"mysql\").arg(\"-uroot\")\n    .arg(\"-pFake9Pass\").status()",
+            r#"{"command":"cd app && mysql -uroot -pFake9Pass","description":"-p3306 is the port"}"#,
+            r#"{"command":"ls\nmysql -e \"SELECT 1\" -pFake9Pass\nls"}"#,
+            "DB_PASSWORD=Fake9Pass sudo mysql -pFake9Pass",
+            // Sentences that name a command.
+            "I ran mysql -uroot -pFake9Pass and it hangs.",
+            "Please use curl -u admin:Fake9Pass https://h.example/x for it",
+            "Then run: redis-cli -a Fake9Pass ping",
+            "curl -u me:'Fake9Pass' https://h",
+        ]);
+        // A value that begins like the program's port.
+        assert_eq!(masked("mysql -p3306x9"), format!("mysql -p{MARKER}"));
+        // Text that an earlier version cleaned in part is still read.
+        assert_eq!(
+            masked(&format!(
+                "docker exec -e DB_PASSWORD={MARKER} db mysql -uroot -pFake9Pass"
+            )),
+            format!("docker exec -e DB_PASSWORD={MARKER} db mysql -uroot -p{MARKER}")
+        );
+    }
+
+    /// Types, members, labels, rules of forms, versions and variables after a
+    /// credential's name.
+    #[test]
+    fn code_and_settings_after_a_credentials_name_stay() {
+        all_stay(&[
+            "environment:\n  MYSQL_ALLOW_EMPTY_PASSWORD: \"yes\"\n  MYSQL_RANDOM_ROOT_PASSWORD: 'true'",
+            "DB_PASSWORD=\"${DB_PASSWORD:-\"${SMTP_PASSWORD:-}\"}\"",
+            "PGPASSWORD=\"$DB_PASSWORD\" psql -p 5432; export API_TOKEN=\"${CI_TOKEN}\"",
+            "\"${DB_PASSWORD:-}\" ${API_TOKEN:?set it} ${API_KEY:-$OTHER_KEY} ${A_TOKEN:-\"${B_TOKEN:-}\"}",
+            "signingKey: Jwk | undefined,\n  masterKey = keys.master;\n  const signingKey = signingKeys?.[0];",
+            "{ passphrase: clientCert.passphrase }",
+            "$request->validate(['password' => 'required|min:8|confirmed', 'token' => 'max:64']);",
+            "pgpass: 1.0.5\n\"pgpass\": \"^1.0.5\"",
+            "'password' => 'hashed', 'passphrase' => 'encrypted'",
+            "\"account_key\": \"Storage account key\", \"encryption_key\": \"The key of your meter\"",
+            "export ENCRYPTION_KEY=\"${ENCRYPTION_KEY:-}\"",
+            "passphrase: passphrase",
+            "env = {\"MYSQL_PWD\": password}; user_pass: dict[str, Any] = {}",
+            "'<input type=\"hidden\" name=\"_token\" value=\"'.csrf_token().'\">'",
+            "<env name=\"API_SECRET\" value=\"sk_test_<your-key>\"/>",
+        ]);
+    }
+
+    /// Names that stand apart from their values.
+    #[test]
+    fn credentials_apart_from_their_names_are_masked() {
+        all_go(&[
+            // An index.
+            "os.environ[\"DB_PASSWORD\"] = \"Fake9Pass\"",
+            "$_ENV['DB_PASSWORD'] = 'Fake9Pass';",
+            "config['password'] = 'Fake9Pass'",
+            "ENV['API_TOKEN'] ||= 'Fake9Pass'",
+            r#"{"content":"os.environ[\"API_KEY\"] = \"Fake9Pass\"\n"}"#,
+            // A call.
+            "define('DB_PASSWORD', 'Fake9Pass');",
+            "setenv(\"API_KEY\", \"Fake9Pass\", 1);",
+            "std::env::set_var(\"API_KEY\", \"Fake9Pass\")",
+            "os.getenv(\"DB_PASSWORD\", \"Fake9Pass\")",
+            "req.setRequestHeader('X-Auth-Token', 'Fake9Pass')",
+            // `name` and `value`.
+            r#"{"name":"DB_PASSWORD","value":"Fake9Pass"}"#,
+            r#"{"name": "API_KEY", "type": "PLAINTEXT", "value": "Fake9Pass"}"#,
+            r#"{"content":"{\"name\": \"DB_PASSWORD\",\n \"value\": \"Fake9Pass\"}"}"#,
+            r#"{"key":"password","value":"Fake9Pass","type":"text"}"#,
+            "{ name = \"DB_PASSWORD\", value = \"Fake9Pass\" }",
+            "env:\n  - name: DB_PASSWORD\n    value: Fake9Pass\n  - name: PORT\n    value: \"80\"\n",
+            "- name: API_KEY\n  value: 'Fake9Pass' # dev",
+            r#"{"content":"- name: DB_PASSWORD\n  value: Fake9Pass\n"}"#,
+            // Statements.
+            "FROM a\nENV DB_PASSWORD Fake9Pass\nRUN b",
+            "setx API_KEY Fake9Pass /M",
+            "setx /M API_KEY \"Fake9Pass\"",
+            "aws configure set aws_secret_access_key Fake9Pass --profile dev",
+            "npm config set //registry.example/:_authToken Fake9Pass",
+            "npm config set --location=global //registry.example/:_authToken \"Fake9Pass\"",
+            // SQL.
+            "ALTER USER app WITH PASSWORD 'Fake9Pass';",
+            "create role app login\n  password 'Fake9Pass'",
+            "CREATE USER 'a'@'%' IDENTIFIED BY 'Fake9Pass';",
+            "GRANT ALL ON shop.* TO 'a'@'%' IDENTIFIED BY 'Fake9Pass'",
+            "CREATE USER a IDENTIFIED BY Fake9Pass;",
+            "psql -c \"ALTER USER app WITH PASSWORD 'Fake9Pass'\"",
+            // Names of keys that say less.
+            "curl -H \"X-Auth-Key: Fake9Pass\" https://h",
+            "headers = {'X-Auth-Key': 'Fake9Pass'}",
+            "AUTH_KEY=Fake9Pass",
+            "export DEPLOY_KEY=Fake9Pass",
+            "AUTH_KEY = \"Fake9Pass\"",
+            "REDIS_AUTH=Fake9Pass",
+            "  REDIS_AUTH: Fake9Pass",
+        ]);
+        for (text, expected) in [
+            (
+                "ALTER USER a IDENTIFIED WITH mysql_native_password BY 'My9''Pass'",
+                "ALTER USER a IDENTIFIED WITH mysql_native_password BY '@'",
+            ),
+            (
+                "APP_KEY=base64:J63qRTDLub5NuZvPkb8YIorGS6qFYHKVo6u7179stY=",
+                "APP_KEY=@",
+            ),
+            (
+                "config[\"password\"] = \"hunter22\"",
+                "config[\"password\"] = \"@\"",
+            ),
+            ("password: \"$ecretWord\"", "password: \"@\""),
+            ("echo ${DB_PASSWORD:-hunter22}", "echo ${DB_PASSWORD:@"),
+        ] {
+            assert_eq!(masked(text), expected.replace('@', MARKER));
+        }
+    }
+
+    /// Labels, messages, columns, constants and references in the same forms.
+    #[test]
+    fn names_of_credentials_in_ordinary_tables_and_calls_stay() {
+        all_stay(&[
+            "errors[\"password\"] = \"invalid\"; labels['token'] = 'Token'",
+            "errors[\"password\"] = \"Must be at least 8 characters\"",
+            "types[\"token\"] = \"access_token\"; form['password'] = 'new-password'",
+            "os.environ[\"DB_PASSWORD\"] = password",
+            "os.environ[\"API_KEY\"] = os.environ[\"OTHER_API_KEY\"]",
+            "if config[\"password\"] == \"hunter22\" { }",
+            "headers[\"X-Api-Key\"] = api_key",
+            "ERRORS[\"INVALID_TOKEN\"] = \"E1001-token\"",
+            "COLORS[\"API_TOKEN\"] = \"red\"",
+            "monkeypatch.setenv(\"OPENAI_API_KEY\", \"test-key\")",
+            "monkeypatch.setenv(\"API_KEY\", \"dummy\"); setenv(\"DB_PASSWORD\", \"\", 1)",
+            "define('AUTH_KEY', 'put your unique phrase here');",
+            "define('DB_PASSWORD', getenv('DB_PASSWORD'));",
+            "define('DB_PASSWORD', 'password_here');",
+            "os.getenv(\"API_KEY\", \"\"); env(\"API_KEY\", \"none\")",
+            "t(\"API_KEY\", \"API key\"); Token(\"TOKEN\", \"value1\")",
+            "Column(\"password\", \"varchar(255)\"); column('token', 'char64')",
+            "raise KeyError(\"API_KEY\", \"not set\")",
+            "dispatch(\"RESET_PASSWORD\", \"user42x\")",
+            "hash(\"DB_PASSWORD\", \"sha256\")",
+            r#"{"name":"INVALID_TOKEN","value":"E1001x"}"#,
+            r#"{"name":"API_KEY","value":"${API_KEY}"}"#,
+            r#"{"name":"DB_PASSWORD","valueFrom":"arn:aws:ssm:eu-west-1:1:parameter/db1"}"#,
+            r#"{"name":"DB_PASSWORD","value":"arn:aws:ssm:eu-west-1:1:parameter/db1"}"#,
+            r#"{"name":"DB_PASSWORD","value":""},{"name":"PORT","value":"8080"}"#,
+            r#"{"name":"color-token","value":"gray200"},{"name":"token","value":"Token 1"}"#,
+            r##"{"name":"primary.token","value":"#1A2b3C4d"}"##,
+            r#"{"key":"password","value":"Password","type":"label"}"#,
+            "- name: DB_PASSWORD\n  valueFrom:\n    secretKeyRef:\n      name: db1\n      key: password1",
+            "- name: DB_PASSWORD\n  value: {{ .Values.db.password }}",
+            "- name: DB_PASSWORD\n  value: $(DB_PASSWORD_FILE)",
+            "- name: password\n  value: The password of the account",
+            "ENV API_KEY must be set before the start",
+            "ENV PATH /usr/local/bin:$PATH",
+            "ENV DB_PASSWORD $DB_PASSWORD",
+            "setx PATH \"%PATH%;C:\\tools1\"; setx API_KEY %KEY%",
+            "aws configure set region eu-west-1 && aws configure set output json",
+            "npm config set registry https://registry.example/ && npm config set password policy",
+            "aws configure set aws_secret_access_key \"$SECRET\"",
+            "The field password 'user2x' is shown; rows are identified by 'id2x9y'.",
+            "Create a user, then type the password 'as you like'.",
+            "users identified by email9, grouped by team",
+            "SELECT password FROM users WHERE name = 'app1x'",
+            "const APP_KEY = \"my-app\"; const AUTH_KEY = 'auth_token';",
+            "const APP_KEY = Symbol(\"app\"); export const AUTH_KEY = \"com.example.auth2\";",
+            "APP_KEY=Symbol(); AUTH_KEY=settings.AUTH_KEY",
+            "DEPLOY_KEY=/home/me/.ssh/id_deploy1 APP_KEY= REDIS_AUTH=true",
+            "headers: { \"X-Auth-Key\": apiKey2 }",
+            "X-Auth-Key: $CF_KEY and X-Auth-Key: <key>",
+            "The X-Auth-Key: the key of the account",
+        ]);
+    }
+
+    /// Texts of one long line that hold as many names, options and quotes as
+    /// they have room for: the time grows with their length, not faster.
+    #[test]
+    fn long_lines_of_names_and_options_take_no_longer_than_their_length() {
+        // The last one: many commands, and an option that only the last has.
+        for (part, end) in HOSTILE
+            .iter()
+            .map(|part| (*part, ""))
+            .chain([("curl ; ", "-b a=x1y2")])
+        {
+            let time = |length: usize| {
+                let text = part.repeat(length / part.len()) + end;
+                let began = std::time::Instant::now();
+                assert!(!redact(&text).0.is_empty());
+                began.elapsed().as_secs_f64()
+            };
+            // Four times the length takes four times the time, sixteen times
+            // when it grows by the square. A busy machine may delay one run,
+            // not three.
+            let linear = (0..3).any(|_| {
+                let short = time(32 << 10);
+                time(128 << 10) < short * 10.0 + 1.0
+            });
+            assert!(linear, "{part:?}");
+        }
+    }
+    const HOSTILE: &[&str] = &[
+        " ",
+        "a",
+        "\"",
+        "'",
+        "\\",
+        "-p",
+        " -p",
+        "login ",
+        "docker login ",
+        "mysql ",
+        "mysql -p",
+        "x) mysql ",
+        "curl ; ",
+        "curl -u a:$b ",
+        "sshpass -p ",
+        "ldapsearch",
+        ",--password=$a",
+        ",--password=-",
+        "--password \\\"",
+        "X_PASS=$,",
+        "[\"A_TOKEN\"]=\"$",
+        "(\"A_TOKEN\",",
+        "\"name\":\"A_TOKEN\", ",
+        "create user a password '$",
+        "APP_KEY=$",
+    ];
 
     /// The turns that 0.1.28 stored are cleaned once, under all of 0.1.29's
     /// rules; a second look changes nothing.
