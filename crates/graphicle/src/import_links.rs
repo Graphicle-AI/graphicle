@@ -45,6 +45,8 @@ pub const LINK_STATE_FORMAT: &str = concat!("xrepo-link-2/", env!("CARGO_PKG_VER
 
 /// Why a workspace with fewer than two linkable projects is skipped.
 const FEWER_THAN_TWO: &str = "fewer_than_two_repositories";
+/// Most files a pass names of those whose imports it could not read.
+const MAX_FAILED_FILES: usize = 20;
 
 // ---------------------------------------------------------------------------
 // What a project exports, and what another project can see of it
@@ -555,16 +557,16 @@ impl Readings {
 /// package manifests, and `_source_of`, the stored text of its own files at
 /// this episode. The resolver reads the graph and the manifests only, so the
 /// text is not read today; it is offered because names a file exports from
-/// another file are in its text alone.
+/// another file are in its text alone. `None` when the resolver panics.
 fn build_index(
     graph: &Graph,
     project: &Project,
     manifests: &[PackageManifest],
     _source_of: &xrepo::SourceLoader<'_>,
-) -> ExportIndex {
-    // A project whose exports cannot be read exports nothing; the others are
-    // linked all the same.
+) -> Option<ExportIndex> {
     crate::jobs::contained("Reading a project's exports", || {
+        #[cfg(test)]
+        tests::stop_at(tests::Reading::Exports, &project.id);
         Ok(xrepo::exports(
             graph,
             &project.id,
@@ -572,15 +574,12 @@ fn build_index(
             manifests,
         ))
     })
-    .unwrap_or_else(|_| ExportIndex {
-        repo: project.id.clone(),
-        episode: Some(project.episode.clone()),
-        ..ExportIndex::default()
-    })
+    .ok()
 }
 
 /// Read `project`'s graph, build its export index, and drop the graph.
-fn index_from_graph(db: &Connection, project: &Project) -> Result<ExportIndex> {
+/// `None` when its exports cannot be read ([`build_index`]).
+fn index_from_graph(db: &Connection, project: &Project) -> Result<Option<ExportIndex>> {
     crate::phase::phase("link_export_index", || {
         let heads = episode_heads(db, &project.id, &project.episode)?.unwrap_or_default();
         let manifests = manifests(db, &project.id, &heads)?;
@@ -658,19 +657,23 @@ impl Indexes {
             self.list.insert(at, index);
         }
     }
-    fn need(&mut self, db: &Connection, project: &Linked) -> Result<()> {
+    /// Read `project`'s index, unless it is here; false when it cannot be.
+    fn need(&mut self, db: &Connection, project: &Linked) -> Result<bool> {
         if self.order.binary_search(&project.order).is_ok() {
-            return Ok(());
+            return Ok(true);
         }
         // Not stored when this pass may not store it, or when a deletion
         // removed it meanwhile.
         let mut index = match stored_index(db, &project.at)? {
             Some(index) => index,
-            None => index_from_graph(db, &project.at)?,
+            None => match index_from_graph(db, &project.at)? {
+                Some(index) => index,
+                None => return Ok(false),
+            },
         };
         leave_out(&mut index, &project.at.nested);
         self.insert(project.order, index);
-        Ok(())
+        Ok(true)
     }
     fn forget(&mut self, order: usize) {
         if let Ok(at) = self.order.binary_search(&order) {
@@ -1284,7 +1287,9 @@ fn inputs(projects: &[Linked], at: usize, mentions: &Mentions) -> String {
 /// The summary lists the projects linked again (`relinked`), those whose
 /// links still hold (`reused`) and those that moved on while the pass ran
 /// (`changed_during_run`). The links of the last are left as they were for
-/// the `link` job `followed_by`, which this pass queued.
+/// the `link` job `followed_by`, which this pass queued. So are the links of
+/// a project that the resolver cannot read (`failed`); a file that it cannot
+/// read is linked by its imports' names alone (`failed_files`).
 pub fn link(
     store: &Store,
     workspace: &str,
@@ -1339,7 +1344,14 @@ pub fn run(store: &Store, job: &Job) -> Result<Value> {
         "trigger": job.payload["trigger"],
         "episode": job.payload["episode"],
     });
-    for field in ["skipped", "changed_during_run", "followed_by"] {
+    for field in [
+        "skipped",
+        "changed_during_run",
+        "followed_by",
+        "failed",
+        "failed_files",
+        "failed_files_total",
+    ] {
         if let Some(value) = summary.get(field) {
             result[field] = value.clone();
         }
@@ -1662,7 +1674,7 @@ impl Pass<'_> {
         // evidence produced with the complete view.
         let complete = hidden == 0;
         let mut indexes = Indexes::default();
-        let projects = self.surfaces(found, complete, &mut indexes, &mut readings)?;
+        let (projects, mut failed) = self.surfaces(found, complete, &mut indexes, &mut readings)?;
         let (shadowed, projects) = shadowed(projects, &scratch);
         for copy in &shadowed {
             indexes.forget(copy.order);
@@ -1689,6 +1701,9 @@ impl Pass<'_> {
         if projects.len() < 2 {
             let mut summary = too_few(&projects.iter().map(|p| &p.at).collect::<Vec<_>>());
             summary["pr_scratch_skipped"] = json!(skipped);
+            if !failed.is_empty() {
+                summary["failed"] = json!(failed);
+            }
             if !readings.followed_by.is_null() {
                 summary["followed_by"] = readings.followed_by;
             }
@@ -1699,6 +1714,7 @@ impl Pass<'_> {
         let mut relinked = Vec::new();
         let mut reused = Vec::new();
         let mut changed = Vec::new();
+        let mut unread: Vec<(&str, String)> = Vec::new();
         for (at, importer) in projects.iter().enumerate() {
             let id = importer.at.id.as_str();
             let stored = if self.incremental {
@@ -1748,7 +1764,12 @@ impl Pass<'_> {
                 // Nothing would be written: left to the job that follows.
                 None if !readings.added.is_empty() => None,
                 None => {
-                    let (report, mentions) = self.resolve(&projects, at, &mut indexes)?;
+                    let Some((report, mentions)) = self.resolve(&projects, at, &mut indexes)?
+                    else {
+                        failed.push(id.to_string());
+                        continue;
+                    };
+                    unread.extend(report.failed_files.iter().map(|path| (id, path.clone())));
                     if complete {
                         let inputs = inputs(&projects, at, &mentions);
                         self.write(&mut readings, |db, readings| {
@@ -1813,6 +1834,19 @@ impl Pass<'_> {
         if !changed.is_empty() {
             summary["changed_during_run"] = json!(changed);
         }
+        if !failed.is_empty() {
+            summary["failed"] = json!(failed);
+        }
+        if !unread.is_empty() {
+            summary["failed_files_total"] = json!(unread.len());
+            summary["failed_files"] = json!(
+                unread
+                    .iter()
+                    .take(MAX_FAILED_FILES)
+                    .map(|(project, path)| json!({"project": project, "path": path}))
+                    .collect::<Vec<_>>()
+            );
+        }
         if !readings.followed_by.is_null() {
             summary["followed_by"] = readings.followed_by;
         }
@@ -1826,17 +1860,22 @@ impl Pass<'_> {
     /// Link state is stored only for a workspace with something to link: one
     /// whose projects export nothing (one of conversations only, for example)
     /// gains no rows. An index that waits for that is empty.
+    ///
+    /// Beside them the ids of the projects whose exports cannot be read:
+    /// they take no part, and what is stored of them stays.
     fn surfaces(
         &self,
         found: Vec<Project>,
         complete: bool,
         indexes: &mut Indexes,
         readings: &mut Readings,
-    ) -> Result<Vec<Linked>> {
+    ) -> Result<(Vec<Linked>, Vec<String>)> {
         let mut projects: Vec<Linked> = Vec::with_capacity(found.len());
+        let mut failed = Vec::new();
         let mut waiting: Vec<(usize, String)> = Vec::new();
         let mut exporting = false;
-        for (order, at) in found.into_iter().enumerate() {
+        for at in found {
+            let order = projects.len();
             let stored = if self.incremental {
                 self.store.read(|db| {
                     if let Some(surface) = stored_surface(db, &at)? {
@@ -1870,7 +1909,10 @@ impl Pass<'_> {
                     surface
                 }
                 None => {
-                    let mut index = self.store.read(|db| index_from_graph(db, &at))?;
+                    let Some(mut index) = self.store.read(|db| index_from_graph(db, &at))? else {
+                        failed.push(at.id);
+                        continue;
+                    };
                     let text = serde_json::to_string(&index)?;
                     leave_out(&mut index, &at.nested);
                     let surface = Surface::of(&mut index, &at.nested);
@@ -1898,27 +1940,27 @@ impl Pass<'_> {
                 }
             }
         }
-        Ok(projects)
+        Ok((projects, failed))
     }
 
     /// Resolve the imports of project `at` against the projects it may import
     /// from (a full pass: against every other). Its graph is read here and
-    /// dropped on return.
+    /// dropped on return. `None` when the resolver panics on one of them.
     fn resolve(
         &self,
         projects: &[Linked],
         at: usize,
         indexes: &mut Indexes,
-    ) -> Result<(xrepo::LinkReport, Mentions)> {
+    ) -> Result<Option<(xrepo::LinkReport, Mentions)>> {
         let importer = &projects[at].at;
-        let (report, mut mentions) = crate::phase::phase("link_imports", || {
+        let resolved = crate::phase::phase("link_imports", || {
             self.store.read(|db| {
                 // The indexes first: one that must be built needs a graph of
                 // its own, which is gone before the importer's is read.
                 if !self.incremental {
                     for (other, project) in projects.iter().enumerate() {
-                        if other != at {
-                            indexes.need(db, project)?;
+                        if other != at && !indexes.need(db, project)? {
+                            return Ok(None);
                         }
                     }
                 }
@@ -1926,8 +1968,11 @@ impl Pass<'_> {
                 let mentions = Mentions::of(&graph);
                 if self.incremental {
                     for (other, project) in projects.iter().enumerate() {
-                        if other != at && project.surface.seen(&mentions).is_some() {
-                            indexes.need(db, project)?;
+                        if other != at
+                            && project.surface.seen(&mentions).is_some()
+                            && !indexes.need(db, project)?
+                        {
+                            return Ok(None);
                         }
                     }
                 }
@@ -1936,17 +1981,24 @@ impl Pass<'_> {
                 let source_of = |relpath: &str| -> Option<String> {
                     blob(db, &importer.id, heads.get(relpath)?).ok().flatten()
                 };
-                let report = xrepo::link(
-                    &graph,
-                    &importer.id,
-                    Some(&importer.episode),
-                    &manifests,
-                    &indexes.list,
-                    &source_of,
-                );
-                Ok((report, mentions))
+                let report = crate::jobs::contained("Linking a project's imports", || {
+                    #[cfg(test)]
+                    tests::stop_at(tests::Reading::Imports, &importer.id);
+                    Ok(xrepo::link(
+                        &graph,
+                        &importer.id,
+                        Some(&importer.episode),
+                        &manifests,
+                        &indexes.list,
+                        &source_of,
+                    ))
+                });
+                Ok(report.ok().map(|report| (report, mentions)))
             })
         })?;
+        let Some((report, mut mentions)) = resolved else {
+            return Ok(None);
+        };
         // A link into a project the names did not lead to: they do not
         // describe this project's imports, so it depends on every project.
         let seen: BTreeSet<&str> = projects
@@ -1968,7 +2020,7 @@ impl Pass<'_> {
         if beyond {
             mentions.all = true;
         }
-        Ok((report, mentions))
+        Ok(Some((report, mentions)))
     }
 
     /// Queue the `link` job that reads what changed while this pass ran, and
@@ -2062,6 +2114,147 @@ fn close_copy(db: &Connection, copy: &Project) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a pass reads of a project.
+    #[derive(Clone, Copy, PartialEq)]
+    pub(super) enum Reading {
+        Exports,
+        Imports,
+    }
+
+    thread_local! {
+        /// Where the resolver panics in this thread: no input is known to
+        /// make it.
+        static STOPS: std::cell::RefCell<Option<(Reading, String)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn stop_at(reading: Reading, project: &str) {
+        let stops = STOPS.with_borrow(|at| {
+            at.as_ref()
+                .is_some_and(|(what, id)| *what == reading && id == project)
+        });
+        assert!(!stops, "this test's stop");
+    }
+
+    #[test]
+    fn a_project_that_cannot_be_read_is_named_and_its_links_stay() {
+        use graphicle_memory::text::sha256;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let made = store.create_workspace("Links").unwrap();
+        let (workspace, key) = (s(&made, "id"), s(&made, "capability"));
+        let register = |name: &str| {
+            let project = store
+                .register(workspace, key, &json!({"project_key":name,"name":name}))
+                .unwrap();
+            s(&project, "id").to_string()
+        };
+        let commit = |project: &str, name: &str, code: &str| {
+            let files = [
+                (
+                    "pyproject.toml".to_string(),
+                    format!(
+                        "[project]\nname = \"{name}\"\nversion = \"1.0\"\ndependencies = [\"lib\"]\n"
+                    ),
+                ),
+                (format!("{name}/__init__.py"), String::new()),
+                (format!("{name}/core.py"), code.to_string()),
+            ];
+            let state = store
+                .project_status(workspace, key, &json!({"repository_id":project}))
+                .unwrap();
+            let begin = store
+                .sync_prepare(
+                    workspace,
+                    key,
+                    &json!({"repository_id":project,"expected_snapshot":state["repository"]["snapshot"],
+                        "manifest":files.iter().map(|(path, text)| json!({"path":path,
+                            "sha256":sha256(text.as_bytes()),"bytes":text.len()})).collect::<Vec<_>>()}),
+                )
+                .unwrap();
+            let missing = begin["missing"].as_array().unwrap();
+            store
+                .sync_upload(
+                    workspace,
+                    key,
+                    &json!({"repository_id":project,"sync_id":begin["sync_id"],
+                        "files":files.iter().filter(|(path, _)| missing.contains(&json!(path)))
+                            .map(|(path, text)| json!({"path":path,"content":text})).collect::<Vec<_>>()}),
+                )
+                .unwrap();
+            store
+                .sync_commit(
+                    workspace,
+                    key,
+                    &json!({"repository_id":project,"sync_id":begin["sync_id"]}),
+                )
+                .unwrap();
+        };
+        // Projections, then the one `link` job they queue.
+        let link = || {
+            while let Some(job) = store.lease_job_excluding(&["link"]).unwrap() {
+                let result = jobs::run_projection(&store, &job);
+                assert!(result.is_ok(), "{result:?}");
+                store.finish_job(&job, result).unwrap();
+            }
+            let job = store.lease_job_excluding(&["project"]).unwrap().unwrap();
+            let result = run(&store, &job).unwrap();
+            store.finish_job(&job, Ok(result.clone())).unwrap();
+            result
+        };
+        // The live links between projects: from, to.
+        let links = || -> Vec<(String, String)> {
+            store
+                .read(|db| {
+                    Ok(rows(
+                        db,
+                        "SELECT DISTINCT source_repository_id AS a,target_repository_id AS b FROM gf_cross_edges WHERE valid_to_episode IS NULL",
+                        [],
+                    )?
+                    .iter()
+                    .map(|row| (s(row, "a").to_string(), s(row, "b").to_string()))
+                    .collect())
+                })
+                .unwrap()
+        };
+        let uses = "from lib.core import load\n\ndef run():\n    return load()\n";
+        let [lib, one, two] = ["lib", "one", "two"].map(register);
+        commit(&lib, "lib", "def load():\n    return 1\n");
+        commit(&one, "one", uses);
+        let first = link();
+        assert!(first.get("failed").is_none(), "{first}");
+        assert_eq!(links(), [(one.clone(), lib.clone())]);
+
+        // The exporter changes and cannot be read: its links stay.
+        commit(
+            &lib,
+            "lib",
+            "def load():\n    return 2\n\ndef store():\n    return 3\n",
+        );
+        STOPS.set(Some((Reading::Exports, lib.clone())));
+        let passed = link();
+        assert_eq!(passed["failed"], json!([lib]), "{passed}");
+        assert_eq!(links(), [(one.clone(), lib.clone())]);
+        // An importer cannot be read: the other is linked.
+        commit(&lib, "lib", "def load():\n    return 4\n");
+        commit(&two, "two", uses);
+        STOPS.set(Some((Reading::Imports, one.clone())));
+        let passed = link();
+        assert_eq!(passed["failed"], json!([one]), "{passed}");
+        let both = BTreeSet::from([(one.clone(), lib.clone()), (two, lib)]);
+        assert_eq!(links().into_iter().collect::<BTreeSet<_>>(), both);
+        // Nothing stands in the way any more.
+        STOPS.set(None);
+        commit(
+            &one,
+            "one",
+            &format!("{uses}\ndef again():\n    return run()\n"),
+        );
+        let passed = link();
+        assert!(passed.get("failed").is_none(), "{passed}");
+        assert_eq!(links().into_iter().collect::<BTreeSet<_>>(), both);
+    }
 
     fn mentions(names: &[&str]) -> Mentions {
         Mentions {

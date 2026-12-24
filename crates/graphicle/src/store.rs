@@ -1529,6 +1529,13 @@ pub(crate) fn revoke_credential(
     // every edition that opens the store.
     crate::store_compat::credential_revoked(db, workspace, credential)?;
     crate::extension::installed().credential_revoked(db, workspace, credential)?;
+    // The links between projects are the whole workspace's, and one job
+    // answers everybody's request for them: it goes on under the owner's key.
+    db.execute(
+        "UPDATE am_jobs SET principal_hash=(SELECT capability_hash FROM workspaces WHERE id=?1),state='queued',lease_token=NULL,lease_until=NULL,updated_at=?2 \
+         WHERE kind='link' AND state IN ('queued','retry','running') AND principal_hash IN (SELECT capability_hash FROM credentials WHERE id=?3)",
+        params![workspace, now(), credential],
+    )?;
     // A queued job never retains the authority of a revoked credential.
     db.execute("UPDATE am_jobs SET state='cancelled',updated_at=? WHERE principal_hash IN (SELECT capability_hash FROM credentials WHERE id=?) AND state IN ('queued','retry','running')",params![now(),credential])?;
     // Cached answers produced under the revoked credential are no longer current.
