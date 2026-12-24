@@ -2449,6 +2449,7 @@ fn agent_programs_come_from_absolute_path_folders_only() {
 /// The store's folder as Windows spells one on another computer. On macOS
 /// and Linux `//x` is `/x`: an entry with it would count as this store's as
 /// soon as anything looked at the folder.
+#[cfg(unix)]
 fn another_computers(path: &Path) -> String {
     format!("/{}", path.display())
 }
