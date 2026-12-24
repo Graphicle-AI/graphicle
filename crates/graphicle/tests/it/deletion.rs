@@ -453,3 +453,101 @@ fn project_deletion_receipt_outlives_the_project_and_extends_the_chain() {
     assert_eq!(earlier["verified_local"], true, "{earlier:#}");
     assert_eq!(earlier["current"]["serving_probe"], "project_deleted");
 }
+
+/// On SQLite, the words of a source text that was pruned, or deleted with its
+/// project, are in no part of the store's file, also not in an index.
+#[test]
+fn the_stores_file_keeps_no_word_of_a_deleted_text() {
+    let f = Fixture::new();
+    if f.store.connect().unwrap().engine() != graphicle_runtime::db::Engine::Sqlite {
+        return;
+    }
+    let sync = |repository: &str, text: &str| {
+        let args = |mut value: Value| {
+            value["repository_id"] = json!(repository);
+            value
+        };
+        let status = f
+            .store
+            .project_status(&f.workspace, &f.key, &args(json!({})))
+            .unwrap();
+        let begin = f
+            .store
+            .sync_prepare(
+                &f.workspace,
+                &f.key,
+                &args(json!({"expected_snapshot":status["repository"]["snapshot"],"manifest":[{
+                    "path":"notes.md","sha256":graphicle_memory::text::sha256(text.as_bytes()),"bytes":text.len()}]})),
+            )
+            .unwrap();
+        f.store
+            .sync_upload(
+                &f.workspace,
+                &f.key,
+                &args(json!({"sync_id":begin["sync_id"],"files":[{"path":"notes.md","content":text}]})),
+            )
+            .unwrap();
+        f.store
+            .sync_commit(
+                &f.workspace,
+                &f.key,
+                &args(json!({"sync_id":begin["sync_id"]})),
+            )
+            .unwrap()
+    };
+    let register = |key: &str| {
+        let project = f
+            .store
+            .register(&f.workspace, &f.key, &json!({"project_key":key,"name":key}))
+            .unwrap();
+        s(&project, "id").to_string()
+    };
+    // The index writes words in lower case, sharing their first letters.
+    let held = |word: &str| -> Vec<String> {
+        std::fs::read_dir(f._dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .filter(|entry| {
+                let bytes = std::fs::read(entry.path()).unwrap().to_ascii_lowercase();
+                bytes
+                    .windows(word.len() - 1)
+                    .any(|window| window == &word.as_bytes()[1..])
+            })
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    let kept = register("kept");
+    sync(&kept, "Ordinary notes about okapikept7 and the weather.\n");
+    let pruned = register("pruned");
+    sync(&pruned, "The passphrase was quokkapruned7 until June.\n");
+    sync(&pruned, "The passphrase moved to the vault.\n");
+    let deleted = register("deleted");
+    sync(&deleted, "Codename zebradeleted7 is not public.\n");
+    for word in ["okapikept7", "quokkapruned7", "zebradeleted7"] {
+        assert!(!held(word).is_empty(), "{word} before");
+    }
+    f.store
+        .maintain(
+            &f.workspace,
+            &f.key,
+            "storage.prune",
+            &json!({"repository_id":pruned,"keep_snapshots":1}),
+        )
+        .unwrap();
+    let status = f
+        .store
+        .project_status(&f.workspace, &f.key, &json!({"repository_id":deleted}))
+        .unwrap();
+    f.store
+        .maintain(
+            &f.workspace,
+            &f.key,
+            "project.delete",
+            &json!({"repository_id":deleted,"expected_snapshot":status["repository"]["snapshot"]}),
+        )
+        .unwrap();
+    assert_eq!(held("quokkapruned7"), Vec::<String>::new());
+    assert_eq!(held("zebradeleted7"), Vec::<String>::new());
+    assert!(!held("okapikept7").is_empty());
+}

@@ -66,6 +66,7 @@ pub(crate) fn delete_project(
     }
     crate::passage_index::clear(db, identifier)?;
     db.execute("DELETE FROM repo_projects WHERE id=?", [identifier])?;
+    store::merge_search(db)?;
     graphicle_memory::cache::clear(identifier).map_err(Error::bad)?;
     deletion::project_receipt(db, p, identifier, &connectors, removed)
 }
@@ -281,9 +282,10 @@ impl Store {
                             originals_removed.push((s(&original,"source_id").to_string(),s(&original,"sha256").to_string()));
                         }
                     }
-                    // The passage index keeps the terms of files that changed or went
-                    // away until it is merged: merged here, so they go too.
+                    // The indexes keep the terms of files that changed or went
+                    // away until they are merged: merged here, so they go too.
                     crate::passage_index::merge_on(db,identifier)?;
+                    store::merge_search(db)?;
                     let mut result=json!({"bytes_reclaimed":freed+originals_freed,"original_bytes_reclaimed":originals_freed,"kept_snapshots":keep_snapshots.len(),"memory_revisions_preserved":true,"deleted_documents_erased":absent.len()});
                     if !(snapshots_removed.is_empty() && objects_removed.is_empty() && originals_removed.is_empty() && absent.is_empty()) {
                         // Re-count what was pruned, then sign: no silent deletion.

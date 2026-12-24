@@ -714,6 +714,20 @@ const SQLITE_SEARCH: &str = "
                     INSERT INTO repo_search(repo_search,rowid,index_text) VALUES('delete',old.id,old.index_text);
                 END;";
 
+/// Remove the words of deleted source texts from SQLite's full-text index:
+/// it only marks a removed row, whose words stay in the file until the index
+/// is merged. Run where a deletion promises that the text is gone. Setting
+/// the index's own `secure-delete` instead would slow every sync down.
+pub(crate) fn merge_search(db: &Connection) -> Result<()> {
+    if db.engine() == crate::db::Engine::Sqlite && table_exists(db, "repo_search")? {
+        db.execute(
+            "INSERT INTO repo_search(repo_search) VALUES('optimize')",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 /// Bring the schema of `pool` up to this program's tables ([`Store::open`];
 /// also the scratch schemas of [`crate::archive`]).
 pub fn migrate_pool(pool: &Arc<crate::db::Database>) -> Result<()> {
