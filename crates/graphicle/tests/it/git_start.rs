@@ -395,6 +395,54 @@ async fn a_fix_starts_no_program_of_the_repository() {
     );
 }
 
+/// Git LFS, a filter of the user's own configuration, downloads what is
+/// missing with the settings of the repository: with a program among them it
+/// is told not to, and otherwise it works as always.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fix_lets_git_lfs_download_nothing_through_a_program_of_the_repository() {
+    let f = Fixture::new().await;
+    f.program(
+        "git-lfs",
+        "echo \"${GIT_LFS_SKIP_SMUDGE:-0}\" >> \"$0-skips\"\nexec cat",
+    );
+    f.users(&format!(
+        "[filter \"lfs\"]\n\tclean = cat\n\tsmudge = '{}' smudge -- %f\n",
+        f.root.join("git-lfs").display()
+    ));
+    std::fs::write(f.project.join(".gitattributes"), "*.md filter=lfs\n").unwrap();
+    f.git(&f.project, &["add", "-A"]);
+    f.git(&f.project, &["commit", "-q", "-m", "attributes"]);
+    f.sync(&f.project).await;
+    let skips = f.root.join("git-lfs-skips");
+    let fixed = async |folder: &str| {
+        if skips.exists() {
+            std::fs::rename(&skips, f.root.join(folder)).unwrap();
+        }
+        report(
+            &f.graphicle(&f.project, &["fix", "Make it 42", "--json"])
+                .await,
+        );
+        let told = std::fs::read_to_string(&skips).unwrap();
+        let mut told: Vec<String> = told.lines().map(str::to_string).collect();
+        told.dedup();
+        told
+    };
+    assert_eq!(fixed("before").await, ["0"]);
+    let own = f.program("own", "exit 1");
+    f.set(
+        &f.project,
+        &[
+            ("core.sshCommand", &own),
+            (
+                "url.ssh://git@graphicle-test.invalid/.insteadOf",
+                "https://graphicle-no-download.invalid",
+            ),
+        ],
+    );
+    assert_eq!(fixed("ordinary").await, ["1"]);
+    assert!(!f.ran("own"), "fix ran the repository's program");
+}
+
 /// HEAD holds the project's folder as a link that leads out of the
 /// repository; the working tree has a folder there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

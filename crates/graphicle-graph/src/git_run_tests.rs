@@ -48,6 +48,7 @@ fn settings_that_name_programs_stop_the_commands_that_would_start_them() {
         ("[filter \"x\"]\n\tprocess = ./x\n", GitUse::Query),
         ("[lfs \"extension.x\"]\n\tclean = ./x\n", GitUse::Query),
         ("[LFS \"Extension.X\"]\n\tSmudge = ./x\n", GitUse::Query),
+        ("[core]\n\tvirtualFilesystem = ./x\n", GitUse::Query),
         ("[include]\n\tpath = x\n", GitUse::Query),
         // Another place for the repository's parts.
         (
@@ -71,6 +72,11 @@ fn settings_that_name_programs_stop_the_commands_that_would_start_them() {
         ("[submodule \"x\"]\n\tupdate = !./x\n", GitUse::Update),
         ("[remote \"o\"]\n\turl = ext::./x\n", GitUse::Update),
         ("[http]\n\tproxy = http://example.com\n", GitUse::Update),
+        ("[credential]\n\ttrace = ./x\n", GitUse::Update),
+        (
+            "[credential \"https://example.com\"]\n\tplaintextStorePath = ./x\n",
+            GitUse::Update,
+        ),
         // The name cannot be given to `-c`.
         ("[hook \"a=b\"]\n\tcommand = ./x\n", GitUse::Read),
     ] {
@@ -221,9 +227,17 @@ fn settings_that_can_be_turned_off_are() {
             "core.fsmonitor=false",
             "log.showSignature=false",
             "gc.auto=0",
+            "core.unsetenvvars=PERL5LIB",
+            "core.useGvfsHelper=false",
         ] {
             assert!(args.contains(wanted), "{uses:?}: {args}");
         }
+        assert!(env.iter().any(|set| set == "COMMAND_HOOK_LOCK=true"));
+        assert_eq!(
+            env.iter().any(|set| set == "GIT_LFS_SKIP_SMUDGE=1"),
+            matches!(uses, GitUse::Write | GitUse::Commit),
+            "{uses:?}"
+        );
         let query = *uses <= GitUse::WorkTrees;
         assert_eq!(args.contains("core.hooksPath="), !query, "{uses:?}: {args}");
         let reads = *uses <= GitUse::Read;

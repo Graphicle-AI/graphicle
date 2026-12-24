@@ -131,6 +131,10 @@ impl Kind {
             let command = ends(&[".clean", ".smudge", ".process"]);
             return (command && value != lfs).then_some(Kind::Filter);
         }
+        // A command that Microsoft's git starts to list the files.
+        if key == "core.virtualfilesystem" {
+            return Some(Kind::Filter);
+        }
         // Git LFS starts an extension's programs inside its own filter.
         if key.starts_with("lfs.extension.") {
             return ends(&[".clean", ".smudge"]).then_some(Kind::Filter);
@@ -170,7 +174,12 @@ impl Kind {
         if key.starts_with("http.") && key.ends_with(".sslverify") && !is_false(value) {
             return None;
         }
-        let route = key == "fetch.bundleuri"
+        // Git Credential Manager takes from the rest of these where it keeps
+        // passwords and writes its log.
+        let credential = key.starts_with("credential.")
+            && !ends(&[".username", ".usehttppath", ".provider", ".interactive"]);
+        let route = credential
+            || key == "fetch.bundleuri"
             || within("remote.", ".proxy")
             || (key.starts_with("http.")
                 && ends(&[
@@ -420,7 +429,8 @@ impl Check {
             self.turn_off(format!("hook.{name}.enabled=false"));
         }
         // Git LFS downloads a file that is missing from its own store with
-        // the same settings: it then gets no address to download from.
+        // the same settings: it then gets no address to download from, and
+        // is told not to download ([`CheckedGit::command`]).
         if matches!(self.uses, GitUse::Write | GitUse::Commit)
             && (first(Kind::Fetch).is_some() || first(Kind::Route).is_some())
         {
@@ -487,8 +497,12 @@ const NO_LFS_SERVER: &str = "https://graphicle-no-download.invalid";
 
 /// Settings given to every git command after [`fsutil::GIT_SAFE_ARGS`]:
 /// none starts a program for a signature, a submodule's diff or
-/// maintenance, and none uses the two transports that run a command.
-const SETTINGS: [&str; 7] = [
+/// maintenance, and none uses the two transports that run a command. git
+/// starts itself again for a submodule or a new work tree and hands these
+/// settings on in variables: `core.unsetenvvars`, which takes variables away
+/// on Windows, has git's own value. Microsoft's git asks no server of its own
+/// for a missing object.
+const SETTINGS: [&str; 9] = [
     "log.showSignature=false",
     "diff.submodule=short",
     "submodule.recurse=false",
@@ -496,6 +510,8 @@ const SETTINGS: [&str; 7] = [
     "maintenance.auto=false",
     "protocol.ext.allow=never",
     "protocol.fd.allow=never",
+    "core.unsetenvvars=PERL5LIB",
+    "core.useGvfsHelper=false",
 ];
 
 fn with_settings(git: &mut Command) {
@@ -551,6 +567,18 @@ impl CheckedGit {
             git.arg("-c").arg(option);
         }
         git.arg("-C").arg(&self.folder);
+        // Microsoft's git runs a hook of the repository before and after
+        // every command, unless one is said to run already.
+        git.env("COMMAND_HOOK_LOCK", "true");
+        if self
+            .options
+            .iter()
+            .any(|option| option.starts_with("lfs.url="))
+        {
+            // The address alone can be replaced by the repository's own
+            // settings. Git LFS then leaves its pointers as they are.
+            git.env("GIT_LFS_SKIP_SMUDGE", "1");
+        }
         if self.uses <= GitUse::Contents {
             // Nothing is written, not even a refreshed index.
             git.env("GIT_OPTIONAL_LOCKS", "0");
