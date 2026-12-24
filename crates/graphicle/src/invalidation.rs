@@ -569,7 +569,9 @@ pub fn record_graph_nodes<'a>(
 }
 
 /// Record `chunk → file` dependencies for the chunks of one committed file and
-/// clear their stale markers (the chunks were just rebuilt).
+/// clear their stale markers (the chunks were just rebuilt). A chunk only an
+/// earlier version of the file had leaves neither behind. A removed file has
+/// no chunks: its `sha256` is empty.
 pub fn record_file_chunks(
     db: &Connection,
     workspace: &str,
@@ -583,10 +585,23 @@ pub fn record_file_chunks(
         .query_map(params![repository, path, sha256], |r| r.get::<_, i64>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let file = file_id(repository, path);
+    let mut gone = db
+        .prepare(
+            "SELECT dependent_id FROM gf_dependencies WHERE workspace=? AND source_kind=? AND source_id=? AND dependent_kind=?",
+        )?
+        .query_map(params![workspace, FILE, file, CHUNK], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<std::result::Result<std::collections::BTreeSet<_>, _>>()?;
     for line in &lines {
         let chunk = chunk_id(repository, path, *line);
+        gone.remove(&chunk);
         record_dependency(db, workspace, (CHUNK, &chunk), (FILE, &file))?;
         clear_stale(db, workspace, CHUNK, &chunk)?;
+    }
+    for chunk in &gone {
+        forget_dependent(db, workspace, (CHUNK, chunk))?;
+        clear_stale(db, workspace, CHUNK, chunk)?;
     }
     Ok(lines.len())
 }

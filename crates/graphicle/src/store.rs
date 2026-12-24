@@ -1358,6 +1358,9 @@ impl Store {
             for path in changed.iter().chain(&removed) {crate::invalidation::file_changed(db,&p.workspace,identifier,path,"repository_commit")?;crate::observer::forget_source(db,&p.workspace,identifier,&format!("file:{path}"))?;}
             let changed_paths:BTreeSet<&str>=changed.iter().map(String::as_str).collect();
             for document in documents.iter().filter(|d|changed_paths.contains(d.path.as_str())) {crate::invalidation::record_file_chunks(db,&p.workspace,identifier,&document.path,&document.sha)?;}
+            for path in &removed {crate::invalidation::record_file_chunks(db,&p.workspace,identifier,path,"")?;}
+            // Every chunk is that of a current file now. Releases up to 0.1.28 left the markers of chunks that an edit moved or removed.
+            crate::invalidation::clear_stale_prefix(db,&p.workspace,crate::invalidation::CHUNK,&format!("{identifier}:"))?;
             event(db,identifier,"synced",json!({"snapshot":sync["snapshot"],"changed":changed,"removed":removed}))?;
             // Every commit yields a graph episode labelled with its commit identity.
             let metadata:Value=serde_json::from_str(s(&sync,"metadata")).unwrap_or(Value::Null);

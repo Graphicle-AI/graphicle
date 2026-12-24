@@ -162,6 +162,39 @@ fn recorded_dependencies_invalidate_transitively_and_report_freshness() {
     );
 }
 
+/// An edit moves or removes chunks: the ones that are gone leave no stale
+/// marker and no dependency, nor do those of a removed file, and markers an
+/// earlier release left go with the next commit.
+#[test]
+fn chunks_that_an_edit_removes_leave_no_stale_marker() {
+    let long: String = (0..4000)
+        .map(|n| format!("def f{n}():\n    return {n}\n\n"))
+        .collect();
+    let f = Fixture::new(&[("a.py", &long), ("b.py", B)]);
+    let chunks = |path: &str| -> i64 {
+        f.db()
+            .query_row(
+                "SELECT count(*) FROM gf_dependencies WHERE workspace=? AND dependent_kind='chunk' AND source_id=?",
+                [&f.workspace, &invalidation::file_id(&f.repo, path)],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert!(chunks("a.py") > 2, "{}", chunks("a.py"));
+    // Every chunk after the first starts one line later.
+    f.sync(&[("a.py", &format!("import os\n{long}")), ("b.py", B)]);
+    assert!(f.stale(CHUNK).is_empty(), "{:?}", f.stale(CHUNK));
+    f.sync(&[("a.py", A_V1), ("b.py", B)]);
+    assert!(f.stale(CHUNK).is_empty(), "{:?}", f.stale(CHUNK));
+    assert_eq!(chunks("a.py"), 1);
+
+    let left = invalidation::chunk_id(&f.repo, "gone.py", 40);
+    invalidation::mark_stale(&f.db(), &f.workspace, CHUNK, &left, "repository_commit").unwrap();
+    f.sync(&[("b.py", B)]);
+    assert!(f.stale(CHUNK).is_empty(), "{:?}", f.stale(CHUNK));
+    assert_eq!((chunks("a.py"), chunks("b.py")), (0, 1));
+}
+
 #[test]
 fn committing_a_file_marks_its_graph_nodes_stale_and_context_reports_it() {
     let f = Fixture::new(&[("a.py", A_V1), ("b.py", B)]);
