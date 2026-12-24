@@ -925,6 +925,65 @@ impl Store {
         }
         Ok(result)
     }
+    /// Replace the workspace's owner key. `keep` is given the new key before
+    /// the change is made, so that it is never lost; when it fails, nothing
+    /// changes. The old key then opens nothing: jobs it queued are cancelled,
+    /// sign-ins it began end, and answers cached for it are not used again.
+    /// What the service does by itself goes on. Only for a program that opens
+    /// the store: over HTTP, whoever had taken a key could lock its owner out.
+    pub fn renew_owner_key(
+        &self,
+        workspace: &str,
+        token: &str,
+        keep: impl Fn(&str) -> Result<()>,
+    ) -> Result<Value> {
+        self.authorized(workspace, token, "admin", |db, p| {
+            if p.credential != "owner" {
+                return Err(Error::bad(
+                    "This is a member's key; only the workspace's owner key can be replaced. Revoke a member's key and give a new one instead",
+                ));
+            }
+            let fresh = format!("{}{}", id(), id());
+            let hash = graphicle_memory::text::sha256(fresh.as_bytes());
+            let stamp = now();
+            db.execute(
+                "UPDATE workspaces SET capability_hash=? WHERE id=?",
+                params![hash, workspace],
+            )?;
+            let cancelled = db.execute(
+                "UPDATE am_jobs SET state='cancelled',updated_at=? WHERE principal_hash=? AND kind NOT IN ('project','link') AND state IN ('queued','retry','running')",
+                params![stamp, p.hash],
+            )?;
+            db.execute(
+                "UPDATE am_jobs SET state='queued',lease_token=NULL,lease_until=NULL,updated_at=? WHERE principal_hash=? AND state='running'",
+                params![stamp, p.hash],
+            )?;
+            for table in ["am_jobs", "am_observer_notes", "am_observer_reflections"] {
+                db.execute(
+                    &format!("UPDATE {table} SET principal_hash=? WHERE principal_hash=?"),
+                    params![hash, p.hash],
+                )?;
+            }
+            db.execute(
+                "DELETE FROM am_oauth_pending WHERE principal_hash=?",
+                [&p.hash],
+            )?;
+            crate::invalidation::permissions_changed(
+                db,
+                workspace,
+                Some(&p.hash),
+                &[],
+                "owner_key_renewed",
+            )?;
+            let others: i64 = db.query_row(
+                "SELECT count(*) FROM credentials WHERE workspace_id=? AND revoked_at IS NULL",
+                [workspace],
+                |r| r.get(0),
+            )?;
+            keep(&fresh)?;
+            Ok(json!({"renewed":true,"workspace":workspace,"cancelled_jobs":cancelled,"other_keys":others}))
+        })
+    }
     pub fn create_workspace(&self, name: &str) -> Result<Value> {
         string(&json!({"name":name}), "name", 100)?;
         self.transaction(|db| {

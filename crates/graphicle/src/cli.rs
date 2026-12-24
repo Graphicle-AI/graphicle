@@ -323,6 +323,13 @@ enum Command {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Replace this workspace's owner key; the old one stops working.
+    ///
+    /// Do this when somebody else may have read the key. It is saved in the
+    /// data folder, as `init` saves it. Running Graphicle programs and agents
+    /// go on after a restart; whatever used the old key over HTTP needs the
+    /// new one. Members' keys stay as they are.
+    RenewKey,
     /// Show this project's sync, code graph, agents, hooks and model.
     Status {
         /// The project: an id, a key or a synced folder (default: this
@@ -1306,6 +1313,7 @@ where
         && matches!(
             &command,
             Command::Login { .. }
+                | Command::RenewKey
                 | Command::Init { .. }
                 | Command::Setup { .. }
                 | Command::Connect { .. }
@@ -1658,6 +1666,16 @@ where
             print(
                 &json!({"workspace":session.workspace,"data_directory":store.directory.as_ref(),"access_key":"saved in the private local session file","next":"graphicle sync /path/to/project"}),
             )
+        }
+        Command::RenewKey => {
+            let session = local::session(&store, false)?;
+            let mut renewed = local::renew_owner_key(&store, &session)?;
+            renewed["access_key"] = json!("saved in the private local session file");
+            renewed["data_directory"] = json!(store.directory.as_ref());
+            renewed["next"] = json!(
+                "restart running Graphicle programs and agents, and give the new key to whatever used the old one; graphicle call workspace.members lists the other keys"
+            );
+            print(&renewed)
         }
         Command::Login {
             workspace,

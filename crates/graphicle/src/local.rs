@@ -75,18 +75,54 @@ pub fn save_session(store: &Store, session: &Session) -> Result<()> {
         &serde_json::to_vec_pretty(session)?,
     )
 }
+fn read_session(path: &Path) -> Result<Session> {
+    if path.is_symlink() {
+        return Err(Error::bad("Local session file cannot be a symlink"));
+    }
+    let bytes = std::fs::read(path)?;
+    if bytes.len() > 8192 {
+        return Err(Error::bad("Invalid local session"));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// The session file a renewed owner key waits in until the store has it.
+const RENEWED_SESSION: &str = "local-session.next.json";
+
+/// Replace the owner key of this data folder's workspace
+/// ([`Store::renew_owner_key`]) and save the new one as its session.
+pub fn renew_owner_key(store: &Store, session: &Session) -> Result<Value> {
+    let next = store.directory.join(RENEWED_SESSION);
+    let renewed = store.renew_owner_key(&session.workspace, &session.capability, |capability| {
+        let session = Session {
+            capability: capability.into(),
+            ..session.clone()
+        };
+        write_private(&next, &serde_json::to_vec_pretty(&session)?)
+    })?;
+    std::fs::rename(&next, store.directory.join("local-session.json"))?;
+    Ok(renewed)
+}
+
 pub fn session(store: &Store, create: bool) -> Result<Session> {
     let path = store.directory.join("local-session.json");
     if path.exists() {
-        if path.is_symlink() {
-            return Err(Error::bad("Local session file cannot be a symlink"));
+        let value = read_session(&path)?;
+        if let Err(refused) = store.workspace(&value.workspace, &value.capability) {
+            // A renewal that was stopped after the store had the new key.
+            let next = store.directory.join(RENEWED_SESSION);
+            let renewed = read_session(&next).ok().filter(|renewed| {
+                renewed.workspace == value.workspace
+                    && store
+                        .workspace(&renewed.workspace, &renewed.capability)
+                        .is_ok()
+            });
+            let Some(renewed) = renewed else {
+                return Err(refused);
+            };
+            std::fs::rename(&next, &path)?;
+            return Ok(renewed);
         }
-        let bytes = std::fs::read(path)?;
-        if bytes.len() > 8192 {
-            return Err(Error::bad("Invalid local session"));
-        }
-        let value: Session = serde_json::from_slice(&bytes)?;
-        store.workspace(&value.workspace, &value.capability)?;
         return Ok(value);
     }
     if !create {

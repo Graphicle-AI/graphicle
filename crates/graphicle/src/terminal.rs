@@ -374,7 +374,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
         "Data",
         &["sync", "sessions", "backup", "restore", "offboard"],
     ),
-    ("Server", &["serve", "init", "login"]),
+    ("Server", &["serve", "init", "login", "renew-key"]),
 ];
 
 /// Commands only `graphicle help --all` lists.
@@ -436,6 +436,7 @@ const SUMMARIES: &[(&str, &str)] = &[
         "Create a workspace for a team server (new here? graphicle setup)",
     ),
     ("login", "Attach a workspace with an access key"),
+    ("renew-key", "Replace the workspace's owner key"),
     (
         "config",
         "Show or change settings, such as the answer model",

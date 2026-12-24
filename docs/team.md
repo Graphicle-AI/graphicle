@@ -79,6 +79,20 @@ variable and run:
 graphicle --data-dir /var/lib/graphicle login --workspace WORKSPACE_ID --key-env GRAPHICLE_KEY
 ```
 
+### Replace the owner key
+
+If somebody else may have read the owner key, replace it on the server:
+
+```sh
+graphicle renew-key
+```
+
+The old key stops working at once, and jobs it queued are cancelled. The new
+one is saved in `local-session.json`. Restart the running Graphicle programs,
+and give the new key to whatever used the old one. The members' keys stay as
+they are: look through them with `graphicle call workspace.members`, and revoke
+any you did not make.
+
 ## 5. Add the team's repositories
 
 The server reads repositories in two ways:

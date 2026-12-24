@@ -9,7 +9,7 @@ use axum::{
 };
 use graphicle_runtime::{
     api::{self, App, router},
-    model, settings,
+    local, model, settings,
     store::{Store, s},
     vault,
 };
@@ -286,4 +286,98 @@ fn the_jobs_of_a_sync_are_not_for_callers() {
         )
         .unwrap();
     assert_eq!(jobs["jobs"].as_array().map(Vec::len), Some(0), "{jobs}");
+}
+
+/// A new owner key takes the old one's place everywhere: the old key opens
+/// nothing, what it queued is cancelled, the service's own work and the
+/// members' keys go on, and the data folder signs in with the new one.
+#[test]
+fn a_renewed_owner_key_replaces_the_old_one() {
+    let f = Fixture::new();
+    let old = local::Session {
+        workspace: f.workspace.clone(),
+        capability: f.owner.clone(),
+        project: Some(f.repository.clone()),
+    };
+    local::save_session(&f.store, &old).unwrap();
+    let reader = f.reader();
+    let config: model::Config = serde_json::from_value(json!({"default_model":"m","models":{
+        "m":{"protocol":"chat","base_url":"http://127.0.0.1:1/v1","model":"fixture"}}}))
+    .unwrap();
+    f.store
+        .enqueue(
+            &f.workspace,
+            &f.owner,
+            &json!({"repository_id":f.repository,"kind":"basic","question":"Who?"}),
+            &config,
+        )
+        .unwrap();
+    f.store
+        .graph_project(&f.workspace, &f.owner, &f.repository)
+        .unwrap();
+    // A member's session cannot do it, and a key that cannot be kept is not
+    // made.
+    let member = local::Session {
+        capability: reader.clone(),
+        ..old.clone()
+    };
+    assert!(local::renew_owner_key(&f.store, &member).is_err());
+    let failed = f
+        .store
+        .renew_owner_key(&f.workspace, &f.owner, |_| {
+            Err(graphicle_runtime::Error::bad("no room"))
+        })
+        .unwrap_err();
+    assert_eq!(failed.message, "no room");
+    f.store.workspace(&f.workspace, &f.owner).unwrap();
+
+    let renewed = local::renew_owner_key(&f.store, &old).unwrap();
+    assert_eq!(renewed["cancelled_jobs"], 1, "{renewed}");
+    assert_eq!(renewed["other_keys"], 1, "{renewed}");
+    assert!(renewed.get("capability").is_none(), "{renewed}");
+    assert!(f.store.workspace(&f.workspace, &f.owner).is_err());
+    let now = local::session(&f.store, false).unwrap();
+    assert_ne!(now.capability, f.owner);
+    assert_eq!(now.project, old.project);
+    assert_eq!(
+        f.store.workspace(&now.workspace, &now.capability).unwrap()["credential_role"],
+        "owner"
+    );
+    assert_eq!(
+        f.store.workspace(&f.workspace, &reader).unwrap()["credential_role"],
+        "reader"
+    );
+    let hash = |key: &str| graphicle_memory::text::sha256(key.as_bytes());
+    let jobs = |key: &str, state: &str| -> i64 {
+        f.store
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM am_jobs WHERE principal_hash=? AND state=?",
+                graphicle_runtime::params![hash(key), state],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(jobs(&now.capability, "cancelled"), 1);
+    for state in ["queued", "retry", "running", "cancelled"] {
+        assert_eq!(jobs(&f.owner, state), 0, "{state}");
+    }
+
+    // Stopped after the store had the next key, before the session file did.
+    let waiting = f.store.directory.join("local-session.next.json");
+    f.store
+        .renew_owner_key(&now.workspace, &now.capability, |key| {
+            let next = local::Session {
+                capability: key.into(),
+                ..now.clone()
+            };
+            local::write_private(&waiting, &serde_json::to_vec(&next).unwrap())
+        })
+        .unwrap();
+    let recovered = local::session(&f.store, false).unwrap();
+    assert_ne!(recovered.capability, now.capability);
+    assert!(!waiting.exists());
+    let again = local::session(&f.store, false).unwrap();
+    assert_eq!(again.capability, recovered.capability);
 }
