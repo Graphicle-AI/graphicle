@@ -978,8 +978,10 @@ export class Memory {
     return this.#inScope(scope, false, request, async project => {
       const results = [];
       if (!project || !limit) return {results};
-      for (const [id, copies] of await this.#copiesBySession(project, request)) {
-        const [source] = await this.#currentFirst(project, copies, request);
+      const stored = await this.#copiesBySession(project, request);
+      // Listed by connector first, so the ids of two connectors are put in order here.
+      for (const id of [...stored.keys()].sort()) {
+        const [source] = await this.#currentFirst(project, stored.get(id), request);
         const document = await unless([400, 409], () => settled(() => readDocument(project, source, request)));  // removed since
         if (!document || !isSession(document)) continue;
         if (!inScope(document.metadata, scope) || (where && !holds(where, document.metadata))) continue;

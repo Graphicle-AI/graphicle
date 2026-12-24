@@ -336,6 +336,20 @@ async function reads(memory, id) {
   return answers;
 }
 
+test("getAll gives the sessions of two connectors in the order of their ids", async t => {
+  const {memory, service} = await fake(t);
+  const added = [];
+  for (const text of ["orchard", "market", "harbour"]) added.push((await memory.add(text, {user_id: "sam"})).results[0].id);
+  const sorted = [...added].sort(), [project] = service.projects.values();
+  const {id: second} = service.connector_add(project, {name: memory.connector_name, kind: "jsonl"});
+  // The service lists the first connector's sessions first: the smallest id is moved to the second.
+  const documents = [...project.docs.values()].sort((a, b) => (a.id < b.id ? -1 : 1));
+  const [smallest, ...others] = documents, moved = `connector:${second}:${sorted[0]}`;
+  project.docs = new Map([...others.map(row => [row.id, row]), [moved, {...smallest, id: moved}]]);
+  const all = async top_k => (await memory.getAll({user_id: "sam", top_k})).results.map(row => row.id);
+  for (const top_k of [1, 2, 3]) assert.deepEqual(await all(top_k), sorted.slice(0, top_k));
+});
+
 test("copies that differ are read as the one edited last, whichever it is", async t => {
   const memory = await open(t);
   const {id, project, first, second, store, text} = await twice(memory);
