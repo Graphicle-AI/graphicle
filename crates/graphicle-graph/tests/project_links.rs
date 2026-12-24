@@ -146,7 +146,7 @@ fn a_user_install_follows_the_users_own_links() {
     assert!(!dotfiles.join("graphicle").exists());
 }
 
-/// Settings, instructions, rules and plugins of a project are not written or
+/// Settings, rules and plugins of a project are not written or
 /// deleted through a link out of its repository.
 #[test]
 fn project_files_that_lead_out_of_the_repository_are_left_alone() {
@@ -158,12 +158,9 @@ fn project_files_that_lead_out_of_the_repository_are_left_alone() {
     };
     for (platform, at, text) in [
         ("claude", ".claude/settings.json", "{}"),
-        ("claude", "CLAUDE.md", "# Mine\n\n## graphicle\n\nold\n"),
         ("codex", ".codex/hooks.json", "{}"),
-        ("codex", "AGENTS.md", "export A=1\n"),
         ("gemini", ".gemini/settings.json", "{}"),
         ("cursor", ".cursor/rules/graphicle.mdc", "mine\n"),
-        ("vscode", ".github/copilot-instructions.md", "mine\n"),
         ("opencode", ".opencode/plugins/graphicle.js", "mine\n"),
         (
             "opencode",
@@ -188,6 +185,34 @@ fn project_files_that_lead_out_of_the_repository_are_left_alone() {
         );
         assert_eq!(fs::read_to_string(&file).unwrap(), text, "{at}");
         assert_eq!(fs::read_dir(f.root.join("outside")).unwrap().count(), 1);
+    }
+}
+
+/// Instructions behind a link out of the repository get no section, and an
+/// uninstall takes out the one an earlier version wrote there.
+#[test]
+fn instructions_that_lead_out_of_the_repository_get_no_section() {
+    for (platform, at) in [
+        ("claude", "CLAUDE.md"),
+        ("codex", "AGENTS.md"),
+        ("gemini", "GEMINI.md"),
+        ("vscode", ".github/copilot-instructions.md"),
+    ] {
+        let f = folders();
+        let file = f.root.join("profile");
+        fs::write(&file, "export A=1\n").unwrap();
+        link(&file, &f.project.join(at));
+        let o = options(&f, true);
+        let error = install::configure(platform, &o, false).unwrap_err();
+        assert!(
+            error.to_string().contains("leads out of the project"),
+            "{at}: {error}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "export A=1\n", "{at}");
+        fs::write(&file, "export A=1\n\n## graphicle\n\nold\n").unwrap();
+        install::configure(platform, &o, true).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "export A=1\n", "{at}");
+        assert!(f.project.join(at).is_symlink(), "{at}");
     }
 }
 
@@ -241,8 +266,12 @@ fn a_plugin_behind_a_link_to_another_computer_is_not_read() {
     assert_eq!(fs::read_to_string(&away).unwrap(), OLD_PLUGIN);
     let o = options(&f, true);
     assert!(install::configure("opencode", &o, false).is_err());
-    link(&remote, &f.project.join("CLAUDE.md"));
+    let g = folders();
+    let o = options(&g, true);
+    link(&remote, &g.project.join("CLAUDE.md"));
     assert!(install::configure("claude", &o, false).is_err());
+    install::configure("claude", &o, true).unwrap();
+    assert_eq!(fs::read_to_string(&away).unwrap(), OLD_PLUGIN);
 }
 
 /// `hook install` appends to a hook the repository keeps behind a link, and

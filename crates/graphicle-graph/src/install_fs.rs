@@ -16,6 +16,9 @@ pub enum Reach {
     /// The Git repository that holds the project folder: a package of a
     /// monorepo may link its AGENTS.md to the top one.
     Repository,
+    /// Any folder of this computer: an uninstall takes Graphicle's own
+    /// section out of the file a user's link names (#3805).
+    Computer,
 }
 /// Where `path`, a file or folder of the project folder `project`, really
 /// lies, or the reason the installer leaves it alone: a link on the way
@@ -51,7 +54,8 @@ pub fn project_file(
                 .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
         })
     };
-    if within(&root)
+    if reach == Reach::Computer
+        || within(&root)
         || (reach == Reach::Repository && repository(&root).is_some_and(|top| within(&top)))
     {
         return Ok(real);

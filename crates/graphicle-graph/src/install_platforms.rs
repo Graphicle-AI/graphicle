@@ -67,7 +67,32 @@ fn strip_engine_hooks(groups: &[Value]) -> Option<Vec<Value>> {
 /// the file alone and says so in `messages` (a deliberate difference:
 /// upstream writes through every link).
 fn usable(project: &Path, path: &Path, remove: bool, messages: &mut Vec<String>) -> Result<bool> {
-    match f::project_file(project, path, f::Reach::Repository) {
+    usable_within(f::Reach::Repository, project, path, remove, messages)
+}
+/// [`usable`] for an instruction file, of which only Graphicle's section is
+/// written or taken out: an uninstall follows a link to any folder of this
+/// computer, as upstream does (#3805).
+fn usable_text(
+    project: &Path,
+    path: &Path,
+    remove: bool,
+    messages: &mut Vec<String>,
+) -> Result<bool> {
+    let reach = if remove {
+        f::Reach::Computer
+    } else {
+        f::Reach::Repository
+    };
+    usable_within(reach, project, path, remove, messages)
+}
+fn usable_within(
+    reach: f::Reach,
+    project: &Path,
+    path: &Path,
+    remove: bool,
+    messages: &mut Vec<String>,
+) -> Result<bool> {
+    match f::project_file(project, path, reach) {
         Ok(_) => Ok(true),
         Err(reason) if remove => {
             if !messages.contains(&reason) {
@@ -249,7 +274,7 @@ fn md(
     remove: bool,
     messages: &mut Vec<String>,
 ) -> Result<()> {
-    if !usable(project, path, remove, messages)? {
+    if !usable_text(project, path, remove, messages)? {
         return Ok(());
     }
     if remove {
@@ -343,7 +368,7 @@ pub fn configure(name: &str, o: &Options, remove: bool) -> Result<Vec<String>> {
                 // left in place (Graphify 0.9.112, 252fdd74).
                 for rel in CLAUDE_AGENTS_MD_FILES {
                     let path = p.join(rel);
-                    if f::project_file(p, &path, f::Reach::Repository).is_ok()
+                    if f::project_file(p, &path, f::Reach::Computer).is_ok()
                         && fs::read(&path)
                             .is_ok_and(|b| String::from_utf8_lossy(&b).contains("## graphicle"))
                     {
@@ -571,7 +596,7 @@ pub fn install(name: &str, o: &Options) -> Result<Vec<String>> {
             "~/.claude/skills/graphicle/SKILL.md".into()
         };
         let allowed = if o.project {
-            usable(&o.project_dir, &target, false, &mut messages).map(|_| ())
+            usable_text(&o.project_dir, &target, false, &mut messages).map(|_| ())
         } else {
             Ok(())
         };
@@ -664,14 +689,14 @@ pub fn uninstall(name: &str, o: &Options) -> Result<Vec<String>> {
     }
     if ["claude", "windows"].contains(&name) && o.project {
         let registered = o.project_dir.join(".claude/CLAUDE.md");
-        if usable(&o.project_dir, &registered, true, &mut messages)? {
+        if usable_text(&o.project_dir, &registered, true, &mut messages)? {
             f::strip_section(&registered, "# graphicle", "# ")?;
         }
         // `install --project` registers in AGENTS.md when Claude Code reads
         // that file; only the registration the engine wrote goes.
         for rel in CLAUDE_AGENTS_MD_FILES {
             let registered = o.project_dir.join(rel);
-            if usable(&o.project_dir, &registered, true, &mut messages)? {
+            if usable_text(&o.project_dir, &registered, true, &mut messages)? {
                 messages.extend(f::remove_global_registration(
                     &registered,
                     "  AGENTS.md        ->  ",
