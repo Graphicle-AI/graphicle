@@ -1151,7 +1151,13 @@ fn every_sql_statement_on_namespaced_tables_is_scoped() {
             1,
             "source retention (admin only, preview and apply): the sources every namespace's reviewed memory cites, which it keeps",
         ),
-        ("store.rs", "am_jobs", 1, OWNER_ONLY),
+        (
+            "store.rs",
+            "<dynamic>",
+            1,
+            "a renewed owner key: the old key's jobs and notes, whatever memory they are of, belong to the new one; only the program on the server runs it",
+        ),
+        ("store.rs", "am_jobs", 3, OWNER_ONLY),
         ("store.rs", "am_query_cache", 1, WHOLE_PROJECT),
         (
             "store.rs",
