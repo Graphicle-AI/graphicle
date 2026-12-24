@@ -72,19 +72,21 @@ fn proxies(variable: &dyn Fn(&str) -> Option<String>) -> Vec<reqwest::Proxy> {
     let all = first(["ALL_PROXY", "all_proxy"]);
     let direct = format!("{LOOPBACK},{}", first(["NO_PROXY", "no_proxy"]));
     let mut found = Vec::new();
-    for (names, proxy) in [
-        (
-            ["HTTP_PROXY", "http_proxy"],
-            reqwest::Proxy::http::<&str> as fn(&str) -> reqwest::Result<reqwest::Proxy>,
-        ),
-        (["HTTPS_PROXY", "https_proxy"], reqwest::Proxy::https),
+    for (names, secure) in [
+        (["HTTP_PROXY", "http_proxy"], false),
+        (["HTTPS_PROXY", "https_proxy"], true),
     ] {
         let own = first(names);
         let address = if own.is_empty() { &all } else { &own };
         if address.is_empty() {
             continue;
         }
-        let Ok(proxy) = proxy(address) else {
+        let proxy = if secure {
+            reqwest::Proxy::https(address.as_str())
+        } else {
+            reqwest::Proxy::http(address.as_str())
+        };
+        let Ok(proxy) = proxy else {
             return Vec::new();
         };
         found.push(proxy.no_proxy(reqwest::NoProxy::from_string(&direct)));
@@ -168,7 +170,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod proxy_tests {
     use super::*;
     use std::{
         io::{Read, Write},
