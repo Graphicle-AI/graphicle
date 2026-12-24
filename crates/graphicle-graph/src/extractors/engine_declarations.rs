@@ -362,6 +362,15 @@ impl<'a, 't> Engine<'a, 't> {
             // superclass: `class Secondary : Base` with a secondary
             // constructor calling `super()` (Graphify 0.9.131, #6110).
             let kotlin_class = children(n).iter().any(|c| c.kind_name() == "class");
+            if n.parent().is_some_and(|p| p.parent().is_none())
+                && matches!(t, "class_declaration" | "object_declaration")
+            {
+                let fun = children(n).iter().any(|c| c.kind_name() == "fun");
+                self.kotlin_local_types.insert(name.clone(), fun);
+                if t == "object_declaration" {
+                    self.kotlin_file_objects.insert(name.clone());
+                }
+            }
             if kotlin_class
                 && let Some(node) = self.nodes.iter_mut().rev().find(|v| v["id"] == id.as_str())
             {
@@ -412,7 +421,14 @@ impl<'a, 't> Engine<'a, 't> {
                     }
                 }
             }
+            let type_path = self.type_paths.get(&id).cloned();
             for (base, rel, ty) in self.kotlin_bases(n) {
+                if let Some(path) = &type_path {
+                    self.kotlin_type_bases
+                        .entry(path.clone())
+                        .or_default()
+                        .insert(base.clone());
+                }
                 let target = self.ensure(&base, true);
                 self.edge(&id, &target, rel, line, None, Value::Null);
                 // The written name stays until the JVM index can tell
@@ -1510,6 +1526,21 @@ impl<'a, 't> Engine<'a, 't> {
             }
             return true;
         }
+        if self.is("c_sharp")
+            && matches!(
+                t,
+                "field_declaration" | "property_declaration" | "event_field_declaration"
+            )
+        {
+            // `private readonly Client _c = Factory.Build();`: the value runs
+            // when the type or an instance is set up, so its calls belong to
+            // the type (Graphify 0.9.133, #6262).
+            for value in csharp_initializer_values(n) {
+                self.initializers.push((parent.to_string(), value));
+                self.method_scopes
+                    .insert(value.id(), (value, parent.to_string()));
+            }
+        }
         if self.is("c_sharp") && matches!(t, "field_declaration" | "property_declaration") {
             if t == "property_declaration"
                 && let Some(name) = n.child_by_field_name("name")
@@ -1895,6 +1926,7 @@ impl<'a, 't> Engine<'a, 't> {
             ]);
             self.add_node(&id, &name, line, None, Value::Null);
             self.edge(owner, &id, "contains", line, None, Value::Null);
+            self.kotlin_anonymous_owners.insert(id.clone());
             self.callable.insert(id.clone());
             self.classes.insert(id.clone());
             for (base, rel, _) in bases {

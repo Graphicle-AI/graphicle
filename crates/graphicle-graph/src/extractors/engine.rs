@@ -384,6 +384,18 @@ pub(crate) struct Engine<'a, 't> {
     /// Kotlin: top-level `typealias Name = Type` -> `Type`, unqualified
     /// targets only (Graphify 0.9.131, #6106).
     pub kotlin_aliases: BTreeMap<String, String>,
+    /// Kotlin: this file's top-level `object`s, each type's written
+    /// supertypes by its path, and each extension function's receiver types
+    /// (Graphify 0.9.133, #6234).
+    pub kotlin_file_objects: BTreeSet<String>,
+    pub kotlin_type_bases: BTreeMap<String, BTreeSet<String>>,
+    pub kotlin_extensions: BTreeMap<String, BTreeSet<String>>,
+    /// Kotlin: the nodes of `object : T { ... }` literals (Graphify 0.9.133,
+    /// #6235).
+    pub kotlin_anonymous_owners: BTreeSet<String>,
+    /// Kotlin: each top-level type of this file, and whether it is a `fun
+    /// interface` (Graphify 0.9.133, #6237).
+    pub kotlin_local_types: BTreeMap<String, bool>,
     /// Kotlin: method -> the type it returns (aliases followed; an
     /// expression body returning `this` names its owner) and the methods
     /// that share an owner and name, built at the first receiver-call
@@ -861,7 +873,13 @@ impl<'a, 't> Engine<'a, 't> {
         }
         let fallback = self.labels.get(callee).cloned();
         let Some(owner) = scope.and_then(|s| self.method_owner.get(&s).cloned()) else {
-            return if require_method_owner { None } else { fallback };
+            // `super.m()` never means a file-wide namesake (Graphify 0.9.133,
+            // #6238).
+            return if require_method_owner || receiver == "super" {
+                None
+            } else {
+                fallback
+            };
         };
         let mut level = vec![owner];
         let mut seen = BTreeSet::new();
@@ -895,7 +913,7 @@ impl<'a, 't> Engine<'a, 't> {
             }
             level = next;
         }
-        fallback.filter(|f| !self.method_owner.contains_key(f))
+        fallback.filter(|f| receiver != "super" && !self.method_owner.contains_key(f))
     }
     pub fn text(&self, n: Node<'_>) -> String {
         read_text(n, self.source)
@@ -1843,6 +1861,21 @@ impl<'a, 't> Engine<'a, 't> {
                 .entry(name.clone())
                 .or_insert_with(|| json!([]));
             overloads.as_array_mut().unwrap().push(info);
+        }
+        if self.is("kotlin")
+            && parent.is_none()
+            && n.parent().is_some_and(|p| p.parent().is_none())
+            && let Some(dot) = n
+                .child_by_field_name("name")
+                .and_then(|c| c.prev_sibling())
+                .filter(|c| c.kind_name() == ".")
+            && let Some(receiver) = dot.prev_named_sibling()
+        {
+            let receiver = self.text(receiver);
+            self.kotlin_extensions
+                .entry(id.clone())
+                .or_default()
+                .insert(receiver);
         }
         self.callable.insert(id.clone());
         // A PHP closure's node hangs off the file, but its `self::`/`$this`
@@ -2895,6 +2928,11 @@ pub fn extract_generic_with(
         kotlin_tables: None,
         kotlin_method_owner: None,
         kotlin_aliases: BTreeMap::new(),
+        kotlin_file_objects: BTreeSet::new(),
+        kotlin_type_bases: BTreeMap::new(),
+        kotlin_extensions: BTreeMap::new(),
+        kotlin_anonymous_owners: BTreeSet::new(),
+        kotlin_local_types: BTreeMap::new(),
         kotlin_returns: None,
         kotlin_factory_targets: Default::default(),
         python_module_rebound: [None, None],

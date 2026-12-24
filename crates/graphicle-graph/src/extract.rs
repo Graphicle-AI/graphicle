@@ -2013,7 +2013,14 @@ fn language_passes<P: PerFile>(
     }
     // Java and Kotlin share one namespace (Graphify 0.9.100, #4874): before
     // the Kotlin-only resolver and before call evidence is built.
-    members::jvm_references(&*per, paths, nodes, edges);
+    members::jvm_references(
+        &*per,
+        paths,
+        nodes,
+        edges,
+        &options.resolution_context_nodes,
+        root,
+    );
     {
         let mut resolution_nodes = nodes.iter().collect::<Vec<_>>();
         if !options.resolution_context_nodes.is_empty() {
@@ -3487,7 +3494,7 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
                             .owner_of
                             .insert(target.to_string(), source.to_string());
                     }
-                    "inherits" | "implements" => index
+                    "inherits" | "implements" | crate::watch::CONTEXT_IMPLEMENTS => index
                         .supertypes
                         .entry(source.to_string())
                         .or_default()
@@ -3538,9 +3545,12 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
         // C#: an unqualified call binds to a member of the caller's own type
         // first; a partial type's halves live in different files, so after
         // the merge a same-named method elsewhere must not hide the other
-        // half's member. Exactly one own-type candidate binds.
+        // half's member. Exactly one own-type candidate binds. A type calls
+        // for itself in a field or property initializer: its `method` edge to
+        // the callee does not stand for that call (Graphify 0.9.133, #6262).
         let mut own_type = vec![];
-        if cs.len() > 1 && rs(rc, "lang") == "csharp" && !csharp_new {
+        let mut type_calls_itself = false;
+        if rs(rc, "lang") == "csharp" && !csharp_new {
             let owners = method_owner.get_or_insert_with(|| {
                 edges
                     .iter()
@@ -3557,13 +3567,17 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
                     .map(|e| (rs(e, "target"), rs(e, "source")))
                     .collect::<FxHashMap<_, _>>()
             });
-            if let Some(owner) = owners.get(caller).or_else(|| members.get(caller)) {
-                own_type = cs
-                    .iter()
-                    .filter(|c| owners.get(c.as_str()) == Some(owner))
-                    .cloned()
-                    .collect();
-            }
+            let owner = owners
+                .get(caller)
+                .or_else(|| members.get(caller))
+                .copied()
+                .unwrap_or(caller);
+            own_type = cs
+                .iter()
+                .filter(|c| owners.get(c.as_str()) == Some(&owner))
+                .cloned()
+                .collect();
+            type_calls_itself = owner == caller && !own_type.is_empty();
         }
         let (target, evidence) = if cs.len() == 1 {
             (
@@ -3674,7 +3688,7 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
             // call-like edge makes this one redundant (Graphify 0.9.126,
             // #5249).
             let pair = pair_ids.pair(caller, &target);
-            let taken = if csharp_new {
+            let taken = if csharp_new || type_calls_itself {
                 call_pairs.contains(&pair)
             } else {
                 existing.contains(&pair)

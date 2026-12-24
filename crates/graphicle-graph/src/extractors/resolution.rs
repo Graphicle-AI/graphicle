@@ -2420,7 +2420,13 @@ pub fn dispatch(r: &Value) -> Result<Value> {
             match action {
                 "python_imports" => {
                     added = super::resolution_types::cross_file_python_imports(
-                        &per_file, &paths, &mut nodes, &mut edges, &ambiguous,
+                        &per_file,
+                        &paths,
+                        &mut nodes,
+                        &mut edges,
+                        &ambiguous,
+                        context_nodes,
+                        root,
                     )
                 }
                 "java_imports" => {

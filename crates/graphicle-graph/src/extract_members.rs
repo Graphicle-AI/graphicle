@@ -2723,7 +2723,10 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
                 .or_default()
                 .push(rs(e, "target").into());
         }
-        if matches!(relation, "inherits" | "implements") {
+        if matches!(
+            relation,
+            "inherits" | "implements" | crate::watch::CONTEXT_IMPLEMENTS
+        ) {
             supertypes
                 .entry(rs(e, "source").into())
                 .or_default()
@@ -3057,6 +3060,20 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
         calls.sort_by_key(|c| c.rec_get("indirect").is_some_and(truthy));
         calls
     });
+    // The call pairs the files themselves recorded (`constructor_pairs`,
+    // Graphify 0.9.133, #6254): an in-file call edge carries no score, one a
+    // resolver added does. A caller belongs to one file, so one table serves
+    // every file.
+    let mut constructed: Seen = Seen::default();
+    if raw_calls_of(per).any(|raw| raw.rec_get("java_constructor").is_some_and(truthy)) {
+        for e in edges_ro.iter().filter(|e| {
+            rs(*e, "relation") == "calls"
+                && e.rec_get("confidence_score").is_none()
+                && rs(*e, "source_file").ends_with(".java")
+        }) {
+            constructed.insert(rs(e, "source"), rs(e, "target"));
+        }
+    }
     for raw in ordered {
         if rs(raw, "lang") != "java" {
             continue;
@@ -3066,6 +3083,42 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
             rs(raw, "callee"),
             rs(raw, "caller_nid"),
         );
+        if raw.rec_get("java_constructor").is_some_and(truthy) {
+            // `new Outer.Inner()` (Graphify 0.9.133, #6254): a constructor
+            // belongs to the named type and is never inherited; an implicit
+            // one is the type itself.
+            let Some(owner) = type_named(callee, caller) else {
+                continue;
+            };
+            let name = callee.rsplit('.').next().unwrap_or("").to_string();
+            let constructors: BTreeSet<String> = method_index
+                .get(&(owner.clone(), name))
+                .into_iter()
+                .flatten()
+                .filter(|id| {
+                    node_by_id
+                        .get(id.as_str())
+                        .is_some_and(|n| n["metadata"]["kind"] == "constructor")
+                })
+                .cloned()
+                .collect();
+            let target = if constructors.is_empty() {
+                Some(owner)
+            } else {
+                one(&constructors, raw.rec_get("arity").and_then(Value::as_i64))
+            };
+            // A return-type reference can share the implicit constructor's
+            // endpoints, so only a call the file itself recorded stands for
+            // this one.
+            let Some(target) = target.filter(|t| t != caller) else {
+                continue;
+            };
+            if constructed.insert(caller, &target) {
+                seen.insert(caller, &target);
+                push(&mut added, caller, &target, raw, true);
+            }
+            continue;
+        }
         if !raw.rec_get("is_member_call").is_some_and(truthy) {
             // A bare `m()` the caller's file could not bind: a member the
             // class inherits from a supertype in another file. `new Base()`
@@ -3112,6 +3165,15 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
                 // `demo.Svc::stat`: no such field, so a package or an outer
                 // type (Graphify 0.9.129, #5924).
                 type_nid = type_named(qualified_type, caller);
+                // `pkg.Status.OK.log()`: a value of the package-qualified
+                // enum (Graphify 0.9.133, #6187).
+                if type_nid.is_none()
+                    && let Some((owner, constant)) = qualified_type.rsplit_once('.')
+                {
+                    type_nid = type_named(owner, caller).filter(|owner| {
+                        enum_constants.contains(&(owner.clone(), constant.to_string()))
+                    });
+                }
             }
             if let Some(method) = type_nid.and_then(|t| {
                 method_on_type_or_bases(
@@ -4679,12 +4741,21 @@ fn call_site(value: Option<&Value>) -> Option<CallSite> {
 /// its simple name through the file's imports or package) names exactly one.
 /// A bare import with no target node keeps its file-level edge and gains the
 /// class edge. Runs before the Kotlin import pass and call evidence.
+///
+/// `context` holds an incremental run's unchanged nodes (read only): their
+/// types are indexed too, or a supertype in an unchanged file would never
+/// resolve and a bare Kotlin supertype would keep the extractor's
+/// provisional `implements` (Graphify 0.9.133, #6201).
 pub fn jvm_references<P: PerFile>(
     per: &[P],
     paths: &[std::path::PathBuf],
     nodes: &[Value],
     edges: &mut Vec<Value>,
+    context: &[Value],
+    root: &Path,
 ) {
+    static CONTEXT_PACKAGE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^\s*package\s+([\w.]+)").unwrap());
     static PACKAGE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^\s*package\s+([\w.]+)\s*;").unwrap());
     static IMPORT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -4781,12 +4852,44 @@ pub fn jvm_references<P: PerFile>(
         };
         by_fqn.entry(fqn).or_default().push(s(n, "id"));
     }
+    let mut context_types: Vec<&Value> = vec![];
+    let mut context_packages: FxHashMap<&str, String> = FxHashMap::default();
+    for n in context {
+        let sf = s(n, "source_file");
+        if s(n, "id").is_empty()
+            || !matches!(
+                crate::rcfile::effective_suffix(sf).to_lowercase().as_str(),
+                ".java" | ".kt" | ".kts"
+            )
+            || !is_type_like_definition(n)
+        {
+            continue;
+        }
+        let package = context_packages.entry(sf).or_insert_with(|| {
+            // Joined to the root unless it is absolute; a path on another
+            // machine is refused by the reader.
+            crate::extractors::base::read_source_text(&root.join(sf), false)
+                .ok()
+                .and_then(|text| CONTEXT_PACKAGE.captures(&text).map(|m| m[1].to_string()))
+                .unwrap_or_default()
+        });
+        let label = s(n, "label").trim();
+        let fqn = if package.is_empty() {
+            label.to_string()
+        } else {
+            format!("{package}.{label}")
+        };
+        by_fqn.entry(fqn).or_default().push(s(n, "id"));
+        context_types.push(n);
+    }
     if by_fqn.is_empty() {
         strip_kotlin_supertypes(edges);
         return;
     }
-    let by_id = nodes
-        .iter()
+    // A fresh node wins over an unchanged one of its id.
+    let by_id = context_types
+        .into_iter()
+        .chain(nodes)
         .filter(|n| !s(n, "id").is_empty())
         .map(|n| (s(n, "id"), n))
         .collect::<FxHashMap<_, _>>();
@@ -5229,6 +5332,12 @@ pub fn kotlin_enum_constant_calls<P: PerFile, E: Rec>(
     append(edges, added);
 }
 pub fn kotlin_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &mut Vec<E>) {
+    // The callers whose bare call a callback parameter may hide (Graphify
+    // 0.9.133, #6237).
+    let callback_callers: FxHashSet<&str> = raw_calls_of(per)
+        .filter(|raw| rs(*raw, "lang") == "kotlin" && truthy(at(*raw, "kotlin_callback_inputs")))
+        .map(|raw| rs(raw, "caller_nid"))
+        .collect();
     let nodes_ro: &[Value] = nodes;
     let by_id = nodes_ro
         .iter()
@@ -5247,16 +5356,61 @@ pub fn kotlin_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
         }
     }
     let edges_ro: &[E] = edges;
-    for e in edges_ro.iter().filter(|e| rs(*e, "relation") == "method") {
-        methods
-            .entry(rs(e, "source").into())
-            .or_default()
-            .push(rs(e, "target").into());
+    // A method's first owner and each type's supertypes, for `super.m()`
+    // (Graphify 0.9.133, #6238); a callback caller's last owner and the
+    // calls it already has, by edge index and line.
+    let mut owner_of: FxHashMap<&str, &str> = FxHashMap::default();
+    let mut bases: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+    let mut callback_owners: FxHashMap<&str, &str> = FxHashMap::default();
+    let mut local_calls: FxHashMap<(&str, &str), (usize, i64)> = FxHashMap::default();
+    let line_of = |location: &str| {
+        location
+            .get(1..)
+            .and_then(|d| d.parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+    for (i, e) in edges_ro.iter().enumerate() {
+        let (src, tgt) = (rs(e, "source"), rs(e, "target"));
+        match rs(e, "relation") {
+            "method" => {
+                methods.entry(src.into()).or_default().push(tgt.into());
+                if !src.is_empty() && !tgt.is_empty() {
+                    owner_of.entry(tgt).or_insert(src);
+                }
+                if callback_callers.contains(tgt) {
+                    callback_owners.insert(tgt, src);
+                }
+            }
+            "inherits" | "implements" | crate::watch::CONTEXT_IMPLEMENTS
+                if !src.is_empty() && !tgt.is_empty() =>
+            {
+                bases.entry(src).or_default().push(tgt);
+            }
+            "calls" if callback_callers.contains(src) => {
+                local_calls.insert((src, tgt), (i, line_of(rs(e, "source_location"))));
+            }
+            _ => {}
+        }
     }
     // A Kotlin file's explicit imports (aliases included) name exactly the
     // types its receivers mean (Graphify 0.9.110, #5185).
     let type_ids: FxHashSet<&str> = types.values().flatten().map(String::as_str).collect();
     let mut imported: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
+    // The names a callback's inputs are written with, by file, and what the
+    // file imports under each.
+    let mut callback_imports: BTreeMap<(&str, String), BTreeSet<String>> = BTreeMap::new();
+    for raw in raw_calls_of(per).filter(|raw| rs(*raw, "lang") == "kotlin") {
+        for name in at(raw, "kotlin_callback_inputs")
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let name = name.as_str().unwrap_or("").replace('`', "");
+            callback_imports
+                .entry((rs(raw, "source_file"), name))
+                .or_default();
+        }
+    }
     for e in edges_ro.iter().filter(|e| rs(*e, "relation") == "imports") {
         let file = rs(e, "source_file");
         if !(file.ends_with(".kt") || file.ends_with(".kts")) {
@@ -5273,6 +5427,12 @@ pub fn kotlin_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
             Some(alias) => alias,
             None => fqn.rsplit('.').next().unwrap_or(fqn),
         };
+        if !callback_imports.is_empty()
+            && let Some(names) =
+                callback_imports.get_mut(&(file, local.trim_matches('`').to_string()))
+        {
+            names.insert(fqn.replace('`', ""));
+        }
         imported
             .entry(file.to_string())
             .or_default()
@@ -5280,10 +5440,137 @@ pub fn kotlin_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
             .or_default()
             .insert(rs(e, "target").to_string());
     }
+    // Exactly one declaration of `package.label`, a class (a type alias or
+    // two declarations prove nothing).
+    let unique_class = |package: &str, label: &str| -> bool {
+        let mut matches = vec![];
+        for spelling in [label.to_string(), format!("`{label}`")] {
+            for id in types.get(&spelling).into_iter().flatten() {
+                let Some(n) = by_id.get(id.as_str()) else {
+                    continue;
+                };
+                let meta = &n["metadata"];
+                if meta["type_path"] == spelling.as_str()
+                    && meta["namespace"].as_str().unwrap_or("").replace('`', "") == package
+                {
+                    matches.push(*n);
+                }
+            }
+        }
+        matches!(matches[..], [n] if truthy(&n["_kotlin_class"]))
+    };
+    // The type names each callback caller depends on, kept on its node: when
+    // one appears, disappears or becomes an alias, an update looks again.
+    let mut watched: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut parked = Vec::new();
     let mut seen = pairs(edges_ro, false);
     let mut added = vec![];
     for raw in raw_calls_of(per) {
+        let (caller, callee) = (rs(raw, "caller_nid"), rs(raw, "callee"));
+        if rs(raw, "lang") == "kotlin"
+            && !callee.is_empty()
+            && !caller.is_empty()
+            && raw.rec_get("kotlin_super").is_some_and(truthy)
+        {
+            let Some(&owner) = owner_of.get(caller) else {
+                continue;
+            };
+            // The base chain level by level: the nearest level declaring the
+            // method decides, and two hits there prove nothing.
+            let wanted = format!(".{callee}");
+            let mut seen_bases = BTreeSet::from([owner]);
+            let mut frontier: Vec<&str> = bases
+                .get(owner)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|base| *base != owner)
+                .collect();
+            seen_bases.extend(frontier.iter().copied());
+            let mut hits: Vec<&String> = vec![];
+            while !frontier.is_empty() && hits.is_empty() {
+                let mut next = vec![];
+                for base in &frontier {
+                    hits.extend(methods.get(*base).into_iter().flatten().filter(|id| {
+                        by_id
+                            .get(id.as_str())
+                            .is_some_and(|n| s(n, "label").trim_matches(['(', ')']) == wanted)
+                    }));
+                    for &outer in bases.get(base).into_iter().flatten() {
+                        if seen_bases.insert(outer) {
+                            next.push(outer);
+                        }
+                    }
+                }
+                frontier = next;
+            }
+            if let [target] = hits[..] {
+                emit(&mut added, &mut seen, raw, target, "calls", true);
+            }
+            continue;
+        }
+        let inputs = at(raw, "kotlin_callback_inputs");
+        if rs(raw, "lang") == "kotlin" && !callee.is_empty() && !caller.is_empty() && truthy(inputs)
+        {
+            // A bare call a callback parameter may hide (#6237): only a
+            // uniquely resolved class the argument cannot be lets it fall
+            // back to a method of the caller's own class.
+            let Some(&owner) = callback_owners.get(caller) else {
+                continue;
+            };
+            let package = by_id
+                .get(caller)
+                .and_then(|n| n["metadata"]["namespace"].as_str())
+                .unwrap_or("")
+                .replace('`', "");
+            let names = watched.entry(caller).or_default();
+            let mut classes: Vec<(String, String)> = vec![];
+            for written in inputs.as_array().into_iter().flatten() {
+                let written = written.as_str().unwrap_or("").replace('`', "");
+                let known = callback_imports.get(&(rs(raw, "source_file"), written.clone()));
+                if known.is_some_and(|k| k.len() > 1) {
+                    continue;
+                }
+                let import = known.and_then(|k| k.iter().next());
+                let name = import.unwrap_or(&written);
+                let (namespace, label) = match name.rsplit_once('.') {
+                    Some((namespace, label)) => (namespace.to_string(), label),
+                    None if import.is_some() => (String::new(), name.as_str()),
+                    None => (package.clone(), name.as_str()),
+                };
+                // Every possible dependency, before any is judged: the first
+                // class that rules the callback out may become an alias.
+                if !names.iter().any(|n| n == label) {
+                    names.push(label.to_string());
+                }
+                classes.push((namespace, label.to_string()));
+            }
+            if !classes.iter().any(|(ns, label)| unique_class(ns, label)) {
+                continue;
+            }
+            let wanted = format!(".{callee}");
+            let own = methods
+                .get(owner)
+                .into_iter()
+                .flatten()
+                .filter(|id| {
+                    by_id
+                        .get(id.as_str())
+                        .is_some_and(|n| s(n, "label").trim_matches(['(', ')']) == wanted)
+                })
+                .collect::<BTreeSet<_>>();
+            let Some(target) = own.first().filter(|_| own.len() == 1) else {
+                continue;
+            };
+            // The first call of a pair stands for it: a later explicit
+            // `this.f()` may have claimed it while the bare `f()` waited.
+            if let Some((_, line)) = local_calls.get_mut(&(caller, target.as_str())) {
+                *line = (*line).min(line_of(rs(raw, "source_location")));
+                continue;
+            }
+            emit(&mut added, &mut seen, raw, target, "calls", true);
+            continue;
+        }
         // A receiver variable's declared type too (Graphify 0.9.114).
         let receiver = match rs(raw, "kotlin_object_receiver") {
             "" => rs(raw, "kotlin_receiver_type"),
@@ -5362,8 +5649,25 @@ pub fn kotlin_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges:
             emit(&mut added, &mut seen, raw, cs[0], "calls", !overloaded);
         }
     }
+    let moved: Vec<(usize, i64)> = local_calls
+        .into_values()
+        .filter(|(i, line)| line_of(rs(&edges_ro[*i], "source_location")) != *line)
+        .collect();
+    let watched: Vec<(String, Vec<String>)> = watched
+        .into_iter()
+        .map(|(caller, names)| (caller.to_string(), names))
+        .collect();
     drop((seen, by_id, types, methods));
+    for (i, line) in moved {
+        edges[i].rec_set_str("source_location", &format!("L{line}"));
+    }
     append(edges, added);
+    for (caller, names) in watched {
+        // The last node of an id answers for it, as in the lookups above.
+        if let Some(n) = nodes.iter_mut().rev().find(|n| s(n, "id") == caller) {
+            n["_kotlin_callback_inputs"] = json!(names);
+        }
+    }
     apply_parks(nodes, parked, "kotlin");
 }
 /// `_resolve_go_member_calls`: `g.Greet()` bound through the receiver's
