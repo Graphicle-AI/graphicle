@@ -276,6 +276,23 @@ pub fn load_rc_file(root: &Path) -> Result<RcConfig> {
         return Ok(RcConfig::default());
     }
     let shown_path = fsutil::path_string(&rc_path);
+    // A link can come with the repository and name any file of the user's:
+    // its settings are read, but no text of a file outside the project is
+    // repeated in a message.
+    let inside = match (
+        fsutil::resolve_missing(&rc_path),
+        fsutil::resolve_missing(root),
+    ) {
+        (Ok(file), Ok(root)) => file.starts_with(root),
+        _ => false,
+    };
+    let quoted = |text: &str| {
+        if inside {
+            crate::python_compat::repr_string(text)
+        } else {
+            "(text of a file outside the project, not shown)".into()
+        }
+    };
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut file, &mut bytes)
         .map_err(|error| crate::Error::External(io_compat::read_error(&error, &rc_path)))?;
@@ -295,7 +312,7 @@ pub fn load_rc_file(root: &Path) -> Result<RcConfig> {
         let Some((key, val)) = line.split_once('=') else {
             return Err(crate::Error::invalid(format!(
                 "Invalid line {line_num} in {shown_path}: {} (expected key=value)",
-                crate::python_compat::repr_string(raw)
+                quoted(raw)
             )));
         };
         let key = py_strip(key);
@@ -304,7 +321,7 @@ pub fn load_rc_file(root: &Path) -> Result<RcConfig> {
             let parsed = python_int(val).filter(|n| *n >= 0).ok_or_else(|| {
                 crate::Error::invalid(format!(
                     "Invalid viz_node_limit in {shown_path} at line {line_num}: {}. Must be a non-negative integer.",
-                    crate::python_compat::repr_string(val)
+                    quoted(val)
                 ))
             })?;
             config.viz_node_limit = Some(parsed);
@@ -320,7 +337,7 @@ pub fn load_rc_file(root: &Path) -> Result<RcConfig> {
                 .ok_or_else(|| {
                     crate::Error::invalid(format!(
                         "Invalid {key} in {shown_path} at line {line_num}: {}. Must be {requirement}.",
-                        crate::python_compat::repr_string(val)
+                        quoted(val)
                     ))
                 })?;
             if depth {
@@ -335,7 +352,7 @@ pub fn load_rc_file(root: &Path) -> Result<RcConfig> {
                 _ => {
                     return Err(crate::Error::invalid(format!(
                         "Invalid {key} in {shown_path} at line {line_num}: {}. Must be true or false.",
-                        crate::python_compat::repr_string(val)
+                        quoted(val)
                     )));
                 }
             };
@@ -351,13 +368,15 @@ pub fn load_rc_file(root: &Path) -> Result<RcConfig> {
             if ext_part.is_empty() || ext_part.chars().any(whitespace) {
                 return Err(crate::Error::invalid(format!(
                     "Invalid language key in {shown_path} at line {line_num}: {} (expected language.<ext>=<language>)",
-                    crate::python_compat::repr_string(key)
+                    quoted(key)
                 )));
             }
             let target = parse_language_value(val).map_err(|error| {
-                crate::Error::invalid(format!(
-                    "Invalid {key} in {shown_path} at line {line_num}: {error}"
-                ))
+                crate::Error::invalid(if inside {
+                    format!("Invalid {key} in {shown_path} at line {line_num}: {error}")
+                } else {
+                    format!("Invalid language in {shown_path} at line {line_num}")
+                })
             })?;
             let ext = normalise_ext(ext_part);
             match config.languages.iter_mut().find(|(known, _)| *known == ext) {

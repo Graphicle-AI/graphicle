@@ -472,9 +472,9 @@ pub fn backup_if_protected_at(out: &Path, today: &str, d: &mut Diagnostics) -> O
         fs::read(out.join("graph.json")),
         fs::read(backup.join("graph.json")),
     ) && a == b
-        && BACKUP_ARTIFACTS
-            .iter()
-            .all(|name| !out.join(name).exists() || backup.join(name).exists())
+        && BACKUP_ARTIFACTS.iter().all(|name| {
+            !out.join(name).exists() || linked(&out.join(name)) || backup.join(name).exists()
+        })
         && !BACKUP_ARTIFACTS
             .iter()
             .any(|name| linked(&backup.join(name)))
@@ -492,6 +492,12 @@ pub fn backup_if_protected_at(out: &Path, today: &str, d: &mut Diagnostics) -> O
     for name in BACKUP_ARTIFACTS {
         let src = out.join(name);
         let dst = backup.join(name);
+        // Graphicle writes these as files, replacing a link at the name: a
+        // link there is not its own, and what it names is not copied.
+        if linked(&src) {
+            failed.push(format!("{name} (a symbolic link)"));
+            continue;
+        }
         if src.exists() && (linked(&dst) || fs::copy(&src, &dst).is_err()) {
             failed.push(name.to_string());
             continue;

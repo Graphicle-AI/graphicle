@@ -511,8 +511,12 @@ impl ExtractionCache {
     }
     pub fn cleanup_stale(&mut self, base: &Path, current: &Path) {
         // Not through a link (one a repository shipped as the versions'
-        // folder): its entries are no stale versions of this cache.
-        if !self.cleaned_ast_dirs.insert(ps(current)) || !real_folder(base) {
+        // folder, or as the cache folder above it): its entries are no stale
+        // versions of this cache.
+        if !self.cleaned_ast_dirs.insert(ps(current))
+            || !real_folder(base)
+            || !base.parent().is_some_and(real_folder)
+        {
             return;
         }
         let Ok(children) = fs::read_dir(base) else {
@@ -838,6 +842,10 @@ impl ExtractionCache {
                     .get("hashes")
                     .and_then(|v| v.get(&slot))
                     .and_then(Value::as_str)
+                    // The digest becomes the name of the entry's file, and the
+                    // index can come with the repository: anything else than a
+                    // digest is hashed again.
+                    .filter(|hash| is_digest(hash))
             {
                 return Ok(HashProbe {
                     result: Ok(hash.into()),
@@ -1075,6 +1083,10 @@ impl ExtractionCache {
             // folder): a path in it on another machine is blanked as a fresh
             // extraction's is (GHSA-g6c9-j4vm-mwq4).
             result = crate::extract::strip_remote_paths(result);
+            crate::stored_paths::drop_remote_sources(
+                &mut result,
+                &crate::stored_paths::Home::of(&options.root),
+            );
             // A recorded target file that is gone makes the replayed edges
             // name a path the run cannot remap: re-extract instead (#4185).
             let targets = result
@@ -1891,6 +1903,14 @@ fn json_files(dir: &Path, recursive: bool, files: &mut Vec<PathBuf>) {
             json_files(&p, true, files)
         }
     }
+}
+/// Whether `text` is a digest as this cache writes it (SHA-256, 64 lower-case
+/// hexadecimal digits), so it can be the name of a file in the cache.
+pub(crate) fn is_digest(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 /// Whether `dir` is a folder itself, not a link to one.
 fn real_folder(dir: &Path) -> bool {

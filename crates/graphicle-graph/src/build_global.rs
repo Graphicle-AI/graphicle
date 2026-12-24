@@ -38,16 +38,24 @@ fn id_string(v: &Value) -> String {
         python_compat::string(v)
     }
 }
+/// Whether a node keeps its id in the global graph, where every project's
+/// graph that names it shares one node: an external one. Its id then holds
+/// no `::`, which stands after the project's name in every other id: an
+/// external node called `<other project>::<symbol>` is this project's own,
+/// and does not take the place of the other's.
+fn shared(id: &Value, external: Option<&Value>) -> bool {
+    external.is_some_and(truthy) && !id_string(id).contains("::")
+}
 pub fn prefix_graph_for_global(graph: &Graph, tag: &str, offset: i64) -> Result<Graph> {
     let mapping: Vec<_> = graph
         .nodes
         .iter()
-        .filter(|n| !n.attributes.get("external").is_some_and(truthy))
+        .filter(|n| !shared(&n.id, n.attributes.get("external")))
         .map(|n| (n.id.clone(), json!(format!("{tag}::{}", id_string(&n.id)))))
         .collect();
     let mut out = graph.relabel_copy(&mapping)?;
     for node in &mut out.nodes {
-        if node.attributes.get("external").is_some_and(truthy) {
+        if shared(&node.id, node.attributes.get("external")) {
             continue;
         }
         node.attributes.insert("repo".into(), json!(tag));
