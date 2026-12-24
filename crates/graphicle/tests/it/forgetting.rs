@@ -888,9 +888,9 @@ async fn every_way_to_delete_a_source_removes_its_marker() {
 const FACTS: &[(&str, &str, &str, &str)] = &[
     (
         "c01",
-        "My locker at the swimming pool is number 417.",
+        "My locker at the swimming pool is number K417.",
         "Which locker do I have at the swimming pool?",
-        "417",
+        "K417",
     ),
     (
         "c02",
