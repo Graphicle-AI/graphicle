@@ -184,6 +184,8 @@ mod serve_prs;
 /// `importers`, `tests`, `outline` (Graphify 0.9.127, dcea6295).
 pub mod terminal_text;
 pub mod terse;
+mod toml_text;
+pub use toml_text::within_limits as toml_within_limits;
 // Internal search/traversal stages shared with first-party extension crates;
 // not part of the documented API.
 #[doc(hidden)]

@@ -608,6 +608,28 @@ pub fn xml_depth(text: &str, stop: usize) -> usize {
     .content(text, true, XML_ENTITY_NESTING)
 }
 
+/// The most bytes the entities of an XML document may expand to, all their
+/// references together: where expat, the parser upstream reads XML with,
+/// begins to refuse a document that grows a hundredfold.
+pub const MAX_XML_EXPANSION: usize = 8 << 20;
+
+/// How many bytes the references of the XML `text` to entities it declares
+/// expand to, wherever they stand, an entity in another counted each time:
+/// a parser that allows a document type writes each of them out.
+pub fn xml_expansion(text: &str) -> usize {
+    let mut state = XmlDepth {
+        text,
+        entities: HashMap::new(),
+        depths: HashMap::new(),
+        stop: MAX_TREE_DEPTH,
+    };
+    state.content(text, true, XML_ENTITY_NESTING);
+    if state.entities.is_empty() {
+        return 0;
+    }
+    state.expansion(text, XML_ENTITY_NESTING, &mut HashMap::new())
+}
+
 /// How many entity references deep [`xml_depth`] follows: above the XML
 /// parser's own limit (roxmltree refuses references nested more than 10
 /// deep, which also ends any entity that refers back to itself), and
@@ -771,6 +793,40 @@ impl XmlDepth<'_> {
         skip_declaration(text, i)
     }
 
+    /// The bytes that the references in `text` expand to, `budget` deep;
+    /// `known` holds what each entity expands to with a budget.
+    fn expansion(
+        &self,
+        text: &str,
+        budget: usize,
+        known: &mut HashMap<(String, usize), usize>,
+    ) -> usize {
+        let bytes = text.as_bytes();
+        let mut total = 0usize;
+        for (at, _) in text.match_indices('&') {
+            let end = xml_name_end(bytes, at + 1);
+            let name = &text[at + 1..end];
+            if budget == 0 || bytes.get(end) != Some(&b';') {
+                continue;
+            }
+            let Some(value) = self.entities.get(name) else {
+                continue;
+            };
+            let key = (name.to_string(), budget);
+            let size = match known.get(&key) {
+                Some(size) => *size,
+                None => {
+                    let inner = self.expansion(value, budget - 1, known);
+                    let size = inner.saturating_add(value.len());
+                    known.insert(key, size);
+                    size
+                }
+            };
+            total = total.saturating_add(size);
+        }
+        total
+    }
+
     /// How deep the elements of entity `name`'s text nest when `budget`
     /// references may still be followed (0 for an entity not declared, or
     /// with no budget left: the parser refuses a document whose references
@@ -896,6 +952,26 @@ mod tests {
         assert!(xml_within_depth(&deep(MAX_TREE_DEPTH + 1)).is_err());
         assert!(xml_within_depth_unnoted(&deep(MAX_TREE_DEPTH + 1)).is_err());
         assert!(xml_within_depth(&deep(MAX_TREE_DEPTH)).is_ok());
+    }
+
+    #[test]
+    fn xml_expansion_counts_every_reference() {
+        let document = |entities: &str, body: &str| {
+            xml_expansion(&format!("<!DOCTYPE r [{entities}]><r>{body}</r>"))
+        };
+        assert_eq!(xml_expansion("<r>&amp;&#60;</r>"), 0);
+        assert_eq!(document("<!ENTITY a 'xyz'>", "&lt;&b;& a;"), 0);
+        assert_eq!(document("<!ENTITY a 'xyz'>", "&a;<b c='&a;'/>"), 6);
+        let nested = "<!ENTITY a 'xyz'><!ENTITY b '&a;&a;'>";
+        // Those in the declaration count too.
+        assert_eq!(document(nested, "&b;"), 6 + (3 + 3) + (3 + 3));
+        // Ten entities of ten references each, and one that names itself.
+        let ladder: String = (1..=9)
+            .map(|i| format!("<!ENTITY l{i} '{}'>", format!("&l{};", i - 1).repeat(10)))
+            .collect();
+        let ladder = format!("<!ENTITY l0 'lol'>{ladder}");
+        assert!(document(&ladder, "&l9;") > 3_000_000_000);
+        assert!(document("<!ENTITY a '&a;x'>", "&a;") < 200);
     }
 
     fn decoded(raw: &[u8]) -> (String, Option<&'static str>) {

@@ -12,8 +12,8 @@ use std::time::Duration;
 #[path = "support/deep_files.rs"]
 mod deep_files;
 use deep_files::{
-    Case, chains, child, class_chains, corpus, cut_samples, long_blocks, nested, pieces, random,
-    survivors,
+    Case, chains, child, class_chains, corpus, cut_samples, dotted_tables, long_blocks, nested,
+    pieces, random, survivors,
 };
 
 /// What a sync does with a project's files: extraction with every pass the
@@ -67,6 +67,7 @@ fn extract_case(case: &Case, precise: bool) {
 fn deep_cases() -> Vec<Case> {
     let mut cases = chains(20_000);
     cases.extend(class_chains(300));
+    cases.extend(dotted_tables());
     cases.extend(nested(&[190, 380, 780, 20_000]));
     cases.extend(cut_samples(4));
     cases

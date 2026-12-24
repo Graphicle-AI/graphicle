@@ -93,3 +93,23 @@ fn a_pom_with_a_document_type_and_shallow_entities_reads() {
     assert!(result["error"].is_null(), "{result}");
     assert!(!result["nodes"].as_array().unwrap().is_empty(), "{result}");
 }
+
+/// Entities that make gigabytes of a small POM are refused before they are
+/// written out: a long one named often, and one of many in one another.
+#[test]
+fn entities_that_expand_to_gigabytes_are_refused_before_parsing() {
+    let long = format!("<!ENTITY a \"{}\">", "x".repeat(500_000));
+    let ladder: String = (1..=2)
+        .map(|i| format!("<!ENTITY l{i} \"{}\">", format!("&l{};", i - 1).repeat(15)))
+        .collect();
+    let ladder = format!("<!ENTITY l0 \"{}\">{ladder}", "x".repeat(200_000));
+    for (entities, body) in [(long, "&a;".repeat(100_000)), (ladder, "&l2;".repeat(400))] {
+        let text = format!(
+            "<!DOCTYPE project [{entities}]><project><artifactId>a</artifactId><x>{body}</x></project>\n"
+        );
+        let result = extract_pom("pom-expansion", text);
+        let error = result["error"].as_str().unwrap_or("");
+        assert!(error.contains("expand to more than 8 MiB"), "{result}");
+        assert_eq!(result["content_failure"], true, "{result}");
+    }
+}

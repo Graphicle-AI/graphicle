@@ -140,8 +140,7 @@ pub fn pep508_name(spec: &str) -> String {
     P.pep.splitn(trim(spec), 2).next().unwrap_or("").into()
 }
 fn load_toml(text: &str) -> Result<Value> {
-    let data: toml::Value = toml::from_str(text).map_err(|e: toml::de::Error| e.to_string())?;
-    serde_json::to_value(data).map_err(crate::Error::from)
+    serde_json::to_value(crate::toml_text::parse(text)?).map_err(crate::Error::from)
 }
 fn iter_values(value: &Value) -> Result<Vec<Value>> {
     match value {
@@ -320,7 +319,11 @@ fn text_or(a: Option<String>, b: Option<String>) -> Option<String> {
 static POM_PLACEHOLDER: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\$\{([^}]+)\}").unwrap());
 pub fn parse_pom(text: &str) -> Result<Value> {
-    let text = crate::extractors::base::xml_within_depth(text)?;
+    use crate::extractors::base::{MAX_XML_EXPANSION, xml_expansion, xml_within_depth};
+    let text = xml_within_depth(text)?;
+    if xml_expansion(text) > MAX_XML_EXPANSION {
+        return Err("the entities of the document expand to more than 8 MiB".into());
+    }
     let doc = roxmltree::Document::parse_with_options(
         text,
         roxmltree::ParsingOptions {

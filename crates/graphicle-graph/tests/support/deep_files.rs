@@ -515,6 +515,36 @@ pub fn nested(depths: &[usize]) -> Vec<Case> {
     out
 }
 
+/// Manifests whose tables nest by the parts of their keys as well as by
+/// their brackets, as far as the parser lets each go.
+pub fn dotted_tables() -> Vec<Case> {
+    let key = format!("{}a", "a.".repeat(78));
+    let mut out = Vec::new();
+    for file in ["pyproject.toml", "Cargo.toml"] {
+        for tables in [1, 7, 26, 78] {
+            let key = key.clone();
+            let name = format!("{file}: {tables} inline tables with dotted keys");
+            out.push(Case::new(name, move || {
+                let open = format!("{{{key} = ");
+                let before = format!("[{key}]\n{key} = ");
+                let manifest = repeated(&before, &open, "1", "}", "\n", tables);
+                // A crate's sources ask its manifest for the crate's name.
+                let source = "use other::g;\npub fn f() { g(); other::h(); }\n";
+                vec![
+                    (file.to_string(), manifest),
+                    ("lib.rs".to_string(), source.to_string()),
+                ]
+            }));
+        }
+        out.push(Case::one(file, "arrays of tables in one another", || {
+            (1..80)
+                .map(|n| format!("[[a{}]]\n", ".a".repeat(n - 1)))
+                .collect()
+        }));
+    }
+    out
+}
+
 /// Blocks that hold `count` statements `levels` deep: what climbs from each
 /// statement to the root takes the product of both.
 pub fn long_blocks(levels: usize, count: usize) -> Vec<Case> {

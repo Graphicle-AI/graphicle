@@ -13,7 +13,7 @@ pub fn load_toml(path: &Path) -> Result<toml::Value> {
         .map_err(|error| format!("OSError: {}: {error}", path.display()))?;
     let text =
         std::str::from_utf8(&bytes).map_err(|error| format!("UnicodeDecodeError: {error}"))?;
-    toml::from_str(text)
+    crate::toml_text::parse(text)
         .map_err(|error| format!("TOMLDecodeError: {error}"))
         .map_err(crate::Error::from)
 }
