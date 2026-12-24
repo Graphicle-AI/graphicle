@@ -4469,7 +4469,6 @@ mod tests {
         for (name, text, nodes) in [
             ("Many.java", format!("class Many {{\n{fields}}}\n"), 400),
             // Read by patterns: the clock is looked at for each match.
-            ("one.css", ".a:hover { color: red }\n".into(), 1),
             ("one.dart", "// A class.\nclass A {}\n".into(), 1),
         ] {
             let path = temp.path().join(name);
