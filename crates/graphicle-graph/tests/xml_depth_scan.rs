@@ -113,3 +113,41 @@ fn entities_that_expand_to_gigabytes_are_refused_before_parsing() {
         assert_eq!(result["content_failure"], true, "{result}");
     }
 }
+
+/// The parser compares each attribute of an element with those before it, and
+/// all namespaces in scope with one another where an element declares one.
+#[test]
+fn many_attributes_and_namespaces_are_refused_before_parsing() {
+    let many = |name: &str, count: usize| -> String {
+        (0..count).map(|n| format!(" {name}{n}='v'")).collect()
+    };
+    let namespaces = many("xmlns:n", 900);
+    let project = |attributes: &str, body: &str| {
+        format!("<project{attributes}><artifactId>a</artifactId>{body}</project>")
+    };
+    let element = "<x xmlns:m='v'/>";
+    let entity = format!(
+        "<!DOCTYPE project [<!ENTITY e \"{}\">]>",
+        element.repeat(100)
+    );
+    for (reason, text) in [
+        (
+            "more than 1,024 attributes",
+            project(&many("a", 100_000), ""),
+        ),
+        (
+            "too many namespaces and",
+            project(&namespaces, &element.repeat(30_000)),
+        ),
+        (
+            "for its entities",
+            entity + &project(&namespaces, &"&e;".repeat(300)),
+        ),
+    ] {
+        let result = extract_pom("pom-attributes", text);
+        let error = result["error"].as_str().unwrap_or("");
+        assert!(error.contains(reason), "{result}");
+    }
+    let result = extract_pom("pom-attributes", project(&namespaces, element));
+    assert!(result["error"].is_null(), "{result}");
+}

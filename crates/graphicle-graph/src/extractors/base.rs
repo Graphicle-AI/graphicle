@@ -570,13 +570,16 @@ pub fn scanner_depth(language: &str, source: &[u8]) -> usize {
 /// documents, project files, XAML, Maven POMs) walk elements recursively
 /// too. A deeper document is refused with [`TOO_DEEP_ERROR`] and noted for
 /// the file being extracted, as [`parse_checked`] does. The nesting is
-/// counted as [`xml_depth`] counts it.
+/// counted as [`xml_depth`] counts it. A document of more elements and
+/// attributes than the parser gets through is refused as well
+/// ([`MAX_XML_PARTS`]).
 pub fn xml_within_depth(text: &str) -> crate::Result<&str> {
-    let deepest = xml_depth(text, MAX_TREE_DEPTH);
+    let (deepest, parts) = xml_counts(text);
     if deepest > MAX_TREE_DEPTH {
         note_too_deep(None, deepest);
         return Err(TOO_DEEP_ERROR.into());
     }
+    parts.within()?;
     Ok(text)
 }
 
@@ -584,10 +587,66 @@ pub fn xml_within_depth(text: &str) -> crate::Result<&str> {
 /// being extracted (a part of an Office file read only for names or
 /// styles): refused the same way, but not noted.
 pub fn xml_within_depth_unnoted(text: &str) -> crate::Result<&str> {
-    if xml_depth(text, MAX_TREE_DEPTH) > MAX_TREE_DEPTH {
+    let (deepest, parts) = xml_counts(text);
+    if deepest > MAX_TREE_DEPTH {
         return Err(TOO_DEEP_ERROR.into());
     }
+    parts.within()?;
     Ok(text)
+}
+
+/// The nesting of the XML `text` and what else its tags take to parse.
+fn xml_counts(text: &str) -> (usize, XmlParts) {
+    let mut state = XmlDepth::new(text, MAX_TREE_DEPTH);
+    let deepest = state.content(text, true, XML_ENTITY_NESTING);
+    (deepest, state.parts)
+}
+
+/// The most tags, comments and attributes of an XML document: the parser
+/// keeps some 80 bytes for each, and for the text after it.
+pub const MAX_XML_PARTS: usize = 1 << 23;
+/// The most attributes of one element.
+pub const MAX_XML_ATTRIBUTES: usize = 1024;
+/// The most names the parser may compare: each attribute of an element with
+/// those before it, each prefix with the namespaces in scope, and, where an
+/// element declares a namespace, all of those with one another.
+pub const MAX_XML_COMPARED: usize = 1 << 31;
+
+/// What the tags of an XML document take to parse, besides their nesting.
+#[derive(Default)]
+struct XmlParts {
+    parts: usize,
+    attributes: usize,
+    compared: usize,
+}
+
+impl XmlParts {
+    /// An element with `attributes` attributes of which `declared` declare
+    /// a namespace, where `scope` are declared already.
+    fn element(&mut self, attributes: usize, declared: usize, scope: usize) {
+        let known = scope + declared;
+        self.parts += attributes;
+        self.attributes = self.attributes.max(attributes);
+        self.compared = self
+            .compared
+            .saturating_add((attributes + 1).saturating_mul(attributes + known));
+        if declared > 0 {
+            self.compared = self.compared.saturating_add(known.saturating_mul(known));
+        }
+    }
+
+    fn within(&self) -> crate::Result<()> {
+        if self.parts > MAX_XML_PARTS {
+            return Err("the document has more than 8,388,608 tags and attributes".into());
+        }
+        if self.attributes > MAX_XML_ATTRIBUTES {
+            return Err("an element of the document has more than 1,024 attributes".into());
+        }
+        if self.compared > MAX_XML_COMPARED {
+            return Err("the document declares too many namespaces and attributes".into());
+        }
+        Ok(())
+    }
 }
 
 /// How deep the elements of the XML `text` nest, counted over the tags
@@ -599,13 +658,7 @@ pub fn xml_within_depth_unnoted(text: &str) -> crate::Result<&str> {
 /// the elements the entity's text expands to, at the depth of the
 /// reference: a parser that allows a document type expands them.
 pub fn xml_depth(text: &str, stop: usize) -> usize {
-    XmlDepth {
-        text,
-        entities: HashMap::new(),
-        depths: HashMap::new(),
-        stop,
-    }
-    .content(text, true, XML_ENTITY_NESTING)
+    XmlDepth::new(text, stop).content(text, true, XML_ENTITY_NESTING)
 }
 
 /// The most bytes the entities of an XML document may expand to, all their
@@ -617,12 +670,7 @@ pub const MAX_XML_EXPANSION: usize = 8 << 20;
 /// expand to, wherever they stand, an entity in another counted each time:
 /// a parser that allows a document type writes each of them out.
 pub fn xml_expansion(text: &str) -> usize {
-    let mut state = XmlDepth {
-        text,
-        entities: HashMap::new(),
-        depths: HashMap::new(),
-        stop: MAX_TREE_DEPTH,
-    };
+    let mut state = XmlDepth::new(text, MAX_TREE_DEPTH);
     state.content(text, true, XML_ENTITY_NESTING);
     if state.entities.is_empty() {
         return 0;
@@ -644,18 +692,33 @@ struct XmlDepth<'t> {
     entities: HashMap<String, String>,
     depths: HashMap<(String, usize), usize>,
     stop: usize,
+    parts: XmlParts,
 }
 
-impl XmlDepth<'_> {
+impl<'t> XmlDepth<'t> {
+    fn new(text: &'t str, stop: usize) -> Self {
+        Self {
+            text,
+            entities: HashMap::new(),
+            depths: HashMap::new(),
+            stop,
+            parts: XmlParts::default(),
+        }
+    }
+
     /// The deepest nesting in `text` (the document, or an entity's text),
     /// following entity references `budget` deep.
     fn content(&mut self, text: &str, document: bool, budget: usize) -> usize {
         let bytes = text.as_bytes();
         let (mut i, mut depth, mut deepest) = (0usize, 0usize, 0usize);
-        while i < bytes.len() && deepest <= self.stop {
+        // The namespaces declared around each open element that declares
+        // some, with its depth.
+        let mut scopes = vec![(0usize, 0usize)];
+        while i < bytes.len() && deepest <= self.stop && self.parts.within().is_ok() {
             let Some(p) = text[i..].find(['<', '&']) else {
                 break;
             };
+            self.parts.parts += 1;
             let at = i + p;
             let rest = &bytes[at..];
             if rest[0] == b'&' {
@@ -681,16 +744,23 @@ impl XmlDepth<'_> {
             } else if rest.starts_with(b"<!") {
                 i = skip_declaration(text, at + 2);
             } else if rest.starts_with(b"</") {
+                if scopes.len() > 1 && scopes.last().is_some_and(|scope| scope.0 >= depth) {
+                    scopes.pop();
+                }
                 depth = depth.saturating_sub(1);
                 i = skip_past(text, at + 2, ">");
             } else {
                 // An opening tag: to its `>`, past quoted attribute values.
                 let (mut j, mut quote, mut closed) = (at + 1, None, false);
+                let mut attributes = 0;
                 while j < bytes.len() {
                     match (quote, bytes[j]) {
                         (Some(q), b) if b == q => quote = None,
                         (Some(_), _) => {}
-                        (None, b'"' | b'\'') => quote = Some(bytes[j]),
+                        (None, b'"' | b'\'') => {
+                            quote = Some(bytes[j]);
+                            attributes += 1;
+                        }
                         (None, b'>') => {
                             closed = true;
                             break;
@@ -699,9 +769,19 @@ impl XmlDepth<'_> {
                     }
                     j += 1;
                 }
+                let scope = scopes.last().map_or(0, |scope| scope.1);
+                let declared = if attributes > 0 {
+                    text[at..j].matches("xmlns").count().min(attributes)
+                } else {
+                    0
+                };
+                self.parts.element(attributes, declared, scope);
                 if closed && bytes[j - 1] != b'/' {
                     depth += 1;
                     deepest = deepest.max(depth);
+                    if declared > 0 {
+                        scopes.push((depth, scope + declared));
+                    }
                 }
                 i = (j + 1).min(bytes.len());
             }

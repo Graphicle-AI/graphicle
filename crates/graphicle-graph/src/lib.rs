@@ -215,6 +215,7 @@ mod watch_reconcile;
 pub mod wiki;
 #[cfg(windows)]
 mod win;
+mod workbook_limits;
 
 #[cfg(test)]
 mod hardening_tests;

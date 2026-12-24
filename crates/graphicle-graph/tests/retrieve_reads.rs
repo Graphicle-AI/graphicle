@@ -71,13 +71,14 @@ fn secret_files_are_not_read_and_secrets_are_redacted() {
         ),
     )
     .unwrap();
-    let mut files = vec![".env", "app.py"];
     #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(".env", project.join("notes.md")).unwrap();
-        files.push("notes.md");
-    }
-    let text = retrieve(&project, &project, &files);
+    std::os::unix::fs::symlink(".env", project.join("notes.md")).unwrap();
+    let files: &[&str] = if cfg!(unix) {
+        &[".env", "app.py", "notes.md"]
+    } else {
+        &[".env", "app.py"]
+    };
+    let text = retrieve(&project, &project, files);
     assert!(!text.contains("hunter2"), "{text}");
     assert!(!text.contains("ghp_"), "{text}");
     assert!(!text.contains(&key), "{text}");

@@ -319,10 +319,19 @@ fn text_or(a: Option<String>, b: Option<String>) -> Option<String> {
 static POM_PLACEHOLDER: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\$\{([^}]+)\}").unwrap());
 pub fn parse_pom(text: &str) -> Result<Value> {
-    use crate::extractors::base::{MAX_XML_EXPANSION, xml_expansion, xml_within_depth};
+    use crate::extractors::base::{
+        MAX_XML_COMPARED, MAX_XML_EXPANSION, xml_expansion, xml_within_depth,
+    };
     let text = xml_within_depth(text)?;
-    if xml_expansion(text) > MAX_XML_EXPANSION {
+    let expansion = xml_expansion(text);
+    if expansion > MAX_XML_EXPANSION {
         return Err("the entities of the document expand to more than 8 MiB".into());
+    }
+    // An element an entity writes out carries the namespaces declared where
+    // the entity is named.
+    let declared = text.matches("xmlns").count();
+    if expansion.saturating_mul(declared.saturating_mul(declared)) / 8 > MAX_XML_COMPARED {
+        return Err("the document declares too many namespaces for its entities".into());
     }
     let doc = roxmltree::Document::parse_with_options(
         text,
