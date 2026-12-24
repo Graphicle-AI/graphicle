@@ -515,6 +515,30 @@ pub fn nested(depths: &[usize]) -> Vec<Case> {
     out
 }
 
+/// Blocks that hold `count` statements `levels` deep: what climbs from each
+/// statement to the root takes the product of both.
+pub fn long_blocks(levels: usize, count: usize) -> Vec<Case> {
+    let blocks = [
+        "blocks",
+        "namespaces",
+        "modules",
+        "classes",
+        "closures",
+        "lambdas",
+    ];
+    NESTS
+        .iter()
+        .filter(|nest| blocks.contains(&nest.1))
+        .map(|&(file, name, before, open, inner, close, after)| {
+            let name = format!("{name}, {levels} levels around {count} lines");
+            Case::one(file, &name, move || {
+                let lines = format!("{inner}\n").repeat(count);
+                repeated(before, open, &lines, close, after, levels)
+            })
+        })
+        .collect()
+}
+
 /// Every piece of [`PIECES`] `n` levels deep in a file of every kind, from
 /// its first byte on, closed (`closed`) or cut at the innermost level.
 pub fn pieces(n: usize, closed: bool) -> Vec<Case> {

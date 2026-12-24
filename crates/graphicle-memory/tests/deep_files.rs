@@ -25,7 +25,8 @@ use std::time::Duration;
 #[path = "../../graphicle-graph/tests/support/deep_files.rs"]
 mod deep_files;
 use deep_files::{
-    Case, chains, child, class_chains, corpus, cut_samples, nested, pieces, random, survivors,
+    Case, chains, child, class_chains, corpus, cut_samples, long_blocks, nested, pieces, random,
+    survivors,
 };
 
 fn sync_case(case: &Case) {
@@ -189,6 +190,7 @@ fn search_cases() -> Vec<Case> {
     for n in [500, 1_000, 2_000, 4_000] {
         cases.extend(class_chains(n));
     }
+    cases.extend(long_blocks(300, 5_000));
     cases.extend(pieces(20_000, true));
     cases.extend(pieces(20_000, false));
     cases.extend(cut_samples(60));
