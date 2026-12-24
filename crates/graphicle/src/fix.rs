@@ -251,7 +251,7 @@ pub fn safe_path(root: &Path, path: &str) -> std::result::Result<PathBuf, String
     let mut probe = full.clone();
     loop {
         // Not followed to another machine, not even to refuse it.
-        if graphicle::path_guard::link_points_remote(&probe) {
+        if graphicle::path_guard::chosen_folder_leads_away(&probe) {
             return Err("a symlink that leads outside the repository".into());
         }
         if probe.symlink_metadata().is_ok() {
