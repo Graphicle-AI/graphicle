@@ -27,6 +27,10 @@ const LONG_QUESTION: &str =
 /// whole graph.
 const MAX_SEEDS: usize = 100;
 const MANY_SEEDS: &str = "error: more than 100 seeds; name fewer start nodes";
+/// The most context filters or relations of one question: each edge that is
+/// met is compared with every one.
+pub(crate) const MAX_FILTERS: usize = 100;
+const MANY_FILTERS: &str = "error: more than 100 context filters; name fewer";
 /// A name as an answer repeats it: one too long to be looked up
 /// ([`crate::serve_find::MAX_NAME_BYTES`]) by its beginning.
 pub(crate) fn named(name: &str) -> &str {
@@ -516,6 +520,9 @@ pub fn query_text(
     }
     if context.seeds.is_some_and(|seeds| seeds.len() > MAX_SEEDS) {
         return Ok(MANY_SEEDS.into());
+    }
+    if context.filters.len() > MAX_FILTERS {
+        return Ok(MANY_FILTERS.into());
     }
     // Explicit start nodes: an external ranker (embeddings, a learned
     // retriever, grep) can choose where the traversal begins. Each value
