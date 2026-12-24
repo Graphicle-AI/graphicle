@@ -10,9 +10,13 @@
 //!   project's link found is written in a transaction of its own, so the
 //!   store's write lock is free between projects.
 //! * Each write first checks that the caller still holds the work (a `link`
-//!   job checks and renews its lease) and that the projects it read are still
-//!   at the episodes it read. A pass that is stopped leaves every project it
-//!   finished linked, and the next pass starts from there.
+//!   job checks and renews its lease) and that the workspace is still as the
+//!   pass read it: the same projects, at the same episodes, with the same
+//!   projects nested in them. What no longer is, is not written, and the same
+//!   transaction queues the `link` job that reads it again. So two passes may
+//!   overlap (`graph.link` runs beside a `link` job). A pass that is stopped
+//!   leaves every project it finished linked, and the next pass starts from
+//!   there.
 //! * A project is linked again only when its own files changed, or when what
 //!   it can see of the packages it imports changed ([`Surface::seen`]).
 //!
@@ -421,24 +425,38 @@ fn view(db: &Connection, workspace: &str, p: &Principal) -> Result<View> {
     for project in &mut projects {
         project.nested = nested.remove(&project.id).unwrap_or_default();
     }
+    let read = projects
+        .iter()
+        .map(|project| {
+            let nested = project.nested.iter().cloned().collect();
+            (project.id.clone(), (project.episode.clone(), nested))
+        })
+        .collect();
     Ok(View {
         projects,
         hidden,
         unprojected,
         scratch: pr_scratch_projects(db, workspace)?,
         readings: Readings {
+            read,
             seen: marks(db, workspace)?,
             moved: BTreeSet::new(),
+            refolded: BTreeSet::new(),
+            added: BTreeSet::new(),
+            followed_by: Value::Null,
         },
     })
 }
 
-/// Each project's sync generation and latest recorded episode. While they
-/// hold, the project's reading holds too.
-fn marks(db: &Connection, workspace: &str) -> Result<HashMap<String, (i64, i64)>> {
+/// A project's sync generation, its latest recorded episode, and when its
+/// folder was last recorded. While they hold, its reading holds too.
+type Mark = (i64, i64, String);
+
+fn marks(db: &Connection, workspace: &str) -> Result<HashMap<String, Mark>> {
     Ok(rows(
         db,
-        "SELECT r.id,r.generation,(SELECT coalesce(max(e.sequence),0) FROM gf_episodes e WHERE e.repository_id=r.id) AS sequence \
+        "SELECT r.id,r.generation,(SELECT coalesce(max(e.sequence),0) FROM gf_episodes e WHERE e.repository_id=r.id) AS sequence,\
+         (SELECT max(f.updated_at) FROM repo_folders f WHERE f.repository_id=r.id) AS folder \
          FROM repo_projects r WHERE r.workspace_id=?",
         [workspace],
     )?
@@ -449,41 +467,84 @@ fn marks(db: &Connection, workspace: &str) -> Result<HashMap<String, (i64, i64)>
             (
                 row["generation"].as_i64().unwrap_or(0),
                 row["sequence"].as_i64().unwrap_or(0),
+                s(row, "folder").to_string(),
             ),
         )
     })
     .collect())
 }
 
-/// Which projects still are at the episode this pass read. Kept across the
+/// What of the workspace no longer is as this pass read it. Kept across the
 /// pass's writes, so that each reads only what changed since the last.
 struct Readings {
-    seen: HashMap<String, (i64, i64)>,
+    /// The episode and the nested folders of each project the pass read.
+    read: BTreeMap<String, (String, BTreeSet<String>)>,
+    seen: HashMap<String, Mark>,
+    /// Projects read that are at another episode now, or gone.
     moved: BTreeSet<String>,
+    /// Projects read that have other projects nested in them now, and so
+    /// export something else.
+    refolded: BTreeSet<String>,
+    /// Projects that take part now and were not read: any import may lead
+    /// into them.
+    added: BTreeSet<String>,
+    /// The `link` job that reads all this again.
+    followed_by: Value,
 }
 
 impl Readings {
-    fn refresh(&mut self, db: &Connection, workspace: &str, projects: &[Linked]) -> Result<()> {
+    fn refresh(&mut self, db: &Connection, workspace: &str) -> Result<()> {
         let current = marks(db, workspace)?;
         if current == self.seen {
             return Ok(());
         }
-        for project in projects {
-            let id = &project.at.id;
+        for id in current.keys().chain(self.seen.keys()) {
             if current.get(id) == self.seen.get(id) {
                 continue;
             }
-            let holds = current.contains_key(id)
-                && linkable_episode(db, id)?
-                    .is_some_and(|(episode, _)| episode == project.at.episode);
-            if holds {
-                self.moved.remove(id);
+            let episode = if current.contains_key(id) {
+                linkable_episode(db, id)?.map(|(episode, _)| episode)
             } else {
-                self.moved.insert(id.clone());
+                None
+            };
+            let (changed, holds) = match self.read.get(id) {
+                Some((read, _)) => (&mut self.moved, episode.as_ref() == Some(read)),
+                None => (&mut self.added, episode.is_none()),
+            };
+            if holds {
+                changed.remove(id);
+            } else {
+                changed.insert(id.clone());
             }
         }
+        let taking_part: Vec<&str> = current
+            .keys()
+            .filter(|id| self.read.contains_key(*id) || self.added.contains(*id))
+            .map(String::as_str)
+            .collect();
+        let mut nested = nested_folders(db, &taking_part)?;
+        self.refolded = self
+            .read
+            .iter()
+            .filter(|(id, (_, read))| {
+                let now: BTreeSet<String> =
+                    nested.remove(*id).unwrap_or_default().into_iter().collect();
+                current.contains_key(*id) && now != *read
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
         self.seen = current;
         Ok(())
+    }
+
+    /// Whether project `id` is as this pass read it.
+    fn holds(&self, id: &str) -> bool {
+        !self.moved.contains(id) && !self.refolded.contains(id)
+    }
+
+    /// Whether the whole workspace is.
+    fn hold(&self) -> bool {
+        self.moved.is_empty() && self.refolded.is_empty() && self.added.is_empty()
     }
 }
 
@@ -767,6 +828,63 @@ fn same_cross_edges(
     Ok(previous == next)
 }
 
+/// Whether the live unresolved imports of `source` are `unresolved`.
+fn same_unresolved(
+    db: &Connection,
+    source: &str,
+    unresolved: &[xrepo::UnresolvedImport],
+) -> Result<bool> {
+    const FIELDS: &[&str] = &[
+        "source_node_id",
+        "source_stable_id",
+        "relpath",
+        "line",
+        "module_path",
+        "symbol",
+        "package",
+        "reason",
+        "candidates",
+        "version_constraint",
+        "exporter_version",
+    ];
+    let stored = rows(
+        db,
+        "SELECT source_node_id,source_stable_id,relpath,line,module_path,symbol,package,reason,candidates,\
+         version_constraint,exporter_version FROM gf_cross_unresolved \
+         WHERE source_repository_id=? AND valid_to_episode IS NULL",
+        [source],
+    )?;
+    if stored.len() != unresolved.len() {
+        return Ok(false);
+    }
+    let mut previous: Vec<String> = stored
+        .iter()
+        .map(|row| json!(FIELDS.iter().map(|field| &row[*field]).collect::<Vec<_>>()).to_string())
+        .collect();
+    let mut next: Vec<String> = unresolved
+        .iter()
+        .map(|import| {
+            json!([
+                import.node_id,
+                import.stable_id,
+                import.relpath,
+                import.line,
+                import.module_path,
+                import.symbol,
+                import.package,
+                import.reason,
+                json!(import.candidates).to_string(),
+                import.version_constraint,
+                import.exporter_version,
+            ])
+            .to_string()
+        })
+        .collect();
+    previous.sort_unstable();
+    next.sort_unstable();
+    Ok(previous == next)
+}
+
 fn record_packages(db: &Connection, workspace: &str, project: &Linked) -> Result<()> {
     for package in &project.surface.packages {
         db.execute(
@@ -921,7 +1039,8 @@ fn settled(
 /// pairs; when either side moved to a new episode the stale rows are closed
 /// with `valid_to_episode` (the new episode of the side that changed) and the
 /// pair's edges are written for it. `None`, with nothing written, when a
-/// project the rows would name has moved on since this pass read it.
+/// project the rows would name has moved on since this pass read it, or when
+/// a project it did not read takes part now.
 #[allow(clippy::too_many_arguments)]
 fn persist(
     db: &Connection,
@@ -931,7 +1050,7 @@ fn persist(
     report: &xrepo::LinkReport,
     inputs: &str,
     mentions: &Mentions,
-    moved: &BTreeSet<String>,
+    readings: &Readings,
 ) -> Result<Option<Counts>> {
     let importer = &projects[at].at;
     let live = live_edges(db, &importer.id)?;
@@ -954,11 +1073,11 @@ fn persist(
             || exporters.contains_key(id)
             || project.surface.seen(mentions).is_some()
     };
-    if !moved.is_empty()
-        && (moved.contains(&importer.id)
-            || projects.iter().enumerate().any(|(other, project)| {
-                other != at && moved.contains(&project.at.id) && involved(project)
-            }))
+    if !readings.added.is_empty()
+        || !readings.holds(&importer.id)
+        || projects.iter().enumerate().any(|(other, project)| {
+            other != at && !readings.holds(&project.at.id) && involved(project)
+        })
     {
         return Ok(None);
     }
@@ -1046,8 +1165,10 @@ fn persist(
         ));
     }
     // Unresolved imports are per importing project; they are written again
-    // when it moved, when a pair was linked again, or when a project they
-    // name moved.
+    // when it moved, when a pair was linked again, when a project they name
+    // moved, or when they are others than before: a project that did not
+    // change is linked again after an update, by a resolver that may tell
+    // more of them.
     let exporters = json!(exporters).to_string();
     let written = rows(
         db,
@@ -1057,7 +1178,7 @@ fn persist(
     let stale = written.iter().any(|row| {
         s(row, "source_episode") != importer.episode || s(row, "exporter_episodes") != exporters
     });
-    if rewritten || stale || (written.is_empty() && !report.unresolved.is_empty()) {
+    if rewritten || stale || !same_unresolved(db, &importer.id, &report.unresolved)? {
         db.execute(
             "UPDATE gf_cross_unresolved SET valid_to_episode=?,valid_to_repository_id=? \
              WHERE source_repository_id=? AND valid_to_episode IS NULL",
@@ -1378,7 +1499,9 @@ pub fn status_line(store: &Store, session: &crate::local::Session) -> Option<Str
 /// Queue the workspace's `link` job after a sync back to an `episode` of
 /// `repository` that was recorded before: no projection runs, so none queues
 /// it, while the links still are those of the episode the sync left.
-/// `None` when the project's links are at `episode`, or when it has none.
+/// `None` when the project's links are at `episode`, or when it has none, and
+/// no `link` job runs: one that does may be linking the episode the sync left,
+/// and has not stored it yet.
 pub fn enqueue_when_behind(
     db: &Connection,
     repository: &str,
@@ -1387,8 +1510,10 @@ pub fn enqueue_when_behind(
 ) -> Result<Option<Value>> {
     let behind = one(
         db,
-        "SELECT 1 AS yes FROM gf_cross_link_state WHERE repository_id=? AND episode<>?",
-        params![repository, episode],
+        "SELECT 1 AS yes FROM gf_cross_link_state WHERE repository_id=?1 AND episode<>?2 \
+         UNION ALL SELECT 1 AS yes FROM am_jobs j JOIN repo_projects r ON r.id=j.repository_id \
+         WHERE r.workspace_id=?3 AND j.memory_namespace IS NULL AND j.kind='link' AND j.state='running' LIMIT 1",
+        params![repository, episode, p.workspace],
     )?;
     behind
         .map(|_| jobs::enqueue_link(db, repository, p, episode))
@@ -1418,6 +1543,17 @@ fn stored_link(db: &Connection, projects: &[Linked], at: usize) -> Result<Option
     }
     let live = live_edges(db, &importer.id)?;
     let open = live_unresolved(db, &importer.id)?;
+    // Rows of another episode of its own are not what this link wrote, even
+    // when their numbers agree.
+    if live
+        .values()
+        .flatten()
+        .map(|(source, ..)| source)
+        .chain(open.iter().map(|import| &import.source_episode))
+        .any(|source| *source != importer.episode)
+    {
+        return Ok(None);
+    }
     let edges: usize = live.values().flatten().map(|(_, _, edges)| edges).sum();
     let unresolved: usize = open.iter().map(|import| import.imports).sum();
     if row["edges"].as_u64() != Some(edges as u64)
@@ -1445,11 +1581,23 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    /// Write with `f`, once the caller still holds the work and `readings`
+    /// tells what changed. Whatever did is queued to be read again in the same
+    /// transaction, each time: a job queued before may have run by now, beside
+    /// this pass.
+    fn write<T>(
+        &self,
+        readings: &mut Readings,
+        f: impl FnOnce(&Connection, &Readings) -> Result<T>,
+    ) -> Result<T> {
         self.store.transaction(|db| {
             (self.held)(db)?;
-            authorize_hash(db, self.workspace, self.principal, "read")?;
-            f(db)
+            let p = authorize_hash(db, self.workspace, self.principal, "read")?;
+            readings.refresh(db, self.workspace)?;
+            if !readings.hold() {
+                readings.followed_by = self.follow(db, &p)?;
+            }
+            f(db, readings)
         })
     }
 
@@ -1489,14 +1637,19 @@ impl Pass<'_> {
         // evidence produced with the complete view.
         let complete = hidden == 0;
         let mut indexes = Indexes::default();
-        let projects = self.surfaces(found, complete, &mut indexes)?;
+        let projects = self.surfaces(found, complete, &mut indexes, &mut readings)?;
         let (shadowed, projects) = shadowed(projects, &scratch);
         for copy in &shadowed {
             indexes.forget(copy.order);
         }
         let skipped: Vec<&str> = shadowed.iter().map(|copy| copy.at.id.as_str()).collect();
         if complete && (!shadowed.is_empty() || projects.len() >= 2) {
-            self.write(|db| {
+            self.write(&mut readings, |db, readings| {
+                // Which copies are skipped depends on what every project
+                // exports.
+                if !readings.hold() {
+                    return Ok(());
+                }
                 for copy in &shadowed {
                     close_copy(db, &copy.at)?;
                 }
@@ -1511,6 +1664,9 @@ impl Pass<'_> {
         if projects.len() < 2 {
             let mut summary = too_few(&projects.iter().map(|p| &p.at).collect::<Vec<_>>());
             summary["pr_scratch_skipped"] = json!(skipped);
+            if !readings.followed_by.is_null() {
+                summary["followed_by"] = readings.followed_by;
+            }
             return Ok(summary);
         }
 
@@ -1551,8 +1707,7 @@ impl Pass<'_> {
                 }),
                 Some(Stored::Moved {
                     inputs, mentions, ..
-                }) => self.write(|db| {
-                    readings.refresh(db, self.workspace, &projects)?;
+                }) => self.write(&mut readings, |db, readings| {
                     let report = previous_report(db, id, &importer.at.episode)?;
                     persist(
                         db,
@@ -1562,15 +1717,16 @@ impl Pass<'_> {
                         &report,
                         &inputs,
                         &mentions,
-                        &readings.moved,
+                        readings,
                     )
                 })?,
+                // Nothing would be written: left to the job that follows.
+                None if !readings.added.is_empty() => None,
                 None => {
                     let (report, mentions) = self.resolve(&projects, at, &mut indexes)?;
                     if complete {
                         let inputs = inputs(&projects, at, &mentions);
-                        self.write(|db| {
-                            readings.refresh(db, self.workspace, &projects)?;
+                        self.write(&mut readings, |db, readings| {
                             persist(
                                 db,
                                 self.workspace,
@@ -1579,7 +1735,7 @@ impl Pass<'_> {
                                 &report,
                                 &inputs,
                                 &mentions,
-                                &readings.moved,
+                                readings,
                             )
                         })?
                     } else {
@@ -1631,7 +1787,9 @@ impl Pass<'_> {
         }
         if !changed.is_empty() {
             summary["changed_during_run"] = json!(changed);
-            summary["followed_by"] = self.follow()?;
+        }
+        if !readings.followed_by.is_null() {
+            summary["followed_by"] = readings.followed_by;
         }
         Ok(summary)
     }
@@ -1648,6 +1806,7 @@ impl Pass<'_> {
         found: Vec<Project>,
         complete: bool,
         indexes: &mut Indexes,
+        readings: &mut Readings,
     ) -> Result<Vec<Linked>> {
         let mut projects: Vec<Linked> = Vec::with_capacity(found.len());
         let mut waiting: Vec<(usize, String)> = Vec::new();
@@ -1673,11 +1832,13 @@ impl Pass<'_> {
             let surface = match stored {
                 Some((surface, refolded)) => {
                     if let Some(text) = refolded.filter(|_| complete) {
-                        self.write(|db| {
-                            db.execute(
-                                "UPDATE gf_cross_link_state SET surface=? WHERE repository_id=? AND episode=? AND format=?",
-                                params![text, at.id, at.episode, LINK_STATE_FORMAT],
-                            )?;
+                        self.write(readings, |db, readings| {
+                            if readings.holds(&at.id) {
+                                db.execute(
+                                    "UPDATE gf_cross_link_state SET surface=? WHERE repository_id=? AND episode=? AND format=?",
+                                    params![text, at.id, at.episode, LINK_STATE_FORMAT],
+                                )?;
+                            }
                             Ok(())
                         })?;
                     }
@@ -1703,8 +1864,11 @@ impl Pass<'_> {
             if exporting {
                 for (order, text) in waiting.drain(..) {
                     let project = &projects[order];
-                    self.write(|db| {
-                        store_index(db, self.workspace, &project.at, &text, &project.surface)
+                    self.write(readings, |db, readings| {
+                        if readings.holds(&project.at.id) {
+                            store_index(db, self.workspace, &project.at, &text, &project.surface)?;
+                        }
+                        Ok(())
                     })?;
                 }
             }
@@ -1782,25 +1946,21 @@ impl Pass<'_> {
         Ok((report, mentions))
     }
 
-    /// Queue the `link` job that reads what moved on while this pass ran, and
-    /// return its id. A projection queues one itself, but a sync back to
-    /// files that were projected before does not.
-    fn follow(&self) -> Result<Value> {
-        self.store.transaction(|db| {
-            (self.held)(db)?;
-            let p = authorize_hash(db, self.workspace, self.principal, "read")?;
-            let Some(first) = one(
-                db,
-                "SELECT id FROM repo_projects WHERE workspace_id=? ORDER BY created_at,id LIMIT 1",
-                [self.workspace],
-            )?
-            else {
-                return Ok(Value::Null);
-            };
-            let first = s(&first, "id");
-            let episode = crate::graph_projection::current_episode(db, first)?;
-            Ok(jobs::enqueue_link(db, first, &p, &episode)?["id"].clone())
-        })
+    /// Queue the `link` job that reads what changed while this pass ran, and
+    /// return its id. What changed it mostly queued one itself, but that one
+    /// may have run already, beside this pass.
+    fn follow(&self, db: &Connection, p: &Principal) -> Result<Value> {
+        let Some(first) = one(
+            db,
+            "SELECT id FROM repo_projects WHERE workspace_id=? ORDER BY created_at,id LIMIT 1",
+            [self.workspace],
+        )?
+        else {
+            return Ok(Value::Null);
+        };
+        let first = s(&first, "id");
+        let episode = crate::graph_projection::current_episode(db, first)?;
+        Ok(jobs::enqueue_link(db, first, p, &episode)?["id"].clone())
     }
 }
 

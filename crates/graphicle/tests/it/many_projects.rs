@@ -689,6 +689,240 @@ fn a_sync_back_to_earlier_files_links_them_again() {
 }
 
 // ---------------------------------------------------------------------------
+// Two processes and one workspace's links
+
+/// `signal` (`-STOP`, `-CONT`, `-KILL`) sent to a process.
+#[cfg(unix)]
+fn signal(process: &Child, signal: &str) {
+    let sent = Command::new("kill")
+        .args([signal, &process.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success(), "kill {signal}");
+}
+
+#[cfg(unix)]
+fn links_running(db: &Connection) -> i64 {
+    db.query_row(
+        "SELECT count(*) FROM am_jobs WHERE kind='link' AND state='running'",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// Hold `process` still in the middle of its `link` job, at a moment when it
+/// does not have the store's write lock.
+#[cfg(unix)]
+fn stop_in_its_link(store: &Store, process: &Child) {
+    let db = store.connect().unwrap();
+    let began = Instant::now();
+    while links_running(&db) == 0 {
+        assert!(
+            began.elapsed() < Duration::from_secs(120),
+            "it never linked: {:?}",
+            graph_jobs(&db)
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    loop {
+        signal(process, "-STOP");
+        assert_eq!(
+            links_running(&db),
+            1,
+            "the link was over before it could be stopped"
+        );
+        let mut writer = store.connect().unwrap();
+        writer.busy_timeout(Duration::from_millis(200)).unwrap();
+        let free = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .is_ok();
+        if free {
+            return;
+        }
+        signal(process, "-CONT");
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+/// The workspace of [`Desk::workspace`] and more projects, enough that a link
+/// of them takes a while. Their graphs are built, and one `link` job waits.
+#[cfg(unix)]
+fn ready_to_link() -> (Desk, Store) {
+    let desk = Desk::new();
+    desk.workspace();
+    let mut body = String::from("from lib.core import load\n\n");
+    for at in 0..200 {
+        body.push_str(&format!("def step{at}():\n    return load()\n\n"));
+    }
+    for at in 0..12 {
+        let folder = desk.project(&format!("more{at}"), &body, &["lib"]);
+        desk.ok(&["sync", &folder, "--no-graph", "--json"]);
+    }
+    let store = desk.store();
+    project_jobs(&store);
+    assert_eq!(
+        graph_jobs(&store.connect().unwrap())
+            .iter()
+            .filter(|job| job.starts_with("link"))
+            .collect::<Vec<_>>(),
+        ["link queued"]
+    );
+    (desk, store)
+}
+
+/// `two` without its import of `lib`: once this is linked, `two` has no link.
+#[cfg(unix)]
+const WITHOUT_LIB: &str = "def run():\n    return 3\n";
+
+/// While one process links the workspace, a sync of `two` comes in. The first
+/// is held still until the sync's own `link` job waits; from then on no two
+/// `link` jobs may run at once, and when both processes have ended nothing
+/// waits: whoever made the first links made these too.
+#[cfg(unix)]
+fn a_sync_comes_in_while_another_process_links(first: &dyn Fn(&Desk) -> Vec<String>) {
+    let (desk, store) = ready_to_link();
+    let db = store.connect().unwrap();
+    let arguments = first(&desk);
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let mut linking =
+        crate::fork_guard::spawn(desk.command(&arguments).stdin(Stdio::piped())).unwrap();
+    stop_in_its_link(&store, &linking);
+
+    let two = desk.project("two", WITHOUT_LIB, &[]);
+    let mut sync = crate::fork_guard::spawn(&mut desk.command(&["sync", &two, "--json"])).unwrap();
+    let began = Instant::now();
+    loop {
+        let jobs = graph_jobs(&db);
+        if jobs.contains(&"link queued".to_string())
+            && !jobs
+                .iter()
+                .any(|job| job.starts_with("project") && job != "project complete")
+        {
+            break;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(120),
+            "the sync queued no link job: {jobs:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(links_running(&db), 1);
+    // `graphicle mcp` ends when its input does.
+    drop(linking.stdin.take());
+    signal(&linking, "-CONT");
+
+    let began = Instant::now();
+    let mut most = 0;
+    while linking.try_wait().unwrap().is_none() || sync.try_wait().unwrap().is_none() {
+        most = most.max(links_running(&db));
+        assert!(
+            began.elapsed() < Duration::from_secs(120),
+            "still running: {:?}",
+            graph_jobs(&db)
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let (linking, sync) = (
+        linking.wait_with_output().unwrap(),
+        sync.wait_with_output().unwrap(),
+    );
+    assert!(linking.status.success(), "{linking:?}");
+    assert!(sync.status.success(), "{sync:?}");
+    let reply: Value = serde_json::from_slice(&sync.stdout).unwrap();
+    assert_eq!(reply["graph"]["status"], "built", "{reply}");
+    assert_eq!(most, 1, "one link at a time");
+    let jobs = graph_jobs(&db);
+    assert!(jobs.iter().all(|job| job.ends_with("complete")), "{jobs:?}");
+    let runs: (i64, i64) = db
+        .query_row(
+            "SELECT count(*),sum(attempt) FROM am_jobs WHERE kind='link'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(runs, (2, 2), "each link job ran once");
+    let linked = linked(&db);
+    assert!(
+        linked.contains("one") && linked.contains("more11") && !linked.contains("two"),
+        "{linked:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sync_leaves_its_links_to_a_sync_that_links() {
+    a_sync_comes_in_while_another_process_links(&|desk| {
+        let apart = desk.project("apart", "def walk():\n    return 2\n", &[]);
+        vec!["sync".into(), apart, "--json".into()]
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sync_leaves_its_links_to_a_sync_that_waits_for_links() {
+    // Nothing changed in `lib`: this one only waits for the links, and makes
+    // them itself since no other process does.
+    a_sync_comes_in_while_another_process_links(&|desk| {
+        let lib = desk.home.join("lib").to_string_lossy().into_owned();
+        vec!["sync".into(), lib, "--wait".into(), "--json".into()]
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sync_leaves_its_links_to_a_worker_that_runs_once() {
+    a_sync_comes_in_while_another_process_links(&|_| vec!["worker".into(), "--once".into()]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sync_leaves_its_links_to_an_mcp_server_whose_client_leaves() {
+    a_sync_comes_in_while_another_process_links(&|desk| {
+        let lib = desk.home.join("lib").to_string_lossy().into_owned();
+        vec!["mcp".into(), "--project".into(), lib]
+    });
+}
+
+/// The process that links is killed. Its job still counts as running until
+/// its lease ends, and the sync that comes next is the only process left: it
+/// waits for that and makes all the links.
+#[cfg(unix)]
+#[test]
+fn a_sync_after_a_killed_one_links_when_its_lease_has_ended() {
+    let (desk, store) = ready_to_link();
+    let db = store.connect().unwrap();
+    let apart = desk.project("apart", "def walk():\n    return 2\n", &[]);
+    let mut killed =
+        crate::fork_guard::spawn(&mut desk.command(&["sync", &apart, "--json"])).unwrap();
+    stop_in_its_link(&store, &killed);
+    signal(&killed, "-KILL");
+    killed.wait().unwrap();
+    // The rest of a lease of four minutes, made short.
+    let until = (chrono::Utc::now() + chrono::Duration::seconds(20))
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    db.execute(
+        "UPDATE am_jobs SET lease_until=? WHERE kind='link' AND state='running'",
+        [&until],
+    )
+    .unwrap();
+
+    let two = desk.project("two", WITHOUT_LIB, &[]);
+    desk.ok(&["sync", &two, "--json"]);
+    assert!(
+        graphicle_runtime::now() > until,
+        "it linked beside a job that still had its lease"
+    );
+    let jobs = graph_jobs(&db);
+    assert!(jobs.iter().all(|job| job.ends_with("complete")), "{jobs:?}");
+    let linked = linked(&db);
+    assert!(
+        linked.contains("one") && linked.contains("more11") && !linked.contains("two"),
+        "{linked:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // A store of an earlier release
 
 /// `gf_cross_link_state` as release 0.1.28 created it.

@@ -62,10 +62,19 @@ EXISTS (
     )
 )"#;
 
+/// A `link` job's work is its whole workspace's, so it also waits while a
+/// `link` job of another project of the workspace runs: two at once would each
+/// do the same work. Leases that ran out are ended before a job is looked for,
+/// so a process that died holds a workspace no longer than its lease.
+const LINK_CONFLICT: &str = "(j.kind='link' AND EXISTS (\
+     SELECT 1 FROM am_jobs r JOIN repo_projects t ON t.id=r.repository_id \
+     WHERE r.kind='link' AND r.state='running' \
+     AND t.workspace_id=(SELECT workspace_id FROM repo_projects WHERE id=j.repository_id)))";
+
 /// The queries, `[SQLite, PostgreSQL]`.
 static READY_JOB_QUERY: LazyLock<[String; 2]> = LazyLock::new(|| {
     [SQLITE_RUNNING_CONFLICT, RUNNING_CONFLICT].map(|conflict| format!(
-        "SELECT kind FROM am_jobs j WHERE j.state IN ('queued','retry') AND j.not_before<=?1 AND j.kind NOT IN (SELECT value FROM json_each(?2)) AND NOT {conflict} ORDER BY j.priority DESC,j.created_at LIMIT 1"
+        "SELECT kind FROM am_jobs j WHERE j.state IN ('queued','retry') AND j.not_before<=?1 AND j.kind NOT IN (SELECT value FROM json_each(?2)) AND NOT {conflict} AND NOT {LINK_CONFLICT} ORDER BY j.priority DESC,j.created_at LIMIT 1"
     ))
 });
 
@@ -75,9 +84,11 @@ static READY_JOB_QUERY: LazyLock<[String; 2]> = LazyLock::new(|| {
 // ?6 lists the job kinds this program knows: a job of any other kind (queued
 // by an extension this program lacks) is left queued for a program that runs
 // it, and never hides known work behind the candidate cap.
+// ?3 and ?4 ask for one kind of one project, ?7 for the `link` jobs of a
+// workspace ([`Only`]).
 static LEASE_JOB_QUERY: LazyLock<[String; 2]> = LazyLock::new(|| {
     [SQLITE_RUNNING_CONFLICT, RUNNING_CONFLICT].map(|conflict| format!(
-        "SELECT j.*,p.workspace_id FROM am_jobs j JOIN repo_projects p ON p.id=j.repository_id WHERE j.state IN ('queued','retry') AND j.not_before<=?1 AND j.kind NOT IN (SELECT value FROM json_each(?2)) AND j.kind IN (SELECT value FROM json_each(?6)) AND (?3::text IS NULL OR (j.repository_id=?3 AND j.kind=?4)) AND (?5 OR j.kind!='connector' OR NOT EXISTS (SELECT 1 FROM am_connectors c WHERE c.repository_id=j.repository_id AND c.id=json_extract(j.payload,'$.connector_id') AND json_extract(c.config,'$.permission_mode')='provider')) AND NOT {conflict} ORDER BY j.priority DESC,j.created_at LIMIT 100"
+        "SELECT j.*,p.workspace_id FROM am_jobs j JOIN repo_projects p ON p.id=j.repository_id WHERE j.state IN ('queued','retry') AND j.not_before<=?1 AND j.kind NOT IN (SELECT value FROM json_each(?2)) AND j.kind IN (SELECT value FROM json_each(?6)) AND (?3::text IS NULL OR (j.repository_id=?3 AND j.kind=?4)) AND (?7::text IS NULL OR (p.workspace_id=?7 AND j.kind='link')) AND (?5 OR j.kind!='connector' OR NOT EXISTS (SELECT 1 FROM am_connectors c WHERE c.repository_id=j.repository_id AND c.id=json_extract(j.payload,'$.connector_id') AND json_extract(c.config,'$.permission_mode')='provider')) AND NOT {conflict} AND NOT {LINK_CONFLICT} ORDER BY j.priority DESC,j.created_at LIMIT 100"
     ))
 });
 
@@ -394,10 +405,22 @@ pub fn enqueue_projection(
     Ok(json!({"id":job_id,"state":"queued","kind":"project","episode":episode,"replayed":false}))
 }
 
-/// How often a running `project` or `link` job renews its 240 s lease
-///: a projection that takes longer than the lease is then
+/// How often a running `project` job renews its 240 s lease: a projection that takes longer than the lease is then
 /// neither failed by its own lease check nor taken over by another process.
 pub const LEASE_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How often a running `link` job renews its lease, besides at every project
+/// it writes. A sync that finds one running waits for a sign that its process
+/// lives ([`behind_a_link`]), so this is about how long it waits for it.
+pub const LINK_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a lease lasts unless it is renewed.
+const LEASE: std::time::Duration = std::time::Duration::from_secs(240);
+
+/// When a lease taken or renewed now runs out.
+fn lease_end() -> String {
+    (chrono::Utc::now() + LEASE).to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
 
 /// How long a lease beat waits for the store's write lock: longer than a
 /// SQLite checkpoint holds it ([`crate::db::CHECKPOINT_WAIT`]).
@@ -648,7 +671,7 @@ pub fn enqueue_link(
 /// still fails the job, after the document step has run. The job's lease is
 /// renewed while it waits for the store and runs.
 pub fn run_link(store: &Store, job: &Job) -> Result<Value> {
-    with_lease_heartbeat(store, job, LEASE_HEARTBEAT, || link_job(store, job))
+    with_lease_heartbeat(store, job, LINK_HEARTBEAT, || link_job(store, job))
 }
 
 /// The job still holds its lease (checked inside a write transaction).
@@ -685,6 +708,115 @@ fn link_job(store: &Store, job: &Job) -> Result<Value> {
     Ok(result)
 }
 
+/// The `link` job that runs while a ready one of `repository` waits behind it
+/// in the same workspace: its id and when its lease runs out.
+fn link_ahead(db: &Connection, repository: &str) -> Result<Option<(String, String)>> {
+    Ok(one(
+        db,
+        "SELECT r.id,r.lease_until FROM am_jobs j JOIN repo_projects p ON p.id=j.repository_id \
+         JOIN repo_projects t ON t.workspace_id=p.workspace_id JOIN am_jobs r ON r.repository_id=t.id \
+         WHERE j.repository_id=?1 AND j.kind='link' AND j.state IN ('queued','retry') AND j.not_before<=?2 \
+         AND r.kind='link' AND r.state='running' AND r.lease_until IS NOT NULL ORDER BY r.id LIMIT 1",
+        params![repository, now()],
+    )?
+    .map(|row| (s(&row, "id").to_string(), s(&row, "lease_until").to_string())))
+}
+
+/// Whether to ask again for a `link` job of `repository` that was not to be
+/// had. One that waits behind a running `link` job is left to the process
+/// that runs it, which takes what waits when it has finished
+/// ([`run_waiting_links`]), but only once that process has shown that it
+/// lives: it renewed its lease, or it finished. One that was killed leaves its
+/// lease behind, and this process may be the only one there is, so it waits
+/// until that lease has run out and then does the work itself.
+fn behind_a_link(
+    store: &Store,
+    repository: &str,
+    stopped: &dyn Fn() -> bool,
+    say: bool,
+) -> Result<bool> {
+    const LOOK: std::time::Duration = std::time::Duration::from_millis(250);
+    let started = std::time::Instant::now();
+    let mut seen: Option<(String, String)> = None;
+    let mut said = false;
+    loop {
+        let Some(ahead) = store.read(|db| link_ahead(db, repository))? else {
+            // It ended while this process watched: its own process may have
+            // taken the waiting job, which the next lease finds out.
+            return Ok(seen.is_some());
+        };
+        if ahead.1.as_str() < now().as_str() {
+            return Ok(true);
+        }
+        match &seen {
+            Some(first) if *first != ahead => {
+                if say {
+                    eprintln!(
+                        "graphicle: another graphicle process is linking this workspace and links this change next (graphicle sync --wait waits for it)"
+                    );
+                }
+                return Ok(false);
+            }
+            Some(_) => {}
+            None => seen = Some(ahead),
+        }
+        // No lease lasts longer; one that does was written by a machine whose
+        // clock is ahead.
+        if stopped() || started.elapsed() > LEASE + LINK_HEARTBEAT {
+            return Ok(false);
+        }
+        if say && !said && started.elapsed() > LINK_HEARTBEAT + BEAT_WAIT {
+            eprintln!(
+                "graphicle: waiting for another graphicle process to link the imports, at most until its lease ends..."
+            );
+            said = true;
+        }
+        std::thread::sleep(LOOK);
+    }
+}
+
+/// Run a leased `link` job here and finish it, however long the store is busy
+/// (within [`crate::local::GRAPH_WAIT`]): a job left running would hold the
+/// workspace until its lease ends. Returns its summary for a drain.
+fn link_here(store: &Store, job: &Job) -> Result<Value> {
+    let result = crate::phase::phase("job_link", || run_link(store, job));
+    let summary = match &result {
+        Ok(value) => {
+            json!({"job":job.id,"kind":"link","ok":true,"edges":value["edges"],"unresolved":value["unresolved"]})
+        }
+        Err(error) => json!({"job":job.id,"kind":"link","ok":false,"error":error.message}),
+    };
+    when_free(store, || {
+        let result = match &result {
+            Ok(value) => Ok(value.clone()),
+            Err(error) => Err(Error {
+                status: error.status,
+                message: error.message.clone(),
+                provider_failure: None,
+            }),
+        };
+        store.finish_job(job, result)
+    })?;
+    Ok(summary)
+}
+
+/// `work`, again while another process writes the store.
+fn when_free<T>(store: &Store, work: impl FnMut() -> Result<T>) -> Result<T> {
+    crate::sync_wait::patiently(store, crate::local::GRAPH_WAIT, false, work)
+}
+
+/// Run the `link` jobs of `workspace` that wait while no process links it.
+/// Every process that ran a `link` job and may then end calls this: a sync
+/// that came in meanwhile left its own to it ([`behind_a_link`]). Returns one
+/// summary per job, as [`drain_projection`] does.
+pub fn run_waiting_links(store: &Store, workspace: &str) -> Result<Vec<Value>> {
+    let mut results = Vec::new();
+    while let Some(job) = when_free(store, || store.lease_link(workspace))? {
+        results.push(link_here(store, &job)?);
+    }
+    Ok(results)
+}
+
 /// Run `repository`'s waiting graph work in this
 /// process, as a worker would. First every ready `project` job, then the
 /// `link` jobs they queued (a workspace keeps one waiting `link` job, which
@@ -694,7 +826,9 @@ fn link_job(store: &Store, job: &Job) -> Result<Value> {
 /// `ask`, `run --wait` and `pr` call it; a query never does.
 ///
 /// Leases make it safe beside a worker or another drain: a job another
-/// process holds is left to it and never run twice. Returns one summary per
+/// process holds is left to it and never run twice. A `link` job behind one
+/// that another process runs is left to that process ([`behind_a_link`]), and
+/// a drain that ran one takes what others left to it. Returns one summary per
 /// job run (`{job, kind, ok, ...}`). A `project` job that fails ends the
 /// drain with its error; the job is set to retry or failed as a worker sets
 /// it.
@@ -703,11 +837,31 @@ pub fn drain_projection(store: &Store, repository: &str) -> Result<Vec<Value>> {
 }
 
 /// [`drain_projection`] that also stops between jobs once `stop` is set
-/// (`graphicle mcp` sets it when its client disconnects).
+/// (`graphicle mcp` sets it when its client disconnects). After a `link` job
+/// it still runs those other processes left to it.
 pub fn drain_projection_until(
     store: &Store,
     repository: &str,
     stop: Option<&AtomicBool>,
+) -> Result<Vec<Value>> {
+    drain(store, repository, stop, false)
+}
+
+/// [`drain_projection`]; with `say`, it tells on standard error when another
+/// process links the workspace.
+pub(crate) fn drain_projection_telling(
+    store: &Store,
+    repository: &str,
+    say: bool,
+) -> Result<Vec<Value>> {
+    drain(store, repository, None, say)
+}
+
+fn drain(
+    store: &Store,
+    repository: &str,
+    stop: Option<&AtomicBool>,
+    say: bool,
 ) -> Result<Vec<Value>> {
     let stopped = || stop.is_some_and(|flag| flag.load(Ordering::Relaxed));
     let mut results = Vec::new();
@@ -749,20 +903,21 @@ pub fn drain_projection_until(
             linked.push(owner);
         }
     }
+    let mut workspace = None;
     for owner in &linked {
         while !stopped() {
-            let Some(job) = store.lease_job_of_kind(owner, "link")? else {
+            let Some(job) = when_free(store, || store.lease_job_of_kind(owner, "link"))? else {
+                if behind_a_link(store, owner, &stopped, say)? {
+                    continue;
+                }
                 break;
             };
-            let result = crate::phase::phase("job_link", || run_link(store, &job));
-            results.push(match &result {
-                Ok(value) => {
-                    json!({"job":job.id,"kind":"link","ok":true,"edges":value["edges"],"unresolved":value["unresolved"]})
-                }
-                Err(error) => json!({"job":job.id,"kind":"link","ok":false,"error":error.message}),
-            });
-            store.finish_job(&job, result)?;
+            results.push(link_here(store, &job)?);
+            workspace = Some(job.workspace);
         }
+    }
+    if let Some(workspace) = workspace {
+        results.extend(run_waiting_links(store, &workspace)?);
     }
     let kinds = crate::extension::installed().post_projection_kinds();
     if !kinds.is_empty() && !stopped() {
@@ -1258,6 +1413,16 @@ pub fn queue(
     )
 }
 
+/// Which jobs [`Store::lease_job_filtered`] may take.
+#[derive(Clone, Copy)]
+enum Only<'a> {
+    Any,
+    /// The jobs of one kind of one project.
+    Kind(&'a str, &'a str),
+    /// The `link` jobs of a workspace.
+    Links(&'a str),
+}
+
 impl Store {
     pub fn enqueue(
         &self,
@@ -1435,19 +1600,25 @@ impl Store {
     /// Running work blocks other jobs in the same repository. Only explicitly
     /// opted-in observer jobs with disjoint source prefixes may overlap.
     pub fn lease_job_excluding(&self, excluded: &[&str]) -> Result<Option<Job>> {
-        self.lease_job_filtered(excluded, None)
+        self.lease_job_filtered(excluded, Only::Any)
     }
     /// Lease the next ready job of exactly `kind` for one `repository`, leaving
     /// every other queued job untouched (`graphicle pr` runs its own
     /// projections synchronously in a store that may hold other work).
     pub fn lease_job_of_kind(&self, repository: &str, kind: &str) -> Result<Option<Job>> {
-        self.lease_job_filtered(&[], Some((repository, kind)))
+        self.lease_job_filtered(&[], Only::Kind(repository, kind))
     }
-    fn lease_job_filtered(
-        &self,
-        excluded: &[&str],
-        only: Option<(&str, &str)>,
-    ) -> Result<Option<Job>> {
+    /// Lease the next ready `link` job of `workspace`, whichever of its
+    /// projects it belongs to.
+    pub fn lease_link(&self, workspace: &str) -> Result<Option<Job>> {
+        self.lease_job_filtered(&[], Only::Links(workspace))
+    }
+    fn lease_job_filtered(&self, excluded: &[&str], only: Only<'_>) -> Result<Option<Job>> {
+        let (project, kind, workspace) = match only {
+            Only::Any => (None, None, None),
+            Only::Kind(project, kind) => (Some(project), Some(kind), None),
+            Only::Links(workspace) => (None, None, Some(workspace)),
+        };
         // Work only an extension runs stays queued while none is installed.
         let provider_sync = crate::connectors::provider_permission_sync();
         let mut excluded = excluded.to_vec();
@@ -1459,14 +1630,14 @@ impl Store {
             expire_leases(db, &stamp)?;
             // Apply admission/repository filters before the candidate cap so
             // unrelated ready jobs cannot hide all eligible work.
-            for mut row in rows(db,&LEASE_JOB_QUERY[usize::from(db.engine() == crate::db::Engine::Postgres)],params![stamp,json!(excluded).to_string(),only.map(|v|v.0),only.map(|v|v.1),provider_sync,json!(known_kinds()).to_string()])? {
+            for mut row in rows(db,&LEASE_JOB_QUERY[usize::from(db.engine() == crate::db::Engine::Postgres)],params![stamp,json!(excluded).to_string(),project,kind,provider_sync,json!(known_kinds()).to_string(),workspace])? {
                 // Known kinds only (?6); a kind unknown here stays queued.
                 let Ok(permission)=permission(s(&row,"kind")) else {continue};
                 if authorize_hash(db,s(&row,"workspace_id"),s(&row,"principal_hash"),permission).is_err() {
                     db.execute("UPDATE am_jobs SET state='cancelled',error='Credential unavailable',updated_at=? WHERE id=?",params![stamp,s(&row,"id")])?;continue;
                 }
                 decode(&mut row,"payload")?;let lease=id();
-                let until=(chrono::Utc::now()+chrono::Duration::seconds(240)).to_rfc3339_opts(chrono::SecondsFormat::Micros,true);
+                let until=lease_end();
                 db.execute("UPDATE am_jobs SET state='running',attempt=attempt+1,lease_token=?,lease_until=?,updated_at=? WHERE id=?",params![lease,until,stamp,s(&row,"id")])?;
                 return Ok(Some(Job{id:s(&row,"id").into(),repository:s(&row,"repository_id").into(),workspace:s(&row,"workspace_id").into(),principal_hash:s(&row,"principal_hash").into(),lease,kind:s(&row,"kind").into(),payload:row["payload"].clone()}));
             }
@@ -1490,9 +1661,7 @@ impl Store {
     }
 }
 pub fn renew(db: &Connection, job: &Job) -> Result<()> {
-    let until = (chrono::Utc::now() + chrono::Duration::seconds(240))
-        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-    db.execute("UPDATE am_jobs SET lease_until=?,updated_at=? WHERE id=? AND lease_token=? AND state='running'",params![until,now(),job.id,job.lease])?;
+    db.execute("UPDATE am_jobs SET lease_until=?,updated_at=? WHERE id=? AND lease_token=? AND state='running'",params![lease_end(),now(),job.id,job.lease])?;
     Ok(())
 }
 #[derive(Clone)]
@@ -1516,6 +1685,29 @@ impl Worker {
     /// [`Worker::once`] that leaves the jobs whose kind is in `left` to
     /// another process ([`crate::serve_jobs`]).
     pub async fn once_except(&self, left: &[&'static str]) -> Result<bool> {
+        Ok(self.turn(left).await?.0)
+    }
+    /// [`Worker::once`] for a process that may end after it: also the
+    /// workspace of the job it ran, when that was a `link` job. Such a process
+    /// calls [`Worker::link_what_waits`] before it ends.
+    pub async fn once_linking(&self) -> Result<(bool, Option<String>)> {
+        let (worked, job) = self.turn(&[]).await?;
+        Ok((
+            worked,
+            job.filter(|job| job.kind == "link")
+                .map(|job| job.workspace),
+        ))
+    }
+    /// [`run_waiting_links`] off the async executor.
+    pub async fn link_what_waits(&self, workspace: String) -> Result<()> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || run_waiting_links(&store, &workspace))
+            .await
+            .map_err(|_| Error::bad("Cross-repository linking interrupted"))??;
+        Ok(())
+    }
+    /// Run the next job, if any: whether anything was done, and that job.
+    async fn turn(&self, left: &[&'static str]) -> Result<(bool, Option<Job>)> {
         let maintenance = crate::model::client_with_timeout(std::time::Duration::from_secs(30))?;
         let cleaned = crate::projection::once(&self.store, &maintenance).await?;
         // G08 admission: lease only work whose CPU/model permit is in hand, so
@@ -1524,7 +1716,7 @@ impl Worker {
         let limiter = crate::ingestion::Limiter::global(&bounds);
         let (mut admission, mut excluded) = limiter.try_admit();
         let Some(next) = self.store.peek_ready_kind_excluding(left)? else {
-            return Ok(cleaned);
+            return Ok((cleaned, None));
         };
         // Priority order is preserved: when the head job needs a permit another
         // worker holds, wait for admission rather than skipping past it.
@@ -1537,7 +1729,7 @@ impl Worker {
             self.store.lease_job_excluding(&excluded)?
         };
         let Some(job) = leased else {
-            return Ok(cleaned);
+            return Ok((cleaned, None));
         };
         admission.retain_for(&job.kind);
         let result = crate::workflows::execute(self, &job).await;
@@ -1554,7 +1746,7 @@ impl Worker {
         if let Some(connector) = connector {
             self.store.auto_observe(&self.config, Some(connector)).ok();
         }
-        Ok(true)
+        Ok((true, Some(job)))
     }
     /// Whether `infer` would accept one more uncached call of this size, so a
     /// batch workflow can stop cleanly instead of failing on its budget.

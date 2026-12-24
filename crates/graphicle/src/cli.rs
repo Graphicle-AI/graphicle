@@ -1829,7 +1829,11 @@ where
         Command::Worker { once } => {
             let worker = Worker::new(store, config)?;
             if once {
-                print(&json!({"processed":worker.once().await?}))
+                let (processed, linked) = worker.once_linking().await?;
+                if let Some(workspace) = linked {
+                    worker.link_what_waits(workspace).await?;
+                }
+                print(&json!({"processed":processed}))
             } else {
                 worker_loop(worker, &[]).await
             }
@@ -3151,6 +3155,8 @@ async fn wait_job_value(
     project: &str,
     id: &str,
 ) -> Result<Value> {
+    // The workspace whose links this process made while it waited.
+    let mut linked = None;
     loop {
         let value = worker.store.job_status(
             &session.workspace,
@@ -3158,9 +3164,19 @@ async fn wait_job_value(
             &json!({"repository_id":project,"job_id":id}),
         )?;
         if !["queued", "retry", "running"].contains(&s(&value, "state")) {
+            if let Some(workspace) = linked
+                && let Err(error) = worker.link_what_waits(workspace).await
+            {
+                eprintln!(
+                    "graphicle: a later change was not linked: {}",
+                    error.message
+                );
+            }
             return Ok(value);
         }
-        if !worker.once().await? {
+        let (worked, workspace) = worker.once_linking().await?;
+        linked = workspace.or(linked);
+        if !worked {
             tokio::time::sleep(std::time::Duration::from_millis(750)).await;
         }
     }
