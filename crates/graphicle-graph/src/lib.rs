@@ -57,6 +57,7 @@ pub mod path_guard {
     pub use crate::stored_paths::{choose_folder, chosen_folder_leads_away, names_secret};
 }
 mod detect_manifest;
+mod detect_pdf;
 mod detect_types;
 pub mod diagnostics;
 pub mod diagnostics_report;
