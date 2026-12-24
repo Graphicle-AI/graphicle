@@ -3,6 +3,252 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
+## 0.1.29 - 2026-12-25
+
+Every crate is at 0.1.29, and `graphicle --version` prints
+`graphicle 0.1.29 (core)`. The Python and TypeScript SDKs are at 0.1.29 too.
+The engine follows Graphify 0.9.133 (0.1.28 followed 0.9.132) and reports
+it. The first sync after the update extracts every file again once (AST
+cache schema 18), so it takes longer than usual. Captured sessions of
+earlier releases are moved to a new form once, after a backup.
+
+### Security
+
+- This release fixes security faults of every earlier version. Please update
+  and restart every running Graphicle. The security notice on the release page
+  says who should act first and what else to do.
+
+### What you may notice after the update
+
+- A key set up in the web app or through the API is one saved in Graphicle
+  (Connections). The name of an environment variable is accepted in the
+  server's own configuration file only, for the address and the variable
+  written there. A connector, model, search backend or queue set up by a
+  variable's name stops with a message until its key is saved.
+- Creating a workspace on a local server takes the owner's key of a workspace
+  there. The app sends it by itself; a script sends `owner_of` with the key.
+- `graphicle renew-key` replaces a workspace's owner key and lists the other
+  keys.
+- `review`, `fix`, `sync` and `graph clone` do not start git in a repository
+  whose own `.git/config` names programs, other hosts or other files that the
+  command would act on. The message names the setting and says where to put it
+  if it is yours. A setting that can be left out is left out: configured hooks
+  do not run in `fix`, and Git LFS files stay pointers there when the
+  repository names a program for downloads.
+- Claude Code, OpenCode, Pi, Codex, Muse Code and Google's `gws` are started
+  outside the project, so they take no settings from it. Put `gws` settings
+  into your environment, not into a project's `.env`.
+- Links are followed inside the project only: `sync` leaves out a file behind
+  a linked folder, an answer opens a cited file only when it lies in the
+  project, setup and the wiki do not write through a link that leads out, and
+  an output folder that comes with a project is not used through a link.
+- On Windows, a path that a project names on another computer is not opened.
+  A project on your own network share works as before.
+- Text from files, tools and providers is shown in the terminal without
+  control characters.
+- Fortran files are preprocessed by Graphicle itself; a C preprocessor is no
+  longer started. `#include` lines are not followed.
+- Files that nest thousands of levels deep, declare absurd sizes or unpack to
+  gigabytes are left out and named, and the others are read. This holds for
+  source files, for PDF, Excel and Word files and for project files such as
+  `pom.xml` and `pyproject.toml`. Reading one source file takes at most two
+  minutes, and one more for each MiB.
+- `graphicle sync` names an ignore file it cannot use (a line of more than
+  4,096 bytes or 50 `{`, or more than 16 MiB) and leaves its folder out. In the
+  project's own folder such a file stops the sync until the line is taken out.
+- Names in a question to the graph have a limit of 8,192 bytes; `query_graph`
+  takes at most 100 context filters and `affected` at most 100 relations.
+- Converting a document takes at most 1 GiB of memory on macOS and Windows
+  too. A spreadsheet's sheet is read up to 200,000 cells from its first filled
+  one to its last.
+- The original file of a document that was forgotten is not stored again by a
+  later sync or import. Files that an earlier release stored again are removed
+  when this one first opens the store, with a deletion receipt.
+- Captured sessions: more written forms of keys and passwords are masked
+  (`os.environ["NAME"] = "..."`, `ENV NAME ...`, `mysql -p...`,
+  `aws configure set`, SQL's `IDENTIFIED BY`), and ordinary options stay:
+  `docker run --name mysql -p 3306:3306` keeps its ports. Tools' and
+  assistants' lines are never taken for the user's instructions.
+- A copy of the store is made before stored sessions are changed; the program
+  says where it is. It keeps the old text, also what you forget later: delete
+  it when you no longer need it.
+- Requests to a model on your own computer go through no proxy.
+- `graph.stats` counts only links to projects the key may read. A revoked
+  key's waiting link job goes on under the owner's key.
+- On a server with a public address, the folder of a local model is one that
+  the server's configuration file names.
+- The recipe for Caddy turns its administration port off. Restart Caddy after
+  a change to its file.
+
+### Added
+
+- Python SDK: `Memory.context` returns one text ready for a model: the
+  excerpts and, before them, the user's standing instructions,
+  contradictions and an outline. `append` and `add(extend=True)` let a
+  stored session grow, `expiration_date` lets one expire, and filters take
+  operators (`eq`, `in`, `gt`, `contains`, `AND`, `OR`, `NOT` and more),
+  applied before ranking.
+- TypeScript SDK: a `Memory` class with the Python SDK's rules, results and
+  ids, so both can share a store. The client runs on Node 18.
+- `context` and answers take `where` (conditions on a document's metadata,
+  applied before ranking), `compose` (standing instructions, contradicting
+  statements and an outline inside the same budget) and `untrusted` (a cap
+  on the share that untrusted sources may fill). All are off by default.
+  `exclude` leaves up to 1,000 named sources out.
+- `sessions import` reads Cursor and OpenCode, and compressed Codex
+  sessions. `graphicle connect cursor --hooks` stores Cursor conversations
+  after each answer. It is opt-in and follows Cursor's published hooks
+  reference; it has not been tried in the Cursor app yet, so please report a
+  conversation that is missing.
+- `graphicle mcp --work-state` also offers `store_conversation` and
+  `delete_conversation`. To-do items have an id, and `close_task_id` closes
+  one.
+- `session.commits` finds the captured session behind a commit, and
+  `learning.relink` drafts the new link when a cited symbol was renamed.
+- A reviewed memory whose file was deleted can be confirmed or refreshed.
+- Opt-in: three `session_memory` settings that show reviewed decisions in
+  prompts, after a compaction and before edits; `prompt_rules: "v2"`; and
+  `question_dates` and `dates`, which read written days, weekdays, quarters,
+  "since" and "before" in a question (English only).
+
+### Changed
+
+- Session capture stores only what a person typed, with its answer: no
+  compaction summaries, interrupt notices, client command output or raw API
+  rows. A forked session's copy of its parent is stored once, and turns have
+  lasting ids. Turns of earlier releases move to them after a backup, with
+  the memories that cite them. The backup keeps the old text until you
+  delete it.
+- Text sent to a model no longer carries credentials that can be recognised
+  (tokens, keys, passwords in configuration, cookies). This is a best
+  effort. An answer that quotes such a line is refused, and `fix` does not
+  write the marker into a file.
+- Captured sessions also mask bare tokens of more vendors, webhook URLs and
+  cookies. Stored turns are cleaned once.
+- `sessions forget` also forgets the session's turns in sessions forked from
+  it, and removes vectors from a shared embedding cache.
+- Slack documents name their authors and link to the message; joins and
+  leaves make no document. Confluence links open the page.
+- Reading one stored session no longer loads the whole project; adding and
+  listing sessions are faster in large stores.
+- Unchanged GitHub, Drive, Jira, Confluence and Notion items are not
+  downloaded again.
+- Graphify 0.9.133's resolver fixes:
+  - Java: `new Outer.Inner()` binds the constructor of the type it names,
+    and a call on a package-qualified enum constant (`pkg.Status.OK.log()`)
+    binds the enum's method.
+  - Kotlin: `super.method()` follows the base chain; a call on an object of
+    the same file binds through that object; a call on a call's result no
+    longer binds to an unrelated anonymous object; and a function parameter
+    named like a method hides it where the call could mean the parameter.
+  - Rust: methods called on a struct literal (`Foo {}.bar()`) and on a
+    factory call (`Foo::new().bar()`, `make_foo().bar()`).
+  - C#: calls in field, property and event initializers belong to the type,
+    a lambda's parameter hides a field only inside the lambda, and `this.x`
+    is always the field.
+  - Python: `from pkg import mod` reaches the submodule; a parameter or
+    local named like an imported module or class is no longer taken for it;
+    an annotation naming a type of an external module no longer points at a
+    project class of that name.
+  - TypeScript and JavaScript: calls through `export * as ns`, base classes
+    and interfaces written `ns.Base`, and capitalized `this` fields.
+  - Objective-C: dot syntax links a getter only when the receiver is known
+    to be of the class, and a property read and a message to one getter are
+    two relations.
+  - Pascal: the text fallback reads one-line, forward and class-reference
+    declarations, nested types and types of the implementation section, and
+    ignores what strings contain.
+- Graphify 0.9.133's fixes for updates: Java and Kotlin supertypes, Python
+  uses and TypeScript factory receivers resolve against unchanged files. An
+  update reads again the callers and importers of an edited Java file, the
+  importers of a Java file that was missing, the SQL files that reference a
+  deleted table, and Kotlin callers whose callback type changes. A changed
+  JS/TS configuration or lock file resolves again only the repository around
+  it when nothing outside depends on it, and a data file that never parses no
+  longer makes every extract resolve all JS/TS files again.
+- In an update, a Java or Kotlin call inherited through an interface of an
+  unchanged file, and a Rust associated or factory call into an unchanged
+  file, resolve as in a full build.
+
+### Fixed
+
+- The `graphicle` program read 14 languages (among them Python, C++, C#,
+  Kotlin, PHP and Swift) with another version of their grammar than the one
+  the graph engine is tested with. It now reads all of them with the
+  engine's own. A Python docstring has a node of its own again.
+- One unreadable, missing or refused document no longer stops a connector's
+  sync, and is not taken for deleted. Rate limits that Google Drive and
+  GitHub send as 403 no longer withhold a source, GitHub issue lists of any
+  length sync, and a failed scheduled sync goes on after the wait the
+  provider reports.
+- Questions in Chinese, Japanese, Thai, Lao, Khmer and Burmese find passages
+  by their words and not only by whole clauses.
+- A claim that supersedes another no longer ends it before it began or moves
+  its end; `claim.history` reports intervals stored wrong earlier.
+- An observer reply without a usable note is asked again instead of counting
+  as an observation, and automatic observation goes on with the sessions
+  that an import left over.
+- Python SDK: a text update keeps the session's date and speaker, results
+  carry the day of the conversation, a session keeps its own day in every
+  time zone, and a memory prompt marks stored text as data.
+- PDF pages without readable characters are left out and listed. A new sync
+  no longer fails on originals that are already stored.
+- Stored answers to prompts that were private in full are removed once,
+  after a backup, and `storage.prune` erases the text of documents deleted
+  at their provider.
+- A question about calls finds every call, also those into other projects.
+- Python and TypeScript SDKs: when an older SDK edited only one of two stored
+  copies of a session, `Memory.context` and writes also take the copy whose
+  text changed last, as the other reads do since 0.1.28 (#113). A search over
+  such sessions returns as many results as were asked for, and no passage
+  twice.
+- Python SDK: `Memory.get_all` gives sessions in the order of their ids also
+  when a project has two session connectors, so `top_k` no longer leaves out a
+  smaller id (#115, by @leninworld; #114, reported by @Pybsama).
+- Linking a project with many files takes time in proportion to its code
+  graph, not to files times symbols.
+- A checkout made by GitHub Actions (actions/checkout v6 and later) keeps
+  git: before, the token file it names in `.git/config` made Graphicle leave
+  out the rules of `.git/info/exclude`, the freshness check and the commit.
+- A file with thousands of calls of one function no longer takes much longer
+  than its size explains.
+- Status and answers no longer keep saying that something may not reflect the
+  latest sources because of passages an edit moved or removed. The next sync
+  that changes a project clears the markers left before.
+- Web app: an error in a form is shown in the form, a server that is away is
+  named as such, and somebody who may read no project is told whom to ask.
+- The server image (`deploy/Dockerfile`) can be built again.
+
+### Workspaces with many projects
+
+- Linking stores each project's links on its own, goes on where it stopped,
+  and links again only the projects that import what changed. In a test with
+  45 projects of 16,000 symbols whose documents name each other's functions,
+  a link that had not finished after 40 minutes takes about two.
+- Linking documents no longer reads every project's names for each name.
+- `graphicle serve --jobs no-graph` leaves building and linking code graphs
+  to `graphicle worker` or `graphicle sync`; `graphicle sync --wait` returns
+  when the links are done; `graphicle status` says when they are not.
+- `graphicle sync` waits up to five minutes while another process writes the
+  store, instead of failing after 10 seconds, and several commits in a row
+  leave one waiting sync, which syncs the last commit.
+- A sync back to earlier files links the workspace again.
+- One process links a workspace at a time. A sync that comes in meanwhile
+  builds its project's graph and leaves its links to that process, instead of
+  doing the whole linking a second time.
+- Links between projects are no longer lost or left out of date when a
+  project comes in, moves on or goes back to earlier files while linking runs,
+  and unresolved imports are updated when only their reason, candidates or
+  number changed.
+- Removing a project from a large store no longer reads whole tables for each
+  removed row; on PostgreSQL it could time out.
+- Good to know: an existing store builds the new indexes once when it is
+  opened. The first link after the update links every project and takes about
+  a tenth longer than before. While a link runs, an answer can combine
+  projects that are linked already with projects that are not yet. The memory
+  of a link falls when documents name functions of their own project, and
+  stays as before when they name functions of many others.
+
 ## 0.1.28 - 2026-12-24
 
 Every crate is at 0.1.28, and `graphicle --version` prints
