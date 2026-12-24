@@ -99,6 +99,11 @@ look through them now. Questions and source text go to the address a model
 setting names, so check those addresses too. The command lists the members'
 keys, the newest first: revoke any you did not make.
 
+A backup keeps the keys of its day. A store restored from a backup made before
+the renewal opens for the old key again, and for members' keys you revoked
+since. After such a restore, log in with the old key, run `graphicle renew-key`
+again and revoke those keys again.
+
 ## 5. Add the team's repositories
 
 The server reads repositories in two ways:
