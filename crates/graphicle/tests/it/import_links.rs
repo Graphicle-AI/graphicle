@@ -7,7 +7,7 @@ use graphicle_runtime::{
     db::{Connection, TransactionBehavior},
     graph_projection, import_links, jobs, model,
     serve_jobs::{self, ServeJobs},
-    store::{Store, authorize_hash, s},
+    store::{Store, authorize_hash, rows, s},
     sync_wait,
 };
 use serde_json::{Value, json};
