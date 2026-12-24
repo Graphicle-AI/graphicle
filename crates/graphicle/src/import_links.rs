@@ -2239,6 +2239,11 @@ mod tests {
         // An importer cannot be read: the other is linked.
         commit(&lib, "lib", "def load():\n    return 4\n");
         commit(&two, "two", uses);
+        commit(
+            &one,
+            "one",
+            &format!("{uses}\ndef more():\n    return run()\n"),
+        );
         STOPS.set(Some((Reading::Imports, one.clone())));
         let passed = link();
         assert_eq!(passed["failed"], json!([one]), "{passed}");

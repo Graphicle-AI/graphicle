@@ -217,8 +217,11 @@ fn a_public_server_takes_a_models_folder_from_its_operator_only() {
     let folder = f._dir.path().join("model");
     let profile = json!({"protocol":"local_onnx","model":"small",
         "base_url":url::Url::from_directory_path(&folder).unwrap().to_string()});
-    let refused = |config: model::Config, hosted: bool| {
-        let mut app = f.app(config);
+    let refused = |operators: Option<model::Config>, hosted: bool| {
+        let mut app = f.app(model::Config::default());
+        if let Some(config) = operators {
+            app.worker.config = Arc::new(config);
+        }
         if hosted {
             app = app.hosted("https://memory.example.test").unwrap();
         }
@@ -228,12 +231,12 @@ fn a_public_server_takes_a_models_folder_from_its_operator_only() {
             .message
             .contains("configuration file names")
     };
-    assert!(refused(model::Config::default(), true));
+    assert!(refused(None, true));
     // The folder holds no model, so these are refused for that.
-    assert!(!refused(model::Config::default(), false));
+    assert!(!refused(None, false));
     let operators: model::Config =
         serde_json::from_value(json!({"models":{"small":profile}})).unwrap();
-    assert!(!refused(operators, true));
+    assert!(!refused(Some(operators), true));
 }
 
 #[test]
