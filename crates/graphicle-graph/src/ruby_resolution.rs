@@ -389,7 +389,8 @@ impl<'a> Lookup<'a> {
         let mut current = owner.to_string();
         let mut seen = StringSet::new();
         let mut first = true;
-        while seen.insert(current.clone()) {
+        while seen.len() < crate::extractors::engine::MAX_ANCESTORS && seen.insert(current.clone())
+        {
             let node = self.nodes.get(&current).copied().unwrap_or(&Value::Null);
             let label = text(node, "label");
             if !self.class_ids.contains(&current)

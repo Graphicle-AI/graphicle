@@ -29,6 +29,13 @@
       "behavior": "A pass over all files that fails on some of them runs again without those, which are listed in failed_sources. An OCaml file with more than 50,000 nested comments is listed there too, since the scanner of that grammar recurses once per level. YAML whose aliases stand for more than 200,000 values beyond twice what is written is refused. The code-behind and .cs files that a view or project names are read under the scan's rules: below the scanned folder, regular files of bounded size.",
       "native_regression": "extract::tests::a_pass_that_fails_on_some_files_runs_without_them; tests/deep_files.rs; tests/project_file_links.rs",
       "oracle_adaptation": "None; the limits lie far above every compared input, whose output is unchanged."
+    },
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "Reading one file has a time limit: 120 seconds and 60 more for each MiB, and 20 seconds and 20 more for each MiB for one parse. A file past it is listed in failed_sources like one that nests too deep, and is read again when it changes. The tree-sitter runtime carries a patch that limits what its error recovery copies (vendor/tree-sitter-*/SOURCE.json). An inherited Ruby or Python method is looked for in the 200 nearest classes of a chain. Graphify has no such limits.",
+      "native_regression": "extract::tests::a_file_past_its_time_is_left_out; extractors::base::tests::a_parse_past_its_time_gives_no_tree; tests/patched_runtime.rs",
+      "oracle_adaptation": "None; the limits lie far above every compared input, whose output is unchanged."
     }
   ],
   "graphify/cache.py": [

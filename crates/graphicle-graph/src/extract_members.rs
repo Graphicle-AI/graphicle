@@ -4106,7 +4106,11 @@ fn python_member_edges<'a, P: PerFile, E: Rec>(
         let mut seen = FxHashSet::default();
         let mut first_hop = true;
         let mut skip_own = skip_own;
-        while let Some(current) = cls.filter(|c| !c.is_empty() && !seen.contains(c)) {
+        while let Some(current) = cls.filter(|c| {
+            !c.is_empty()
+                && !seen.contains(c)
+                && seen.len() < crate::extractors::engine::MAX_ANCESTORS
+        }) {
             seen.insert(current);
             if !skip_own && let Some(hit) = method_of(current, callee).filter(|h| !h.is_empty()) {
                 return Some(hit);

@@ -198,6 +198,7 @@ pub fn file_stem(path: &Path) -> String {
 /// `Node::child(i)` counts from the first child for every `i`, and in a file
 /// that does not parse one node can have a child for each token.
 pub fn each_child(node: tree_sitter::Node<'_>) -> impl Iterator<Item = tree_sitter::Node<'_>> {
+    in_time();
     let mut cursor = node.walk();
     let mut more = cursor.goto_first_child();
     std::iter::from_fn(move || {
@@ -503,6 +504,74 @@ impl Drop for TooDeepScope {
     }
 }
 
+/// How long reading one file may take in all, its parses included. Ordinary
+/// files take less than a second for a MiB. In a few shapes, thousands of
+/// members below hundreds of nested classes for one, the walk of a small file
+/// would take hours: a node of the runtime is asked for its parent from the
+/// root down.
+fn file_time(bytes: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(120 + 60 * (bytes >> 20))
+}
+
+thread_local! {
+    /// When the file being extracted on this thread ([`FileTime`]) is given up.
+    static FILE_ENDS: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+    static STEPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// What the extraction of a file unwinds with once its time is over
+/// ([`in_time`]); caught at the file.
+pub struct TookTooLong;
+
+/// The extraction of one file on this thread, for at most [`file_time`].
+pub struct FileTime {
+    outer: Option<std::time::Instant>,
+}
+
+impl FileTime {
+    pub fn begin(path: &Path) -> Self {
+        let bytes = std::fs::metadata(path).map_or(0, |file| file.len());
+        Self::of(file_time(bytes))
+    }
+
+    pub(crate) fn of(limit: std::time::Duration) -> Self {
+        let outer = FILE_ENDS.get();
+        let ends = std::time::Instant::now() + limit;
+        FILE_ENDS.set(Some(outer.map_or(ends, |outer| outer.min(ends))));
+        Self { outer }
+    }
+}
+
+impl Drop for FileTime {
+    fn drop(&mut self) {
+        FILE_ENDS.set(self.outer);
+    }
+}
+
+/// Unwinds with [`TookTooLong`] when the file being extracted on this thread
+/// has had its time. Called for the nodes an extractor looks at; the clock is
+/// read for every 256th.
+#[inline]
+pub fn in_time() {
+    let step = STEPS.get().wrapping_add(1);
+    STEPS.set(step);
+    if step & 0xff == 0 {
+        give_up_when_late();
+    }
+}
+
+fn give_up_when_late() {
+    if FILE_ENDS
+        .get()
+        .is_some_and(|ends| std::time::Instant::now() > ends)
+    {
+        // Not again while this unwinds.
+        FILE_ENDS.set(None);
+        std::panic::resume_unwind(Box::new(TookTooLong));
+    }
+}
+
 /// How long one parse may take: a file of ordinary code takes less than a
 /// second for a MiB, but some grammars read a text that never closes a comment
 /// or a bracket again from its start for every token.
@@ -511,8 +580,8 @@ fn parse_time(bytes: usize) -> std::time::Duration {
 }
 
 /// `parser.parse(source, None)`, `None` also when the parser needs longer than
-/// [`parse_time`]: the file then counts as one that did not parse. Every parse
-/// of a file goes through here.
+/// [`parse_time`]. While a file is extracted ([`FileTime`]), such a parse ends
+/// that file's extraction. Every parse of a file goes through here.
 pub fn parse(
     parser: &mut tree_sitter::Parser,
     source: impl AsRef<[u8]>,
@@ -536,7 +605,9 @@ fn parse_for(
     if tree.is_none() {
         // The next parse would go on with this one.
         parser.reset();
-        log::warn!("a file was not parsed within {} s", limit.as_secs());
+        if started.elapsed() > limit && FILE_ENDS.take().is_some() {
+            std::panic::resume_unwind(Box::new(TookTooLong));
+        }
     }
     tree
 }

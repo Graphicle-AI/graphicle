@@ -2291,6 +2291,7 @@ pub fn swift_switch_modifier_ranges(
     let mut spans: Vec<(usize, usize)> = vec![];
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
+        crate::extractors::base::in_time();
         if n.parent().is_some_and(|p| p.kind() == "ERROR")
             && (n.kind().ends_with("_modifier") || SWIFT_ERROR_MODIFIER_TYPES.contains(&n.kind()))
             && swift_in_switch_context(n)
