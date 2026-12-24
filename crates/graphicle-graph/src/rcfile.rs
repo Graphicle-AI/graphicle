@@ -426,6 +426,12 @@ impl Snapshot {
         LOCAL.with(|local| *local.borrow_mut() = Some(Arc::clone(&self.0)));
     }
 
+    /// What this thread sees now, when it was set anew since these were.
+    pub(crate) fn replaced(&self) -> Option<Snapshot> {
+        let now = active();
+        (!Arc::ptr_eq(&now, &self.0)).then_some(Snapshot(now))
+    }
+
     pub fn overrides(&self) -> &LanguageOverrides {
         &self.0
     }
