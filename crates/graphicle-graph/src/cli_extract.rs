@@ -217,37 +217,7 @@ fn context(
         }
         // Keep bounded resolver identity for unchanged nodes; these markers
         // cannot be reconstructed from labels.
-        for k in [
-            "_callable",
-            "_callable_class",
-            "_elixir_module",
-            "_rust_impl_key",
-            "_rust_declaration_count",
-            "_ts_public_twin",
-            "_py_property",
-            "_java_ret",
-            "_java_type",
-            "_java_anonymous",
-            "_ts_fields",
-            "_ts_static_fields",
-            "_ts_property_shape",
-            "_ts_required_direct_methods",
-            "_py_fixture",
-            "_cpp_qualified",
-            "_cpp_class_kind",
-            "_cpp_fields",
-            "_cpp_reconcile_files",
-            "_cpp_member_records",
-            "_cpp_lookup",
-            "_cpp_field_positions",
-            "_cpp_type_bindings",
-            "_cpp_include_positions",
-            "_cpp_include_paths",
-            "_py_return_type",
-            "_go_fields",
-            "_go_field_names",
-            "_go_package_path",
-        ] {
+        for k in crate::watch::CONTEXT_MARKERS {
             // C++ lookup facts are kept even when empty: an empty field
             // table still proves a class body (Graphify 0.9.105).
             let value = &n[k];
@@ -299,32 +269,25 @@ fn context(
         ns.push(c);
     }
     for e in ar(existing.get("links").unwrap_or(&existing["edges"])) {
-        // Import edges come too (0.9.91): a TS field inherited from an
-        // unchanged file is typed by that file's imports, as in a full build.
         // A `references` edge with context `return_type` comes too
         // (Graphify 0.9.96, #4726): it types a method result for member
         // calls in re-extracted files.
-        // Go `embeds` edges and `type_constraint` references complete an
-        // unchanged interface's method set, which interface dispatch matches
-        // against (Graphify 0.9.128, c4aa7646).
+        // Go `type_constraint` references complete an unchanged interface's
+        // method set, which interface dispatch matches against (Graphify
+        // 0.9.128, c4aa7646).
         let return_type = e["relation"] == "references"
             && matches!(
                 e["context"].as_str(),
                 Some("return_type" | "type_constraint")
             );
-        if !(return_type
-            || [
-                "contains",
-                "method",
-                "inherits",
-                "imports",
-                "imports_from",
-                "embeds",
-                // An enum member is no type and no call target.
-                "case_of",
-            ]
-            .contains(&e["relation"].as_str().unwrap_or("")))
-            || !build::is_ast_tier(e)
+        let Some(relation) = crate::watch::context_relation(
+            e["relation"].as_str().unwrap_or(""),
+            e["source_file"].as_str().unwrap_or(""),
+        )
+        .or(return_type.then_some("references")) else {
+            continue;
+        };
+        if !build::is_ast_tier(e)
             || !e["source_file"]
                 .as_str()
                 .is_some_and(|s| live.contains(&identity(s)))
@@ -335,6 +298,7 @@ fn context(
         for k in ["source", "target", "relation", "source_file"] {
             c[k] = e[k].clone();
         }
+        c["relation"] = json!(relation);
         // An unconditional include still proves a C++ fold (Graphify
         // 0.9.106, dd8a3148).
         if build::truthy(&e["_cpp_include_proof"])
@@ -803,9 +767,6 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 Some(&paths_for(&files, "code")[..]),
                 &prune.iter().map(PathBuf::from).collect::<Vec<_>>(),
             );
-            // Files whose ids collide with a changed or deleted one are
-            // salted apart only when extracted in one batch (Graphify
-            // 0.9.121, 5867b1f6).
             let identity = |sf: &str| {
                 (!sf.is_empty()).then(|| {
                     crate::detect_ignore::absolute_lexical(&target.join(sf))
@@ -821,121 +782,21 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 .chain(graph_stale.iter().cloned())
                 .filter_map(|p| identity(&p))
                 .collect();
-            let before_partners = code.len();
-            let partners = crate::watch::id_collision_partners(
+            neighbour_partners = crate::watch::incremental_partners(
                 &code,
                 &gone,
                 &paths_for(&files, "code"),
                 ar(&existing["nodes"]),
-                &identity,
-                &target,
-                &|_| false,
                 if existing.get("links").is_some() {
                     ar(&existing["links"])
                 } else {
                     ar(&existing["edges"])
                 },
-            );
-            code.extend(partners);
-            let after_collision = code.len();
-            // Importers of a deleted file keep their unresolved
-            // placeholders (Graphify 0.9.124, #5638).
-            let links = if existing.get("links").is_some() {
-                ar(&existing["links"])
-            } else {
-                ar(&existing["edges"])
-            };
-            let importers = crate::watch::deleted_import_partners(
-                &code,
-                &gone,
-                &paths_for(&files, "code"),
-                ar(&existing["nodes"]),
-                links,
                 &identity,
+                &target,
                 &|_| false,
             );
-            code.extend(importers);
-            // Importers waiting on a placeholder an added file may satisfy
-            // (Graphify 0.9.125, #5651).
-            let added = crate::watch::added_import_partners(
-                &code,
-                &paths_for(&files, "code"),
-                ar(&existing["nodes"]),
-                links,
-                &identity,
-                &|_| false,
-            );
-            code.extend(added);
-            // Unchanged Go files of a changed file's package whose
-            // same-package reference it adds or drops (Graphify 0.9.132,
-            // #6123).
-            let go_package = crate::watch::go_package_partners(
-                &code[..before_partners],
-                &gone,
-                &paths_for(&files, "code"),
-                ar(&existing["nodes"]),
-                links,
-                &identity,
-                &|_| false,
-                &code,
-            );
-            code.extend(go_package);
-            // Importers whose import an added JS/TS file now resolves
-            // instead (Graphify 0.9.126, #5724).
-            let shadowed = crate::watch::js_shadowed_importers(
-                &code,
-                &paths_for(&files, "code"),
-                ar(&existing["nodes"]),
-                links,
-                &identity,
-                &|_| false,
-            );
-            code.extend(shadowed);
-            // Python importers an added module or package now shadows or
-            // joins (Graphify 0.9.127, 4cb0331c).
-            let py_shadowed = crate::watch::py_shadowed_importers(
-                &code,
-                &paths_for(&files, "code"),
-                ar(&existing["nodes"]),
-                links,
-                &identity,
-                &|_| false,
-            );
-            code.extend(py_shadowed);
-            // Importers that resolved through a changed or deleted JS/TS
-            // barrel (Graphify 0.9.124, #5636).
-            let barrel_importers = crate::watch::js_barrel_importers(
-                &code,
-                &gone,
-                &paths_for(&files, "code"),
-                ar(&existing["nodes"]),
-                links,
-                &identity,
-                &|_| false,
-            );
-            code.extend(barrel_importers);
-            // A file the chain adds after the collision pass needs its own
-            // collision partners, or it is re-extracted alone and loses the
-            // salt a full build gives (Graphify 0.9.128, 9e1ea4f0).
-            if code.len() > after_collision {
-                let later = crate::watch::id_collision_partners(
-                    &code,
-                    &gone,
-                    &paths_for(&files, "code"),
-                    ar(&existing["nodes"]),
-                    &identity,
-                    &target,
-                    &|_| false,
-                    links,
-                );
-                // Right after the first collision pass, where upstream puts
-                // them: names that several files declare are settled by the
-                // order the files are extracted in.
-                let rest = code.split_off(after_collision);
-                code.extend(later);
-                code.extend(rest);
-            }
-            neighbour_partners = code[before_partners..].to_vec();
+            code.extend(neighbour_partners.iter().cloned());
         }
         let extracted = (!code.is_empty()).then(|| {
             let (ns, es) = if refresh_js {
@@ -1006,6 +867,14 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
     let failed = strings(&ast["failed_sources"]);
     // Declined by design (0.9.94, #2879): stamped with `ast_empty`.
     let skipped = strings(&ast["skipped_sources"]);
+    // A failed source blocks the resolver snapshot of a JS/TS refresh when
+    // it had saved records, or is a JS/TS module an import can resolve to
+    // even on its first run: the retry then resolves its unchanged importers
+    // again. Any other source had no edges for the refresh to leave stale,
+    // and one that can never parse (a Helm template) would stop every later
+    // save; a data file no import links to never blocks (Graphify 0.9.133,
+    // #6260).
+    let mut blocks_refresh = false;
     if !failed.is_empty() {
         // A failed source with no saved records in the existing graph (an
         // optional grammar never installed, say) has nothing for the shrink
@@ -1020,8 +889,8 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 target.join(p)
             })
         };
-        let protected = if !graph_path.exists() {
-            false
+        let protected: Vec<&String> = if !graph_path.exists() {
+            vec![]
         } else {
             match state::read_graph(&graph_path) {
                 Ok(stored) => {
@@ -1038,12 +907,20 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                         .filter(|sf| !sf.is_empty())
                         .map(key)
                         .collect::<std::collections::BTreeSet<_>>();
-                    failed.iter().any(|sf| saved.contains(&key(sf)))
+                    failed
+                        .iter()
+                        .filter(|sf| saved.contains(&key(sf)))
+                        .collect()
                 }
-                Err(_) => true,
+                Err(_) => failed.iter().collect(),
             }
         };
-        incomplete |= protected;
+        incomplete |= !protected.is_empty();
+        blocks_refresh = failed.iter().any(|sf| {
+            ![".json", ".yaml", ".yml", ".toml"]
+                .contains(&crate::rcfile::effective_suffix(sf).to_lowercase().as_str())
+                && (protected.contains(&sf) || crate::extract_merge::family(sf) == Some("jsts"))
+        });
         let mut names = failed.clone();
         names.sort();
         out.warn(format!(
@@ -1533,9 +1410,9 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
     )
     .map_err(crate::Error::from)?;
     // Retrying only a failed callee would not repair the edges of its
-    // unchanged callers: an incomplete refresh keeps the previous resolver
+    // unchanged callers (`blocks_refresh` above): an incomplete refresh keeps the previous resolver
     // snapshot, so the next run refreshes again, even for a deleted input.
-    let hold_manifest = refresh_js && (ast_incomplete || !failed.is_empty());
+    let hold_manifest = refresh_js && (ast_incomplete || blocks_refresh);
     let resolution_inputs = strings(&detection["resolution_inputs"]);
     if has_path && !hold_manifest {
         manifest

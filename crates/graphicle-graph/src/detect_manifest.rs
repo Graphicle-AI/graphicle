@@ -666,7 +666,11 @@ pub fn incremental_from_full(
     // rows are compared by content and they are not files that left the
     // scan (Graphify 0.9.122, #5533).
     let resolution_inputs = strings_of(&full["resolution_inputs"]);
-    let lockfile_changed = resolution_inputs.iter().any(|p| file_changed(p, "ast"));
+    let mut moved_inputs: Vec<String> = resolution_inputs
+        .iter()
+        .filter(|p| file_changed(p, "ast"))
+        .cloned()
+        .collect();
     current_files.extend(resolution_inputs.iter().map(|p| paths::nfc(p)));
     let root = root.map(|r| fsutil::resolve_missing(r).unwrap_or_else(|_| r.to_path_buf()));
     let in_root = |p: &str| {
@@ -688,14 +692,15 @@ pub fn incremental_from_full(
     }
     // A resolver input that changed, appeared or left re-resolves every
     // JS/TS importer (Graphify 0.9.122, #5533).
-    let input_moved = new
+    let others = new
         .as_object()
         .into_iter()
         .flat_map(|buckets| buckets.values())
         .flat_map(strings_of)
         .chain(deleted.iter().cloned())
         .chain(excluded.iter().cloned())
-        .any(|p| crate::watch::is_resolution_input(Path::new(&p)));
+        .filter(|p| crate::watch::is_resolution_input(Path::new(p)));
+    moved_inputs.extend(others);
     let object = full.as_object_mut().unwrap();
     object.insert("incremental".into(), json!(true));
     object.insert("new_files".into(), new);
@@ -705,8 +710,11 @@ pub fn incremental_from_full(
     object.insert("excluded_files".into(), json!(excluded));
     object.insert(
         "resolution_inputs_changed".into(),
-        json!(lockfile_changed || input_moved),
+        json!(!moved_inputs.is_empty()),
     );
+    // Which inputs they are, so an update can re-resolve only the
+    // repositories around them (Graphify 0.9.133, #6200).
+    object.insert("changed_resolution_inputs".into(), json!(moved_inputs));
     Ok(full)
 }
 
