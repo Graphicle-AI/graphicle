@@ -28,7 +28,8 @@ env:
   # No debug information in test builds: the engine has about 300 test
   # programs, each linked with the whole engine, and with line tables their
   # build folder (88 GB) does not fit a runner's disk; without, it takes
-  # 43 GB. A failed test still names its file and line.
+  # 43 GB. A failed test still names its file and line. The core job also
+  # builds the engine's tests in groups, as 43 GB fill a macOS runner.
   CARGO_PROFILE_DEV_DEBUG: "0"
   # The toolchain releases are built and tested with. The crates declare
   # rust-version 1.94.1, which the msrv job checks.
@@ -102,8 +103,13 @@ jobs:
         working-directory: crates/graphicle
         run: cargo clippy --locked --all-targets --features local-inference -- -D warnings
       - name: Tests
+        if: matrix.crate != 'graphicle-graph'
         working-directory: ${{ matrix.dir }}
         run: cargo test --locked --all-targets ${{ matrix.features }}
+      - name: Tests, in groups
+        if: matrix.crate == 'graphicle-graph'
+        working-directory: ${{ matrix.dir }}
+        run: python3 tools/test_in_groups.py ${{ matrix.features }}
 
   windows:
     # Windows (preview): each crate in its own job, so each has its own target
