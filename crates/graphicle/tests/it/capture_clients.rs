@@ -161,6 +161,57 @@ fn cursor_transcripts_are_captured() {
     wait_until(|| f.turns().len() == 2);
 }
 
+/// Cursor gives `my_app` and `my/app` one name. A session of the second, which
+/// is no project here, is not put into the project of the first: neither by
+/// the hook, which knows the folder, nor by an import, which cannot tell.
+#[test]
+fn a_cursor_session_of_another_folder_of_the_same_name_stays_out() {
+    let f = Fixture::new();
+    let folder: String = f
+        .root
+        .to_string_lossy()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let said = |role: &str, text: &str| json!({"role":role,"message":{"content":[{"type":"text","text":text}]}});
+    let transcript = |id: &str, text: &str| {
+        let path = f.dir.path().join(format!(
+            ".cursor/projects/{folder}/agent-transcripts/{id}/{id}.jsonl"
+        ));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            lines(&[
+                said("user", text),
+                said("assistant", "Done."),
+                json!({"type":"turn_ended","status":"completed"}),
+            ]),
+        )
+        .unwrap();
+        path
+    };
+    let other = f.root.parent().unwrap().join("my/app");
+    std::fs::create_dir_all(&other).unwrap();
+    let private = transcript("private", "The private plan");
+    let report = f.import("cursor", None);
+    assert_eq!(report["turns_imported"], 0, "{report:#}");
+    assert_eq!(report["skipped_outside_synced_projects"], 1, "{report:#}");
+    let stop = |path: &Path, root: &Path| {
+        let mut command = f.command();
+        command.args(["hook", "cursor", "stop"]);
+        let input = json!({"transcript_path":path,"workspace_roots":["/elsewhere",root]});
+        hook(command, &input.to_string());
+    };
+    stop(&private, &other);
+    // The project's own session, told apart by the hook.
+    let own = transcript("own", "The public plan");
+    stop(&own, &f.root);
+    wait_until(|| !f.turns().is_empty());
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(f.texts(), ["user: The public plan\nassistant: Done."]);
+}
+
 fn hook(mut command: Command, input: &str) {
     use std::io::Write;
     let mut child = command

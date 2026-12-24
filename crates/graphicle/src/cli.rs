@@ -920,6 +920,10 @@ enum SessionsAction {
         /// once (what the capture hook asks for).
         #[arg(long, hide = true)]
         upgrade: bool,
+        /// The folder the transcript's client says it is about (what
+        /// Cursor's capture hook passes).
+        #[arg(long, hide = true)]
+        folder: Option<PathBuf>,
     },
     /// Forget every captured turn of a session with a hash-chained deletion
     /// receipt; its later turns are never captured.
@@ -2647,6 +2651,7 @@ fn sessions(store: &Store, action: SessionsAction) -> Result<()> {
             project,
             limit,
             upgrade,
+            folder,
         } => {
             // An explicit --project (an id, a key or a folder) takes every
             // transcript; without it each goes to its own folder's project.
@@ -2663,6 +2668,7 @@ fn sessions(store: &Store, action: SessionsAction) -> Result<()> {
                 project,
                 limit,
                 upgrade,
+                folder,
             )?)
         }
         SessionsAction::Forget {
@@ -2719,13 +2725,14 @@ fn import_transcript(
     client: crate::capture::Client,
     transcript: &crate::capture::Transcript,
     project: Option<&str>,
+    folder: Option<&std::path::Path>,
     targets: &mut std::collections::BTreeMap<String, Option<String>>,
 ) -> Result<Imported> {
     let Some(mut parsed) = transcript.read(client)? else {
         return Ok(Imported::Unparsed);
     };
     if client == crate::capture::Client::Cursor && parsed.cwd.is_none() {
-        parsed.cwd = crate::capture::cursor::folder_of(store, session, &transcript.path)?
+        parsed.cwd = crate::capture::cursor::folder_of(store, session, &transcript.path, folder)?
             .map(|folder| folder.to_string_lossy().into_owned());
     }
     let target = match (project, &parsed.cwd) {
@@ -2797,6 +2804,7 @@ fn upgrade_stored_turns(
                     client,
                     &file,
                     Some(project),
+                    None,
                     &mut std::collections::BTreeMap::new(),
                 )
                 .is_err();
@@ -2820,6 +2828,7 @@ fn import_sessions(
     project: Option<String>,
     limit: usize,
     upgrade: bool,
+    folder: Option<PathBuf>,
 ) -> Result<Value> {
     use crate::capture;
     let root = match path {
@@ -2847,6 +2856,7 @@ fn import_sessions(
             client,
             file,
             project.as_deref(),
+            folder.as_deref(),
             &mut targets,
         ) {
             Ok(Imported::Captured(value)) => {
@@ -3055,7 +3065,13 @@ fn hook(
                 .arg(directory)
                 .args(["sessions", "import", "--client", client.as_str()])
                 .args(["--upgrade", "--path"])
-                .arg(&transcript)
+                .arg(&transcript);
+            if client == crate::capture::Client::Cursor
+                && let Some(folder) = crate::capture::cursor::hook_folder(&payload, &transcript)
+            {
+                command.arg("--folder").arg(folder);
+            }
+            command
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());

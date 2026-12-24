@@ -128,20 +128,23 @@ pub fn slug(folder: &str) -> String {
         .join("-")
 }
 
-/// The registered folder a transcript belongs to: the one Cursor names as the
-/// transcript's path does. None when no folder, or more than one, does.
+/// The folder a transcript belongs to. Cursor names it by [`slug`], which
+/// gives several folders one name (`app/web` and `app-web`): the folder
+/// `named` by Cursor's hook when it has that name, else the one registered
+/// folder of the name, unless another folder on this computer has it too.
+/// None when that leaves none: a session is not put into a guessed project.
 pub fn folder_of(
     store: &Store,
     session: &crate::local::Session,
     transcript: &Path,
+    named: Option<&Path>,
 ) -> Result<Option<PathBuf>> {
-    let parts: Vec<&str> = transcript.iter().filter_map(|p| p.to_str()).collect();
-    let Some(at) = parts.iter().rposition(|part| *part == "agent-transcripts") else {
+    let Some(name) = folder_name(transcript) else {
         return Ok(None);
     };
-    let Some(name) = at.checked_sub(1).map(|at| parts[at]) else {
-        return Ok(None);
-    };
+    if let Some(folder) = named {
+        return Ok((slug(&folder.to_string_lossy()) == name).then(|| folder.to_path_buf()));
+    }
     let folders: Vec<String> =
         store.authorized_read(&session.workspace, &session.capability, "read", |db, p| {
             Ok(rows(
@@ -155,9 +158,83 @@ pub fn folder_of(
             .collect())
         })?;
     Ok(match &folders[..] {
-        [folder] => Some(PathBuf::from(folder)),
+        [folder] if alone(name, Path::new(folder), LISTED) => Some(PathBuf::from(folder)),
         _ => None,
     })
+}
+
+/// Most folder entries [`alone`] lists before it gives up.
+const LISTED: usize = 200_000;
+
+/// Whether `folder` is the only folder of its disk that Cursor names `name`.
+/// Only folders whose own name begins `name` are listed, no link is followed,
+/// and one that cannot be listed counts as empty. Past `limit` entries the
+/// answer is no.
+fn alone(name: &str, folder: &Path, limit: usize) -> bool {
+    let Some(root) = folder.ancestors().last() else {
+        return false;
+    };
+    let mut listed = 0;
+    let mut open = vec![(root.to_path_buf(), slug(&root.to_string_lossy()))];
+    while let Some((parent, so_far)) = open.pop() {
+        for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
+            listed += 1;
+            if listed > limit {
+                return false;
+            }
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let part = slug(&entry.file_name().to_string_lossy());
+            let whole = match (so_far.is_empty(), part.is_empty()) {
+                (_, true) => so_far.clone(),
+                (true, false) => part,
+                (false, false) => format!("{so_far}-{part}"),
+            };
+            let path = entry.path();
+            if whole == name {
+                // What lies in the folder itself belongs to its project.
+                if !path.starts_with(folder) {
+                    return false;
+                }
+            } else if whole.is_empty()
+                || name
+                    .strip_prefix(whole.as_str())
+                    .is_some_and(|rest| rest.starts_with('-'))
+            {
+                open.push((path, whole));
+            }
+        }
+    }
+    true
+}
+
+/// The folders Cursor's hook says a conversation is about.
+fn hook_folders(payload: &Value) -> impl Iterator<Item = &str> {
+    payload["workspace_roots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(std::iter::once(&payload["cwd"]))
+        .filter_map(Value::as_str)
+}
+
+/// The one of the hook's folders that `transcript` lies under the name of.
+pub fn hook_folder(payload: &Value, transcript: &Path) -> Option<PathBuf> {
+    let name = folder_name(transcript)?;
+    hook_folders(payload)
+        .find(|folder| slug(folder) == name)
+        .map(PathBuf::from)
+}
+
+/// Cursor's name of the folder that `transcript` belongs to:
+/// `<name>/agent-transcripts/...`.
+fn folder_name(transcript: &Path) -> Option<&str> {
+    let parts: Vec<&str> = transcript.iter().filter_map(|part| part.to_str()).collect();
+    let at = parts
+        .iter()
+        .rposition(|part| *part == "agent-transcripts")?;
+    parts.get(at.checked_sub(1)?).copied()
 }
 
 /// The transcript a hook's input names: Cursor gives its path, or the
@@ -170,9 +247,7 @@ pub fn hook_transcript(payload: &Value) -> Option<PathBuf> {
         .as_str()
         .or(payload["session_id"].as_str())
         .filter(|id| valid_session_id(id) && !id.starts_with('.'))?;
-    let folder = payload["workspace_roots"][0]
-        .as_str()
-        .or(payload["cwd"].as_str())?;
+    let folder = hook_folders(payload).next()?;
     Some(
         super::default_root(Client::Cursor)?
             .join(slug(folder))
@@ -194,6 +269,22 @@ mod tests {
         );
         let said = "Why does it write <user_query> around prompts?";
         assert_eq!(query(said), said);
+    }
+
+    #[test]
+    fn a_name_two_folders_share_is_nobodys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::platform::CanonicalExt::canonical(dir.path()).unwrap();
+        let app = root.join("team/app-web");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        let name = slug(&app.to_string_lossy());
+        assert!(alone(&name, &app, LISTED));
+        std::fs::create_dir_all(root.join("team/app")).unwrap();
+        assert!(alone(&name, &app, LISTED));
+        std::fs::create_dir_all(root.join("team/app/web")).unwrap();
+        assert!(!alone(&name, &app, LISTED));
+        assert!(!alone(&name, &root.join("team/app/web"), LISTED));
+        assert!(!alone(&name, &app, 0));
     }
 
     #[test]
