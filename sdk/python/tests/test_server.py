@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from graphicle_sdk import LocalServer
+from graphicle_sdk import LocalServer, server
 
 
 def _make_executable(folder: Path, name: str = "graphicle") -> Path:
@@ -191,6 +191,47 @@ class LocalServerBinaryResolutionTests(unittest.TestCase):
                 server = LocalServer(None, root / "data")
 
             self.assertEqual(server.binary, host_exe.resolve())
+
+
+class LocalServerProgramSearchTests(unittest.TestCase):
+    """A program is taken from PATH's own folders, never from the current one."""
+
+    def test_a_name_that_path_does_not_hold_is_not_taken_from_the_current_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            empty = root / "empty"
+            empty.mkdir()
+            _make_executable(root)
+            before = os.getcwd()
+            os.chdir(root)
+            try:
+                with mock.patch.dict(os.environ, {"PATH": str(empty), "GRAPHICLE_BIN": ""}, clear=False):
+                    with self.assertRaisesRegex(FileNotFoundError, "not on PATH"):
+                        LocalServer("graphicle", root / "data")
+                    with self.assertRaises(FileNotFoundError):
+                        LocalServer(None, root / "data")
+            finally:
+                os.chdir(before)
+
+    def test_windows_search_reads_absolute_folders_in_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            first, second = root / "first", root / "second"
+            first.mkdir()
+            second.mkdir()
+            (root / "graphicle.EXE").write_text("", encoding="utf-8")
+            (second / "graphicle.EXE").write_text("", encoding="utf-8")
+            before = os.getcwd()
+            os.chdir(root)
+            try:
+                path = os.pathsep.join(["", ".", str(first), str(second)])
+                found = server._on_path("graphicle", path, ".COM;.EXE")
+                self.assertEqual(found, str(second / "graphicle.EXE"))
+                self.assertEqual(server._on_path("graphicle.exe", str(first), ".COM;.EXE"), None)
+                self.assertEqual(server._on_path("graphicle.EXE", path, ".COM;.EXE"),
+                                 str(second / "graphicle.EXE"))
+            finally:
+                os.chdir(before)
 
 
 class _FakeStderr(io.StringIO):

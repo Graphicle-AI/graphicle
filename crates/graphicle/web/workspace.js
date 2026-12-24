@@ -359,6 +359,7 @@ async function workspaceAgents(root, scope, current) {
     keys.append(button("Create a scoped agent key", () => $("#manage-access").click(), "secondary"));
     root.append(keys);
   }
+  root.append(el("p", "The SDKs come with Graphicle's source code and are not on npm or PyPI. In a checkout, run npm install ./sdk/typescript or python -m pip install ./sdk/python.", "muted"));
   snippet(root, "TypeScript / JavaScript", 'import { Graphicle } from "@graphicle/sdk";\n\nconst client = new Graphicle({\n  url: ' + JSON.stringify(location.origin) + ',\n  workspace: ' + JSON.stringify(scope.workspace) + ',\n  capability: process.env.GRAPHICLE_KEY\n});\nconst project = client.project(' + JSON.stringify(scope.project) + ');\nconst context = await project.context("What depends on our auth module?");\nconsole.log(context.evidence);');
   snippet(root, "Python", 'from graphicle_sdk import Client\nimport os\n\nclient = Client(' + JSON.stringify(location.origin) + ',\n    workspace=' + JSON.stringify(scope.workspace) + ', capability=os.environ["GRAPHICLE_KEY"])\nproject = client.find_project(' + JSON.stringify(state.projects.find(p => p.id === scope.project)?.project_key || scope.project) + ')\npacket = project.context("What depends on our auth module?")\nprint(packet["evidence"])');
 }

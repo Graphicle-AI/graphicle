@@ -41,6 +41,7 @@ from .client import GraphicleError, Client, _validate_positive_timeout
 
 __all__ = ["LocalServer"]
 
+# The service names its address at the start of a line; a later line can quote anything.
 _READY = re.compile(r"Graphicle is ready at (https?://\S+)")
 PathLike = Union[str, "os.PathLike[str]"]
 
@@ -54,6 +55,31 @@ def _lookup_env(env: Mapping[str, str], name: str) -> Tuple[bool, Optional[str]]
             if key.casefold() == target:
                 return True, value
     return False, None
+
+
+def _which(name: str, path: Optional[str]) -> Optional[str]:
+    """:func:`shutil.which` without the current folder, where it looks first on Windows: a project
+    folder can hold a program of any name."""
+    if os.name != "nt" or os.path.dirname(name):
+        return shutil.which(name, path=path)
+    return _on_path(name, os.environ.get("PATH", "") if path is None else path,
+                    os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD")
+
+
+def _on_path(name: str, path: str, extensions: str) -> Optional[str]:
+    """The first program ``name`` in the absolute folders of ``path``."""
+    known = [extension for extension in extensions.split(";") if extension]
+    whole = any(name.casefold().endswith(extension.casefold()) for extension in known)
+    names = [name] if whole else [name + extension for extension in known]
+    for folder in path.split(os.pathsep):
+        folder = folder.strip('"')
+        if not os.path.isabs(folder):
+            continue
+        for candidate in names:
+            program = os.path.join(folder, candidate)
+            if os.path.isfile(program):
+                return program
+    return None
 
 
 def _validate_port(value: Any) -> int:
@@ -96,7 +122,7 @@ class LocalServer:
             from_env = False
         search_path = (custom_path or "") if from_env else None
         env_bin = custom_bin if from_env else os.environ.get("GRAPHICLE_BIN")
-        resolved = binary or env_bin or shutil.which("graphicle", path=search_path)
+        resolved = binary or env_bin or _which("graphicle", search_path)
         if not resolved:
             hint = (
                 "pass binary=, set GRAPHICLE_BIN, or include GRAPHICLE_BIN or PATH in env"
@@ -105,7 +131,11 @@ class LocalServer:
             )
             raise FileNotFoundError(f"graphicle binary not found; {hint}")
         executable = os.path.expanduser(os.fspath(resolved))
-        self.binary = Path(shutil.which(executable, path=search_path) or executable).resolve()
+        found = _which(executable, search_path)
+        if found is None and not os.path.dirname(executable):
+            raise FileNotFoundError(f"{executable} is not on PATH; pass the program's path "
+                                    f"(for one in this folder, {os.path.join(os.curdir, executable)})")
+        self.binary = Path(found or executable).resolve()
         self.data_dir = Path(data_dir).expanduser()
         self.config = Path(config).expanduser() if config is not None else None
         self.name = name
@@ -176,7 +206,7 @@ class LocalServer:
         for line in stream:
             self._log.append(line.rstrip("\n"))
             if not ready:
-                match = _READY.search(line)
+                match = _READY.match(line)
                 if match:
                     ready = True
                     announced.put(match.group(1))
