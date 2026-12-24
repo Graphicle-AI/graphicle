@@ -1052,10 +1052,54 @@ pub fn search_is_outside_project(t: &Map<String, Value>) -> bool {
         .iter()
         .all(|p| !crate::extractors::resolution::resolved(Path::new(p)).starts_with(&root))
 }
+/// The project's folder, for the hook commands.
+fn project_dir() -> std::path::PathBuf {
+    std::env::var_os("CLAUDE_PROJECT_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| ".".into(), Into::into)
+}
+/// Whether one of the paths a tool call names is on another machine than the
+/// project's share: spelled so, or through a link on the way. The hook runs
+/// before the user allowed the call, and on Windows a look at such a path
+/// signs in there with the user's account, so none is taken.
+fn names_another_machine(kind: &str, t: &Map<String, Value>, cwd: &str) -> bool {
+    let project = project_dir();
+    let home = crate::fsutil::share_home(&project);
+    let base = if cwd.is_empty() {
+        project
+    } else {
+        std::path::PathBuf::from(cwd)
+    };
+    let away = |text: &str| {
+        let path = base.join(text.replace('\\', "/"));
+        crate::fsutil::leaves_share(home.as_deref(), Path::new(text))
+            || crate::fsutil::leaves_share(home.as_deref(), &path)
+            || crate::fsutil::link_points_remote(&path)
+    };
+    let field = |key: &str| payload_text(t, key);
+    // Every word of a shell command: which one is a path is not decided here.
+    let command = field("command");
+    let mut words = command
+        .split(|c: char| c.is_whitespace() || "'\"<>|&;()=,".contains(c))
+        .filter(|word| crate::fsutil::is_unc_like(Path::new(word)));
+    (!cwd.is_empty() && crate::fsutil::leaves_share(home.as_deref(), Path::new(cwd)))
+        || words.any(|word| crate::fsutil::leaves_share(home.as_deref(), Path::new(word)))
+        // A search's pattern is no path; a file listing's is.
+        || ["file_path", "path", "pattern"]
+            .into_iter()
+            .filter(|key| *key != "pattern" || kind == "read")
+            .map(field)
+            .any(|text| !text.is_empty() && away(&text))
+}
+/// Whether the project has a graph, asked without following a link to another
+/// machine out of the output folder.
+fn has_graph(graph: &Path) -> bool {
+    crate::stored_paths::check_graph_file(graph).is_ok() && graph.is_file()
+}
 pub fn run(kind: &str, data: &Value, strict_flag: bool) -> String {
     let graph = out().join("graph.json");
     if kind == "gemini" {
-        return if graph.is_file() {
+        return if has_graph(&graph) {
             json!({"decision":"allow","additionalContext":crate::cli::program_text(DATA["_GEMINI_NUDGE_TEXT"].as_str().unwrap_or(""))}).to_string()
         } else {
             json!({"decision":"allow"}).to_string()
@@ -1075,7 +1119,7 @@ pub fn run(kind: &str, data: &Value, strict_flag: bool) -> String {
         {
             return String::new();
         }
-        if reset_hook_session(&payload_text(d, "session_id")).is_err() || !graph.is_file() {
+        if reset_hook_session(&payload_text(d, "session_id")).is_err() || !has_graph(&graph) {
             return String::new();
         }
         return nudge_for_out(
@@ -1086,6 +1130,9 @@ pub fn run(kind: &str, data: &Value, strict_flag: bool) -> String {
     let Some(t) = input.as_object() else {
         return String::new();
     };
+    if names_another_machine(kind, t, &payload_text(d, "cwd")) || !has_graph(&graph) {
+        return String::new();
+    }
     // A Bash file read (`cat`, `head`, `sed -n`, ...) is a Read by another
     // name: it takes the read path with the file as its target, the same
     // nudge and budget, and is never denied (Graphify 0.9.103). A reader wins
@@ -1129,7 +1176,7 @@ pub fn run(kind: &str, data: &Value, strict_flag: bool) -> String {
             && d.get("tool_name")
                 .is_none_or(|v| v.is_null() || v == "Grep");
         let is_bash_search = !cmd.is_empty() && bash_search(&cmd);
-        if !(is_grep_tool || is_bash_search) || !graph.is_file() {
+        if !(is_grep_tool || is_bash_search) {
             return String::new();
         }
         // The search nudge softens like Read's when the graph may be stale:

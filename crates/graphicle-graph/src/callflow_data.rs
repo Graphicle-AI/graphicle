@@ -259,7 +259,7 @@ pub fn read_json(path: Option<&str>, default: Value) -> Result<Value> {
     let Some(p) = path
         .filter(|s| !s.is_empty())
         .map(Path::new)
-        .filter(|p| p.exists())
+        .filter(|p| crate::stored_paths::present(p))
     else {
         return Ok(default);
     };
@@ -394,7 +394,7 @@ pub fn load_report(path: Option<&str>) -> Result<String> {
     let Some(p) = path
         .filter(|s| !s.is_empty())
         .map(Path::new)
-        .filter(|p| p.exists())
+        .filter(|p| crate::stored_paths::present(p))
     else {
         return Ok(String::new());
     };

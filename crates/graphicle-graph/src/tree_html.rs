@@ -450,6 +450,7 @@ pub fn write_tree_html(
     max_children: i64,
     label: Option<&str>,
 ) -> Result<String> {
+    crate::stored_paths::check_graph_file(graph_path)?;
     security::check_graph_file_size_cap(graph_path)?;
     let text = std::fs::read_to_string(graph_path)
         .map_err(|e| crate::io_compat::read_error(&e, graph_path))?;

@@ -113,8 +113,9 @@ pub fn to_obsidian(
 ) -> Result<usize> {
     fs::create_dir_all(out).map_err(crate::Error::from)?;
     let manifest = out.join(".graphicle_obsidian_manifest.json");
-    let prior = fs::read_to_string(&manifest)
-        .ok()
+    let prior = crate::stored_paths::present(&manifest)
+        .then(|| fs::read_to_string(&manifest).ok())
+        .flatten()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
     let owned = if let Some(prior) = prior {
         prior

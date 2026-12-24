@@ -361,6 +361,7 @@ impl TerseGraph {
 /// `load_graph`: the graph at `path` (the engine's size cap applies), or the
 /// message to print.
 pub fn load_graph(path: &Path) -> Result<TerseGraph, String> {
+    crate::stored_paths::check_graph_file(path).map_err(|e| format!("error: {e}"))?;
     if !path.is_file() {
         return Err(format!("error: {}", crate::cli::graph_not_found(path)));
     }
@@ -371,6 +372,8 @@ pub fn load_graph(path: &Path) -> Result<TerseGraph, String> {
     if !raw.is_object() {
         return Err("error: could not load graph: not a JSON object".into());
     }
+    let home = crate::stored_paths::Home::of(path.parent().unwrap_or(Path::new("")));
+    crate::stored_paths::drop_remote_sources(&mut raw, &home);
     for key in ["links", "edges"] {
         if let Some(links) = raw.get_mut(key).and_then(Value::as_array_mut) {
             crate::extractors::evidence::filter_links(links);
