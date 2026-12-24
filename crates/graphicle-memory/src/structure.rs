@@ -473,20 +473,19 @@ fn expanded(_path: &str, content: &str, language: &str, limits: &Limits) -> Resu
                 .child_by_field_name("function")
                 .or_else(|| node.child_by_field_name("name"))
                 .or_else(|| node.child_by_field_name("method"));
-            if let Some(function) = function {
-                if function.byte_range().len() <= 500 {
-                    let callee = value(function, content.as_bytes());
-                    if calls.len() >= limits.calls {
-                        // Nothing else is collected from the walk.
-                        calls_truncated = true;
-                        break;
-                    }
-                    let caller =
-                        innermost(&spans, node.start_byte() as u64, node.end_byte() as u64)
-                            .and_then(|index| symbols[index]["name"].as_str())
-                            .unwrap_or("");
-                    calls.push(json!({"callee":callee,"caller":caller,"line":node.start_position().row+1,"byte_start":node.start_byte(),"byte_end":node.end_byte(),"basis":"syntactic_call"}));
+            if let Some(function) = function
+                && function.byte_range().len() <= 500
+            {
+                let callee = value(function, content.as_bytes());
+                if calls.len() >= limits.calls {
+                    // Nothing else is collected from the walk.
+                    calls_truncated = true;
+                    break;
                 }
+                let caller = innermost(&spans, node.start_byte() as u64, node.end_byte() as u64)
+                    .and_then(|index| symbols[index]["name"].as_str())
+                    .unwrap_or("");
+                calls.push(json!({"callee":callee,"caller":caller,"line":node.start_position().row+1,"byte_start":node.start_byte(),"byte_end":node.end_byte(),"basis":"syntactic_call"}));
             }
         }
         let mut cursor = node.walk();
