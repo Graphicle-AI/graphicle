@@ -404,8 +404,9 @@ fn git_file_is_local(root: &Path, dot_git: &Path, home: Option<&str>) -> bool {
 /// directory) is a link to another machine, nor is any entry deeper in
 /// either folder ([`GitTreeWalk`]); no `commondir` or
 /// `objects/info/alternates` names another machine; no config (here or in
-/// the common directory) includes another file or holds a value naming
-/// another machine; and no path-valued setting git reads (`core.worktree`,
+/// the common directory) includes another file (but the checkout action's
+/// credentials, [`checkout_credentials`]) or holds a value naming another
+/// machine; and no path-valued setting git reads (`core.worktree`,
 /// `core.excludesFile`, `core.attributesFile`, `core.hooksPath`) leads there
 /// through a link. git follows all of them, and an archive or vendored
 /// checkout can ship any of them. `home`: the share the folder the user
@@ -471,14 +472,23 @@ fn git_dir_files_are_local(gd: &Path, top: &Path, home: Option<&str>) -> bool {
         let Some(facts) = git_config_paths(config) else {
             return false;
         };
-        if facts
-            .remote
-            .iter()
-            .any(|value| fsutil::spelling_leaves_share(home, value))
-        {
-            return false;
+        let mut read = vec![facts.clone()];
+        for value in &facts.credentials {
+            let Some(facts) = checkout_credentials(value, top, home) else {
+                return false;
+            };
+            read.push(facts);
         }
-        settings.extend(facts.paths.iter().cloned());
+        for facts in read {
+            if facts
+                .remote
+                .iter()
+                .any(|value| fsutil::spelling_leaves_share(home, value))
+            {
+                return false;
+            }
+            settings.extend(facts.paths.iter().cloned());
+        }
     }
     config_paths_are_local(&settings, gd, top, home)
 }
@@ -668,6 +678,10 @@ struct ConfigFacts {
     /// machine: the caller refuses the file unless each one is on the share
     /// the user chose ([`fsutil::spelling_leaves_share`]).
     remote: Vec<Vec<u8>>,
+    /// The credentials files of GitHub's checkout action it includes
+    /// ([`names_checkout_credentials`]), checked by the caller
+    /// ([`checkout_credentials`]).
+    credentials: Vec<Vec<u8>>,
 }
 /// The path-valued settings checked for links ([`config_paths_are_local`]):
 /// `git status` reads the excludes and attributes files and works in
@@ -678,8 +692,58 @@ const PATH_KEYS: [&[u8]; 4] = [
     b"core.attributesfile",
     b"core.hookspath",
 ];
+/// Whether a config entry is one that GitHub's checkout action (v6 and
+/// later) writes for its token: `includeIf.gitdir:<folder>.path`, naming a
+/// file `git-credentials-<id>.config` by its full path. Without it, every
+/// checkout made in GitHub Actions would lose git.
+fn names_checkout_credentials(key: &[u8], value: &[u8]) -> bool {
+    let name = value
+        .iter()
+        .rposition(|b| *b == b'/' || (cfg!(windows) && *b == b'\\'))
+        .map_or(&b""[..], |at| &value[at + 1..]);
+    key.starts_with(b"includeif.gitdir:")
+        && key.ends_with(b".path")
+        && name
+            .strip_prefix(b"git-credentials-")
+            .and_then(|rest| rest.strip_suffix(b".config"))
+            .is_some_and(|id| {
+                !id.is_empty() && id.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            })
+}
+/// What a credentials file `value` ([`names_checkout_credentials`]) of a
+/// repository with the work tree `top` holds; `None` refuses it. It is a
+/// file on this machine (or the user's own share), or absent, as the one the
+/// action names for a container is outside it; its path has no `..`; and it
+/// is held to the same rules as the config that names it, and includes
+/// nothing itself.
+fn checkout_credentials(
+    value: &[u8],
+    top: &Path,
+    home: Option<&str>,
+) -> Option<std::sync::Arc<ConfigFacts>> {
+    let path = Path::new(std::str::from_utf8(value).ok()?);
+    // On Windows `/x` has no drive: git takes the work tree's.
+    if !path.has_root() || fsutil::leaves_share(home, path) {
+        return None;
+    }
+    let forms = both_forms(&top.join(path));
+    let [file] = forms.as_slice() else {
+        return None;
+    };
+    if fsutil::link_points_remote(file) {
+        return None;
+    }
+    match fs::metadata(file) {
+        Ok(meta) if !meta.is_file() => return None,
+        Ok(_) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return None,
+    }
+    git_config_paths(file).filter(|facts| facts.credentials.is_empty())
+}
 /// Whether a git config file keeps git local: no `include.*` or
-/// `includeIf.*` key and no command git could run. git itself reads
+/// `includeIf.*` key but the checkout action's
+/// ([`names_checkout_credentials`]) and no command git could run. git itself reads
 /// it (`--no-includes`, so nothing else is opened), since its quoting,
 /// continued lines and byte order mark are easy to read differently. `Some`
 /// holds the file's path-valued settings ([`PATH_KEYS`]), checked by the
@@ -726,6 +790,7 @@ fn git_config_paths(path: &Path) -> Option<std::sync::Arc<ConfigFacts>> {
         Ok(output) if output.success => {
             let mut paths = Vec::new();
             let mut remote = Vec::new();
+            let mut credentials = Vec::new();
             let local = output
                 .stdout
                 .split(|b| *b == 0)
@@ -743,11 +808,21 @@ fn git_config_paths(path: &Path) -> Option<std::sync::Arc<ConfigFacts>> {
                     if fsutil::remote_spelling(path) {
                         remote.push(path.to_vec());
                     }
+                    if names_checkout_credentials(&key, value) {
+                        credentials.push(value.to_vec());
+                        return true;
+                    }
                     !key.starts_with(b"include.")
                         && !key.starts_with(b"includeif.")
                         && !runs_a_command(&key, value.trim_ascii())
                 });
-            local.then(|| std::sync::Arc::new(ConfigFacts { paths, remote }))
+            local.then(|| {
+                std::sync::Arc::new(ConfigFacts {
+                    paths,
+                    remote,
+                    credentials,
+                })
+            })
         }
         // git cannot read it: do not run git on it.
         Ok(_) => None,
@@ -3134,6 +3209,93 @@ mod wildcard_tests {
             ("mississippi", "m*iss*ppi"),
         ] {
             assert_eq!(wildcard(t, p), wildcard_reference(t, p), "{t:?} {p:?}");
+        }
+    }
+    /// actions/checkout v6 and later keep the token in a file outside the
+    /// checkout and name it, for the runner and for a container, in
+    /// `includeIf.gitdir:` entries: such a checkout keeps git. Any other
+    /// include is refused, and the file is held to the config's own rules.
+    #[test]
+    fn a_checkout_of_github_actions_keeps_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = fsutil::resolve_missing(dir.path()).unwrap();
+        let text = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let repo = tmp.join("w/repo");
+        let git = repo.join(".git");
+        bare_git_folder(&git);
+        let temp = tmp.join("_temp");
+        fs::create_dir_all(&temp).unwrap();
+        let file = temp.join("git-credentials-6f0d7b0e-0001.config");
+        let gitdir = text(&git);
+        let config = |entries: &[(&str, &str)]| {
+            let mut out = "[core]\n\tbare = false\n".to_string();
+            for (section, path) in entries {
+                out += &format!("[{section}]\n\tpath = {path}\n");
+            }
+            fs::write(git.join("config"), out).unwrap();
+        };
+        let here = format!("includeIf \"gitdir:{gitdir}\"");
+        let worktrees = format!("includeIf \"gitdir:{gitdir}/worktrees/*\"");
+        let (here, named) = (here.as_str(), text(&file));
+        let entries = [
+            (here, named.as_str()),
+            (worktrees.as_str(), named.as_str()),
+            (
+                "includeIf \"gitdir:/github/workspace/.git\"",
+                "/github/runner_temp/git-credentials-6f0d7b0e-0001.config",
+            ),
+        ];
+        let token = "[http \"https://github.com/\"]\n\textraheader = AUTHORIZATION: basic eA==\n";
+        config(&entries);
+        // Before the file is written and after it is removed, and with it.
+        assert!(git_dir_is_local(&repo));
+        fs::write(&file, token).unwrap();
+        assert!(git_dir_is_local(&repo));
+        assert!(git_dir_is_local(&repo.join("sub")));
+
+        for refused in [
+            "[include]\n\tpath = more.config\n",
+            "[filter \"x\"]\n\tclean = sh -c true\n",
+            "[core]\n\texcludesFile = //graphicle-test.invalid/s/x\n",
+        ] {
+            fs::write(&file, format!("{token}{refused}")).unwrap();
+            assert!(!git_dir_is_local(&repo), "{refused}");
+        }
+        // It may not name a second one, nor be a folder.
+        fs::write(
+            &file,
+            format!("{token}[{here}]\n\tpath = {}\n", text(&file)),
+        )
+        .unwrap();
+        assert!(!git_dir_is_local(&repo));
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(!git_dir_is_local(&repo));
+        fs::remove_dir(&file).unwrap();
+        fs::write(&file, token).unwrap();
+        assert!(git_dir_is_local(&repo));
+
+        let other = text(&temp.join("other.config"));
+        let climbs = format!("{}/../_temp/git-credentials-1.config", text(&temp));
+        for (section, path) in [
+            ("include", named.as_str()),
+            ("includeIf \"onbranch:main\"", named.as_str()),
+            (here, other.as_str()),
+            (here, climbs.as_str()),
+            (here, "git-credentials-1.config"),
+            (here, "~/git-credentials-1.config"),
+            (here, "//graphicle-test.invalid/s/git-credentials-1.config"),
+        ] {
+            config(&[(section, path)]);
+            assert!(!git_dir_is_local(&repo), "{section}: {path}");
+        }
+        #[cfg(unix)]
+        {
+            let linked = temp.join("git-credentials-2.config");
+            std::os::unix::fs::symlink("//graphicle-test.invalid/s/x", &linked).unwrap();
+            let linked = text(&linked);
+            config(&[(here, linked.as_str())]);
+            assert!(!git_dir_is_local(&repo));
         }
     }
 }
