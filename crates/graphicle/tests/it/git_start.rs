@@ -213,7 +213,7 @@ impl Fixture {
 
     /// Whether the last sync of the only project read git's state.
     fn synced_with_git(&self) -> bool {
-        graphicle_runtime::store::Store::open(&self.root.join("data"))
+        graphicle_runtime::store::Store::open(self.root.join("data"))
             .unwrap()
             .read(|db| {
                 let text: String =
