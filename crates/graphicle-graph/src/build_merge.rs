@@ -10,7 +10,7 @@ use crate::{
     graph::Graph,
     paths,
     python_compat::{self, scalar_key},
-    security,
+    security, stored_paths,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -29,6 +29,7 @@ pub struct LoadedGraph {
     pub directed: bool,
 }
 pub fn load_existing_graph(path: &Path) -> Result<Option<LoadedGraph>> {
+    stored_paths::check_graph_file(path)?;
     if !path.exists() {
         return Ok(None);
     }
@@ -39,7 +40,7 @@ pub fn load_existing_graph(path: &Path) -> Result<Option<LoadedGraph>> {
             fsutil::path_string(path)
         )
     })?;
-    let data: Value = serde_json::from_str(&raw).map_err(|e| {
+    let mut data: Value = serde_json::from_str(&raw).map_err(|e| {
         format!(
             "Cannot read {} for incremental merge: {e}. Delete the file and run a full rebuild.",
             fsutil::path_string(path)
@@ -48,6 +49,8 @@ pub fn load_existing_graph(path: &Path) -> Result<Option<LoadedGraph>> {
     if !data.is_object() {
         return Err("Expected stored graph object".into());
     }
+    let home = stored_paths::Home::of(path.parent().unwrap_or(Path::new("")));
+    stored_paths::drop_remote_sources(&mut data, &home);
     let list = |k: &str| -> Result<Vec<Value>> {
         match data.get(k) {
             None => Ok(Vec::new()),

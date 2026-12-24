@@ -62,6 +62,47 @@
       "oracle_adaptation": "Four exact-context hunks to the pinned cluster.py: both `_split_community(G, nodes)` call sites pass `resolution`, the function gains `resolution: float = 1.0`, and it forwards `resolution=resolution` to `_partition`."
     }
   ],
+  "graphify/detect.py": [
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "A file reached through a link is judged by the file the link leads to as well as by its own name: a link to a secret file, to an ignored file or into .git is listed under skipped_sensitive, where upstream judges the link's name only. The library's file list and the reader for model requests do the same.",
+      "native_regression": "shipped_paths_tests::a_link_is_judged_by_the_file_it_leads_to; shipped_paths_tests::a_followed_folder_is_judged_by_where_it_lies",
+      "oracle_adaptation": "None; upstream reads the file behind the link."
+    },
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "load_manifest drops keys on another machine than the project's own share, and the manifest's other keys are not looked at through a link to one.",
+      "native_regression": "shipped_paths_tests::manifest_rows_on_another_machine_are_dropped",
+      "oracle_adaptation": "None; upstream looks at every key."
+    },
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "A Word table's gridBefore is limited to 16,384 columns as its gridSpan is, and the text of all tables of one document to the document's limit of unpacked bytes; a sheet is read from the cells it holds; a PDF whose stated sizes are out of range counts as unreadable.",
+      "native_regression": "shipped_paths_tests::numbers_in_a_word_table_are_limited; shipped_paths_tests::cells_far_apart_make_no_grid; detect_pdf::tests",
+      "oracle_adaptation": "None; ordinary documents read the same."
+    }
+  ],
+  "graphify/reflect.py": [
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "A learning entry's source on another machine, or below a .graphicle_root there, counts as missing: the entry is stale and the path is not looked at. The same rule holds for every reader of .graphicle_root and of a stored graph's source paths, which are blanked when they name another machine.",
+      "native_regression": "shipped_paths_tests::learning_sources_on_another_machine_are_stale; shipped_paths_tests::a_recorded_root_on_another_machine_is_not_taken; shipped_paths_tests::stored_sources_on_another_machine_are_not_resolved",
+      "oracle_adaptation": "None; upstream looks at the path."
+    }
+  ],
+  "graphify/global_graph.py": [
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "An external node whose id holds `::` gets the project's prefix like any other node, so it cannot replace a node of another project in the global graph; upstream keeps every external id.",
+      "native_regression": "shipped_paths_tests::an_external_node_does_not_take_another_projects_place",
+      "oracle_adaptation": "None; external ids made by Graphicle hold no `::`."
+    }
+  ],
   "graphify/extractors/apex.py": [
     {
       "url": "https://github.com/Graphify-Labs/graphify/pull/3278",

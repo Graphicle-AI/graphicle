@@ -139,6 +139,7 @@ impl GlobalStore {
             .map_err(crate::Error::from)
     }
     pub fn add(&mut self, source: &Path, tag: &str) -> Result<Value> {
+        crate::stored_paths::check_graph_file(source)?;
         if !source.exists() {
             return Err(format!(
                 "FileNotFoundError: graph not found: {}",
@@ -328,6 +329,8 @@ fn load_graph(path: &Path, limit: u64) -> Result<Graph> {
 fn load_graph_with_arcs(path: &Path, limit: u64) -> Result<Graph> {
     security::check_graph_file_size_cap_with(path, limit)?;
     let mut data = read_json(path)?;
+    let home = crate::stored_paths::Home::of(path.parent().unwrap_or(Path::new("")));
+    crate::stored_paths::drop_remote_sources(&mut data, &home);
     if data.get("links").is_none() && data.get("edges").is_some() {
         data["links"] = data["edges"].take();
     }

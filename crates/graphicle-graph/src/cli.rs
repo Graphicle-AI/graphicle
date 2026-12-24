@@ -362,6 +362,7 @@ pub fn load_as(
     direction: Option<bool>,
     multigraph: Option<bool>,
 ) -> Result<crate::graph::Graph> {
+    crate::stored_paths::check_graph_file(path)?;
     if !path.is_file() {
         return Err(graph_not_found(path).into());
     }
@@ -409,6 +410,7 @@ pub fn load_indexed(
     multigraph: Option<bool>,
     variant: crate::snapshot::Variant,
 ) -> Result<(crate::graph::Graph, crate::serve_search::SearchIndex)> {
+    crate::stored_paths::check_graph_file(path)?;
     if !path.is_file() {
         return Err(graph_not_found(path).into());
     }
@@ -430,6 +432,7 @@ pub fn prewarm_query_snapshot(path: &Path) {
     let variant = crate::snapshot::Variant::Query;
     if !crate::snapshot::enabled()
         || crate::extractors::evidence::min_level() > 0
+        || crate::stored_paths::check_graph_file(path).is_err()
         || crate::snapshot::path_for(path, variant).is_none()
         || !path.is_file()
     {

@@ -539,7 +539,7 @@ entry.
 |---|---|
 | `--transport http` | Serves streamable HTTP instead of stdio, at `http://127.0.0.1:8080/mcp` |
 | `--host HOST`, `--port N`, `--path /mcp` | Changes the address (defaults: 127.0.0.1, 8080, `/mcp`) |
-| `--api-key KEY` | Requires the key in an `X-API-Key` or `Authorization: Bearer` header. Better set it with `GRAPHICLE_MCP_API_KEY`: a key on the command line can be read by other users of the computer. Use a key whenever the server listens beyond loopback |
+| `--api-key KEY` | Requires the key in an `X-API-Key` or `Authorization: Bearer` header. Better set it with `GRAPHICLE_MCP_API_KEY`: a key on the command line can be read by other users of the computer. Use a key whenever the server listens beyond loopback: without one it prints a warning at the start |
 | `--json-response`, `--stateless`, `--session-timeout S` | Change the HTTP session behaviour |
 | `--watch [--root DIR]` | Keeps the graph in memory and applies each saved file at once, while the normal rebuild of `.graphicle/` runs in the background |
 | `--retrieval` | Adds the `retrieve_context` tool: ranked, cited source evidence within a token budget |
@@ -560,6 +560,10 @@ entry.
 
 The resources `graphicle-graph://report`, `stats`, `god-nodes`, `surprises`,
 `audit` and `questions` return the graph report and its summaries.
+
+A tool's `project_path` names another project on the same computer. A folder on
+another computer (`\\host\share\...`) is refused, except on the network share the
+served graph is on or the server was started with.
 
 ### Agent skills and hooks without MCP
 

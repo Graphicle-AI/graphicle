@@ -6,6 +6,7 @@ use crate::{
     cli_state::{ar, strings},
     git_run::{CheckedGit, GitUse},
     paths, serve_search as search,
+    stored_paths::{self, RecordedRoot},
 };
 use serde_json::{Value, json};
 use std::{
@@ -578,19 +579,14 @@ pub(crate) fn resolve_viz_show_hulls(
 }
 pub(crate) fn graph_root_for(gp: &Path) -> std::path::PathBuf {
     let parent = gp.parent().unwrap_or(Path::new(""));
-    if let Ok(bytes) = std::fs::read(parent.join(".graphicle_root"))
-        && let Ok(text) = std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+    // The marker can come with the repository: one that names another machine
+    // than the output folder's is not looked at (GHSA-g6c9-j4vm-mwq4).
+    if let Some(root) = stored_paths::root_marker(parent)
+        && root.is_absolute()
+        && let Ok(resolved) = crate::fsutil::resolve_missing(&root)
+        && stored_paths::Home::of(parent).is_dir(&resolved)
     {
-        let text = text.trim();
-        if !text.is_empty() {
-            let root = Path::new(text);
-            if root.is_absolute()
-                && let Ok(resolved) = crate::fsutil::resolve_missing(root)
-                && resolved.is_dir()
-            {
-                return resolved;
-            }
-        }
+        return resolved;
     }
     let output = Path::new(paths::OUT_DIR.as_str());
     let parts: Vec<_> = output
@@ -759,13 +755,33 @@ pub fn update(a: &Args, out: &mut Output) -> Result<()> {
             return Err(format!("unknown update option: --{key}").into());
         }
     }
-    let path = a.positional(0).map(expand).unwrap_or_else(|| {
-        fs::read_to_string(Path::new(paths::OUT_DIR.as_str()).join(".graphicle_root"))
-            .ok()
-            .map(|s| PathBuf::from(s.trim_start_matches('\u{feff}').trim()))
-            .unwrap_or(".".into())
-    });
-    if !path.exists() {
+    // A folder the user names, or the one the last build recorded, which a
+    // repository can ship: that one is not looked at on another machine.
+    let (path, found) = match a.positional(0).map(expand) {
+        Some(path) => {
+            let found = path.exists();
+            (path, found)
+        }
+        None => {
+            let out = Path::new(paths::OUT_DIR.as_str());
+            let path = match stored_paths::recorded_root(out) {
+                RecordedRoot::Folder(root) => root,
+                RecordedRoot::Missing => ".".into(),
+                RecordedRoot::Elsewhere(root) => {
+                    return Err(format!(
+                        "the folder recorded in {} is on another machine ({root}); \
+                         name the folder to update: {} update <path>",
+                        out.join(".graphicle_root").display(),
+                        crate::cli::program()
+                    )
+                    .into());
+                }
+            };
+            let found = stored_paths::Home::of(out).exists(&path);
+            (path, found)
+        }
+    };
+    if !found {
         return Err(format!("path not found: {}", path.display()).into());
     }
     out.line(format!(
@@ -853,6 +869,15 @@ pub fn watch(a: &Args, _out: &mut Output) -> Result<()> {
         eprintln!("{s}")
     })
 }
+/// The warning for a server that other computers can reach without a key.
+fn open_server_warning(listener: &std::net::TcpListener, key: Option<&str>) -> Option<String> {
+    let reachable = !listener.local_addr().is_ok_and(|at| at.ip().is_loopback());
+    (reachable && key.is_none_or(|key| key.trim().is_empty())).then(|| {
+        "warning: this server listens beyond this computer without a key: anyone who reaches \
+         it can read the graph. Set --api-key or GRAPHICLE_MCP_API_KEY."
+            .to_string()
+    })
+}
 pub fn serve(a: &Args, _out: &mut Output) -> Result<()> {
     // Opt-in: answer the CLI's read-only graph commands over a Unix socket
     // (see `serve_socket`) instead of serving MCP.
@@ -927,6 +952,9 @@ pub fn serve(a: &Args, _out: &mut Output) -> Result<()> {
         "Graphicle MCP listening on http://{}:{}{}",
         display_host, options.port, options.path
     );
+    if let Some(warning) = open_server_warning(&listener, options.api_key.as_deref()) {
+        eprintln!("{warning}");
+    }
     let server = Arc::new(crate::serve_http::HttpServer::new(
         Arc::new(server(&p)),
         options,
@@ -1110,6 +1138,18 @@ pub fn global(a: &Args, out: &mut Output) -> Result<()> {
     }
     Ok(())
 }
+/// An error when a folder to write in, one of a fixed name in the working
+/// folder that a repository can ship as a link, leads to another machine.
+fn refuse_leading_away(folder: &Path) -> Result<()> {
+    if crate::fsutil::chosen_folder_leads_away(folder) {
+        return Err(format!(
+            "{} leads to another machine through a symbolic link; nothing is written there",
+            folder.display()
+        )
+        .into());
+    }
+    Ok(())
+}
 pub fn misc(command: &str, a: &Args, out: &mut Output) -> Result<()> {
     match command {
         "save-result" => {
@@ -1130,15 +1170,12 @@ pub fn misc(command: &str, a: &Args, out: &mut Output) -> Result<()> {
                 outcome: a.get("outcome").map(str::to_string),
                 correction: a.get("correction").map(str::to_string),
             };
-            let p = crate::ingest::save_query_result(
-                q,
-                &answer,
-                &a.path(
-                    "memory-dir",
-                    Path::new(paths::OUT_DIR.as_str()).join("memory"),
-                ),
-                &options,
-            )?;
+            let memory = a.path(
+                "memory-dir",
+                Path::new(paths::OUT_DIR.as_str()).join("memory"),
+            );
+            refuse_leading_away(&memory)?;
+            let p = crate::ingest::save_query_result(q, &answer, &memory, &options)?;
             out.line(format!("Saved to {}", p.display()));
         }
         "reflect" => {
@@ -1146,12 +1183,20 @@ pub fn misc(command: &str, a: &Args, out: &mut Output) -> Result<()> {
                 "memory-dir",
                 Path::new(paths::OUT_DIR.as_str()).join("memory"),
             );
-            let output = a.path(
-                "out",
-                Path::new(paths::OUT_DIR.as_str()).join("reflections/LESSONS.md"),
-            );
+            let output = match a.get("out") {
+                Some(path) => expand(path),
+                None => {
+                    // Not over a file of that name behind a link in the
+                    // output folder.
+                    let out = Path::new(paths::OUT_DIR.as_str());
+                    stored_paths::check_output_folder(out)?;
+                    crate::fsutil::own_output_folder(out, &out.join("reflections"))
+                        .map_err(crate::Error::from)?;
+                    out.join("reflections/LESSONS.md")
+                }
+            };
             let graph = a.graph();
-            let graph = graph.exists().then_some(graph);
+            let graph = stored_paths::present(&graph).then_some(graph);
             let analysis = a.get("analysis").map(expand).or_else(|| {
                 graph
                     .as_ref()
@@ -1202,9 +1247,11 @@ pub fn misc(command: &str, a: &Args, out: &mut Output) -> Result<()> {
         }
         "add" => {
             let mut d = build::Diagnostics::default();
+            let folder = a.path("dir", "raw");
+            refuse_leading_away(&folder)?;
             let path = crate::ingest::Runtime::default().ingest(
                 a.require(0, "add <url>")?,
-                &a.path("dir", "raw"),
+                &folder,
                 &crate::ingest::CaptureOptions {
                     author: a.get("author").map(str::to_string),
                     contributor: a.get("contributor").map(str::to_string),
@@ -1240,9 +1287,10 @@ pub fn misc(command: &str, a: &Args, out: &mut Output) -> Result<()> {
         }
         "benchmark" => {
             let graph = a.positional(0).map(expand).unwrap_or_else(|| a.graph());
-            let words =
-                crate::install_fs::json_like(Path::new(".graphicle_detect.json"))["total_words"]
-                    .as_i64();
+            let detected = Path::new(".graphicle_detect.json");
+            let words = stored_paths::present(detected)
+                .then(|| crate::install_fs::json_like(detected)["total_words"].as_i64())
+                .flatten();
             let value = crate::benchmark::run_benchmark(Some(&graph), words, None, None)?;
             out.line(crate::benchmark::format_benchmark(&value, "utf-8"));
         }
@@ -1297,6 +1345,7 @@ pub fn misc(command: &str, a: &Args, out: &mut Output) -> Result<()> {
                 },
             )?;
             let dir = root.join(paths::OUT_DIR.as_str());
+            stored_paths::check_output_folder(&dir)?;
             fs::create_dir_all(&dir).map_err(crate::Error::from)?;
             if (0..3).any(|i| !ar(&result[i]).is_empty()) {
                 paths::write_output_json(
@@ -1579,5 +1628,15 @@ mod clone_url_tests {
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn a_server_open_to_other_computers_without_a_key_is_told() {
+        let bind = |host: &str| std::net::TcpListener::bind((host, 0)).unwrap();
+        assert!(super::open_server_warning(&bind("127.0.0.1"), None).is_none());
+        let open = bind("0.0.0.0");
+        assert!(super::open_server_warning(&open, None).is_some());
+        assert!(super::open_server_warning(&open, Some(" ")).is_some());
+        assert!(super::open_server_warning(&open, Some("key")).is_none());
     }
 }

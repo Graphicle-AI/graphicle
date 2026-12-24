@@ -54,19 +54,24 @@ mod dedup_strings;
 pub mod detect;
 mod detect_documents;
 mod detect_ignore;
+/// How deep a PDF's pages and forms nest, asked before its text is read.
+#[doc(hidden)]
+pub mod pdf_forms;
 /// The checks that keep a path a scanned repository names from reaching
 /// another machine (GHSA-g6c9-j4vm-mwq4), for the program as well.
 pub mod path_guard {
     pub use crate::agent_cli::Place;
     pub use crate::detect_ignore::git_dir_is_local;
     pub use crate::fsutil::{
-        GIT_SAFE_ARGS, chosen_folder_leads_away, forget_link_checks, is_unc_like, leaves_share,
-        link_points_remote, may_follow, may_look_at, read_local, resolve_missing, share_home,
+        GIT_SAFE_ARGS, forget_link_checks, is_unc_like, leaves_share, link_points_remote,
+        may_follow, may_look_at, read_local, resolve_missing, share_home,
     };
     pub use crate::install_fs::{Reach, project_file};
     pub use crate::git_run::{CheckedGit, GitUse};
+    pub use crate::stored_paths::{choose_folder, chosen_folder_leads_away, names_secret};
 }
 mod detect_manifest;
+mod detect_pdf;
 mod detect_types;
 pub mod diagnostics;
 pub mod diagnostics_report;
@@ -188,7 +193,6 @@ pub mod serve_text;
 pub mod session;
 /// Saved query snapshots of built graphs and search indexes.
 pub mod snapshot;
-#[allow(dead_code)]
 mod stored_paths;
 pub mod swift_dispatch;
 pub mod symbol_resolution;
@@ -209,6 +213,8 @@ mod win;
 
 #[cfg(test)]
 mod hardening_tests;
+#[cfg(test)]
+mod shipped_paths_tests;
 
 // The original package exposes these operations at its top-level API.
 // Native linking replaces its lazy Python import mechanism.

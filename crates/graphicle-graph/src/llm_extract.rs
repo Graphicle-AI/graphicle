@@ -573,13 +573,16 @@ pub fn reconcile_failed(
         .iter()
         .map(|p| llm::resolved_against_root(&p.to_string_lossy(), root))
         .collect();
+    let home = crate::stored_paths::Home::of(root);
     let out_of_scope = |n: &Value| {
         n["source_file"]
             .as_str()
             .filter(|s| !s.is_empty())
             .is_some_and(|sf| {
                 let p = llm::resolved_against_root(sf, root);
-                p.is_file() && !resolved.contains(&p)
+                // A file on another machine was not dispatched either; it is
+                // not looked at to find out (GHSA-g6c9-j4vm-mwq4).
+                !home.admits(&p) || (home.is_file(&p) && !resolved.contains(&p))
             })
     };
     let mut ids = BTreeSet::new();

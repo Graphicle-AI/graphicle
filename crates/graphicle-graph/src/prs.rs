@@ -437,7 +437,7 @@ fn render_prs(
                 ..Default::default()
             });
         };
-        if graph_path.exists() {
+        if crate::stored_paths::present(&graph_path) {
             attach_graph_impact(
                 commands,
                 std::slice::from_mut(&mut pr),
@@ -455,7 +455,7 @@ fn render_prs(
     }
     // Graph impact is expensive (concurrent `gh pr diff` calls): only triage
     // and conflict detection need it.
-    let labels = if graph_path.exists() && (do_triage || conflicts) {
+    let labels = if crate::stored_paths::present(&graph_path) && (do_triage || conflicts) {
         attach_graph_impact(
             commands,
             &mut prs,

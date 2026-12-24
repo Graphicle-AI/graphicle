@@ -5,7 +5,7 @@ use crate::{
     cli::{Args, Output, expand},
     cluster, export,
     graph::Graph,
-    paths,
+    paths, stored_paths,
 };
 use serde_json::{Value, json};
 use std::{
@@ -57,12 +57,15 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
         let p = expand(p);
         path = if p.extension().is_some_and(|s| s == "json") {
             p
-        } else if p.join("graph.json").exists() {
+        } else if stored_paths::present(&p.join("graph.json")) {
             p.join("graph.json")
         } else {
             p.join(paths::OUT_DIR.as_str()).join("graph.json")
         };
     }
+    // Nothing is read through a link to another machine, in the graph file's
+    // place or beside it (GHSA-g6c9-j4vm-mwq4).
+    stored_paths::check_graph_file(&path)?;
     let dir = path.parent().unwrap_or(Path::new("."));
     let labels_path = a.path("labels", dir.join(".graphicle_labels.json"));
     let report_path = a.path("report", dir.join("GRAPH_REPORT.md"));
@@ -85,6 +88,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
     }
     let mut raw: Value = serde_json::from_slice(&fs::read(&path).map_err(crate::Error::from)?)
         .map_err(crate::Error::from)?;
+    stored_paths::drop_remote_sources(&mut raw, &stored_paths::Home::of(dir));
     // A graph.json written before 0.9.92 exports as a newer one does
     // (`build::mark_parallel_links`); upstream's export honours the flag.
     crate::build::mark_parallel_links(&mut raw);
@@ -102,10 +106,15 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
     if let Some(h) = hyperedges {
         g.attributes["hyperedges"] = h;
     }
-    let analysis = crate::install_fs::json_like(&a.path(
+    let analysis = a.path(
         "analysis",
         Path::new(paths::OUT_DIR.as_str()).join(".graphicle_analysis.json"),
-    ));
+    );
+    let analysis = if stored_paths::present(&analysis) {
+        crate::install_fs::json_like(&analysis)
+    } else {
+        json!({})
+    };
     let mut comm = partition(&analysis["communities"]);
     let mut cohesion = analysis["cohesion"]
         .as_object()

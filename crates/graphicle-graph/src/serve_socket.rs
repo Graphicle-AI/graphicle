@@ -166,6 +166,9 @@ struct FileStamp {
 }
 impl FileStamp {
     fn of(path: &Path) -> Option<Self> {
+        // Not through a link to another machine: the command itself refuses
+        // the file (GHSA-g6c9-j4vm-mwq4).
+        crate::stored_paths::check_graph_file(path).ok()?;
         let meta = std::fs::metadata(path).ok()?;
         #[cfg(unix)]
         let (inode, device, changed) = {

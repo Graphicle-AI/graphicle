@@ -2,13 +2,13 @@
 // Upstream: graphify/detect.py
 //! Native Office/PDF readers used by the translated discovery pipeline.
 use crate::{Result, fsutil, google_workspace, paths};
-use calamine::{Data, Reader, Xlsx, open_workbook};
+use calamine::{Cell, Data, DataRef, Reader, Xlsx, XlsxError, open_workbook};
 use roxmltree::Node;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
-    io::Read,
+    io::{BufReader, Read},
     path::{Path, PathBuf},
 };
 
@@ -277,16 +277,10 @@ pub fn docx_to_markdown(path: &Path, limits: DocumentLimits) -> String {
         // the heading it belongs to.
         let mut blocks = Vec::new();
         docx_blocks(body, &mut blocks);
+        let mut rendered = Rendered::new(limits);
         for block in blocks {
             if docx_is(block, "tbl") {
-                let rows = docx_table_rows(block)?;
-                if let Some(first) = rows.first() {
-                    lines.push(format!("| {} |", first.join(" | ")));
-                    lines.push(format!("| {} |", vec!["---"; first.len()].join(" | ")));
-                    for row in rows.iter().skip(1) {
-                        lines.push(format!("| {} |", row.join(" | ")));
-                    }
-                }
+                docx_table_lines(block, &mut rendered, &mut lines)?;
                 continue;
             }
             let para = block;
@@ -316,20 +310,70 @@ pub fn docx_to_markdown(path: &Path, limits: DocumentLimits) -> String {
     };
     convert().unwrap_or_default()
 }
-/// python-docx `Table.rows` / `_Row.cells`: each row's cells with a horizontal
-/// span repeated per grid column and a vertical-merge continuation reading the
-/// cell above; each cell as `docx_cell_markdown`.
-fn docx_table_rows(table: Node<'_, '_>) -> Result<Vec<Vec<String>>> {
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut above: Vec<String> = Vec::new();
+/// The most columns of a table row: a spreadsheet's (Word allows 63). A
+/// document states spans as numbers, which become cells.
+const MAX_COLUMNS: usize = 16384;
+/// The text a document's tables have been rendered to so far, refused past
+/// the limit of the document's own size unpacked: a span or a shared text
+/// repeats a cell without the file growing.
+struct Rendered {
+    bytes: u64,
+    limit: u64,
+}
+impl Rendered {
+    fn new(limits: DocumentLimits) -> Self {
+        Self {
+            bytes: 0,
+            limit: limits.decompressed_bytes,
+        }
+    }
+    /// Count `cells` cells of `text`, before they are written.
+    fn add(&mut self, text: &str, cells: usize) -> Result<()> {
+        let bytes = (text.len() as u64 + 3).saturating_mul(cells as u64);
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > self.limit {
+            return Err("rendered table text cap".into());
+        }
+        Ok(())
+    }
+}
+/// `| a | b |` of the cells of one row.
+fn table_line<'a>(cells: impl Iterator<Item = &'a str>) -> String {
+    let mut line = String::from("|");
+    let mut empty = true;
+    for cell in cells {
+        line.push(' ');
+        line.push_str(cell);
+        line.push_str(" |");
+        empty = false;
+    }
+    if empty {
+        line.push_str("  |");
+    }
+    line
+}
+/// python-docx `Table.rows` / `_Row.cells` as Markdown lines: each row's cells
+/// with a horizontal span repeated per grid column and a vertical-merge
+/// continuation reading the cell above; each cell as `docx_cell_markdown`.
+/// The first row is the header.
+fn docx_table_lines(
+    table: Node<'_, '_>,
+    rendered: &mut Rendered,
+    lines: &mut Vec<String>,
+) -> Result<()> {
+    let mut above: Vec<std::rc::Rc<str>> = Vec::new();
+    let mut header = true;
     for row in table.children().filter(|n| docx_is(*n, "tr")) {
         let before = child(row, "trPr")
             .and_then(|n| child(n, "gridBefore"))
             .and_then(|n| attr(n, "val"))
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0);
-        let mut cells = Vec::new();
-        let mut grid = vec![String::new(); before];
+        if before > MAX_COLUMNS {
+            return Err("Invalid DOCX grid offset".into());
+        }
+        let empty: std::rc::Rc<str> = "".into();
+        let mut grid = vec![empty.clone(); before];
         for cell in row.children().filter(|n| docx_is(*n, "tc")) {
             let props = child(cell, "tcPr");
             let span = props
@@ -337,24 +381,29 @@ fn docx_table_rows(table: Node<'_, '_>) -> Result<Vec<Vec<String>>> {
                 .and_then(|n| attr(n, "val"))
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(1);
-            if span > 16384 {
+            if span > MAX_COLUMNS || grid.len() + span > 2 * MAX_COLUMNS {
                 return Err("Invalid DOCX grid span".into());
             }
             let continuation = props
                 .and_then(|n| child(n, "vMerge"))
                 .is_some_and(|n| attr(n, "val") != Some("restart"));
             let content = if continuation {
-                above.get(grid.len()).cloned().unwrap_or_default()
+                above.get(grid.len()).cloned().unwrap_or(empty.clone())
             } else {
-                docx_cell_markdown(cell)
+                docx_cell_markdown(cell).into()
             };
-            cells.extend(std::iter::repeat_n(content.clone(), span));
+            rendered.add(&content, span)?;
             grid.extend(std::iter::repeat_n(content, span));
         }
+        let cells = &grid[before..];
+        lines.push(table_line(cells.iter().map(|cell| &**cell)));
+        if header {
+            lines.push(table_line(cells.iter().map(|_| "---")));
+            header = false;
+        }
         above = grid;
-        rows.push(cells);
     }
-    Ok(rows)
+    Ok(())
 }
 fn sheet_dimensions(path: &Path) -> HashMap<String, u32> {
     // Retain explicitly stored empty trailing columns; Calamine's used range
@@ -448,48 +497,82 @@ fn cell_string(value: &Data) -> String {
         _ => value.to_string(),
     }
 }
+/// The non-empty cells of a sheet in row and column order, a cell given twice
+/// in the order the sheet gives it; none for a chart or another part that is
+/// no worksheet.
+fn sheet_cells<'a>(
+    workbook: &'a mut Xlsx<BufReader<File>>,
+    name: &str,
+) -> Result<Vec<Cell<DataRef<'a>>>> {
+    let mut reader = match workbook.worksheet_cells_reader(name) {
+        Ok(reader) => reader,
+        Err(XlsxError::NotAWorksheet(_)) => return Ok(vec![]),
+        Err(e) => return Err(e.into()),
+    };
+    let mut cells = Vec::new();
+    while let Some(cell) = reader.next_cell().map_err(crate::Error::from)? {
+        if !matches!(cell.get_value(), DataRef::Empty) {
+            cells.push(cell);
+        }
+    }
+    cells.sort_by_key(Cell::get_position);
+    Ok(cells)
+}
 pub fn xlsx_to_markdown(path: &Path, limits: DocumentLimits) -> String {
     if !zip_within_caps(path, limits) {
         return String::new();
     }
     let convert = || -> Result<String> {
-        let mut workbook: Xlsx<_> =
-            open_workbook(path).map_err(|e: calamine::XlsxError| e.to_string())?;
+        let mut workbook: Xlsx<_> = open_workbook(path).map_err(|e: XlsxError| e.to_string())?;
         let dimensions = sheet_dimensions(path);
         let mut sections = Vec::new();
-        let mut emitted = 0u64;
+        let mut rendered = Rendered::new(limits);
         for name in workbook.sheet_names().to_vec() {
-            let range = workbook
-                .worksheet_range(&name)
-                .map_err(crate::Error::from)?;
-            let Some((_, first_col)) = range.start() else {
+            // The cells the sheet holds, not calamine's range of them: that
+            // has an entry for each cell between the first and the last, and
+            // two cells far apart make one of 100 million.
+            let cells = sheet_cells(&mut workbook, &name)?;
+            let position = |cell: &Cell<DataRef<'_>>| cell.get_position();
+            let Some(last_col) = cells.iter().map(|cell| position(cell).1).max() else {
                 continue;
             };
             let width = dimensions
                 .get(&name)
                 .copied()
                 .unwrap_or(0)
-                .max(range.end().map_or(0, |(_, c)| c + 1));
-            let mut rows = Vec::new();
-            for row in range.rows() {
-                if row.iter().all(|c| matches!(c, Data::Empty)) {
-                    continue;
+                .max(last_col.saturating_add(1)) as usize;
+            sections.push(format!("## Sheet: {name}"));
+            for (index, row) in cells
+                .chunk_by(|a, b| position(a).0 == position(b).0)
+                .enumerate()
+            {
+                let mut line = String::new();
+                let mut written = 0;
+                let mut row = row.iter().peekable();
+                while let Some(cell) = row.next() {
+                    // A cell given twice has its last value.
+                    if row
+                        .peek()
+                        .is_some_and(|next| position(next) == position(cell))
+                    {
+                        continue;
+                    }
+                    let column = position(cell).1 as usize;
+                    rendered.add("", column - written)?;
+                    line.extend(std::iter::repeat_n("|  ", column - written));
+                    let text = cell_string(&cell.get_value().clone().into());
+                    rendered.add(&text, 1)?;
+                    line.push_str("| ");
+                    line.push_str(&text);
+                    line.push(' ');
+                    written = column + 1;
                 }
-                let mut values = vec![String::new(); first_col as usize];
-                values.extend(row.iter().map(cell_string));
-                values.resize(width as usize, String::new());
-                emitted += values.iter().map(|v| v.len() as u64 + 3).sum::<u64>();
-                if emitted > limits.decompressed_bytes {
-                    return Err("XLSX rendered text cap".into());
-                }
-                rows.push(values);
-            }
-            if let Some(first) = rows.first() {
-                sections.push(format!("## Sheet: {name}"));
-                sections.push(format!("| {} |", first.join(" | ")));
-                sections.push(format!("| {} |", vec!["---"; first.len()].join(" | ")));
-                for row in rows.iter().skip(1) {
-                    sections.push(format!("| {} |", row.join(" | ")));
+                rendered.add("", width - written)?;
+                line.extend(std::iter::repeat_n("|  ", width - written));
+                line.push('|');
+                sections.push(line);
+                if index == 0 {
+                    sections.push(table_line(std::iter::repeat_n("---", width)));
                 }
             }
         }
@@ -612,44 +695,56 @@ pub fn xlsx_extract_structure(path: &Path, limits: DocumentLimits) -> Value {
             .into_iter()
             .cloned()
             .collect::<Vec<_>>();
+        // The rows that hold a table's header, from the cells the sheet has: a
+        // table's stated range can name every cell of a sheet.
+        let header_rows = table_names
+            .iter()
+            .filter_map(|table| Some(header_ranges.get(table)?.0))
+            .collect::<HashSet<_>>();
+        let cells = if table_names.is_empty() {
+            BTreeMap::new()
+        } else {
+            match sheet_cells(&mut workbook, &name) {
+                Ok(cells) => cells
+                    .into_iter()
+                    .filter(|cell| header_rows.contains(&cell.get_position().0))
+                    .map(|cell| (cell.get_position(), Data::from(cell.get_value().clone())))
+                    .collect::<BTreeMap<_, _>>(),
+                Err(_) => continue,
+            }
+        };
         for table_name in table_names {
-            if workbook.table_by_name(&table_name).is_ok() {
-                let id = structure_id(&[&stem, &name, &table_name]);
-                if seen.insert(id.clone()) {
-                    nodes.push(node(&id, &table_name));
-                }
-                edges.push(edge(&sheet, &id));
-                // Read actual cells from the first row of the table reference.
-                // Table metadata may retain old names after a header is edited.
-                let headers = header_ranges
-                    .get(&table_name)
-                    .and_then(|&(row, left, right)| {
-                        workbook.worksheet_range(&name).ok().map(|range| {
-                            (left..=right)
-                                .filter_map(|column| {
-                                    let cell = range.get_value((row, column))?;
-                                    let present = match cell {
-                                        Data::Empty => false,
-                                        Data::Bool(v) => *v,
-                                        Data::Int(v) => *v != 0,
-                                        Data::Float(v) => *v != 0.0,
-                                        Data::String(v) => !v.is_empty(),
-                                        _ => true,
-                                    };
-                                    present.then(|| cell_string(cell))
-                                })
-                                .collect::<Vec<_>>()
+            let id = structure_id(&[&stem, &name, &table_name]);
+            if seen.insert(id.clone()) {
+                nodes.push(node(&id, &table_name));
+            }
+            edges.push(edge(&sheet, &id));
+            // Read actual cells from the first row of the table reference.
+            // Table metadata may retain old names after a header is edited.
+            let headers = header_ranges
+                .get(&table_name)
+                .map(|&(row, left, right)| {
+                    cells
+                        .range((row, left)..=(row, right))
+                        .filter(|(_, cell)| match cell {
+                            Data::Empty => false,
+                            Data::Bool(v) => *v,
+                            Data::Int(v) => *v != 0,
+                            Data::Float(v) => *v != 0.0,
+                            Data::String(v) => !v.is_empty(),
+                            _ => true,
                         })
-                    })
-                    .unwrap_or_default();
-                for header in headers {
-                    if !header.is_empty() {
-                        let cid = structure_id(&[&stem, &table_name, &header]);
-                        if seen.insert(cid.clone()) {
-                            nodes.push(node(&cid, &header));
-                        }
-                        edges.push(edge(&id, &cid));
+                        .map(|(_, cell)| cell_string(cell))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            for header in headers {
+                if !header.is_empty() {
+                    let cid = structure_id(&[&stem, &table_name, &header]);
+                    if seen.insert(cid.clone()) {
+                        nodes.push(node(&cid, &header));
                     }
+                    edges.push(edge(&id, &cid));
                 }
             }
         }
@@ -664,7 +759,11 @@ pub fn extract_pdf_text(path: &Path, limits: DocumentLimits) -> String {
     if !file_within_size_cap(path, limits.raw_bytes) {
         return String::new();
     }
-    let error = match std::panic::catch_unwind(|| pdf_extract::extract_text_by_pages(path)) {
+    let read = || {
+        let bytes = fs::read(path).map_err(|e| format!("PDF error: IO error: {e}"))?;
+        crate::detect_pdf::text_by_pages(&bytes)
+    };
+    let error = match std::panic::catch_unwind(read) {
         Ok(Ok(pages)) => {
             return pages
                 .into_iter()
@@ -672,7 +771,7 @@ pub fn extract_pdf_text(path: &Path, limits: DocumentLimits) -> String {
                 .collect::<Vec<_>>()
                 .join("\n");
         }
-        Ok(Err(error)) => error.to_string(),
+        Ok(Err(error)) => error,
         Err(panic) => panic
             .downcast_ref::<&str>()
             .map(|s| (*s).to_owned())

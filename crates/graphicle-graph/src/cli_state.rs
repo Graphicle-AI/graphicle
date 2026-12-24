@@ -1,7 +1,10 @@
 // Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/__main__.py, graphify/cli.py
 //! Incremental extraction bookkeeping and conservative stale-source pruning.
-use crate::{Result, build, paths};
+use crate::{
+    Result, build, paths,
+    stored_paths::{self, Home},
+};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -115,11 +118,21 @@ pub fn stamped(
     }
     Value::Object(out)
 }
+/// A stored graph.json. It can come with the repository: it is not read
+/// through a link to another machine, and a source it names there is blanked
+/// ([`stored_paths::drop_remote_sources`]).
 pub fn read_graph(path: &Path) -> Result<Value> {
+    stored_paths::check_graph_file(path)?;
     crate::security::check_own_graph_size_cap(path)?;
-    serde_json::from_slice(&std::fs::read(path).map_err(crate::Error::from)?)
+    let mut data = serde_json::from_slice(&std::fs::read(path).map_err(crate::Error::from)?)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))
-        .map_err(crate::Error::from)
+        .map_err(crate::Error::from)?;
+    stored_paths::drop_remote_sources(&mut data, &graph_home(path));
+    Ok(data)
+}
+/// What the paths in the graph file `path` may name.
+fn graph_home(path: &Path) -> Home {
+    Home::of(path.parent().unwrap_or(Path::new("")))
 }
 pub fn stale_sources(
     graph: &Path,
@@ -178,6 +191,7 @@ pub fn stale_sources_in(
             .any(|s| exact.contains(s) || prefixes.iter().any(|pref| s.starts_with(pref)))
             || crate::detect_types::is_sensitive(p)
     };
+    let home = Home::of(&root);
     let (mut checked, mut stale, mut kept) = (BTreeSet::new(), vec![], 0);
     for node in ar(&data["nodes"]) {
         let Some(sf) = node["source_file"].as_str().filter(|s| !s.is_empty()) else {
@@ -187,11 +201,14 @@ pub fn stale_sources_in(
             continue;
         }
         let p = Path::new(sf);
+        if !home.admits(p) {
+            continue;
+        }
         // A converted Office document outside the scan root is stored by the
         // file name of its sidecar (`extract_normalize::portable_spelling`),
         // unless the root holds a file of that name: while the scan lists the
         // sidecar, the document is in the corpus and nothing left it.
-        if !p.is_absolute() && !sf.contains(['/', '\\']) && !root.join(sf).exists() {
+        if !p.is_absolute() && !sf.contains(['/', '\\']) && !home.exists(&root.join(sf)) {
             let sidecar = crate::detect_ignore::absolute_lexical(&converted.join(sf));
             if seen.contains(&npath(&sidecar)) || seen.contains(&npath(&resolve(&sidecar))) {
                 continue;
@@ -219,7 +236,7 @@ pub fn stale_sources_in(
         {
             continue;
         }
-        let alive = inside.iter().filter(|p| p.exists()).collect::<Vec<_>>();
+        let alive = inside.iter().filter(|p| home.exists(p)).collect::<Vec<_>>();
         if !alive.is_empty() {
             if alive.iter().all(|p| excluded(p)) {
                 stale.push(sf.into());
@@ -274,6 +291,7 @@ pub fn zero_sources(
             .parent()
             .unwrap_or(Path::new(".")),
     );
+    let home = Home::of(&root);
     let mut present = BTreeSet::new();
     let mut items = ar(&data["nodes"]).to_vec();
     if semantic {
@@ -287,7 +305,7 @@ pub fn zero_sources(
         present.insert(paths::nfc(sf));
         let p = Path::new(sf);
         if p.is_absolute() {
-            present.insert(npath(&resolve(p)));
+            present.insert(npath(&home.resolved(p)));
         } else {
             for base in [&root, &out] {
                 present.insert(npath(&anchored(base, &sf.replace('\\', "/"))));
@@ -519,6 +537,7 @@ pub fn placeholder_stale_sources(
     let manifest = crate::fsutil::read_local(manifest)
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let home = Home::of(&root);
     let rel = |value: &str| -> String {
         let p = Path::new(value);
         let full = if p.is_absolute() {
@@ -526,7 +545,7 @@ pub fn placeholder_stale_sources(
         } else {
             root.join(p)
         };
-        let text = match resolve(&full).strip_prefix(&root) {
+        let text = match home.resolved(&full).strip_prefix(&root) {
             Ok(r) => r.to_string_lossy().replace('\\', "/"),
             Err(_) => value.to_string(),
         };

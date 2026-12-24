@@ -195,16 +195,24 @@ pub fn unquote_git_path(name: &str) -> PathBuf {
     path_from_bytes(&out)
 }
 pub fn saved_root(cwd: &Path, out: &Path) -> (PathBuf, Option<String>) {
-    let raw = fs::read_to_string(out.join(".graphicle_root")).unwrap_or_default();
-    let raw = raw.trim_start_matches('\u{feff}').trim();
-    if raw.is_empty() {
-        return (cwd.to_path_buf(), None);
-    }
-    let candidate = cwd.join(raw);
+    use crate::stored_paths::{Home, RecordedRoot, recorded_root};
+    let (candidate, raw) = match recorded_root(out) {
+        RecordedRoot::Missing => return (cwd.to_path_buf(), None),
+        RecordedRoot::Folder(root) => (Some(cwd.join(&root)), root.display().to_string()),
+        RecordedRoot::Elsewhere(root) => (None, root),
+    };
     let root = crate::extractors::resolution::resolved(cwd);
-    match candidate.canonicalize() {
+    let home = Home::of(cwd);
+    // Made canonical only when neither its text nor a link on the way leads
+    // to another machine (GHSA-g6c9-j4vm-mwq4).
+    match candidate
+        .filter(|candidate| home.may_follow(candidate))
+        .map(|candidate| (candidate.canonicalize(), candidate))
+    {
         // `canonicalize` is verbatim (`\\?\C:\...`) on Windows and the root is not.
-        Ok(p) if p.is_dir() && crate::fsutil::path_starts_with(&p, &root) => (candidate, None),
+        Some((Ok(p), candidate)) if p.is_dir() && crate::fsutil::path_starts_with(&p, &root) => {
+            (candidate, None)
+        }
         _ => (
             cwd.to_path_buf(),
             Some(format!(
@@ -360,9 +368,12 @@ pub fn run_rebuild(
     }
     let out = root.join(paths::OUT_DIR.as_str());
     let memory = out.join("memory");
-    if fs::read_dir(&memory).is_ok_and(|mut it| {
-        it.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|s| s == "md")))
-    }) {
+    // The lessons are not written through a link in the output folder.
+    if crate::fsutil::own_output_folder(&out, &out.join("reflections")).is_ok()
+        && fs::read_dir(&memory).is_ok_and(|mut it| {
+            it.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|s| s == "md")))
+        })
+    {
         let graph = out.join("graph.json");
         let _ = crate::reflect::reflect(
             &memory,

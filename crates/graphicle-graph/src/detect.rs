@@ -71,6 +71,54 @@ impl Default for Detector {
         }
     }
 }
+/// Where the listed file `p` lies when a link leads there, at its own name or
+/// at a folder above it below the scan root; `None` when it lies where it is
+/// listed. `dirs` holds the listed folders, resolved
+/// ([`ig::resolves_under_resolved_root`]).
+fn behind_link(p: &Path, dirs: &HashMap<PathBuf, PathBuf>) -> Option<PathBuf> {
+    let parent = p.parent()?;
+    let plain = dirs.get(parent).is_some_and(|dir| dir == parent) && !fsutil::is_link(p);
+    if plain {
+        return None;
+    }
+    fsutil::resolve_missing(p).ok().filter(|real| real != p)
+}
+/// `real`, a resolved path in the folder `root`, with the names its parts
+/// have on disk: a link may spell its target `PRIVATE/plan.md` where names
+/// are compared without regard to case, and the rules name `private/`.
+/// `None` when that is how it is spelled.
+pub(crate) fn as_on_disk(real: &Path, root: &Path) -> Option<PathBuf> {
+    let on_disk = fsutil::plain(&real.canonicalize().ok()?);
+    let disk_root = fsutil::plain(&root.canonicalize().ok()?);
+    let spelled = root.join(on_disk.strip_prefix(disk_root).ok()?);
+    (spelled != real).then_some(spelled)
+}
+/// Whether `path` lies in a `.git` folder below `root`: git's own files, a
+/// remote's address with a password in it among them, are never listed.
+fn in_git_folder(path: &Path, root: &Path) -> bool {
+    path.strip_prefix(root)
+        .is_ok_and(|rel| rel.components().any(|part| part.as_os_str() == ".git"))
+}
+/// Whether a link on the way to `path`, a file in the scanned folder of
+/// `rules`, leads to a file the secret-file filter or the ignore rules keep
+/// out of a scan.
+pub(crate) fn leads_to_hidden_file(
+    path: &Path,
+    rules: &mut IgnoreState,
+    warnings: &mut EncodingWarnings,
+) -> bool {
+    fsutil::resolve_missing(path)
+        .ok()
+        .filter(|real| real != path)
+        .is_some_and(|real| {
+            let on_disk = as_on_disk(&real, &rules.root);
+            std::iter::once(real).chain(on_disk).any(|real| {
+                is_sensitive(&real)
+                    || in_git_folder(&real, &rules.root)
+                    || rules.predicate(&real, warnings).unwrap_or(true)
+            })
+        })
+}
 struct Walk {
     memory: PathBuf,
     configured_output: PathBuf,
@@ -229,6 +277,7 @@ impl Detector {
             .sum())
     }
     pub fn detect(&mut self, root: &Path, options: &DetectOptions) -> Result<Value> {
+        crate::stored_paths::choose_folder(root);
         let root = fsutil::resolve_missing(root).map_err(crate::Error::from)?;
         // The project's extension->language declarations (0.9.87, #2961)
         // shape classification for this scan.
@@ -361,6 +410,24 @@ impl Detector {
                     }
                     if is_sensitive(p) {
                         return Checked::Sensitive(path);
+                    }
+                    // A file reached through a link is judged by where the
+                    // link leads as well: `docs/notes.md -> ../.env` is
+                    // `.env`, and a link to an ignored file is ignored.
+                    let mut hidden = |real: &Path| {
+                        is_sensitive(real)
+                            || in_git_folder(real, &rules.root)
+                            || (!(in_memory
+                                && fsutil::path_string(real).starts_with(&memory_prefix))
+                                && rules.is_scan_ignored_with(real, caches))
+                    };
+                    if let Some(real) = behind_link(p, dirs)
+                        && (hidden(&real)
+                            || as_on_disk(&real, &rules.root).is_some_and(|real| hidden(&real)))
+                    {
+                        return Checked::Sensitive(format!(
+                            "{path} [link to a sensitive or ignored file]"
+                        ));
                     }
                     // These lock files can move JS/TS edges without changing
                     // source bytes: tracked for the manifest, outside the

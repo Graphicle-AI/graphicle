@@ -516,6 +516,7 @@ pub fn patch_with(
 impl LiveGraph {
     /// Serve `graph_path` for the repository at `root`.
     pub fn new(graph_path: &Path, root: &Path) -> Result<Arc<Self>> {
+        crate::stored_paths::choose_folder(root);
         let graph_path = crate::extractors::resolution::resolved(graph_path);
         let root = crate::extractors::resolution::resolved(root);
         let out = graph_path
@@ -652,8 +653,13 @@ impl LiveGraph {
                 if !crate::fsutil::may_follow(p) {
                     return true;
                 }
+                // Nor is a file whose name, or that of the file a link leads
+                // to, a scan keeps out.
                 !ignore.predicate(p, &mut warnings).unwrap_or(false)
-                    && (!watch::present(p) || watch::is_code(p))
+                    && (!watch::present(p)
+                        || (watch::is_code(p)
+                            && !crate::detect::is_sensitive(p)
+                            && !crate::detect::leads_to_hidden_file(p, &mut ignore, &mut warnings)))
             })
             .collect()
     }

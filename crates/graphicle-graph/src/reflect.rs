@@ -12,7 +12,12 @@ pub struct ReflectOptions<'a> {
     pub half_life: f64,
     pub min_corroboration: i64,
 }
-use crate::{Result, decimal_data, fsutil, python_compat, python_datetime::DateTime, python_json};
+use crate::{
+    Result, decimal_data, fsutil, python_compat,
+    python_datetime::DateTime,
+    python_json,
+    stored_paths::{self, Home},
+};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -74,13 +79,20 @@ fn parent(path: &Path) -> &Path {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
 }
+/// The text of a file in the output folder (or one the user names), never
+/// read through a link to another machine (GHSA-g6c9-j4vm-mwq4).
 fn read_text(path: &Path) -> std::io::Result<String> {
-    fs::read_to_string(path).map(|s| s.replace("\r\n", "\n").replace('\r', "\n"))
+    let text = String::from_utf8(fsutil::read_chosen(path)?)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str(&read_text(path).ok()?).ok()
 }
 fn md_files(directory: &Path) -> Vec<PathBuf> {
+    if fsutil::chosen_folder_leads_away(directory) {
+        return vec![];
+    }
     let mut files: Vec<_> = fs::read_dir(directory)
         .into_iter()
         .flatten()
@@ -266,7 +278,7 @@ pub fn load_node_community(
     analysis_path: &Path,
     labels_path: &Path,
 ) -> Result<Option<Value>> {
-    if !graph_path.exists() || !analysis_path.exists() {
+    if !stored_paths::present(graph_path) || !stored_paths::present(analysis_path) {
         return Ok(None);
     }
     let Some(analysis) = read_json(analysis_path) else {
@@ -719,6 +731,9 @@ pub fn render_lessons_md(aggregate: &Value) -> Result<String> {
     Ok(out.join("\n").trim_end_matches('\n').to_owned() + "\n")
 }
 fn mtime(path: &Path) -> Option<f64> {
+    if fsutil::chosen_folder_leads_away(path) {
+        return None;
+    }
     let time = fs::metadata(path).ok()?.modified().ok()?;
     Some(match time.duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_secs_f64(),
@@ -791,22 +806,25 @@ pub fn resolve_canonical_id(
         .filter(|v| v.len() == 1)
         .map(|v| v[0].clone())
 }
+/// The file the stored `source` of a node of `graph` names, when it is there.
+/// The graph, its `.graphicle_root` and its learning sidecar can come with the
+/// repository: a source or a folder on another machine than the graph's is
+/// not looked at (GHSA-g6c9-j4vm-mwq4).
 pub fn resolve_source_path(source: &str, graph: &Path) -> Option<PathBuf> {
     if source.is_empty() {
         return None;
     }
-    let path = Path::new(source);
-    if path.is_absolute() {
-        return path.is_file().then(|| path.to_path_buf());
-    }
     let output = parent(graph);
-    let mut candidates = Vec::new();
-    if let Ok(marker) = read_text(&output.join(".graphicle_root")) {
-        let marker = strip(marker.strip_prefix('\u{feff}').unwrap_or(&marker));
-        if !marker.is_empty() {
-            candidates.push(PathBuf::from(marker));
-        }
+    let home = Home::of(output);
+    let path = Path::new(source);
+    if !home.admits(path) {
+        return None;
     }
+    if path.is_absolute() {
+        return home.is_file(path).then(|| path.to_path_buf());
+    }
+    let mut candidates = Vec::new();
+    candidates.extend(stored_paths::root_marker(output));
     if output.file_name().is_some_and(|s| {
         s == crate::paths::DEFAULT_OUT_DIR || s == crate::paths::OUT_DIR_NAME.as_str()
     }) {
@@ -819,7 +837,7 @@ pub fn resolve_source_path(source: &str, graph: &Path) -> Option<PathBuf> {
     for base in candidates {
         if seen.insert(fsutil::path_string(&base)) {
             let candidate = base.join(path);
-            if candidate.is_file() {
+            if home.is_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -827,7 +845,7 @@ pub fn resolve_source_path(source: &str, graph: &Path) -> Option<PathBuf> {
     None
 }
 pub fn content_hash(path: &Path) -> String {
-    fs::read(path)
+    fsutil::read_chosen(path)
         .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
         .unwrap_or_default()
 }
@@ -958,7 +976,12 @@ pub fn is_stale(entry: &Map<String, Value>, graph: &Path) -> Result<bool> {
     Ok(json!(content_hash(&path)) != *stored)
 }
 pub fn load_learning_overlay(graph: &Path) -> Result<Value> {
-    let Some(data) = read_json(&parent(graph).join(LEARNING_SIDECAR_NAME)) else {
+    let sidecar = parent(graph).join(LEARNING_SIDECAR_NAME);
+    let limit = crate::security::max_graph_file_bytes();
+    let Some(data) = stored_paths::read_own(&sidecar, limit)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
         return Ok(json!({}));
     };
     // A malformed sidecar root yields {}; a malformed entry is skipped on

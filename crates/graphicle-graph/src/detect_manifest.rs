@@ -1,7 +1,7 @@
 // Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/detect.py
 //! Portable manifests with separate AST/semantic stamps and conservative mtimes.
-use crate::{Result, cache, fsutil, paths, python_compat};
+use crate::{Result, cache, fsutil, paths, python_compat, stored_paths::Home};
 use md5::{Digest, Md5};
 use serde_json::{Map, Value, json};
 use std::{
@@ -254,11 +254,21 @@ pub fn load_manifest(path: &Path, root: Option<&Path>) -> Value {
         return raw;
     };
     let anchor = root.map(|root| manifest_storage_anchor(path, root));
-    Value::Object(collapse_duplicates(raw, |key| match &anchor {
-        Some(anchor) => to_absolute_from_storage(key, anchor)
-            .ok()
-            .map(|k| paths::nfc(&k)),
-        None => Some(paths::nfc(key)),
+    // A manifest can come with the repository, and every key becomes a path
+    // that is looked at: one on another machine than the project's is dropped
+    // (GHSA-g6c9-j4vm-mwq4).
+    let home = Home::of(
+        anchor
+            .as_deref()
+            .or_else(|| path.parent())
+            .unwrap_or(Path::new("")),
+    );
+    Value::Object(collapse_duplicates(raw, |key| {
+        let key = match &anchor {
+            Some(anchor) => paths::nfc(&to_absolute_from_storage(key, anchor).ok()?),
+            None => paths::nfc(key),
+        };
+        home.admits(Path::new(&key)).then_some(key)
     }))
 }
 pub fn numeric(v: &Value) -> Option<f64> {
@@ -354,7 +364,7 @@ pub struct ManifestOptions {
 /// whose remaining suffix (forward slashes, NFC) is one of `relative_keys`.
 /// Prefixes `""`, `"/"` and `"\\"` are skipped, and the prefix must be a real
 /// directory.
-fn checkout_prefix(abs_key: &str, relative_keys: &HashSet<String>) -> Option<String> {
+fn checkout_prefix(abs_key: &str, relative_keys: &HashSet<String>, home: &Home) -> Option<String> {
     let normalized = paths::nfc(abs_key).replace('\\', "/");
     let parts = normalized.split('/').collect::<Vec<_>>();
     // Suffixes shrink as `i` grows, so the first one that qualifies is the longest.
@@ -363,7 +373,7 @@ fn checkout_prefix(abs_key: &str, relative_keys: &HashSet<String>) -> Option<Str
             return None;
         }
         let prefix = parts[..i].join("/");
-        (!matches!(prefix.as_str(), "" | "/" | "\\") && Path::new(&prefix).is_dir())
+        (!matches!(prefix.as_str(), "" | "/" | "\\") && home.is_dir(Path::new(&prefix)))
             .then_some(prefix)
     })
 }
@@ -377,6 +387,7 @@ fn previous_checkout_absolute_keys<'a>(
     storage_root: &Path,
     relative_keys: &HashSet<String>,
 ) -> HashSet<String> {
+    let home = Home::of(storage_root);
     let mut groups: HashMap<String, HashSet<String>> = HashMap::new();
     for key in existing_keys {
         if !looks_absolute(key) {
@@ -386,7 +397,7 @@ fn previous_checkout_absolute_keys<'a>(
         if !looks_absolute(&stored) {
             continue;
         }
-        if let Some(prefix) = checkout_prefix(&stored, relative_keys) {
+        if let Some(prefix) = checkout_prefix(&stored, relative_keys, &home) {
             groups.entry(prefix).or_default().insert(key.clone());
         }
     }
@@ -448,11 +459,12 @@ pub fn save_manifest(
         _ => HashSet::new(),
     };
     let mut manifest = Map::new();
+    let home = Home::of(root.as_deref().or_else(|| path.parent()).unwrap_or(path));
     for (p, entry) in existing {
         let Some(mut entry) = normalized_entry(entry) else {
             continue;
         };
-        if !Path::new(p).exists() {
+        if !home.exists(Path::new(p)) {
             continue;
         }
         if stale_checkout.contains(p) {
@@ -681,9 +693,14 @@ pub fn incremental_from_full(
     };
     let mut deleted = Vec::new();
     let mut excluded = Vec::new();
+    let home = Home::of(root.as_deref().unwrap_or(Path::new("")));
     for p in manifest.keys() {
+        // `load_manifest` keeps no such key; a caller's own manifest may.
+        if !home.admits(Path::new(p)) {
+            continue;
+        }
         if in_root(p) && !current_files.contains(&paths::nfc(p)) {
-            if Path::new(p).exists() {
+            if home.exists(Path::new(p)) {
                 excluded.push(p.clone());
             } else {
                 deleted.push(p.clone());
