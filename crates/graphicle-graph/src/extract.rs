@@ -386,14 +386,15 @@ pub fn collect_files(
         let Ok(rel) = real.strip_prefix(&real_root) else {
             return crate::detect_types::is_sensitive(&real);
         };
-        root.join(rel) != path
-            && (crate::detect_types::is_sensitive(&real)
-                || crate::detect_ignore::is_ignored(
-                    &root.join(rel),
-                    root,
-                    &patterns,
-                    &mut hidden_cache,
-                ))
+        let real = root.join(rel);
+        if real == path {
+            return false;
+        }
+        let on_disk = crate::detect::as_on_disk(&real, root);
+        std::iter::once(real).chain(on_disk).any(|real| {
+            crate::detect_types::is_sensitive(&real)
+                || crate::detect_ignore::is_ignored(&real, root, &patterns, &mut hidden_cache)
+        })
     };
     let mut dirs = vec![(target.to_path_buf(), BTreeSet::new())];
     let mut files = vec![];

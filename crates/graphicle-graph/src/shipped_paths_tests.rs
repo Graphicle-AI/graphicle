@@ -355,6 +355,21 @@ fn a_link_is_judged_by_the_file_it_leads_to() {
     assert!(sent.contains("# readme"), "{sent}");
 }
 
+/// Where names are compared without regard to case (macOS, Windows), a link
+/// that spells its target another way is judged by the name on disk.
+#[test]
+fn a_link_is_judged_by_the_name_on_disk() {
+    let p = Project::new();
+    fs::create_dir_all(p.root.join("private")).unwrap();
+    fs::write(p.root.join("private/plan.md"), "# plan\n").unwrap();
+    fs::write(p.root.join(".gitignore"), "private/\n").unwrap();
+    symlink("PRIVATE/plan.md", p.root.join("notes.md")).unwrap();
+    let found = crate::detect::Detector::default()
+        .detect(&p.root, &Default::default())
+        .unwrap();
+    assert!(!found["files"].to_string().contains("notes.md"), "{found}");
+}
+
 /// Folders followed through links (`--follow-symlinks`) are judged the same.
 #[test]
 fn a_followed_folder_is_judged_by_where_it_lies() {
