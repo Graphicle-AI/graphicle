@@ -161,11 +161,10 @@ async fn forgetting_removes_the_cached_vectors_of_the_forgotten_text() {
     assert!(!cached("First visit\nI am allergic to penicillin."));
     let removed = &receipt["removed"]["derived"]["embedding_cache"];
     // The first version's passage and every passage of the second.
-    assert!(
-        removed["entries_removed"].as_u64().unwrap() >= 3,
-        "{receipt:#}"
-    );
-    assert_eq!(removed["texts"], removed["entries_removed"], "{receipt:#}");
+    assert!(removed["texts"].as_u64().unwrap() >= 3, "{receipt:#}");
+    // How many entries went would tell what other workspaces embedded.
+    assert_eq!(removed["cleaned"], true, "{receipt:#}");
+    assert_eq!(removed.as_object().unwrap().len(), 2, "{receipt:#}");
     assert!(cached("Garden\nThe roses need water on Mondays."));
 
     // A document deleted at its source, then pruned.
@@ -228,7 +227,7 @@ async fn forgetting_removes_the_cached_vectors_of_the_forgotten_text() {
         json!({"expected_snapshot":status["repository"]["snapshot"]}),
     );
     assert_eq!(
-        deleted["receipt"]["removed"]["embedding_cache"]["entries_removed"], 1,
+        deleted["receipt"]["removed"]["embedding_cache"]["cleaned"], true,
         "{deleted:#}"
     );
     assert!(!cached("Garden\nThe roses need water on Mondays."));
