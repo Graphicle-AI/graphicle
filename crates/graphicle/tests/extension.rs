@@ -914,6 +914,28 @@ fn credential_hooks_take_part_in_every_authorization() {
     assert!(f.store.workspace(&f.workspace, SESSION_TOKEN).is_err());
 }
 
+/// The probe's row for its session names no memory namespace: the one of the
+/// credential it stands for holds, with its `self_review`.
+#[test]
+fn a_session_row_without_a_namespace_keeps_that_of_its_credential() {
+    let f = Fixture::new();
+    f.store
+        .grant(
+            &f.workspace,
+            &f.owner,
+            &json!({"label":"session","role":"agent","memory_namespace":"dev-a","self_review":true}),
+        )
+        .unwrap();
+    let (scope, self_review) = f
+        .store
+        .authorized(&f.workspace, SESSION_TOKEN, "read", |_, p| {
+            Ok((format!("{:?}", p.memory_scope()), p.self_review()))
+        })
+        .unwrap();
+    assert!(scope.contains("dev-a"), "{scope}");
+    assert!(self_review);
+}
+
 #[test]
 fn usage_reports_the_extension_allowance_and_details() {
     let f = Fixture::new();

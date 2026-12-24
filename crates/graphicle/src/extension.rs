@@ -582,8 +582,10 @@ pub trait Extension: Send + Sync + 'static {
         None
     }
     /// The credential row (`id`, `role`, `expires_at`, `revoked_at`,
-    /// `capability_hash`) for a token hash that matches no workspace
-    /// credential, such as a browser session; `None` when it is not one.
+    /// `capability_hash`, `memory_namespace` and the namespace's
+    /// `self_review`) for a token hash that matches no workspace credential,
+    /// such as a browser session; `None` when it is not one. A row without
+    /// `memory_namespace` gets both from the credential `id` names.
     fn session_credential(
         &self,
         _db: &Connection,

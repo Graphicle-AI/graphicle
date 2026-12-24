@@ -1779,6 +1779,28 @@ fn schema_current(db: &Connection, digest: &str) -> Result<bool> {
         && !crate::graph_projection::legacy_pr_projects_pending(db)?
         && !crate::capture::redaction_pending(db)?)
 }
+/// The credential row an extension gave for a session
+/// ([`crate::extension::Extension::session_credential`]), with the memory
+/// namespace of the credential it names when the row says nothing of one: a
+/// session of a namespaced credential is never taken for one of shared
+/// memory because a field was left out.
+fn with_namespace(db: &Connection, workspace: &str, mut row: Value) -> Result<Value> {
+    if row.get("memory_namespace").is_none()
+        && let Some(stored) = one(
+            db,
+            "SELECT c.memory_namespace, n.self_review FROM credentials c
+             LEFT JOIN am_memory_namespaces n
+                    ON n.workspace_id=c.workspace_id AND n.name=c.memory_namespace
+             WHERE c.workspace_id=? AND c.id=?",
+            params![workspace, s(&row, "id")],
+        )?
+    {
+        for field in ["memory_namespace", "self_review"] {
+            row[field] = stored[field].clone();
+        }
+    }
+    Ok(row)
+}
 
 /// The principal `hash` authenticates in `workspace`, whatever its role
 /// grants: the owner capability, a usable workspace credential (not revoked,
@@ -1811,9 +1833,13 @@ pub fn authenticate_hash(db: &Connection, workspace: &str, hash: &str) -> Result
             Some(row) => row,
             // Not a workspace credential: an installed extension may know the
             // token, such as a browser session.
-            None => crate::extension::installed()
-                .session_credential(db, workspace, hash)?
-                .ok_or_else(Error::denied)?,
+            None => with_namespace(
+                db,
+                workspace,
+                crate::extension::installed()
+                    .session_credential(db, workspace, hash)?
+                    .ok_or_else(Error::denied)?,
+            )?,
         };
         if !row["revoked_at"].is_null() {
             return Err(Error::denied());
