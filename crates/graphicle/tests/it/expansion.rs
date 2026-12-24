@@ -91,16 +91,20 @@ fn a_sheet_that_would_unfold_into_a_huge_table_is_refused() {
     let workbook = |target: &str, sheet: &str| {
         office(&[
             (
+                "_rels/.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            (
                 "xl/workbook.xml",
                 r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="One" sheetId="1" r:id="r1"/></sheets></workbook>"#,
             ),
             (
                 "xl/_rels/workbook.xml.rels",
                 &format!(
-                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{target}"/></Relationships>"#
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/{target}"/></Relationships>"#
                 ),
             ),
-            (&format!("xl/{target}"), sheet),
+            (target, sheet),
             // Cells of several sheets, which say nothing about one of them.
             (
                 "xl/calcChain.xml",
@@ -115,13 +119,22 @@ fn a_sheet_that_would_unfold_into_a_huge_table_is_refused() {
     let huge = format!(
         r#"<worksheet><sheetData><row r="1">{cells}</row><row r="1048576"><c><v>7</v></c></row></sheetData></worksheet>"#
     );
-    for target in ["worksheets/sheet1.xml", "elsewhere/data.bin"] {
+    for target in [
+        "xl/worksheets/sheet1.xml",
+        "xl/elsewhere/data.bin",
+        "content.xml",
+    ] {
         let error = documents::extract("sheet.xlsx", &workbook(target, &huge)).unwrap_err();
         assert!(
             error.message.contains("coordinate limit"),
             "{target}: {error}"
         );
-        documents::extract("sheet.xlsx", &workbook(target, &small)).unwrap();
+        let read = documents::extract("sheet.xlsx", &workbook(target, &small));
+        assert!(
+            read.as_ref()
+                .is_ok_and(|read| s(read, "text").contains('7')),
+            "{target}: {read:?}"
+        );
     }
     let open_document = |rows: &str| {
         office(&[

@@ -561,7 +561,8 @@ fn sheets(bytes: &[u8]) -> Result<String> {
                 .starts_with(b"<");
             if content {
                 open_document_cells(&xml)?;
-            } else if worksheet {
+            }
+            if worksheet {
                 sheet_coordinates(&xml, true)?;
             } else if markup {
                 // Any other part may be odd in every way but this one.
