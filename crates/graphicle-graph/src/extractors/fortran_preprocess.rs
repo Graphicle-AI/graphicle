@@ -22,7 +22,7 @@ use std::{
 
 /// What one file may cost: tokens read, copied or compared. A chain of
 /// macros that doubles its text at each step stops here.
-const BUDGET: usize = 20_000_000;
+const BUDGET: usize = 8_000_000;
 /// How deep macro arguments and parentheses may nest.
 const DEPTH: usize = 100;
 
@@ -874,7 +874,7 @@ mod tests {
         assert_eq!(run(&open), None);
         let calls = format!("#define F(x) x\n{}\n", "F( ".repeat(20_000));
         let _ = run(&calls);
-        let comments = "/*".repeat(200_000);
+        let comments = "/* ".repeat(200_000);
         assert_eq!(run(&comments).as_deref(), Some(comments.as_str()));
     }
 }
