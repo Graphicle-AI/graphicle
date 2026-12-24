@@ -975,10 +975,12 @@ impl Store {
                 &[],
                 "owner_key_renewed",
             )?;
-            let others: i64 = db.query_row(
-                "SELECT count(*) FROM credentials WHERE workspace_id=? AND revoked_at IS NULL",
+            crate::extension::installed().credential_revoked(db, workspace, "owner")?;
+            // Whoever had the old key could have made some of these.
+            let others = rows(
+                db,
+                "SELECT id,label,role,created_at,expires_at FROM credentials WHERE workspace_id=? AND revoked_at IS NULL ORDER BY created_at DESC,id",
                 [workspace],
-                |r| r.get(0),
             )?;
             keep(&fresh)?;
             Ok(json!({"renewed":true,"workspace":workspace,"cancelled_jobs":cancelled,"other_keys":others}))

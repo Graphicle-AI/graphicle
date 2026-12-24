@@ -89,9 +89,12 @@ graphicle renew-key
 
 The old key stops working at once, and jobs it queued are cancelled. The new
 one is saved in `local-session.json`. Restart the running Graphicle programs,
-and give the new key to whatever used the old one. The members' keys stay as
-they are: look through them with `graphicle call workspace.members`, and revoke
-any you did not make.
+and give the new key to whatever used the old one.
+
+The members' keys, connections, saved credentials and sign-in settings stay as
+they are. Somebody who had the old key could have added some, so look through
+them now: the command lists the members' keys, the newest first. Revoke any you
+did not make.
 
 ## 5. Add the team's repositories
 

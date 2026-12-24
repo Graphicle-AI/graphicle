@@ -333,7 +333,9 @@ fn a_renewed_owner_key_replaces_the_old_one() {
 
     let renewed = local::renew_owner_key(&f.store, &old).unwrap();
     assert_eq!(renewed["cancelled_jobs"], 1, "{renewed}");
-    assert_eq!(renewed["other_keys"], 1, "{renewed}");
+    assert_eq!(renewed["other_keys"][0]["label"], "Reader", "{renewed}");
+    assert_eq!(renewed["other_keys"].as_array().unwrap().len(), 1);
+    assert!(!renewed.to_string().contains(&reader), "{renewed}");
     assert!(renewed.get("capability").is_none(), "{renewed}");
     assert!(f.store.workspace(&f.workspace, &f.owner).is_err());
     let now = local::session(&f.store, false).unwrap();
