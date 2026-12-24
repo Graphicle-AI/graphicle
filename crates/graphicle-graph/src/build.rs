@@ -1138,6 +1138,144 @@ pub(crate) fn fold_all_seen<R: crate::record::Record>(
         );
     }
 }
+/// The `also_seen` list of an edge that is met again and again while the graph
+/// is built, a function called thousands of times in one file, kept beside
+/// the graph and written back once ([`Repeats::finish`]). [`fold_also_seen`]
+/// reads and sorts the whole list for every repeat; the result is the same.
+///
+/// Only records of one shape are kept so ([`plain_evidence`]): then a record
+/// repeats the edge's own provenance only when it equals it, and no two of
+/// them share a place in the order.
+struct Repeats {
+    /// The edge, and the relation of its repeats.
+    pair: (usize, usize),
+    relation: String,
+    /// The fields every record has ([`evidence_shape`]).
+    shape: u8,
+    /// The records, by a hash of their fields.
+    records: FxHashMap<u64, Vec<Map<String, Value>>>,
+}
+/// How many entries `also_seen` must hold for its edge to get [`Repeats`]:
+/// shorter lists are folded one repeat at a time.
+#[cfg(not(test))]
+fn repeats_from() -> usize {
+    32
+}
+#[cfg(test)]
+thread_local! {
+    static REPEATS_FROM: std::cell::Cell<usize> = const { std::cell::Cell::new(32) };
+}
+#[cfg(test)]
+fn repeats_from() -> usize {
+    REPEATS_FROM.with(std::cell::Cell::get)
+}
+/// Which of [`EVIDENCE_KEYS`] a record has.
+fn evidence_shape(record: &Map<String, Value>) -> u8 {
+    EVIDENCE_KEYS
+        .iter()
+        .enumerate()
+        .fold(0, |shape, (bit, key)| {
+            shape | u8::from(record.contains_key(*key)) << bit
+        })
+}
+/// The [`evidence`] of `attrs` when [`evidence_order`] tells it from every
+/// other record of its shape: a known confidence, and a file and a line that
+/// are texts.
+fn plain_evidence(attrs: &(impl crate::record::Properties + ?Sized)) -> Option<Map<String, Value>> {
+    let record = evidence(attrs);
+    let plain = record.iter().all(|(key, value)| match key.as_str() {
+        "confidence" => matches!(value.as_str(), Some("EXTRACTED" | "INFERRED" | "AMBIGUOUS")),
+        "confidence_score" => value
+            .as_f64()
+            .is_some_and(|score| score != 0.0 || score.is_sign_positive()),
+        _ => value.is_string(),
+    });
+    (plain && !record.is_empty()).then_some(record)
+}
+impl Repeats {
+    /// The list of the stored edge `old`, when it is long and `attrs`, met
+    /// after it, can join it.
+    fn of(
+        pair: (usize, usize),
+        relation: &str,
+        old: &crate::record::Attributes,
+        attrs: &(impl crate::record::Properties + ?Sized),
+    ) -> Option<Self> {
+        let list = old.get("also_seen").and_then(Value::as_array)?;
+        if list.len() < repeats_from() {
+            return None;
+        }
+        let own = plain_evidence(old)?;
+        let mut repeats = Self {
+            pair,
+            relation: relation.to_string(),
+            shape: evidence_shape(&own),
+            records: FxHashMap::default(),
+        };
+        for entry in list {
+            let entry = entry.as_object()?;
+            let record = plain_evidence(entry)?;
+            if record != *entry || record == own || !repeats.fits(&record) {
+                return None;
+            }
+            repeats.add(record);
+        }
+        repeats.accepts(pair, relation, attrs).then_some(repeats)
+    }
+    fn fits(&self, record: &Map<String, Value>) -> bool {
+        evidence_shape(record) == self.shape
+    }
+    /// Whether the edge `attrs` between `pair` is a repeat this list takes.
+    fn accepts(
+        &self,
+        pair: (usize, usize),
+        relation: &str,
+        attrs: &(impl crate::record::Properties + ?Sized),
+    ) -> bool {
+        self.pair == pair
+            && self.relation == relation
+            && attrs.get("also_seen").is_none()
+            && plain_evidence(attrs).is_some_and(|record| self.fits(&record))
+    }
+    fn add(&mut self, record: Map<String, Value>) {
+        let same = self.records.entry(evidence_hash(&record)).or_default();
+        if !same.contains(&record) {
+            same.push(record);
+        }
+    }
+    /// The accepted edge `winner` takes the place of `loser` or keeps it
+    /// against `loser`: what [`fold_also_seen`] of the two would do.
+    fn fold(
+        &mut self,
+        winner: &(impl crate::record::Properties + ?Sized),
+        loser: &(impl crate::record::Properties + ?Sized),
+    ) {
+        let own = evidence(winner);
+        let hash = evidence_hash(&own);
+        if let Some(same) = self.records.get_mut(&hash) {
+            same.retain(|record| *record != own);
+        }
+        let record = evidence(loser);
+        if record != own {
+            self.add(record);
+        }
+    }
+    /// Write the list back to its edge.
+    fn finish(self, graph: &mut Graph) {
+        let mut records: Vec<_> = self.records.into_values().flatten().collect();
+        records.sort_by(evidence_order);
+        let (source, target) = (
+            graph.nodes[self.pair.0].id.clone(),
+            graph.nodes[self.pair.1].id.clone(),
+        );
+        if let Some(edge) = graph.edge_attributes_mut(&source, &target, None) {
+            edge.put(
+                "also_seen",
+                Value::Array(records.into_iter().map(Value::Object).collect()),
+            );
+        }
+    }
+}
 /// [`fold_also_seen`] of the other places `sites` an edge record of either
 /// form was seen at (Graphify 0.9.130, #5969: a repeated call of a resolved
 /// pair).
@@ -1928,6 +2066,8 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
     // old and the new list are both live).
     graph.reserve_edges(edges.len());
     let mut dropped_schema_edges = 0usize;
+    // The list of the edge met last, while it is repeated.
+    let mut repeats: Option<Repeats> = None;
     for i in order {
         // Each edge is taken out of the list once: its attributes move into
         // the graph instead of being copied.
@@ -2116,6 +2256,13 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
         }
         attrs.put("_src", src.clone());
         attrs.put("_tgt", tgt.clone());
+        if repeats
+            .as_ref()
+            .is_some_and(|repeats| !repeats.accepts((u, v), relation, &attrs))
+            && let Some(done) = repeats.take()
+        {
+            done.finish(graph);
+        }
         // Before the drops below, so a runtime import that folds into a
         // type-only edge still clears its marker (0.9.80, #3159). The reverse
         // duplicate an undirected graph drops (#1061) is another file's import:
@@ -2277,10 +2424,16 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
             }
             if old.get("relation") == attrs.get("relation") {
                 same_relation = Some(same_relation_is_weaker(old, &attrs));
+                if repeats.is_none() {
+                    repeats = Repeats::of((u, v), relation, old, &attrs);
+                }
                 if same_relation == Some(false) {
                     // The incoming edge wins: it keeps the stored edge's
                     // provenance in `also_seen` (#4881).
-                    fold_also_seen(&mut attrs, old);
+                    match &mut repeats {
+                        Some(repeats) => repeats.fold(&attrs, old),
+                        None => fold_also_seen(&mut attrs, old),
+                    }
                 }
             }
         }
@@ -2288,7 +2441,10 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
             // The stored edge wins and records the incoming one's
             // provenance (#4881).
             if let Some(old) = graph.edge_attributes_mut(&src, &tgt, None) {
-                fold_also_seen(old, &attrs);
+                match &mut repeats {
+                    Some(repeats) => repeats.fold(&*old, &attrs),
+                    None => fold_also_seen(old, &attrs),
+                }
             }
             continue;
         }
@@ -2301,7 +2457,7 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
             let stale: Vec<&str> = EVIDENCE_KEYS
                 .iter()
                 .copied()
-                .chain(["also_seen"])
+                .chain(repeats.is_none().then_some("also_seen"))
                 .filter(|k| attrs.get(k).is_none())
                 .collect();
             if let Some(old) = graph.edge_attributes_mut(&src, &tgt, None) {
@@ -2311,6 +2467,9 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
             }
         }
         graph.add_edge(src, tgt, None, attrs)?;
+    }
+    if let Some(repeats) = repeats {
+        repeats.finish(graph);
     }
     if dropped_schema_edges > 0 {
         messages
@@ -2552,6 +2711,85 @@ mod tests {
             Err(e) => format!("error: {e}"),
         };
         format!("{graph}\n{:?}\n{:?}", messages.stdout, messages.stderr)
+    }
+
+    /// An edge's repeats folded together ([`Repeats`]) give the graph that
+    /// folding them one by one gives, byte for byte: repeats of every shape,
+    /// in every order of rank, file and line, with and without lists of
+    /// their own, in both kinds of graph.
+    #[test]
+    fn repeats_folded_together_are_those_folded_one_by_one() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut pick = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        for round in 0..600 {
+            let nodes: Vec<Value> = ["a", "b", "c"]
+                .iter()
+                .map(|id| {
+                    json!({"id": id, "label": id, "file_type": "code", "source_file": format!("{id}.py")})
+                })
+                .collect();
+            // Most rounds repeat one kind of edge; the others mix them.
+            let mixed = round % 3 == 0;
+            let mut edges = Vec::new();
+            for _ in 0..60 {
+                let mut edge = json!({
+                    "source": if pick(8) == 0 { "b" } else { "a" },
+                    "target": if pick(8) == 0 { "c" } else { "b" },
+                    "relation": if mixed && pick(6) == 0 { "references" } else { "calls" },
+                    "confidence": match pick(if mixed { 8 } else { 1 }) {
+                        1 => "INFERRED",
+                        2 => "AMBIGUOUS",
+                        3 => "GUESSED",
+                        _ => "EXTRACTED",
+                    },
+                    "source_file": if pick(4) == 0 { "b.py" } else { "a.py" },
+                    "source_location": format!("L{}", pick(40)),
+                });
+                if mixed {
+                    match pick(9) {
+                        0 => edge["confidence_score"] = json!(0.4),
+                        1 => edge["confidence_score"] = json!(-0.0),
+                        2 => edge["source_location"] = json!(pick(9)),
+                        3 => edge["source_location"] = Value::Null,
+                        4 => edge["weight"] = json!(2),
+                        5 => {
+                            edge["also_seen"] = json!([
+                                {"source_file": "a.py", "source_location": format!("L{}", pick(40)),
+                                 "confidence": "EXTRACTED"},
+                                {"source_file": "c.py", "source_location": "L1"}
+                            ]);
+                        }
+                        _ => (),
+                    }
+                } else if round % 3 == 1 {
+                    edge["confidence_score"] = json!(1.0 / (1 + pick(3)) as f64);
+                }
+                edges.push(edge);
+            }
+            for directed in [false, true] {
+                let built = |from: usize| {
+                    REPEATS_FROM.with(|cell| cell.set(from));
+                    let mut extraction = json!({"nodes": nodes, "edges": edges, "hyperedges": []});
+                    let mut messages = Diagnostics::default();
+                    let graph = build_from_json(&mut extraction, directed, None, &mut messages);
+                    REPEATS_FROM.with(|cell| cell.set(32));
+                    outcome(graph, &messages)
+                };
+                let one_by_one = built(usize::MAX);
+                for from in [1, 2, 7] {
+                    assert_eq!(
+                        built(from),
+                        one_by_one,
+                        "round {round}, directed {directed}, from {from}"
+                    );
+                }
+            }
+        }
     }
 
     /// Semantic-tier nodes, edges and a hyperedge beside the AST ones, which
