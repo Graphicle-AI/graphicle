@@ -216,7 +216,7 @@ matches git, which does not read an in-tree .gitattributes that is a symbolic
 link (since 2.32); replacing the link would change a tracked file's type and
 drop what it named. Test: `compat_0_9_95_cli`
 `links_at_the_lock_the_graph_temp_and_gitattributes_are_not_followed`.
-Links in a project that lead out of it: test `project_links`.
+Links in a project that lead out of it: tests `project_links` and `plugin_refresh`.
 
 Known differences:
 
