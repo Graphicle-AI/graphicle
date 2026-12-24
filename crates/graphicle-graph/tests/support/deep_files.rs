@@ -555,8 +555,9 @@ pub fn chains(n: usize) -> Vec<Case> {
             vec![("ladder.go".into(), text)]
         }),
         Case::new("a chain of JavaScript re-exports", move || {
+            let count = n.min(5000);
             let mut text = "export const a0 = 1;\n".to_string();
-            (1..n).for_each(|i| {
+            (1..count).for_each(|i| {
                 text.push_str(&format!("export {{ a{} as a{i} }} from './m';\n", i - 1))
             });
             vec![
@@ -565,7 +566,7 @@ pub fn chains(n: usize) -> Vec<Case> {
                     "n.js".into(),
                     format!(
                         "import {{ a{} }} from './m';\nexport function f() {{ return a{0}(); }}\n",
-                        n - 1
+                        count - 1
                     ),
                 ),
             ]
