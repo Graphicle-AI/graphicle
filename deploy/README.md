@@ -150,7 +150,10 @@ Install the Linux binary as `/usr/local/bin/graphicle`, create a `graphicle`
 service user and private `/var/lib/graphicle`, and initialize the store as that
 user. Put `GRAPHICLE_PUBLIC_ORIGIN=https://YOUR_DOMAIN` in protected
 `/etc/graphicle/host.env`. Install [graphicle.service](graphicle.service) and
-[Caddyfile](Caddyfile), then validate Caddy before starting the services.
+[Caddyfile](Caddyfile), then validate Caddy before starting the services. The
+Caddyfile turns Caddy's administration port off, so restart Caddy after a
+change to it (`systemctl restart caddy`); a reload needs that port. An
+installation from before 0.1.29 should add the same `admin off` block.
 
 The service handles SIGINT and SIGTERM, including a signal immediately after its
 readiness announcement. The systemd unit is a template: check it on the host you

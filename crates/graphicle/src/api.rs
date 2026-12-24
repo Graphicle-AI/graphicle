@@ -1560,6 +1560,18 @@ pub(crate) fn dispatch(
         "document.original" => store.original_document(workspace, capability, args),
         "credential.store" => store.put_credential(workspace, capability, args),
         "model.configure" => {
+            // A folder of the server, which its operator chooses.
+            let folder = &args["profile"]["base_url"];
+            if app.public_origin.is_some()
+                && args["profile"]["protocol"] == "local_onnx"
+                && !app.worker.config.models.values().any(|profile| {
+                    profile.protocol == "local_onnx" && *folder == json!(profile.base_url)
+                })
+            {
+                return Err(crate::Error::bad(
+                    "On a server with a public address, a local model's folder is one that the server's own configuration file names",
+                ));
+            }
             crate::settings::configure(store, workspace, capability, &app.worker.config, args)
         }
         "model.status" => crate::settings::status(store, workspace, capability, &app.worker.config),

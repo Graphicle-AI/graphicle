@@ -209,6 +209,33 @@ fn a_workspaces_settings_never_name_a_variable_of_the_server() {
     }
 }
 
+/// A local model lies in a folder of the server. On one with a public address
+/// its operator names the folders, in the configuration file.
+#[test]
+fn a_public_server_takes_a_models_folder_from_its_operator_only() {
+    let f = Fixture::new();
+    let folder = f._dir.path().join("model");
+    let profile = json!({"protocol":"local_onnx","model":"small",
+        "base_url":url::Url::from_directory_path(&folder).unwrap().to_string()});
+    let refused = |config: model::Config, hosted: bool| {
+        let mut app = f.app(config);
+        if hosted {
+            app = app.hosted("https://memory.example.test").unwrap();
+        }
+        let args = json!({"name":"mine","profile":profile});
+        api::command(&app, &f.workspace, &f.owner, "model.configure", &args)
+            .unwrap_err()
+            .message
+            .contains("configuration file names")
+    };
+    assert!(refused(model::Config::default(), true));
+    // The folder holds no model, so these are refused for that.
+    assert!(!refused(model::Config::default(), false));
+    let operators: model::Config =
+        serde_json::from_value(json!({"models":{"small":profile}})).unwrap();
+    assert!(!refused(operators, true));
+}
+
 #[test]
 fn a_profile_uses_a_variable_only_where_the_configuration_sends_it() {
     let f = Fixture::new();
