@@ -177,6 +177,31 @@ pub fn names_secret(path: &Path) -> bool {
             .is_ok_and(|real| real != path && crate::detect::is_sensitive(&real))
 }
 
+/// The bytes of a file that Graphicle itself writes in an output folder (the
+/// report, the labels, the learning sidecar), at most `limit`. Graphicle
+/// replaces a link at such a name, so a link there came with the folder and
+/// is refused, as is a pipe or a device: what it names is no output of
+/// Graphicle's, and its text is not repeated in an answer.
+pub(crate) fn read_own(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    if fsutil::chosen_folder_leads_away(path) || fsutil::is_link(path) {
+        return Err(fsutil::refused());
+    }
+    let file = fsutil::open_no_follow(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("larger than {limit} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
 /// What the `.graphicle_root` file in an output folder records.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RecordedRoot {
@@ -226,6 +251,11 @@ pub(crate) fn check_graph_file(graph: &Path) -> Result<()> {
         graph
     } else if is_output && fsutil::output_leads_away(folder) {
         folder
+    } else if fsutil::is_link(graph)
+        && std::fs::metadata(graph).is_ok_and(|meta| !meta.is_file() && !meta.is_dir())
+    {
+        // A device or a pipe, which has no end to read to.
+        return Err(format!("{} is a link to no regular file", graph.display()).into());
     } else {
         return Ok(());
     };

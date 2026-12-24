@@ -868,6 +868,15 @@ pub fn watch(a: &Args, _out: &mut Output) -> Result<()> {
         eprintln!("{s}")
     })
 }
+/// The warning for a server that other computers can reach without a key.
+fn open_server_warning(listener: &std::net::TcpListener, key: Option<&str>) -> Option<String> {
+    let reachable = !listener.local_addr().is_ok_and(|at| at.ip().is_loopback());
+    (reachable && key.is_none_or(|key| key.trim().is_empty())).then(|| {
+        "warning: this server listens beyond this computer without a key: anyone who reaches \
+         it can read the graph. Set --api-key or GRAPHICLE_MCP_API_KEY."
+            .to_string()
+    })
+}
 pub fn serve(a: &Args, _out: &mut Output) -> Result<()> {
     // Opt-in: answer the CLI's read-only graph commands over a Unix socket
     // (see `serve_socket`) instead of serving MCP.
@@ -942,6 +951,9 @@ pub fn serve(a: &Args, _out: &mut Output) -> Result<()> {
         "Graphicle MCP listening on http://{}:{}{}",
         display_host, options.port, options.path
     );
+    if let Some(warning) = open_server_warning(&listener, options.api_key.as_deref()) {
+        eprintln!("{warning}");
+    }
     let server = Arc::new(crate::serve_http::HttpServer::new(
         Arc::new(server(&p)),
         options,
@@ -1603,5 +1615,15 @@ mod clone_url_tests {
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn a_server_open_to_other_computers_without_a_key_is_told() {
+        let bind = |host: &str| std::net::TcpListener::bind((host, 0)).unwrap();
+        assert!(super::open_server_warning(&bind("127.0.0.1"), None).is_none());
+        let open = bind("0.0.0.0");
+        assert!(super::open_server_warning(&open, None).is_some());
+        assert!(super::open_server_warning(&open, Some(" ")).is_some());
+        assert!(super::open_server_warning(&open, Some("key")).is_none());
     }
 }

@@ -208,6 +208,44 @@ fn a_graph_file_linked_to_another_machine_is_not_read() {
 }
 
 #[test]
+fn a_report_that_is_a_link_is_not_served() {
+    let p = Project::new();
+    let graph = p.graph("b.py");
+    let outside = p.elsewhere.join("outside.txt");
+    fs::write(&outside, "[default]\nprecious = 1\n").unwrap();
+    let report = p.out.join("GRAPH_REPORT.md");
+    let read = || {
+        crate::serve::Server::new(&graph)
+            .resource("graphicle-graph://report")
+            .unwrap()
+    };
+    symlink(&outside, &report).unwrap();
+    assert!(!read().contains("precious"));
+    fs::remove_file(&report).unwrap();
+    // Graphicle's own report is, with what looks like a credential masked.
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    fs::write(&report, format!("# Report\nuses {token}\n")).unwrap();
+    let text = read();
+    assert!(text.starts_with("# Report\n"), "{text}");
+    assert!(!text.contains(&token), "{text}");
+    fs::write(&report, "x".repeat(10 * 1024 * 1024 + 1)).unwrap();
+    assert!(read().len() < 200);
+    // Nor a sidecar behind a link, nor a graph that is a device.
+    symlink(
+        "/dev/zero",
+        p.out.join(crate::reflect::LEARNING_SIDECAR_NAME),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::reflect::load_learning_overlay(&graph).unwrap(),
+        json!({})
+    );
+    fs::remove_file(&graph).unwrap();
+    symlink("/dev/zero", &graph).unwrap();
+    assert!(crate::serve::load_graph(&graph).is_err());
+}
+
+#[test]
 fn a_project_path_on_another_machine_is_refused() {
     let p = Project::new();
     p.graph("b.py");

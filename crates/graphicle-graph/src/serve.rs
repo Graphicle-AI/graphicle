@@ -853,6 +853,24 @@ pub fn call_graph_tool(
         _ => Ok(format!("Unknown tool: {name}")),
     }
 }
+/// The report beside the served graph, for the `report` resource: the file
+/// Graphicle writes there ([`stored_paths::read_own`]), at most 10 MiB, with
+/// the credentials it may quote masked.
+fn report_text(folder: &Path) -> String {
+    let path = folder.join("GRAPH_REPORT.md");
+    match stored_paths::read_own(&path, security::MAX_TEXT_BYTES as u64)
+        .and_then(|bytes| String::from_utf8(bytes).map_err(std::io::Error::other))
+    {
+        Ok(text) => security::redact_secrets(&text),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            format!("GRAPH_REPORT.md is {error}; open the file instead.")
+        }
+        Err(_) => format!(
+            "GRAPH_REPORT.md not found. Run {} extract first.",
+            crate::cli::program()
+        ),
+    }
+}
 pub struct Server {
     pub default_graph: PathBuf,
     pub cache: GraphContextCache,
@@ -921,21 +939,9 @@ impl Server {
         // and a missing or unreadable one is a message, not a protocol
         // error (Graphify 0.9.131, #6101).
         if uri == "graphicle-graph://report" {
-            return Ok(crate::fsutil::read_local(
-                &self
-                    .default_graph
-                    .parent()
-                    .unwrap_or(Path::new("."))
-                    .join("GRAPH_REPORT.md"),
-            )
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .unwrap_or_else(|| {
-                format!(
-                    "GRAPH_REPORT.md not found. Run {} extract first.",
-                    crate::cli::program()
-                )
-            }));
+            return Ok(report_text(
+                self.default_graph.parent().unwrap_or(Path::new(".")),
+            ));
         }
         let Ok((path, ctx)) = self.select(None) else {
             return Ok(format!(
@@ -951,19 +957,7 @@ impl Server {
             .map(|(cid, ns)| (*cid, ns.iter().map(|i| g.nodes[*i].id.clone()).collect()))
             .collect::<Vec<_>>();
         match uri {
-            // Not read through a link to another machine that a repository
-            // shipped in its output folder (GHSA-g6c9-j4vm-mwq4).
-            "graphicle-graph://report" => Ok(crate::fsutil::read_local(
-                &path.parent().unwrap().join("GRAPH_REPORT.md"),
-            )
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .unwrap_or_else(|| {
-                format!(
-                    "GRAPH_REPORT.md not found. Run {} extract first.",
-                    crate::cli::program()
-                )
-            })),
+            "graphicle-graph://report" => Ok(report_text(path.parent().unwrap())),
             "graphicle-graph://stats" => Ok(graph_stats(&ctx, false, Some(&path))),
             "graphicle-graph://audit" => Ok(graph_stats(&ctx, true, Some(&path))),
             "graphicle-graph://god-nodes" => {
@@ -986,8 +980,9 @@ impl Server {
                 Ok(lines.join("\n"))
             }
             "graphicle-graph://questions" => {
-                let labels = crate::fsutil::read_local(
+                let labels = stored_paths::read_own(
                     &path.parent().unwrap().join(".graphicle_labels.json"),
+                    security::max_graph_file_bytes(),
                 )
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())

@@ -976,7 +976,12 @@ pub fn is_stale(entry: &Map<String, Value>, graph: &Path) -> Result<bool> {
     Ok(json!(content_hash(&path)) != *stored)
 }
 pub fn load_learning_overlay(graph: &Path) -> Result<Value> {
-    let Some(data) = read_json(&parent(graph).join(LEARNING_SIDECAR_NAME)) else {
+    let sidecar = parent(graph).join(LEARNING_SIDECAR_NAME);
+    let limit = crate::security::max_graph_file_bytes();
+    let Some(data) = stored_paths::read_own(&sidecar, limit)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
         return Ok(json!({}));
     };
     // A malformed sidecar root yields {}; a malformed entry is skipped on
