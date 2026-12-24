@@ -39,11 +39,18 @@ fn fixture() -> (tempfile::TempDir, Store, String, String, String) {
     (dir, store, ws, token, project)
 }
 fn office(parts: &[(&str, &str)]) -> Vec<u8> {
+    let parts: Vec<_> = parts
+        .iter()
+        .map(|(name, contents)| (*name, contents.as_bytes()))
+        .collect();
+    archive(&parts)
+}
+fn archive(parts: &[(&str, &[u8])]) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (name, contents) in parts {
         zip.start_file(*name, zip::write::SimpleFileOptions::default())
             .unwrap();
-        zip.write_all(contents.as_bytes()).unwrap();
+        zip.write_all(contents).unwrap();
     }
     zip.finish().unwrap().into_inner()
 }
@@ -174,6 +181,226 @@ fn a_sheet_that_would_unfold_into_a_huge_table_is_refused() {
         let error = documents::extract("sheet.ods", &open_document(&rows)).unwrap_err();
         assert!(error.message.contains("cell limit"), "{error}");
     }
+}
+/// What the conversion process gives for a document when it may take that many
+/// mebibytes of memory: its exit code, its output and its error text.
+fn converted(name: &str, bytes: &[u8], mebibytes: u64) -> (Option<i32>, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(name);
+    std::fs::write(&path, bytes).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_graphicle"));
+    command
+        .arg("document-worker")
+        .arg(&path)
+        .env(
+            "GRAPHICLE_DOCUMENT_WORKER_MEMORY",
+            (mebibytes << 20).to_string(),
+        )
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = crate::fork_guard::spawn(&mut command)
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+/// An `.xls` workbook of one sheet: `strings` in its first row, then the
+/// `cells`, a cell with `None` showing the first string.
+fn xls(strings: &[&str], cells: &[(u16, u16, Option<f64>)]) -> Vec<u8> {
+    fn record(stream: &mut Vec<u8>, kind: u16, data: &[u8]) {
+        stream.extend(kind.to_le_bytes());
+        stream.extend((data.len() as u16).to_le_bytes());
+        stream.extend(data);
+    }
+    fn begin(stream: &mut Vec<u8>, kind: u16) {
+        let mut data = [0u8; 16];
+        data[..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        data[2..4].copy_from_slice(&kind.to_le_bytes());
+        record(stream, 0x0809, &data);
+    }
+    let mut stream = Vec::new();
+    begin(&mut stream, 0x0005);
+    // The sheet's name, after the place where the sheet begins.
+    let place = stream.len() + 4;
+    record(&mut stream, 0x0085, b"\0\0\0\0\0\0\x03\0One");
+    let count = (strings.len() as u32).to_le_bytes();
+    let mut table = [count, count].concat();
+    for string in strings {
+        table.extend((string.len() as u16).to_le_bytes());
+        table.push(0);
+        table.extend(string.as_bytes());
+    }
+    record(&mut stream, 0x00FC, &table);
+    record(&mut stream, 0x000A, &[]);
+    let sheet = (stream.len() as u32).to_le_bytes();
+    stream[place..place + 4].copy_from_slice(&sheet);
+    begin(&mut stream, 0x0010);
+    let mut label = |row: u16, column: u16, string: u32| {
+        let mut data = [row, column, 0].map(u16::to_le_bytes).concat();
+        data.extend(string.to_le_bytes());
+        record(&mut stream, 0x00FD, &data);
+    };
+    for column in 0..strings.len() {
+        label(0, column as u16, column as u32);
+    }
+    for (row, column, _) in cells.iter().filter(|(_, _, value)| value.is_none()) {
+        label(*row, *column, 0);
+    }
+    for (row, column, value) in cells {
+        if let Some(value) = value {
+            let mut data = [*row, *column, 0].map(u16::to_le_bytes).concat();
+            data.extend(value.to_le_bytes());
+            record(&mut stream, 0x0203, &data);
+        }
+    }
+    record(&mut stream, 0x000A, &[]);
+    compound_file(stream)
+}
+/// A compound file whose one stream is `Workbook`.
+fn compound_file(mut stream: Vec<u8>) -> Vec<u8> {
+    const FREE: u32 = 0xFFFF_FFFF;
+    const END: u32 = 0xFFFF_FFFE;
+    const TABLE: u32 = 0xFFFF_FFFD;
+    // A shorter stream has another place in the file.
+    stream.resize(stream.len().max(4096).next_multiple_of(512), 0);
+    let sectors = stream.len() / 512;
+    let tables = (1..).find(|n| n * 128 > n + sectors).unwrap();
+    // The allocation tables, the directory, the stream.
+    let mut next = vec![TABLE; tables];
+    next.push(END);
+    next.extend((1..sectors).map(|n| (tables + 1 + n) as u32));
+    next.push(END);
+    next.resize(tables * 128, FREE);
+    let mut file = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1".to_vec();
+    file.resize(24, 0);
+    for number in [0x3E, 3, 0xFFFE, 9, 6, 0, 0, 0] {
+        file.extend(u16::to_le_bytes(number));
+    }
+    let tables = tables as u32;
+    for number in [0, tables, tables, 0, 4096, END, 0, END, 0] {
+        file.extend(u32::to_le_bytes(number));
+    }
+    for n in 0..109 {
+        file.extend(if n < tables { n } else { FREE }.to_le_bytes());
+    }
+    file.extend(next.iter().flat_map(|entry| entry.to_le_bytes()));
+    for (name, kind, child, start, size) in [
+        ("Root Entry", 5, 1, END, 0),
+        ("Workbook", 2, FREE, tables + 1, stream.len() as u32),
+        ("", 0, FREE, 0, 0),
+        ("", 0, FREE, 0, 0),
+    ] {
+        let mut entry: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let length = if name.is_empty() { 0 } else { entry.len() + 2 };
+        entry.resize(64, 0);
+        entry.extend((length as u16).to_le_bytes());
+        entry.extend([kind, 1]);
+        for number in [FREE, FREE, child] {
+            entry.extend(number.to_le_bytes());
+        }
+        entry.resize(116, 0);
+        entry.extend(start.to_le_bytes());
+        entry.extend(size.to_le_bytes());
+        entry.resize(128, 0);
+        file.extend(entry);
+    }
+    file.extend(stream);
+    file
+}
+/// An `.xls` workbook lays out its sheets, and copies a string into each cell
+/// that shows it, while it is opened, and an `.xlsx` workbook copies a font
+/// into each format that names it. The conversion process ends itself when
+/// that takes more memory than it may, on every system.
+#[test]
+fn a_document_that_takes_too_much_memory_ends_the_conversion_process() {
+    let small = xls(
+        &["quince", "medlar"],
+        &[(1, 0, Some(1.5)), (2, 1, Some(2.0)), (2, 0, None)],
+    );
+    let (code, output, error) = converted("small.xls", &small, 256);
+    assert_eq!(code, Some(0), "{error}");
+    let parsed: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        s(&parsed, "text"),
+        "\n[Sheet: One]\nquince\tmedlar\n1.5\t\nquince\t2\n"
+    );
+    let far = xls(&[], &[(0, 0, Some(1.0)), (65_535, 1_499, Some(1.0))]);
+    let long = "quince ".repeat(9_000);
+    let shown: Vec<_> = (1..60_000).map(|row| (row, 0, None)).collect();
+    let copied = xls(&[&long], &shown);
+    let styled = archive(&[
+        (
+            "_rels/.rels",
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/styles.xml",
+            format!(
+                r#"<styleSheet><fonts><font><name val="{long}"/></font></fonts><cellXfs>{}</cellXfs></styleSheet>"#,
+                r#"<xf fontId="0"/>"#.repeat(60_000)
+            )
+            .as_bytes(),
+        ),
+    ]);
+    for (name, bytes) in [
+        ("far.xls", far),
+        ("copied.xls", copied),
+        ("styled.xlsx", styled),
+    ] {
+        assert!(bytes.len() < 2 << 20);
+        let (code, output, error) = converted(name, &bytes, 256);
+        assert_eq!(code, Some(79), "{name}: {output:.200} {error}");
+    }
+}
+/// A sync goes on past such a document and says why it is left out.
+#[test]
+fn a_sync_leaves_out_a_document_that_takes_too_much_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (home, data, folder) = (base.join("home"), base.join("data"), base.join("project"));
+    for path in [&home, &data, &folder] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::write(folder.join("note.txt"), "Use the west entrance.\n").unwrap();
+    std::fs::write(
+        folder.join("far.xls"),
+        xls(&[], &[(0, 0, Some(1.0)), (65_535, 1_499, Some(1.0))]),
+    )
+    .unwrap();
+    std::fs::write(folder.join("near.xls"), xls(&["quince"], &[])).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_graphicle"));
+    crate::child_env::home(&mut command, &home)
+        .current_dir(&folder)
+        .arg("--data-dir")
+        .arg(&data)
+        .args(["sync", ".", "--no-graph"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = crate::fork_guard::spawn(&mut command)
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{error}");
+    let synced: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(synced["files"], 2, "{synced}");
+    // Linux refuses the memory itself, before the process can name it.
+    let reason = if cfg!(target_os = "linux") {
+        "Document conversion failed or exceeded its resource limits"
+    } else {
+        "The document needs more than 1 GiB of memory to convert"
+    };
+    assert_eq!(
+        synced["skipped"],
+        json!([{"path":"far.xls","reason":format!("Document not converted: {reason}")}]),
+        "{synced}"
+    );
 }
 #[test]
 fn binary_original_follows_permissions_and_cascade_deletion() {

@@ -623,6 +623,102 @@ fn sheets(bytes: &[u8]) -> Result<String> {
 /// What a conversion process that fails reports.
 const WORKER_FAILED: &str = "Document conversion failed or exceeded its resource limits";
 
+/// The most memory the conversion process may take for one document, in bytes.
+/// Linux holds it to that itself (`RLIMIT_AS`). macOS does not, nor does
+/// Windows, so on every system the process also watches itself
+/// ([`watch_memory`]).
+const WORKER_MEMORY: usize = 1 << 30;
+/// The variable that gives the conversion process its limit, in bytes.
+const WORKER_MEMORY_VARIABLE: &str = "GRAPHICLE_DOCUMENT_WORKER_MEMORY";
+/// What the conversion process exits with at that limit; the program uses the
+/// code for nothing else.
+const OUT_OF_MEMORY: i32 = 79;
+
+/// Why a conversion process that exited with `code` gave no text.
+fn worker_failed(code: Option<i32>) -> Error {
+    if code == Some(OUT_OF_MEMORY) {
+        return Error::bad(format!(
+            "The document needs more than {} of memory to convert",
+            crate::limits::size(WORKER_MEMORY)
+        ));
+    }
+    Error::bad(WORKER_FAILED)
+}
+
+/// The most memory this process has held so far, in bytes; 0 when the system
+/// does not say.
+#[cfg(unix)]
+fn peak_memory() -> u64 {
+    // SAFETY: a structure of numbers, which getrusage fills.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+        return 0;
+    }
+    // macOS gives bytes, the other systems kilobytes.
+    let unit = if cfg!(target_vendor = "apple") {
+        1
+    } else {
+        1024
+    };
+    u64::try_from(usage.ru_maxrss)
+        .unwrap_or(0)
+        .saturating_mul(unit)
+}
+
+/// The most memory this process has asked Windows for so far, in bytes; 0
+/// when Windows does not say.
+#[cfg(windows)]
+fn peak_memory() -> u64 {
+    use std::ffi::c_void;
+    /// `PROCESS_MEMORY_COUNTERS`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        size: u32,
+        _page_faults: u32,
+        _sizes: [usize; 7],
+        peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(process: *mut c_void, counters: *mut Counters, size: u32)
+        -> i32;
+    }
+    let size = std::mem::size_of::<Counters>() as u32;
+    let mut counters = Counters {
+        size,
+        ..Counters::default()
+    };
+    // SAFETY: plain Win32 calls on this process; the structure is the one the
+    // API documents and says its own size.
+    let known = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    if known == 0 {
+        return 0;
+    }
+    counters.peak_pagefile_usage as u64
+}
+
+/// End this process with [`OUT_OF_MEMORY`] once it has taken `limit` bytes
+/// more than it ever held before this call. (On Linux a new process counts
+/// what the one that started it held, so the start is no zero.)
+fn watch_memory(limit: u64) -> std::io::Result<()> {
+    let most = peak_memory().saturating_add(limit);
+    std::thread::Builder::new()
+        .name("document-memory".into())
+        .stack_size(128 * 1024)
+        .spawn(move || end_past(most))?;
+    Ok(())
+}
+fn end_past(most: u64) {
+    while peak_memory() <= most {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // SAFETY: ends the process at once, whatever the thread that converts is
+    // in the middle of.
+    unsafe { libc::_exit(OUT_OF_MEMORY) }
+}
+
 /// Formats only the native document helper converts (OCR and legacy
 /// formats; [`extract_in_process`] hands them to it).
 fn helper_only(name: &str) -> bool {
@@ -695,6 +791,7 @@ pub fn extract(name: &str, bytes: &[u8]) -> Result<Value> {
     command
         .arg("document-worker")
         .arg(&input)
+        .env(WORKER_MEMORY_VARIABLE, WORKER_MEMORY.to_string())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -713,8 +810,8 @@ pub fn extract(name: &str, bytes: &[u8]) -> Result<Value> {
                 #[cfg(target_os = "linux")]
                 {
                     let memory = libc::rlimit {
-                        rlim_cur: 1024 * 1024 * 1024,
-                        rlim_max: 1024 * 1024 * 1024,
+                        rlim_cur: WORKER_MEMORY as libc::rlim_t,
+                        rlim_max: WORKER_MEMORY as libc::rlim_t,
                     };
                     if libc::setrlimit(libc::RLIMIT_AS, &memory) != 0 {
                         return Err(std::io::Error::last_os_error());
@@ -752,7 +849,7 @@ pub fn extract(name: &str, bytes: &[u8]) -> Result<Value> {
         .join()
         .map_err(|_| Error::bad("Document conversion worker failed"))??;
     if !status.success() {
-        return Err(Error::bad(WORKER_FAILED));
+        return Err(worker_failed(status.code()));
     }
     let result: Value = serde_json::from_slice(&output)?;
     string(&result, "text", max_text())?;
@@ -763,6 +860,13 @@ pub fn extract(name: &str, bytes: &[u8]) -> Result<Value> {
 }
 
 pub fn extract_in_process(name: &str, bytes: &[u8]) -> Result<Value> {
+    // Only the conversion process that [`extract`] starts has the variable.
+    if let Some(limit) = std::env::var(WORKER_MEMORY_VARIABLE)
+        .ok()
+        .and_then(|limit| limit.parse().ok())
+    {
+        watch_memory(limit)?;
+    }
     if bytes.is_empty() || bytes.len() > max_binary() {
         return Err(document_size());
     }
@@ -1008,6 +1112,41 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// The process under test is this test binary again, running this test
+    /// only: it watches itself and takes memory until something stops it.
+    #[test]
+    fn a_process_past_its_memory_limit_ends_with_the_code_that_says_so() {
+        const CHILD: &str = "GRAPHICLE_TEST_TAKES_MEMORY";
+        const STEP: usize = 16 << 20;
+        if std::env::var_os(CHILD).is_some() {
+            let enough = peak_memory() + (512 << 20);
+            watch_memory(64 << 20).unwrap();
+            let mut held = Vec::new();
+            while ((held.len() * STEP) as u64) < enough {
+                held.push(vec![1u8; STEP]);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            return;
+        }
+        assert!(peak_memory() > 1 << 20, "{}", peak_memory());
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "documents::tests::a_process_past_its_memory_limit_ends_with_the_code_that_says_so",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(OUT_OF_MEMORY), "{output:?}");
+        assert_eq!(
+            worker_failed(output.status.code()).message,
+            "The document needs more than 1 GiB of memory to convert"
+        );
+        for code in [None, Some(1), Some(101)] {
+            assert_eq!(worker_failed(code).message, WORKER_FAILED);
+        }
     }
 
     #[test]
