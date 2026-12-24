@@ -1759,6 +1759,68 @@ fn a_link_job_of_a_restricted_key_does_not_finish_the_links() {
     assert!(state.finished && state.started, "{state:?}");
 }
 
+/// A waiting `link` job serves every later request. One that a restricted key
+/// left waiting runs as the key that can link the whole workspace once that
+/// key asks too.
+#[test]
+fn a_waiting_link_job_runs_as_whoever_reads_the_whole_workspace() {
+    let f = Fixture::new();
+    let [lib, one, hidden] = ["lib", "one", "hidden"].map(|name| f.register(name));
+    let user = "from lib.core import load\n\ndef run():\n    return load()\n";
+    f.commit(&lib, &python("lib", "def load():\n    return 1\n", &[]));
+    f.commit(&one, &python("one", user, &["lib"]));
+    f.commit(
+        &hidden,
+        &python("hidden", "def walk():\n    return 1\n", &[]),
+    );
+    let reader = f
+        .store
+        .grant(
+            &f.workspace,
+            &f.key,
+            &json!({"role": "reader", "label": "limited"}),
+        )
+        .unwrap();
+    f.store
+        .graph_access(
+            &f.workspace,
+            &f.key,
+            &json!({"repository_id": hidden, "credential_id": reader["id"], "state": "revoked"}),
+        )
+        .unwrap();
+    f.project_all();
+    let db = f.store.connect().unwrap();
+    let hash = |key: &str| graphicle_memory::text::sha256(key.as_bytes());
+    let waiting = || -> Vec<String> {
+        rows(
+            &db,
+            "SELECT principal_hash FROM am_jobs WHERE kind='link' AND state IN ('queued','retry')",
+            [],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| s(row, "principal_hash").to_string())
+        .collect()
+    };
+    // As if the restricted key had asked first; a key that is gone after it.
+    for left in [
+        hash(s(&reader, "capability")),
+        hash("a key that was revoked"),
+    ] {
+        db.execute(
+            "UPDATE am_jobs SET principal_hash=? WHERE kind='link'",
+            [&left],
+        )
+        .unwrap();
+        f.commit(&one, &python("one", &format!("{user}# {left}\n"), &["lib"]));
+        f.project_all();
+        assert_eq!(waiting(), [hash(&f.key)]);
+    }
+    f.link_all();
+    assert_eq!(link_rows(&db, true).len(), 1);
+    assert!(state_of(&f, &f.key).finished);
+}
+
 #[test]
 fn a_workspace_with_nothing_to_link_or_never_linked_is_not_behind() {
     let f = Fixture::new();

@@ -600,6 +600,34 @@ fn project_job(store: &Store, job: &Job) -> Result<Value> {
     })
 }
 
+/// Whose key a `link` job that already stands runs with when `p` asks for the
+/// links again: its own, unless that key is gone, or cannot read every project
+/// of the workspace while `p` can. Only a pass that reads every project stores
+/// links.
+fn link_principal(db: &Connection, p: &Principal, own: &str) -> Result<String> {
+    let reads_all = |principal: &Principal| -> Result<bool> {
+        for project in rows(
+            db,
+            "SELECT id FROM repo_projects WHERE workspace_id=?",
+            [&p.workspace],
+        )? {
+            if !crate::graph_projection::repo_readable(db, principal, s(&project, "id"))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let keep = match authorize_hash(db, &p.workspace, own, permission("link")?) {
+        Ok(principal) => reads_all(&principal)? || !reads_all(p)?,
+        Err(_) => false,
+    };
+    Ok(if keep {
+        own.to_string()
+    } else {
+        p.hash.clone()
+    })
+}
+
 /// Queue one cross-repository `link` run for the workspace after `episode`
 /// of `repository` was recorded, or after a connector sync or import changed
 /// its documents. Idempotent per workspace: a `link`
@@ -608,6 +636,9 @@ fn project_job(store: &Store, job: &Job) -> Result<Value> {
 /// *not* reused, because its pass may have read the store before this
 /// change. A running job with this very input (a connector sync leaves the
 /// episode as it was) gets a follow-up job of its own, which waits for it.
+///
+/// A job that serves this request too runs as whoever reads more of the
+/// workspace ([`link_principal`]).
 pub fn enqueue_link(
     db: &Connection,
     repository: &str,
@@ -616,10 +647,17 @@ pub fn enqueue_link(
 ) -> Result<Value> {
     if let Some(waiting) = one(
         db,
-        "SELECT j.id,j.state FROM am_jobs j JOIN repo_projects r ON r.id=j.repository_id \
+        "SELECT j.id,j.state,j.principal_hash FROM am_jobs j JOIN repo_projects r ON r.id=j.repository_id \
          WHERE r.workspace_id=? AND j.kind='link' AND j.state IN ('queued','retry') ORDER BY j.created_at LIMIT 1",
         [&p.workspace],
     )? {
+        let principal = link_principal(db, p, s(&waiting, "principal_hash"))?;
+        if principal != s(&waiting, "principal_hash") {
+            db.execute(
+                "UPDATE am_jobs SET principal_hash=? WHERE id=?",
+                params![principal, s(&waiting, "id")],
+            )?;
+        }
         return Ok(
             json!({"id":waiting["id"],"state":waiting["state"],"kind":"link","replayed":true}),
         );
@@ -634,7 +672,7 @@ pub fn enqueue_link(
         let input_hash = digest(&input);
         let Some(existing) = one(
             db,
-            "SELECT id,state FROM am_jobs WHERE repository_id=? AND kind='link' AND input_hash=?",
+            "SELECT id,state,principal_hash FROM am_jobs WHERE repository_id=? AND kind='link' AND input_hash=?",
             params![repository, input_hash],
         )?
         else {
@@ -646,8 +684,13 @@ pub fn enqueue_link(
             continue;
         }
         db.execute(
-            "UPDATE am_jobs SET state='queued',not_before=?,updated_at=?,error=NULL,attempt=0 WHERE id=?",
-            params![stamp, stamp, s(&existing, "id")],
+            "UPDATE am_jobs SET state='queued',not_before=?,updated_at=?,error=NULL,attempt=0,principal_hash=? WHERE id=?",
+            params![
+                stamp,
+                stamp,
+                link_principal(db, p, s(&existing, "principal_hash"))?,
+                s(&existing, "id")
+            ],
         )?;
         return Ok(json!({"id":existing["id"],"state":"queued","kind":"link","replayed":true}));
     }
