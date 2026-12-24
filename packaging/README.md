@@ -40,9 +40,10 @@ libraries. `python3 packaging/test_release_build.py` tests that check and the
    ```
 
 3. Release: `git tag -s v0.1.0 -m "Graphicle 0.1.0" && git push origin v0.1.0`.
-4. Homebrew: with the repository secret `HOMEBREW_TAP_TOKEN` (a fine-grained
-   token with contents read and write on `graphicle-ai/homebrew-tap`, which
-   needs at least one commit, such as a README), the workflow commits the new
+4. Homebrew: with the secret `HOMEBREW_TAP_TOKEN` of the protected
+   `homebrew` environment, never of the whole repository (a fine-grained
+   token with contents read and write on `graphicle-ai/homebrew-tap` only,
+   which needs at least one commit, such as a README), the workflow commits the new
    `Formula/graphicle.rb` to the tap. Without it,
    copy `graphicle.rb` from the release to the tap's `Formula/` folder, or
    write it from the published sums:
