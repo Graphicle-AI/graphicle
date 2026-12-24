@@ -370,10 +370,10 @@ fn drop_from_record(record: &mut Value, home: &Home, depth: usize) {
         Value::Object(fields) => {
             for (key, value) in fields.iter_mut() {
                 match value {
-                    Value::String(path) => {
-                        if !home.admits(Path::new(path)) && PATH_KEYS.contains(&key.as_str()) {
-                            path.clear();
-                        }
+                    Value::String(path)
+                        if !home.admits(Path::new(path)) && PATH_KEYS.contains(&key.as_str()) =>
+                    {
+                        path.clear();
                     }
                     Value::Array(files) if key == "_cpp_reconcile_files" => files.retain(|file| {
                         file.as_str()

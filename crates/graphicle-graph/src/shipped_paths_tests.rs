@@ -396,8 +396,10 @@ fn a_stored_digest_that_is_none_names_no_file() {
     };
     let result = json!({"nodes":[{"id":"b","label":"b","source_file":"b.py"}],"edges":[]});
     // An index this build wrote, with its digests replaced.
-    let mut cache = crate::cache::ExtractionCache::default();
-    cache.granularity_ns = Some(0);
+    let mut cache = crate::cache::ExtractionCache {
+        granularity_ns: Some(0),
+        ..Default::default()
+    };
     cache.save(&source, &result, &options).unwrap();
     cache.flush();
     let index = p.out.join("cache/stat-index.json");
@@ -411,8 +413,10 @@ fn a_stored_digest_that_is_none_names_no_file() {
         *hash = json!(text(&target));
     }
     fs::write(&index, stored.to_string()).unwrap();
-    let mut cache = crate::cache::ExtractionCache::default();
-    cache.granularity_ns = Some(0);
+    let mut cache = crate::cache::ExtractionCache {
+        granularity_ns: Some(0),
+        ..Default::default()
+    };
     let _ = cache.save(&source, &result, &options);
     assert!(!p.elsewhere.join("settings.json").exists());
     assert!(cache.load(&source, &options).unwrap().is_some());
@@ -545,10 +549,11 @@ fn numbers_in_a_word_table_are_limited() {
     word(
         &path,
         &format!(
-            r#"<w:tr>{}{}</w:tr><w:tr><w:trPr><w:gridBefore w:val="1"/></w:trPr>{}</w:tr>"#,
+            r#"<w:tr>{}{}</w:tr><w:tr><w:trPr><w:gridBefore w:val="1"/></w:trPr>{}{}</w:tr>"#,
             cell(r#"<w:gridSpan w:val="2"/>"#, "a"),
             cell(r#"<w:vMerge w:val="restart"/>"#, "b"),
-            format!("{}{}", cell("", "c"), cell("<w:vMerge/>", "")),
+            cell("", "c"),
+            cell("<w:vMerge/>", ""),
         ),
     );
     assert_eq!(
@@ -619,5 +624,32 @@ fn a_pdf_with_sizes_out_of_range_is_not_read() {
     assert_eq!(
         crate::detect::extract_pdf_text(&path, crate::detect::DocumentLimits::default()),
         ""
+    );
+}
+
+/// The guard itself, without a scan and without a [`crate::stored_paths::Home`]:
+/// only a share the user named is looked at.
+#[test]
+fn outside_a_scan_only_a_named_share_is_looked_at() {
+    let p = Project::new();
+    let (file, folder) = (p.elsewhere.join("a.py"), remote(&p.elsewhere));
+    let away = PathBuf::from(remote(&file));
+    assert!(!crate::fsutil::may_look_at(&away));
+    assert!(!crate::fsutil::may_follow(&away));
+    assert!(crate::fsutil::resolve_missing(&away).is_err());
+    assert!(!crate::inputs::is_file(&away));
+    assert!(crate::extractors::resolution_paths::resolve_cached(&away).is_err());
+    assert!(crate::fsutil::may_look_at(&file));
+    // A project the user keeps on that share is read as before.
+    let scan = crate::fsutil::begin_scan(Path::new(&folder));
+    assert!(crate::fsutil::may_look_at(&away));
+    drop(scan);
+    crate::stored_paths::choose_folder(Path::new(&folder));
+    let found = crate::detect::Detector::default()
+        .detect(Path::new(&folder), &Default::default())
+        .unwrap();
+    assert!(
+        found["files"]["code"].to_string().contains("a.py"),
+        "{found}"
     );
 }
