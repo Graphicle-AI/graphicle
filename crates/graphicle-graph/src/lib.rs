@@ -3,6 +3,13 @@
 //! Graphicle graph engine: code and document knowledge graphs. It ports a
 //! pinned Graphify release (see NOTICE.md); migration coverage is explicit.
 use serde_json::{Map, Value, json};
+/// The standard `eprintln!` for a message that can hold text of a file or
+/// its name: nothing a terminal acts on is printed ([`terminal_text`]).
+macro_rules! eprintln {
+    ($($arg:tt)*) => {
+        ::std::eprintln!("{}", $crate::terminal_text::plain(&::std::format!($($arg)*)))
+    };
+}
 pub mod error;
 pub mod model;
 pub mod protocol;
@@ -164,6 +171,7 @@ pub mod serve_live;
 mod serve_prs;
 /// Terse `file:line` lookups: `def`, `callers`, `callees`, `chain`,
 /// `importers`, `tests`, `outline` (Graphify 0.9.127, dcea6295).
+pub mod terminal_text;
 pub mod terse;
 // Internal search/traversal stages shared with first-party extension crates;
 // not part of the documented API.
