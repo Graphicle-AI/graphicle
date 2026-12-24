@@ -374,11 +374,13 @@ pub fn strict(flag: bool) -> bool {
     }
 }
 pub fn touch_query(graph: &Path) {
+    let out = graph.parent().unwrap_or(Path::new("."));
+    let cache = out.join("cache");
+    if crate::fsutil::own_output_folder(out, &cache).is_err() {
+        return;
+    }
     let _ = crate::paths::write_output_text(
-        &graph
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join("cache/last_query_stamp"),
+        &cache.join("last_query_stamp"),
         &SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
@@ -423,10 +425,24 @@ fn payload_text(d: &Map<String, Value>, key: &str) -> String {
         _ => String::new(),
     }
 }
-/// Best-effort removal of per-session hook markers older than a day.
+/// The folder of the per-session hook markers; `None` where it is, or lies
+/// below, a link in the output folder ([`crate::fsutil::own_output_folder`]):
+/// no marker is kept then.
+fn hook_sessions() -> Option<std::path::PathBuf> {
+    let dir = out().join("cache/hook_sessions");
+    crate::fsutil::own_output_folder(&out(), &dir).ok()?;
+    Some(dir)
+}
+/// Best-effort removal of per-session hook markers older than a day. Only the
+/// markers' own names go; upstream removes every old file of the folder.
 fn gc_hook_session_markers(dir: &Path) {
     if let Ok(it) = fs::read_dir(dir) {
         for e in it.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if !(name.ends_with(".nudges") || name.ends_with(".denied")) {
+                continue;
+            }
             if e.metadata()
                 .and_then(|m| m.modified())
                 .is_ok_and(|t| t.elapsed().unwrap_or_default() > Duration::from_secs(86400))
@@ -447,10 +463,9 @@ pub fn reset_hook_session(session: &str) -> std::io::Result<()> {
     if key.is_empty() {
         return Ok(());
     }
-    let dir = out().join("cache/hook_sessions");
-    if !dir.is_dir() {
+    let Some(dir) = hook_sessions().filter(|dir| dir.is_dir()) else {
         return Ok(());
-    }
+    };
     let own = regex::Regex::new(&format!(
         r"^(?:{key}(?:-[0-9a-f]{{16}})?\.nudges|{key}\.denied)$",
         key = regex::escape(&key)
@@ -472,10 +487,9 @@ pub fn mark_denied(session: &str) -> bool {
     if sid.is_empty() {
         return false;
     }
-    let dir = out().join("cache/hook_sessions");
-    if fs::create_dir_all(&dir).is_err() {
+    let Some(dir) = hook_sessions().filter(|dir| fs::create_dir_all(dir).is_ok()) else {
         return false;
-    }
+    };
     if OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -515,10 +529,9 @@ pub fn nudge_allowed(payload: &Map<String, Value>) -> bool {
         key.push('-');
         key.extend(digest.iter().take(8).map(|b| format!("{b:02x}")));
     }
-    let dir = out().join("cache/hook_sessions");
-    if fs::create_dir_all(&dir).is_err() {
+    let Some(dir) = hook_sessions().filter(|dir| fs::create_dir_all(dir).is_ok()) else {
         return !stamp;
-    }
+    };
     let marker = dir.join(format!("{key}.nudges"));
     let count = crate::fsutil::read_local(&marker)
         .ok()
