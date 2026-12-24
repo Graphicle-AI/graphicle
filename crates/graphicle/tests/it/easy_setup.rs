@@ -2351,3 +2351,97 @@ fn cursors_hooks_file_keeps_its_version_for_hooks_added_since() {
         json!({"version":1,"hooks":{"stop":[{"command":"./audit.sh"}]}})
     );
 }
+
+/// A fake agent program in the machine's `bin` that notes the folder it was
+/// started in, what of a repository it finds there, and its arguments, in
+/// `bin/<name>.calls`, then runs `then`.
+#[cfg(unix)]
+fn noting_program(m: &Machine, name: &str, then: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let (program, calls) = (m.bin.join(name), m.bin.join(format!("{name}.calls")));
+    write(
+        &program,
+        &format!(
+            "#!/bin/sh\n{{ pwd -P; for f in node node.bat .opencode .codex README.md; do if [ -e \"$f\" ]; then echo \"found $f\"; fi; done; echo \"$*\"; }} >> '{}'\n{then}\n",
+            calls.display()
+        ),
+    );
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    calls
+}
+
+/// `setup` and `connect` run in a repository; the agent programs they start
+/// (Codex, OpenCode, Muse Code) do not: they start in a folder of their own
+/// with none of the repository's files, and still do what is asked of them.
+#[cfg(unix)]
+#[test]
+fn agent_programs_are_not_started_in_the_repository() {
+    let m = Machine::new();
+    for name in [
+        "node",
+        "node.bat",
+        ".opencode/opencode.json",
+        ".codex/config.toml",
+    ] {
+        write(&m.repo.join(name), "");
+    }
+    let codex = noting_program(&m, "codex", "exit 0");
+    let opencode = noting_program(&m, "opencode", "echo 2.3.0");
+    let muse = noting_program(&m, "muse", "echo '{\"ok\":true}'");
+    m.graphicle(&["sync", "."]);
+    m.graphicle(&["connect", "codex"]);
+    m.graphicle(&["connect", "opencode"]);
+    m.graphicle(&["connect", "muse", "--hooks"]);
+    for (calls, asked) in [
+        (&codex, "mcp add graphicle-app --"),
+        (&opencode, "--version"),
+        (&muse, "plugins install"),
+    ] {
+        let text = std::fs::read_to_string(calls).unwrap();
+        assert!(!text.contains("found "), "{text}");
+        let folder = Path::new(text.lines().next().unwrap());
+        assert!(!folder.starts_with(&m.repo), "{text}");
+        assert!(!folder.exists(), "the folder is left behind: {text}");
+        assert!(text.lines().nth(1).unwrap().starts_with(asked), "{text}");
+    }
+    let added = std::fs::read_to_string(&codex).unwrap();
+    assert!(
+        added.contains(&format!("--data-dir {}", m.data.display())),
+        "{added}"
+    );
+    let config = read_json(&m.home.join(".config/opencode/opencode.json"));
+    assert!(config["mcp"]["servers"]["graphicle-app"].is_object());
+}
+
+/// A program that a relative `PATH` entry finds in the repository is not an
+/// agent program.
+#[cfg(unix)]
+#[test]
+fn agent_programs_come_from_absolute_path_folders_only() {
+    let m = Machine::new();
+    let ran = m.root.join("ran");
+    for name in ["codex", "opencode"] {
+        use std::os::unix::fs::PermissionsExt;
+        let program = m.repo.join(name);
+        write(&program, &format!("#!/bin/sh\n: > '{}'\n", ran.display()));
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::create_dir_all(m.home.join(".codex")).unwrap();
+    m.graphicle(&["sync", "."]);
+    for client in ["codex", "opencode"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_graphicle"));
+        m.environment(&mut command);
+        command
+            .current_dir(&m.repo)
+            .env("PATH", ".:/usr/bin:/bin")
+            .arg("--data-dir")
+            .arg(&m.data)
+            .args(["connect", client]);
+        let output = output(command);
+        assert!(output.status.success(), "{client}: {output:?}");
+        assert!(!ran.exists(), "{client} of the repository ran");
+    }
+    // Without the program, Codex's entry goes into its file.
+    let config = std::fs::read_to_string(m.home.join(".codex/config.toml")).unwrap();
+    assert!(config.contains("graphicle-app"), "{config}");
+}

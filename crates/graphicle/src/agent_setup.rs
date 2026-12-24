@@ -220,7 +220,8 @@ fn opencode_v2(document: Option<&Value>, major: impl FnOnce() -> Option<u64>) ->
 fn opencode_major() -> Option<u64> {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
-    let mut child = crate::platform::command("opencode")
+    let mut command = crate::platform::agent_command("opencode").ok()?;
+    let mut child = command
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -650,12 +651,17 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
                 agent_files::backup_in(&directory, config)
                     .map_err(|error| agent_files::naming(config, error))?;
             }
-            match crate::platform::command("codex")
-                .args(["mcp", "add", &entry, "--"])
-                .arg(&command)
-                .args(&arguments)
-                .output()
-            {
+            // `mcp add` writes the user's own configuration, and every path in
+            // the entry is absolute, so Codex needs nothing of this folder.
+            let added = crate::platform::agent_command("codex").and_then(|mut codex| {
+                codex
+                    .args(["mcp", "add", &entry, "--"])
+                    .arg(&command)
+                    .args(&arguments)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+            });
+            match added {
                 Ok(output) if output.status.success() => {}
                 Ok(_) => {
                     return Err(Error::bad(format!(

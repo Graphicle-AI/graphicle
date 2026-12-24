@@ -203,11 +203,89 @@ fn program_names_with(name: &str, pathext: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// `Command::new(name)` on macOS and Linux. On Windows the program is first
-/// found on `PATH` with [`program_names`], so npm's `codex.cmd` shims run:
-/// the standard library starts a `.cmd` or `.bat` file through
+/// An agent program (Codex, OpenCode, Muse Code) about to be started, in a
+/// new empty folder of the user's own ([`graphicle::path_guard::Place`])
+/// that goes when this is dropped: keep it until the program has ended.
+///
+/// Such a program takes configuration, hooks and plugins from the folder it
+/// starts in, and on Windows npm's `codex.cmd` starts `node`, which
+/// `cmd.exe` looks for in the current folder before `PATH`. `setup` and
+/// `connect` run in a repository, so none of its files may be what is
+/// found. What the program needs of the project is passed to it as an
+/// absolute path.
+pub struct AgentCommand {
+    command: Command,
+    _place: graphicle::path_guard::Place,
+}
+
+impl std::ops::Deref for AgentCommand {
+    type Target = Command;
+    fn deref(&self) -> &Command {
+        &self.command
+    }
+}
+
+impl std::ops::DerefMut for AgentCommand {
+    fn deref_mut(&mut self) -> &mut Command {
+        &mut self.command
+    }
+}
+
+/// The agent program `name`, found in `PATH`'s absolute folders only (on
+/// Windows with each `PATHEXT` extension: npm's `codex.cmd`), as
+/// [`agent_program`] starts it; `NotFound` when there is none. The standard
+/// library starts a `.cmd` or `.bat` file through the system's
 /// `cmd.exe /d /c` with its batch-file escaping, and refuses an argument it
-/// cannot quote safely. Like [`program`], without [`STORE_ENV`].
+/// cannot quote safely.
+pub fn agent_command(name: &str) -> std::io::Result<AgentCommand> {
+    let found = crate::agent_detect::Environment::current()
+        .program(name)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{name} was not found on PATH"),
+            )
+        })?;
+    agent_program(&found)
+}
+
+/// Variables that name a folder of an agent program's own.
+const AGENT_FOLDERS: [&str; 6] = [
+    "HOME",
+    "CODEX_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+];
+
+/// [`program`] for the agent program at `path`, an absolute path, in a
+/// folder of its own ([`AgentCommand`]). A folder of the agent's that the
+/// environment names relative to this process's folder keeps its meaning.
+pub fn agent_program(path: &Path) -> std::io::Result<AgentCommand> {
+    // Never `NotFound`, which says that the program is not installed.
+    let place = graphicle::path_guard::Place::new().map_err(|error| {
+        std::io::Error::other(format!("no private folder to start it in: {error}"))
+    })?;
+    let mut command = program(std::path::absolute(path)?);
+    for name in AGENT_FOLDERS {
+        if let Some(folder) = std::env::var_os(name).filter(|folder| !folder.is_empty())
+            && Path::new(&folder).is_relative()
+        {
+            command.env(name, std::path::absolute(folder)?);
+        }
+    }
+    place.enter(&mut command);
+    Ok(AgentCommand {
+        command,
+        _place: place,
+    })
+}
+
+/// `Command::new(name)` on macOS and Linux. On Windows the program is first
+/// found on `PATH` with [`program_names`]. Like [`program`], without
+/// [`STORE_ENV`]. It starts in this process's folder: an agent program is
+/// started with [`agent_command`] instead.
 pub fn command(name: &str) -> Command {
     #[cfg(windows)]
     {
@@ -227,12 +305,16 @@ pub const STORE_ENV: [&str; 2] = [crate::db::URL_ENV, "PGPASSFILE"];
 /// graph engine, a document helper, a browser opener), without
 /// [`STORE_ENV`]: none of them needs the store, and Git runs commands that
 /// an indexed repository's configuration names (`core.fsmonitor`,
-/// filters). `fix`'s test commands and drivers keep their own list.
+/// filters). `fix`'s test commands and drivers keep their own list. On
+/// Windows no `cmd.exe` below it takes a program from the current folder,
+/// often a repository, by its bare name.
 pub fn program(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
     for name in STORE_ENV {
         command.env_remove(name);
     }
+    #[cfg(windows)]
+    command.env("NoDefaultCurrentDirectoryInExePath", "1");
     command
 }
 
@@ -597,6 +679,43 @@ mod tests {
         }
         assert!(STORE_ENV.contains(&"GRAPHICLE_DATABASE_URL"));
         assert!(STORE_ENV.contains(&"PGPASSFILE"));
+    }
+
+    /// An agent program starts in an empty folder of its own, absolutely
+    /// named, with no variable that points back to this process's folder;
+    /// the folder goes with the command.
+    #[test]
+    fn agent_programs_start_in_a_folder_of_their_own() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("agent");
+        std::fs::write(&path, "").unwrap();
+        let started = agent_program(&path).unwrap();
+        assert!(Path::new(started.get_program()).is_absolute());
+        let place = started.get_current_dir().unwrap().to_path_buf();
+        assert_ne!(place, std::env::current_dir().unwrap());
+        assert_eq!(std::fs::read_dir(&place).unwrap().count(), 0);
+        let removed = |name: &str| {
+            started
+                .get_envs()
+                .any(|(key, value)| key == name && value.is_none())
+        };
+        for name in ["CLAUDE_PROJECT_DIR", "OLDPWD", "GIT_DIR"] {
+            assert!(removed(name), "{name}");
+        }
+        for name in STORE_ENV {
+            assert!(removed(name), "{name}");
+        }
+        #[cfg(windows)]
+        assert!(
+            started
+                .get_envs()
+                .any(|(key, value)| key == "NoDefaultCurrentDirectoryInExePath"
+                    && value.is_some_and(|value| value == "1"))
+        );
+        drop(started);
+        assert!(!place.exists());
+        let missing = agent_command("graphicle-no-such-agent").err().unwrap();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]
