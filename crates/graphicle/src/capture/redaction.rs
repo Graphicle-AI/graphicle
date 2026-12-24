@@ -21,7 +21,9 @@
 //!    a command line (`curl -u user:…`, `--password …`, `mysql -p…`), a
 //!    program's own ones only where a command starts ([`commands`]), names
 //!    in `_PASS` and `_PWD`, a connection string's `Pwd`, `.netrc` lines, XML
-//!    elements and YAML blocks;
+//!    elements and YAML blocks, and the names that stand apart from their
+//!    value ([`settings`]): `["NAME"] = "…"`, `setenv("NAME", "…")`, a `name`
+//!    and a `value` in JSON or YAML, `ENV NAME …`, `PASSWORD '…'` in SQL;
 //! 3. `Bearer` tokens and `Basic` credentials;
 //! 4. presigned-URL parameters (`AWSAccessKeyId`, `Signature`,
 //!    `X-Amz-Credential`, `X-Amz-Signature`, `X-Amz-Security-Token`, their
@@ -60,6 +62,7 @@ use std::sync::LazyLock;
 
 mod commands;
 mod forms;
+mod settings;
 
 /// What a masked credential becomes.
 pub(crate) const MARKER: &str = "[credential redacted]";
@@ -2710,6 +2713,131 @@ mod tests {
         ]);
     }
 
+    /// Names that stand apart from their values.
+    #[test]
+    fn credentials_apart_from_their_names_are_masked() {
+        all_go(&[
+            // An index.
+            "os.environ[\"DB_PASSWORD\"] = \"Fake9Pass\"",
+            "$_ENV['DB_PASSWORD'] = 'Fake9Pass';",
+            "config['password'] = 'Fake9Pass'",
+            "ENV['API_TOKEN'] ||= 'Fake9Pass'",
+            r#"{"content":"os.environ[\"API_KEY\"] = \"Fake9Pass\"\n"}"#,
+            // A call.
+            "define('DB_PASSWORD', 'Fake9Pass');",
+            "setenv(\"API_KEY\", \"Fake9Pass\", 1);",
+            "std::env::set_var(\"API_KEY\", \"Fake9Pass\")",
+            "os.getenv(\"DB_PASSWORD\", \"Fake9Pass\")",
+            "req.setRequestHeader('X-Auth-Token', 'Fake9Pass')",
+            // `name` and `value`.
+            r#"{"name":"DB_PASSWORD","value":"Fake9Pass"}"#,
+            r#"{"name": "API_KEY", "type": "PLAINTEXT", "value": "Fake9Pass"}"#,
+            r#"{"content":"{\"name\": \"DB_PASSWORD\",\n \"value\": \"Fake9Pass\"}"}"#,
+            r#"{"key":"password","value":"Fake9Pass","type":"text"}"#,
+            "{ name = \"DB_PASSWORD\", value = \"Fake9Pass\" }",
+            "env:\n  - name: DB_PASSWORD\n    value: Fake9Pass\n  - name: PORT\n    value: \"80\"\n",
+            "- name: API_KEY\n  value: 'Fake9Pass' # dev",
+            r#"{"content":"- name: DB_PASSWORD\n  value: Fake9Pass\n"}"#,
+            // Statements.
+            "FROM a\nENV DB_PASSWORD Fake9Pass\nRUN b",
+            "setx API_KEY Fake9Pass /M",
+            "setx /M API_KEY \"Fake9Pass\"",
+            "aws configure set aws_secret_access_key Fake9Pass --profile dev",
+            "npm config set //registry.example/:_authToken Fake9Pass",
+            "npm config set --location=global //registry.example/:_authToken \"Fake9Pass\"",
+            // SQL.
+            "ALTER USER app WITH PASSWORD 'Fake9Pass';",
+            "create role app login\n  password 'Fake9Pass'",
+            "CREATE USER 'a'@'%' IDENTIFIED BY 'Fake9Pass';",
+            "GRANT ALL ON shop.* TO 'a'@'%' IDENTIFIED BY 'Fake9Pass'",
+            "CREATE USER a IDENTIFIED BY Fake9Pass;",
+            "psql -c \"ALTER USER app WITH PASSWORD 'Fake9Pass'\"",
+            // Names of keys that say less.
+            "curl -H \"X-Auth-Key: Fake9Pass\" https://h",
+            "headers = {'X-Auth-Key': 'Fake9Pass'}",
+            "AUTH_KEY=Fake9Pass",
+            "export DEPLOY_KEY=Fake9Pass",
+            "AUTH_KEY = \"Fake9Pass\"",
+            "REDIS_AUTH=Fake9Pass",
+            "  REDIS_AUTH: Fake9Pass",
+        ]);
+        for (text, expected) in [
+            (
+                "ALTER USER a IDENTIFIED WITH mysql_native_password BY 'My9''Pass'",
+                "ALTER USER a IDENTIFIED WITH mysql_native_password BY '@'",
+            ),
+            (
+                "APP_KEY=base64:J63qRTDLub5NuZvPkb8YIorGS6qFYHKVo6u7179stY=",
+                "APP_KEY=@",
+            ),
+            (
+                "config[\"password\"] = \"hunter22\"",
+                "config[\"password\"] = \"@\"",
+            ),
+            ("password: \"$ecretWord\"", "password: \"@\""),
+            ("echo ${DB_PASSWORD:-hunter22}", "echo ${DB_PASSWORD:@"),
+        ] {
+            assert_eq!(masked(text), expected.replace('@', MARKER));
+        }
+    }
+
+    /// Labels, messages, columns, constants and references in the same forms.
+    #[test]
+    fn names_of_credentials_in_ordinary_tables_and_calls_stay() {
+        all_stay(&[
+            "errors[\"password\"] = \"invalid\"; labels['token'] = 'Token'",
+            "errors[\"password\"] = \"Must be at least 8 characters\"",
+            "types[\"token\"] = \"access_token\"; form['password'] = 'new-password'",
+            "os.environ[\"DB_PASSWORD\"] = password",
+            "os.environ[\"API_KEY\"] = os.environ[\"OTHER_API_KEY\"]",
+            "if config[\"password\"] == \"hunter22\" { }",
+            "headers[\"X-Api-Key\"] = api_key",
+            "ERRORS[\"INVALID_TOKEN\"] = \"E1001-token\"",
+            "COLORS[\"API_TOKEN\"] = \"red\"",
+            "monkeypatch.setenv(\"OPENAI_API_KEY\", \"test-key\")",
+            "monkeypatch.setenv(\"API_KEY\", \"dummy\"); setenv(\"DB_PASSWORD\", \"\", 1)",
+            "define('AUTH_KEY', 'put your unique phrase here');",
+            "define('DB_PASSWORD', getenv('DB_PASSWORD'));",
+            "define('DB_PASSWORD', 'password_here');",
+            "os.getenv(\"API_KEY\", \"\"); env(\"API_KEY\", \"none\")",
+            "t(\"API_KEY\", \"API key\"); Token(\"TOKEN\", \"value1\")",
+            "Column(\"password\", \"varchar(255)\"); column('token', 'char64')",
+            "raise KeyError(\"API_KEY\", \"not set\")",
+            "dispatch(\"RESET_PASSWORD\", \"user42x\")",
+            "hash(\"DB_PASSWORD\", \"sha256\")",
+            r#"{"name":"INVALID_TOKEN","value":"E1001x"}"#,
+            r#"{"name":"API_KEY","value":"${API_KEY}"}"#,
+            r#"{"name":"DB_PASSWORD","valueFrom":"arn:aws:ssm:eu-west-1:1:parameter/db1"}"#,
+            r#"{"name":"DB_PASSWORD","value":"arn:aws:ssm:eu-west-1:1:parameter/db1"}"#,
+            r#"{"name":"DB_PASSWORD","value":""},{"name":"PORT","value":"8080"}"#,
+            r#"{"name":"color-token","value":"gray200"},{"name":"token","value":"Token 1"}"#,
+            r##"{"name":"primary.token","value":"#1A2b3C4d"}"##,
+            r#"{"key":"password","value":"Password","type":"label"}"#,
+            "- name: DB_PASSWORD\n  valueFrom:\n    secretKeyRef:\n      name: db1\n      key: password1",
+            "- name: DB_PASSWORD\n  value: {{ .Values.db.password }}",
+            "- name: DB_PASSWORD\n  value: $(DB_PASSWORD_FILE)",
+            "- name: password\n  value: The password of the account",
+            "ENV API_KEY must be set before the start",
+            "ENV PATH /usr/local/bin:$PATH",
+            "ENV DB_PASSWORD $DB_PASSWORD",
+            "setx PATH \"%PATH%;C:\\tools1\"; setx API_KEY %KEY%",
+            "aws configure set region eu-west-1 && aws configure set output json",
+            "npm config set registry https://registry.example/ && npm config set password policy",
+            "aws configure set aws_secret_access_key \"$SECRET\"",
+            "The field password 'user2x' is shown; rows are identified by 'id2x9y'.",
+            "Create a user, then type the password 'as you like'.",
+            "users identified by email9, grouped by team",
+            "SELECT password FROM users WHERE name = 'app1x'",
+            "const APP_KEY = \"my-app\"; const AUTH_KEY = 'auth_token';",
+            "const APP_KEY = Symbol(\"app\"); export const AUTH_KEY = \"com.example.auth2\";",
+            "APP_KEY=Symbol(); AUTH_KEY=settings.AUTH_KEY",
+            "DEPLOY_KEY=/home/me/.ssh/id_deploy1 APP_KEY= REDIS_AUTH=true",
+            "headers: { \"X-Auth-Key\": apiKey2 }",
+            "X-Auth-Key: $CF_KEY and X-Auth-Key: <key>",
+            "The X-Auth-Key: the key of the account",
+        ]);
+    }
+
     /// Texts of one long line that hold as many names, options and quotes as
     /// they have room for: the time grows with their length, not faster.
     #[test]
@@ -2757,6 +2885,11 @@ mod tests {
         ",--password=-",
         "--password \\\"",
         "X_PASS=$,",
+        "[\"A_TOKEN\"]=\"$",
+        "(\"A_TOKEN\",",
+        "\"name\":\"A_TOKEN\", ",
+        "create user a password '$",
+        "APP_KEY=$",
     ];
 
     /// The turns that 0.1.28 stored are cleaned once, under all of 0.1.29's

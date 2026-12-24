@@ -10,8 +10,10 @@
 //! the credential goes; the option, the name and the user stay.
 //!
 //! The options that hold a credential for some programs only are read in
-//! [`super::commands`].
+//! [`super::commands`], the forms whose name stands apart from its value
+//! (`["NAME"] = "x"`, `ENV NAME x`) in [`super::settings`].
 use super::commands::{command_options, program_at};
+use super::settings;
 use super::{
     CALL, DESCRIBED, MARKER, NET_MARKER, WORDS, has_digit, has_lower, has_upper, line_break,
     quoted_end,
@@ -46,7 +48,7 @@ impl Found {
 
 /// Where a form's credentials stand in a text, as byte ranges.
 type Rule = fn(&str) -> Vec<(usize, usize)>;
-const RULES: [Rule; 7] = [
+const RULES: [Rule; 13] = [
     options,
     command_options,
     piped,
@@ -54,6 +56,12 @@ const RULES: [Rule; 7] = [
     netrc,
     elements,
     blocks,
+    settings::named_keys,
+    settings::members,
+    settings::calls,
+    settings::pairs,
+    settings::statements,
+    settings::accounts,
 ];
 
 /// `text` with every credential in one of these forms masked.
