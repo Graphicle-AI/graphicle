@@ -3095,11 +3095,15 @@ pub fn java_members<P: PerFile, E: Rec>(per: &[P], nodes: &mut [Value], edges: &
     // resolver added does. A caller belongs to one file, so one table serves
     // every file.
     let mut constructed: Seen = Seen::default();
-    if raw_calls_of(per).any(|raw| raw.rec_get("java_constructor").is_some_and(truthy)) {
+    let constructing: FxHashSet<&str> = raw_calls_of(per)
+        .filter(|raw| raw.rec_get("java_constructor").is_some_and(truthy))
+        .map(|raw| rs(raw, "caller_nid"))
+        .collect();
+    if !constructing.is_empty() {
         for e in edges_ro.iter().filter(|e| {
             rs(*e, "relation") == "calls"
-                && e.rec_get("confidence_score").is_none()
-                && rs(*e, "source_file").ends_with(".java")
+                && !e.rec_get("confidence_score").is_some_and(truthy)
+                && constructing.contains(rs(*e, "source"))
         }) {
             constructed.insert(rs(e, "source"), rs(e, "target"));
         }
@@ -4771,6 +4775,92 @@ fn call_site(value: Option<&Value>) -> Option<CallSite> {
         _ => None,
     }
 }
+/// The package a Kotlin file declares, as written, from its text: the first
+/// statement after a script's first line, comments and file annotations.
+fn kotlin_text_package(text: &str) -> &str {
+    let mut rest = text.trim_start_matches('\u{feff}');
+    if rest.starts_with("#!") {
+        rest = rest.split_once('\n').map_or("", |(_, rest)| rest);
+    }
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with("//") {
+            rest = rest.split_once('\n').map_or("", |(_, rest)| rest);
+        } else if rest.starts_with("/*") {
+            rest = after_block_comment(rest);
+        } else if rest.starts_with('@') {
+            rest = after_annotation(rest);
+        } else {
+            break;
+        }
+    }
+    let Some(name) = rest
+        .strip_prefix("package")
+        .filter(|name| name.starts_with(char::is_whitespace))
+    else {
+        return "";
+    };
+    let line = name.trim_start().split(['\n', '\r', ';']).next();
+    let line = line.unwrap_or("");
+    let end = [line.find("//"), line.find("/*")]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(line.len());
+    line[..end].trim()
+}
+/// What follows the block comment `text` starts with; Kotlin comments nest.
+fn after_block_comment(text: &str) -> &str {
+    let (bytes, mut at, mut depth) = (text.as_bytes(), 0, 0usize);
+    while at + 1 < bytes.len() {
+        match &bytes[at..at + 2] {
+            b"/*" => {
+                depth += 1;
+                at += 2;
+            }
+            b"*/" => {
+                depth -= 1;
+                at += 2;
+                if depth == 0 {
+                    return &text[at..];
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    ""
+}
+/// What follows the annotation `text` starts with: `@file:JvmName("A")` or
+/// `@file:[A B("x")]`, whose brackets and strings can hold anything.
+fn after_annotation(text: &str) -> &str {
+    let (bytes, mut at, mut depth) = (text.as_bytes(), 0, 0usize);
+    while at < bytes.len() {
+        match bytes[at] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'"' if text[at..].starts_with("\"\"\"") => {
+                let Some(end) = text[at + 3..].find("\"\"\"") else {
+                    return "";
+                };
+                at += end + 5;
+            }
+            b'"' => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'/' if text[at..].starts_with("/*") => {
+                at = text.len() - after_block_comment(&text[at..]).len();
+                continue;
+            }
+            byte if depth == 0 && byte.is_ascii_whitespace() => return &text[at..],
+            _ => {}
+        }
+        at += 1;
+    }
+    ""
+}
 /// `_resolve_jvm_references` (Graphify 0.9.100, #4874): Java and Kotlin share
 /// one package and type namespace. Index the sourced type nodes of both by
 /// fully qualified name, and repoint an `imports`, `inherits`, `extends`,
@@ -4791,8 +4881,6 @@ pub fn jvm_references<P: PerFile>(
     context: &[Value],
     root: &Path,
 ) {
-    static CONTEXT_PACKAGE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^\s*package\s+([\w.]+)").unwrap());
     static PACKAGE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^\s*package\s+([\w.]+)\s*;").unwrap());
     static IMPORT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -4905,10 +4993,18 @@ pub fn jvm_references<P: PerFile>(
         let package = context_packages.entry(sf).or_insert_with(|| {
             // Joined to the root unless it is absolute; a path on another
             // machine is refused by the reader.
-            crate::extractors::base::read_source_text(&root.join(sf), false)
-                .ok()
-                .and_then(|text| CONTEXT_PACKAGE.captures(&text).map(|m| m[1].to_string()))
-                .unwrap_or_default()
+            // Read as a full build reads it: upstream's one pattern for both
+            // languages takes a line of a comment for the package.
+            let text = crate::extractors::base::read_source_text(&root.join(sf), false)
+                .unwrap_or_default();
+            if crate::rcfile::effective_suffix(sf).to_lowercase() == ".java" {
+                PACKAGE
+                    .captures(&text)
+                    .map(|m| m[1].to_string())
+                    .unwrap_or_default()
+            } else {
+                kotlin_text_package(&text).to_string()
+            }
         });
         let label = s(n, "label").trim();
         let fqn = if package.is_empty() {
@@ -6468,6 +6564,37 @@ thread_local! {
 }
 #[cfg(test)]
 mod native_tests;
+#[cfg(test)]
+mod kotlin_text_package_tests {
+    use super::kotlin_text_package;
+
+    #[test]
+    fn the_first_statement_names_the_package() {
+        for (text, package) in [
+            ("package a.b\nclass C", "a.b"),
+            ("\u{feff}package a.b; class C", "a.b"),
+            ("#!/usr/bin/env kotlin\n// é\npackage a", "a"),
+            (
+                "/* é /* nested */ package x */\n package  a.`in` // why\n",
+                "a.`in`",
+            ),
+            (
+                "@file:JvmName(\"A) \\\" package x\")\n@file:[Suppress(\"é\") B]\npackage a",
+                "a",
+            ),
+            ("@file:A(\"\"\"é\n\"\npackage x\"\"\")\npackage a", "a"),
+            ("class C\npackage a", ""),
+            ("packages.first()", ""),
+            ("/* open", ""),
+            ("@file:A(\"open", ""),
+            ("@file:A(\"\\", ""),
+            ("package", ""),
+            ("", ""),
+        ] {
+            assert_eq!(kotlin_text_package(text), package, "{text:?}");
+        }
+    }
+}
 
 /// `_resolve_csharp_constructor_calls` (Graphify 0.9.104, #5054): link a C#
 /// construction to the constructor overload it runs. `new X(a, b)` already

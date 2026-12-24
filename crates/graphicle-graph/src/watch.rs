@@ -5521,19 +5521,32 @@ fn has_js_workspace_marker(directory: &Path) -> Option<bool> {
     let data: Value = serde_json::from_slice(&bytes).ok()?;
     Some(data.as_object()?.contains_key("workspaces"))
 }
+/// Whether `path` is one of `roots` or inside one.
+fn inside_roots(path: &Path, roots: &BTreeSet<PathBuf>) -> bool {
+    path.ancestors().any(|dir| roots.contains(dir))
+}
 /// `_has_cross_root_tsconfig_dep`: whether a tsconfig or jsconfig outside
 /// `roots` points into one of them through `extends` or `references`; a file
-/// that cannot be read counts as one that does.
-fn has_cross_root_tsconfig_dep(code_files: &[PathBuf], roots: &[PathBuf]) -> bool {
+/// that cannot be read counts as one that does. Graphicle also follows the
+/// configurations of the watched tree those name (upstream looks one step
+/// ahead), and takes a `references` path as a path, whatever it starts with.
+fn has_cross_root_tsconfig_dep(
+    code_files: &[PathBuf],
+    watch_root: &Path,
+    roots: &BTreeSet<PathBuf>,
+) -> bool {
     use crate::extractors::{resolution_js::strip_jsonc, resolution_paths::resolve_cached};
-    let inside = |path: &Path| roots.iter().any(|root| path.starts_with(root));
-    code_files.iter().filter(|p| is_js_config_file(p)).any(|p| {
-        let Ok(config) = resolve_cached(p) else {
+    let mut pending = vec![];
+    for path in code_files.iter().filter(|p| is_js_config_file(p)) {
+        let Ok(config) = resolve_cached(path) else {
             return true;
         };
-        if inside(&config) {
-            return false;
+        if !inside_roots(&config, roots) {
+            pending.push(config);
         }
+    }
+    let mut seen: BTreeSet<PathBuf> = pending.iter().cloned().collect();
+    while let Some(config) = pending.pop() {
         let Some(text) = crate::fsutil::read_local(&config)
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -5557,12 +5570,42 @@ fn has_cross_root_tsconfig_dep(code_files: &[PathBuf], roots: &[PathBuf]) -> boo
             .flatten()
             .filter_map(|r| r["path"].as_str());
         let base = config.parent().unwrap_or(Path::new("")).to_path_buf();
-        extends
+        // An `extends` of a scoped package is no path.
+        let named = extends.into_iter().filter(|e| !e.starts_with('@'));
+        for name in named.chain(references).filter(|r| !r.is_empty()) {
+            let Ok(target) = resolve_cached(&base.join(name)) else {
+                return true;
+            };
+            if inside_roots(&target, roots) {
+                return true;
+            }
+            if !target.starts_with(watch_root) {
+                continue;
+            }
+            // `extends` may leave `.json` out; a reference may name a folder.
+            let mut with_suffix = target.clone().into_os_string();
+            with_suffix.push(".json");
+            let next = [
+                target.clone(),
+                with_suffix.into(),
+                target.join("tsconfig.json"),
+            ]
             .into_iter()
-            .chain(references)
-            .filter(|r| !r.is_empty() && !r.starts_with('@'))
-            .any(|r| resolve_cached(&base.join(r)).map_or(true, |p| inside(&p)))
-    })
+            .find(|p| crate::inputs::is_file(p));
+            if let Some(next) = next {
+                let Ok(next) = resolve_cached(&next) else {
+                    return true;
+                };
+                if inside_roots(&next, roots) {
+                    return true;
+                }
+                if next.starts_with(watch_root) && seen.insert(next.clone()) {
+                    pending.push(next);
+                }
+            }
+        }
+    }
+    false
 }
 /// `_scoped_js_resolution_roots` (Graphify 0.9.133, #6200): the outermost
 /// workspace or repository below `watch_root` around each changed JS/TS
@@ -5571,11 +5614,14 @@ fn scoped_js_resolution_roots(
     changed: &[PathBuf],
     watch_root: &Path,
     code_files: &[PathBuf],
-) -> Option<Vec<PathBuf>> {
+) -> Option<BTreeSet<PathBuf>> {
     if has_js_workspace_marker(watch_root)? {
         return None;
     }
-    let mut roots: Vec<PathBuf> = vec![];
+    let mut roots: BTreeSet<PathBuf> = BTreeSet::new();
+    // Whether a folder is a root of its own, asked once however many inputs
+    // lie below it.
+    let mut marked: BTreeMap<PathBuf, bool> = BTreeMap::new();
     for input in changed {
         let input = crate::extractors::resolution_paths::resolve_cached(input).ok()?;
         let mut current = input
@@ -5585,22 +5631,28 @@ fn scoped_js_resolution_roots(
         // whole monorepo, and no sibling repository.
         let mut best = None;
         while current != watch_root {
-            if has_js_workspace_marker(current)?
-                || (crate::inputs::exists(&current.join(".git"))
-                    && crate::detect_ignore::find_vcs_root(current).as_deref() == Some(current))
-            {
+            let known = marked.get(current).copied();
+            let is_root = match known {
+                Some(known) => known,
+                None => {
+                    let found = has_js_workspace_marker(current)?
+                        || (crate::inputs::exists(&current.join(".git"))
+                            && crate::detect_ignore::find_vcs_root(current).as_deref()
+                                == Some(current));
+                    marked.insert(current.to_path_buf(), found);
+                    found
+                }
+            };
+            if is_root {
                 best = Some(current);
             }
             current = current.parent()?;
         }
-        let best = best?.to_path_buf();
-        if !roots.contains(&best) {
-            roots.push(best);
-        }
+        roots.insert(best?.to_path_buf());
     }
     if roots.is_empty()
         || (changed.iter().any(|p| is_js_config_file(p))
-            && has_cross_root_tsconfig_dep(code_files, &roots))
+            && has_cross_root_tsconfig_dep(code_files, watch_root, &roots))
     {
         return None;
     }
@@ -5608,7 +5660,7 @@ fn scoped_js_resolution_roots(
 }
 /// `_scoped_js_targets`: the JS/TS files of `code_files` inside `roots`, or
 /// `None` when a path cannot be resolved.
-fn scoped_js_targets(code_files: &[PathBuf], roots: &[PathBuf]) -> Option<Vec<PathBuf>> {
+fn scoped_js_targets(code_files: &[PathBuf], roots: &BTreeSet<PathBuf>) -> Option<Vec<PathBuf>> {
     let mut targets = vec![];
     for path in code_files {
         if !crate::extractors::models::JS_CACHE_BYPASS_SUFFIXES
@@ -5617,7 +5669,7 @@ fn scoped_js_targets(code_files: &[PathBuf], roots: &[PathBuf]) -> Option<Vec<Pa
             continue;
         }
         let resolved = crate::extractors::resolution_paths::resolve_cached(path).ok()?;
-        if roots.iter().any(|root| resolved.starts_with(root)) {
+        if inside_roots(&resolved, roots) {
             targets.push(path.clone());
         }
     }

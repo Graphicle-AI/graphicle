@@ -52,3 +52,33 @@ fn java_types_of_unchanged_files_keep_their_package() {
         "{edges:?}"
     );
 }
+
+/// Graphicle: the package of an unchanged Kotlin file is the one a full build
+/// reads, not a line of a comment, and a quoted name stays whole.
+#[test]
+fn kotlin_packages_of_unchanged_files_read_as_in_a_full_build() {
+    let child = "package app\n\nimport com.acme.`in`.Base\n\nclass Child : Base {\n    constructor() : super()\n}\n";
+    let bare = "class Leaf : Root {\n    constructor() : super()\n}\n";
+    let (_, edges) = matches_full_build(
+        &[
+            (
+                "Base.kt",
+                "@file:JvmName(\"Names (a)\")\n\npackage com.acme.`in`\n\nopen class Base\n",
+            ),
+            (
+                "Root.kt",
+                "/*\npackage manager notes\n/* nested */\n*/\nopen class Root\n",
+            ),
+            ("Child.kt", child),
+            ("Leaf.kt", bare),
+        ],
+        &[&[
+            ("Child.kt", Some(&format!("{child}// touched\n"))),
+            ("Leaf.kt", Some(&format!("{bare}// touched\n"))),
+        ]],
+    );
+    assert!(
+        edges.contains(&edge("leaf_leaf", "root_root", "inherits", "EXTRACTED")),
+        "{edges:?}"
+    );
+}

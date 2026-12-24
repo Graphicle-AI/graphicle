@@ -4714,7 +4714,7 @@ impl<'a, 't> Engine<'a, 't> {
 }
 /// `_python_local_import_names`: the names a Python function body's own
 /// import statements bind (nested scopes excluded).
-fn python_local_import_names(func: Node<'_>, source: &[u8]) -> BTreeSet<String> {
+pub(crate) fn python_local_import_names(func: Node<'_>, source: &[u8]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut stack = func
         .child_by_field_name("body")

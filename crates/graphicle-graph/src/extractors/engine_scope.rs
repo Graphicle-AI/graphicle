@@ -385,14 +385,15 @@ pub fn python_global_names(func: Node<'_>, source: &[u8]) -> BTreeSet<String> {
     }
     names
 }
-/// Each Python function's locals (comprehension targets left out) and the
-/// names it declares `global`, by node id.
+/// Each Python function's locals (comprehension targets left out), the names
+/// it declares `global` and those its own imports bind, by node id.
 pub type PythonReceiverLocals =
-    std::collections::HashMap<usize, (BTreeSet<String>, BTreeSet<String>)>;
+    std::collections::HashMap<usize, (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>)>;
 /// `_python_receiver_bound_locally` (Graphify 0.9.133, #6169): whether the
 /// receiver `name` at `call` is a comprehension target, or a parameter or
 /// local of an enclosing function, so a value and never the module or class
-/// of that name imported at file level.
+/// of that name imported at file level. Graphicle: an inner function's own
+/// `import name` is the module, whatever an outer function calls `name`.
 pub fn python_receiver_bound_locally(
     call: Node<'_>,
     name: &str,
@@ -431,10 +432,11 @@ pub fn python_receiver_bound_locally(
                 }
             }
             "function_definition" if parent.child_by_field_name("body") == Some(node) => {
-                let (locals, globals) = cache.entry(parent.id()).or_insert_with(|| {
+                let (locals, globals, imports) = cache.entry(parent.id()).or_insert_with(|| {
                     (
                         python_local_bound_names_with(parent, source, false),
                         python_global_names(parent, source),
+                        super::engine_calls::python_local_import_names(parent, source),
                     )
                 });
                 if globals.contains(name) {
@@ -442,6 +444,9 @@ pub fn python_receiver_bound_locally(
                 }
                 if locals.contains(name) {
                     return true;
+                }
+                if imports.contains(name) {
+                    return false;
                 }
             }
             _ => {}

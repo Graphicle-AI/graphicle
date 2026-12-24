@@ -889,8 +889,8 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
                 target.join(p)
             })
         };
-        let protected: Vec<&String> = if !graph_path.exists() {
-            vec![]
+        let protected: HashSet<&String> = if !graph_path.exists() {
+            HashSet::new()
         } else {
             match state::read_graph(&graph_path) {
                 Ok(stored) => {
@@ -919,7 +919,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
         blocks_refresh = failed.iter().any(|sf| {
             ![".json", ".yaml", ".yml", ".toml"]
                 .contains(&crate::rcfile::effective_suffix(sf).to_lowercase().as_str())
-                && (protected.contains(&sf) || crate::extract_merge::family(sf) == Some("jsts"))
+                && (protected.contains(sf) || crate::extract_merge::family(sf) == Some("jsts"))
         });
         let mut names = failed.clone();
         names.sort();

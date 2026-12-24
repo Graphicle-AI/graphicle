@@ -178,6 +178,50 @@ fn update_falls_back_on_a_cross_root_tsconfig_dependency() {
     }
 }
 
+/// Graphicle follows a chain of configurations, and reads a reference to a
+/// folder whose name starts with `@` as a path.
+#[test]
+fn update_falls_back_on_an_indirect_tsconfig_dependency() {
+    let alias =
+        "{\"compilerOptions\": {\"baseUrl\": \".\", \"paths\": {\"lib\": [\"./lib.ts\"]}}}\n";
+    let moved = alias.replace("lib.ts", "index.ts");
+    for (repo, link) in [
+        (
+            "repo-a",
+            ("shared/base.json", "{\"extends\": \"../repo-a/tsconfig\"}"),
+        ),
+        (
+            "@repo-a",
+            (
+                "tsconfig.json",
+                "{\"files\": [], \"references\": [{\"path\": \"@repo-a\"}]}",
+            ),
+        ),
+    ] {
+        let path = |name: &str| format!("{repo}/{name}");
+        let config = path("tsconfig.json");
+        let files = [
+            (path("package-lock.json"), LOCK),
+            (path("index.ts"), INDEX),
+            (path("lib.ts"), INDEX),
+            (config.clone(), alias),
+            (link.0.to_string(), link.1),
+            ("repo-b/package-lock.json".into(), LOCK),
+            (
+                "repo-b/tsconfig.json".into(),
+                "{\"extends\": \"../shared/base\"}",
+            ),
+            (
+                "repo-b/index.ts".into(),
+                "import { run } from \"lib\";\nexport function go() { run(); }\n",
+            ),
+        ];
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), *t)).collect();
+        let messages = update_after(&files, &[(&config, Some(&moved))]);
+        assert!(reports(&messages, FULL), "{repo}: {messages:?}");
+    }
+}
+
 #[test]
 fn update_falls_back_without_an_enclosing_root_marker() {
     let messages = update_after(
