@@ -402,6 +402,11 @@ pub struct SearchIndex {
     pub size: usize,
     idf: Mutex<BTreeMap<String, f64>>,
 }
+/// Words whose weight an index remembers before it starts anew.
+const MAX_IDF_WORDS: usize = 100_000;
+/// The distinct words of one question that nodes are scored by, its first
+/// ones: every node is compared with each of them.
+const MAX_QUESTION_WORDS: usize = 1_000;
 impl SearchIndex {
     pub fn new(g: &Graph) -> Self {
         let n = g.nodes.len();
@@ -704,6 +709,11 @@ impl SearchIndex {
     }
     pub fn idf(&self, g: &Graph, terms: &[String]) -> BTreeMap<String, f64> {
         let mut cache = self.idf.lock().unwrap_or_else(|e| e.into_inner());
+        // The words come from the questions of whoever may ask, for as long
+        // as the graph is served.
+        if cache.len() > MAX_IDF_WORDS {
+            cache.clear();
+        }
         let n = g.nodes.len().max(1) as f64;
         for term in terms {
             cache.entry(term.clone()).or_insert_with(|| {
@@ -850,7 +860,16 @@ fn score_on_weighted(
     per_term: bool,
     weight: Option<&dyn Fn(usize) -> f64>,
 ) -> QueryScores {
-    let raw_terms = terms.iter().flat_map(|s| tokens(s)).collect::<Vec<_>>();
+    let mut raw_terms = terms.iter().flat_map(|s| tokens(s)).collect::<Vec<_>>();
+    let mut distinct = BTreeSet::new();
+    if let Some(end) = raw_terms.iter().position(|term| {
+        distinct.len() == MAX_QUESTION_WORDS && !distinct.contains(term) || {
+            distinct.insert(term.clone());
+            false
+        }
+    }) {
+        raw_terms.truncate(end);
+    }
     let mut seen = BTreeSet::new();
     let terms = raw_terms
         .iter()

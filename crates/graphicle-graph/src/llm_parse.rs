@@ -171,7 +171,12 @@ pub fn parse(raw: &str, d: &mut Diagnostics) -> Value {
     static THINK: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
         fancy_regex::Regex::new(r"(?is)<(think|thinking|reasoning)>.*?</\1>").unwrap()
     });
-    let stripped = THINK.replace_all(raw, " ");
+    // The expression looks back at the tag's name, so it is given up after a
+    // number of steps that a long answer full of open tags reaches; the
+    // answer is then read as it is.
+    let stripped = THINK
+        .try_replacen(raw, 0, " ")
+        .unwrap_or_else(|_| raw.into());
     let stripped = crate::llm_config::trim(&stripped);
     if let Ok(p) = serde_json::from_str::<Value>(stripped) {
         if p.is_object() {
@@ -416,5 +421,28 @@ pub fn merge_into(merged: &mut Value, result: &Value) {
     }
     if truth(&result["_partial_files"]) {
         merged["_partial_files"] = json!(merged_partial_files(&[merged, result]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An answer that opens thousands of reasoning tags and closes none
+    /// takes the expression that removes them past its number of steps: the
+    /// answer is read as it is, and what it holds beside the tags is kept.
+    #[test]
+    fn an_answer_full_of_open_reasoning_tags_is_read_as_it_is() {
+        let tags = "<think>".repeat(3000);
+        let mut said = Diagnostics::default();
+        assert_eq!(parse(&tags, &mut said)["nodes"], json!([]));
+        let fragment = r#"{"nodes":[{"id":"a","label":"A"}],"edges":[]}"#;
+        let answer = parse(&format!("{tags}\n{fragment}"), &mut said);
+        assert_eq!(answer["nodes"][0]["id"], "a", "{answer}");
+        let answer = parse(
+            &format!("<think>{{\"nodes\":[]}}</think>{fragment}"),
+            &mut said,
+        );
+        assert_eq!(answer["nodes"][0]["id"], "a", "{answer}");
     }
 }

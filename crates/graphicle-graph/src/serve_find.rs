@@ -61,6 +61,13 @@ pub fn scoped(g: &Graph, index: &SearchIndex, path: &str, symbol: &str) -> Vec<u
         })
         .collect()
 }
+/// The longest label, path or `path::symbol` that is looked up, in bytes; an
+/// exact node id may be longer. The longest path a system takes is 4,096.
+pub const MAX_NAME_BYTES: usize = 8_192;
+/// The most dots of a `Type.Member` name whose owners are followed.
+const MAX_QUALIFIERS: usize = 64;
+/// The answer for a name longer than [`MAX_NAME_BYTES`].
+pub const LONG_NAME: &str = "The name is longer than 8,192 bytes, so no node is looked up by it; ask by a node's label, id or file path.";
 pub fn literal_exact(g: &Graph, index: &SearchIndex, term: &str, nq: &str) -> bool {
     index
         .candidates(&[term.into(), nq.into()], 0.1)
@@ -102,6 +109,9 @@ fn symbol_name(g: &Graph, i: usize) -> String {
 /// `_split_qualified_member`: the folded `(owner chain, member)` of a
 /// `Type.Member` query, or `None` for another form.
 fn split_qualified_member(label: &str) -> Option<(Vec<String>, String)> {
+    if label.matches('.').count() > MAX_QUALIFIERS {
+        return None;
+    }
     let qualified = QUALIFIED_MEMBER.captures(label.trim())?;
     let owners = qualified[1]
         .split('.')
@@ -164,14 +174,22 @@ fn membership_neighbors(g: &Graph, node: usize, members: bool) -> Vec<usize> {
     found
 }
 /// `_enclosed_by`: is `node` nested in types named by `outer`, outermost
-/// first?
+/// first? The nodes that can stand at each part of the name are followed
+/// together, from the inside out, each once a part: declarations can hold
+/// each other in a circle, and the name is as long as the question makes it.
 fn enclosed_by(g: &Graph, node: usize, outer: &[String]) -> bool {
-    let Some((last, rest)) = outer.split_last() else {
-        return true;
-    };
-    membership_neighbors(g, node, false)
-        .into_iter()
-        .any(|parent| symbol_name(g, parent) == *last && enclosed_by(g, parent, rest))
+    let mut inside = BTreeSet::from([node]);
+    for name in outer.iter().rev() {
+        inside = inside
+            .into_iter()
+            .flat_map(|node| membership_neighbors(g, node, false))
+            .filter(|&parent| symbol_name(g, parent) == *name)
+            .collect();
+        if inside.is_empty() {
+            return false;
+        }
+    }
+    true
 }
 /// `_qualified_member_owners`: nodes named `qualifiers[-1]` that own
 /// members, nested as the rest of the chain says.
@@ -296,6 +314,9 @@ fn split_own_constructors(g: &Graph, symbol: &str, tier: Vec<usize>) -> (Vec<usi
     )
 }
 pub fn tiers(g: &Graph, index: &SearchIndex, query: &str) -> [Vec<usize>; 4] {
+    if query.len() > MAX_NAME_BYTES {
+        return Default::default();
+    }
     let term = tokens(query).join(" ");
     let nq = fold(query).to_lowercase().trim().to_string();
     if let Some((path, sym)) = query.split_once("::")
@@ -483,6 +504,9 @@ pub fn resolve(g: &Graph, index: &SearchIndex, query: &str) -> std::result::Resu
     // (Graphify 0.9.113, #5343).
     if let Some(i) = g.node_index(&serde_json::json!(query)) {
         return Ok(i);
+    }
+    if query.len() > MAX_NAME_BYTES {
+        return Err(LONG_NAME.into());
     }
     let [source_exact, exact, prefix, substring] = tiers(g, index, query);
     let file_query = !source_exact.is_empty() && !query.contains("::");
@@ -722,6 +746,9 @@ pub fn resolve_path_endpoint(
     // (Graphify 0.9.115, #5361).
     if let Some(i) = g.node_index(&serde_json::json!(query)) {
         return (Some(i), vec![], None);
+    }
+    if query.len() > MAX_NAME_BYTES {
+        return (None, vec![], Some(LONG_NAME.into()));
     }
     let [source_exact, exact, _, _] = tiers(g, index, query);
     // A `path::symbol` hit also lands in the source tier; only a plain path

@@ -173,6 +173,9 @@ pub fn resolve_seed(graph: &Graph, query: &str, root: Option<&Path>) -> Result<O
     if graph.node_index(&json!(query)).is_some() {
         return Ok(Some(query.into()));
     }
+    if query.len() > crate::serve_find::MAX_NAME_BYTES {
+        return Ok(None);
+    }
     // Checked before the label tiers, which cannot express them (#4792).
     if let Some(qualified) = resolve_reference_forms(graph, query) {
         return Ok(Some(qualified));
@@ -519,7 +522,10 @@ pub fn format_affected(
     root: Option<&Path>,
 ) -> Result<String> {
     let Some(seed) = resolve_seed(graph, query, root)? else {
-        return Ok(format!("No unique node match for {query}"));
+        return Ok(format!(
+            "No unique node match for {}",
+            crate::serve_text::named(query)
+        ));
     };
     let hits = affected_nodes(graph, &seed, relations, depth)?;
     let mut lines = vec![
