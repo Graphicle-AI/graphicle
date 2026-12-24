@@ -78,3 +78,31 @@ fn macros_and_conditions_are_evaluated_and_lines_kept() {
     }
     assert!(!labels.iter().any(|(l, _)| l == "parallel"), "{labels:?}");
 }
+
+/// The time a file takes grows with its length, not with the square of a
+/// line's: quotes side by side, one quote that nothing closes, and a macro
+/// with as many parameters as its body has words.
+#[test]
+fn a_long_line_takes_no_longer_than_many_short_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.F90");
+    let names = |n: usize| (0..n).map(|i| format!("p{i}")).collect::<Vec<_>>();
+    let parameters = names(20_000).join(",");
+    let started = std::time::Instant::now();
+    for line in [
+        format!("x = {}", "'".repeat(2_000_000)),
+        format!("x = {}", "\"\" ' ".repeat(500_000)),
+        format!("x = {}", "/* ' */ '' ".repeat(200_000)),
+        format!(
+            "#define F({parameters}) {}\nx = F({})",
+            "none ".repeat(100_000),
+            ",".repeat(19_999)
+        ),
+    ] {
+        fs::write(&path, format!("module m\n{line}\nend module\n")).unwrap();
+        let text = graphicle::extractors::fortran::cpp_preprocess(&path).unwrap();
+        assert!(text.starts_with(b"module m\n") && text.ends_with(b"\nend module\n"));
+    }
+    let seconds = started.elapsed().as_secs();
+    assert!(seconds < 60, "{seconds} s");
+}

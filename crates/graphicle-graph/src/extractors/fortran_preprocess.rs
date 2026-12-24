@@ -132,26 +132,31 @@ fn without_comments(source: &[u8]) -> Vec<u8> {
     let mut in_directive = directive(source.split(|b| *b == b'\n').next().unwrap_or(b"")).is_some();
     // Where the last `*/` is: without one ahead, `/*` opens nothing.
     let last = source.windows(2).rposition(|w| w == b"*/");
+    let line_end = |from: usize| {
+        source[from..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(source.len(), |i| from + i)
+    };
+    // The end of the line `at` is in, looked for once a line.
+    let mut line = line_end(0);
     while at < source.len() {
-        let line_end = |from: usize| {
-            source[from..]
-                .iter()
-                .position(|b| *b == b'\n')
-                .map_or(source.len(), |i| from + i)
-        };
+        if line < at {
+            line = line_end(at);
+        }
         match source[at] {
             b'\n' => {
                 out.push(b'\n');
                 at += 1;
-                in_directive = directive(&source[at..line_end(at)]).is_some();
+                line = line_end(at);
+                in_directive = directive(&source[at..line]).is_some();
             }
             b'!' if !in_directive => {
-                let end = line_end(at);
-                out.extend_from_slice(&source[at..end]);
-                at = end;
+                out.extend_from_slice(&source[at..line]);
+                at = line;
             }
             b'"' | b'\'' => {
-                let end = quoted_end(&source[..line_end(at)], at).unwrap_or(at + 1);
+                let end = quoted_end(&source[..line], at).unwrap_or(at + 1);
                 out.extend_from_slice(&source[at..end]);
                 at = end;
             }
@@ -350,10 +355,17 @@ impl Preprocessor {
         hidden: &Hidden,
         depth: usize,
     ) -> Option<Vec<Token>> {
+        // The call was read past each of the parameters, so to list them costs
+        // no more than that did.
+        let mut places: HashMap<&[u8], usize> = HashMap::new();
+        for (at, parameter) in found.parameters.iter().flatten().enumerate() {
+            places.entry(parameter).or_insert(at);
+        }
         let argument = |token: &Token| {
-            let at = found.parameters.as_ref()?.iter();
-            let at = at.clone().position(|p| *p == token.text)?;
-            (token.kind == Kind::Name).then(|| &arguments[at])
+            (token.kind == Kind::Name)
+                .then(|| places.get(&*token.text))
+                .flatten()
+                .map(|at| &arguments[*at])
         };
         // The next token of the body that is no blank, from `i`.
         let after = |mut i: usize| {
