@@ -57,13 +57,21 @@ impl Downloader for NativeDownloader {
             return Ok(path);
         }
         let stem = audio_stem(url);
-        let template = out.join(format!("{stem}.%(ext)s"));
+        let template = std::path::absolute(out)
+            .map_err(|e| format!("OSError: {e}"))?
+            .join(format!("{stem}.%(ext)s"));
         d.stdout.push(format!(
             "  downloading audio: {} ...",
             url.chars().take(80).collect::<String>()
         ));
+        // Not in the working folder: on Windows the helpers yt-dlp starts by
+        // name would be looked for there first (see `agent_cli`).
+        let executable = std::path::absolute(executable).map_err(|e| format!("OSError: {e}"))?;
+        let place = crate::agent_cli::Place::new().map_err(|e| format!("OSError: {e}"))?;
+        let mut command = Command::new(executable);
+        place.enter(&mut command);
         let result = process::capture(
-            Command::new(executable)
+            command
                 .args([
                     "--ignore-config",
                     "--quiet",

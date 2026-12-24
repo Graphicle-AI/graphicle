@@ -1,7 +1,9 @@
 // Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/prs.py
 use crate::{
-    Result, fsutil, process,
+    Result, fsutil,
+    llm_config::{Environment, claude_command},
+    process,
     prs::{ImpactIndex, PRInfo, Timestamp, build_community_labels, parse_ci},
     security,
 };
@@ -29,6 +31,10 @@ pub trait Commands: Send + Sync {
         timeout: Duration,
         input: Option<&str>,
     ) -> Result<Completed>;
+    /// Claude Code with `args`.
+    fn run_claude(&self, args: &[String], timeout: Duration, input: &str) -> Result<Completed> {
+        self.run("claude", args, timeout, Some(input))
+    }
 }
 #[derive(Default)]
 pub struct NativeCommands {
@@ -58,6 +64,29 @@ impl Commands for NativeCommands {
             input.map(|s| s.as_bytes().to_vec()),
         )
         .map_err(crate::Error::from)?;
+        Ok(Completed {
+            code: out.code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        })
+    }
+    /// Not in the working folder, which is the repository whose pull requests
+    /// are ranked: see [`crate::agent_cli`].
+    fn run_claude(&self, args: &[String], timeout: Duration, input: &str) -> Result<Completed> {
+        let env: Environment = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
+        let executable = claude_command(&env).ok_or("Claude Code CLI not found on $PATH")?;
+        let out = crate::agent_cli::Claude::default()
+            .run(
+                &executable,
+                &env,
+                args,
+                None,
+                timeout,
+                Some(input.as_bytes().to_vec()),
+            )
+            .map_err(crate::Error::from)?;
         Ok(Completed {
             code: out.code,
             stdout: out.stdout,
