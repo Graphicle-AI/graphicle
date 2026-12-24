@@ -61,7 +61,7 @@ fn turns(messages: &Value, applied: &mut Applied) -> Result<String> {
             continue;
         }
         let content = if standing::is_user(&role) {
-            content.into()
+            content
         } else {
             standing::quoted(&content).into_owned()
         };
