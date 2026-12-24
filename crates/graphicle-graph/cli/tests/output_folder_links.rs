@@ -30,8 +30,8 @@ impl Project {
         fs::write(
             out.join("graph.json"),
             json!({"directed": false, "multigraph": false, "graph": {},
-                "nodes": [node("a"), node("b")],
-                "links": [{"source": "a", "target": "b", "relation": "calls", "confidence": "EXTRACTED"}]})
+                "nodes": [node("alpha"), node("beta")],
+                "links": [{"source": "alpha", "target": "beta", "relation": "calls", "confidence": "EXTRACTED"}]})
             .to_string(),
         )
         .unwrap();
@@ -138,7 +138,7 @@ fn clearing_old_hook_markers_leaves_other_files() {
 fn a_query_stamp_is_not_written_through_a_link() {
     let project = Project::new();
     symlink(project.elsewhere(), project.out().join("cache")).unwrap();
-    let out = project.run(&["query", "a"], "");
+    let out = project.run(&["query", "alpha"], "");
     assert!(out.status.success(), "{}", text(&out));
     project.assert_untouched();
 }
