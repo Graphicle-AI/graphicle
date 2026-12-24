@@ -3,7 +3,7 @@
 //! Call traversal, scoped receivers, indirect dispatch and final graph assembly.
 use super::{
     base::{file_stem, is_language_builtin, make_id, read_text},
-    engine::{Engine, Table},
+    engine::{Engine, MAX_ANCESTORS, Table, next_bases},
     engine_cpp::*,
     engine_ruby,
     engine_scope::*,
@@ -636,15 +636,7 @@ impl<'a, 't> Engine<'a, 't> {
                         None
                     };
                 }
-                let mut next: Vec<String> = Vec::new();
-                for c in &level {
-                    for base in self.lexical_bases.get(c).into_iter().flatten() {
-                        if !seen.contains(base) && !next.contains(base) {
-                            next.push(base.clone());
-                        }
-                    }
-                }
-                level = next;
+                level = next_bases(&self.lexical_bases, &level, &seen);
             }
             class = self
                 .class_parent
@@ -710,22 +702,28 @@ impl<'a, 't> Engine<'a, 't> {
         }
     }
     /// `class` and its in-file ancestors through `inherits` edges, nearest
-    /// first (`_fields_up_chain`'s walk).
+    /// first (`_fields_up_chain`'s walk). The bases come from
+    /// `Engine::local_bases`, and the [`MAX_ANCESTORS`] nearest are read: this
+    /// runs for every class of the file.
     fn up_chain(&self, class: &str) -> Vec<String> {
         let mut order = vec![];
-        let mut queue = VecDeque::from([class.to_string()]);
+        let mut queue = VecDeque::from([class]);
         let mut seen = BTreeSet::new();
         while let Some(cls) = queue.pop_front() {
-            if cls.is_empty() || !seen.insert(cls.clone()) {
+            if cls.is_empty() || !seen.insert(cls) {
                 continue;
             }
+            order.push(cls.to_string());
+            if order.len() >= MAX_ANCESTORS {
+                break;
+            }
             queue.extend(
-                self.edges
-                    .iter()
-                    .filter(|e| e["relation"] == "inherits" && e["source"] == cls.as_str())
-                    .filter_map(|e| e["target"].as_str().map(str::to_string)),
+                self.local_bases
+                    .get(cls)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
             );
-            order.push(cls);
         }
         order
     }

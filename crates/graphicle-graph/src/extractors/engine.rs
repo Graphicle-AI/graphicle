@@ -16,6 +16,28 @@ use std::{
     rc::Rc,
 };
 use tree_sitter::Node;
+
+/// The most classes of one file that a name is looked for in, from a class up
+/// through its bases: the walk runs for every call and every class, and a
+/// class keeps the field names of all of them.
+pub(crate) const MAX_ANCESTORS: usize = 200;
+/// The bases of the classes of `level` that are not `seen`, each once, up to
+/// [`MAX_ANCESTORS`] classes in all.
+pub(crate) fn next_bases(
+    bases: &BTreeMap<String, Vec<String>>,
+    level: &[String],
+    seen: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut listed = BTreeSet::new();
+    level
+        .iter()
+        .filter_map(|class| bases.get(class))
+        .flatten()
+        .filter(|base| !seen.contains(*base) && listed.insert(*base))
+        .take(MAX_ANCESTORS.saturating_sub(seen.len()))
+        .cloned()
+        .collect()
+}
 pub type Table = BTreeMap<String, String>;
 /// `_TsCallableScopes` (Graphify 0.9.123, #5593): per scope node (by id) the
 /// local callables it binds, the bodies of the explicitly owned callables,
@@ -907,15 +929,7 @@ impl<'a, 't> Engine<'a, 't> {
                 return if skip_own { None } else { fallback };
             }
             skip_own = false;
-            let mut next: Vec<String> = Vec::new();
-            for c in &level {
-                for base in self.local_bases.get(c).into_iter().flatten() {
-                    if !seen.contains(base) && !next.contains(base) {
-                        next.push(base.clone());
-                    }
-                }
-            }
-            level = next;
+            level = next_bases(&self.local_bases, &level, &seen);
         }
         fallback.filter(|f| receiver != "super" && !self.method_owner.contains_key(f))
     }

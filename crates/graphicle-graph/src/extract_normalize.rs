@@ -1083,6 +1083,9 @@ pub fn finish<E: Rec>(nodes: &mut [Value], edges: &mut [E], root: &Path, convert
     for (old, new) in sidecar_symbols {
         map.entry(old).or_insert(new);
     }
+    // No prefix longer than this is in `map`. An id can have as many prefixes
+    // as an import path has folders.
+    let longest = map.keys().map(|old| old.len()).max().unwrap_or(0);
     // `None` means the id is already canonical, so the value is left untouched.
     let canon = |id: &str| -> Option<String> {
         if let Some(new) = map.get(id) {
@@ -1096,6 +1099,7 @@ pub fn finish<E: Rec>(nodes: &mut [Value], edges: &mut [E], root: &Path, convert
         if !owned.contains(id) {
             for (i, _) in id.rmatch_indices('_') {
                 if i > 0
+                    && i <= longest
                     && let Some(prefix) = map.get(&id[..i])
                 {
                     return Some(format!("{prefix}{}", &id[i..]));
