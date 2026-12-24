@@ -996,11 +996,10 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
     let same = old.as_ref() == Some(&server);
     let unchanged = same && !bare;
     let replacing = old.is_some() && !unchanged;
-    if replacing
-        && !same
-        && !options.replace
-        && !(policy.refresh_ours && old.as_ref().is_some_and(agent_files::is_graphicle_entry))
-    {
+    let allowed = same
+        || options.replace
+        || (policy.refresh_ours && old.as_ref().is_some_and(agent_files::is_graphicle_entry));
+    if replacing && !allowed {
         return Err(Error::conflict(format!(
             "A Graphicle connection named {entry} already exists; inspect it before using --replace, or choose another --name"
         )));
