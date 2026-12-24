@@ -173,8 +173,8 @@ impl Carried {
 
 /// Run `f` with [`PARSE_STACK`]: here when this thread has it, else on a
 /// thread of its own that sees the caller's language overrides, program
-/// name, scan roots and source corpus, as a worker does. A panic in `f`
-/// resumes on the caller. When the system refuses the thread, `f` runs here
+/// name, scan roots and source corpus, as a worker does; overrides that `f`
+/// sets are the caller's from then on. A panic in `f` resumes on the caller. When the system refuses the thread, `f` runs here
 /// on the caller's stack ([`try_with_parse_stack`] reports the refusal
 /// instead).
 pub fn with_parse_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
@@ -192,21 +192,27 @@ pub fn try_with_parse_stack<T: Send>(f: impl FnOnce() -> T + Send) -> std::io::R
     on_parse_thread(f).map_err(|(_, e)| e)
 }
 
-/// What the tests read on their own thread after a call that ran on another:
-/// taken there and added here.
+/// What a caller reads on its own thread after a call that ran on another,
+/// taken there and added here: the language overrides that the call set, and
+/// what the tests count.
 struct Notes {
+    overrides: Option<crate::rcfile::Snapshot>,
     #[cfg(test)]
     native_runs: Vec<&'static str>,
 }
 impl Notes {
-    fn take() -> Self {
+    fn take(before: &crate::rcfile::Snapshot) -> Self {
         Self {
+            overrides: before.replaced(),
             #[cfg(test)]
             native_runs: crate::extract_members::NATIVE_RUNS
                 .with(|runs| std::mem::take(&mut *runs.borrow_mut())),
         }
     }
     fn add(self) {
+        if let Some(overrides) = self.overrides {
+            overrides.install();
+        }
         #[cfg(test)]
         crate::extract_members::NATIVE_RUNS.with(|runs| runs.borrow_mut().extend(self.native_runs));
     }
@@ -228,7 +234,10 @@ fn on_parse_thread<T: Send, F: FnOnce() -> T + Send>(f: F) -> Result<T, (F, std:
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
-            taken.map(|(f, carried)| (carried.run(f), Notes::take()))
+            taken.map(|(f, carried)| {
+                let before = carried.overrides.clone();
+                (carried.run(f), Notes::take(&before))
+            })
         });
         match spawned {
             Ok(handle) => match handle.join() {
