@@ -201,5 +201,14 @@
       "native_regression": "cli/tests/output_folder_links.rs",
       "oracle_adaptation": "tools/upstream_fixes.py adds the last-line condition to to_wiki's sweep."
     }
+  ],
+  "graphify/sections.py": [
+    {
+      "kind": "native_regression",
+      "reviewed_utc": "2026-12-24",
+      "behavior": "The section, def, callers and retrieve readers also refuse a file the scan leaves out as holding secrets (.env, a key), when a graph names it or a link in the project leads to it.",
+      "native_regression": "tests/retrieve_reads.rs",
+      "oracle_adaptation": "None; upstream reads any file inside the project."
+    }
   ]
 }
