@@ -20,27 +20,25 @@ pub fn changed_files(root: &Path) -> Result<Vec<PathBuf>> {
 /// with no fallback (Graphify 0.9.92, #4490: the last step of a pick range
 /// covers every commit picked since the sequence began).
 fn changed_files_since(root: &Path, base: Option<&str>) -> Result<Vec<PathBuf>> {
-    // No `git_dir_is_local` check here: this runs from git's own post-commit
-    // hook, after git has read the same files to make the commit.
+    // No check of the configuration here: this runs from git's own
+    // post-commit hook, after git has read the same files to make the commit.
     let diff = |args: &[&str]| {
         crate::process::capture(
-            Command::new("git")
-                .args(crate::fsutil::GIT_SAFE_ARGS)
-                .arg("-C")
-                .arg(root)
+            crate::git_run::in_own_hook(root)
+                .args(["diff", "--no-ext-diff", "--no-textconv"])
                 .args(args),
             Duration::from_secs(10),
         )
         .map_err(crate::Error::from)
     };
     let output = match base {
-        Some(base) => diff(&["diff", "--name-only", "-z", base, "HEAD"])?,
+        Some(base) => diff(&["--name-only", "-z", base, "HEAD"])?,
         None => {
-            let output = diff(&["diff", "--name-only", "-z", "HEAD~1", "HEAD"])?;
+            let output = diff(&["--name-only", "-z", "HEAD~1", "HEAD"])?;
             if output.success {
                 output
             } else {
-                diff(&["diff", "--name-only", "-z", "HEAD"])?
+                diff(&["--name-only", "-z", "HEAD"])?
             }
         }
     };
@@ -90,11 +88,15 @@ fn sequence(root: &Path) -> Sequence {
         .split_once(' ')
         .unwrap_or((first.as_str(), first.as_str()));
     let subject = rest.split_once(' ').map_or("", |(_, subject)| subject);
-    let head = git(root, &["log", "-1", "--format=%s"])
-        .ok()
-        .filter(|out| out.code == 0)
-        .map(|out| out.stdout.trim_end_matches('\n').to_owned())
-        .unwrap_or_default();
+    let head = git_for(
+        root,
+        crate::git_run::GitUse::Read,
+        &["log", "-1", "--format=%s"],
+    )
+    .ok()
+    .filter(|out| out.code == 0)
+    .map(|out| out.stdout.trim_end_matches('\n').to_owned())
+    .unwrap_or_default();
     let live = match verb {
         "pick" => head == subject,
         "revert" => head == format!("Revert \"{subject}\""),
@@ -115,7 +117,9 @@ fn sequence(root: &Path) -> Sequence {
         head_file
             .is_file()
             .then(|| first_line(&fs::read(&head_file).unwrap_or_default()))
-            .filter(|base| !base.is_empty()),
+            // git writes a commit's name there; anything else could be read as
+            // an option.
+            .filter(|base| !base.is_empty() && base.bytes().all(|b| b.is_ascii_hexdigit())),
     )
 }
 /// The first line of `text`, as the shell's `IFS= read -r` reads it.

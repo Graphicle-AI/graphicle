@@ -30,6 +30,7 @@ use crate::db::{Connection, params};
 use crate::platform::CanonicalExt;
 use crate::{
     Error, Result,
+    git_run::{self, GitUse},
     local::{self, Session},
     model,
     store::{Store, one, s},
@@ -1271,37 +1272,12 @@ pub(crate) fn git(folder: &Path, args: &[&str]) -> Option<Vec<u8>> {
     status.success().then_some(output)
 }
 
-/// The git command [`git`] runs, or `None` in a checkout whose git files
-/// lead git to another machine (GHSA-g6c9-j4vm-mwq4).
+/// The git command [`git`] runs, or `None` in a checkout where git is not
+/// started ([`git_run::Git::open`]): the caller then goes on without git.
 fn git_command(folder: &Path, args: &[&str]) -> Option<std::process::Command> {
-    if !graphicle::path_guard::git_dir_is_local(folder) {
-        return None;
-    }
-    let mut command = crate::platform::program("git");
-    // Git refuses Windows' verbatim `\\?\` paths.
+    let mut command = git_run::Git::open(folder, GitUse::Read).ok()?.command();
     command
-        .args(graphicle::path_guard::GIT_SAFE_ARGS)
-        .arg("-C")
-        .arg(crate::platform::simplified(folder.to_path_buf()))
-        .args(args);
-    for variable in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_NAMESPACE",
-        "GIT_PREFIX",
-        "GIT_QUARANTINE_PATH",
-        "GIT_CEILING_DIRECTORIES",
-        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-    ] {
-        command.env_remove(variable);
-    }
-    command
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args)
         .env("LC_ALL", "C")
         .stderr(std::process::Stdio::null());
     Some(command)

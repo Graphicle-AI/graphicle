@@ -192,8 +192,25 @@ without them as not added.
   so the commit has your identity; a hooks folder they name is still turned
   off. Filters your git configuration defines still apply to the files the
   edits touch.
+- **No programs from the repository's git settings.** A folder can come with
+  a `.git` that somebody else prepared. When the repository's own
+  configuration (`.git/config`) names a program that git would start for
+  `fix`, such as a filter, a Git LFS extension or transfer agent, or with
+  `--commit` a signing program, `fix` stops before it asks the model and
+  names the setting. If the setting is yours, move it to your own git
+  configuration (`~/.gitconfig`). Git LFS works as `git lfs install` sets it
+  up. In a repository with its own ssh command, credential helper or proxy,
+  Git LFS files that are not on your disk yet are not downloaded: run
+  `git lfs fetch` first.
 - **No network but the model.** `fix` fetches and pushes nothing. What the
-  test command reaches is up to it.
+  test command reaches is up to it. In a partial clone
+  (`git clone --filter=blob:none`) git fetches the file contents it lacks
+  from the clone's remote; when the repository's own configuration names
+  the program or the way for that (`core.sshCommand`, a proxy), `fix` stops
+  and says so.
+- **The project's folder must be a folder in the last commit.** When the
+  project is a subfolder that HEAD holds as a link, or not at all, `fix`
+  stops: the new worktree has no such folder.
 - **Spend.** Every call goes to the spend log, and the profile's
   `max_cost_per_call` and `max_cost_per_day` caps apply to each one.
 

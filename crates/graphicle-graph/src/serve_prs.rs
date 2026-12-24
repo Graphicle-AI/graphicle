@@ -3,8 +3,55 @@
 //! Read-only pull-request tools for the native MCP service.
 use crate::{Result, graph::Graph, prs, serve_search::text};
 use serde_json::Value;
+/// Whether `repo`, which a connected client wrote, names a repository on
+/// github.com or on the host the user chose for `gh` (`GH_HOST`): `OWNER/NAME`,
+/// `HOST/OWNER/NAME` or a repository's address. `gh` would ask any other host,
+/// and send it the token of `GH_ENTERPRISE_TOKEN` when that is set. Nothing
+/// that starts with `-`, which `gh repo view` would read as an option. A
+/// deliberate difference: upstream passes the text on.
+fn names_a_known_host(repo: &str, chosen: Option<&str>) -> bool {
+    let known = |host: &str| {
+        host.eq_ignore_ascii_case("github.com")
+            || chosen.is_some_and(|chosen| !host.is_empty() && host.eq_ignore_ascii_case(chosen))
+    };
+    let plain = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let path = |path: &str| {
+        path.split_once('/')
+            .is_some_and(|(owner, name)| plain(owner) && plain(name))
+    };
+    if let Some(rest) = repo
+        .strip_prefix("https://")
+        .or_else(|| repo.strip_prefix("http://"))
+        .or_else(|| repo.strip_prefix("ssh://git@"))
+    {
+        return rest
+            .trim_end_matches('/')
+            .split_once('/')
+            .is_some_and(|(host, rest)| known(host) && path(rest));
+    }
+    if let Some(rest) = repo.strip_prefix("git@") {
+        return rest
+            .split_once(':')
+            .is_some_and(|(host, rest)| known(host) && path(rest));
+    }
+    path(repo)
+        || repo
+            .split_once('/')
+            .is_some_and(|(host, rest)| known(host) && path(rest))
+}
 pub fn call(g: &Graph, name: &str, args: &Value, commands: &dyn prs::Commands) -> Result<String> {
     let repo = args["repo"].as_str().filter(|s| !s.is_empty());
+    if let Some(repo) = repo
+        && !names_a_known_host(repo, std::env::var("GH_HOST").ok().as_deref())
+    {
+        return Ok("error: repo must be OWNER/NAME. For a GitHub Enterprise server, start this server with GH_HOST set to its host name".into());
+    }
     let now = chrono::Utc::now().timestamp_micros();
     if name == "get_pr_impact" {
         // Anything but a positive integer is refused before gh runs
@@ -146,4 +193,47 @@ pub fn call(g: &Graph, name: &str, args: &Value, commands: &dyn prs::Commands) -
         ));
     }
     Ok(lines.join("\n\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_a_known_host;
+
+    #[test]
+    fn a_client_names_repositories_of_known_hosts_only() {
+        for repo in [
+            "octocat/hello-world",
+            "o_o/r.js",
+            "github.com/o/r",
+            "GitHub.com/o/r",
+            "https://github.com/o/r",
+            "https://github.com/o/r/",
+            "git@github.com:o/r.git",
+            "ssh://git@github.com/o/r",
+        ] {
+            assert!(names_a_known_host(repo, None), "{repo}");
+        }
+        for repo in [
+            "other.example/o/r",
+            "https://other.example/o/r",
+            "https://github.com@other.example/o/r",
+            "https://other.example?github.com/o/r",
+            "git@other.example:o/r",
+            "ssh://other.example/o/r",
+            "--web",
+            "-w/r",
+            "o/r/pulls/1",
+            "r",
+            "/o/r",
+            "o/",
+        ] {
+            assert!(!names_a_known_host(repo, None), "{repo}");
+            assert!(!names_a_known_host(repo, Some("")), "{repo}");
+        }
+        assert!(names_a_known_host("ghe.example/o/r", Some("ghe.example")));
+        assert!(!names_a_known_host(
+            "other.example/o/r",
+            Some("ghe.example")
+        ));
+    }
 }

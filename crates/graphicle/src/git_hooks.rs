@@ -40,16 +40,9 @@ pub struct Repository {
 /// `git -C folder <args>`'s output with its record terminator removed, when
 /// it succeeds with one nonempty line.
 pub(crate) fn git(folder: &Path, args: &[&str]) -> Option<String> {
-    // Not in a checkout whose git files lead git to another machine
-    // (GHSA-g6c9-j4vm-mwq4).
-    if !graphicle::path_guard::git_dir_is_local(folder) {
-        return None;
-    }
-    // Git refuses Windows' verbatim `\\?\` paths.
-    let output = crate::platform::program("git")
-        .args(graphicle::path_guard::GIT_SAFE_ARGS)
-        .arg("-C")
-        .arg(crate::platform::simplified(folder.to_path_buf()))
+    let output = crate::git_run::Git::open(folder, crate::git_run::GitUse::Query)
+        .ok()?
+        .command()
         .args(args)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -78,7 +71,7 @@ fn resolved(folder: &Path, printed: &str) -> PathBuf {
 /// itself is on ([`graphicle::path_guard::leaves_share`]). A repository on a
 /// share keeps its hooks there; a path to any other host or share is not
 /// followed.
-fn leads_away(folder: &Path, path: &Path) -> bool {
+pub(crate) fn leads_away(folder: &Path, path: &Path) -> bool {
     use graphicle::path_guard::{leaves_share, link_points_remote, share_home};
     link_points_remote(path) || leaves_share(share_home(folder).as_deref(), path)
 }
@@ -110,7 +103,7 @@ fn plain_canonical(path: &Path) -> bool {
 /// `folder` is on ([`leads_away`]): git is then not run there, and the
 /// paths git prints for it are not judged against that other share
 /// (GHSA-g6c9-j4vm-mwq4).
-fn top_level(folder: &Path, printed: &str) -> Option<PathBuf> {
+pub(crate) fn top_level(folder: &Path, printed: &str) -> Option<PathBuf> {
     let root = resolved(folder, printed);
     (!leads_away(folder, &root)).then_some(root)
 }

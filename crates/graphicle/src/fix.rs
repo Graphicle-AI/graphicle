@@ -24,6 +24,7 @@
 //! repository. Nothing is fetched or pushed.
 
 use crate::code_pack::Counter;
+use crate::git_run::{self, GitUse};
 use crate::long_context::{self, Request, Run, Tree};
 use crate::{Error, Result, model};
 use serde_json::{Value, json};
@@ -254,6 +255,10 @@ pub fn safe_path(root: &Path, path: &str) -> std::result::Result<PathBuf, String
     // must resolve inside the repository and outside its .git.
     let mut probe = full.clone();
     loop {
+        // Not followed to another machine, not even to refuse it.
+        if graphicle::path_guard::chosen_folder_leads_away(&probe) {
+            return Err("a symlink that leads outside the repository".into());
+        }
         if probe.symlink_metadata().is_ok() {
             let real = probe
                 .canonicalize()
@@ -1136,6 +1141,17 @@ fn redirects_git(name: &str) -> bool {
         || name.starts_with("GIT_CONFIG_VALUE_")
 }
 
+/// The files with uncommitted changes. Not the files inside submodules, which
+/// have a configuration of their own, and no renames, which would read
+/// contents that a partial clone may lack.
+pub(crate) const UNCOMMITTED: [&str; 5] = [
+    "status",
+    "--porcelain",
+    "--untracked-files=no",
+    "--no-renames",
+    "--ignore-submodules=dirty",
+];
+
 impl Git {
     /// Hooks off through an empty folder in the data folder.
     pub(crate) fn new(data: &Path) -> Result<Self> {
@@ -1144,14 +1160,25 @@ impl Git {
         Ok(Self { hooks })
     }
 
+    /// Refuse now, before a model is paid, a repository in which a later
+    /// command would be refused.
+    pub(crate) fn check(&self, dir: &Path, uses: GitUse) -> Result<()> {
+        git_run::Git::open(dir, uses).map(drop).map_err(Error::bad)
+    }
+
     /// `git -C dir ARGS`: its standard output, or its error's last lines.
+    /// Not started in a repository whose own configuration names programs
+    /// for what the command does ([`git_run::Git::open`]).
     pub(crate) fn run(&self, dir: &Path, args: &[&str]) -> Result<String> {
-        let mut command = crate::platform::program("git");
+        let uses = match args.first() {
+            Some(&"commit") => GitUse::Commit,
+            Some(&"add" | &"worktree") => GitUse::Write,
+            _ => GitUse::Contents,
+        };
+        let mut command = git_run::Git::open(dir, uses).map_err(Error::bad)?.command();
         command
             .arg("-c")
             .arg(format!("core.hooksPath={}", self.hooks.display()))
-            .arg("-C")
-            .arg(dir)
             .args(args)
             .stdin(Stdio::null());
         for (name, _) in std::env::vars_os() {
@@ -1247,6 +1274,39 @@ fn free_folder(parent: &Path, stem: &str) -> Result<PathBuf> {
         .ok_or_else(|| Error::bad("No free worktree folder for this issue"))
 }
 
+/// The project's folder `prefix` in the new worktree `root`: every folder
+/// on the way must be one that HEAD holds, not a link, as edits may go
+/// anywhere below it. The person's working tree can have a folder where HEAD
+/// has a link.
+fn project_in(root: &Path, prefix: &str) -> Result<PathBuf> {
+    let mut project = root.to_path_buf();
+    for part in Path::new(prefix).components() {
+        let Component::Normal(part) = part else {
+            return Err(Error::bad(format!(
+                "{prefix} is not a folder of the repository"
+            )));
+        };
+        project.push(part);
+        // `is_dir` of the entry itself: false for a link, and for a junction
+        // on Windows.
+        if !project.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            return Err(Error::bad(format!(
+                "The project's folder {prefix} is not a folder in the last commit (it is a link or missing there): commit it as a folder first. The worktree {} is left as it is",
+                root.display()
+            )));
+        }
+    }
+    let inside = matches!((root.canonicalize(), project.canonicalize()),
+        (Ok(root), Ok(project)) if project.starts_with(&root));
+    if !inside {
+        return Err(Error::bad(format!(
+            "The project's folder {prefix} leads outside its worktree {}",
+            root.display()
+        )));
+    }
+    Ok(project)
+}
+
 /// Make the branch and its worktree from HEAD, under the data folder.
 fn new_worktree(
     git: &Git,
@@ -1321,7 +1381,7 @@ fn new_worktree(
             &repository.base,
         ],
     )?;
-    let project = root.join(&repository.prefix);
+    let project = project_in(&root, &repository.prefix)?;
     Ok(Worktree {
         branch,
         root,
@@ -1988,9 +2048,17 @@ pub async fn fix(run: Run<'_>, options: Options) -> Result<()> {
         return Err(Error::bad("Give the issue's text, or --issue-file FILE"));
     }
     let git = Git::new(&run.store.directory)?;
+    git.check(
+        &folder,
+        if options.commit {
+            GitUse::Commit
+        } else {
+            GitUse::Write
+        },
+    )?;
     let repository = Repository::of(&git, &folder)?;
     let dirty = git
-        .run(&folder, &["status", "--porcelain", "--untracked-files=no"])
+        .run(&folder, &UNCOMMITTED)
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
     let ratio = long_context::calibration(run.store, &name, &profile);

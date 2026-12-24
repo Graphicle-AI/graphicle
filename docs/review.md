@@ -57,7 +57,11 @@ One request, in this order:
 
 The diff comes from `git diff` between the merge base and the head, run with
 hooks off, without external diff or text conversion drivers, and without the
-variables that would point git at another repository. In a project that is a
+variables that would point git at another repository. In a partial clone git
+fetches the contents it lacks from the clone's remote; when the repository's
+own configuration (`.git/config`) names a program for that, such as
+`core.sshCommand`, or a filter, `review` stops and names the setting: move it
+to your own git configuration. In a project that is a
 subfolder of its repository, only the subfolder's changes are reviewed.
 
 ## What comes back, and what is checked

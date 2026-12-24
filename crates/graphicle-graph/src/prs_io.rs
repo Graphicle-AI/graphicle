@@ -2,6 +2,7 @@
 // Upstream: graphify/prs.py
 use crate::{
     Result, fsutil,
+    git_run::{CheckedGit, GitUse, NOT_RUN},
     llm_config::{Environment, claude_command},
     process,
     prs::{ImpactIndex, PRInfo, Timestamp, build_community_labels, parse_ci},
@@ -48,10 +49,36 @@ impl Commands for NativeCommands {
         timeout: Duration,
         input: Option<&str>,
     ) -> Result<Completed> {
+        // `gh` starts git in its folder too (`git remote -v`, `git config`,
+        // `git rev-parse`), so the folder is checked for both.
         let mut command = Command::new(program);
+        let mut folder = self.cwd.clone();
+        if matches!(program, "git" | "gh") {
+            let here = self.cwd.as_deref().unwrap_or(Path::new("."));
+            let uses = match args.first().map(String::as_str) {
+                Some("worktree") => GitUse::WorkTrees,
+                _ => GitUse::Query,
+            };
+            match CheckedGit::open(here, uses) {
+                Ok(git) if program == "git" => {
+                    command = git.command(command);
+                    folder = None;
+                }
+                Ok(_) => (),
+                // Told the repository by name, `gh` needs none in its
+                // folder: it runs in an empty one.
+                Err(_) if program == "gh" && names_a_repository(args) => {
+                    folder = crate::detect_ignore::git_probe_folder();
+                    if folder.is_none() {
+                        return Err("no temporary folder could be made for gh".into());
+                    }
+                }
+                Err(reason) => return Err(reason.into()),
+            }
+        }
         command.args(args);
-        if let Some(cwd) = &self.cwd {
-            command.current_dir(cwd);
+        if let Some(folder) = &folder {
+            command.current_dir(folder);
         }
         #[cfg(windows)]
         {
@@ -94,10 +121,20 @@ impl Commands for NativeCommands {
         })
     }
 }
+/// Whether the arguments of a `gh` command name the repository it is for.
+fn names_a_repository(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--repo")
+        || matches!(args, [repo, view, name, ..]
+            if repo == "repo" && view == "view" && !name.starts_with('-'))
+}
 pub fn gh(commands: &dyn Commands, args: &[String]) -> Option<Value> {
-    let out = commands
+    commands
         .run("gh", args, Duration::from_secs(30), None)
-        .ok()?;
+        .ok()
+        .and_then(answer)
+}
+/// The JSON that a `gh` command printed; `None` when it failed.
+fn answer(out: Completed) -> Option<Value> {
     if out.code != Some(0) {
         return None;
     }
@@ -197,8 +234,14 @@ pub fn fetch_prs(
     if let Some(repo) = repo.filter(|s| !s.is_empty()) {
         args.extend(["--repo".into(), repo.into()]);
     }
-    let data =
-        gh(commands, &args).ok_or("gh CLI not found or not authenticated. Run: gh auth login")?;
+    let data = match commands.run("gh", &args, Duration::from_secs(30), None) {
+        // The folder's own git configuration is the reason, and says so.
+        Err(refused) if refused.to_string().starts_with(NOT_RUN) => return Err(refused),
+        done => done
+            .ok()
+            .and_then(answer)
+            .ok_or("gh CLI not found or not authenticated. Run: gh auth login")?,
+    };
     let raw = data.as_array().ok_or("GitHub PR list must be an array")?;
     raw.iter().map(|item| parse_pr_dict(item, &base)).collect()
 }

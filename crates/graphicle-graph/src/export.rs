@@ -9,7 +9,13 @@ pub use crate::exporters::{
     html::{to_html, to_html as generate_html},
 };
 use crate::{
-    Result, build::Diagnostics, cluster::Communities, exporters::common::*, fsutil, graph::Graph,
+    Result,
+    build::Diagnostics,
+    cluster::Communities,
+    exporters::common::*,
+    fsutil,
+    git_run::{CheckedGit, GitUse},
+    graph::Graph,
     paths, process, security,
 };
 use serde_json::{Map, Value, json};
@@ -358,22 +364,13 @@ pub fn attach_hyperedges(graph: &mut Graph, hyperedges: &[Value]) -> Result<()> 
     Ok(())
 }
 pub fn git_head(cwd: Option<&Path>) -> Option<String> {
-    // Not in a checkout whose `.git` points git at a UNC path
-    // (GHSA-g6c9-j4vm-mwq4).
     let folder = match cwd {
         Some(cwd) => cwd.to_path_buf(),
         None => std::env::current_dir().ok()?,
     };
-    if !crate::detect_ignore::git_dir_is_local(&folder) {
-        return None;
-    }
-    let mut command = Command::new("git");
-    command
-        .args(crate::fsutil::GIT_SAFE_ARGS)
-        .args(["rev-parse", "HEAD"]);
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
+    let git = CheckedGit::open(&folder, GitUse::Query).ok()?;
+    let mut command = git.command(Command::new("git"));
+    command.args(["rev-parse", "HEAD"]);
     let out = process::capture(&mut command, Duration::from_secs(3)).ok()?;
     out.success
         .then(|| String::from_utf8_lossy(&out.stdout).trim().into())
