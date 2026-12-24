@@ -41,6 +41,53 @@ pub fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Whether `path`, which a file Graphicle did not write names (an agent
+/// entry's `--data-dir`, a tool call's file), must not be looked at from the
+/// local side of `folder`: on another machine than the share `folder` itself
+/// is on, or behind a link that leads there (GHSA-g6c9-j4vm-mwq4). A
+/// repository can ship such a file, so the path is compared as text only.
+/// Both readings of a `..` in it are checked: where the links on the way
+/// lead, and on the absolute text, where Windows applies `..` before it
+/// follows any link (`local_link\..\away`).
+pub(crate) fn named_away(folder: &Path, path: &Path) -> bool {
+    use graphicle::path_guard::{leaves_share, link_points_remote, share_home};
+    let home = share_home(folder);
+    let leads_away = |form: &Path| leaves_share(home.as_deref(), form) || link_points_remote(form);
+    if leads_away(path) {
+        return true;
+    }
+    // JSON text is Unicode, so every named path is.
+    let Some(text) = as_text(path).to_str().map(graphicle::paths::normpath) else {
+        return true;
+    };
+    let lexical = PathBuf::from(text);
+    lexical != path && leads_away(&lexical)
+}
+
+/// `path` made absolute as text, no file looked at.
+fn as_text(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Why Graphicle leaves `path`, one of its files in the project folder
+/// `folder` (`.mcp.json`, `.claude/settings.local.json`,
+/// `.vscode/mcp.json`), alone, or `None`: a link on the way, the client's
+/// folder itself for one, leads out of the project's repository, into a
+/// `.git` folder or to another computer. A repository can ship such a link,
+/// so it is asked before anything looks at the file.
+pub(crate) fn led_out(folder: &Path, path: &Path) -> Option<String> {
+    graphicle::path_guard::project_file(folder, path, graphicle::path_guard::Reach::Repository)
+        .err()
+}
+
+/// The text of `path`, a file a repository can ship; `None` when it cannot
+/// be read, is no UTF-8 text, or lies behind a link to another computer,
+/// which is not followed.
+pub(crate) fn shipped_text(path: &Path) -> Option<String> {
+    let bytes = graphicle::path_guard::read_local(path).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
 /// Back up `path` before Graphicle changes it: copy it, with its permission
 /// bits, to [`backup_path`] unless a backup is there already (the first one
 /// is kept). Returns the backup when there is one; a file that does not
@@ -326,8 +373,12 @@ pub fn remove_exclude(text: &str) -> Option<String> {
 }
 
 /// The `*.graphicle-bak` files under `root` (Git's folder, dependency and
-/// build folders skipped), at most `limit` entries looked at.
+/// build folders skipped), at most `limit` entries looked at. None when a
+/// link on the way to `root` now leads to another computer.
 pub fn backups_under(root: &Path, limit: usize) -> Vec<PathBuf> {
+    if graphicle::path_guard::chosen_folder_leads_away(root) {
+        return Vec::new();
+    }
     let mut walk = ignore::WalkBuilder::new(root);
     walk.hidden(false)
         .follow_links(false)
@@ -662,23 +713,33 @@ pub fn arguments(entry: &Value) -> Vec<&str> {
 }
 
 /// The data folder a `graphicle` command line opens: its `--data-dir`, else
-/// the platform's default folder, made canonical when it exists.
-pub fn store_of<'a>(args: impl IntoIterator<Item = &'a str>) -> PathBuf {
+/// the platform's default folder, made canonical when it exists. The line
+/// can come from a file that a repository ships: a folder on another
+/// computer than `data`, this store's canonical folder, is given as it is
+/// spelled, never looked at ([`named_away`]).
+pub fn store_of<'a>(args: impl IntoIterator<Item = &'a str>, data: &Path) -> PathBuf {
     let args: Vec<&str> = args.into_iter().collect();
     let named = args
         .iter()
         .position(|arg| *arg == "--data-dir")
         .and_then(|at| args.get(at + 1))
-        .map(PathBuf::from)
-        .unwrap_or_else(crate::local::default_data_dir);
-    named.canonical().unwrap_or(named)
+        .map(PathBuf::from);
+    match named {
+        Some(named) if named_away(data, &named) => named,
+        Some(named) => named.canonical().unwrap_or(named),
+        None => {
+            let default = crate::local::default_data_dir();
+            default.canonical().unwrap_or(default)
+        }
+    }
 }
 
 /// Whether `data` (a data folder) is the store a `graphicle` command line
-/// with `args` opens.
+/// with `args` opens. One on another computer than `data` is not, whatever
+/// it holds.
 pub fn same_store<'a>(args: impl IntoIterator<Item = &'a str>, data: &Path) -> bool {
     let data = data.canonical().unwrap_or_else(|_| data.to_path_buf());
-    store_of(args) == data
+    store_of(args, &data) == data
 }
 
 /// Whether an MCP entry serves the data folder `data`.
@@ -863,6 +924,31 @@ mod tests {
         assert_eq!(entry_project(&follows), None);
         assert!(entry_serves(&follows, &data, Some("p1")));
         assert_eq!(entry_project(&entry).as_deref(), Some("p1"));
+    }
+
+    /// On macOS and Linux `//x` is `/x`, so an existing folder spelled as
+    /// Windows spells another computer shows whether it was looked at: it
+    /// would have come back in its canonical form.
+    #[test]
+    fn a_data_folder_on_another_computer_is_never_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonical().unwrap();
+        let away = format!("/{}", data.display());
+        let spelled = [away.as_str(), r"\\files.invalid\s\x", "//files.invalid/s/x"];
+        for named in spelled {
+            let args = ["--data-dir", named, "mcp"];
+            assert_eq!(store_of(args, &data), PathBuf::from(named), "{named}");
+            assert!(!same_store(args, &data), "{named}");
+        }
+        #[cfg(unix)]
+        {
+            let link = data.join("link");
+            std::os::unix::fs::symlink(&away, &link).unwrap();
+            let args = ["--data-dir", link.to_str().unwrap()];
+            assert_eq!(store_of(args, &data), link);
+        }
+        let own = data.to_str().unwrap();
+        assert!(same_store(["--data-dir", own], &data));
     }
 
     #[test]

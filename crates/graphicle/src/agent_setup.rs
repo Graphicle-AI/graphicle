@@ -340,6 +340,34 @@ fn command_name(program: &Path, executable: &Path) -> PathBuf {
     }
 }
 
+/// The command of a project-scope entry: `graphicle` when that name on
+/// `PATH` is this program ([`command_name`]), so that the project's file
+/// suits everyone who has Graphicle; on Windows `program`'s own path, since
+/// programs there look for a bare name in the folder they are in, the
+/// project, before `PATH`.
+fn entry_command(program: &Path, executable: &Path) -> PathBuf {
+    if cfg!(windows) {
+        program.to_path_buf()
+    } else {
+        command_name(program, executable)
+    }
+}
+
+/// `old`, an entry of an earlier Graphicle, with `command` in place of the
+/// bare name `graphicle` ([`entry_command`]); `None` when it differs by more
+/// or names its program already.
+fn with_own_command(old: &Value, command: &Value) -> Option<Value> {
+    if old["command"] != "graphicle"
+        || command == "graphicle"
+        || !agent_files::is_graphicle_entry(old)
+    {
+        return None;
+    }
+    let mut entry = old.clone();
+    entry["command"] = command.clone();
+    Some(entry)
+}
+
 /// This program's path for the files that outlive this run (client
 /// entries, capture hooks, Git hooks): the link on `PATH` that leads to it
 /// when there is one, such as Homebrew's `bin/graphicle`, which an upgrade
@@ -519,7 +547,7 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
         learned_arguments.push("--work-state".into());
     }
     let command = if project_scope(client) {
-        command_name(&program, &executable)
+        entry_command(&program, &executable)
     } else {
         program.clone()
     };
@@ -816,6 +844,16 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
             _ => options.cwd.join(".mcp.json"),
         }
     };
+    // The project's own file: not through a link out of the project.
+    let shipped = project_scope(client) && options.config_path.is_none();
+    if let Some(reason) = shipped
+        .then(|| agent_files::led_out(options.cwd, &destination))
+        .flatten()
+    {
+        return Err(Error::bad(format!(
+            "{reason}; replace the link with a folder of the project, or name the file itself with --config-path"
+        )));
+    }
     // The reply names the file as given; the record, absolutely.
     let recorded = std::path::absolute(&destination)?;
     let existed = destination.exists();
@@ -918,6 +956,14 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
             old.clone()
         }
     });
+    // Windows: an entry that names its program `graphicle` alone, as earlier
+    // versions wrote it, is this entry, brought up to date below.
+    let renamed = old
+        .as_ref()
+        .filter(|_| cfg!(windows) && shipped)
+        .and_then(|old| with_own_command(old, &server["command"]));
+    let bare = renamed.is_some();
+    let old = renamed.or(old);
     // Setup's entry, with `--allow-learning`, kept as it is.
     let learning_kept = !learning && old.as_ref() == Some(&learned);
     // `connect <client>` without `--tools` or `--allow-learning` keeps an
@@ -947,9 +993,11 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
         _ if learning_kept => learned.clone(),
         _ => server.clone(),
     };
-    let unchanged = old.as_ref() == Some(&server);
+    let same = old.as_ref() == Some(&server);
+    let unchanged = same && !bare;
     let replacing = old.is_some() && !unchanged;
     if replacing
+        && !same
         && !options.replace
         && !(policy.refresh_ours && old.as_ref().is_some_and(agent_files::is_graphicle_entry))
     {
@@ -963,10 +1011,18 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
     let drop_guards = policy.drop_guards
         && client == "claude-code"
         && !guards
-        && read_config(&hook_file(client, options.cwd)?, "hook")
-            .is_ok_and(|(document, _)| holds_guard_hooks(&document, client, &directory));
+        && read_hooks(client, options.cwd)
+            .is_ok_and(|(_, document, _)| holds_guard_hooks(&document, client, &directory));
+    let wanted = (options.hooks && client != "muse") || guards || drop_guards;
+    // Setup connects Claude Code without the hooks whose file it leaves
+    // alone; `connect --hooks` fails below.
+    let left_alone = if wanted && policy.skip_unwritable_hooks {
+        hooks_led_out(client, options.cwd)?
+    } else {
+        None
+    };
     // Muse Code's hooks come only in its plugin (above).
-    let hook_plan = if (options.hooks && client != "muse") || guards || drop_guards {
+    let hook_plan = if wanted && left_alone.is_none() {
         let mut plan = plan_hooks(
             client,
             &program,
@@ -1050,7 +1106,15 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
         result["plugin"] = json!({"state":"off",
             "reason":"preview, opt-in: graphicle connect muse --hooks --allow-learning installs Graphicle's plugin (hooks, skill, server)"});
     }
-    if let Some(plan) = hook_plan {
+    if let Some((file, reason)) = left_alone {
+        let skipped = hooks_skipped(&file, reason, None);
+        if options.hooks {
+            result["hooks"] = skipped.clone();
+        }
+        if guards {
+            result["graph"] = json!({"guard_hooks":skipped});
+        }
+    } else if let Some(plan) = hook_plan {
         let file = plan.destination.clone();
         let (capture, guard) = match write_hooks(plan, &directory, &folder, &project.id)? {
             Ok(mut written) => (written["capture"].take(), written["guard"].take()),
@@ -1563,6 +1627,31 @@ fn hook_file(client: &str, cwd: &Path) -> Result<PathBuf> {
     }
 }
 
+/// The hooks file of `client` for the project folder `cwd` when it is one of
+/// the project's own (Claude Code's) and Graphicle leaves it alone, with the
+/// reason ([`agent_files::led_out`]).
+fn hooks_led_out(client: &str, cwd: &Path) -> Result<Option<(PathBuf, String)>> {
+    let file = hook_file(client, cwd)?;
+    if user_hooks(client) {
+        return Ok(None);
+    }
+    Ok(agent_files::led_out(cwd, &file).map(|reason| (file, reason)))
+}
+
+/// The hooks file of `client` for the project folder `cwd`, with what
+/// [`read_config`] reads of it; an error when Graphicle leaves the file
+/// alone ([`hooks_led_out`]).
+fn read_hooks(client: &str, cwd: &Path) -> Result<(PathBuf, Value, Option<String>)> {
+    if let Some((_, reason)) = hooks_led_out(client, cwd)? {
+        return Err(Error::bad(format!(
+            "{reason}; replace the link with a folder of the project"
+        )));
+    }
+    let file = hook_file(client, cwd)?;
+    let (document, text) = read_config(&file, "hook")?;
+    Ok((file, document, text))
+}
+
 /// A merged hooks file, ready to write.
 struct HookPlan {
     client: String,
@@ -1602,8 +1691,7 @@ fn plan_hooks(
     cwd: &Path,
     specs: &[HookSpec],
 ) -> Result<HookPlan> {
-    let destination = hook_file(client, cwd)?;
-    let (mut document, original) = read_config(&destination, "hook")?;
+    let (destination, mut document, original) = read_hooks(client, cwd)?;
     let flat = client == "cursor";
     // One that is there keeps the version it states.
     if flat && document.get("version").is_none() {
@@ -1715,8 +1803,8 @@ pub fn refresh_hooks(store: &Store, client: &str, cwd: &Path) -> Result<Value> {
     // The hooks the file has of this store: the capture hooks, and Claude
     // Code's guard hooks (`--guards`); the capture hooks when
     // it has neither.
-    let (capture, guards) = match read_config(&hook_file(client, cwd)?, "hook") {
-        Ok((document, _)) => (
+    let (capture, guards) = match read_hooks(client, cwd) {
+        Ok((_, document, _)) => (
             holds_capture_hooks(&document, client, &directory),
             client == "claude-code" && holds_guard_hooks(&document, client, &directory),
         ),
@@ -1725,8 +1813,8 @@ pub fn refresh_hooks(store: &Store, client: &str, cwd: &Path) -> Result<Value> {
     let capture = capture || !guards;
     // The prompt-context hook of `setup --prompt-context`, when there.
     let prompt = client == "claude-code"
-        && read_config(&hook_file(client, cwd)?, "hook")
-            .is_ok_and(|(document, _)| holds_prompt_hooks(&document, client, &directory));
+        && read_hooks(client, cwd)
+            .is_ok_and(|(_, document, _)| holds_prompt_hooks(&document, client, &directory));
     let mut specs = hook_specs(client, capture, guards, &directory);
     if prompt {
         specs.push(CLAUDE_CODE_PROMPT_CONTEXT);
@@ -2123,7 +2211,7 @@ pub fn other_stores(document: &Value, group: &str, data: &Path) -> Vec<(String, 
         .map(|(name, entry)| {
             (
                 name.clone(),
-                agent_files::store_of(agent_files::arguments(entry)),
+                agent_files::store_of(agent_files::arguments(entry), data),
             )
         })
         .collect()
@@ -2291,8 +2379,10 @@ pub(crate) fn runs_a_search(command: &str) -> bool {
 /// it) gets a nudge to the server's graph and recall tools, within each
 /// agent's nudge budget ([`nudge_allowed`]); elsewhere the graph engine's own
 /// guard answers. A call that is no search, or names no source file, is
-/// answered before the store is opened. The store is read without migrating
-/// or writing; any error leaves it to the engine.
+/// answered before the store is opened. So is a read of a file on another
+/// computer than the folder: Claude Code runs the hook before it asks for the
+/// permission, and looking at the path would connect there. The store is read
+/// without migrating or writing; any error leaves it to the engine.
 pub fn guard(directory: &Path, kind: &str, payload: &Value) -> Guard {
     let folder = payload["cwd"]
         .as_str()
@@ -2325,6 +2415,13 @@ pub fn guard(directory: &Path, kind: &str, payload: &Value) -> Guard {
                 && !targets
                     .iter()
                     .any(|target| has_extension(target, &ENGINE_ONLY_EXTENSIONS))
+            {
+                return Guard::Quiet;
+            }
+            if targets
+                .iter()
+                .filter(|target| !target.is_empty())
+                .any(|target| agent_files::named_away(&folder, &folder.join(target)))
             {
                 return Guard::Quiet;
             }
@@ -2427,6 +2524,47 @@ mod tests {
                 "start"
             ]
         );
+    }
+
+    /// An entry of an earlier version that names its program `graphicle`
+    /// alone is the same entry with the program's path; one of another
+    /// program, or one that names a path, is not.
+    #[test]
+    fn an_entry_with_the_bare_name_is_brought_to_the_programs_path() {
+        let path = json!(r"C:\Graphicle\graphicle.exe");
+        let old = json!({"command":"graphicle","args":["mcp","--project","."]});
+        let new = with_own_command(&old, &path).unwrap();
+        assert_eq!(new["command"], path);
+        assert_eq!(new["args"], old["args"]);
+        assert!(with_own_command(&new, &path).is_none());
+        assert!(with_own_command(&old, &json!("graphicle")).is_none());
+        let other = json!({"command":"graphicle","args":["other"]});
+        assert!(with_own_command(&other, &path).is_none());
+        let program = Path::new("/opt/g/graphicle");
+        let executable = Path::new("/nowhere/graphicle");
+        assert_eq!(entry_command(program, executable), program);
+    }
+
+    /// Claude Code runs the read guard before it asks for the permission: a
+    /// file on another computer is answered without a look at it.
+    #[test]
+    fn the_read_guard_leaves_a_file_on_another_computer_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonical().unwrap();
+        std::fs::write(folder.join("a.py"), "x = 1\n").unwrap();
+        let ask = |file: &str| {
+            let payload = json!({"cwd":folder,"tool_input":{"file_path":file}});
+            guard(&folder.join("data"), "read", &payload)
+        };
+        assert_eq!(ask("a.py"), Guard::Engine, "no project here");
+        assert_eq!(ask("//files.invalid/s/x.py"), Guard::Quiet);
+        assert_eq!(ask(r"\\files.invalid\s\x.py"), Guard::Quiet);
+        #[cfg(unix)]
+        {
+            let away = format!("/{}", folder.join("a.py").display());
+            std::os::unix::fs::symlink(away, folder.join("b.py")).unwrap();
+            assert_eq!(ask("b.py"), Guard::Quiet);
+        }
     }
 
     /// The Windows hook spellings (`hook_prefix` there) on any host: a plain

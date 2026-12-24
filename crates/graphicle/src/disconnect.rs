@@ -129,8 +129,11 @@ pub fn disconnect_report(
     let mut folders = vec![folder.clone()];
     if options.all {
         for change in &recorded {
+            // A folder that a link now leads to another computer from is not
+            // looked at; its recorded files say so ([`undo_file`]).
             if let Some(other) = &change.folder
                 && !folders.contains(other)
+                && !graphicle::path_guard::chosen_folder_leads_away(other)
             {
                 folders.push(other.clone());
             }
@@ -291,7 +294,16 @@ fn scan_folder(folder: &Path, client: Option<&str>) -> Vec<Change> {
     }
     found
         .into_iter()
-        .filter(|change| change.path.is_file())
+        .filter(|change| {
+            // The folder's own files, which a repository can ship as links;
+            // Git's were checked where they were found.
+            !change.path.starts_with(folder)
+                || matches!(change.kind.as_str(), "git-hook" | "exclude")
+                || agent_files::led_out(folder, &change.path).is_none()
+        })
+        .filter(|change| {
+            !graphicle::path_guard::link_points_remote(&change.path) && change.path.is_file()
+        })
         .collect()
 }
 
@@ -427,7 +439,8 @@ fn other_stores(env: &Environment, client: Option<&str>, data: &Path) -> Vec<Val
             if agent_files::is_graphicle_entry(&entry)
                 && !agent_files::entry_uses_store(&entry, data)
             {
-                let store = agent_files::store_of(table.args.iter().flatten().map(String::as_str));
+                let store =
+                    agent_files::store_of(table.args.iter().flatten().map(String::as_str), data);
                 others.push(json!({"file":file,"entry":table.name,"data_dir":store}));
             }
         }
@@ -445,6 +458,20 @@ type SameAsBackup = Box<dyn Fn(&[u8]) -> bool>;
 /// put back, or write what is left. `None` when nothing of Graphicle's was
 /// there.
 fn undo_file(path: &Path, targets: &[Target], all: bool, data: &Path) -> Result<Option<Value>> {
+    // A file of a project folder: a pull can have put a link to another
+    // computer in its place, or in its folder's, since it was recorded.
+    if targets.iter().any(|target| {
+        target
+            .change
+            .folder
+            .as_deref()
+            .is_some_and(|folder| path.starts_with(folder))
+    }) && graphicle::path_guard::link_points_remote(path)
+    {
+        return Err(Error::bad(
+            "a link on the way now leads to another computer; remove the link, then run graphicle disconnect again",
+        ));
+    }
     if !path.is_file() || path.is_symlink() {
         return Ok(None);
     }
