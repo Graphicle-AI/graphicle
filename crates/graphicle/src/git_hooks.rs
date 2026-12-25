@@ -250,7 +250,7 @@ fn blocks(lines: &[&str], markers: Markers) -> Vec<(usize, usize, PathBuf)> {
         if let Some(folder) = lines[i].trim_start().strip_prefix(markers.start)
             && let Some(end) = (i + 1..lines.len()).find(|j| lines[*j].trim() == markers.end)
         {
-            found.push((i, end + 1, PathBuf::from(folder.trim_end())));
+            found.push((i, end + 1, PathBuf::from(folder.trim_end_matches('\r'))));
             i = end + 1;
         } else {
             i += 1;
@@ -678,5 +678,113 @@ mod tests {
             upsert(Some("#!/usr/bin/env python3\nprint(1)\n"), &block, folder),
             Upserted::NotShell
         );
+    }
+
+    #[test]
+    fn upsert_keeps_one_block_for_a_folder_ending_in_a_space() {
+        let folder = Path::new("/work/app ");
+        let block = block(
+            folder,
+            Path::new("/work"),
+            Path::new("/bin/graphicle"),
+            None,
+        )
+        .unwrap();
+        let Upserted::Changed(once, "added") = upsert(None, &block, folder) else {
+            panic!()
+        };
+        assert_eq!(upsert(Some(&once), &block, folder), Upserted::Unchanged);
+        assert_eq!(once.matches(START).count(), 1);
+    }
+
+    #[test]
+    fn folders_preserve_a_trailing_space() {
+        let folder = Path::new("/work/app ");
+        let block = block(
+            folder,
+            Path::new("/work"),
+            Path::new("/bin/graphicle"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(folders(&block), vec![folder.to_path_buf()]);
+    }
+
+    #[test]
+    fn remove_matches_a_folder_ending_in_a_space() {
+        let folder = Path::new("/work/app ");
+        let block = block(
+            folder,
+            Path::new("/work"),
+            Path::new("/bin/graphicle"),
+            None,
+        )
+        .unwrap();
+        let hook = format!("#!/bin/sh\n{block}\n");
+        assert_eq!(remove(&hook, Some(folder)).as_deref(), Some("#!/bin/sh"));
+    }
+
+    #[test]
+    fn folders_that_differ_by_a_trailing_space_stay_distinct() {
+        let app = Path::new("/work/app");
+        let spaced = Path::new("/work/app ");
+        let app_block = block(app, Path::new("/work"), Path::new("/bin/graphicle"), None).unwrap();
+        let spaced_block = block(
+            spaced,
+            Path::new("/work"),
+            Path::new("/bin/graphicle"),
+            None,
+        )
+        .unwrap();
+        let Upserted::Changed(one, "added") = upsert(None, &app_block, app) else {
+            panic!()
+        };
+        let Upserted::Changed(both, "added") = upsert(Some(&one), &spaced_block, spaced) else {
+            panic!()
+        };
+        assert_eq!(
+            folders(&both),
+            vec![app.to_path_buf(), spaced.to_path_buf()]
+        );
+        let left = remove(&both, Some(app)).unwrap();
+        assert_eq!(folders(&left), vec![spaced.to_path_buf()]);
+    }
+
+    #[test]
+    fn marked_blocks_preserve_a_folder_ending_in_a_space() {
+        let markers = Markers {
+            start: "# graphicle-wiki-start ",
+            end: "# graphicle-wiki-end",
+        };
+        let folder = Path::new("/work/app ");
+        let block = "# graphicle-wiki-start /work/app \necho wiki\n# graphicle-wiki-end";
+        let Upserted::Changed(once, "added") = upsert_marked(markers, None, block, folder) else {
+            panic!()
+        };
+        assert_eq!(
+            upsert_marked(markers, Some(&once), block, folder),
+            Upserted::Unchanged
+        );
+        assert_eq!(
+            remove_marked(markers, &once, Some(folder)).as_deref(),
+            Some("#!/bin/sh")
+        );
+    }
+
+    #[test]
+    fn crlf_marker_headers_strip_only_the_carriage_return() {
+        let folder = Path::new("/work/app");
+        let hook = "#!/bin/sh\r\n# graphicle-sync-start /work/app\r\necho sync\r\n# graphicle-sync-end\r\n";
+        assert_eq!(folders(hook), vec![folder.to_path_buf()]);
+        assert!(remove(hook, Some(folder)).is_some());
+    }
+
+    #[test]
+    fn marker_headers_preserve_trailing_tabs_and_spaces_before_crlf() {
+        let tabbed = "# graphicle-sync-start /work/tab\t\necho sync\n# graphicle-sync-end\n";
+        let spaced_crlf =
+            "# graphicle-sync-start /work/spaced \r\necho sync\r\n# graphicle-sync-end\r\n";
+        assert_eq!(folders(tabbed), vec![PathBuf::from("/work/tab\t")]);
+        assert_eq!(folders(spaced_crlf), vec![PathBuf::from("/work/spaced ")]);
     }
 }
