@@ -132,7 +132,10 @@ class LocalServer:
         return command + list(arguments)
 
     def start(self) -> Client:
-        """Initialise the data directory if needed, start the server and return its client."""
+        """Initialise the data directory if needed, start the server and return its client.
+
+        If starting the stderr reader fails, the child is stopped before the error reaches the caller.
+        """
         if self.process is not None:
             raise RuntimeError("This LocalServer is already running")
         _validate_port(self.port)
@@ -199,11 +202,15 @@ class LocalServer:
                     process.kill()
                     process.wait()
         finally:
-            if self._reader is not None:
-                self._reader.join(timeout=5)
-                self._reader = None
-            if process.stderr is not None:
-                process.stderr.close()
+            reader, self._reader = self._reader, None
+            try:
+                # Thread.start can fail after the process was spawned. Joining an unstarted reader would
+                # mask that failure and leave the child's stderr open. A finished thread retains its ident.
+                if reader is not None and reader.ident is not None:
+                    reader.join(timeout=5)
+            finally:
+                if process.stderr is not None:
+                    process.stderr.close()
         return process.returncode
 
     def logs(self) -> str:
