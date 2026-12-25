@@ -89,7 +89,16 @@ export class Graphicle {
         signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
       });
       if (response.status === 204 || response.status === 202 && response.headers.get("content-length") === "0") return null;
-      const raw = await response.text();
+      let raw;
+      try {
+        raw = await response.text();
+      } catch (cause) {
+        // Headers arrived before the connection closed. Do not parse a partial body or lose a refusal's delay.
+        if (response.ok || signal?.aborted) throw cause;
+        throw new GraphicleError("Graphicle request failed before the error body could be read", {
+          status: response.status, retryAfterSeconds: parseRetryAfter(response.headers.get("retry-after")), cause
+        });
+      }
       let value;
       let parsed = true;
       try { value = raw ? JSON.parse(raw) : null; }
