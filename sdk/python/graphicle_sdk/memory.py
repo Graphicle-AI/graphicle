@@ -124,6 +124,7 @@ SCHEMA = "graphicle.memory-session.v1"
 SCOPES = ("user_id", "agent_id", "run_id")
 _IDENTITY = frozenset(SCOPES) | {"actor_id"}
 _DIGEST = re.compile(r"[0-9a-f]{32}")
+_FRACTIONAL_SECONDS = re.compile(r"(?<=\d{2}:\d{2}:\d{2})[.,](\d+)")
 _MAX_EXCERPTS = 40  # the service's per-request excerpt limit
 _FORGET_BATCH = 1000  # the service's per-request forget limit
 _UNSUPPORTED = {
@@ -238,6 +239,13 @@ def _rfc3339(moment: datetime) -> Optional[str]:
     return moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _normalize_fractional_seconds(text: str) -> str:
+    """Give Python 3.10 the six fractional digits accepted by every supported version."""
+    return _FRACTIONAL_SECONDS.sub(
+        lambda match: "." + (match.group(1) + "000000")[:6], text, count=1
+    )
+
+
 def _session_time(value: Any) -> Tuple[Optional[str], Optional[str]]:
     """(text for the ``Conversation date:`` header, RFC 3339 source timestamp or None)."""
     if value is None:
@@ -250,8 +258,11 @@ def _session_time(value: Any) -> Tuple[Optional[str], Optional[str]]:
         text = value.strip()
         if not text or "\n" in text or "\r" in text:
             raise ValueError("timestamp text must be one non-empty line")
+        parse_text = _normalize_fractional_seconds(text)
         try:
-            parsed = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+            parsed = datetime.fromisoformat(
+                parse_text[:-1] + "+00:00" if parse_text.endswith("Z") else parse_text
+            )
         except ValueError:
             return text, None  # e.g. "2023/05/20 (Sat) 02:21": kept as written
         return text, _rfc3339(parsed)
