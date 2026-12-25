@@ -79,7 +79,8 @@ Behaviour notes (read before migrating)
    reset() deletes every project of this namespace, with receipts.
 5. update() stores a new version of the session document under the same id (the service's normal
    source-update path, which drops notes derived from the old text). Metadata is merged: given
-   keys replace stored ones and the others stay. The previous text stays in the store's version
+   keys replace stored ones and the others stay. Both add() and update() reject metadata keys
+   that would overwrite each other when converted to JSON. The previous text stays in the store's version
    table until the memory is deleted.
 6. history() lists the stored versions of a session (one per distinct text; metadata-only
    updates add none) and needs the workspace owner's capability, because older texts are
@@ -287,6 +288,16 @@ def _json_equal(left: Any, right: Any) -> bool:
     return bool(left == right)
 
 
+def _unique_metadata_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # The JSON encoder stringifies nested object keys. For example, True and "true" become the same key.
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate metadata key after JSON conversion: {key!r}")
+        result[key] = value
+    return result
+
+
 def _clean_metadata(metadata: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     if metadata is None:
         return {}
@@ -298,9 +309,11 @@ def _clean_metadata(metadata: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
         if name in _IDENTITY:
             logger.warning("Ignoring metadata[%r]: identity fields are set by user_id, agent_id and run_id", key)
             continue
+        if name in clean:
+            raise ValueError(f"duplicate metadata key after string conversion: {name!r}")
         clean[name] = value
     # Strict JSON copy: rejects non-serializable values and non-finite floats (NaN/Infinity).
-    return json.loads(json.dumps(clean, allow_nan=False))
+    return json.loads(json.dumps(clean, allow_nan=False), object_pairs_hook=_unique_metadata_object)
 
 
 def _digest(scope: Mapping[str, str], text: str) -> str:
