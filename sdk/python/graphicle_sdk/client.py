@@ -534,15 +534,31 @@ class Project:
         return self.command("files", **_present(options))
 
     def sources(self, prefix: str = "") -> List[Dict[str, Any]]:
-        """Every authorized source (``id``, ``title``, ``sha256``, ``source_kind``, ``bytes``)."""
-        found: List[Dict[str, Any]] = []
-        offset = 0
-        while True:
-            page = self.files(prefix=prefix, offset=offset, limit=500)
-            found.extend(page["files"])
-            if page.get("next_offset") is None:
-                return found
-            offset = page["next_offset"]
+        """Every authorized source (``id``, ``title``, ``sha256``, ``source_kind``, ``bytes``).
+
+        Restart once if the pages disagree. A second change raises GraphicleError. An equal-size
+        replacement that keeps the snapshot and produces no duplicate ids can still go undetected.
+        """
+        # Inserts and removals shift offset pages. Deduplicating alone would still omit a source.
+        for _ in range(2):
+            found: List[Dict[str, Any]] = []
+            seen: set[str] = set()
+            page = self.files(prefix=prefix, offset=0, limit=500)
+            snapshot, total = page.get("snapshot"), page.get("total")
+            while page.get("snapshot") == snapshot and page.get("total") == total:
+                found.extend(page["files"])
+                seen.update(row["id"] for row in page["files"])
+                if len(seen) != len(found):
+                    break
+                following = page.get("next_offset")
+                if following is None:
+                    if total is None or len(found) == total:
+                        return found
+                    break
+                if not page["files"] or following != len(found):
+                    break
+                page = self.files(prefix=prefix, offset=following, limit=500)
+        raise GraphicleError(None, "Source listing changed during pagination; try again")
 
     def read(self, source_id: str, **options: Any) -> Dict[str, Any]:
         """One window of a source (``start_byte`` or ``start_line``, ``line_count`` <= 400, ``sha256``)."""
