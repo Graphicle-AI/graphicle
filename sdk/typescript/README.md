@@ -33,8 +33,9 @@ The service's /docs and /v1/openapi.json describe the versioned transport.
 All calls accept a final {signal, timeoutMs} request option. Requests never follow
 redirects and are never automatically retried. A timeout can occur after a
 mutation commits: inspect current state before retrying. GraphicleError provides
-status, parsed body, and retryAfterSeconds when the server sends it. HTTP is
-restricted to loopback unless insecureHttp: true is explicitly chosen.
+status, parsed body, and retryAfterSeconds when the server sends it. If reading an HTTP error
+body fails, the error still carries the status and any retry delay. The body
+is undefined and `cause` records the read failure. HTTP is restricted to loopback unless insecureHttp: true is explicitly chosen.
 Capabilities remain private client fields; never ship them in public browser code.
 
 Run npm test. TypeScript declarations are shipped alongside the JavaScript
