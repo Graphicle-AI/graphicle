@@ -64,6 +64,7 @@ from __future__ import annotations
 
 import collections.abc
 import email.utils
+import http.client
 import ipaddress
 import json
 import math
@@ -323,11 +324,15 @@ class Client:
         except urllib.error.HTTPError as error:
             try:
                 raw = error.read()
-            except OSError:
+            except (OSError, http.client.HTTPException):
+                # We still have the status and headers. A partial body cannot tell us why the request failed.
                 raw = b""
             finally:
                 error.close()
             raise _error(error.code, raw, error.headers) from None
+        except http.client.HTTPException as error:
+            # A write may have reached the service. Report the interruption without replaying the request.
+            raise GraphicleError(None, f"Could not read the HTTP response from Graphicle for {path}") from error
         except (urllib.error.URLError, OSError) as error:
             reason = getattr(error, "reason", error)
             if isinstance(reason, TimeoutError):
