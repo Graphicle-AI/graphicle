@@ -18,11 +18,26 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use rand::{RngCore, rngs::OsRng};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+const LOCAL_SESSION_TICKET_TTL: Duration = Duration::from_secs(180);
+const MAX_LOCAL_SESSIONS: usize = 64;
+const MAX_LOCAL_SESSIONS_PER_WORKSPACE: usize = 8;
+
+#[derive(Clone)]
+pub struct LocalSessionEntry {
+    created: Instant,
+    workspace: String,
+    project: Option<String>,
+    capability: String,
+}
 
 #[derive(Clone)]
 pub struct App {
@@ -34,7 +49,7 @@ pub struct App {
     /// The rest of what the MCP server publishes and fixes.
     pub mcp: McpOptions,
     pub public_origin: Option<String>,
-    pub local_session: Arc<Mutex<Option<(String, Instant, Value)>>>,
+    pub local_sessions: Arc<Mutex<HashMap<String, LocalSessionEntry>>>,
     /// The secret of a local `serve`: `/health?challenge=`
     /// answers with a proof of it ([`crate::terminal::server_proof`]), so
     /// that `graphicle open` signs in only to the server of its own data
@@ -54,7 +69,7 @@ impl App {
             mcp_work_state: false,
             mcp: McpOptions::default(),
             public_origin: None,
-            local_session: Arc::new(Mutex::new(None)),
+            local_sessions: Arc::new(Mutex::new(HashMap::new())),
             instance_secret: None,
             jobs: Default::default(),
             address: None,
@@ -78,12 +93,45 @@ impl App {
         Ok(self)
     }
     pub fn browser_ticket(&self, session: Value) -> Result<String> {
-        let ticket = format!("{}{}", crate::id(), crate::id());
-        *self
-            .local_session
+        let workspace = string(&session, "workspace", 100)?.to_owned();
+        let capability = string(&session, "capability", 512)?.to_owned();
+        if capability.chars().any(|c| c == ';' || c.is_control()) {
+            return Err(Error::denied());
+        }
+        let project = session
+            .get("project")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut raw = [0u8; 32];
+        OsRng.fill_bytes(&mut raw);
+        let ticket = URL_SAFE_NO_PAD.encode(raw);
+        let ticket_hash = graphicle_memory::text::sha256(ticket.as_bytes());
+        let mut sessions = self
+            .local_sessions
             .lock()
-            .map_err(|_| Error::bad("Session lock unavailable"))? =
-            Some((ticket.clone(), Instant::now(), session));
+            .map_err(|_| Error::bad("Session lock unavailable"))?;
+        sessions.retain(|_, entry| entry.created.elapsed() < LOCAL_SESSION_TICKET_TTL);
+        let ws_count = sessions
+            .values()
+            .filter(|entry| entry.workspace == workspace)
+            .count();
+        if ws_count >= MAX_LOCAL_SESSIONS_PER_WORKSPACE {
+            return Err(Error::bad(
+                "Too many pending browser sign-in tickets for this workspace",
+            ));
+        }
+        if sessions.len() >= MAX_LOCAL_SESSIONS {
+            return Err(Error::bad("Too many pending browser sign-in tickets"));
+        }
+        sessions.insert(
+            ticket_hash,
+            LocalSessionEntry {
+                created: Instant::now(),
+                workspace,
+                project,
+                capability,
+            },
+        );
         Ok(ticket)
     }
 }
@@ -254,21 +302,31 @@ pub fn router(app: App) -> Router {
         .route("/fonts/inter-latin.woff2", get(font_inter))
         .route("/fonts/space-grotesk-latin.woff2", get(font_space_grotesk))
         .route("/health", get(health))
-        .route("/api/workspaces", post(create_workspace))
-        .route("/api/local-session", post(local_session))
+        .route(
+            "/api/workspaces",
+            post(create_workspace).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/local-session",
+            post(local_session).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/local-session/logout",
+            post(local_session_logout).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
         .route("/api/workspaces/{workspace}", get(workspace))
         .route(
             "/api/workspaces/{workspace}/browser-session",
-            post(browser_session),
+            post(browser_session).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/workspaces/{workspace}/repositories", get(projects))
         .route(
             "/api/workspaces/{workspace}/repositories/command",
-            post(http_command),
+            post(http_command).layer(DefaultBodyLimit::max(crate::product::command_body_limit())),
         )
         .route(
             "/api/workspaces/{workspace}/repositories/{repository}/graph/project",
-            post(graph_project),
+            post(graph_project).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route(
             "/api/workspaces/{workspace}/repositories/{repository}/graph/episodes",
@@ -276,13 +334,16 @@ pub fn router(app: App) -> Router {
         )
         .route(
             "/api/workspaces/{workspace}/repositories/{repository}/impact",
-            post(graph_impact),
+            post(graph_impact).layer(DefaultBodyLimit::max(1024 * 1024)),
         )
         .route(
             "/api/workspaces/{workspace}/repositories/{repository}/graph/as_of",
-            post(graph_as_of),
+            post(graph_as_of).layer(DefaultBodyLimit::max(1024 * 1024)),
         )
-        .route("/api/workspaces/{workspace}/graph/link", post(graph_link))
+        .route(
+            "/api/workspaces/{workspace}/graph/link",
+            post(graph_link).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route(
             "/api/workspaces/{workspace}/repositories/{repository}/graph/cross_edges",
             get(graph_cross_edges),
@@ -293,19 +354,23 @@ pub fn router(app: App) -> Router {
         )
         .route(
             "/api/workspaces/{workspace}/repositories/{repository}/access",
-            post(graph_access),
+            post(graph_access).layer(DefaultBodyLimit::max(256 * 1024)),
         )
         .route(
             "/v1/workspaces/{workspace}/repos/{repo}/impact/report",
-            post(impact_report),
+            post(impact_report).layer(DefaultBodyLimit::max(
+                crate::limits::REQUEST_BYTES + 1024 * 1024,
+            )),
         )
         .route(
             "/v1/workspaces/{workspace}/repos/{repo}/coverage",
-            post(coverage_upload),
+            post(coverage_upload).layer(DefaultBodyLimit::max(
+                crate::limits::REQUEST_BYTES + 1024 * 1024,
+            )),
         )
         .route(
             "/v1/workspaces/{workspace}/repos/{repo}/graph/labels",
-            post(graph_label),
+            post(graph_label).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route(
             "/api/workspaces/{workspace}/memory-namespaces/{namespace}/stats",
@@ -325,23 +390,35 @@ pub fn router(app: App) -> Router {
         )
         .route(
             "/api/workspaces/{workspace}/memory-namespaces/{namespace}/delete",
-            post(namespace_delete),
+            post(namespace_delete).layer(DefaultBodyLimit::max(64 * 1024)),
         )
-        .route("/api/workspaces/{workspace}/credentials", post(grant))
+        .route(
+            "/api/workspaces/{workspace}/credentials",
+            post(grant).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
         .route(
             "/api/workspaces/{workspace}/credentials/{credential}/revoke",
-            post(revoke),
+            post(revoke).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/models", get(models))
         .route("/api/workspaces/{workspace}/models", get(workspace_models))
-        .route("/api/workspaces/{workspace}/oauth/start", post(oauth_start))
+        .route(
+            "/api/workspaces/{workspace}/oauth/start",
+            post(oauth_start).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/oauth/callback/{provider}", get(oauth_callback))
-        .route("/mcp/{workspace}", post(mcp_http_workspace))
-        .route("/mcp/{workspace}/{repository}", post(mcp_http))
+        .route(
+            "/mcp/{workspace}",
+            post(mcp_http_workspace).layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
+        .route(
+            "/mcp/{workspace}/{repository}",
+            post(mcp_http).layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
         // Inside the layers below: extension routes keep the body limit, the
         // request meter and the host, origin and browser-session boundary.
         .merge(crate::extension::installed().routes())
-        .layer(DefaultBodyLimit::max(24 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(middleware::from_fn_with_state(
             app.clone(),
             crate::product::meter,
@@ -413,8 +490,16 @@ async fn admission(State(app): State<App>, request: Request<Body>, next: Next) -
     {
         return response;
     }
+    let max_bytes = limit
+        .map(|tokens| {
+            tokens
+                .saturating_mul(32)
+                .saturating_add(64 * 1024)
+                .min(crate::limits::REQUEST_BYTES)
+        })
+        .unwrap_or(crate::limits::REQUEST_BYTES);
     let (parts, body) = response.into_parts();
-    let Ok(bytes) = to_bytes(body, usize::MAX).await else {
+    let Ok(bytes) = to_bytes(body, max_bytes).await else {
         return Error::bad("Response unavailable").into_response();
     };
     // Counting a large response is CPU work: off the async executor.
@@ -437,17 +522,19 @@ async fn boundary(State(app): State<App>, mut request: Request<Body>, next: Next
     // the host check stays.
     let cross_site = request.method() == axum::http::Method::POST
         && crate::extension::installed().cross_site_post(request.uri().path());
-    let cookie_name = if app.public_origin.is_some() {
-        "__Host-graphicle_session"
-    } else {
-        "graphicle_session"
-    };
+    let cookie_name = session_cookie_name(app.public_origin.is_some());
     if !cross_site && let Some(cookie) = cookie(request.headers(), cookie_name).map(str::to_string)
     {
-        let explicit = request.headers().get(header::AUTHORIZATION).is_some()
+        let explicit = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|v| !v.is_empty())
             || request
                 .headers()
                 .get("x-workspace-capability")
+                .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| !v.is_empty());
         if !explicit
             && !matches!(
@@ -465,7 +552,7 @@ async fn boundary(State(app): State<App>, mut request: Request<Body>, next: Next
             )
                 .into_response();
         }
-        if let Ok(value) = header::HeaderValue::from_str(&cookie) {
+        if !explicit && let Ok(value) = header::HeaderValue::from_str(&cookie) {
             request
                 .headers_mut()
                 .insert("x-graphicle-browser-session", value);
@@ -476,7 +563,11 @@ async fn boundary(State(app): State<App>, mut request: Request<Body>, next: Next
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if !app.allowed_hosts.iter().any(|allowed| allowed == host) {
+    if !app
+        .allowed_hosts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(host))
+    {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error":"Unexpected server host"})),
@@ -489,8 +580,14 @@ async fn boundary(State(app): State<App>, mut request: Request<Body>, next: Next
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
         && !app.public_origin.as_ref().map_or_else(
-            || origin == format!("http://{host}") || origin == format!("https://{host}"),
-            |public| origin == public && public == &format!("https://{host}"),
+            || {
+                origin.eq_ignore_ascii_case(&format!("http://{host}"))
+                    || origin.eq_ignore_ascii_case(&format!("https://{host}"))
+            },
+            |public| {
+                origin.eq_ignore_ascii_case(public)
+                    && public.eq_ignore_ascii_case(&format!("https://{host}"))
+            },
         )
     {
         return (
@@ -499,7 +596,39 @@ async fn boundary(State(app): State<App>, mut request: Request<Body>, next: Next
         )
             .into_response();
     }
-    let mut result = next.run(request).await;
+    static IN_FLIGHT: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let max_concurrent = std::env::var("GRAPHICLE_HTTP_MAX_CONCURRENT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| n.clamp(16, 4096))
+        .unwrap_or(256);
+    let semaphore = IN_FLIGHT.get_or_init(|| tokio::sync::Semaphore::new(max_concurrent));
+    let Ok(Ok(_permit)) = tokio::time::timeout(Duration::from_secs(5), semaphore.acquire()).await
+    else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"Server is busy; retry shortly"})),
+        )
+            .into_response();
+    };
+    let timeout_secs = std::env::var("GRAPHICLE_HTTP_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|n| n.clamp(10, 3600))
+        .unwrap_or(300);
+    let hosted = app.public_origin.is_some();
+    let Ok(mut result) = tokio::time::timeout(
+        Duration::from_secs(timeout_secs),
+        model::scope_hosted_mode(hosted, next.run(request)),
+    )
+    .await
+    else {
+        return (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({"error":"Request timed out"})),
+        )
+            .into_response();
+    };
     let headers = result.headers_mut();
     headers.insert(
         header::CACHE_CONTROL,
@@ -516,8 +645,30 @@ async fn boundary(State(app): State<App>, mut request: Request<Body>, next: Next
     headers.insert("content-security-policy",header::HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"));
     result
 }
+fn session_cookie_name(hosted: bool) -> &'static str {
+    if hosted {
+        "__Host-graphicle_session"
+    } else {
+        "graphicle_session"
+    }
+}
+fn oauth_cookie_spec(public_origin: Option<&str>) -> (&'static str, &'static str, &'static str) {
+    if public_origin.is_some_and(|origin| origin.starts_with("https://")) {
+        (
+            "__Host-graphicle_oauth",
+            "HttpOnly; SameSite=Lax; Path=/; Max-Age=600; Secure",
+            "HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure",
+        )
+    } else {
+        (
+            "graphicle_oauth",
+            "HttpOnly; SameSite=Lax; Path=/oauth/callback; Max-Age=600",
+            "HttpOnly; SameSite=Lax; Path=/oauth/callback; Max-Age=0",
+        )
+    }
+}
 /// The value of the one cookie named `name`; none when it is absent, empty,
-/// longer than 200 bytes or sent more than once.
+/// longer than 512 bytes or sent more than once.
 pub fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let values: Vec<_> = headers
         .get_all(header::COOKIE)
@@ -525,12 +676,13 @@ pub fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter_map(|h| h.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|v| v.trim().split_once('='))
+        .map(|(k, v)| (k.trim_matches([' ', '\t']), v.trim_matches([' ', '\t'])))
         .filter(|(k, _)| *k == name)
         .map(|(_, v)| v)
         .collect();
     (values.len() == 1)
         .then(|| values[0])
-        .filter(|v| !v.is_empty() && v.len() <= 200)
+        .filter(|v| !v.is_empty() && v.len() <= 512)
 }
 /// The request's credential: `X-Workspace-Capability`, else a bearer token,
 /// else the browser session the boundary middleware mapped from its cookie.
@@ -623,8 +775,7 @@ async fn local_session(
     State(app): State<App>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(args): Json<Value>,
-) -> Result<Json<Value>> {
-    use subtle::ConstantTimeEq;
+) -> Result<Response> {
     // A browser's command line, with the ticket in its address, can be read
     // by the other accounts of some systems. The ticket stays valid.
     if let (Some(Extension(ConnectInfo(peer))), Some(address)) = (peer, app.address)
@@ -632,19 +783,55 @@ async fn local_session(
     {
         return Err(Error::denied());
     }
-    let ticket = string(&args, "ticket", 100)?;
-    let mut pending = app.local_session.lock().map_err(|_| Error::denied())?;
-    if !pending.as_ref().is_some_and(|(key, time, _)| {
-        time.elapsed() < Duration::from_secs(180)
-            && bool::from(key.as_bytes().ct_eq(ticket.as_bytes()))
-    }) {
+    let ticket = string(&args, "ticket", 200)?;
+    let ticket_hash = graphicle_memory::text::sha256(ticket.as_bytes());
+    let entry = {
+        let mut pending = app.local_sessions.lock().map_err(|_| Error::denied())?;
+        pending.retain(|_, item| item.created.elapsed() < LOCAL_SESSION_TICKET_TTL);
+        pending.remove(&ticket_hash).ok_or_else(Error::denied)?
+    };
+    let store = app.worker.store.clone();
+    let workspace = entry.workspace.clone();
+    let capability = entry.capability.clone();
+    crate::product::blocking(move || store.workspace(&workspace, &capability).map(|_| ())).await?;
+    let name = session_cookie_name(app.public_origin.is_some());
+    let secure = if app.public_origin.is_some() {
+        "; Secure"
+    } else {
+        ""
+    };
+    let set_cookie = format!(
+        "{name}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200{secure}",
+        entry.capability
+    );
+    let mut response = Json(json!({
+        "workspace": entry.workspace,
+        "project": entry.project
+    }))
+    .into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        header::HeaderValue::from_str(&set_cookie).map_err(|_| Error::denied())?,
+    );
+    Ok(response)
+}
+async fn local_session_logout(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
+    if headers.get("x-graphicle-request").is_none_or(|v| v != "1") {
         return Err(Error::denied());
     }
-    let session = pending.take().unwrap().2;
-    app.worker
-        .store
-        .workspace(s(&session, "workspace"), s(&session, "capability"))?;
-    Ok(Json(session))
+    let name = session_cookie_name(app.public_origin.is_some());
+    let secure = if app.public_origin.is_some() {
+        "; Secure"
+    } else {
+        ""
+    };
+    let set_cookie = format!("{name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}");
+    let mut response = Json(json!({"signed_out": true})).into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        header::HeaderValue::from_str(&set_cookie).map_err(|_| Error::denied())?,
+    );
+    Ok(response)
 }
 async fn browser_session(
     State(app): State<App>,
@@ -652,36 +839,65 @@ async fn browser_session(
     headers: HeaderMap,
     Json(args): Json<Value>,
 ) -> Result<Json<Value>> {
-    let capability = token(&headers)?;
-    app.worker.store.workspace(&workspace, capability)?;
-    let project = args.get("project").and_then(Value::as_str);
-    if let Some(project) = project {
-        let projects = app.worker.store.projects(&workspace, capability)?;
-        if !projects
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|row| s(row, "id") == project))
-        {
-            return Err(Error::denied());
+    let capability = token(&headers)?.to_owned();
+    let project = args
+        .get("project")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let store = app.worker.store.clone();
+    let w = workspace.clone();
+    let c = capability.clone();
+    let p = project.clone();
+    crate::product::blocking(move || {
+        store.workspace(&w, &c)?;
+        if let Some(project) = p.as_deref() {
+            let projects = store.projects(&w, &c)?;
+            if !projects
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| s(row, "id") == project))
+            {
+                return Err(Error::denied());
+            }
         }
-    }
+        Ok(())
+    })
+    .await?;
     let ticket = app
         .browser_ticket(json!({"workspace":workspace,"capability":capability,"project":project}))?;
     Ok(Json(json!({"ticket":ticket,"expires_in_seconds":180})))
 }
-async fn models(State(app): State<App>) -> Json<Value> {
-    Json(app.worker.config.status())
+async fn models(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
+    if app.public_origin.is_some() {
+        let cap = token(&headers)?.to_owned();
+        let store = app.worker.store.clone();
+        let active = crate::product::blocking(move || store.verify_any_credential(&cap)).await?;
+        if !active {
+            return Err(Error::denied());
+        }
+        let mut status = app.worker.config.status();
+        if let Some(items) = status.get_mut("models").and_then(Value::as_array_mut) {
+            for item in items {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.remove("credentials_available");
+                }
+            }
+        }
+        return Ok(Json(status));
+    }
+    Ok(Json(app.worker.config.status()))
 }
 async fn workspace_models(
     State(app): State<App>,
     Path(workspace): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
-    Ok(Json(crate::settings::status(
-        &app.worker.store,
-        &workspace,
-        token(&headers)?,
-        &app.worker.config,
-    )?))
+    let cap = token(&headers)?.to_owned();
+    Ok(Json(
+        crate::product::blocking(move || {
+            crate::settings::status(&app.worker.store, &workspace, &cap, &app.worker.config)
+        })
+        .await?,
+    ))
 }
 /// The header that carries the secret of this server's record in its data
 /// folder ([`crate::terminal::record_server`]).
@@ -692,7 +908,7 @@ const CREATION_NEEDS_OWNER: &str = "Only somebody who owns a workspace here can 
 /// local server: it holds the owner key of the workspace `owner_of`, or the
 /// secret that only the data folder's owner can read. Every account of the
 /// computer reaches a local server, so the address alone proves nothing.
-fn owns_a_workspace(app: &App, headers: &HeaderMap, args: &Value) -> bool {
+async fn owns_a_workspace(app: &App, headers: &HeaderMap, args: &Value) -> bool {
     use subtle::ConstantTimeEq;
     if let (Some(secret), Some(given)) = (&app.instance_secret, headers.get(INSTANCE_HEADER)) {
         return bool::from(secret.as_bytes().ct_eq(given.as_bytes()));
@@ -700,10 +916,19 @@ fn owns_a_workspace(app: &App, headers: &HeaderMap, args: &Value) -> bool {
     let (Some(workspace), Ok(key)) = (args["owner_of"].as_str(), token(headers)) else {
         return false;
     };
-    app.worker
-        .store
-        .workspace(workspace, key)
-        .is_ok_and(|found| found["credential_role"] == "owner")
+    let store = app.worker.store.clone();
+    let workspace = workspace.to_owned();
+    let key = key.to_owned();
+    let hosted = app.public_origin.is_some();
+    crate::product::blocking(move || {
+        model::with_hosted_mode(hosted, || {
+            Ok(store
+                .workspace(&workspace, &key)
+                .is_ok_and(|found| found["credential_role"] == "owner"))
+        })
+    })
+    .await
+    .unwrap_or(false)
 }
 async fn create_workspace(
     State(app): State<App>,
@@ -715,16 +940,19 @@ async fn create_workspace(
             "This server uses administrator-created workspaces. Ask your workspace owner for access.",
         ));
     }
-    if !owns_a_workspace(&app, &headers, &args) {
+    if !owns_a_workspace(&app, &headers, &args).await {
         return Err(Error {
             message: CREATION_NEEDS_OWNER.into(),
             ..Error::denied()
         });
     }
+    let name = string(&args, "name", 100)?.to_owned();
+    let hosted = app.public_origin.is_some();
     Ok(Json(
-        app.worker
-            .store
-            .create_workspace(string(&args, "name", 100)?)?,
+        crate::product::blocking(move || {
+            model::with_hosted_mode(hosted, || app.worker.store.create_workspace(&name))
+        })
+        .await?,
     ))
 }
 async fn workspace(
@@ -732,26 +960,33 @@ async fn workspace(
     Path(workspace): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
-    let mut value = app.worker.store.workspace(&workspace, token(&headers)?)?;
-    // A local app's MCP snippet passes `--data-dir` when this
-    // store is not in the platform's default folder. Only the owner sees the
-    // store's path, and a hosted service never shows its folders.
-    if app.public_origin.is_none()
-        && value["credential_role"] == "owner"
-        && let Ok(directory) = app.worker.store.directory.canonical()
-        && crate::local::default_data_dir().canonical().ok() != Some(directory.clone())
-    {
-        value["local_mcp"] = json!({"data_dir": directory});
-    }
-    Ok(Json(value))
+    let cap = token(&headers)?.to_owned();
+    Ok(Json(
+        crate::product::blocking(move || {
+            let mut value = app.worker.store.workspace(&workspace, &cap)?;
+            // A local app's MCP snippet passes `--data-dir` when this
+            // store is not in the platform's default folder. Only the owner sees the
+            // store's path, and a hosted service never shows its folders.
+            if app.public_origin.is_none()
+                && value["credential_role"] == "owner"
+                && let Ok(directory) = app.worker.store.directory.canonical()
+                && crate::local::default_data_dir().canonical().ok() != Some(directory.clone())
+            {
+                value["local_mcp"] = json!({"data_dir": directory});
+            }
+            Ok(value)
+        })
+        .await?,
+    ))
 }
 async fn projects(
     State(app): State<App>,
     Path(workspace): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
+    let cap = token(&headers)?.to_owned();
     Ok(Json(
-        app.worker.store.projects(&workspace, token(&headers)?)?,
+        crate::product::blocking(move || app.worker.store.projects(&workspace, &cap)).await?,
     ))
 }
 async fn grant(
@@ -760,33 +995,40 @@ async fn grant(
     headers: HeaderMap,
     Json(args): Json<Value>,
 ) -> Result<Json<Value>> {
-    Ok(Json(app.worker.store.grant(
-        &workspace,
-        token(&headers)?,
-        &args,
-    )?))
+    let cap = token(&headers)?.to_owned();
+    Ok(Json(
+        crate::product::blocking(move || app.worker.store.grant(&workspace, &cap, &args)).await?,
+    ))
 }
 async fn namespace_stats(
     State(app): State<App>,
     Path((workspace, namespace)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
-    Ok(Json(app.worker.store.namespace_stats(
-        &workspace,
-        token(&headers)?,
-        &namespace,
-    )?))
+    let cap = token(&headers)?.to_owned();
+    Ok(Json(
+        crate::product::blocking(move || {
+            app.worker
+                .store
+                .namespace_stats(&workspace, &cap, &namespace)
+        })
+        .await?,
+    ))
 }
 async fn namespace_export(
     State(app): State<App>,
     Path((workspace, namespace)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
-    Ok(Json(app.worker.store.namespace_export(
-        &workspace,
-        token(&headers)?,
-        &namespace,
-    )?))
+    let cap = token(&headers)?.to_owned();
+    Ok(Json(
+        crate::product::blocking(move || {
+            app.worker
+                .store
+                .namespace_export(&workspace, &cap, &namespace)
+        })
+        .await?,
+    ))
 }
 async fn namespace_import(
     State(app): State<App>,
@@ -794,34 +1036,41 @@ async fn namespace_import(
     headers: HeaderMap,
     Json(args): Json<Value>,
 ) -> Result<Json<Value>> {
-    Ok(Json(app.worker.store.namespace_import(
-        &workspace,
-        token(&headers)?,
-        &namespace,
-        &args,
-    )?))
+    let cap = token(&headers)?.to_owned();
+    Ok(Json(
+        crate::product::blocking(move || {
+            app.worker
+                .store
+                .namespace_import(&workspace, &cap, &namespace, &args)
+        })
+        .await?,
+    ))
 }
 async fn namespace_delete(
     State(app): State<App>,
     Path((workspace, namespace)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
-    Ok(Json(app.worker.store.namespace_delete(
-        &workspace,
-        token(&headers)?,
-        &namespace,
-    )?))
+    let cap = token(&headers)?.to_owned();
+    Ok(Json(
+        crate::product::blocking(move || {
+            app.worker
+                .store
+                .namespace_delete(&workspace, &cap, &namespace)
+        })
+        .await?,
+    ))
 }
 async fn revoke(
     State(app): State<App>,
     Path((workspace, credential)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
-    Ok(Json(app.worker.store.revoke(
-        &workspace,
-        token(&headers)?,
-        &credential,
-    )?))
+    let cap = token(&headers)?.to_owned();
+    Ok(Json(
+        crate::product::blocking(move || app.worker.store.revoke(&workspace, &cap, &credential))
+            .await?,
+    ))
 }
 async fn graph_project(
     State(app): State<App>,
@@ -830,11 +1079,16 @@ async fn graph_project(
 ) -> Result<Json<Value>> {
     let token = token(&headers)?.to_string();
     let store = app.worker.store.clone();
+    let hosted = app.public_origin.is_some();
     // Extraction is CPU-bound; keep it off the async executor like document.import.
-    tokio::task::spawn_blocking(move || store.graph_project(&workspace, &token, &repository))
-        .await
-        .map(|result| result.map(Json))
-        .map_err(|_| Error::bad("Graph projection interrupted"))?
+    tokio::task::spawn_blocking(move || {
+        model::with_hosted_mode(hosted, || {
+            store.graph_project(&workspace, &token, &repository)
+        })
+    })
+    .await
+    .map(|result| result.map(Json))
+    .map_err(|_| Error::bad("Graph projection interrupted"))?
 }
 async fn graph_episodes(
     State(app): State<App>,
@@ -842,7 +1096,12 @@ async fn graph_episodes(
     headers: HeaderMap,
 ) -> Response {
     let store = &app.worker.store;
-    let run = async { store.graph_episodes(&workspace, token(&headers)?, &repository) };
+    let reader = store.clone();
+    let run = async {
+        let cap = token(&headers)?.to_owned();
+        let (w, r) = (workspace.clone(), repository.clone());
+        crate::product::blocking(move || reader.graph_episodes(&w, &cap, &r)).await
+    };
     crate::metering::serve_route(
         store,
         &headers,
@@ -876,11 +1135,14 @@ async fn graph_link(
     headers: HeaderMap,
 ) -> Response {
     let (store, link) = (&app.worker.store, app.worker.store.clone());
+    let hosted = app.public_origin.is_some();
     let run = async {
         let (token, workspace) = (token(&headers)?.to_string(), workspace.clone());
-        tokio::task::spawn_blocking(move || link.graph_link(&workspace, &token))
-            .await
-            .map_err(|_| Error::bad("Cross-repository linking interrupted"))?
+        tokio::task::spawn_blocking(move || {
+            model::with_hosted_mode(hosted, || link.graph_link(&workspace, &token))
+        })
+        .await
+        .map_err(|_| Error::bad("Cross-repository linking interrupted"))?
     };
     // Workspace-wide: admitted as a metered operation, and not counted.
     crate::metering::serve_route(store, &headers, &workspace, "", "graph.link", run).await
@@ -891,7 +1153,12 @@ async fn graph_cross_edges(
     headers: HeaderMap,
 ) -> Response {
     let store = &app.worker.store;
-    let run = async { store.graph_cross_edges(&workspace, token(&headers)?, &repository) };
+    let reader = store.clone();
+    let run = async {
+        let cap = token(&headers)?.to_owned();
+        let (w, r) = (workspace.clone(), repository.clone());
+        crate::product::blocking(move || reader.graph_cross_edges(&w, &cap, &r)).await
+    };
     crate::metering::serve_route(
         store,
         &headers,
@@ -908,7 +1175,12 @@ async fn graph_stats(
     headers: HeaderMap,
 ) -> Response {
     let store = &app.worker.store;
-    let run = async { store.graph_stats(&workspace, token(&headers)?, &repository) };
+    let reader = store.clone();
+    let run = async {
+        let cap = token(&headers)?.to_owned();
+        let (w, r) = (workspace.clone(), repository.clone());
+        crate::product::blocking(move || reader.graph_stats(&w, &cap, &r)).await
+    };
     crate::metering::serve_route(store, &headers, &workspace, &repository, "graph.stats", run).await
 }
 async fn graph_access(
@@ -917,12 +1189,12 @@ async fn graph_access(
     headers: HeaderMap,
     Json(mut args): Json<Value>,
 ) -> Result<Json<Value>> {
+    let cap = token(&headers)?.to_owned();
     args["repository_id"] = json!(repository);
-    Ok(Json(app.worker.store.graph_access(
-        &workspace,
-        token(&headers)?,
-        &args,
-    )?))
+    Ok(Json(
+        crate::product::blocking(move || app.worker.store.graph_access(&workspace, &cap, &args))
+            .await?,
+    ))
 }
 async fn graph_as_of(
     State(app): State<App>,
@@ -931,11 +1203,14 @@ async fn graph_as_of(
     Json(args): Json<Value>,
 ) -> Response {
     let (store, reader) = (&app.worker.store, app.worker.store.clone());
+    let hosted = app.public_origin.is_some();
     let run = async {
         let token = token(&headers)?.to_string();
         let (workspace, repository) = (workspace.clone(), repository.clone());
         tokio::task::spawn_blocking(move || {
-            reader.graph_as_of(&workspace, &token, &repository, &args)
+            model::with_hosted_mode(hosted, || {
+                reader.graph_as_of(&workspace, &token, &repository, &args)
+            })
         })
         .await
         .map_err(|_| Error::bad("Episode reconstruction interrupted"))?
@@ -1007,11 +1282,15 @@ async fn overridable(
             Err(error) => return crate::metering::refusal(error),
         };
     let args = admission.take_arguments().unwrap_or(args);
-    let result =
-        tokio::task::spawn_blocking(move || dispatch(&app, &workspace, &token, operation, &args))
-            .await
-            .map_err(|_| Error::bad(interrupted))
-            .and_then(|result| result);
+    let hosted = app.public_origin.is_some();
+    let result = tokio::task::spawn_blocking(move || {
+        model::with_hosted_mode(hosted, || {
+            dispatch(&app, &workspace, &token, operation, &args)
+        })
+    })
+    .await
+    .map_err(|_| Error::bad(interrupted))
+    .and_then(|result| result);
     let served = match result {
         Ok(value) => crate::metering::served(&store, admission, value).await,
         Err(error) => Err(error),
@@ -1036,13 +1315,17 @@ async fn graph_label(
     if !args.is_object() {
         return Err(Error::bad("Label arguments must be an object"));
     }
-    Ok(Json(app.worker.store.graph_label(
-        &workspace,
-        token(&headers)?,
-        &repository,
-        string(&args, "label", 128)?,
-        string(&args, "episode", 128)?,
-    )?))
+    let cap = token(&headers)?.to_owned();
+    let label = string(&args, "label", 128)?.to_owned();
+    let episode = string(&args, "episode", 128)?.to_owned();
+    Ok(Json(
+        crate::product::blocking(move || {
+            app.worker
+                .store
+                .graph_label(&workspace, &cap, &repository, &label, &episode)
+        })
+        .await?,
+    ))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1097,17 +1380,23 @@ pub async fn command_async(
     operation: &str,
     args: &Value,
 ) -> Result<Value> {
-    let mut admission = operation_admission(app, workspace, capability, operation, args)?;
-    let narrowed = admission.take_arguments();
-    let result = dispatch_async(
-        app,
-        workspace,
-        capability,
-        operation,
-        narrowed.as_ref().unwrap_or(args),
-    )
-    .await?;
-    crate::metering::served(&app.worker.store, admission, result).await
+    let hosted = app.public_origin.is_some();
+    model::scope_hosted_mode(hosted, async {
+        let mut admission = model::with_hosted_mode(hosted, || {
+            operation_admission(app, workspace, capability, operation, args)
+        })?;
+        let narrowed = admission.take_arguments();
+        let result = dispatch_async(
+            app,
+            workspace,
+            capability,
+            operation,
+            narrowed.as_ref().unwrap_or(args),
+        )
+        .await?;
+        crate::metering::served(&app.worker.store, admission, result).await
+    })
+    .await
 }
 /// The admission of `command` and `command_async`: authorized, never asked
 /// for a quota or counted here (the local command line counts what it
@@ -1159,9 +1448,14 @@ pub(crate) async fn dispatch_async(
             let workspace = workspace.to_string();
             let capability = capability.to_string();
             let args = args.clone();
-            tokio::task::spawn_blocking(move || store.import_binary(&workspace, &capability, &args))
-                .await
-                .map_err(|_| Error::bad("Document converter interrupted"))?
+            let hosted = app.public_origin.is_some();
+            tokio::task::spawn_blocking(move || {
+                model::with_hosted_mode(hosted, || {
+                    store.import_binary(&workspace, &capability, &args)
+                })
+            })
+            .await
+            .map_err(|_| Error::bad("Document converter interrupted"))?
         }
         "oauth.refresh" => {
             crate::oauth::refresh(
@@ -1207,13 +1501,16 @@ pub(crate) async fn dispatch_async(
         _ => {
             // SQLite, graph traversal and optional CPU inference are
             // synchronous. They must not occupy an async HTTP worker.
+            let hosted = app.public_origin.is_some();
             let app = app.clone();
             let workspace = workspace.to_owned();
             let capability = capability.to_owned();
             let operation = operation.to_owned();
             let args = args.clone();
             tokio::task::spawn_blocking(move || {
-                dispatch(&app, &workspace, &capability, &operation, &args)
+                model::with_hosted_mode(hosted, || {
+                    dispatch(&app, &workspace, &capability, &operation, &args)
+                })
             })
             .await
             .map_err(|_| Error::bad("Command interrupted"))?
@@ -1225,8 +1522,9 @@ async fn oauth_start(
     Path(workspace): Path<String>,
     headers: HeaderMap,
     Json(args): Json<Value>,
-) -> Result<Json<Value>> {
-    let provider = string(&args, "provider", 20)?;
+) -> Result<Response> {
+    let provider = string(&args, "provider", 20)?.to_owned();
+    let cap = token(&headers)?.to_owned();
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -1236,34 +1534,62 @@ async fn oauth_start(
         .clone()
         .unwrap_or_else(|| format!("http://{host}"));
     let redirect = format!("{origin}/oauth/callback/{provider}");
-    Ok(Json(crate::oauth::start(
-        &app.worker.store,
-        &workspace,
-        token(&headers)?,
-        provider,
-        &redirect,
-    )?))
+    let mut raw = [0u8; 32];
+    OsRng.fill_bytes(&mut raw);
+    let nonce = URL_SAFE_NO_PAD.encode(raw);
+    let initiator_hash = graphicle_memory::text::sha256(nonce.as_bytes());
+    let payload = crate::product::blocking(move || {
+        crate::oauth::start_with_initiator(
+            &app.worker.store,
+            &workspace,
+            &cap,
+            &provider,
+            &redirect,
+            Some(&initiator_hash),
+        )
+    })
+    .await?;
+    let (cookie_name, cookie_attrs, _) = oauth_cookie_spec(app.public_origin.as_deref());
+    let mut response = Json(payload).into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        header::HeaderValue::from_str(&format!("{cookie_name}={nonce}; {cookie_attrs}"))
+            .map_err(|_| Error::denied())?,
+    );
+    Ok(response)
 }
 async fn oauth_callback(
     State(app): State<App>,
     Path(provider): Path<String>,
+    headers: HeaderMap,
     Query(args): Query<std::collections::BTreeMap<String, String>>,
-) -> Result<impl IntoResponse> {
+) -> Result<Response> {
     if args.contains_key("error") {
         return Err(Error::bad("Provider declined account connection"));
     }
-    crate::oauth::callback(
+    let (cookie_name, _, clear_attrs) = oauth_cookie_spec(app.public_origin.as_deref());
+    let nonce = cookie(&headers, cookie_name).ok_or_else(Error::denied)?;
+    let initiator_hash = graphicle_memory::text::sha256(nonce.as_bytes());
+    crate::oauth::callback_with_initiator(
         &app.worker.store,
         &app.worker.client,
         &provider,
         args.get("state").map(String::as_str).unwrap_or(""),
         args.get("code").map(String::as_str).unwrap_or(""),
+        Some(&initiator_hash),
     )
     .await?;
-    Ok((
+    let mut response = (
         [("content-type", "text/html; charset=utf-8")],
         "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Account connected — Graphicle</title><h1>Account connected</h1><p>Your credential is encrypted in this workspace.</p><p><a href=/>Return to Graphicle</a></p></html>",
-    ))
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        header::HeaderValue::from_str(&format!("{cookie_name}=; {clear_attrs}"))
+            .map_err(|_| Error::denied())?,
+    );
+    Ok(response)
 }
 /// Every operation `command` and `command_async` serve themselves. An
 /// extension may not claim one of these, except the overridable ones
@@ -1381,18 +1707,20 @@ pub fn command(
     if !args.is_object() {
         return Err(Error::bad("Command arguments must be an object"));
     }
-    // As `command_async`: authorized, run, and a read's result size-checked.
-    let mut admission = operation_admission(app, workspace, capability, operation, args)?;
-    let narrowed = admission.take_arguments();
-    let result = dispatch(
-        app,
-        workspace,
-        capability,
-        operation,
-        narrowed.as_ref().unwrap_or(args),
-    )?;
-    admission.serve_value(&app.worker.store, &result)?;
-    Ok(result)
+    model::with_hosted_mode(app.public_origin.is_some(), || {
+        // As `command_async`: authorized, run, and a read's result size-checked.
+        let mut admission = operation_admission(app, workspace, capability, operation, args)?;
+        let narrowed = admission.take_arguments();
+        let result = dispatch(
+            app,
+            workspace,
+            capability,
+            operation,
+            narrowed.as_ref().unwrap_or(args),
+        )?;
+        admission.serve_value(&app.worker.store, &result)?;
+        Ok(result)
+    })
 }
 /// Run one operation, once it was admitted (`command`, `command_async`, the
 /// command routes and MCP `tools/call`, through `crate::metering::admit`).
@@ -1572,16 +1900,29 @@ pub(crate) fn dispatch(
                     "On a server with a public address, a local model's folder is one that the server's own configuration file names",
                 ));
             }
-            crate::settings::configure(store, workspace, capability, &app.worker.config, args)
+            crate::settings::configure_with_hosted(
+                store,
+                workspace,
+                capability,
+                &app.worker.config,
+                args,
+                app.public_origin.is_some(),
+            )
         }
         "model.status" => crate::settings::status(store, workspace, capability, &app.worker.config),
         "project.list" => store.project_list(workspace, capability, args),
         "projection.status" => crate::projection::status(store,workspace,capability),
         "projection.retry" => crate::projection::retry(store,workspace,capability,args),
-        "workspace.members" => store.authorized(workspace,capability,"admin",|db,_|Ok(json!({"members":crate::store::rows(db,"SELECT id,label,role,created_at,expires_at,revoked_at FROM credentials WHERE workspace_id=? ORDER BY created_at",[workspace])?}))),
+        "workspace.members" => store.authorized_read(workspace,capability,"admin",|db,_|Ok(json!({"members":crate::store::rows(db,"SELECT id,label,role,created_at,expires_at,revoked_at FROM credentials WHERE workspace_id=? ORDER BY created_at",[workspace])?}))),
         "credential.list" => store.list_credentials(workspace, capability),
         "credential.remove" => store.remove_credential(workspace, capability, args),
-        "oauth.configure" => crate::oauth::configure(store, workspace, capability, args),
+        "oauth.configure" => crate::oauth::configure_with_hosted(
+            store,
+            workspace,
+            capability,
+            args,
+            app.public_origin.is_some(),
+        ),
         "graph.query" => crate::graph::read(store, workspace, capability, args),
         "graph.neo4j.configure" => {
             crate::graph::configure_neo4j(store, workspace, capability, args)
@@ -2119,15 +2460,17 @@ pub fn mcp(
     repository: &str,
     request: &Value,
 ) -> Option<Value> {
-    mcp_in(
-        app,
-        workspace,
-        capability,
-        Some(repository),
-        request,
-        None,
-        None,
-    )
+    model::with_hosted_mode(app.public_origin.is_some(), || {
+        mcp_in(
+            app,
+            workspace,
+            capability,
+            Some(repository),
+            request,
+            None,
+            None,
+        )
+    })
 }
 /// As [`mcp`], for one connection that keeps what it has been given.
 pub fn mcp_session(
@@ -2138,20 +2481,22 @@ pub fn mcp_session(
     request: &Value,
     session: &mut McpSession,
 ) -> Option<Value> {
-    mcp_in(
-        app,
-        workspace,
-        capability,
-        Some(repository),
-        request,
-        Some(session),
-        None,
-    )
+    model::with_hosted_mode(app.public_origin.is_some(), || {
+        mcp_in(
+            app,
+            workspace,
+            capability,
+            Some(repository),
+            request,
+            Some(session),
+            None,
+        )
+    })
 }
 /// What `initialize` tells a client about the tools it was given: when to
 /// walk the code graph and when to use recall; on a
 /// workspace connection (`whole_workspace`), how to name a project.
-fn instructions(app: &App, tools: &[McpTool], whole_workspace: bool) -> String {
+fn instructions_cached(app: &App, tools: &[&CachedMcpTool], whole_workspace: bool) -> String {
     let published = |name: &str| tools.iter().any(|tool| tool.name() == name);
     let mut parts: Vec<&str> = Vec::new();
     // The essentials set: a few sentences on when to call and when grep is
@@ -2263,7 +2608,9 @@ pub fn mcp_workspace(
     capability: &str,
     request: &Value,
 ) -> Option<Value> {
-    mcp_in(app, workspace, capability, None, request, None, None)
+    model::with_hosted_mode(app.public_origin.is_some(), || {
+        mcp_in(app, workspace, capability, None, request, None, None)
+    })
 }
 /// As [`mcp_workspace`], for one connection that keeps what it has been
 /// given.
@@ -2274,15 +2621,17 @@ pub fn mcp_workspace_session(
     request: &Value,
     session: &mut McpSession,
 ) -> Option<Value> {
-    mcp_in(
-        app,
-        workspace,
-        capability,
-        None,
-        request,
-        Some(session),
-        None,
-    )
+    model::with_hosted_mode(app.public_origin.is_some(), || {
+        mcp_in(
+            app,
+            workspace,
+            capability,
+            None,
+            request,
+            Some(session),
+            None,
+        )
+    })
 }
 /// The refusal of a project connection's call that reaches beyond its
 /// project.
@@ -2321,61 +2670,124 @@ pub fn manifest(
     capability: &str,
     repository: Option<&str>,
 ) -> Result<Value> {
-    let tools = connection_tools(app, repository);
-    let specs: Vec<Value> = tools.iter().map(|tool| tool.spec.clone()).collect();
-    let text = instructions(app, &tools, repository.is_none());
-    let sha = |bytes: &[u8]| graphicle_memory::text::sha256(bytes);
-    let executable = std::env::current_exe().ok();
-    let binary_sha256 = executable
-        .as_ref()
-        .and_then(|path| std::fs::read(path).ok())
-        .map(|bytes| sha(&bytes));
-    let store = app.worker.store.authorized_read(workspace, capability, "read", |db, _| {
-        // Each table with its definition: SQLite's schema text, or on
-        // PostgreSQL each table's columns and types.
-        let sqlite = db.engine() == crate::db::Engine::Sqlite;
-        let tables = if sqlite {
-            rows(
+    model::with_hosted_mode(app.public_origin.is_some(), || {
+        let tools: Vec<&CachedMcpTool> = cached_connection_tools(app, repository).iter().collect();
+        let specs: Vec<&Value> = tools.iter().map(|tool| &tool.spec).collect();
+        let text = instructions_cached(app, &tools, repository.is_none());
+        let sha = |bytes: &[u8]| graphicle_memory::text::sha256(bytes);
+        let executable = std::env::current_exe().ok();
+        let binary_sha256 = executable
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok())
+            .map(|bytes| sha(&bytes));
+        let store = app.worker.store.authorized_read(workspace, capability, "read", |db, _| {
+            // Each table with its definition: SQLite's schema text, or on
+            // PostgreSQL each table's columns and types.
+            let sqlite = db.engine() == crate::db::Engine::Sqlite;
+            let tables = if sqlite {
+                rows(
+                    db,
+                    "SELECT name,coalesce(sql,'') AS sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                    [],
+                )?
+            } else { rows(
                 db,
-                "SELECT name,coalesce(sql,'') AS sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                "SELECT t.table_name AS name, coalesce((SELECT string_agg(c.column_name||' '||c.data_type, ', ' ORDER BY c.ordinal_position) FROM information_schema.columns c WHERE c.table_schema=t.table_schema AND c.table_name=t.table_name),'') AS sql FROM information_schema.tables t WHERE t.table_schema=current_schema() AND t.table_type='BASE TABLE' ORDER BY t.table_name",
                 [],
-            )?
-        } else { rows(
-            db,
-            "SELECT t.table_name AS name, coalesce((SELECT string_agg(c.column_name||' '||c.data_type, ', ' ORDER BY c.ordinal_position) FROM information_schema.columns c WHERE c.table_schema=t.table_schema AND c.table_name=t.table_name),'') AS sql FROM information_schema.tables t WHERE t.table_schema=current_schema() AND t.table_type='BASE TABLE' ORDER BY t.table_name",
-            [],
-        )? };
-        let user_version: i64 = if sqlite {
-            db.query_row("PRAGMA user_version", [], |row| row.get(0))?
-        } else {
-            0
-        };
-        Ok(json!({"tables":tables.len(),"tables_sha256":sha(json!(tables).to_string().as_bytes()),
-            "user_version":user_version}))
-    })?;
-    let mut switches: Vec<&str> = RECALL_SWITCHES.to_vec();
-    switches.push(RECALL_SCOPE);
-    Ok(json!({
-        "format": MANIFEST_FORMAT,
-        "program": {"version": env!("CARGO_PKG_VERSION"),
-            "edition": crate::extension::installed().edition().name(),
-            "executable": executable.map(|path| path.display().to_string()),
-            "sha256": binary_sha256},
-        "connection": if repository.is_some() { "project" } else { "workspace" },
-        "tools": {"names": tools.iter().map(McpTool::name).collect::<Vec<_>>(),
-            "count": specs.len(), "sha256": sha(json!(specs).to_string().as_bytes()),
-            "instructions_sha256": sha(text.as_bytes())},
-        "switches": {"tools": app.mcp.tools.name(), "allow_learning": app.mcp_learning,
-            "work_state": app.mcp_work_state, "pull_requests": app.mcp.pull_requests,
-            "server_fixed": app.mcp.fixed, "request": switches,
-            "notes_first_default": crate::query::NOTES_FIRST_DEFAULT,
-            "identifier_route_default": identifier_route_default(app.mcp.tools)},
-        "retrieval_defaults": crate::query::recipe_defaults(),
-        "schemas": {"compiled_sha256": sha(SCHEMA_FILES.concat().as_bytes()), "store": store,
-            "deletion": crate::deletion::CONTRACT, "state": crate::deletion::STATE_CONTRACT,
-            "export": "graphicle.memories.v1", "template": crate::packs::TEMPLATE_FORMAT,
-            "cross_link_state": crate::graph_projection::LINK_STATE_FORMAT},
-    }))
+            )? };
+            let user_version: i64 = if sqlite {
+                db.query_row("PRAGMA user_version", [], |row| row.get(0))?
+            } else {
+                0
+            };
+            Ok(json!({"tables":tables.len(),"tables_sha256":sha(json!(tables).to_string().as_bytes()),
+                "user_version":user_version}))
+        })?;
+        let mut switches: Vec<&str> = RECALL_SWITCHES.to_vec();
+        switches.push(RECALL_SCOPE);
+        Ok(json!({
+            "format": MANIFEST_FORMAT,
+            "program": {"version": env!("CARGO_PKG_VERSION"),
+                "edition": crate::extension::installed().edition().name(),
+                "executable": executable.map(|path| path.display().to_string()),
+                "sha256": binary_sha256},
+            "connection": if repository.is_some() { "project" } else { "workspace" },
+            "tools": {"names": tools.iter().map(|tool| tool.name()).collect::<Vec<_>>(),
+                "count": specs.len(), "sha256": sha(json!(specs).to_string().as_bytes()),
+                "instructions_sha256": sha(text.as_bytes())},
+            "switches": {"tools": app.mcp.tools.name(), "allow_learning": app.mcp_learning,
+                "work_state": app.mcp_work_state, "pull_requests": app.mcp.pull_requests,
+                "server_fixed": app.mcp.fixed, "request": switches,
+                "notes_first_default": crate::query::NOTES_FIRST_DEFAULT,
+                "identifier_route_default": identifier_route_default(app.mcp.tools)},
+            "retrieval_defaults": crate::query::recipe_defaults(),
+            "schemas": {"compiled_sha256": sha(SCHEMA_FILES.concat().as_bytes()), "store": store,
+                "deletion": crate::deletion::CONTRACT, "state": crate::deletion::STATE_CONTRACT,
+                "export": "graphicle.memories.v1", "template": crate::packs::TEMPLATE_FORMAT,
+                "cross_link_state": crate::graph_projection::LINK_STATE_FORMAT},
+        }))
+    })
+}
+
+struct CachedMcpTool {
+    spec: Value,
+    operation: &'static str,
+    repo_arg: bool,
+    workspace: bool,
+    workspace_only: bool,
+    is_graph_tool: bool,
+    validator: Option<jsonschema::Validator>,
+}
+
+impl CachedMcpTool {
+    fn from_tool(tool: McpTool) -> Self {
+        let is_graph_tool = crate::graph_tools::is_graph_tool(&tool);
+        let validator = jsonschema::validator_for(&tool.spec["inputSchema"]).ok();
+        Self {
+            spec: tool.spec,
+            operation: tool.operation,
+            repo_arg: tool.repo_arg,
+            workspace: tool.workspace,
+            workspace_only: tool.workspace_only,
+            is_graph_tool,
+            validator,
+        }
+    }
+    fn name(&self) -> &str {
+        self.spec["name"].as_str().unwrap_or("")
+    }
+    fn access(&self) -> Access<'_> {
+        Access::Tool {
+            name: self.name(),
+            writes: self.spec["annotations"]["readOnlyHint"] != true,
+        }
+    }
+}
+
+fn tool_cache_slot(app: &App, repository: Option<&str>) -> usize {
+    let ext = usize::from(!crate::extension::installed().is_empty());
+    let learning = usize::from(app.mcp_learning);
+    let work_state = usize::from(app.mcp_work_state);
+    let pull_requests = usize::from(app.mcp.pull_requests);
+    let tools = match app.mcp.tools {
+        ToolSet::All => 0,
+        ToolSet::Graph => 1,
+        ToolSet::Memory => 2,
+        ToolSet::Essentials => 3,
+    };
+    let project = usize::from(repository.is_some());
+    (((((ext * 2 + learning) * 2 + work_state) * 2 + pull_requests) * 4 + tools) * 2) + project
+}
+
+fn cached_connection_tools(app: &App, repository: Option<&str>) -> &'static [CachedMcpTool] {
+    static TOOL_CACHE: [std::sync::OnceLock<Vec<CachedMcpTool>>; 128] =
+        [const { std::sync::OnceLock::new() }; 128];
+    TOOL_CACHE[tool_cache_slot(app, repository)].get_or_init(|| {
+        connection_tools(app, repository)
+            .into_iter()
+            .map(CachedMcpTool::from_tool)
+            .collect()
+    })
 }
 
 /// The tools a connection publishes, of those the server's options give
@@ -2403,8 +2815,30 @@ fn mcp_in(
     capability: &str,
     repository: Option<&str>,
     request: &Value,
+    session: Option<&mut McpSession>,
+    http_session: Option<&str>,
+) -> Option<Value> {
+    mcp_in_inner(
+        app,
+        workspace,
+        capability,
+        repository,
+        request,
+        session,
+        http_session,
+        false,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn mcp_in_inner(
+    app: &App,
+    workspace: &str,
+    capability: &str,
+    repository: Option<&str>,
+    request: &Value,
     mut session: Option<&mut McpSession>,
     http_session: Option<&str>,
+    http_freshness: bool,
 ) -> Option<Value> {
     if request["jsonrpc"] != "2.0" {
         return Some(
@@ -2412,6 +2846,7 @@ fn mcp_in(
         );
     }
     request.get("id")?;
+    let mut http_fresh: Option<crate::fresh::Outcome> = None;
     let result: Result<Value> = (|| {
         match repository {
             // A check that only reads: a snapshot, so a connection's every
@@ -2447,7 +2882,7 @@ fn mcp_in(
             }
             _ => {}
         }
-        let tools = connection_tools(app, repository);
+        let all_tools = cached_connection_tools(app, repository);
         // The tools an installed extension allows this credential
         // (`Access::Tool`; every tool in Core): the connection lists and
         // describes only these. `tools/call` asks again for the tool it
@@ -2456,18 +2891,21 @@ fn mcp_in(
             &app.worker.store,
             workspace,
             capability,
-            &tools.iter().map(tool_access).collect::<Vec<_>>(),
+            &all_tools
+                .iter()
+                .map(CachedMcpTool::access)
+                .collect::<Vec<_>>(),
         )?;
-        let (tools, refused): (Vec<McpTool>, Vec<McpTool>) = {
+        let (tools, refused): (Vec<&CachedMcpTool>, Vec<&CachedMcpTool>) = {
             let mut allowed = allowed.into_iter();
-            tools
-                .into_iter()
+            all_tools
+                .iter()
                 .partition(|_| allowed.next().unwrap_or(false))
         };
         // The engine's resources come with its tools, on
         // a project connection: they describe one project's code graph, and
         // a workspace connection has no project of its own.
-        let resources = repository.filter(|_| tools.iter().any(crate::graph_tools::is_graph_tool));
+        let resources = repository.filter(|_| tools.iter().any(|tool| tool.is_graph_tool));
         match s(request, "method") {
             "initialize" => {
                 if let Some(session) = session.as_deref_mut() {
@@ -2482,14 +2920,14 @@ fn mcp_in(
                 };
                 // The work-state tools are a project's: a workspace
                 // connection publishes neither them nor their sentence.
-                let text = instructions(app, &tools, repository.is_none());
+                let text = instructions_cached(app, &tools, repository.is_none());
                 Ok(
                     json!({"protocolVersion":request["params"]["protocolVersion"].as_str().filter(|v|["2024-11-05","2025-03-26","2025-06-18","2025-11-25"].contains(v)).unwrap_or("2025-11-25"),"capabilities":capabilities,"serverInfo":{"name":"Graphicle","version":env!("CARGO_PKG_VERSION")},"instructions":text}),
                 )
             }
             "ping" => Ok(json!({})),
             "tools/list" => {
-                Ok(json!({"tools":tools.into_iter().map(|tool| tool.spec).collect::<Vec<_>>()}))
+                Ok(json!({"tools":tools.into_iter().map(|tool| &tool.spec).collect::<Vec<_>>()}))
             }
             "resources/list" if resources.is_some() => {
                 Ok(json!({"resources":crate::graph_tools::resources()}))
@@ -2546,6 +2984,7 @@ fn mcp_in(
                 let tool = tools
                     .iter()
                     .chain(&refused)
+                    .copied()
                     .find(|tool| tool.name() == name)
                     .ok_or_else(|| Error::bad("Tool unavailable"))?;
                 // An installed extension may refuse the tool for this
@@ -2554,11 +2993,11 @@ fn mcp_in(
                     &app.worker.store,
                     workspace,
                     capability,
-                    tool_access(tool),
+                    tool.access(),
                     None,
                 )?;
                 let operation = tool.operation;
-                let graph_tool = crate::graph_tools::is_graph_tool(tool);
+                let graph_tool = tool.is_graph_tool;
                 let mut args = request["params"]
                     .get("arguments")
                     .cloned()
@@ -2652,8 +3091,10 @@ fn mcp_in(
                 if repository.is_some() && tool.workspace_only && args.get("repo").is_some() {
                     return Err(confined("repo"));
                 }
-                let validator = jsonschema::validator_for(&tool.spec["inputSchema"])
-                    .map_err(|_| Error::bad("Invalid tool contract"))?;
+                let validator = tool
+                    .validator
+                    .as_ref()
+                    .ok_or_else(|| Error::bad("Invalid tool contract"))?;
                 if !validator.is_valid(&args) {
                     return Err(Error::bad(
                         "Tool arguments do not match the published contract",
@@ -2790,6 +3231,12 @@ fn mcp_in(
                         fields.remove(crate::query::RESPONSE_TOKENS);
                     }
                     let args = narrowed.as_ref().unwrap_or(&args);
+                    if http_freshness
+                        && app.public_origin.is_none()
+                        && let Some(repo_id) = repository
+                    {
+                        http_fresh = mcp_freshness(app, workspace, capability, repo_id);
+                    }
                     let packet = if pull_request {
                         let repository = repository.ok_or_else(|| {
                             Error::bad("The pull-request tools serve a project connection")
@@ -2855,7 +3302,7 @@ fn mcp_in(
             _ => Err(Error::bad(UNSUPPORTED_METHOD)),
         }
     })();
-    Some(match result {
+    let mut envelope = match result {
         Ok(value) => json!({"jsonrpc":"2.0","id":request["id"],"result":value}),
         Err(error) => {
             // JSON-RPC's "Method not found" for a method this connection
@@ -2868,17 +3315,14 @@ fn mcp_in(
             };
             json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":code,"message":error.message}})
         }
-    })
+    };
+    if let Some(fresh) = http_fresh.as_ref() {
+        fresh.attach_mcp(&mut envelope);
+    }
+    Some(envelope)
 }
 /// The error message of a method a connection does not serve.
 const UNSUPPORTED_METHOD: &str = "Unsupported MCP method";
-/// What calling `tool` asks for: its name, and whether its contract writes.
-fn tool_access(tool: &McpTool) -> Access<'_> {
-    Access::Tool {
-        name: tool.name(),
-        writes: tool.spec["annotations"]["readOnlyHint"] != true,
-    }
-}
 /// A tool's reply as the full answer: for the graph engine's tools, the
 /// engine's text as its own server answers, then (for the navigation tools)
 /// a short citations block, which clients that show the model `content` only
@@ -2931,28 +3375,25 @@ async fn mcp_http(
 ) -> Result<Response> {
     let token = token(&headers)?.to_owned();
     let (session, client) = mcp_http_session(&headers, &request);
+    let hosted = app.public_origin.is_some();
     let reply = tokio::task::spawn_blocking(move || {
-        // Keep transport-level authentication (including notifications) in
-        // the blocking job too: it queries the store.
-        app.worker.store.workspace(&workspace, &token)?;
-        // The easy flow's freshness before every tool call, as in `graphicle mcp`.
-        let fresh = (request["method"] == "tools/call")
-            .then(|| mcp_freshness(&app, &workspace, &token, &repository))
-            .flatten();
-        let mut reply = mcp_in(
-            &app,
-            &workspace,
-            &token,
-            Some(&repository),
-            &request,
-            None,
-            session.as_deref(),
-        );
-        if let (Some(fresh), Some(reply)) = (&fresh, reply.as_mut()) {
-            fresh.attach_mcp(reply);
-        }
-        let issued = issued_session(&app, &workspace, &request, reply.as_ref(), &client);
-        Ok::<_, Error>((reply, issued))
+        model::with_hosted_mode(hosted, || {
+            // Keep transport-level authentication (including notifications) in
+            // the blocking job too: it queries the store.
+            app.worker.store.workspace(&workspace, &token)?;
+            let reply = mcp_in_inner(
+                &app,
+                &workspace,
+                &token,
+                Some(&repository),
+                &request,
+                None,
+                session.as_deref(),
+                true,
+            );
+            let issued = issued_session(&app, &workspace, &request, reply.as_ref(), &client);
+            Ok::<_, Error>((reply, issued))
+        })
     })
     .await
     .map_err(|_| Error::bad("MCP request interrupted"))??;
@@ -2967,19 +3408,22 @@ async fn mcp_http_workspace(
 ) -> Result<Response> {
     let token = token(&headers)?.to_owned();
     let (session, client) = mcp_http_session(&headers, &request);
+    let hosted = app.public_origin.is_some();
     let reply = tokio::task::spawn_blocking(move || {
-        app.worker.store.workspace(&workspace, &token)?;
-        let reply = mcp_in(
-            &app,
-            &workspace,
-            &token,
-            None,
-            &request,
-            None,
-            session.as_deref(),
-        );
-        let issued = issued_session(&app, &workspace, &request, reply.as_ref(), &client);
-        Ok::<_, Error>((reply, issued))
+        model::with_hosted_mode(hosted, || {
+            app.worker.store.workspace(&workspace, &token)?;
+            let reply = mcp_in(
+                &app,
+                &workspace,
+                &token,
+                None,
+                &request,
+                None,
+                session.as_deref(),
+            );
+            let issued = issued_session(&app, &workspace, &request, reply.as_ref(), &client);
+            Ok::<_, Error>((reply, issued))
+        })
     })
     .await
     .map_err(|_| Error::bad("MCP request interrupted"))??;
@@ -3041,12 +3485,18 @@ fn mcp_freshness(
     token: &str,
     repository: &str,
 ) -> Option<crate::fresh::Outcome> {
+    if app.public_origin.is_some() {
+        return None;
+    }
     let store = &app.worker.store;
     let owner = crate::local::session(store, false)
         .ok()
         .filter(|owner| owner.workspace == workspace)?;
     store
-        .authorized_read(workspace, token, "read", |db, p| {
+        .authorized_read(workspace, token, "collect", |db, p| {
+            if !(p.permits("collect") || p.role == "owner") {
+                return Err(Error::denied());
+            }
             repo(db, p, repository).map(|_| ())
         })
         .ok()?;

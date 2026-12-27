@@ -316,8 +316,53 @@ fn text_or(a: Option<String>, b: Option<String>) -> Option<String> {
         b
     }
 }
-static POM_PLACEHOLDER: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"\$\{([^}]+)\}").unwrap());
+const MAX_POM_VALUE_BYTES: usize = 512;
+
+fn resolve_pom_placeholders(raw: &str, props: &HashMap<String, String>) -> Option<String> {
+    if raw.is_empty() {
+        return Some(String::new());
+    }
+    let input = py_strip(raw);
+    if input.len() > MAX_POM_VALUE_BYTES {
+        return None;
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input.as_str();
+    while let Some(start) = rest.find("${") {
+        let prefix = &rest[..start];
+        if out.len().saturating_add(prefix.len()) > MAX_POM_VALUE_BYTES {
+            return None;
+        }
+        out.push_str(prefix);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find('}') else {
+            let tail = &rest[start..];
+            if out.len().saturating_add(tail.len()) > MAX_POM_VALUE_BYTES {
+                return None;
+            }
+            out.push_str(tail);
+            return Some(out);
+        };
+        let key = &after_open[..end];
+        let replacement = if !key.is_empty() {
+            props.get(key).map(String::as_str)
+        } else {
+            None
+        };
+        let piece = replacement.unwrap_or(&rest[start..start + 2 + end + 1]);
+        if out.len().saturating_add(piece.len()) > MAX_POM_VALUE_BYTES {
+            return None;
+        }
+        out.push_str(piece);
+        rest = &after_open[end + 1..];
+    }
+    if out.len().saturating_add(rest.len()) > MAX_POM_VALUE_BYTES {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
 pub fn parse_pom(text: &str) -> Result<Value> {
     use crate::extractors::base::{
         MAX_XML_COMPARED, MAX_XML_EXPANSION, xml_expansion, xml_within_depth,
@@ -358,18 +403,27 @@ pub fn parse_pom(text: &str) -> Result<Value> {
     let mut props = HashMap::<String, String>::new();
     for block in root.children().filter(|c| xml_tag(*c, "properties")) {
         for prop in block.children().filter(roxmltree::Node::is_element) {
-            let text: String = prop
-                .children()
-                .take_while(|c| !c.is_element())
-                .filter_map(|c| c.is_text().then(|| c.text()).flatten())
-                .collect();
-            if !text.is_empty() {
-                let tag = prop.tag_name();
-                let key = match tag.namespace() {
-                    Some(ns) if !in_root_namespace(prop) => format!("{{{ns}}}{}", tag.name()),
-                    _ => tag.name().to_string(),
-                };
-                props.insert(key, py_strip(&text));
+            let mut text = String::new();
+            let mut too_long = false;
+            for c in prop.children().take_while(|c| !c.is_element()) {
+                if let Some(chunk) = c.text() {
+                    if text.len().saturating_add(chunk.len()) > MAX_POM_VALUE_BYTES {
+                        too_long = true;
+                        break;
+                    }
+                    text.push_str(chunk);
+                }
+            }
+            if !too_long && !text.is_empty() {
+                let stripped = py_strip(&text);
+                if stripped.len() <= MAX_POM_VALUE_BYTES {
+                    let tag = prop.tag_name();
+                    let key = match tag.namespace() {
+                        Some(ns) if !in_root_namespace(prop) => format!("{{{ns}}}{}", tag.name()),
+                        _ => tag.name().to_string(),
+                    };
+                    props.insert(key, stripped);
+                }
             }
         }
     }
@@ -387,21 +441,15 @@ pub fn parse_pom(text: &str) -> Result<Value> {
         ),
     ] {
         if let Some(value) = value.filter(|v| !v.is_empty()) {
-            props.entry(key.into()).or_insert_with(|| py_strip(&value));
+            let stripped = py_strip(&value);
+            if stripped.len() <= MAX_POM_VALUE_BYTES {
+                props.entry(key.into()).or_insert(stripped);
+            }
         }
     }
     let resolve = |value: Option<String>| -> Option<String> {
         match value {
-            Some(v) if !v.is_empty() => Some(
-                POM_PLACEHOLDER
-                    .replace_all(&py_strip(&v), |c: &regex::Captures<'_>| {
-                        props
-                            .get(&c[1])
-                            .cloned()
-                            .unwrap_or_else(|| c[0].to_string())
-                    })
-                    .into_owned(),
-            ),
+            Some(v) if !v.is_empty() => resolve_pom_placeholders(&v, &props),
             other => other,
         }
     };

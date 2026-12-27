@@ -88,6 +88,142 @@ pub(crate) fn shipped_text(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Read at most `max` bytes from `path` without following a leaf symlink or
+/// blocking on a special file (FIFO/device/socket). Rejects files larger than
+/// `max` bytes and rejects non-regular files.
+pub(crate) fn read_no_follow_bounded(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to read symlink",
+        ));
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {max} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// UTF-8 variant of [`read_no_follow_bounded`].
+pub(crate) fn read_no_follow_string_bounded(path: &Path, max: usize) -> std::io::Result<String> {
+    let bytes = read_no_follow_bounded(path, max)?;
+    String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8 text"))
+}
+
+/// Ensure `path` resolves inside `root` without following any escaping or
+/// dangling symlink. When `follow_leaf_symlink` is `false`, a leaf symlink is
+/// refused even when its target stays inside `root`.
+pub(crate) fn ensure_within_root(
+    root: &Path,
+    path: &Path,
+    follow_leaf_symlink: bool,
+) -> Result<PathBuf> {
+    let root_canon = root
+        .canonical()
+        .map_err(|_| Error::bad(format!("Root folder is unavailable: {}", root.display())))?;
+    if !follow_leaf_symlink
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(Error::bad(format!(
+            "Refusing to access symlink {}",
+            path.display()
+        )));
+    }
+    let parent_traversal = match path.strip_prefix(root) {
+        Ok(rel) => rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)),
+        Err(_) => path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)),
+    };
+    if parent_traversal {
+        if let Ok(canon) = path.canonical()
+            && canon.starts_with(&root_canon)
+        {
+            return Ok(canon);
+        }
+        return Err(Error::bad(format!(
+            "Path traversal not permitted: {}",
+            path.display()
+        )));
+    }
+    let abs = std::path::absolute(path)?;
+    let mut cursor = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(cursor) {
+            if meta.file_type().is_symlink() && !follow_leaf_symlink && tail.is_empty() {
+                return Err(Error::bad(format!(
+                    "Refusing symlink path {}",
+                    path.display()
+                )));
+            }
+            let canon = cursor.canonical().map_err(|_| {
+                Error::bad(format!(
+                    "Path contains a broken or unreadable link: {}",
+                    path.display()
+                ))
+            })?;
+            if !canon.starts_with(&root_canon) {
+                return Err(Error::bad(format!(
+                    "Path {} resolves outside {}",
+                    path.display(),
+                    root.display()
+                )));
+            }
+            let mut out = canon;
+            for part in tail.iter().rev() {
+                if part == std::ffi::OsStr::new("..") {
+                    return Err(Error::bad(format!(
+                        "Path traversal not permitted: {}",
+                        path.display()
+                    )));
+                }
+                if part != std::ffi::OsStr::new(".") {
+                    out.push(part);
+                }
+            }
+            return Ok(out);
+        }
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
+    Err(Error::bad(format!(
+        "Path {} is outside {}",
+        path.display(),
+        root.display()
+    )))
+}
+
 /// Back up `path` before Graphicle changes it: copy it, with its permission
 /// bits, to [`backup_path`] unless a backup is there already (the first one
 /// is kept). Returns the backup when there is one; a file that does not
@@ -103,7 +239,7 @@ pub fn backup_once(path: &Path) -> Result<Option<PathBuf>> {
     if !meta.is_file() {
         return Ok(None);
     }
-    let bytes = std::fs::read(path)?;
+    let bytes = read_no_follow_bounded(path, 16 * 1024 * 1024)?;
     write_backup(&backup, mode_of(&meta), |file| file.write_all(&bytes))?;
     Ok(Some(backup))
 }
@@ -194,8 +330,14 @@ pub(crate) fn work_tree(folder: &Path) -> Option<(PathBuf, PathBuf)> {
     }
     let printed = git(folder, &["rev-parse", "--show-toplevel"])?;
     let root = top_level(folder, &printed)?;
+    let common = git(&root, &["rev-parse", "--git-common-dir"])?;
+    let common_dir = root.join(common);
     let exclude = root.join(git(&root, &["rev-parse", "--git-path", "info/exclude"])?);
-    (!leads_away(&root, &exclude)).then_some((root, exclude))
+    if leads_away(&root, &exclude) {
+        return None;
+    }
+    let exclude = ensure_within_root(&common_dir, &exclude, false).ok()?;
+    Some((root, exclude))
 }
 
 /// The lines `start..end` of the backups block in an exclude file's lines.
@@ -293,8 +435,12 @@ fn exclude_in_block(data: &Path, file: &Path, pattern: &str) -> Result<()> {
     if exclude.is_symlink() {
         return Ok(());
     }
-    let existed = exclude.exists();
-    let text = std::fs::read_to_string(&exclude).unwrap_or_default();
+    let existed = std::fs::symlink_metadata(&exclude).is_ok();
+    let text = match read_no_follow_string_bounded(&exclude, 1024 * 1024) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return Ok(()),
+    };
     let mut lines: Vec<&str> = text.split('\n').collect();
     let written = match exclude_block(&lines) {
         Some((start, end)) => {
@@ -443,7 +589,7 @@ fn replace(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 /// Write `bytes` to `path`, keeping the permission bits of the file it
 /// replaces (`mode` for a new file).
 pub fn write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
-    let mode = std::fs::metadata(path)
+    let mode = std::fs::symlink_metadata(path)
         .map(|meta| mode_of(&meta))
         .unwrap_or(mode);
     replace(path, bytes, mode)
@@ -568,10 +714,9 @@ pub fn load(directory: &Path) -> Result<Changes> {
     if path.is_symlink() {
         return Err(unreadable());
     }
-    match std::fs::read(&path) {
+    match read_no_follow_bounded(&path, 4 * 1024 * 1024) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Changes::default()),
         Err(_) => Err(unreadable()),
-        Ok(bytes) if bytes.len() > 4 * 1024 * 1024 => Err(unreadable()),
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| unreadable()),
     }
 }

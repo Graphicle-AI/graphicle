@@ -60,15 +60,22 @@ static inline void advance(TSLexer *lexer) { lexer->advance(lexer, false); }
 static inline void skip(TSLexer *lexer) { lexer->advance(lexer, true); }
 
 static unsigned serialize(Scanner *scanner, char *buffer) {
+    if (scanner == NULL || scanner->heredocs.size > UINT8_MAX) {
+        return 0;
+    }
     unsigned size = 0;
 
     buffer[size++] = (char)scanner->heredocs.size;
     for (unsigned j = 0; j < scanner->heredocs.size; j++) {
         Heredoc *heredoc = &scanner->heredocs.contents[j];
-        unsigned word_size = heredoc->word.size * sizeof(heredoc->word.contents[0]);
-        if (size + 5 + word_size >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
+        if (size + 5 >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
             return 0;
         }
+        unsigned max_words = (TREE_SITTER_SERIALIZATION_BUFFER_SIZE - size - 5) / sizeof(heredoc->word.contents[0]);
+        if (heredoc->word.size > max_words) {
+            return 0;
+        }
+        unsigned word_size = heredoc->word.size * sizeof(heredoc->word.contents[0]);
         buffer[size++] = (char)heredoc->end_word_indentation_allowed;
         memcpy(&buffer[size], &heredoc->word.size, sizeof(uint32_t));
         size += sizeof(uint32_t);
@@ -82,40 +89,59 @@ static unsigned serialize(Scanner *scanner, char *buffer) {
 }
 
 static void deserialize(Scanner *scanner, const char *buffer, unsigned length) {
+    if (scanner == NULL) {
+        return;
+    }
     unsigned size = 0;
     scanner->has_leading_whitespace = false;
 
     for (uint32_t i = 0; i < scanner->heredocs.size; i++) {
         reset_heredoc(array_get(&scanner->heredocs, i));
     }
+    array_clear(&scanner->heredocs);
 
-    if (length == 0) {
+    if (length == 0 || buffer == NULL) {
         return;
     }
 
-    uint8_t open_heredoc_count = buffer[size++];
+    uint8_t open_heredoc_count = (uint8_t)buffer[size++];
     for (unsigned i = 0; i < open_heredoc_count; i++) {
-        Heredoc *heredoc = NULL;
-        if (i < scanner->heredocs.size) {
-            heredoc = array_get(&scanner->heredocs, i);
-        } else {
-            Heredoc new_heredoc = heredoc_new();
-            array_push(&scanner->heredocs, new_heredoc);
-            heredoc = array_back(&scanner->heredocs);
+        if (length - size < 1 + sizeof(uint32_t)) {
+            for (uint32_t j = 0; j < scanner->heredocs.size; j++) {
+                reset_heredoc(array_get(&scanner->heredocs, j));
+            }
+            array_clear(&scanner->heredocs);
+            return;
         }
-
-        heredoc->end_word_indentation_allowed = buffer[size++];
-        memcpy(&heredoc->word.size, &buffer[size], sizeof(uint32_t));
+        bool indentation_allowed = (bool)buffer[size++];
+        uint32_t word_len = 0;
+        memcpy(&word_len, &buffer[size], sizeof(uint32_t));
         size += sizeof(uint32_t);
-        unsigned word_size = heredoc->word.size * sizeof(heredoc->word.contents[0]);
-        if (word_size > 0) {
-            array_reserve(&heredoc->word, heredoc->word.size);
-            memcpy(heredoc->word.contents, &buffer[size], word_size);
+        if (word_len > (length - size) / sizeof(int32_t)) {
+            for (uint32_t j = 0; j < scanner->heredocs.size; j++) {
+                reset_heredoc(array_get(&scanner->heredocs, j));
+            }
+            array_clear(&scanner->heredocs);
+            return;
+        }
+        Heredoc new_heredoc = heredoc_new();
+        new_heredoc.end_word_indentation_allowed = indentation_allowed;
+        if (word_len > 0) {
+            unsigned word_size = word_len * (unsigned)sizeof(int32_t);
+            array_reserve(&new_heredoc.word, word_len);
+            new_heredoc.word.size = word_len;
+            memcpy(new_heredoc.word.contents, &buffer[size], word_size);
             size += word_size;
         }
+        array_push(&scanner->heredocs, new_heredoc);
     }
 
-    assert(size == length);
+    if (size != length) {
+        for (uint32_t j = 0; j < scanner->heredocs.size; j++) {
+            reset_heredoc(array_get(&scanner->heredocs, j));
+        }
+        array_clear(&scanner->heredocs);
+    }
 }
 
 static inline bool scan_whitespace(TSLexer *lexer) {
@@ -176,7 +202,11 @@ static inline bool is_escapable_sequence(TSLexer *lexer) {
 static String scan_heredoc_word(TSLexer *lexer) {
     String result = (String)array_new();
 
-    while (is_valid_name_char(lexer)) {
+    while (is_valid_name_char(lexer) && !lexer->eof(lexer)) {
+        if (result.size >= 4096) {
+            array_delete(&result);
+            return (String)array_new();
+        }
         array_push(&result, lexer->lookahead);
         advance(lexer);
     }
@@ -207,7 +237,7 @@ static inline bool scan_nowdoc_string(Scanner *scanner, TSLexer *lexer) {
         advance(lexer);
         has_consumed_content = true;
 
-        end_tag_matched = (i == heredoc_tag.size - 1 && (iswspace(lexer->lookahead) || lexer->lookahead == ';' ||
+        end_tag_matched = (i + 1 == heredoc_tag.size && (iswspace(lexer->lookahead) || lexer->lookahead == ';' ||
                                                          lexer->lookahead == ',' || lexer->lookahead == ')'));
     }
 
@@ -269,7 +299,7 @@ static bool scan_encapsed_part_string(Scanner *scanner, TSLexer *lexer, bool is_
             has_consumed_content = true;
             advance(lexer);
 
-            end_tag_matched = (i == heredoc_tag.size - 1 && (iswspace(lexer->lookahead) || lexer->lookahead == ';' ||
+            end_tag_matched = (i + 1 == heredoc_tag.size && (iswspace(lexer->lookahead) || lexer->lookahead == ';' ||
                                                              lexer->lookahead == ',' || lexer->lookahead == ')'));
         }
 
@@ -514,27 +544,42 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
 
 static inline void *external_scanner_create() {
     Scanner *scanner = ts_calloc(1, sizeof(Scanner));
+    if (scanner == NULL) {
+        return NULL;
+    }
     array_init(&scanner->heredocs);
     return scanner;
 }
 
 static inline unsigned external_scanner_serialize(void *payload, char *buffer) {
     Scanner *scanner = (Scanner *)payload;
+    if (scanner == NULL) {
+        return 0;
+    }
     return serialize(scanner, buffer);
 }
 
 static inline void external_scanner_deserialize(void *payload, const char *buffer, unsigned length) {
     Scanner *scanner = (Scanner *)payload;
+    if (scanner == NULL) {
+        return;
+    }
     deserialize(scanner, buffer, length);
 }
 
 static inline bool external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
     Scanner *scanner = (Scanner *)payload;
+    if (scanner == NULL) {
+        return false;
+    }
     return scan(scanner, lexer, valid_symbols);
 }
 
 static inline void external_scanner_destroy(void *payload) {
     Scanner *scanner = (Scanner *)payload;
+    if (scanner == NULL) {
+        return;
+    }
     for (size_t i = 0; i < scanner->heredocs.size; i++) {
         array_delete(&scanner->heredocs.contents[i].word);
     }

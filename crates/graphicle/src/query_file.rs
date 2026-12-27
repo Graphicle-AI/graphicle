@@ -62,7 +62,7 @@
 use graphicle::graph::Graph;
 use graphicle::serve_search::{ScoreSource, SearchIndex, TextRef};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1700,15 +1700,17 @@ pub fn current(path: &Path, key: &[u8]) -> bool {
 }
 
 struct Cached {
+    path: PathBuf,
     stamp: (u64, Option<std::time::SystemTime>),
     file: Arc<QueryFile>,
 }
 
-static OPEN: Mutex<Option<HashMap<PathBuf, Cached>>> = Mutex::new(None);
+const OPEN_LIMIT: usize = 32;
+static OPEN: Mutex<VecDeque<Cached>> = Mutex::new(VecDeque::new());
 
 /// The query file of `episode` when this build wrote one, it is whole and
-/// enabled; a process keeps it open (a server's later questions reuse it)
-/// until a read finds it corrupt.
+/// enabled; a process keeps a bounded LRU of open mappings across projects
+/// until a read finds one corrupt or it is evicted.
 pub fn open(db: &crate::db::Connection, repository: &str, episode: &str) -> Option<Arc<QueryFile>> {
     if !enabled() {
         return None;
@@ -1717,26 +1719,29 @@ pub fn open(db: &crate::db::Connection, repository: &str, episode: &str) -> Opti
     let metadata = std::fs::metadata(&path).ok()?;
     let stamp = (metadata.len(), metadata.modified().ok());
     {
-        let open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(cached) = open.as_ref().and_then(|open| open.get(&path))
-            && cached.stamp == stamp
-            && !cached.file.corrupt()
-        {
-            return Some(cached.file.clone());
+        let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = open.iter().position(|c| c.path == path) {
+            if open[pos].stamp == stamp && !open[pos].file.corrupt() {
+                let entry = open.remove(pos)?;
+                let file = entry.file.clone();
+                open.push_back(entry);
+                return Some(file);
+            }
+            open.remove(pos);
         }
     }
     let file = Arc::new(QueryFile::open(&path, &key(repository, episode))?);
     let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
-    let open = open.get_or_insert_with(HashMap::new);
-    // One file per project is current; the others are dropped.
-    open.retain(|other, _| other.parent() != path.parent());
-    open.insert(
+    // Superseded episodes of the same project are dropped, plus bounded global LRU.
+    open.retain(|other| other.path != path && other.path.parent() != path.parent());
+    while open.len() >= OPEN_LIMIT {
+        open.pop_front();
+    }
+    open.push_back(Cached {
         path,
-        Cached {
-            stamp,
-            file: file.clone(),
-        },
-    );
+        stamp,
+        file: file.clone(),
+    });
     Some(file)
 }
 

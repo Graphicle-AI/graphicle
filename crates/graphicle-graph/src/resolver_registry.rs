@@ -153,7 +153,10 @@ impl Rec for Attributes {
         self.insert_field(Field::borrowed(key), value);
     }
     fn rec_set_str(&mut self, key: &str, text: &str) {
-        self.set_id(key, vtab::intern_str(text));
+        match vtab::try_intern_str(text) {
+            Some(id) => self.set_id(key, id),
+            None => self.insert_field(Field::borrowed(key), Value::String(text.to_owned())),
+        }
     }
     fn rec_shift_remove(&mut self, key: &str) -> Option<Value> {
         self.shift_remove(key)
@@ -201,6 +204,10 @@ pub fn append_edges<E>(edges: &mut Vec<E>, added: Vec<E>) {
 /// many times (repointed import targets).
 pub fn string_id(text: &str) -> VId {
     vtab::intern_str(text)
+}
+/// Fallible [`string_id`] returning `None` when value-table caps are exceeded.
+pub fn try_string_id(text: &str) -> Option<VId> {
+    vtab::try_intern_str(text)
 }
 
 /// Assembly's edge list in whichever form the current pass reads. Converting

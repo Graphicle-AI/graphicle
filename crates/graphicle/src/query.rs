@@ -1140,17 +1140,82 @@ pub fn context_indexed(
     )
 }
 
+pub(crate) struct PreparedContext {
+    links: crate::doc_links::Options,
+    symbol_links: crate::symbol_links::Mode,
+    local_status: Option<Value>,
+    composed: Option<Value>,
+    cap: Option<crate::untrusted::Cap>,
+    untrusted: BTreeSet<String>,
+    graph_enabled: bool,
+    memory_indices: Vec<usize>,
+    question: String,
+    query: String,
+    focus_report: Value,
+    max_tokens: usize,
+    max_chars: usize,
+    limit: usize,
+    debug_candidates: usize,
+    more_files: usize,
+    notes_first_defaulted: bool,
+    as_ranked: bool,
+    dated: bool,
+    demote: bool,
+    test_files: Value,
+    note_key_report: Value,
+    code_graph_report: Value,
+    arm_weights: Value,
+    defaulted: serde_json::Map<String, Value>,
+    code_first_report: Value,
+    extra_rankings: Value,
+    rows: Vec<Value>,
+    coverage: Value,
+    ranked: Value,
+    static_edge_count: usize,
+    strength: Value,
+    reranker_usage: Value,
+    notes_report: Value,
+    sources: Vec<Value>,
+    selected_memories: Vec<Value>,
+    linked: crate::memory_evidence::LinkedSources,
+    candidates: Vec<Value>,
+    repeated: usize,
+    copies: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn context_impl(
     snapshot: &Snapshot,
     args: &Value,
-    mut extra_rankings: Value,
+    extra_rankings: Value,
     code_graph: Option<&crate::code_graph_arm::Arm>,
     reranker: Option<&crate::model::Profile>,
     passages: Option<Passages>,
     doc_links: Option<&crate::doc_links::Lookup<'_>>,
     mut indexed: Option<&mut Indexed<'_>>,
 ) -> Result<Value> {
+    let prepared = prepare_context_core(
+        snapshot,
+        args,
+        extra_rankings,
+        code_graph,
+        reranker,
+        passages,
+        indexed.as_deref_mut(),
+    )?;
+    finish_context_core(snapshot, args, prepared, doc_links, indexed)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_context_core(
+    snapshot: &Snapshot,
+    args: &Value,
+    mut extra_rankings: Value,
+    code_graph: Option<&crate::code_graph_arm::Arm>,
+    reranker: Option<&crate::model::Profile>,
+    passages: Option<Passages>,
+    mut indexed: Option<&mut Indexed<'_>>,
+) -> Result<PreparedContext> {
     let rescoring = reranker.is_some();
     for field in ["memory_retrieval", "graph_retrieval"] {
         if args.get(field).is_some_and(|v| !v.is_boolean()) {
@@ -1207,11 +1272,13 @@ fn context_impl(
     // Borrow the visible memory catalogue. A query-specific scope must not
     // clone the complete document bodies and property graph.
     let mut memories = Vec::with_capacity(snapshot.memories.len());
+    let mut memory_indices = Vec::with_capacity(snapshot.memories.len());
     if args["memory_retrieval"] != false {
         let at = graphicle_memory::temporal::instant(&crate::now()).map_err(Error::bad)?;
-        for memory in &snapshot.memories {
+        for (idx, memory) in snapshot.memories.iter().enumerate() {
             if crate::structured_memory::context_allows(memory, args, at)? {
                 memories.push(memory);
+                memory_indices.push(idx);
             }
         }
     }
@@ -1745,7 +1812,7 @@ fn context_impl(
     let mut sources = selected("sources");
     // One window per file and one copy of identical files, then the call's
     // limit (`rank` offered EXTRA_SOURCES more).
-    let (mut repeated, mut copies) = if as_ranked {
+    let (repeated, copies) = if as_ranked {
         (0, 0)
     } else {
         crate::notes_first::one_per_file(&mut sources, &snapshot.documents)
@@ -1827,6 +1894,118 @@ fn context_impl(
     if code_graph_report.is_object() {
         code_graph_report["deduplicated"] = json!(deduped_anchors);
     }
+    let query_owned = query.to_string();
+    // Test files after the other excerpts (`include_tests`): the packer
+    // presents them last once the budget has gone to the windows in rank
+    // order, so the bound and the budget below see 0.1.0's order.
+    let mut test_files = json!({"include_tests":include_tests.value(),"defaulted":tests_defaulted});
+    let demote = match include_tests {
+        IncludeTests::Yes => false,
+        IncludeTests::No => true,
+        IncludeTests::Auto => {
+            let named = question_names_tests(question);
+            test_files["question_names_tests"] = json!(named);
+            !named
+        }
+    };
+    Ok(PreparedContext {
+        links,
+        symbol_links,
+        local_status,
+        composed,
+        cap,
+        untrusted,
+        graph_enabled,
+        memory_indices,
+        question: question.to_string(),
+        query: query_owned,
+        focus_report: focus.report,
+        max_tokens,
+        max_chars,
+        limit,
+        debug_candidates,
+        more_files,
+        notes_first_defaulted,
+        as_ranked,
+        dated,
+        demote,
+        test_files,
+        note_key_report,
+        code_graph_report,
+        arm_weights,
+        defaulted,
+        code_first_report,
+        extra_rankings,
+        rows,
+        coverage,
+        ranked,
+        static_edge_count,
+        strength,
+        reranker_usage,
+        notes_report,
+        sources,
+        selected_memories,
+        linked,
+        candidates,
+        repeated,
+        copies,
+    })
+}
+
+pub(crate) fn finish_context_core(
+    snapshot: &Snapshot,
+    args: &Value,
+    prepared: PreparedContext,
+    doc_links: Option<&crate::doc_links::Lookup<'_>>,
+    mut indexed: Option<&mut Indexed<'_>>,
+) -> Result<Value> {
+    let PreparedContext {
+        links,
+        symbol_links,
+        local_status,
+        composed,
+        cap,
+        untrusted,
+        graph_enabled,
+        memory_indices,
+        question,
+        query,
+        focus_report,
+        max_tokens,
+        max_chars,
+        limit,
+        debug_candidates,
+        more_files,
+        notes_first_defaulted,
+        as_ranked,
+        dated,
+        demote,
+        mut test_files,
+        note_key_report,
+        mut code_graph_report,
+        arm_weights,
+        mut defaulted,
+        code_first_report,
+        extra_rankings,
+        rows,
+        coverage,
+        ranked,
+        static_edge_count,
+        strength,
+        reranker_usage,
+        mut notes_report,
+        sources,
+        selected_memories,
+        linked,
+        mut candidates,
+        mut repeated,
+        mut copies,
+    } = prepared;
+    let memories: Vec<&Value> = memory_indices
+        .iter()
+        .map(|&idx| &snapshot.memories[idx])
+        .collect();
+    let by_id: BTreeMap<&str, &Value> = rows.iter().map(|r| (s(r, "identity"), r)).collect();
     // What the selected windows' document links
     // reach, one hop, after the fused results and the code arm's anchors
     // (with `doc_links: true`; left out, the links are counted and nothing
@@ -1874,19 +2053,6 @@ fn context_impl(
             Err(error) => symbol_links_report = json!({"status":"error","error":error.message}),
         }
     }
-    // Test files after the other excerpts (`include_tests`): the packer
-    // presents them last once the budget has gone to the windows in rank
-    // order, so the bound and the budget below see 0.1.0's order.
-    let mut test_files = json!({"include_tests":include_tests.value(),"defaulted":tests_defaulted});
-    let demote = match include_tests {
-        IncludeTests::Yes => false,
-        IncludeTests::No => true,
-        IncludeTests::Auto => {
-            let named = question_names_tests(query);
-            test_files["question_names_tests"] = json!(named);
-            !named
-        }
-    };
     // Linked memories' windows, the code arm's anchors and lifted windows of
     // a file already quoted give way too.
     if !as_ranked {
@@ -1987,7 +2153,7 @@ fn context_impl(
     let pack_focus = match args.get("pack_focus").filter(|v| !v.is_null()) {
         Some(value) => value == true || value.is_object(),
         None => {
-            let on = defaults["pack_focus"] == true;
+            let on = recipe_defaults()["pack_focus"] == true;
             if on {
                 defaulted.insert("pack_focus".into(), json!(true));
             }
@@ -2211,7 +2377,7 @@ fn context_impl(
     packet["retrieval_defaults"] = json!(defaulted);
     packet["test_files"] = test_files;
     packet["code_first"] = code_first_report;
-    packet["query_focus"] = focus.report;
+    packet["query_focus"] = focus_report;
     packet["source_age"] = source_age;
     packet["stale_mentions"] = stale_mentions;
     if wiki_articles > 0 {
@@ -2513,52 +2679,134 @@ impl Store {
         };
         let report = shortened.map(|(_, report)| report);
         // Retrieval runs on a read-only snapshot and records nothing about the
-        // request, so a query never takes the write lock.
-        let mut packet = self.authorized_read(workspace, token, "read", |db, p| match scope {
-            crate::workspace::Scope::Project => {
-                if args.get("max_projects").is_some() {
-                    return Err(Error::bad("max_projects applies only with scope workspace"));
-                }
-                // Checked here, so that a wrong one is refused whichever
-                // path answers.
-                crate::composition::Parts::parse(args)?;
-                crate::untrusted::Cap::parse(args)?;
+        // request, so a query never takes the write lock. When local ONNX
+        // embedding or reranking runs for a single project, commit/drop the DB
+        // read transaction before loading or running ONNX, then use a short DB
+        // read for link/staleness annotations after reranking.
+        let mut packet = if scope == crate::workspace::Scope::Project
+            && args["graph_only"] != true
+            && (embedding.is_some() || reranker.is_some())
+        {
+            if args.get("max_projects").is_some() {
+                return Err(Error::bad("max_projects applies only with scope workspace"));
+            }
+            // Checked here, so that a wrong one is refused whichever path answers.
+            crate::composition::Parts::parse(args)?;
+            crate::untrusted::Cap::parse(args)?;
+            enum ProjectRead {
+                Answered(Value),
+                Prepared(Value, Box<PreparedProjectDb>),
+            }
+            let read = self.authorized_read(workspace, token, "read", |db, p| {
                 let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-                // An identifier, or a question that only asks where named
-                // identifiers are defined or used: their definitions and
-                // references from the code graph (crate::identifier_route).
                 let route = match crate::identifier_route::answer(db, p, &repository, args)? {
-                    crate::identifier_route::Routed::Answered(packet) => return Ok(packet),
+                    crate::identifier_route::Routed::Answered(packet) => {
+                        return Ok(ProjectRead::Answered(packet));
+                    }
                     crate::identifier_route::Routed::Retrieval(route) => route,
                 };
-                let mut packet = project_packet(db, p, &repository, args, embedding, reranker)?.1;
-                let mut route = route;
-                // A question that asks more about the names it gives keeps
-                // them: the identifier arm ranks their files.
-                if route["reason"] == "asks_more" {
-                    route["names_fused"] = json!(packet["identifier_arm"]["status"] == "fused");
+                let prepared = prepare_project_db(db, p, &repository, args, embedding)?;
+                Ok(ProjectRead::Prepared(route, Box::new(prepared)))
+            })?;
+            match read {
+                ProjectRead::Answered(packet) => packet,
+                ProjectRead::Prepared(mut route, mut prepared) => {
+                    let (dense_report, dense_calls) =
+                        run_project_dense(&mut prepared, embedding, args)?;
+                    let ctx = prepare_context_core(
+                        &prepared.snap,
+                        args,
+                        prepared.rankings,
+                        Some(&prepared.arm),
+                        reranker,
+                        prepared.shared,
+                        None,
+                    )?;
+                    let repo_id = s(&prepared.repository, "id").to_string();
+                    let folder = prepared.folder.clone();
+                    let mut packet = self.authorized_read(workspace, token, "read", |db, _p| {
+                        let lookup =
+                            crate::doc_links::Lookup::new(db, &repo_id).with_folder(folder.clone());
+                        finish_context_core(&prepared.snap, args, ctx, Some(&lookup), None)
+                    })?;
+                    apply_project_packet_metadata(
+                        &mut packet,
+                        dense_report,
+                        prepared.identifier_report,
+                        prepared.filter,
+                        dense_calls,
+                        prepared.freshness,
+                    );
+                    if route["reason"] == "asks_more" {
+                        route["names_fused"] = json!(packet["identifier_arm"]["status"] == "fused");
+                    }
+                    packet[crate::identifier_route::REPORT] = route;
+                    packet
                 }
-                packet[crate::identifier_route::REPORT] = route;
-                Ok(packet)
             }
-            // Every project of the workspace the principal may read, each
-            // read as this project is above; the identifier route answers
-            // one project's questions only.
-            crate::workspace::Scope::Workspace => {
-                if crate::composition::Parts::parse(args)?.is_some() {
-                    return Err(Error::bad(
-                        "compose applies to one project, not to scope workspace",
-                    ));
+        } else if scope == crate::workspace::Scope::Workspace
+            && (embedding.is_some() || reranker.is_some())
+        {
+            if crate::composition::Parts::parse(args)?.is_some() {
+                return Err(Error::bad(
+                    "compose applies to one project, not to scope workspace",
+                ));
+            }
+            let (on, defaulted) = crate::identifier_route::switch(args)?;
+            let mut packet =
+                crate::workspace::context_store(self, workspace, token, args, embedding, reranker)?;
+            let mut route = json!({"path":"retrieval","reason":"workspace","defaulted":defaulted});
+            route[crate::identifier_route::FIELD] = json!(on);
+            packet[crate::identifier_route::REPORT] = route;
+            packet
+        } else {
+            self.authorized_read(workspace, token, "read", |db, p| match scope {
+                crate::workspace::Scope::Project => {
+                    if args.get("max_projects").is_some() {
+                        return Err(Error::bad("max_projects applies only with scope workspace"));
+                    }
+                    // Checked here, so that a wrong one is refused whichever
+                    // path answers.
+                    crate::composition::Parts::parse(args)?;
+                    crate::untrusted::Cap::parse(args)?;
+                    let repository = repo(db, p, string(args, "repository_id", 100)?)?;
+                    // An identifier, or a question that only asks where named
+                    // identifiers are defined or used: their definitions and
+                    // references from the code graph (crate::identifier_route).
+                    let route = match crate::identifier_route::answer(db, p, &repository, args)? {
+                        crate::identifier_route::Routed::Answered(packet) => return Ok(packet),
+                        crate::identifier_route::Routed::Retrieval(route) => route,
+                    };
+                    let mut packet =
+                        project_packet(db, p, &repository, args, embedding, reranker)?.1;
+                    let mut route = route;
+                    // A question that asks more about the names it gives keeps
+                    // them: the identifier arm ranks their files.
+                    if route["reason"] == "asks_more" {
+                        route["names_fused"] = json!(packet["identifier_arm"]["status"] == "fused");
+                    }
+                    packet[crate::identifier_route::REPORT] = route;
+                    Ok(packet)
                 }
-                let (on, defaulted) = crate::identifier_route::switch(args)?;
-                let mut packet = crate::workspace::context(db, p, args, embedding, reranker)?;
-                let mut route =
-                    json!({"path":"retrieval","reason":"workspace","defaulted":defaulted});
-                route[crate::identifier_route::FIELD] = json!(on);
-                packet[crate::identifier_route::REPORT] = route;
-                Ok(packet)
-            }
-        })?;
+                // Every project of the workspace the principal may read, each
+                // read as this project is above; the identifier route answers
+                // one project's questions only.
+                crate::workspace::Scope::Workspace => {
+                    if crate::composition::Parts::parse(args)?.is_some() {
+                        return Err(Error::bad(
+                            "compose applies to one project, not to scope workspace",
+                        ));
+                    }
+                    let (on, defaulted) = crate::identifier_route::switch(args)?;
+                    let mut packet = crate::workspace::context(db, p, args, embedding, reranker)?;
+                    let mut route =
+                        json!({"path":"retrieval","reason":"workspace","defaulted":defaulted});
+                    route[crate::identifier_route::FIELD] = json!(on);
+                    packet[crate::identifier_route::REPORT] = route;
+                    Ok(packet)
+                }
+            })?
+        };
         if let Some(report) = report {
             packet["question_shortened"] = report;
         }
@@ -2607,34 +2855,29 @@ fn compose_for(
     ))
 }
 
-/// One project's `context` packet for `p` (who may read `repository`): its
-/// authorized snapshot (restricted by `include` and `metadata`), the arms
-/// over it, and the packet. Workspace recall reads every project of its
-/// scope through this function, so a workspace read is authorized and
-/// ranked exactly as a single-project read.
-pub fn project_packet(
+pub(crate) struct PreparedProjectDb {
+    pub(crate) repository: Value,
+    pub(crate) snap: Snapshot,
+    pub(crate) filter: Option<Value>,
+    pub(crate) query: String,
+    pub(crate) shared: Option<Passages>,
+    pub(crate) rankings: Value,
+    pub(crate) dense_candidates: Vec<Value>,
+    pub(crate) vectors: BTreeMap<String, Vec<f64>>,
+    pub(crate) dense_key: String,
+    pub(crate) arm: crate::code_graph_arm::Arm,
+    pub(crate) identifier_report: Value,
+    pub(crate) folder: Option<std::path::PathBuf>,
+    pub(crate) freshness: Value,
+}
+
+pub(crate) fn prepare_project_db(
     db: &Connection,
     p: &Principal,
     repository: &Value,
     args: &Value,
     embedding: Option<&crate::model::Profile>,
-    reranker: Option<&crate::model::Profile>,
-) -> Result<(Snapshot, Value)> {
-    // The prompt hook's quick packet while the passage index is not ready
-    // (crate::indexed_query::graph_only_packet).
-    if args["graph_only"] == true {
-        return crate::indexed_query::graph_only_packet(db, p, repository, args);
-    }
-    // The project's passage index, when it has one and the call keeps to
-    // what it serves (crate::indexed_query).
-    if embedding.is_none()
-        && reranker.is_none()
-        && let Some(done) = crate::phase::phase("context_indexed", || {
-            crate::indexed_query::packet(db, p, repository, args)
-        })?
-    {
-        return Ok(done);
-    }
+) -> Result<PreparedProjectDb> {
     let mut snap = crate::phase::phase("context_snapshot", || snapshot(db, repository, p))?;
     if args["memory_retrieval"] == false {
         snap.memories.clear();
@@ -2657,8 +2900,9 @@ pub fn project_packet(
     let mut rankings = crate::phase::phase("context_rankings", || {
         crate::graph::add_rankings_on(&snap, graph.as_ref(), query, json!({}), shared.as_ref())
     })?;
-    let mut dense_report = json!({"status":"disabled"});
-    let mut dense_calls = 0;
+    let mut dense_candidates = Vec::new();
+    let mut vectors = BTreeMap::new();
+    let mut dense_key = String::new();
     if let Some(profile) = embedding {
         let (candidates, _) = match &shared {
             Some(passages) => candidates_from(&snap, passages.clone(), snap.memories.iter())?,
@@ -2668,12 +2912,11 @@ pub fn project_packet(
             .iter()
             .map(|c| (s(c, "identity"), s(c, "source_sha")))
             .collect::<BTreeMap<_, _>>();
-        let mut vectors = BTreeMap::new();
-        let key = crate::model::key(profile);
+        dense_key = crate::model::key(profile);
         for row in crate::store::rows(
             db,
             "SELECT identity,source_sha,vector FROM am_vectors WHERE repository_id=? AND model_key=? AND (memory_namespace IS NOT DISTINCT FROM ? OR identity NOT LIKE 'memory:%')",
-            crate::params![s(repository, "id"), key, p.memory_scope().bind()],
+            crate::params![s(repository, "id"), dense_key, p.memory_scope().bind()],
         )? {
             if valid.get(s(&row, "identity")) == Some(&s(&row, "source_sha")) {
                 vectors.insert(
@@ -2682,66 +2925,7 @@ pub fn project_packet(
                 );
             }
         }
-        dense_report = json!({"status":if vectors.is_empty(){"index_unavailable"}else{"ready"},"model_key":key,"vectors":vectors.len(),"authorized_candidates":candidates.len()});
-        if !vectors.is_empty() {
-            let started = std::time::Instant::now();
-            let (query, tokens, _) =
-                crate::local_inference::embed_query(profile, &[query.to_string()])?;
-            if crate::model::key(profile) != key {
-                return Err(Error::conflict(
-                    "Local embedding manifest changed during query",
-                ));
-            }
-            dense_calls = 1;
-            dense_report["input_tokens"] = json!(tokens);
-            dense_report["elapsed_ms"] = json!(started.elapsed().as_secs_f64() * 1000.0);
-            if let Some(extra) = semantic_ranking(&candidates, &vectors, &query[0])?.as_object() {
-                for (k, v) in extra {
-                    rankings[k] = v.clone();
-                }
-            }
-            // Multi-query (Onyx; RAG-Fusion, HyDE): a dense arm
-            // `semantic_q{i}` per rephrasing (query role) and per
-            // hypothetical answer (passage role). Keyword variants
-            // stay lexical. One local call per role.
-            let variants = graphicle_memory::retrieval::query_variants(
-                args.get("query_variants").unwrap_or(&Value::Null),
-            )
-            .map_err(Error::from)?;
-            let mut embedded = Vec::new();
-            for (kind, passage) in [("query", false), ("passage", true)] {
-                let picked: Vec<(usize, String)> = variants
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| v.kind == kind)
-                    .map(|(i, v)| (i, v.text.clone()))
-                    .collect();
-                if picked.is_empty() {
-                    continue;
-                }
-                let texts: Vec<String> = picked.iter().map(|(_, text)| text.clone()).collect();
-                let (found, tokens, _) = if passage {
-                    crate::local_inference::embed(profile, &texts)?
-                } else {
-                    crate::local_inference::embed_query(profile, &texts)?
-                };
-                if found.len() != picked.len() {
-                    return Err(Error::bad(
-                        "Local embedding returned the wrong number of vectors",
-                    ));
-                }
-                dense_calls += 1;
-                for ((i, _), vector) in picked.iter().zip(&found) {
-                    rankings[format!("semantic_q{}", i + 1)] =
-                        semantic_ranking(&candidates, &vectors, vector)?["semantic"].clone();
-                }
-                embedded.push(json!({"kind":kind,"texts":texts.len(),"input_tokens":tokens}));
-            }
-            if !embedded.is_empty() {
-                dense_report["query_variants"] = json!(embedded);
-                dense_report["elapsed_ms"] = json!(started.elapsed().as_secs_f64() * 1000.0);
-            }
-        }
+        dense_candidates = candidates;
     }
     // A degraded graph arm never fails an interactive query. With
     // `doc_links: false` it leaves document nodes out, and so does a code
@@ -2789,8 +2973,7 @@ pub fn project_packet(
         }
         None => json!({"status":"no_passages"}),
     };
-    let lookup = crate::doc_links::Lookup::new(db, s(repository, "id"))
-        .with_folder(crate::folders::current_folder(db, s(repository, "id"))?);
+    let folder = crate::folders::current_folder(db, s(repository, "id"))?;
     if crate::observer::KeyMode::parse(args.get("note_keys"))?.is_some() {
         rankings[crate::observer::NOTE_KEYS] = json!(crate::observer::notes_for(
             db,
@@ -2805,30 +2988,185 @@ pub fn project_packet(
         rankings[crate::composition::REPORT] =
             json!({"text":composed.text,"report":composed.report});
     }
-    let mut packet = crate::phase::phase("context_assemble", || {
-        context_on(
-            &snap,
-            args,
-            rankings,
-            Some(&arm),
-            reranker,
-            shared,
-            Some(&lookup),
-        )
-    })?;
+    let freshness = json!(crate::invalidation::repository_freshness_scoped(
+        db,
+        &p.workspace,
+        s(repository, "id"),
+        p.memory_scope()
+    )?);
+    Ok(PreparedProjectDb {
+        repository: repository.clone(),
+        snap,
+        filter,
+        query: query.to_string(),
+        shared,
+        rankings,
+        dense_candidates,
+        vectors,
+        dense_key,
+        arm,
+        identifier_report,
+        folder,
+        freshness,
+    })
+}
+
+pub(crate) fn run_project_dense(
+    prepared: &mut PreparedProjectDb,
+    embedding: Option<&crate::model::Profile>,
+    args: &Value,
+) -> Result<(Value, u64)> {
+    let mut dense_report = json!({"status":"disabled"});
+    let mut dense_calls = 0u64;
+    if let Some(profile) = embedding {
+        let key = &prepared.dense_key;
+        dense_report = json!({
+            "status": if prepared.vectors.is_empty() { "index_unavailable" } else { "ready" },
+            "model_key": key,
+            "vectors": prepared.vectors.len(),
+            "authorized_candidates": prepared.dense_candidates.len()
+        });
+        if !prepared.vectors.is_empty() {
+            let started = std::time::Instant::now();
+            let (query, tokens, _) = crate::local_inference::embed_query(
+                profile,
+                std::slice::from_ref(&prepared.query),
+            )?;
+            if crate::model::key(profile) != *key {
+                return Err(Error::conflict(
+                    "Local embedding manifest changed during query",
+                ));
+            }
+            dense_calls = 1;
+            dense_report["input_tokens"] = json!(tokens);
+            dense_report["elapsed_ms"] = json!(started.elapsed().as_secs_f64() * 1000.0);
+            if let Some(extra) =
+                semantic_ranking(&prepared.dense_candidates, &prepared.vectors, &query[0])?
+                    .as_object()
+            {
+                for (k, v) in extra {
+                    prepared.rankings[k] = v.clone();
+                }
+            }
+            // Multi-query (Onyx; RAG-Fusion, HyDE): a dense arm
+            // `semantic_q{i}` per rephrasing (query role) and per
+            // hypothetical answer (passage role). Keyword variants
+            // stay lexical. One local call per role.
+            let variants = graphicle_memory::retrieval::query_variants(
+                args.get("query_variants").unwrap_or(&Value::Null),
+            )
+            .map_err(Error::from)?;
+            let mut embedded = Vec::new();
+            for (kind, passage) in [("query", false), ("passage", true)] {
+                let picked: Vec<(usize, String)> = variants
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.kind == kind)
+                    .map(|(i, v)| (i, v.text.clone()))
+                    .collect();
+                if picked.is_empty() {
+                    continue;
+                }
+                let texts: Vec<String> = picked.iter().map(|(_, text)| text.clone()).collect();
+                let (found, tokens, _) = if passage {
+                    crate::local_inference::embed(profile, &texts)?
+                } else {
+                    crate::local_inference::embed_query(profile, &texts)?
+                };
+                if found.len() != picked.len() {
+                    return Err(Error::bad(
+                        "Local embedding returned the wrong number of vectors",
+                    ));
+                }
+                dense_calls += 1;
+                for ((i, _), vector) in picked.iter().zip(&found) {
+                    prepared.rankings[format!("semantic_q{}", i + 1)] = semantic_ranking(
+                        &prepared.dense_candidates,
+                        &prepared.vectors,
+                        vector,
+                    )?["semantic"]
+                        .clone();
+                }
+                embedded.push(json!({"kind":kind,"texts":texts.len(),"input_tokens":tokens}));
+            }
+            if !embedded.is_empty() {
+                dense_report["query_variants"] = json!(embedded);
+                dense_report["elapsed_ms"] = json!(started.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+    }
+    Ok((dense_report, dense_calls))
+}
+
+pub(crate) fn apply_project_packet_metadata(
+    packet: &mut Value,
+    dense_report: Value,
+    identifier_report: Value,
+    filter: Option<Value>,
+    dense_calls: u64,
+    freshness: Value,
+) {
     packet["local_dense"] = dense_report;
     packet["identifier_arm"] = identifier_report;
     if let Some(filter) = filter {
         packet["filter"] = filter;
     }
     packet["model_calls"] = json!(packet["model_calls"].as_u64().unwrap_or(0) + dense_calls);
-    packet["freshness"] = json!(crate::invalidation::repository_freshness_scoped(
-        db,
-        &p.workspace,
-        s(repository, "id"),
-        p.memory_scope()
-    )?);
-    Ok((snap, packet))
+    packet["freshness"] = freshness;
+}
+
+/// One project's `context` packet for `p` (who may read `repository`): its
+/// authorized snapshot (restricted by `include` and `metadata`), the arms
+/// over it, and the packet. Workspace recall reads every project of its
+/// scope through this function, so a workspace read is authorized and
+/// ranked exactly as a single-project read.
+pub fn project_packet(
+    db: &Connection,
+    p: &Principal,
+    repository: &Value,
+    args: &Value,
+    embedding: Option<&crate::model::Profile>,
+    reranker: Option<&crate::model::Profile>,
+) -> Result<(Snapshot, Value)> {
+    // The prompt hook's quick packet while the passage index is not ready
+    // (crate::indexed_query::graph_only_packet).
+    if args["graph_only"] == true {
+        return crate::indexed_query::graph_only_packet(db, p, repository, args);
+    }
+    // The project's passage index, when it has one and the call keeps to
+    // what it serves (crate::indexed_query).
+    if embedding.is_none()
+        && reranker.is_none()
+        && let Some(done) = crate::phase::phase("context_indexed", || {
+            crate::indexed_query::packet(db, p, repository, args)
+        })?
+    {
+        return Ok(done);
+    }
+    let mut prepared = prepare_project_db(db, p, repository, args, embedding)?;
+    let (dense_report, dense_calls) = run_project_dense(&mut prepared, embedding, args)?;
+    let lookup =
+        crate::doc_links::Lookup::new(db, s(repository, "id")).with_folder(prepared.folder.clone());
+    let mut packet = crate::phase::phase("context_assemble", || {
+        context_on(
+            &prepared.snap,
+            args,
+            prepared.rankings,
+            Some(&prepared.arm),
+            reranker,
+            prepared.shared,
+            Some(&lookup),
+        )
+    })?;
+    apply_project_packet_metadata(
+        &mut packet,
+        dense_report,
+        prepared.identifier_report,
+        prepared.filter,
+        dense_calls,
+        prepared.freshness,
+    );
+    Ok((prepared.snap, packet))
 }
 
 impl Store {

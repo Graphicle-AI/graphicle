@@ -170,8 +170,10 @@ fn bm25(
     let average = (sum as f64 / (rows.max(1) as f64)).max(1.0);
     let mut scores = vec![0.0f64; total];
     let mut extra_scores = vec![0.0f64; extra.len()];
-    for term in terms {
-        let postings = index.postings(db, &format!("{prefix}{term}"))?;
+    let prefixed_terms: Vec<String> = terms.iter().map(|term| format!("{prefix}{term}")).collect();
+    let mut postings_by_term = index.postings_batch(db, &prefixed_terms)?;
+    for (term, prefixed) in terms.iter().zip(&prefixed_terms) {
+        let postings = postings_by_term.remove(prefixed).unwrap_or_default();
         let held_extra = extra
             .iter()
             .flatten()
@@ -342,15 +344,6 @@ pub fn packet(
         return Ok(None);
     }
     let id = s(repository, "id");
-    // A project with reviewed memory walks its graph over every passage.
-    let reviewed: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM repo_memories WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? AND state='reviewed')",
-        crate::params![id,p.memory_scope().bind()],
-        |r| r.get(0),
-    )?;
-    if reviewed && args["graph_retrieval"] != false && args["memory_retrieval"] != false {
-        return Ok(None);
-    }
     let heads = crate::store::heads(db, id)?;
     let Some((mut index, coverage)) =
         crate::phase::phase("context_index", || Index::open(db, id, &heads))?
@@ -658,71 +651,62 @@ pub fn packet(
             }
         }
     }
-    let ids: BTreeSet<String> = wanted
-        .keys()
-        .map(|&f| format!("file:{}", index.files[f].path))
-        .collect();
-    docs.load(db, repository, &ids)?;
-    let order: HashMap<&str, usize> = docs
+    let lookup =
+        crate::doc_links::Lookup::new(db, id).with_folder(crate::folders::current_folder(db, id)?);
+    let order: HashMap<String, usize> = docs
         .list
         .iter()
         .enumerate()
-        .map(|(i, d)| (s(d, "id"), i))
+        .map(|(i, d)| (s(d, "id").to_string(), i))
         .collect();
-    let mut rows: Vec<(usize, usize, Value)> = Vec::new();
-    for (&file, passages) in &wanted {
-        let entry = &index.files[file];
-        let id = format!("file:{}", entry.path);
-        let Some(document) = docs.get(&id) else {
-            continue;
-        };
-        let list: Vec<u32> = passages.iter().copied().collect();
-        for row in file_rows(document, entry, &list)? {
-            let start = row["source"]["byte_start"].as_u64().unwrap_or(0) as usize;
-            rows.push((
-                order.get(id.as_str()).copied().unwrap_or(usize::MAX),
-                start,
-                row,
-            ));
+    let has_current_reviewed = args["graph_retrieval"] != false
+        && args["memory_retrieval"] != false
+        && memories
+            .iter()
+            .any(|m| m["state"] == "reviewed" && m["stale"] != true);
+    let graph_for_prop = if has_current_reviewed {
+        if let Some(saved) = saved_edges.as_ref() {
+            let edges: Vec<Value> = saved
+                .pairs
+                .iter()
+                .map(|(a, b, k)| {
+                    json!({
+                        "source": saved.paths[*a as usize],
+                        "target": saved.paths[*b as usize],
+                        "kind": saved.kinds[*k as usize],
+                    })
+                })
+                .collect();
+            json!({"edges":edges,"graph_source":"episode","episode":current})
+        } else {
+            graph.clone()
         }
-    }
-    for row in &connector_rows {
-        let at = order
-            .get(s(&row["source"], "id"))
-            .copied()
-            .unwrap_or(usize::MAX);
-        let start = row["source"]["byte_start"].as_u64().unwrap_or(0) as usize;
-        rows.push((at, start, row.clone()));
-    }
-    rows.sort_by_key(|row| (row.0, row.1));
-    let rows: Vec<Value> = rows.into_iter().map(|(.., row)| row).collect();
-    let totals = index.totals();
-    let catalogue = totals.passages as usize + connector_rows.len();
-    let report =
-        json!({"passage_limit_reached":false,"omitted_documents":0,"omitted_documents_are":"none"});
-    let shared = Passages::from_parts(rows, report);
-    let mut snap = Snapshot {
-        repository: repository.clone(),
-        documents: docs.list.clone(),
-        memories,
-        graph,
-        state,
+    } else {
+        Value::Null
     };
-    // The lift's edges: the snapshot's file relationships, as `context_on`
-    // filters them.
+    let prop_graph = if has_current_reviewed {
+        let prop_snap = Snapshot {
+            repository: repository.clone(),
+            documents: docs.list.clone(),
+            memories: memories.clone(),
+            graph: graph_for_prop,
+            state: state.clone(),
+        };
+        crate::graph::for_query(db, repository, p, &prop_snap, args)?
+    } else {
+        None
+    };
     let graph_enabled = args["graph_retrieval"] != false;
-    let all_edges: Vec<&Value> = if graph_enabled {
-        snap_edges(&snap.graph, links.documents())
+    let all_edges: Vec<Value> = if graph_enabled && saved_edges.is_none() {
+        snap_edges(&graph, links.documents())
+            .into_iter()
+            .cloned()
+            .collect()
     } else {
         Vec::new()
     };
     let documents = RefCell::new(docs);
     let index_ref = &index;
-    // The passages of the files the lift reaches (by path, with the hop that
-    // reaches each) that `rank` can keep: past MAX_FUSED of them, each is
-    // scored as `rank` scores it ([`lift_choice`]) and the best MAX_FUSED are
-    // sent. A passage after them has MAX_FUSED that `rank` orders before it
-    // (with their own scores or better), so it would not be kept.
     let lift_rows =
         |reached: &BTreeMap<String, usize>, scoring: &LiftScoring| -> Result<Vec<Value>> {
             let files: Vec<(usize, usize)> = reached
@@ -772,8 +756,6 @@ pub fn packet(
             }
             next
         };
-        // The pairs the lift reads: those touching the frontier and, with
-        // two hops, the files the first hop reaches.
         let first = if hops > 1 {
             neighbours(&frontier)
         } else {
@@ -784,7 +766,7 @@ pub fn packet(
         let used: Vec<Value> = all_edges
             .iter()
             .filter(|edge| near.contains(s(edge, "source")) || near.contains(s(edge, "target")))
-            .map(|edge| (*edge).clone())
+            .cloned()
             .collect();
         let rows = if used.is_empty() {
             Vec::new()
@@ -819,6 +801,228 @@ pub fn packet(
         json!({"keep":[side],"ranking":order.ranked.iter().map(|(key, _)| identity(*key)).collect::<Vec<_>>(),
             "rows":order.rows,"ranked":order.scored})
     });
+    let totals = index.totals();
+    let catalogue = totals.passages as usize + connector_rows.len();
+    let mut graph_local_ranking: Option<Vec<String>> = None;
+    let mut graph_local_status: Option<Value> = None;
+    if let Some(prop_graph) = &prop_graph {
+        if let Some(report) = prop_graph.get("degraded") {
+            let mut status = report.clone();
+            status["status"] = json!("degraded");
+            graph_local_status = Some(status);
+        } else if !prop_graph["edges"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| {
+                [
+                    "supported_by",
+                    "subject",
+                    "object",
+                    "semantic",
+                    "causal",
+                    "code",
+                    "derived_from",
+                    "uses_memory",
+                ]
+                .contains(&s(e, "kind"))
+            })
+        {
+            graph_local_ranking = Some(Vec::new());
+        } else {
+            let mut seed_wanted: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
+            for (key, _) in lexical.ranked.iter().take(64) {
+                if let Key::Indexed(file, passage) = key {
+                    seed_wanted.entry(*file).or_default().insert(*passage);
+                }
+            }
+            if let Some((_, sp_order)) = &speaker {
+                for (key, _) in sp_order.ranked.iter().take(64) {
+                    if let Key::Indexed(file, passage) = key {
+                        seed_wanted.entry(*file).or_default().insert(*passage);
+                    }
+                }
+            }
+            let seed_ids: BTreeSet<String> = seed_wanted
+                .keys()
+                .map(|&f| format!("file:{}", index.files[f].path))
+                .collect();
+            let mut seed_rows: Vec<(usize, usize, Value)> = Vec::new();
+            {
+                let mut docs_ref = documents.borrow_mut();
+                docs_ref.load(db, repository, &seed_ids)?;
+                for (&file, passages) in &seed_wanted {
+                    let entry = &index.files[file];
+                    let doc_id = format!("file:{}", entry.path);
+                    let Some(document) = docs_ref.get(&doc_id) else {
+                        continue;
+                    };
+                    let list: Vec<u32> = passages.iter().copied().collect();
+                    for row in file_rows(document, entry, &list)? {
+                        let start = row["source"]["byte_start"].as_u64().unwrap_or(0) as usize;
+                        seed_rows.push((
+                            order.get(doc_id.as_str()).copied().unwrap_or(usize::MAX),
+                            start,
+                            row,
+                        ));
+                    }
+                }
+            }
+            for row in &connector_rows {
+                let at = order
+                    .get(s(&row["source"], "id"))
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                let start = row["source"]["byte_start"].as_u64().unwrap_or(0) as usize;
+                seed_rows.push((at, start, row.clone()));
+            }
+            seed_rows.sort_by_key(|row| (row.0, row.1));
+            let seed_passages = Passages::from_parts(
+                seed_rows.into_iter().map(|(.., row)| row).collect(),
+                json!({"passage_limit_reached":false,"omitted_documents":0,"omitted_documents_are":"none"}),
+            );
+            let mut seed_indexed = Indexed {
+                lexical: json!(lexical_ranked),
+                speaker: speaker_ranked.clone(),
+                coverage: json!({"source_passages":catalogue,"passage_limit_reached":false,
+                    "omitted_documents":0,"omitted_documents_are":"none"}),
+                origins: origins.clone(),
+                lift: &mut lift,
+                contents: &mut contents,
+            };
+            let mut seed_args =
+                json!({"question":query,"limit":8,"max_tokens":1500,"max_chars":6000});
+            if prop_graph.get(crate::graph::DOCUMENT_EDGES).is_some() {
+                seed_args["doc_links"] = json!(false);
+            }
+            let seed_snap = Snapshot {
+                repository: repository.clone(),
+                documents: documents.borrow().list.clone(),
+                memories: memories.clone(),
+                graph: graph.clone(),
+                state: state.clone(),
+            };
+            let seed = query::context_indexed(
+                &seed_snap,
+                &seed_args,
+                json!([]),
+                None,
+                seed_passages,
+                Some(&lookup),
+                &mut seed_indexed,
+            )?;
+            drop(seed_indexed);
+            if let Some(distances) = crate::graph::walk_distances(prop_graph, &seed, query) {
+                let reached_file_ids: BTreeSet<String> = distances
+                    .keys()
+                    .filter(|id| id.starts_with("file:"))
+                    .cloned()
+                    .collect();
+                documents
+                    .borrow_mut()
+                    .load(db, repository, &reached_file_ids)?;
+                let docs_borrow = documents.borrow();
+                let doc_map: BTreeMap<&str, &Value> =
+                    docs_borrow.list.iter().map(|d| (s(d, "id"), d)).collect();
+                let mut reached_items: Vec<(&str, usize, usize, &str, String)> = Vec::new();
+                for (source_id, &depth) in &distances {
+                    if depth == 0 {
+                        continue;
+                    }
+                    if let Some(path) = source_id.strip_prefix("file:")
+                        && let Some(file) = index.file(path)
+                        && let Some(doc) = doc_map.get(source_id.as_str())
+                    {
+                        let content = s(doc, "content");
+                        for p in &index.files[file].passages {
+                            if let Some(slice) = content.get(p.start..p.end) {
+                                reached_items.push((
+                                    source_id.as_str(),
+                                    p.start,
+                                    p.end,
+                                    slice,
+                                    format!("file:{path}:{}", p.start),
+                                ));
+                            }
+                        }
+                    }
+                }
+                for row in &connector_rows {
+                    let source_id = s(&row["source"], "id");
+                    if distances.get(source_id).is_some_and(|&d| d > 0)
+                        && let (Some(a), Some(b)) = (
+                            row["source"]["byte_start"].as_u64(),
+                            row["source"]["byte_end"].as_u64(),
+                        )
+                    {
+                        reached_items.push((
+                            source_id,
+                            a as usize,
+                            b as usize,
+                            s(row, "text"),
+                            s(row, "identity").to_string(),
+                        ));
+                    }
+                }
+                let ranked = crate::graph::score_reached_rows(
+                    prop_graph,
+                    &distances,
+                    &doc_map,
+                    reached_items.into_iter(),
+                    query,
+                );
+                for identity in &ranked {
+                    if let Some((file, passage)) = locate(identity) {
+                        wanted.entry(file).or_default().insert(passage);
+                    }
+                }
+                graph_local_ranking = Some(ranked);
+            } else {
+                graph_local_ranking = Some(Vec::new());
+            }
+        }
+    }
+    let ids: BTreeSet<String> = wanted
+        .keys()
+        .map(|&f| format!("file:{}", index.files[f].path))
+        .collect();
+    documents.borrow_mut().load(db, repository, &ids)?;
+    let mut rows: Vec<(usize, usize, Value)> = Vec::new();
+    {
+        let docs_ref = documents.borrow();
+        for (&file, passages) in &wanted {
+            let entry = &index.files[file];
+            let id = format!("file:{}", entry.path);
+            let Some(document) = docs_ref.get(&id) else {
+                continue;
+            };
+            let list: Vec<u32> = passages.iter().copied().collect();
+            for row in file_rows(document, entry, &list)? {
+                let start = row["source"]["byte_start"].as_u64().unwrap_or(0) as usize;
+                rows.push((order.get(&id).copied().unwrap_or(usize::MAX), start, row));
+            }
+        }
+    }
+    for row in &connector_rows {
+        let at = order
+            .get(s(&row["source"], "id"))
+            .copied()
+            .unwrap_or(usize::MAX);
+        let start = row["source"]["byte_start"].as_u64().unwrap_or(0) as usize;
+        rows.push((at, start, row.clone()));
+    }
+    rows.sort_by_key(|row| (row.0, row.1));
+    let rows: Vec<Value> = rows.into_iter().map(|(.., row)| row).collect();
+    let report =
+        json!({"passage_limit_reached":false,"omitted_documents":0,"omitted_documents_are":"none"});
+    let shared = Passages::from_parts(rows, report);
+    let mut snap = Snapshot {
+        repository: repository.clone(),
+        documents: documents.borrow().list.clone(),
+        memories,
+        graph,
+        state,
+    };
     let mut indexed = Indexed {
         lexical: json!(lexical_ranked),
         speaker: speaker_ranked,
@@ -835,8 +1039,12 @@ pub fn packet(
     if !identifiers.defining.is_empty() {
         rankings[crate::code_question::DEFINING] = json!(identifiers.defining);
     }
-    let lookup =
-        crate::doc_links::Lookup::new(db, id).with_folder(crate::folders::current_folder(db, id)?);
+    if let Some(ranking) = graph_local_ranking {
+        rankings["graph_local"] = json!(ranking);
+    }
+    if let Some(status) = graph_local_status {
+        rankings[crate::graph::LOCAL_STATUS] = status;
+    }
     let mut packet = crate::phase::phase("context_assemble", || {
         query::context_indexed(
             &snap,
@@ -1329,10 +1537,14 @@ fn lift_choice(
     }
     let wanted: HashSet<usize> = files.iter().map(|&(file, _)| file).collect();
     let mut held: HashMap<(usize, u32), usize> = HashMap::new();
-    for term in &scoring.terms {
-        for (file, passage, _) in index.postings(db, term)? {
-            if wanted.contains(&file) {
-                *held.entry((file, passage)).or_default() += 1;
+    let terms: Vec<String> = scoring.terms.to_vec();
+    let postings_by_term = index.postings_batch(db, &terms)?;
+    for term in &terms {
+        if let Some(list) = postings_by_term.get(term) {
+            for &(file, passage, _) in list {
+                if wanted.contains(&file) {
+                    *held.entry((file, passage)).or_default() += 1;
+                }
             }
         }
     }
@@ -1379,7 +1591,7 @@ fn snap_edges(graph: &Value, documents: bool) -> Vec<&Value> {
 
 /// `rank`'s `static_edges` report for the whole edge list (`None` within
 /// its bound), when `used` holds every pair the lift reads.
-fn static_edges_report(all: &[&Value], used: &[Value]) -> Value {
+fn static_edges_report(all: &[Value], used: &[Value]) -> Value {
     let bound = graphicle_memory::retrieval::MAX_STATIC_EDGES;
     if all.len() <= bound {
         return Value::Null;

@@ -76,24 +76,64 @@ pub fn marker(db: &Connection, scope: &str, kind: &str, config: &Value) -> Resul
     .unwrap_or(0))
 }
 pub fn status(store: &Store, workspace: &str, token: &str) -> Result<Value> {
-    store.authorized(workspace,token,"admin",|db,_|Ok(json!({"cleanups":rows(db,"SELECT id,scope,kind,state,attempts,reason,error,created_at,updated_at FROM am_projection_cleanup WHERE workspace_id=? ORDER BY updated_at DESC LIMIT 200",[workspace])?})))
+    store.authorized_read(workspace,token,"admin",|db,_|Ok(json!({"cleanups":rows(db,"SELECT id,scope,kind,state,attempts,reason,error,created_at,updated_at FROM am_projection_cleanup WHERE workspace_id=? ORDER BY updated_at DESC LIMIT 200",[workspace])?})))
 }
 pub fn retry(store: &Store, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-    store.authorized(workspace, token, "admin", |_, _| Ok(()))?;
+    let identifier = crate::string(args, "cleanup_id", 100)?.to_string();
+    let mut cfg = store.authorized_read(workspace, token, "admin", |db, _| {
+        if let Some(reference) = args["credential_ref"].as_str()
+            && !crate::vault::saved(reference)
+        {
+            return Err(Error::bad(crate::vault::NOT_SAVED));
+        }
+        let row = one(
+            db,
+            "SELECT state,config FROM am_projection_cleanup WHERE workspace_id=? AND id=?",
+            params![workspace, identifier],
+        )?
+        .ok_or_else(|| Error::bad("Cleanup unavailable"))?;
+        if row["state"] == "running" {
+            return Err(Error::conflict("Cleanup is already running"));
+        }
+        Ok(serde_json::from_str::<Value>(s(&row, "config"))?)
+    })?;
     if let Some(reference) = args["credential_ref"].as_str() {
         store.resolve_credential(workspace, reference)?;
+        cfg["credential_ref"] = json!(reference);
     }
-    store.authorized(workspace,token,"admin",|db,_|{
-        let identifier=crate::string(args,"cleanup_id",100)?;
-        let row=one(db,"SELECT * FROM am_projection_cleanup WHERE workspace_id=? AND id=?",params![workspace,identifier])?.ok_or_else(||Error::bad("Cleanup unavailable"))?;
-        if row["state"]=="running"{return Err(Error::conflict("Cleanup is already running"));}
-        let mut cfg:Value=serde_json::from_str(s(&row,"config"))?;
-        if let Some(reference)=args["credential_ref"].as_str(){cfg["credential_ref"]=json!(reference);}
-        db.execute("UPDATE am_projection_cleanup SET config=?,state='pending',error=NULL,not_before=?,updated_at=? WHERE id=?",params![cfg.to_string(),now(),now(),identifier])?;
+    store.authorized(workspace, token, "admin", |db, _| {
+        let row = one(
+            db,
+            "SELECT state,config FROM am_projection_cleanup WHERE workspace_id=? AND id=?",
+            params![workspace, identifier],
+        )?
+        .ok_or_else(|| Error::bad("Cleanup unavailable"))?;
+        if row["state"] == "running" {
+            return Err(Error::conflict("Cleanup is already running"));
+        }
+        let mut updated: Value = serde_json::from_str(s(&row, "config"))?;
+        if let Some(reference) = cfg["credential_ref"].as_str() {
+            updated["credential_ref"] = json!(reference);
+        }
+        db.execute(
+            "UPDATE am_projection_cleanup SET config=?,state='pending',error=NULL,not_before=?,updated_at=? WHERE id=?",
+            params![updated.to_string(), now(), now(), identifier],
+        )?;
         Ok(json!({"queued":true,"id":identifier}))
     })
 }
 pub async fn once(store: &Store, client: &reqwest::Client) -> Result<bool> {
+    let stamp = now();
+    let has_work = store.read(|db| {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM am_projection_cleanup WHERE (state='pending' AND not_before<=?) OR (state='running' AND lease_until<?))",
+            params![stamp, stamp],
+            |r| r.get::<_, bool>(0),
+        )?)
+    })?;
+    if !has_work {
+        return Ok(false);
+    }
     let leased=store.transaction(|db|{
         db.execute("UPDATE am_projection_cleanup SET state='pending',lease_token=NULL WHERE state='running' AND lease_until<?",[now()])?;
         let Some(mut row)=one(db,"SELECT * FROM am_projection_cleanup WHERE state='pending' AND not_before<=? ORDER BY updated_at LIMIT 1",[now()])? else{return Ok(None)};

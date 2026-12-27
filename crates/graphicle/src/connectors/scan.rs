@@ -355,7 +355,7 @@ fn base_url(worker: &Worker, connector: &Value) -> Result<String> {
         .get(kind)
         .cloned()
         .unwrap_or(default);
-    model::checked_url(&base)?;
+    model::checked_url_for(&base, model::is_hosted())?;
     Ok(base)
 }
 
@@ -380,6 +380,18 @@ async fn scan(worker: &Worker, job: &Job, connector: &Value, cursor: &mut Value)
             .flatten()
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
+        last_renewed: None,
+    };
+    let mut staged_bytes: usize = match cursor["staged_bytes"].as_u64() {
+        Some(bytes) => usize::try_from(bytes).unwrap_or(usize::MAX),
+        None => jobs::guarded_read(&worker.store, job, |db, _, _| {
+            let bytes: i64 = db.query_row(
+                "SELECT coalesce(sum(octet_length(content)),0) FROM am_connector_stage WHERE connector_id=? AND scan_id!=?",
+                params![s(connector, "id"), shelf(&scan)],
+                |r| r.get(0),
+            )?;
+            Ok(usize::try_from(bytes).unwrap_or(0))
+        })?,
     };
     // Whether the provider answered in this run, and its faults since.
     let mut answered = false;
@@ -552,9 +564,18 @@ async fn scan(worker: &Worker, job: &Job, connector: &Value, cursor: &mut Value)
             ensure_connector(db, connector)?;
             jobs::renew(db, job)?;
             match outcome {
-                Some(outcome) => {
-                    settle(db, connector, &scan, cursor, &item, id.as_deref(), outcome)?
-                }
+                Some(outcome) => settle(
+                    db,
+                    connector,
+                    &scan,
+                    cursor,
+                    SettleItem {
+                        item: &item,
+                        id: id.as_deref(),
+                        outcome,
+                    },
+                    &mut staged_bytes,
+                )?,
                 None => push(cursor, "deferred", json!(position)),
             }
             if again {
@@ -564,6 +585,7 @@ async fn scan(worker: &Worker, job: &Job, connector: &Value, cursor: &mut Value)
             } else {
                 cursor["index"] = json!(index + 1);
             }
+            cursor["staged_bytes"] = json!(staged_bytes);
             if position % ROOM_EVERY == ROOM_EVERY - 1 {
                 snapshot_room(db, connector, &scan)?;
             }
@@ -683,20 +705,28 @@ async fn read_item(
     Ok(Some(document))
 }
 
+struct SettleItem<'a> {
+    item: &'a Value,
+    id: Option<&'a str>,
+    outcome: Outcome,
+}
+
 /// Record one item's outcome in the store and the cursor.
 fn settle(
     db: &Connection,
     connector: &Value,
     scan: &str,
     cursor: &mut Value,
-    item: &Value,
-    id: Option<&str>,
-    outcome: Outcome,
+    settled: SettleItem<'_>,
+    staged_bytes: &mut usize,
 ) -> Result<()> {
+    let SettleItem { item, id, outcome } = settled;
     let repository = s(connector, "repository_id");
     let connector_id = s(connector, "id");
     match outcome {
-        Outcome::Read(Some(document)) => stage(db, connector, scan, &document)?,
+        Outcome::Read(Some(document)) => {
+            stage_with_bytes(db, connector, scan, &document, Some(staged_bytes))?
+        }
         Outcome::Read(None) => {}
         Outcome::Skipped(error, fate) => {
             let present = match id {

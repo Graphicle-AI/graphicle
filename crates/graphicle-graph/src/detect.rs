@@ -133,123 +133,168 @@ struct Walk {
 impl Detector {
     fn walk(
         &mut self,
-        dp: &Path,
-        in_memory: bool,
+        root_dp: &Path,
+        root_in_memory: bool,
         follow: bool,
         rules: &mut IgnoreState,
         state: &mut Walk,
         active: &mut HashSet<PathBuf>,
     ) -> Result<()> {
-        // The resolved directory only guards symlink cycles, which exist only
-        // when following links; otherwise it is never read.
-        let real = if follow {
-            fsutil::resolve_missing(dp).ok()
-        } else {
-            None
-        };
-        if follow
-            && let Some(real) = &real
-            && !active.insert(real.clone())
-        {
-            return Ok(());
+        const MAX_WALK_DEPTH: usize = 256;
+        enum Step {
+            Enter {
+                dp: PathBuf,
+                in_memory: bool,
+                depth: usize,
+            },
+            Leave(PathBuf),
         }
-        let entries = match fs::read_dir(dp) {
-            Ok(entries) => entries,
-            Err(error) => {
-                let target = fsutil::path_string(dp);
-                let message = io_compat::read_error(&error, dp);
-                state.walk_errors.push(format!("{target}: {message}"));
-                self.warnings.messages.push(format!("[graphicle] WARNING: could not scan {target} ({message}); its files are missing from this run's enumeration."));
-                if let Some(real) = &real {
-                    active.remove(real);
+        let mut stack = vec![Step::Enter {
+            dp: root_dp.to_path_buf(),
+            in_memory: root_in_memory,
+            depth: 0,
+        }];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Leave(real) => {
+                    active.remove(&real);
                 }
-                return Ok(());
-            }
-        };
-        let mut dirs = vec![];
-        for entry in entries {
-            match entry {
-                Ok(entry) => {
-                    // A link to another machine is skipped, not listed as a
-                    // file: later checks (ignore rules for folders, the
-                    // scan-root check) would follow it (GHSA-g6c9-j4vm-mwq4).
-                    if fsutil::entry_points_remote(&entry) {
+                Step::Enter {
+                    dp,
+                    in_memory,
+                    depth,
+                } => {
+                    if depth >= MAX_WALK_DEPTH {
                         continue;
                     }
-                    let path = entry.path();
-                    // `path.is_dir()` from the directory entry's type where it
-                    // is not a link (which it follows), sparing a stat per entry.
-                    let is_dir = match entry.file_type() {
-                        Ok(kind) if !kind.is_symlink() => kind.is_dir(),
-                        _ => path.is_dir(),
+                    // The resolved directory only guards symlink cycles, which exist only
+                    // when following links; otherwise it is never read.
+                    let real = if follow {
+                        fsutil::resolve_missing(&dp).ok()
+                    } else {
+                        None
                     };
-                    if is_dir {
-                        dirs.push(path);
-                    } else if (!ty::contains("_SKIP_FILES", &entry.file_name().to_string_lossy())
-                        // A skipped lock file that steers JS/TS resolution is
-                        // tracked outside the corpus (Graphify 0.9.122, #5533).
-                        || crate::watch::is_resolution_input(&path))
-                        && !ty::is_installed_rule_file(&path)
-                        && state.seen.insert(path.clone())
+                    if follow
+                        && let Some(real) = &real
+                        && !active.insert(real.clone())
                     {
-                        state.files.push(path);
+                        continue;
+                    }
+                    let entries = match fs::read_dir(&dp) {
+                        Ok(entries) => entries,
+                        Err(error) => {
+                            let target = fsutil::path_string(&dp);
+                            let message = io_compat::read_error(&error, &dp);
+                            state.walk_errors.push(format!("{target}: {message}"));
+                            self.warnings.messages.push(format!("[graphicle] WARNING: could not scan {target} ({message}); its files are missing from this run's enumeration."));
+                            if let Some(real) = &real {
+                                active.remove(real);
+                            }
+                            continue;
+                        }
+                    };
+                    if let Some(real) = real {
+                        stack.push(Step::Leave(real));
+                    }
+                    let mut dirs = vec![];
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => {
+                                // A link to another machine is skipped, not listed as a
+                                // file: later checks (ignore rules for folders, the
+                                // scan-root check) would follow it (GHSA-g6c9-j4vm-mwq4).
+                                if fsutil::entry_points_remote(&entry) {
+                                    continue;
+                                }
+                                let path = entry.path();
+                                // `path.is_dir()` from the directory entry's type where it
+                                // is not a link (which it follows), sparing a stat per entry.
+                                let is_dir = match entry.file_type() {
+                                    Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+                                    _ => path.is_dir(),
+                                };
+                                if is_dir {
+                                    dirs.push(path);
+                                } else if (!ty::contains_ignore_ascii_case(
+                                    "_SKIP_FILES",
+                                    &entry.file_name().to_string_lossy(),
+                                )
+                                    // A skipped lock file that steers JS/TS resolution is
+                                    // tracked outside the corpus (Graphify 0.9.122, #5533).
+                                    || crate::watch::is_resolution_input(&path))
+                                    && !ty::is_installed_rule_file(&path)
+                                    && state.seen.insert(path.clone())
+                                {
+                                    state.files.push(path);
+                                }
+                            }
+                            Err(error) => {
+                                let target = fsutil::path_string(&dp);
+                                let message = io_compat::read_error(&error, &dp);
+                                state.walk_errors.push(format!("{target}: {message}"));
+                                self.warnings.messages.push(format!("[graphicle] WARNING: could not scan {target} ({message}); its files are missing from this run's enumeration."));
+                            }
+                        }
+                    }
+                    if !in_memory {
+                        rules.load_directory(&dp, &mut self.warnings)?;
+                    }
+                    let mut next_children = Vec::new();
+                    for child in dirs {
+                        let name = child.file_name().unwrap_or_default().to_string_lossy();
+                        if !in_memory {
+                            let configured = state.configured_names.contains(name.as_ref())
+                                && fsutil::resolve_missing(&child)
+                                    .is_ok_and(|p| p == state.configured_output);
+                            // A linked worktree whose main checkout is also inside the scan
+                            // root is a second copy of the same repository (Graphify
+                            // 0.9.97, #4683).
+                            if configured
+                                || ty::is_noise_dir(&name, Some(&dp))
+                                || ig::linked_worktree_main_root(&child)
+                                    .is_some_and(|main| ig::resolves_under_root(&main, &rules.root))
+                            {
+                                state.noise.push(format!(
+                                    "{}{s}",
+                                    fsutil::path_string(&child),
+                                    s = std::path::MAIN_SEPARATOR
+                                ));
+                                continue;
+                            }
+                            if rules.is_scan_ignored(&child) {
+                                state.ignored.push(format!(
+                                    "{}{s}",
+                                    fsutil::path_string(&child),
+                                    s = std::path::MAIN_SEPARATOR
+                                ));
+                                continue;
+                            }
+                        }
+                        // In the memory folder too: a link there leading outside the
+                        // scan root is not walked (its files would all be refused).
+                        if follow
+                            && child.is_symlink()
+                            && !ig::resolves_under_root(&child, &rules.root)
+                        {
+                            state.sensitive.push(format!(
+                                "{} [symlink target outside scan root]",
+                                fsutil::path_string(&child)
+                            ));
+                            continue;
+                        }
+                        if follow || !child.is_symlink() {
+                            next_children.push(child);
+                        }
+                    }
+                    for child in next_children.into_iter().rev() {
+                        stack.push(Step::Enter {
+                            dp: child,
+                            in_memory,
+                            depth: depth + 1,
+                        });
                     }
                 }
-                Err(error) => {
-                    let target = fsutil::path_string(dp);
-                    let message = io_compat::read_error(&error, dp);
-                    state.walk_errors.push(format!("{target}: {message}"));
-                    self.warnings.messages.push(format!("[graphicle] WARNING: could not scan {target} ({message}); its files are missing from this run's enumeration."));
-                }
             }
-        }
-        if !in_memory {
-            rules.load_directory(dp, &mut self.warnings)?;
-        }
-        for child in dirs {
-            let name = child.file_name().unwrap_or_default().to_string_lossy();
-            if !in_memory {
-                let configured = state.configured_names.contains(name.as_ref())
-                    && fsutil::resolve_missing(&child).is_ok_and(|p| p == state.configured_output);
-                // A linked worktree whose main checkout is also inside the scan
-                // root is a second copy of the same repository (Graphify
-                // 0.9.97, #4683).
-                if configured
-                    || ty::is_noise_dir(&name, Some(dp))
-                    || ig::linked_worktree_main_root(&child)
-                        .is_some_and(|main| ig::resolves_under_root(&main, &rules.root))
-                {
-                    state.noise.push(format!(
-                        "{}{s}",
-                        fsutil::path_string(&child),
-                        s = std::path::MAIN_SEPARATOR
-                    ));
-                    continue;
-                }
-                if rules.is_scan_ignored(&child) {
-                    state.ignored.push(format!(
-                        "{}{s}",
-                        fsutil::path_string(&child),
-                        s = std::path::MAIN_SEPARATOR
-                    ));
-                    continue;
-                }
-            }
-            // In the memory folder too: a link there leading outside the
-            // scan root is not walked (its files would all be refused).
-            if follow && child.is_symlink() && !ig::resolves_under_root(&child, &rules.root) {
-                state.sensitive.push(format!(
-                    "{} [symlink target outside scan root]",
-                    fsutil::path_string(&child)
-                ));
-                continue;
-            }
-            if follow || !child.is_symlink() {
-                self.walk(&child, in_memory, follow, rules, state, active)?;
-            }
-        }
-        if let Some(real) = &real {
-            active.remove(real);
         }
         Ok(())
     }
@@ -432,7 +477,7 @@ impl Detector {
                     // These lock files can move JS/TS edges without changing
                     // source bytes: tracked for the manifest, outside the
                     // corpus (Graphify 0.9.122, #5533).
-                    if ty::contains(
+                    if ty::contains_ignore_ascii_case(
                         "_SKIP_FILES",
                         &p.file_name().unwrap_or_default().to_string_lossy(),
                     ) && crate::watch::is_resolution_input(p)

@@ -90,6 +90,7 @@ pub(crate) const FORWARDED_ENV: &[&str] = &[
     "GRAPHICLE_HOOK_STRICT_TTL",
     "GRAPHICLE_LIVE_CONTEXT_CACHE",
     "GRAPHICLE_LLM_TEMPERATURE",
+    "GRAPHICLE_MAX_AUDIO_DOWNLOAD_BYTES",
     "GRAPHICLE_MAX_AUDIO_SECONDS",
     "GRAPHICLE_MAX_CONTEXTS",
     "GRAPHICLE_MAX_GRAPH_BYTES",
@@ -191,8 +192,9 @@ type IndexedKey = (FileStamp, u8, Option<bool>, Option<bool>, usize);
 type Indexed = (Arc<Graph>, Arc<SearchIndex>);
 #[derive(Default)]
 struct Resident {
-    indexed: BTreeMap<IndexedKey, Indexed>,
-    graphs: BTreeMap<(FileStamp, usize), Arc<Graph>>,
+    clock: u64,
+    indexed: BTreeMap<IndexedKey, (u64, Indexed)>,
+    graphs: BTreeMap<(FileStamp, usize), (u64, Arc<Graph>)>,
 }
 /// Graphs a server keeps; entries of a file that changed are dropped when it
 /// is next loaded, and at most this many graphs of each kind stay resident.
@@ -231,19 +233,34 @@ pub fn shared_indexed(
         multigraph,
         crate::extractors::evidence::min_level(),
     );
-    if let Some(hit) = lock().indexed.get(&key) {
-        return Ok(hit.clone());
+    {
+        let mut resident = lock();
+        resident.clock = resident.clock.wrapping_add(1);
+        let tick = resident.clock;
+        if let Some((last, hit)) = resident.indexed.get_mut(&key) {
+            *last = tick;
+            return Ok(hit.clone());
+        }
     }
     let loaded = load()?;
     let mut resident = lock();
+    resident.clock = resident.clock.wrapping_add(1);
+    let tick = resident.clock;
     resident
         .indexed
         .retain(|k, _| k.0.path != key.0.path || k.0 == key.0);
     while resident.indexed.len() >= RESIDENT_GRAPHS {
-        let oldest = resident.indexed.keys().next().cloned().unwrap();
+        let Some(oldest) = resident
+            .indexed
+            .iter()
+            .min_by_key(|(_, (used, _))| *used)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
         resident.indexed.remove(&oldest);
     }
-    resident.indexed.insert(key, loaded.clone());
+    resident.indexed.insert(key, (tick, loaded.clone()));
     Ok(loaded)
 }
 /// [`crate::affected::load_graph`], served from the resident cache in a server.
@@ -256,19 +273,34 @@ pub fn shared_graph(path: &Path) -> Result<Arc<Graph>> {
         return load();
     };
     let key = (stamp, crate::extractors::evidence::min_level());
-    if let Some(hit) = lock().graphs.get(&key) {
-        return Ok(hit.clone());
+    {
+        let mut resident = lock();
+        resident.clock = resident.clock.wrapping_add(1);
+        let tick = resident.clock;
+        if let Some((last, hit)) = resident.graphs.get_mut(&key) {
+            *last = tick;
+            return Ok(hit.clone());
+        }
     }
     let loaded = load()?;
     let mut resident = lock();
+    resident.clock = resident.clock.wrapping_add(1);
+    let tick = resident.clock;
     resident
         .graphs
         .retain(|k, _| k.0.path != key.0.path || k.0 == key.0);
     while resident.graphs.len() >= RESIDENT_GRAPHS {
-        let oldest = resident.graphs.keys().next().cloned().unwrap();
+        let Some(oldest) = resident
+            .graphs
+            .iter()
+            .min_by_key(|(_, (used, _))| *used)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
         resident.graphs.remove(&oldest);
     }
-    resident.graphs.insert(key, loaded.clone());
+    resident.graphs.insert(key, (tick, loaded.clone()));
     Ok(loaded)
 }
 fn lock() -> std::sync::MutexGuard<'static, Resident> {
@@ -380,12 +412,12 @@ fn answer(request: &Value) -> Value {
     if MODE_FLAGS.iter().any(|f| a.flag(f)) {
         return decline("mode");
     }
-    // Requests are served one at a time, so the process's working directory
-    // and evidence level can be the caller's for the request's duration.
     let (Some(cwd), Ok(home)) = (request["cwd"].as_str(), std::env::current_dir()) else {
         return decline("request");
     };
-    if std::env::set_current_dir(cwd).is_err() {
+    if Path::new(cwd) != home
+        && crate::fsutil::path_key(Path::new(cwd)) != crate::fsutil::path_key(&home)
+    {
         return decline("cwd");
     }
     let level = usize::try_from(level).unwrap_or(usize::MAX);
@@ -401,7 +433,6 @@ fn answer(request: &Value) -> Value {
         (out, result)
     }));
     evidence.store(previous, Ordering::Relaxed);
-    let _ = std::env::set_current_dir(home);
     let Ok((out, result)) = run else {
         return decline("panic");
     };
@@ -522,7 +553,21 @@ mod transport {
         write_line(&stream, request, MAX_REQUEST).ok()?;
         read_line(&stream, MAX_RESPONSE)
     }
-    pub fn listen(path: &Path, answer: impl Fn(&Value) -> Value) -> Result<()> {
+    pub fn listen(path: &Path, answer: impl Fn(&Value) -> Value + Send + Sync) -> Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            use std::os::unix::fs::DirBuilderExt;
+            if let Ok(meta) = std::fs::metadata(parent) {
+                if !meta.is_dir() {
+                    return Err(format!("unsafe socket directory: {}", parent.display()).into());
+                }
+            } else {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .map_err(crate::Error::from)?;
+            }
+        }
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             if !meta.file_type().is_socket() {
                 return Err(format!("{} exists and is not a socket", path.display()).into());
@@ -539,26 +584,45 @@ mod transport {
             "[graphicle serve] answering CLI queries on {}",
             path.display()
         );
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            if !same_user(&stream) {
-                continue;
-            }
-            if stream
-                .set_read_timeout(Some(Duration::from_secs(30)))
-                .is_err()
-                || stream
-                    .set_write_timeout(Some(Duration::from_secs(30)))
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        const MAX_SOCKET_WORKERS: usize = 16;
+        std::thread::scope(|scope| {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                if !same_user(&stream) {
+                    continue;
+                }
+                if stream
+                    .set_read_timeout(Some(Duration::from_secs(30)))
                     .is_err()
-            {
-                continue;
+                    || stream
+                        .set_write_timeout(Some(Duration::from_secs(30)))
+                        .is_err()
+                {
+                    continue;
+                }
+                if active.load(std::sync::atomic::Ordering::Acquire) >= MAX_SOCKET_WORKERS {
+                    continue;
+                }
+                active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let active = active.clone();
+                let answer = &answer;
+                scope.spawn(move || {
+                    struct Guard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        }
+                    }
+                    let _guard = Guard(active);
+                    let Some(request) = read_line(&stream, MAX_REQUEST) else {
+                        return;
+                    };
+                    let reply = answer(&request);
+                    let _ = write_line(&stream, &reply, MAX_RESPONSE);
+                });
             }
-            let Some(request) = read_line(&stream, MAX_REQUEST) else {
-                continue;
-            };
-            let reply = answer(&request);
-            let _ = write_line(&stream, &reply, MAX_RESPONSE);
-        }
+        });
         Ok(())
     }
 }
@@ -571,7 +635,7 @@ mod transport {
     pub fn exchange(_path: &Path, _request: &Value) -> Option<Value> {
         None
     }
-    pub fn listen(_path: &Path, _answer: impl Fn(&Value) -> Value) -> Result<()> {
+    pub fn listen(_path: &Path, _answer: impl Fn(&Value) -> Value + Send + Sync) -> Result<()> {
         Err("serve --socket needs Unix domain sockets".into())
     }
 }
@@ -585,6 +649,8 @@ mod tests {
         const LEFT_OUT: &[&str] = &[
             "GRAPHICLE_SOCKET",
             "GRAPHICLE_MCP_API_KEY",
+            "GRAPHICLE_DATABASE_URL",
+            "GRAPHICLE_ALLOW_UNAUTHENTICATED_WILDCARD",
             "GRAPHICLE_SNAPSHOT_CODE",
             "GRAPHICLE_PACK_DIGESTS",
             "GRAPHICLE_SET_ORDER_CASES",

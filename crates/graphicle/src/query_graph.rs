@@ -168,9 +168,9 @@ fn key(repository: &str, episode: &str) -> Vec<u8> {
 }
 
 /// Whether `head`, the first bytes of a saved graph, carries `key` (the
-/// snapshot's own key check; it decodes nothing of the graph).
+/// snapshot's header-only key check; it decodes nothing of the graph).
 fn graph_key(head: &[u8], key: &[u8]) -> bool {
-    graphicle::snapshot::from_bytes(&head[..head.len().min(4096)], key).is_some()
+    graphicle::snapshot::has_key(&head[..head.len().min(4096)], key)
 }
 
 /// The saved graph and index of `episode`, when this build wrote one and it

@@ -36,20 +36,29 @@ fn define(parser: &str, name: &str) -> usize {
         .unwrap_or_else(|| panic!("{name} is not defined in parser.c"))
 }
 
-/// The lines a one-hunk unified diff removes and adds, context excluded.
-fn hunk(patch: &str) -> (String, String) {
-    assert_eq!(patch.lines().filter(|l| l.starts_with("@@")).count(), 1);
-    let (mut removed, mut added) = (String::new(), String::new());
-    for line in patch.lines().skip_while(|l| !l.starts_with("@@")).skip(1) {
-        if let Some(text) = line.strip_prefix('-') {
-            removed.push_str(text);
-            removed.push('\n');
-        } else if let Some(text) = line.strip_prefix('+') {
-            added.push_str(text);
-            added.push('\n');
+/// `text` with every hunk of `patch` taken back.
+fn without(text: &str, patch: &str) -> String {
+    let mut text = text.to_string();
+    for hunk in patch.split("\n@@ ").skip(1) {
+        let (mut before, mut after) = (String::new(), String::new());
+        for line in hunk.lines().skip(1) {
+            if line.is_empty() {
+                continue;
+            }
+            let (sign, line) = line.split_at(1);
+            if sign != "+" {
+                before.push_str(line);
+                before.push('\n');
+            }
+            if sign != "-" {
+                after.push_str(line);
+                after.push('\n');
+            }
         }
+        assert_eq!(text.matches(&after).count(), 1, "{hunk}");
+        text = text.replacen(&after, &before, 1);
     }
-    (removed, added)
+    text
 }
 
 /// Two grammar libraries in one binary can define the same
@@ -95,11 +104,16 @@ fn the_vendored_python_grammar_is_the_published_one_plus_the_patch() {
         sha256(patch.as_bytes()),
         patched["patch_sha256"].as_str().unwrap()
     );
-    let (removed, added) = hunk(&patch);
-    let scanner = std::fs::read_to_string(vendor().join("grammar/scanner.c")).unwrap();
-    assert_eq!(scanner.matches(&added).count(), 1);
-    assert_eq!(scanner.matches(&removed).count(), 0);
-    let published = scanner.replacen(&added, &removed, 1);
+    let mut scanner = std::fs::read_to_string(vendor().join("grammar/scanner.c")).unwrap();
+    if let Some(hardening_name) = patched["hardening_patch"].as_str() {
+        let hardening = std::fs::read_to_string(vendor().join(hardening_name)).unwrap();
+        assert_eq!(
+            sha256(hardening.as_bytes()),
+            patched["hardening_patch_sha256"].as_str().unwrap()
+        );
+        scanner = without(&scanner, &hardening);
+    }
+    let published = without(&scanner, &patch);
     assert_eq!(
         sha256(published.as_bytes()),
         patched["upstream_sha256"].as_str().unwrap()

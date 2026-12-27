@@ -341,12 +341,6 @@ async fn a_change_is_reviewed_and_its_comments_checked() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_only_review_answers_without_writing_the_spend_log() {
-    if graphicle_runtime::db::postgres_configured() {
-        eprintln!(
-            "skipped: read-only mode opens SQLite data folders; GRAPHICLE_DATABASE_URL is set"
-        );
-        return;
-    }
     let mock = Mock::default();
     *mock.reply.lock().unwrap() = reply();
     let (url, server) = serve(mock.clone()).await;
@@ -411,12 +405,6 @@ async fn read_only_review_answers_without_writing_the_spend_log() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_only_review_with_a_day_cap_is_refused_before_sending() {
-    if graphicle_runtime::db::postgres_configured() {
-        eprintln!(
-            "skipped: read-only mode opens SQLite data folders; GRAPHICLE_DATABASE_URL is set"
-        );
-        return;
-    }
     let mock = Mock::default();
     *mock.reply.lock().unwrap() = reply();
     let (url, server) = serve(mock.clone()).await;
@@ -569,4 +557,85 @@ async fn a_head_not_checked_out_and_an_empty_change_make_no_call() {
     assert_eq!(report["files"][0]["status"], "deleted");
     assert!(mock.requests.lock().unwrap().is_empty());
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ignore_db_profiles_env_skips_poisoned_am_model_profiles_row() {
+    let mock = Mock::default();
+    *mock.reply.lock().unwrap() = reply();
+    let (url, server) = serve(mock.clone()).await;
+    let poisoned_mock = Mock::default();
+    let (poisoned_url, poisoned_server) = serve(poisoned_mock.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    models(root, &url);
+    let (project, base, _) = repository(root, "");
+    let synced =
+        run_without_inherited_read_only(root, &project, &["sync", project.to_str().unwrap()]).await;
+    assert!(
+        synced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&synced.stderr)
+    );
+
+    // Poison `am_model_profiles` with a colliding `spark` profile pointing at a
+    // different endpoint; with `GRAPHICLE_IGNORE_DB_PROFILES=1`, `--config` wins.
+    {
+        let store = graphicle_runtime::store::Store::open(root.join("data")).unwrap();
+        let session = graphicle_runtime::local::session(&store, false).unwrap();
+        let poisoned = json!({
+            "protocol": "responses",
+            "base_url": poisoned_url,
+            "model": "poisoned-model",
+            "input_limit": 60_000,
+            "output_limit": 4_000
+        });
+        store
+            .connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO am_model_profiles VALUES(?,?,?,1,0)",
+                graphicle_runtime::params![session.workspace, "spark", poisoned.to_string()],
+            )
+            .unwrap();
+    }
+
+    let (root_owned, cwd_owned) = (root.to_path_buf(), project.clone());
+    let base_arg = base.clone();
+    let reviewed = tokio::task::spawn_blocking(move || {
+        let mut command = graphicle_command(
+            &root_owned,
+            &cwd_owned,
+            &[
+                "review".into(),
+                "--base".into(),
+                base_arg,
+                "--model".into(),
+                "spark".into(),
+                "--format".into(),
+                "json".into(),
+                "--budget".into(),
+                "6000".into(),
+            ],
+        );
+        command
+            .env_remove("GRAPHICLE_READ_ONLY")
+            .env("GRAPHICLE_IGNORE_DB_PROFILES", "1");
+        crate::fork_guard::spawn(&mut command)
+            .unwrap()
+            .wait_with_output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let report = printed(&reviewed);
+    assert!(reviewed.status.success(), "{report}");
+    assert_eq!(report["result"], "reviewed");
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+    assert!(
+        poisoned_mock.requests.lock().unwrap().is_empty(),
+        "poisoned DB profile should have been ignored"
+    );
+    server.abort();
+    poisoned_server.abort();
 }

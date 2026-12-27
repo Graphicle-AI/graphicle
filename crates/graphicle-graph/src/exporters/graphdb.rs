@@ -30,7 +30,11 @@ pub fn safe_relation(raw: &str) -> String {
             }
         })
         .collect::<String>();
-    if s.is_empty() { "RELATED_TO".into() } else { s }
+    if s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+        s
+    } else {
+        "RELATED_TO".into()
+    }
 }
 pub fn capitalize(raw: &str) -> String {
     let mut chars = raw.chars();
@@ -49,7 +53,11 @@ pub fn safe_label(raw: &str) -> String {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect::<String>();
-    if s.is_empty() { "Entity".into() } else { s }
+    if s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+        s
+    } else {
+        "Entity".into()
+    }
 }
 fn props(attrs: &crate::record::Attributes) -> Map<String, Value> {
     attrs
@@ -213,29 +221,46 @@ pub fn push_to_neo4j(
     })
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct FalkorConnection {
     pub host: String,
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
 }
+impl std::fmt::Debug for FalkorConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FalkorConnection")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
 pub fn falkor_connection(
     uri: &str,
     user: Option<&str>,
     password: Option<&str>,
 ) -> Result<FalkorConnection> {
-    let uri = if uri.contains("://") {
-        uri.to_owned()
+    let trimmed = uri.trim();
+    let uri = if trimmed.contains("://") {
+        trimmed.to_owned()
     } else {
-        format!("redis://{uri}")
+        format!("redis://{trimmed}")
     };
     let parsed = reqwest::Url::parse(&uri).map_err(crate::Error::parse)?;
+    if !matches!(parsed.scheme(), "redis" | "rediss" | "falkordb") {
+        return Err(format!("Unsupported FalkorDB URI scheme: {}", parsed.scheme()).into());
+    }
     let host = parsed
         .host_str()
-        .unwrap_or("localhost")
+        .unwrap_or("")
         .trim_matches(['[', ']'])
         .to_owned();
+    if host.is_empty() {
+        return Err("FalkorDB URI must include a host".into());
+    }
     let password = password.filter(|s| !s.is_empty());
     let username = if !parsed.username().is_empty() {
         Some(parsed.username())
@@ -254,7 +279,26 @@ pub fn falkor_connection(
 // values and map keys are quoted identifiers, never interpolated Cypher code.
 pub fn stringify_param_value(value: &Value) -> Result<String> {
     Ok(match value {
-        Value::String(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+        Value::String(s) => {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for c in s.chars() {
+                match c {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\0' => out.push_str("\\u0000"),
+                    c if (c as u32) < 0x20 || c == '\x7f' => {
+                        out.push_str(&format!("\\u{:04x}", c as u32));
+                    }
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
         Value::Null => "null".into(),
         Value::Array(values) => format!(
             "[{}]",
@@ -270,8 +314,8 @@ pub fn stringify_param_value(value: &Value) -> Result<String> {
                 if k.is_empty() {
                     return Err("Cypher map key cannot be empty".into());
                 }
-                if k.contains('`') {
-                    return Err("Cypher map key cannot contain a backtick (FalkorDB does not support escaped backticks in identifiers)".into());
+                if k.contains('`') || k.chars().any(|c| c.is_control()) {
+                    return Err("Cypher map key cannot contain a backtick or control characters (FalkorDB does not support escaped backticks in identifiers)".into());
                 }
                 parts.push(format!("`{k}`:{}", stringify_param_value(v)?))
             }
@@ -286,9 +330,9 @@ pub fn params_header(params: &Value) -> Result<String> {
     }
     let mut out = "CYPHER ".to_owned();
     for (k, v) in params.as_object().ok_or("params must be an object")? {
-        if k.is_empty() || k.contains('`') {
+        if k.is_empty() || k.contains('`') || k.chars().any(|c| c.is_control()) {
             return Err(
-                "Cypher parameter name must be nonempty and cannot contain a backtick".into(),
+                "Cypher parameter name must be nonempty and cannot contain a backtick or control characters".into(),
             );
         }
         out.push_str(&format!("`{k}`={} ", stringify_param_value(v)?));
@@ -303,6 +347,12 @@ pub fn push_to_falkordb(
     communities: &Communities,
     graph_name: &str,
 ) -> Result<PushCounts> {
+    if uri.trim().to_ascii_lowercase().starts_with("rediss://") {
+        return Err(
+            "rediss:// TLS is not enabled in the redis client build; refusing plaintext downgrade"
+                .into(),
+        );
+    }
     let endpoint = falkor_connection(uri, user, password)?;
     let info = redis::ConnectionInfo {
         addr: redis::ConnectionAddr::Tcp(endpoint.host, endpoint.port),

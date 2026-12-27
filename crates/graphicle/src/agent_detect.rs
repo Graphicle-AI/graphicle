@@ -282,29 +282,43 @@ pub fn graphify_name(name: &str) -> bool {
 /// lines that end it. Whatever follows the section is never part of it.
 pub fn graphify_section(text: &str) -> Option<(usize, usize)> {
     let lines: Vec<&str> = text.split('\n').collect();
-    let start = lines
-        .iter()
-        .position(|line| line.trim().eq_ignore_ascii_case("## graphify"))?;
-    let mut fence: Option<&str> = None;
+    let mut outer_fence: Option<(char, usize)> = None;
+    let mut start = None;
+    for (i, line) in lines.iter().enumerate() {
+        if let Some((mark, run)) = outer_fence {
+            if crate::agent_instructions::is_fence_close(line, mark, run) {
+                outer_fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = crate::agent_instructions::parse_fence_open(line) {
+            outer_fence = Some(open);
+            continue;
+        }
+        if line.trim().eq_ignore_ascii_case("## graphify") {
+            start = Some(i);
+            break;
+        }
+    }
+    let start = start?;
+    let mut fence: Option<(char, usize)> = None;
     let mut end = lines.len();
     for (i, line) in lines.iter().enumerate().skip(start + 1) {
-        let trimmed = line.trim_start();
-        let marker = ["```", "~~~"]
-            .into_iter()
-            .find(|marker| trimmed.starts_with(marker));
-        match (fence, marker) {
-            (Some(open), Some(marker)) if marker == open => {
+        if let Some((mark, run)) = fence {
+            if crate::agent_instructions::is_fence_close(line, mark, run) {
                 fence = None;
-                continue;
             }
-            (Some(_), _) => continue,
-            (None, Some(marker)) => {
-                fence = Some(marker);
-                continue;
-            }
-            (None, None) => {}
+            continue;
         }
-        if line.starts_with("# ") || line.starts_with("## ") || trimmed.starts_with("<!--") {
+        if let Some(open) = crate::agent_instructions::parse_fence_open(line) {
+            fence = Some(open);
+            continue;
+        }
+        let no_indent = line.trim_start_matches(' ');
+        let indent = line.len() - no_indent.len();
+        if (indent <= 3 && (no_indent.starts_with("# ") || no_indent.starts_with("## ")))
+            || line.trim_start().starts_with("<!--")
+        {
             end = i;
             break;
         }
@@ -368,13 +382,7 @@ impl Graphify {
 /// VS Code's `mcp.json`), `None` when it is missing, too large or not a
 /// JSON object.
 pub fn json_file(path: &Path) -> Option<Value> {
-    if path.is_symlink() {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() > 16 * 1024 * 1024 {
-        return None;
-    }
+    let bytes = crate::agent_files::read_no_follow_bounded(path, 16 * 1024 * 1024).ok()?;
     crate::json_edit::parse(std::str::from_utf8(&bytes).ok()?).filter(Value::is_object)
 }
 
@@ -429,7 +437,7 @@ pub fn detect_graphify(env: &Environment, folder: &Path) -> Graphify {
         }
     }
     if let Some(file) = env.codex_config()
-        && let Ok(text) = std::fs::read_to_string(&file)
+        && let Ok(text) = crate::agent_files::read_no_follow_string_bounded(&file, 4 * 1024 * 1024)
     {
         for table in crate::codex_config::tables(&text) {
             if graphify_name(&table.name) {

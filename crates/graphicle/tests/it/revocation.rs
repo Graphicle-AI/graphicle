@@ -608,3 +608,89 @@ fn revocation_matches_credential_ids_exactly_not_as_substrings() {
         StatusCode::FORBIDDEN
     );
 }
+
+/// R1-PG2: `graphicle_json_path` unquotes `'$."jira"'` and `credential_sources`
+/// matches `'domain'` grants via verified provider emails on both SQLite and
+/// PostgreSQL.
+#[test]
+fn revocation_includes_jira_and_domain_grants_in_credential_sources() {
+    let f = Fixture::new();
+    let (cred_id, _token) = f.grant("reader");
+    let secret = f
+        .store
+        .put_credential(
+            &f.workspace,
+            &f.owner,
+            &json!({"name":"jira-token","value":"tok"}),
+        )
+        .unwrap();
+    let secret_ref = s(&secret, "credential_ref").to_string();
+    let connector = f
+        .store
+        .connector_add(
+            &f.workspace,
+            &f.owner,
+            &f.args(json!({"name":"Jira","kind":"jira","credential_ref":secret_ref,"config":{"base_url":"https://example.atlassian.net","jql":"project = PROJ","acl":{"workspace_readers":false,"credentials":[]}}})),
+        )
+        .unwrap();
+    let connector_id = s(&connector, "id").to_string();
+    let db = f.store.connect().unwrap();
+    let content = "Domain-scoped Jira issue";
+    let generation = 1i64;
+    db.execute(
+        "INSERT INTO am_connector_docs(connector_id,id,content,sha256,metadata,acl,present,generation) VALUES(?,?,?,?,?,?,1,?)",
+        graphicle_runtime::params![
+            connector_id,
+            "PROJ-1",
+            content,
+            graphicle_memory::text::sha256(content.as_bytes()),
+            json!({"title":"Jira Issue"}).to_string(),
+            json!({"workspace_readers":false,"credentials":[]}).to_string(),
+            generation
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO am_source_permissions VALUES(?,?,?,?,1,?)",
+        graphicle_runtime::params![
+            connector_id,
+            "PROJ-1",
+            json!([{"type":"domain","domain":"example.com"}]).to_string(),
+            graphicle_runtime::now(),
+            generation
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO am_provider_identities VALUES(?,?,?,?,?)",
+        graphicle_runtime::params![
+            f.workspace,
+            "atlassian",
+            "acct-1",
+            cred_id,
+            graphicle_runtime::now()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO am_provider_emails VALUES(?,?,?,?,?)",
+        graphicle_runtime::params![
+            f.workspace,
+            "atlassian",
+            "acct-1",
+            "Alice@EXAMPLE.COM",
+            graphicle_runtime::now()
+        ],
+    )
+    .unwrap();
+    let expected = format!("connector:{connector_id}:PROJ-1");
+    assert_eq!(
+        graphicle_runtime::store::credential_sources(&db, &f.workspace, &cred_id).unwrap(),
+        vec![expected.clone()]
+    );
+    drop(db);
+
+    let revoked = f.store.revoke(&f.workspace, &f.owner, &cred_id).unwrap();
+    assert_eq!(revoked["revoked"], true);
+    assert_eq!(revoked["sources"], json!([expected]));
+}

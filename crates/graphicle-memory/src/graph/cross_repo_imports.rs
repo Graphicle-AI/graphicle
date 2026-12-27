@@ -2275,6 +2275,13 @@ pub fn sources_below(root: &Path) -> impl Fn(&str) -> Option<String> + '_ {
 /// and `..` spelt with `\`.
 pub(crate) fn join_below(root: &Path, relpath: &str) -> Option<std::path::PathBuf> {
     use std::path::Component;
+    if relpath.is_empty() || relpath.starts_with(['/', '\\']) {
+        return None;
+    }
+    #[cfg(not(windows))]
+    if relpath.contains('\\') {
+        return None;
+    }
     Path::new(relpath)
         .components()
         .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
@@ -2327,12 +2334,6 @@ struct Importer<'a> {
     owners: Owners<'a>,
 }
 
-/// A repository whose exports imports are linked against.
-struct Exporter<'a> {
-    index: &'a ExportIndex,
-    owners: Owners<'a>,
-}
-
 impl Importer<'_> {
     fn constraint(&self, ecosystem: Ecosystem, package: &str) -> Option<String> {
         let key = match ecosystem {
@@ -2378,6 +2379,193 @@ fn package_name_of(ecosystem: Ecosystem, module_path: &str) -> String {
     }
 }
 
+/// Repository-relative paths of importing files whose source text [`link`]
+/// will ask its `source_of` loader for. Callers backed by a remote store can
+/// batch-load these blobs ahead of [`link`] in one round trip instead of one
+/// query per file.
+pub fn importing_relpaths(graph: &Graph) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    let nodes = graph.nodes();
+    for (source, target, edge) in graph.iter_edges() {
+        let relation = attr(&edge.attributes, "relation").unwrap_or("");
+        if !IMPORT_RELATIONS.contains(&relation) || !is_external(&nodes[target]) {
+            continue;
+        }
+        if let Some(relpath) = node_relpath(&nodes[source].attributes)
+            && Ecosystem::of_file(&relpath).is_some()
+        {
+            paths.insert(relpath);
+        }
+    }
+    paths
+}
+
+/// Pre-indexed view over a workspace's [`ExportIndex`] set. Built once per
+/// workspace linking pass so linking many repositories avoids cloning indexes
+/// and resolves package claims and stub-id recovery in O(1) per import.
+pub struct ExportLookup<'a> {
+    indexes: Vec<&'a ExportIndex>,
+    roots: HashMap<(Ecosystem, &'a str), Vec<(usize, usize)>>,
+    recover_python: HashMap<String, Vec<(usize, &'a str)>>,
+    recover_node: HashMap<&'a str, Vec<(usize, &'a str)>>,
+    recover_go: HashMap<String, Vec<(usize, &'a str)>>,
+}
+
+impl<'a> ExportLookup<'a> {
+    /// Index a contiguous slice of export indexes.
+    pub fn from_slice(indexes: &'a [ExportIndex]) -> Self {
+        Self::from_refs(indexes.iter().collect())
+    }
+
+    /// Index a workspace's export indexes by reference (zero cloning).
+    pub fn from_refs(indexes: Vec<&'a ExportIndex>) -> Self {
+        let mut roots: HashMap<(Ecosystem, &'a str), Vec<(usize, usize)>> = HashMap::new();
+        let mut recover_python: HashMap<String, Vec<(usize, &'a str)>> = HashMap::new();
+        let mut recover_node: HashMap<&'a str, Vec<(usize, &'a str)>> = HashMap::new();
+        let mut recover_go: HashMap<String, Vec<(usize, &'a str)>> = HashMap::new();
+        for (repo_idx, index) in indexes.iter().enumerate() {
+            let mut has_python = false;
+            let mut has_node = false;
+            let mut has_go = false;
+            for (pkg_idx, pkg) in index.packages.iter().enumerate() {
+                match pkg.ecosystem {
+                    Ecosystem::Python => has_python = true,
+                    Ecosystem::Node => has_node = true,
+                    Ecosystem::Go => has_go = true,
+                }
+                for root in &pkg.import_roots {
+                    roots
+                        .entry((pkg.ecosystem, root.as_str()))
+                        .or_default()
+                        .push((repo_idx, pkg_idx));
+                }
+            }
+            for (module_path, export) in &index.modules {
+                let (in_python, in_node, in_go) = match Ecosystem::of_file(&export.relpath) {
+                    Some(Ecosystem::Python) => (has_python, false, false),
+                    Some(Ecosystem::Node) => (false, has_node, false),
+                    Some(Ecosystem::Go) => (false, false, has_go),
+                    None => {
+                        let claimed_python =
+                            has_python && index.claims(Ecosystem::Python, module_path).is_some();
+                        let claimed_node =
+                            has_node && index.claims(Ecosystem::Node, module_path).is_some();
+                        let claimed_go =
+                            has_go && index.claims(Ecosystem::Go, module_path).is_some();
+                        if claimed_python || claimed_node || claimed_go {
+                            (claimed_python, claimed_node, claimed_go)
+                        } else {
+                            (has_python, has_node, has_go)
+                        }
+                    }
+                };
+                if in_python {
+                    recover_python
+                        .entry(module_path.replace('.', "_"))
+                        .or_default()
+                        .push((repo_idx, module_path.as_str()));
+                }
+                if in_node {
+                    recover_node
+                        .entry(module_path.as_str())
+                        .or_default()
+                        .push((repo_idx, module_path.as_str()));
+                }
+                if in_go {
+                    recover_go
+                        .entry(format!("go_pkg_{}", sanitize_go_id(module_path)))
+                        .or_default()
+                        .push((repo_idx, module_path.as_str()));
+                }
+            }
+        }
+        Self {
+            indexes,
+            roots,
+            recover_python,
+            recover_node,
+            recover_go,
+        }
+    }
+
+    fn claimants(
+        &self,
+        ecosystem: Ecosystem,
+        module_path: &str,
+        exclude_repo: &str,
+    ) -> Vec<(&'a ExportIndex, &'a PackageIdentity)> {
+        let sep = match ecosystem {
+            Ecosystem::Python => b'.',
+            Ecosystem::Node | Ecosystem::Go => b'/',
+        };
+        let mut by_repo: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut consider = |prefix: &str| {
+            if let Some(entries) = self.roots.get(&(ecosystem, prefix)) {
+                for &(repo_idx, pkg_idx) in entries {
+                    if self.indexes[repo_idx].repo == exclude_repo {
+                        continue;
+                    }
+                    by_repo
+                        .entry(repo_idx)
+                        .and_modify(|existing| {
+                            if pkg_idx < *existing {
+                                *existing = pkg_idx;
+                            }
+                        })
+                        .or_insert(pkg_idx);
+                }
+            }
+        };
+        consider(module_path);
+        for (pos, &byte) in module_path.as_bytes().iter().enumerate() {
+            if byte == sep {
+                consider(&module_path[..pos]);
+            }
+        }
+        by_repo
+            .into_iter()
+            .map(|(repo_idx, pkg_idx)| {
+                let index = self.indexes[repo_idx];
+                (index, &index.packages[pkg_idx])
+            })
+            .collect()
+    }
+
+    fn recover_specs(
+        &self,
+        ecosystem: Ecosystem,
+        exclude_repo: &str,
+        target_id: &str,
+        target_label: &str,
+    ) -> Vec<ImportSpec> {
+        let mut matches: BTreeSet<String> = BTreeSet::new();
+        let hits = match ecosystem {
+            Ecosystem::Python => self.recover_python.get(target_id),
+            Ecosystem::Node => self.recover_node.get(target_label),
+            Ecosystem::Go => self.recover_go.get(target_id),
+        };
+        if let Some(entries) = hits {
+            for &(repo_idx, module_path) in entries {
+                if self.indexes[repo_idx].repo != exclude_repo {
+                    matches.insert(module_path.to_string());
+                }
+            }
+        }
+        if matches.is_empty() && ecosystem == Ecosystem::Node && !target_label.is_empty() {
+            matches.insert(target_label.to_string());
+        }
+        matches
+            .into_iter()
+            .map(|module| ImportSpec {
+                module,
+                shape: ImportShape::Whole,
+                line: 0,
+                alias: None,
+            })
+            .collect()
+    }
+}
+
 /// Link every external import of `graph` (repository `repo`) against
 /// `indexes`. `manifests` are the importing repository's own manifests (for
 /// declared dependency constraints); `source_of` supplies importing file text.
@@ -2389,6 +2577,20 @@ pub fn link(
     indexes: &[ExportIndex],
     source_of: &SourceLoader<'_>,
 ) -> LinkReport {
+    let lookup = ExportLookup::from_slice(indexes);
+    link_with_lookup(graph, repo, episode, manifests, &lookup, source_of)
+}
+
+/// [`link`] using a pre-built [`ExportLookup`] shared across every importer
+/// in a workspace linking pass.
+pub fn link_with_lookup(
+    graph: &Graph,
+    repo: &str,
+    episode: Option<&str>,
+    manifests: &[PackageManifest],
+    lookup: &ExportLookup<'_>,
+    source_of: &SourceLoader<'_>,
+) -> LinkReport {
     let packages = package_identities(manifests);
     let importer = Importer {
         repo,
@@ -2396,15 +2598,6 @@ pub fn link(
         packages: &packages,
         owners: Owners::of(&packages),
     };
-    let exporters: Vec<Exporter<'_>> = indexes
-        .iter()
-        .filter(|i| i.repo != repo)
-        .map(|index| Exporter {
-            index,
-            owners: Owners::of(&index.packages),
-        })
-        .collect();
-    let mut recovery: HashMap<Ecosystem, Recovery<'_>> = HashMap::new();
     let mut report = LinkReport {
         repo: repo.to_string(),
         episode: episode.map(str::to_string),
@@ -2467,17 +2660,14 @@ pub fn link(
         };
         let recovered = candidates.is_empty();
         let candidates = if recovered {
-            recovery
-                .entry(ecosystem)
-                .or_insert_with(|| Recovery::of(ecosystem, &exporters))
-                .specs(&target_id, &target_label)
+            lookup.recover_specs(ecosystem, repo, &target_id, &target_label)
         } else {
             candidates
         };
         for spec in candidates {
             resolve_spec(
                 &importer,
-                &exporters,
+                lookup,
                 ecosystem,
                 &from,
                 &spec,
@@ -2491,57 +2681,10 @@ pub fn link(
     report
 }
 
-/// Without source text the module path is recovered from the stub id when
-/// exactly one exported module path maps onto it: the exported module paths
-/// by the stub's id (Node: its label).
-struct Recovery<'a> {
-    ecosystem: Ecosystem,
-    modules: HashMap<String, BTreeSet<&'a str>>,
-}
-
-impl<'a> Recovery<'a> {
-    fn of(ecosystem: Ecosystem, exporters: &[Exporter<'a>]) -> Self {
-        let mut modules: HashMap<String, BTreeSet<&str>> = HashMap::new();
-        for module_path in exporters.iter().flat_map(|e| e.index.modules.keys()) {
-            let key = match ecosystem {
-                Ecosystem::Python => module_path.replace('.', "_"),
-                Ecosystem::Node => module_path.clone(),
-                Ecosystem::Go => format!("go_pkg_{}", sanitize_go_id(module_path)),
-            };
-            modules.entry(key).or_default().insert(module_path);
-        }
-        Self { ecosystem, modules }
-    }
-
-    fn specs(&self, target_id: &str, target_label: &str) -> Vec<ImportSpec> {
-        let node = self.ecosystem == Ecosystem::Node;
-        let key = if node { target_label } else { target_id };
-        let mut matches: Vec<&str> = self
-            .modules
-            .get(key)
-            .into_iter()
-            .flatten()
-            .copied()
-            .collect();
-        if matches.is_empty() && node && !target_label.is_empty() {
-            matches.push(target_label);
-        }
-        matches
-            .into_iter()
-            .map(|module| ImportSpec {
-                module: module.to_string(),
-                shape: ImportShape::Whole,
-                line: 0,
-                alias: None,
-            })
-            .collect()
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn resolve_spec(
     importer: &Importer<'_>,
-    exporters: &[Exporter<'_>],
+    lookup: &ExportLookup<'_>,
     ecosystem: Ecosystem,
     from: &EdgeEnd,
     spec: &ImportSpec,
@@ -2583,13 +2726,7 @@ fn resolve_spec(
             });
         }
     };
-    let claimants: Vec<(&ExportIndex, &PackageIdentity)> = exporters
-        .iter()
-        .filter_map(|exporter| {
-            let owner = exporter.owners.find(ecosystem, &spec.module)?;
-            Some((exporter.index, exporter.index.packages.get(owner)?))
-        })
-        .collect();
+    let claimants = lookup.claimants(ecosystem, &spec.module, importer.repo);
     if claimants.is_empty() {
         let declared = importer.declares(ecosystem, &package);
         if !declared {
@@ -3966,5 +4103,349 @@ mod tests {
         let index = dispatch(&json!({"operation": "cross_repo.exports", "graph": a.to_node_link("links"), "repo": "repo-a", "manifests": a_manifests})).unwrap();
         let index: ExportIndex = serde_json::from_value(index).unwrap();
         assert!(index.modules.contains_key("alib.core"));
+    }
+
+    #[test]
+    fn importing_relpaths_matches_source_loader_queries() {
+        let (a, a_manifests) = alib("1.2.0");
+        let (b, b_manifests, sources) = bapp(">=1");
+        let index_a = exports(&a, "repo-a", Some("ep-a"), &a_manifests);
+        let precomputed = importing_relpaths(&b);
+        let queried = std::cell::RefCell::new(BTreeSet::new());
+        let loader = |relpath: &str| -> Option<String> {
+            queried.borrow_mut().insert(relpath.to_string());
+            sources.get(relpath).cloned()
+        };
+        let report = link(
+            &b,
+            "repo-b",
+            Some("ep-b"),
+            &b_manifests,
+            &[index_a],
+            &loader,
+        );
+        assert!(!report.edges.is_empty());
+        assert_eq!(precomputed, queried.into_inner());
+    }
+
+    #[test]
+    fn exports_indexes_many_files_and_nodes_in_linear_pass() {
+        let mut graph = Graph::new(true, true);
+        let file_count = 400;
+        let syms_per_file = 8;
+        for f in 0..file_count {
+            let pkg_dir = format!("pkg/p{f:03}");
+            let relpath = format!("{pkg_dir}/mod.go");
+            graph
+                .add_node(
+                    json!(format!("file_{f}")),
+                    json!({
+                        "label": "mod.go",
+                        "kind": "file",
+                        "source_file": relpath,
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )
+                .unwrap();
+            for s in 0..syms_per_file {
+                graph
+                    .add_node(
+                        json!(format!("sym_{f}_{s}")),
+                        json!({
+                            "label": format!("Exported{f}_{s}"),
+                            "kind": "function",
+                            "source_file": relpath,
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    )
+                    .unwrap();
+                graph
+                    .add_node(
+                        json!(format!("priv_{f}_{s}")),
+                        json!({
+                            "label": format!("private{f}_{s}"),
+                            "kind": "function",
+                            "source_file": relpath,
+                        })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    )
+                    .unwrap();
+            }
+        }
+        let manifests = vec![PackageManifest::new(
+            "go.mod",
+            "module example.com/large\n\ngo 1.24\n",
+        )];
+        let index = exports(&graph, "repo-large", Some("ep-1"), &manifests);
+        assert_eq!(index.modules.len(), file_count);
+        for f in [0, file_count / 2, file_count - 1] {
+            let module = index
+                .modules
+                .get(&format!("example.com/large/pkg/p{f:03}"))
+                .expect("module exported");
+            assert_eq!(module.symbols.len(), syms_per_file);
+            assert!(module.symbols.contains_key(&format!("Exported{f}_0")));
+            assert!(!module.symbols.contains_key(&format!("private{f}_0")));
+        }
+    }
+
+    #[test]
+    fn export_lookup_matches_link_and_excludes_self() {
+        let (a, a_manifests) = alib("1.2.0");
+        let (b, b_manifests, sources) = bapp(">=1");
+        let index_a = exports(&a, "repo-a", Some("ep-a"), &a_manifests);
+        let index_b = exports(&b, "repo-b", Some("ep-b"), &b_manifests);
+
+        // Add 60 extra Go/Python/Node repos to exercise multi-repo lookup and recovery.
+        let mut all_indexes = vec![index_a, index_b];
+        for i in 0..60 {
+            let mut g = Graph::new(true, true);
+            g.add_node(
+                json!(format!("go_file_{i}")),
+                json!({
+                    "label": "api.go",
+                    "kind": "file",
+                    "source_file": format!("pkg{i}/api.go"),
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap();
+            g.add_node(
+                json!(format!("go_sym_{i}")),
+                json!({
+                    "label": format!("Serve{i}"),
+                    "kind": "function",
+                    "source_file": format!("pkg{i}/api.go"),
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap();
+            let m = vec![PackageManifest::new(
+                "go.mod",
+                format!("module example.com/svc{i}\n"),
+            )];
+            all_indexes.push(exports(&g, &format!("repo-go-{i}"), Some("ep"), &m));
+        }
+
+        let loader = |relpath: &str| sources.get(relpath).cloned();
+        let direct = link(
+            &b,
+            "repo-b",
+            Some("ep-b"),
+            &b_manifests,
+            &all_indexes,
+            &loader,
+        );
+        let lookup = ExportLookup::from_refs(all_indexes.iter().collect());
+        let indexed = link_with_lookup(&b, "repo-b", Some("ep-b"), &b_manifests, &lookup, &loader);
+        assert_eq!(direct, indexed);
+        assert!(!indexed.edges.is_empty());
+
+        // Recovery path without source text matches Go stub id in O(1).
+        let recovered = lookup.recover_specs(
+            Ecosystem::Go,
+            "repo-b",
+            &format!("go_pkg_{}", sanitize_go_id("example.com/svc59/pkg59")),
+            "",
+        );
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].module, "example.com/svc59/pkg59");
+        // Self-repository is excluded from recovery.
+        let excluded = lookup.recover_specs(
+            Ecosystem::Go,
+            "repo-go-59",
+            &format!("go_pkg_{}", sanitize_go_id("example.com/svc59/pkg59")),
+            "",
+        );
+        assert!(excluded.is_empty());
+    }
+
+    #[test]
+    fn go_imports_single_pass_respects_word_boundaries() {
+        let src = "package main\n\
+            import (\n\
+                \"fmt\"\n\
+                yaml \"gopkg.in/yaml.v3\"\n\
+                _ \"example.com/sideeffect\"\n\
+                \"example.com/foo/bar/v2\"\n\
+            )\n\
+            func main() {\n\
+                my_yaml.Fake()\n\
+                yaml.Unmarshal(nil, nil)\n\
+                bar.NewClient()\n\
+                bar.Close()\n\
+            }\n";
+        let specs = go_imports(src);
+        assert_eq!(specs.len(), 3);
+        assert_eq!(specs[0].module, "gopkg.in/yaml.v3");
+        assert_eq!(specs[0].shape, ImportShape::Named(vec!["Unmarshal".into()]));
+        assert_eq!(specs[1].module, "example.com/sideeffect");
+        assert_eq!(specs[1].shape, ImportShape::Whole);
+        assert_eq!(specs[2].module, "example.com/foo/bar/v2");
+        assert_eq!(
+            specs[2].shape,
+            ImportShape::Named(vec!["Close".into(), "NewClient".into()])
+        );
+    }
+
+    #[test]
+    fn go_imports_captures_chained_capitalized_package_qualifiers() {
+        let src = "package main\n\
+            import (\n\
+                Pkg \"example.com/org/pkg\"\n\
+                SubPkg \"example.com/org/subpkg\"\n\
+            )\n\
+            func main() {\n\
+                _ = obj.Pkg.Method()\n\
+                _ = obj.Pkg.SubPkg.DeepCall()\n\
+                _ = my_Pkg.ShouldNotMatch()\n\
+            }\n";
+        let specs = go_imports(src);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].module, "example.com/org/pkg");
+        assert_eq!(
+            specs[0].shape,
+            ImportShape::Named(vec!["Method".into(), "SubPkg".into()])
+        );
+        assert_eq!(specs[1].module, "example.com/org/subpkg");
+        assert_eq!(specs[1].shape, ImportShape::Named(vec!["DeepCall".into()]));
+    }
+
+    #[test]
+    fn go_imports_handles_non_word_aliases_with_boundaries() {
+        let src = "package main\n\
+            import (\n\
+                α \"example.com/alpha\"\n\
+                \"example.com/my-pkg\"\n\
+            )\n\
+            func main() {\n\
+                α.Start()\n\
+                obj.α.Chained()\n\
+                my_α.IgnoredPrefixUnderscore()\n\
+                xα.IgnoredPrefixLetter()\n\
+                my-pkg.Init()\n\
+                obj.my-pkg.Nested()\n\
+                xmy-pkg.Ignored()\n\
+            }\n";
+        let specs = go_imports(src);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].module, "example.com/alpha");
+        assert_eq!(specs[0].alias.as_deref(), Some("α"));
+        assert_eq!(
+            specs[0].shape,
+            ImportShape::Named(vec!["Chained".into(), "Start".into()])
+        );
+        assert_eq!(specs[1].module, "example.com/my-pkg");
+        assert_eq!(specs[1].alias.as_deref(), Some("my-pkg"));
+        assert_eq!(
+            specs[1].shape,
+            ImportShape::Named(vec!["Init".into(), "Nested".into()])
+        );
+    }
+
+    #[test]
+    fn export_lookup_scopes_recovery_maps_to_each_modules_ecosystem() {
+        let (py_g, py_m) = alib("1.2.0");
+        let py_index = exports(&py_g, "repo-py", None, &py_m);
+        let (node_g, node_m) = ts_lib();
+        let node_index = exports(&node_g, "repo-node", None, &node_m);
+        let (go_g, go_m) = go_lib();
+        let go_index = exports(&go_g, "repo-go", None, &go_m);
+
+        // Polyglot repository combining Go + Python modules in a single ExportIndex.
+        let poly_g = graph(
+            vec![
+                node("poly_init", "__init__.py", "poly/__init__.py", json!({})),
+                node("poly_mod", "mod.py", "poly/mod.py", json!({})),
+                node("poly_go", "svc.go", "svc/svc.go", json!({})),
+            ],
+            vec![],
+        );
+        let poly_m = vec![
+            PackageManifest::new("pyproject.toml", "[project]\nname = \"poly\"\n"),
+            PackageManifest::new("go.mod", "module example.com/poly\n"),
+        ];
+        let poly_index = exports(&poly_g, "repo-poly", None, &poly_m);
+
+        // Synthetic index with empty relpath falls back to package ecosystem metadata.
+        let mut synthetic = ExportIndex {
+            repo: "repo-synth".into(),
+            episode: None,
+            packages: vec![PackageIdentity {
+                ecosystem: Ecosystem::Go,
+                name: "example.com/synth".into(),
+                version: None,
+                root: String::new(),
+                manifest: "go.mod".into(),
+                import_roots: vec!["example.com/synth".into()],
+                dependencies: BTreeMap::new(),
+                exports_map: BTreeMap::new(),
+                main: None,
+                source_prefix: None,
+            }],
+            modules: BTreeMap::new(),
+        };
+        synthetic.modules.insert(
+            "example.com/synth/pkg".into(),
+            ModuleExport {
+                module_path: "example.com/synth/pkg".into(),
+                node_id: "synth_pkg".into(),
+                stable_id: None,
+                relpath: String::new(),
+                derivation: "path".into(),
+                symbols: BTreeMap::new(),
+            },
+        );
+
+        let expected_py = py_index.modules.len() + 2; // poly + poly.mod
+        let expected_node = node_index.modules.len();
+        let expected_go = go_index.modules.len() + 1 + 1; // poly svc + synthetic
+
+        let lookup = ExportLookup::from_refs(vec![
+            &py_index,
+            &node_index,
+            &go_index,
+            &poly_index,
+            &synthetic,
+        ]);
+
+        assert_eq!(lookup.recover_python.len(), expected_py);
+        assert_eq!(lookup.recover_node.len(), expected_node);
+        assert_eq!(lookup.recover_go.len(), expected_go);
+
+        // Cross-ecosystem isolation: Go stub id does not appear in Python/Node, and vice versa.
+        assert!(!lookup.recover_python.contains_key("example_com_alib_core"));
+        assert!(!lookup.recover_node.contains_key("alib.core"));
+        assert!(!lookup.recover_go.contains_key("go_pkg_alib_core"));
+        assert!(!lookup.recover_python.contains_key("example_com_synth_pkg"));
+        assert!(
+            lookup
+                .recover_go
+                .contains_key("go_pkg_example_com_synth_pkg")
+        );
+
+        // Same-ecosystem recovery continues to work for both real and synthetic entries.
+        let recovered_py = lookup.recover_specs(Ecosystem::Python, "importer", "alib_core", "");
+        assert_eq!(recovered_py.len(), 1);
+        assert_eq!(recovered_py[0].module, "alib.core");
+
+        let recovered_go = lookup.recover_specs(
+            Ecosystem::Go,
+            "importer",
+            &format!("go_pkg_{}", sanitize_go_id("example.com/synth/pkg")),
+            "",
+        );
+        assert_eq!(recovered_go.len(), 1);
+        assert_eq!(recovered_go[0].module, "example.com/synth/pkg");
     }
 }

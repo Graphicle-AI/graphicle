@@ -250,7 +250,7 @@ async fn a_run_reproduces_the_bug_replays_each_call_and_logs_each_step() {
     assert_eq!(report["point"], json!({"x":0,"y":0}));
     assert_eq!(report["calls"], 3);
     assert_eq!(report["steps"].as_array().unwrap().len(), 3);
-    assert_eq!(report["last_screenshot"], "step-02.png");
+    assert_eq!(report["last_screenshot"], "step-02-01.png");
     assert!(
         mock.problems.lock().unwrap().is_empty(),
         "{:?}",
@@ -277,8 +277,8 @@ async fn a_run_reproduces_the_bug_replays_each_call_and_logs_each_step() {
     let out = root.path().join("out");
     for file in [
         "step-00.png",
-        "step-01.png",
-        "step-02.png",
+        "step-01-01.png",
+        "step-02-01.png",
         "steps.jsonl",
         "see.json",
         "driver.log",

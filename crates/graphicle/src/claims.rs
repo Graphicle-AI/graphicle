@@ -447,36 +447,34 @@ impl Store {
         args: &Value,
         propose_draft: bool,
     ) -> Result<Value> {
-        self.authorized(
-            workspace,
-            token,
-            if propose_draft { "propose" } else { "read" },
-            |db, p| {
+        if !propose_draft {
+            return self.authorized_read(workspace, token, "read", |db, p| {
                 let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-                let prepared = prepare(db, &repository, p, args)?;
-                if !propose_draft {
-                    return Ok(prepared);
-                }
-                if args["context_sha256"] != prepared["sha256"] {
-                    return Err(Error::conflict(
-                        "Interpretation context changed; prepare it again",
-                    ));
-                }
-                propose(
-                    db,
-                    &repository,
-                    p,
-                    &args["claims"],
-                    prepared["context"]["sources"].as_array().unwrap(),
-                    prepared["context"]["targets"].as_array().unwrap(),
-                    &json!({"kind":"caller_supplied","model_calls":0}),
-                )
-            },
-        )
+                prepare(db, &repository, p, args)
+            });
+        }
+        self.authorized(workspace, token, "propose", |db, p| {
+            let repository = repo(db, p, string(args, "repository_id", 100)?)?;
+            let prepared = prepare(db, &repository, p, args)?;
+            if args["context_sha256"] != prepared["sha256"] {
+                return Err(Error::conflict(
+                    "Interpretation context changed; prepare it again",
+                ));
+            }
+            propose(
+                db,
+                &repository,
+                p,
+                &args["claims"],
+                prepared["context"]["sources"].as_array().unwrap(),
+                prepared["context"]["targets"].as_array().unwrap(),
+                &json!({"kind":"caller_supplied","model_calls":0}),
+            )
+        })
     }
 
     pub fn claim_history(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace, token, "read", |db, p| {
+        self.authorized_read(workspace, token, "read", |db, p| {
             let repository = repo(db, p, string(args, "repository_id", 100)?)?;
             let memories = memory::list(db, &repository, p, true)?;
             let mut claims = Vec::new();

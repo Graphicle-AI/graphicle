@@ -2536,18 +2536,27 @@ fn architecture_text(modules: &Modules, room: usize, counter: &Counter) -> Strin
     text
 }
 
-/// The architecture cache: one entry per project and code-graph episode.
-static ARCHITECTURE: Mutex<Option<(String, Arc<Modules>)>> = Mutex::new(None);
+/// Bounded LRU cache of architecture modules by project and code-graph episode.
+const ARCHITECTURE_LIMIT: usize = 16;
+static ARCHITECTURE: Mutex<std::collections::VecDeque<(String, Arc<Modules>)>> =
+    Mutex::new(std::collections::VecDeque::new());
 
 fn cached_modules(key: &str) -> Option<Arc<Modules>> {
-    let held = ARCHITECTURE.lock().unwrap_or_else(PoisonError::into_inner);
-    held.as_ref()
-        .filter(|(k, _)| k == key)
-        .map(|(_, m)| m.clone())
+    let mut held = ARCHITECTURE.lock().unwrap_or_else(PoisonError::into_inner);
+    let pos = held.iter().position(|(k, _)| k == key)?;
+    let entry = held.remove(pos)?;
+    let modules = entry.1.clone();
+    held.push_back(entry);
+    Some(modules)
 }
 
 fn cache_modules(key: String, modules: Arc<Modules>) {
-    *ARCHITECTURE.lock().unwrap_or_else(PoisonError::into_inner) = Some((key, modules));
+    let mut held = ARCHITECTURE.lock().unwrap_or_else(PoisonError::into_inner);
+    held.retain(|(k, _)| k != &key);
+    while held.len() >= ARCHITECTURE_LIMIT {
+        held.pop_front();
+    }
+    held.push_back((key, modules));
 }
 
 /// A symbol's range in a file of `total` lines whose node starts are

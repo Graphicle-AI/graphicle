@@ -16,13 +16,18 @@ use std::{
 };
 pub type Patterns = Vec<(PathBuf, String)>;
 pub type MatchCache = HashMap<PathBuf, bool>;
+/// Default byte limit for repository ignore files when [`EncodingWarnings::max_bytes`]
+/// is `None` (1 MiB).
+const DEFAULT_IGNORE_MAX_BYTES: u64 = 1 << 20;
+
 #[derive(Default)]
 pub struct EncodingWarnings {
     pub warned: HashSet<String>,
     pub messages: Vec<String>,
     /// The largest ignore file [`Self::read`] reads, in bytes; a larger one
     /// (or one that keeps growing past it, such as a device) is an error.
-    /// `None`: no limit (the scan's own reads).
+    /// `None`: no limit for [`Self::read`]; repository ignore-file reads use
+    /// [`DEFAULT_IGNORE_MAX_BYTES`] unless overridden here.
     pub max_bytes: Option<u64>,
 }
 impl EncodingWarnings {
@@ -34,6 +39,11 @@ impl EncodingWarnings {
             Some(max) => read_local_capped(path, max),
         }
         .map_err(|e| io_compat::read_error(&e, path))?;
+        self.decode(path, raw)
+    }
+    fn read_ignore(&mut self, path: &Path) -> Result<String> {
+        let max = self.max_bytes.unwrap_or(DEFAULT_IGNORE_MAX_BYTES);
+        let raw = read_local_capped(path, max).map_err(|e| io_compat::read_error(&e, path))?;
         self.decode(path, raw)
     }
     /// [`Self::read`] for a file the user chose rather than one a repository
@@ -99,6 +109,12 @@ impl EncodingWarnings {
 fn read_local_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let file = fsutil::open_local(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut bytes = Vec::new();
     file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
@@ -914,11 +930,13 @@ fn checkout_credentials(
 fn git_config_paths(path: &Path) -> Option<std::sync::Arc<ConfigFacts>> {
     type Known = HashMap<(PathBuf, u64), Option<std::sync::Arc<ConfigFacts>>>;
     static SEEN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
-    let real = fsutil::resolve_missing(path).ok()?;
+    let Ok(real) = fsutil::resolve_missing(path) else {
+        return None;
+    };
     if !real.is_file() {
         return Some(Default::default());
     }
-    let content = fs::read(&real).ok()?;
+    let content = read_local_capped(&real, 1 << 20).ok()?;
     let key = (real.clone(), {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1007,7 +1025,11 @@ fn git_config_paths(path: &Path) -> Option<std::sync::Arc<ConfigFacts>> {
         // answer is not kept, so a later call asks again.
         Err(_) => return None,
     };
+    const MAX_GIT_CONFIG_CACHE: usize = 4096;
     if let Ok(mut seen) = SEEN.lock() {
+        if seen.len() >= MAX_GIT_CONFIG_CACHE && !seen.contains_key(&key) {
+            seen.clear();
+        }
         seen.insert(key, known.clone());
     }
     known
@@ -1424,7 +1446,7 @@ pub fn load_dir_own_ignore(
         // An ignore file that is, or lies behind, a link to another machine
         // is neither followed nor read (GHSA-g6c9-j4vm-mwq4).
         if !fsutil::link_points_remote(&file) && file.exists() {
-            for raw in fsutil::split_lines(&warnings.read(&file)?) {
+            for raw in fsutil::split_lines(&warnings.read_ignore(&file)?) {
                 let line = parse_gitignore_line(raw);
                 if !line.is_empty() {
                     patterns.push((path.to_path_buf(), line));
@@ -1602,7 +1624,7 @@ fn load_ignore_file_for(
         let text = if global.users {
             warnings.read_chosen(&global.path)?
         } else {
-            warnings.read(&global.path)?
+            warnings.read_ignore(&global.path)?
         };
         for raw in fsutil::split_lines(&text) {
             let line = parse_gitignore_line(raw);
@@ -1612,7 +1634,7 @@ fn load_ignore_file_for(
         }
     }
     if let Some(exclude) = gitignore.then(|| git_info_exclude(&ceiling)).flatten() {
-        for raw in fsutil::split_lines(&warnings.read(&exclude)?) {
+        for raw in fsutil::split_lines(&warnings.read_ignore(&exclude)?) {
             let line = parse_gitignore_line(raw);
             if !line.is_empty() {
                 patterns.push((ceiling.clone(), line));
@@ -1812,45 +1834,79 @@ fn wildcard_reference(text: &str, pattern: &str) -> bool {
     }
     go(&text, &pattern, 0, 0, &mut HashMap::new())
 }
+fn match_globstar_slices<S: AsRef<str>>(
+    path: &[S],
+    pattern: &[S],
+    mut i: usize,
+    mut j: usize,
+) -> bool {
+    if i > path.len() || j > pattern.len() {
+        return false;
+    }
+    let mut resume: Option<(usize, usize)> = None;
+    while i < path.len() {
+        if j < pattern.len() {
+            let pat = pattern[j].as_ref();
+            if pat == "**" {
+                while j + 1 < pattern.len() && pattern[j + 1].as_ref() == "**" {
+                    j += 1;
+                }
+                if j == pattern.len() - 1 {
+                    return true;
+                }
+                resume = Some((j + 1, i));
+                j += 1;
+                continue;
+            }
+            if wildcard(path[i].as_ref(), pat) {
+                i += 1;
+                j += 1;
+                continue;
+            }
+        }
+        match resume {
+            Some((after, start)) => {
+                j = after;
+                i = start + 1;
+                resume = Some((after, start + 1));
+            }
+            None => return false,
+        }
+    }
+    j == pattern.len()
+}
+
+#[allow(dead_code)]
 pub fn match_globstar_parts(
     path: &[String],
     pattern: &[String],
     i: usize,
     j: usize,
-    memo: &mut HashMap<(usize, usize), bool>,
+    _memo: &mut HashMap<(usize, usize), bool>,
 ) -> bool {
-    if let Some(v) = memo.get(&(i, j)) {
-        return *v;
-    }
-    let value = if j == pattern.len() {
-        i == path.len()
-    } else if pattern[j] == "**" {
-        if j == pattern.len() - 1 {
-            i < path.len()
-        } else {
-            match_globstar_parts(path, pattern, i, j + 1, memo)
-                || (i < path.len() && match_globstar_parts(path, pattern, i + 1, j, memo))
-        }
-    } else {
-        i < path.len()
-            && wildcard(&path[i], &pattern[j])
-            && match_globstar_parts(path, pattern, i + 1, j + 1, memo)
-    };
-    memo.insert((i, j), value);
-    value
+    match_globstar_slices(path, pattern, i, j)
 }
+
 pub fn match_anchored_ignore_pattern(path: &str, pattern: &str) -> bool {
-    let path = path.split('/').map(str::to_owned).collect::<Vec<_>>();
-    let pattern = pattern.split('/').map(str::to_owned).collect::<Vec<_>>();
-    // No path has as many parts, and each costs a call below.
-    if pattern.len() > 1_000 {
+    let path: Vec<&str> = path.split('/').collect();
+    let mut pat: Vec<&str> = Vec::new();
+    let mut has_globstar = false;
+    for seg in pattern.split('/') {
+        if seg == "**" {
+            has_globstar = true;
+            if pat.last().copied() == Some("**") {
+                continue;
+            }
+        }
+        pat.push(seg);
+    }
+    if pat.len() > 1_000 {
         return false;
     }
-    if !pattern.iter().any(|p| p == "**") {
-        return path.len() == pattern.len()
-            && path.iter().zip(&pattern).all(|(a, b)| wildcard(a, b));
+    if !has_globstar {
+        return path.len() == pat.len() && path.iter().zip(&pat).all(|(a, b)| wildcard(a, b));
     }
-    match_globstar_parts(&path, &pattern, 0, 0, &mut HashMap::new())
+    match_globstar_slices(&path, &pat, 0, 0)
 }
 /// A pattern without a slash names one path component, so it is compared
 /// with the target's own name only (0.9.85, #4242). Ancestors are tested one
@@ -2015,7 +2071,7 @@ impl IgnoreState {
             return Ok(false);
         };
         let parts = rel.components().collect::<Vec<_>>();
-        if detect_types::contains(
+        if detect_types::contains_ignore_ascii_case(
             "_SKIP_FILES",
             &path.file_name().unwrap_or_default().to_string_lossy(),
         ) || detect_types::is_installed_rule_file(&path)
@@ -3449,5 +3505,46 @@ mod wildcard_tests {
         ] {
             assert_eq!(wildcard(t, p), wildcard_reference(t, p), "{t:?} {p:?}");
         }
+    }
+
+    #[test]
+    fn globstar_matcher_handles_trailing_and_repeated_globstars_without_blowup() {
+        assert_eq!(super::EncodingWarnings::default().max_bytes, None);
+        assert!(!super::match_anchored_ignore_pattern("a", "a/**"));
+        assert!(super::match_anchored_ignore_pattern("a/b/c", "a/**"));
+        assert!(!super::match_anchored_ignore_pattern(
+            "a/b/c",
+            "/**/**/**/d"
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(root.join(".gitignore"), "a/**\n!a/keep.txt\n").unwrap();
+        std::fs::write(root.join("a/keep.txt"), "ok").unwrap();
+        std::fs::write(root.join("a/drop.txt"), "no").unwrap();
+        let mut warnings = super::EncodingWarnings::default();
+        let mut state = super::IgnoreState::new(&root, &[], true, &mut warnings).unwrap();
+        assert!(!state.is_scan_ignored(&root.join("a")));
+        assert!(!state.is_scan_ignored(&root.join("a/keep.txt")));
+        assert!(state.is_scan_ignored(&root.join("a/drop.txt")));
+
+        let repeated = format!("{}/target", vec!["**"; 24].join("/"));
+        let non_matching_path = vec!["seg"; 24].join("/");
+        assert!(!super::match_anchored_ignore_pattern(
+            &non_matching_path,
+            &repeated
+        ));
+        assert!(super::match_anchored_ignore_pattern(
+            &format!("{non_matching_path}/target"),
+            &repeated
+        ));
+
+        let path_vec: Vec<String> = non_matching_path.split('/').map(str::to_string).collect();
+        let pat_vec: Vec<String> = repeated.split('/').map(str::to_string).collect();
+        let mut memo = std::collections::HashMap::new();
+        assert!(!super::match_globstar_parts(
+            &path_vec, &pat_vec, 0, 0, &mut memo
+        ));
     }
 }

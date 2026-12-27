@@ -770,11 +770,21 @@ fn escape_markup(text: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
+            '[' => out.push_str("&#91;"),
+            ']' => out.push_str("&#93;"),
+            '!' if text[i + 1..].starts_with('[') => out.push_str("&#33;"),
+            '#' if is_atx_hash(text, i) => out.push_str("&#35;"),
             c => out.push(c),
         }
         i += c.len_utf8();
     }
     out
+}
+
+fn is_atx_hash(text: &str, at: usize) -> bool {
+    let line_start = text[..at].rfind('\n').map_or(0, |n| n + 1);
+    let prefix = &text[line_start..at];
+    prefix.len() <= 3 && prefix.bytes().all(|b| b == b' ')
 }
 
 fn backticks(text: &str) -> usize {
@@ -979,7 +989,7 @@ fn output(report: &Value, format: Format, prefix: &str) -> Result<()> {
     match format {
         Format::Json => crate::cli::print(report)?,
         Format::Github => crate::cli::print(&github_review(report, prefix))?,
-        Format::Markdown => print!("{}", markdown(report)),
+        Format::Markdown => print!("{}", crate::fix::printable(&markdown(report))),
     }
     Ok(())
 }
@@ -1453,6 +1463,14 @@ Binary files "a/x\" y.png" and "b/x\" y.png" differ
             "```suggestion\nif a < b {\n\n    c >> 1;\n}\n```\n&lt;b&gt;"
         );
         assert_eq!(escape_markup("~~~\n<x>\n"), "~~~\n<x>\n");
+        assert_eq!(
+            escape_markup("[click](https://evil.example) ![img](https://evil.example/x.png)"),
+            "&#91;click&#93;(https://evil.example) &#33;&#91;img&#93;(https://evil.example/x.png)"
+        );
+        assert_eq!(
+            escape_markup("# Fake heading\n   ## Indented\nfoo # not heading"),
+            "&#35; Fake heading\n   &#35;# Indented\nfoo # not heading"
+        );
     }
 
     #[test]

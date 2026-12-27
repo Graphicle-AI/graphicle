@@ -416,7 +416,11 @@ pub fn collect_files(
     {
         return Ok(files);
     }
+    const MAX_WALK_DEPTH: usize = 256;
     while let Some((dir, mut ancestors)) = dirs.pop() {
+        if ancestors.len() >= MAX_WALK_DEPTH {
+            continue;
+        }
         let real = resolved(&dir);
         if !ancestors.insert(real.clone()) {
             continue;
@@ -451,9 +455,10 @@ pub fn collect_files(
                     continue;
                 }
                 dirs.push((path, ancestors.clone()));
-            } else if merge::CONSTANTS["_DISPATCH"]
-                .get(languages::suffix(&path))
-                .is_some()
+            } else if path.is_file()
+                && merge::CONSTANTS["_DISPATCH"]
+                    .get(languages::suffix(&path))
+                    .is_some()
                 && !crate::detect_ignore::is_ignored(&path, root, &patterns, &mut cache)
                 && !crate::detect_types::is_installed_rule_file(&path)
                 && inside(&path)

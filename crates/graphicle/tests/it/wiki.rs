@@ -458,10 +458,39 @@ async fn the_wiki_is_written_kept_current_and_checked() {
         .find(|item| item["kind"] == "memory")
         .unwrap_or_else(|| panic!("{pass}"));
     assert_eq!(memory["verdict"], "outdated", "{pass}");
-    assert_eq!(memory["proposal"]["status"], "proposed", "{pass}");
-    assert!(memory["proposal"]["memory_id"].is_string(), "{pass}");
+    assert_eq!(memory["proposal"]["status"], "not_proposed", "{pass}");
     // Its citation is a line the request showed.
     assert_eq!(memory["citations"], json!(["wire/parse.py:1"]), "{pass}");
+
+    let proposed = printed(
+        &run(
+            root,
+            &project,
+            &["wiki", "check", "--json", "--propose", "--max-cost", "5"],
+        )
+        .await,
+    );
+    let proposed_pass = &proposed["model_pass"];
+    let proposed_memory = proposed_pass["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "memory")
+        .unwrap_or_else(|| panic!("{proposed_pass}"));
+    assert_eq!(proposed_memory["verdict"], "outdated", "{proposed_pass}");
+    assert_eq!(
+        proposed_memory["proposal"]["status"], "proposed",
+        "{proposed_pass}"
+    );
+    assert!(
+        proposed_memory["proposal"]["memory_id"].is_string(),
+        "{proposed_pass}"
+    );
+    assert_eq!(
+        proposed_memory["citations"],
+        json!(["wire/parse.py:1"]),
+        "{proposed_pass}"
+    );
 
     // A cap below one call's worst case sends nothing.
     let sent = calls();

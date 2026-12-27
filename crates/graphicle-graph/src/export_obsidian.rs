@@ -25,6 +25,26 @@ pub struct VaultOptions {
     pub stem_limit: Option<i64>,
     pub community_stem_limit: Option<i64>,
 }
+fn is_clean_relative_path(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let path = Path::new(name);
+    if path.is_absolute()
+        || fsutil::is_unc_like(path)
+        || paths::is_absolute_any_platform(Some(name))
+        || name
+            .split(['/', '\\'])
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return false;
+    }
+    let mut comps = path.components();
+    comps.next().is_some()
+        && path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
 struct OwnedFiles<'a> {
     out: &'a Path,
     owned: BTreeSet<String>,
@@ -33,17 +53,20 @@ struct OwnedFiles<'a> {
 }
 impl<'a> OwnedFiles<'a> {
     fn write(&mut self, name: &str, content: &str) -> Result<bool> {
+        if !is_clean_relative_path(name) {
+            return Err(format!("refusing invalid obsidian export path: {name}").into());
+        }
         let target = self.out.join(name);
         let folder = target.parent().unwrap_or(self.out);
         // A folder of the vault that is a link (`.obsidian`) holds other
-        // files than the vault's, whatever the manifest says.
-        if (target.exists() && !self.owned.contains(name))
-            || fsutil::own_output_folder(self.out, folder).is_err()
-        {
+        // files than the vault's, whatever the manifest says: refuse it with an
+        // error before checking whether `target` already exists.
+        fsutil::own_output_folder(self.out, folder).map_err(crate::Error::from)?;
+        paths::ensure_real_dir(folder).map_err(crate::Error::from)?;
+        if fs::symlink_metadata(&target).is_ok() && !self.owned.contains(name) {
             self.skipped.push(name.into());
             return Ok(false);
         }
-        fs::create_dir_all(folder).map_err(crate::Error::from)?;
         paths::write_output_text_if_changed(&target, content)?;
         self.written.push(name.into());
         Ok(true)
@@ -111,12 +134,12 @@ pub fn to_obsidian(
     options: &VaultOptions,
     d: &mut Diagnostics,
 ) -> Result<usize> {
-    fs::create_dir_all(out).map_err(crate::Error::from)?;
+    paths::ensure_real_dir(out).map_err(crate::Error::from)?;
     let manifest = out.join(".graphicle_obsidian_manifest.json");
-    let prior = crate::stored_paths::present(&manifest)
-        .then(|| fs::read_to_string(&manifest).ok())
+    let prior = (crate::stored_paths::present(&manifest) && !fsutil::is_link(&manifest))
+        .then(|| fsutil::read_local(&manifest).ok())
         .flatten()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     let owned = if let Some(prior) = prior {
         prior
             .get("files")
@@ -124,6 +147,7 @@ pub fn to_obsidian(
             .map(|v| {
                 v.iter()
                     .filter_map(Value::as_str)
+                    .filter(|s| is_clean_relative_path(s))
                     .map(str::to_owned)
                     .collect()
             })
@@ -397,23 +421,34 @@ pub fn to_obsidian(
     )?;
     let written = files.written.iter().cloned().collect::<BTreeSet<_>>();
     let skipped = files.skipped.iter().cloned().collect::<BTreeSet<_>>();
-    let root = fsutil::resolve_missing(out).map_err(crate::Error::from)?;
     let mut pruned = 0;
-    for name in files
-        .owned
-        .difference(&written)
-        .filter(|n| !skipped.contains(*n))
-    {
-        let Ok(target) = fsutil::resolve_missing(&out.join(name)) else {
-            continue;
-        };
-        if target == root || !target.starts_with(&root) {
-            continue;
-        }
-        match fs::remove_file(target) {
-            Ok(()) => pruned += 1,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => pruned += 1,
-            Err(_) => (),
+    if fs::symlink_metadata(out).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+        for name in files
+            .owned
+            .difference(&written)
+            .filter(|n| !skipped.contains(*n))
+        {
+            if !is_clean_relative_path(name) {
+                continue;
+            }
+            let target = out.join(name);
+            let Some(parent) = target.parent() else {
+                continue;
+            };
+            if paths::verify_real_parent_chain(parent).is_err() {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&target) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            match fs::remove_file(&target) {
+                Ok(()) => pruned += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => pruned += 1,
+                Err(_) => (),
+            }
         }
     }
     if pruned > 0 {
@@ -458,6 +493,11 @@ pub fn to_canvas(
     node_filenames: Option<&BTreeMap<String, String>>,
     stem_limit: Option<i64>,
 ) -> Result<()> {
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    paths::ensure_real_dir(parent).map_err(crate::Error::from)?;
     let limit = stem_limit.unwrap_or_else(|| {
         paths::stem_filename_budget(
             output.parent().unwrap_or(Path::new(".")),

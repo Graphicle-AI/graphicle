@@ -556,13 +556,33 @@ pub fn retrieve_ranked<'g>(
 }
 
 /// The lines of `rel` under `root`, read with the section reader's guards
-/// ([`crate::sections::resolve_inside`]): a path that leaves the root and a
-/// file the scan leaves out as holding secrets are refused. Private keys are
-/// taken out here, where the whole file is at hand; other secrets go from
-/// the lines that are quoted.
+/// ([`crate::sections::resolve_inside`]): non-relative paths, `..`, sensitive
+/// files, and links leaving `root` are refused. Private keys are taken out
+/// here, where the whole file is at hand; other secrets go from the lines
+/// that are quoted.
 fn read_source(root: &Path, rel: &str) -> Option<Vec<String>> {
+    if rel.is_empty() {
+        return None;
+    }
+    let rel_path = Path::new(rel);
+    if crate::fsutil::is_unc_like(rel_path)
+        || rel_path.is_absolute()
+        || crate::paths::is_absolute_any_platform(Some(rel))
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+        || rel.split(['/', '\\']).any(|part| part == "..")
+    {
+        return None;
+    }
     let path = crate::sections::resolve_inside(rel, root)?;
     let text = crate::sections::read_bounded(&path).ok()?;
+    let text = crate::security::redact_secrets(&text);
     // Code is quoted verbatim except for control characters (terminal
     // escapes); tabs stay.
     let mut lines: Vec<String> = text

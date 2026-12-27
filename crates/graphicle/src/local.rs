@@ -185,28 +185,68 @@ pub(crate) const SKIPPED_NAMES: &[&str] = &[
     ".ssh",
     ".aws",
     ".azure",
+    ".gnupg",
+    ".gcloud",
     ".codex",
     ".graphicle",
     ".graphicle-graph",
     "graphify-out",
 ];
 
+pub(crate) fn skipped_name(name: &str) -> bool {
+    SKIPPED_NAMES
+        .iter()
+        .any(|skipped| name.eq_ignore_ascii_case(skipped))
+}
+
 /// Files a folder sync skips by name: credentials, keys and the session file.
 pub(crate) fn sensitive(name: &str) -> bool {
-    name == ".env"
-        || name.starts_with(".env.")
-        || name.ends_with(".pem")
-        || name.ends_with(".key")
+    let lower = name.to_ascii_lowercase();
+    let exact = [
+        ".env",
+        ".envrc",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".pgpass",
+        ".htpasswd",
+        ".git-credentials",
+        ".boto",
+        ".dockercfg",
+        ".yarnrc",
+        "credentials",
+        "credentials.json",
+        "credentials.yaml",
+        "credentials.yml",
+        "credentials.toml",
+        "secrets.json",
+        "secrets.yaml",
+        "secrets.yml",
+        "secrets.toml",
+        "service-account.json",
+        "service_account.json",
+        "local-session.json",
+        "vault.key",
+    ];
+    exact.contains(&lower.as_str())
+        || lower.starts_with(".env.")
+        || lower.starts_with("id_rsa")
+        || lower.starts_with("id_ed25519")
+        || lower.starts_with("id_ecdsa")
+        || lower.starts_with("id_dsa")
         || [
-            "credentials",
-            "credentials.json",
-            "secrets.json",
-            ".netrc",
-            ".npmrc",
-            ".pypirc",
-            "local-session.json",
+            ".pem",
+            ".key",
+            ".p8",
+            ".pfx",
+            ".p12",
+            ".jks",
+            ".keystore",
+            ".kdbx",
+            ".ppk",
         ]
-        .contains(&name)
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
 /// Files a folder sync never reads, by their folder-relative path: the
@@ -271,7 +311,7 @@ fn folder_walk_noting(root: &Path, left_out: &LeftOut) -> std::io::Result<ignore
             return true;
         }
         let name = entry.file_name().to_string_lossy();
-        if SKIPPED_NAMES.contains(&name.as_ref()) {
+        if skipped_name(name.as_ref()) {
             return false;
         }
         if entry
@@ -456,9 +496,7 @@ pub(crate) fn tracked_ignored(root: &Path) -> Vec<PathBuf> {
         .filter_map(|path| std::str::from_utf8(path).ok())
         .filter(|relative| {
             !relative.is_empty()
-                && !relative
-                    .split('/')
-                    .any(|part| SKIPPED_NAMES.contains(&part))
+                && !relative.split('/').any(skipped_name)
                 && !skipped_file(relative)
         })
         .filter(|relative| folders.hold(relative))
@@ -1545,7 +1583,19 @@ pub fn build_graph(
     repository: &str,
     progress: bool,
 ) -> Result<Value> {
-    build_graph_with(store, session, repository, progress, false)
+    build_graph_options(store, session, repository, progress, true)
+}
+
+/// [`build_graph`] with explicit control over whether workspace-wide `link`
+/// jobs are drained locally (`drain_links`).
+pub fn build_graph_options(
+    store: &Store,
+    session: &Session,
+    repository: &str,
+    progress: bool,
+    drain_links: bool,
+) -> Result<Value> {
+    build_graph_with(store, session, repository, progress, false, drain_links)
 }
 
 /// [`build_graph`] for the commands a person runs to bring a project up to
@@ -1558,7 +1608,19 @@ pub fn sync_graph(
     repository: &str,
     progress: bool,
 ) -> Result<Value> {
-    build_graph_with(store, session, repository, progress, true)
+    sync_graph_options(store, session, repository, progress, true)
+}
+
+/// [`sync_graph`] with explicit control over whether workspace-wide `link`
+/// jobs are drained locally (`drain_links`).
+pub fn sync_graph_options(
+    store: &Store,
+    session: &Session,
+    repository: &str,
+    progress: bool,
+    drain_links: bool,
+) -> Result<Value> {
+    build_graph_with(store, session, repository, progress, true, drain_links)
 }
 
 fn build_graph_with(
@@ -1567,8 +1629,9 @@ fn build_graph_with(
     repository: &str,
     progress: bool,
     retry: bool,
+    drain_links: bool,
 ) -> Result<Value> {
-    let mut report = build_graph_only(store, session, repository, progress)?;
+    let mut report = build_graph_only(store, session, repository, progress, drain_links)?;
     // The built graph saved for later processes (crate::query_graph); a
     // failure leaves them reading it from the store.
     if matches!(report["status"].as_str(), Some("built" | "current")) {
@@ -1591,6 +1654,7 @@ fn build_graph_only(
     session: &Session,
     repository: &str,
     progress: bool,
+    drain_links: bool,
 ) -> Result<Value> {
     let mut report = graph_report(store, session, repository)?;
     if !matches!(report["status"].as_str(), Some("queued" | "running")) {
@@ -1609,7 +1673,11 @@ fn build_graph_only(
     let mut attempts = 0;
     loop {
         attempts += 1;
-        let drained = crate::jobs::drain_projection_telling(store, repository, progress);
+        let drained = if drain_links {
+            crate::jobs::drain_projection_telling(store, repository, progress)
+        } else {
+            crate::jobs::drain_projection_options(store, repository, None, false)
+        };
         report = graph_report(store, session, repository)?;
         if report["status"] == "current" {
             report["status"] = json!("built");
@@ -1752,6 +1820,150 @@ pub fn open_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+const HANDOFF_DIR_NAME: &str = "browser-handoff";
+const HANDOFF_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(180);
+
+pub fn cleanup_browser_handoffs(directory: &Path) {
+    let dir = directory.join(HANDOFF_DIR_NAME);
+    let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(entry_meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if entry_meta.file_type().is_symlink() || !entry_meta.is_file() {
+            continue;
+        }
+        let expired = entry_meta
+            .modified()
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age > HANDOFF_MAX_AGE);
+        if expired {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+pub fn remove_all_browser_handoffs(directory: &Path) {
+    let dir = directory.join(HANDOFF_DIR_NAME);
+    let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn html_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn prepare_browser_handoff(directory: &Path, url: &str) -> Result<(PathBuf, String)> {
+    let parsed = url::Url::parse(url).map_err(|_| Error::bad("Invalid browser handoff URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || url.chars().any(|c| c.is_control()) {
+        return Err(Error::bad("Invalid browser handoff URL"));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(directory)
+        && meta.file_type().is_symlink()
+    {
+        return Err(Error::bad("Data directory cannot be a symlink"));
+    }
+    let handoff_dir = directory.join(HANDOFF_DIR_NAME);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if let Ok(meta) = std::fs::symlink_metadata(&handoff_dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(Error::bad("Unsafe browser handoff directory"));
+            }
+            let _ = std::fs::set_permissions(&handoff_dir, std::fs::Permissions::from_mode(0o700));
+        } else {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(&handoff_dir)?;
+            let _ = std::fs::set_permissions(&handoff_dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(&handoff_dir)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(Error::bad("Unsafe browser handoff directory"));
+        }
+        std::fs::create_dir_all(&handoff_dir)?;
+    }
+    cleanup_browser_handoffs(directory);
+
+    let canonical_dir = handoff_dir.canonicalize()?;
+    let file_name = format!("handoff-{}.html", crate::id());
+    let file_path = canonical_dir.join(file_name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(&file_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let json_url = serde_json::to_string(url)?
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
+    let attr_url = html_escape(url);
+    let html = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\"><meta http-equiv=\"refresh\" content=\"0;url={attr_url}\"><title>Opening Graphicle</title></head><body><script>window.location.replace({json_url});</script><p>Opening Graphicle…</p></body></html>"
+    );
+    std::io::Write::write_all(&mut file, html.as_bytes())?;
+    let file_url = url::Url::from_file_path(&file_path)
+        .map_err(|_| Error::bad("Could not build browser handoff URL"))?
+        .to_string();
+    Ok((file_path, file_url))
+}
+
+pub fn open_browser_handoff(directory: &Path, url: &str) -> Result<()> {
+    let (_file_path, file_url) = prepare_browser_handoff(directory, url)?;
+    #[cfg(target_os = "macos")]
+    let mut command = crate::platform::program("open");
+    #[cfg(target_os = "windows")]
+    let mut command = crate::platform::open_handoff_file_command(&file_url)
+        .ok_or_else(|| Error::bad("Could not open the app URL"))?;
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let mut command = crate::platform::program("xdg-open");
+    #[cfg(not(target_os = "windows"))]
+    command.arg(&file_url);
+    if !command.status()?.success() {
+        return Err(Error::bad("Could not open the app URL"));
+    }
+    Ok(())
+}
+
 pub fn restore(backup: &std::path::Path, directory: &std::path::Path) -> Result<Value> {
     #[cfg(unix)]
     use std::os::unix::fs::DirBuilderExt;
@@ -1778,8 +1990,8 @@ pub fn restore(backup: &std::path::Path, directory: &std::path::Path) -> Result<
         return restore_sqlite(backup, directory);
     }
     // The whole archive is checked, its names and column types too, before
-    // the data folder is made.
-    crate::archive::verify(backup)?;
+    // the data folder is made, reusing the verified handle cleanly for load.
+    let verified = crate::archive::VerifiedArchive::open(backup)?;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -1794,7 +2006,9 @@ pub fn restore(backup: &std::path::Path, directory: &std::path::Path) -> Result<
     // Marked unfinished until the load commits: a restore that is stopped
     // leaves no store that opens empty.
     let store = Store::create_postgres(directory, crate::db::Origin::Restore)?;
-    let loaded = crate::archive::load(&mut store.connect()?, backup).and_then(|_| store.finish());
+    let loaded = verified
+        .load_into(&mut store.connect()?)
+        .and_then(|_| store.finish());
     if let Err(error) = loaded {
         let _ = store.pool.discard();
         return Err(error);
@@ -2144,6 +2358,41 @@ mod tests {
             assert!(tracked_ignored_setting(Some(
                 &crate::model::Config::default()
             )));
+        }
+    }
+
+    #[test]
+    fn sensitive_and_skipped_names_are_case_insensitive_and_complete() {
+        for name in [
+            ".ENV",
+            ".envrc",
+            ".ENV.production",
+            "id_rsa",
+            "ID_RSA.pub",
+            "id_ed25519",
+            "ID_ED25519_deploy",
+            ".pgpass",
+            ".PGPASS",
+            "cert.P8",
+            "bundle.PFX",
+            "keystore.p12",
+            ".npmrc",
+            ".netrc",
+            ".pypirc",
+            ".htpasswd",
+            ".git-credentials",
+            ".boto",
+            "Credentials.json",
+            "SECRETS.JSON",
+            "local-session.json",
+            "vault.key",
+        ] {
+            assert!(sensitive(name), "expected sensitive: {name}");
+        }
+        assert!(!sensitive("secrets.jsonl"));
+        assert!(!sensitive("notes.md"));
+        for dir in [".SSH", ".Aws", ".Gnupg", ".Gcloud", ".GIT"] {
+            assert!(skipped_name(dir), "expected skipped: {dir}");
         }
     }
 }

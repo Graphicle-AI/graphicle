@@ -1236,6 +1236,17 @@ struct Solver {
     call: u32,
     iter: u32,
     next: u32,
+    epoch: u64,
+    result_memo: std::cell::RefCell<(u64, FxHashMap<usize, Vec<Val>>)>,
+}
+
+const MAX_EVAL_DEPTH: usize = 64;
+const MAX_FANOUT_VALS: usize = MAX_VALUES * 4;
+
+#[derive(Default)]
+struct EvalCtx {
+    depth: usize,
+    active_sites: FxHashSet<usize>,
 }
 impl Solver {
     fn var(&mut self, k: Key) -> u32 {
@@ -1362,8 +1373,20 @@ impl Solver {
         }
     }
     fn eval(&self, e: &E, out: &mut Vec<Val>) {
+        let mut ctx = EvalCtx::default();
+        self.eval_ctx(e, out, &mut ctx);
+    }
+    fn eval_ctx(&self, e: &E, out: &mut Vec<Val>, ctx: &mut EvalCtx) {
+        if ctx.depth >= MAX_EVAL_DEPTH || out.len() >= MAX_FANOUT_VALS {
+            return;
+        }
+        ctx.depth += 1;
         match e {
-            E::Var(v) => out.extend_from_slice(&self.pts[*v as usize]),
+            E::Var(v) => {
+                let slice = &self.pts[*v as usize];
+                let room = MAX_FANOUT_VALS.saturating_sub(out.len());
+                out.extend_from_slice(&slice[..slice.len().min(room)]);
+            }
             E::Val(x) => out.push(*x),
             E::Attr(object, a) => {
                 if let E::Super(class, recv) = &**object {
@@ -1376,46 +1399,59 @@ impl Solver {
                     if let Some(m) = found {
                         let mut bound = false;
                         for r in &self.pts[*recv as usize] {
+                            if out.len() >= MAX_FANOUT_VALS {
+                                break;
+                            }
                             if let Val::Inst(c) | Val::Class(c) = r {
                                 out.push(Val::Bound(m, *c));
                                 bound = true;
                             }
                         }
-                        if !bound {
+                        if !bound && out.len() < MAX_FANOUT_VALS {
                             out.push(Val::Bound(m, *class));
                         }
                     }
+                    ctx.depth -= 1;
                     return;
                 }
                 let mut objects = vec![];
-                self.eval(object, &mut objects);
+                self.eval_ctx(object, &mut objects, ctx);
                 objects.sort_unstable();
                 objects.dedup();
+                objects.truncate(MAX_VALUES);
                 for o in objects {
+                    if out.len() >= MAX_FANOUT_VALS {
+                        break;
+                    }
                     self.attr(o, *a, out);
                 }
             }
             E::Super(..) => {}
-            E::Call(site) => self.result(*site as usize, out),
+            E::Call(site) => self.result_ctx(*site as usize, out, ctx),
             E::Many(items) => {
                 for i in items {
-                    self.eval(i, out);
+                    if out.len() >= MAX_FANOUT_VALS {
+                        break;
+                    }
+                    self.eval_ctx(i, out, ctx);
                 }
             }
             E::OrElse(a, b) => {
                 let n = out.len();
-                self.eval(a, out);
+                self.eval_ctx(a, out, ctx);
                 if out.len() == n {
-                    self.eval(b, out);
+                    self.eval_ctx(b, out, ctx);
                 }
             }
         }
+        ctx.depth -= 1;
     }
     fn values(&self, e: &E) -> Vec<Val> {
         let mut out = vec![];
         self.eval(e, &mut out);
         out.sort_unstable();
         out.dedup();
+        out.truncate(MAX_VALUES);
         out
     }
     fn attr(&self, o: Val, a: u32, out: &mut Vec<Val>) {
@@ -1477,6 +1513,42 @@ impl Solver {
             Val::Module(_) => None,
         }
     }
+    fn returns_ctx(
+        &self,
+        f: u32,
+        recv: Option<u32>,
+        args: &[E],
+        kwargs: &[(u32, E)],
+        out: &mut Vec<Val>,
+        ctx: &mut EvalCtx,
+    ) {
+        if let Some(v) = self.vars.get(&Key::Ret(f)) {
+            let slice = &self.pts[*v as usize];
+            let room = MAX_FANOUT_VALS.saturating_sub(out.len());
+            out.extend_from_slice(&slice[..slice.len().min(room)]);
+        }
+        let Some(func) = self.funcs.get(&f) else {
+            return;
+        };
+        let offset = usize::from(recv.is_some());
+        for &p in &func.pass {
+            if out.len() >= MAX_FANOUT_VALS {
+                break;
+            }
+            if p < offset {
+                out.extend(recv.map(|r| self.receiver(f, r)));
+                continue;
+            }
+            if p < func.positional
+                && let Some(a) = args.get(p - offset)
+            {
+                self.eval_ctx(a, out, ctx);
+            }
+            if let Some((_, a)) = kwargs.iter().find(|(k, _)| Some(k) == func.names.get(p)) {
+                self.eval_ctx(a, out, ctx);
+            }
+        }
+    }
     fn returns(
         &self,
         f: u32,
@@ -1485,36 +1557,53 @@ impl Solver {
         kwargs: &[(u32, E)],
         out: &mut Vec<Val>,
     ) {
-        if let Some(v) = self.vars.get(&Key::Ret(f)) {
-            out.extend_from_slice(&self.pts[*v as usize]);
-        }
-        let Some(func) = self.funcs.get(&f) else {
-            return;
-        };
-        let offset = usize::from(recv.is_some());
-        for &p in &func.pass {
-            if p < offset {
-                out.extend(recv.map(|r| self.receiver(f, r)));
-                continue;
-            }
-            if p < func.positional
-                && let Some(a) = args.get(p - offset)
-            {
-                self.eval(a, out);
-            }
-            if let Some((_, a)) = kwargs.iter().find(|(k, _)| Some(k) == func.names.get(p)) {
-                self.eval(a, out);
-            }
-        }
+        let mut ctx = EvalCtx::default();
+        self.returns_ctx(f, recv, args, kwargs, out, &mut ctx);
     }
-    fn result(&self, site: usize, out: &mut Vec<Val>) {
-        let s = &self.sites[site];
-        for v in self.values(&s.func) {
-            if let Val::Class(c) = v {
-                out.push(Val::Inst(c));
-            } else if let Some((f, recv)) = self.callee(v) {
-                self.returns(f, recv, &s.args, &s.kwargs, out);
+    fn result_ctx(&self, site: usize, out: &mut Vec<Val>, ctx: &mut EvalCtx) {
+        {
+            let memo = self.result_memo.borrow();
+            if memo.0 == self.epoch
+                && let Some(cached) = memo.1.get(&site)
+            {
+                let room = MAX_FANOUT_VALS.saturating_sub(out.len());
+                out.extend_from_slice(&cached[..cached.len().min(room)]);
+                return;
             }
+        }
+        if ctx.depth >= MAX_EVAL_DEPTH || !ctx.active_sites.insert(site) {
+            return;
+        }
+        let s = &self.sites[site];
+        let mut funcs = vec![];
+        self.eval_ctx(&s.func, &mut funcs, ctx);
+        funcs.sort_unstable();
+        funcs.dedup();
+        funcs.truncate(MAX_VALUES);
+        let mut local_out = vec![];
+        for v in funcs {
+            if local_out.len() >= MAX_FANOUT_VALS {
+                break;
+            }
+            if let Val::Class(c) = v {
+                local_out.push(Val::Inst(c));
+            } else if let Some((f, recv)) = self.callee(v) {
+                self.returns_ctx(f, recv, &s.args, &s.kwargs, &mut local_out, ctx);
+            }
+        }
+        ctx.active_sites.remove(&site);
+        local_out.sort_unstable();
+        local_out.dedup();
+        local_out.truncate(MAX_VALUES);
+        let room = MAX_FANOUT_VALS.saturating_sub(out.len());
+        out.extend_from_slice(&local_out[..local_out.len().min(room)]);
+        let mut memo = self.result_memo.borrow_mut();
+        if memo.0 != self.epoch {
+            memo.1.clear();
+            memo.0 = self.epoch;
+        }
+        if memo.1.len() < 10_000 {
+            memo.1.insert(site, local_out);
         }
     }
     fn add(&mut self, v: u32, vals: &[Val]) -> bool {
@@ -1528,6 +1617,9 @@ impl Solver {
                 set.insert(i, *x);
                 changed = true;
             }
+        }
+        if changed {
+            self.epoch = self.epoch.wrapping_add(1);
         }
         changed
     }

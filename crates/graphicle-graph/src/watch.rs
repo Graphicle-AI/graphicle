@@ -6,9 +6,9 @@ use crate::{Result, build, cluster, detect, export, extract, paths, security, wa
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -178,6 +178,27 @@ fn open_marker_to_append(path: &Path) -> std::io::Result<File> {
     options.create(true).append(true);
     crate::fsutil::open_write_no_follow(path, &options)
 }
+/// Transitive callers/importers of deleted files.
+#[allow(clippy::too_many_arguments)]
+pub fn deleted_import_partners(
+    targets: &[PathBuf],
+    deleted: &BTreeSet<String>,
+    code_files: &[PathBuf],
+    stored_nodes: &[Value],
+    stored_edges: &[Value],
+    identity: &dyn Fn(&str) -> Option<String>,
+    exclude: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    invalidated_import_partners(
+        targets,
+        deleted,
+        code_files,
+        stored_nodes,
+        stored_edges,
+        identity,
+        exclude,
+    )
+}
 /// `_invalidated_import_partners` (Graphify 0.9.124, 8642931c, #5638;
 /// 0.9.133, #6271): unchanged live files that import, re-export or include
 /// a deleted or edited-Java file, directly or through barrels, and the
@@ -210,7 +231,7 @@ pub fn invalidated_import_partners(
             corpus.insert(key, absolute);
         }
     }
-    let mut node_source: BTreeMap<&str, String> = BTreeMap::new();
+    let mut node_source: HashMap<&str, String> = HashMap::new();
     let mut java_packages: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for node in stored_nodes {
         if let (Some(id), Some(sf)) = (
@@ -238,38 +259,41 @@ pub fn invalidated_import_partners(
             _ => String::new(),
         }
     };
+    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    for edge in stored_edges {
+        if !["imports", "imports_from", "re_exports", "includes"]
+            .contains(&edge.get("relation").and_then(Value::as_str).unwrap_or(""))
+        {
+            continue;
+        }
+        let Some(edge_file) = identity(&text(edge, "source_file")) else {
+            continue;
+        };
+        if !corpus.contains_key(&edge_file) {
+            continue;
+        }
+        if let Some(src) = node_source.get(text(edge, "source").as_str()) {
+            adj.entry(src.clone()).or_default().push(edge_file.clone());
+        }
+        if let Some(tgt) = node_source.get(text(edge, "target").as_str()) {
+            adj.entry(tgt.clone()).or_default().push(edge_file);
+        }
+    }
     let mut affected = invalidated.clone();
     for files in java_packages.into_values() {
         if !files.is_disjoint(invalidated) {
             affected.extend(files.into_iter().filter(|key| corpus.contains_key(key)));
         }
     }
-    loop {
-        let mut added = BTreeSet::new();
-        for edge in stored_edges {
-            if !["imports", "imports_from", "re_exports", "includes"]
-                .contains(&edge.get("relation").and_then(Value::as_str).unwrap_or(""))
-            {
-                continue;
-            }
-            let Some(edge_file) = identity(&text(edge, "source_file")) else {
-                continue;
-            };
-            if !corpus.contains_key(&edge_file) || affected.contains(&edge_file) {
-                continue;
-            }
-            let src = node_source.get(text(edge, "source").as_str());
-            let tgt = node_source.get(text(edge, "target").as_str());
-            if src.is_some_and(|s| affected.contains(s))
-                || tgt.is_some_and(|t| affected.contains(t))
-            {
-                added.insert(edge_file);
+    let mut queue: VecDeque<String> = affected.iter().cloned().collect();
+    while let Some(dep) = queue.pop_front() {
+        if let Some(importers) = adj.get(&dep) {
+            for imp in importers {
+                if affected.insert(imp.clone()) {
+                    queue.push_back(imp.clone());
+                }
             }
         }
-        if added.is_empty() {
-            break;
-        }
-        affected.extend(added);
     }
     // Only the invalidated files' own nodes disappear, so this does not
     // chain.
@@ -415,15 +439,17 @@ pub fn added_import_partners(
         })
         .filter_map(|node| node.get("id").and_then(Value::as_str))
         .collect::<BTreeSet<_>>();
-    let placeholders_all = placeholders.clone();
-    let waiting = placeholders
+    let placeholders_all: HashSet<&str> = placeholders.iter().copied().collect();
+    let names_set: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let waiting: HashSet<&str> = placeholders
         .into_iter()
         .filter(|id| {
-            names
-                .iter()
-                .any(|name| **id == *name || id.ends_with(&format!("_{name}")))
+            names_set.contains(id)
+                || id
+                    .match_indices('_')
+                    .any(|(pos, _)| names_set.contains(&id[pos + 1..]))
         })
-        .collect::<BTreeSet<_>>();
+        .collect();
     let mut partners = BTreeSet::new();
     for edge in stored_edges {
         if !build::is_ast_tier(edge) {
@@ -1733,7 +1759,7 @@ fn write_build_config(out: &Path, config: &Value) {
     let _ = fs::create_dir_all(out);
     let path = out.join(".graphicle_build.json");
     if !crate::fsutil::is_link(&path) {
-        let _ = paths::write_json_atomic(&path, config, None, false);
+        let _ = paths::write_output_json(&path, config, None, false);
     }
 }
 pub fn build_excludes(out: &Path) -> Vec<String> {
@@ -1786,7 +1812,12 @@ impl RebuildLock {
         // and the open does not follow a link either (it opens the link
         // itself and refuses it).
         let open = || {
-            if crate::fsutil::is_link(&path) {
+            let link_meta = fs::symlink_metadata(&path).ok();
+            if crate::fsutil::is_link(&path)
+                || link_meta
+                    .as_ref()
+                    .is_some_and(|m| m.file_type().is_symlink())
+            {
                 fs::remove_file(&path)
                     .or_else(|error| {
                         if cfg!(windows) {
@@ -1861,8 +1892,8 @@ impl RebuildLock {
 #[cfg(not(windows))]
 fn same_file(file: &File, path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    match (file.metadata(), fs::metadata(path)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+    match (file.metadata(), fs::symlink_metadata(path)) {
+        (Ok(a), Ok(b)) => !b.file_type().is_symlink() && a.dev() == b.dev() && a.ino() == b.ino(),
         _ => false,
     }
 }
@@ -1874,8 +1905,10 @@ impl Drop for RebuildLock {
     fn drop(&mut self) {
         #[cfg(not(windows))]
         {
-            let _ = fs::remove_file(&self.path);
             if let Some(file) = &self.file {
+                if same_file(file, &self.path) {
+                    let _ = fs::remove_file(&self.path);
+                }
                 let _ = file.unlock();
             }
         }
@@ -1885,7 +1918,9 @@ impl Drop for RebuildLock {
                 crate::win::unlock_range(file, WINDOWS_LOCK_OFFSET, 1);
             }
             drop(self.file.take());
-            let _ = fs::remove_file(&self.path);
+            if fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file()) {
+                let _ = fs::remove_file(&self.path);
+            }
         }
     }
 }
@@ -2573,10 +2608,10 @@ impl StoredGraph {
     }
 }
 pub fn report_for_compare(report: &str) -> String {
-    regex::Regex::new(r"(?m)^- Built from commit: `[^`]+`\n?")
-        .unwrap()
-        .replace_all(report, "")
-        .into_owned()
+    static COMMIT_LINE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?m)^- Built from commit: `[^`]+`\n?").unwrap()
+    });
+    COMMIT_LINE_RE.replace_all(report, "").into_owned()
 }
 /// [`reconcile_html`] of the graph stored at `graph_path`, read only when the
 /// HTML actually has to be rendered (it is stale or missing).
@@ -2924,7 +2959,7 @@ fn rebuild_labels(
     let in_communities = |cid: i64| communities.iter().any(|(c, _)| *c == cid);
     let placeholder = |cid: i64, v: &Value| v.as_str() == Some(format!("Community {cid}").as_str());
     let read = |path: &Path| {
-        fs::read(path)
+        read_no_follow_bounded(path, 16 << 20)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
     };
@@ -3074,8 +3109,56 @@ fn read_graph(path: &Path) -> Result<Value> {
 /// wrote moments before. Upstream reads its temporary graph without the cap
 /// too (`json.loads(graph_tmp.read_text())`); the cap guards the existing
 /// graph.json.
+fn read_no_follow_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let file = crate::fsutil::open_no_follow(path).map_err(crate::Error::from)?;
+    let meta = file.metadata().map_err(crate::Error::from)?;
+    if !meta.is_file() {
+        return Err(crate::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        )));
+    }
+    let mut bytes = Vec::new();
+    let _ = bytes.try_reserve_exact(usize::try_from(meta.len().min(max_bytes)).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(crate::Error::from)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "{} exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        )
+        .into());
+    }
+    Ok(bytes)
+}
+
+fn read_local_bounded_graph(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let file = crate::fsutil::open_local(path).map_err(crate::Error::from)?;
+    let meta = file.metadata().map_err(crate::Error::from)?;
+    if !meta.is_file() {
+        return Err(crate::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        )));
+    }
+    let mut bytes = Vec::new();
+    let _ = bytes.try_reserve_exact(usize::try_from(meta.len().min(max_bytes)).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(crate::Error::from)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "{} exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        )
+        .into());
+    }
+    Ok(bytes)
+}
+
 fn parse_graph(path: &Path) -> Result<Value> {
-    let b = fs::read(path).map_err(crate::Error::from)?;
+    let b = read_local_bounded_graph(path, 512 << 20)?;
     let mut v = serde_json::from_slice::<Value>(&b).map_err(|e| {
         format!(
             "Cannot read {}: {e}. Refusing to overwrite; repair the graph and retry.",
@@ -3173,7 +3256,7 @@ impl Candidate {
 /// is not one the stream reader takes ([`stream_candidate`]).
 fn read_candidate(path: &Path, whole: bool) -> Result<Candidate> {
     if !whole {
-        let bytes = fs::read(path).map_err(crate::Error::from)?;
+        let bytes = read_no_follow_bounded(path, 512 << 20)?;
         if let Some(candidate) = stream_candidate(&bytes) {
             return Ok(candidate);
         }
@@ -3343,7 +3426,9 @@ fn load_stored_graph(
     edges_key: &str,
     aggregate_above: Option<i64>,
 ) -> Result<crate::graph::Graph> {
-    let text = fs::read_to_string(path).map_err(crate::Error::from)?;
+    let bytes = read_local_bounded_graph(path, 512 << 20)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| crate::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
     if let Some(limit) = aggregate_above
         && let Some(graph) = crate::graph::Graph::from_node_link_json_topology(&text, edges_key)
         && graph.nodes.len() as i64 > limit
@@ -4387,9 +4472,7 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // A new file's mode (0666 less the umask): `to_json` keeps the mode
-        // of the file it replaces, and graph.json is not private.
-        builder.permissions(fs::Permissions::from_mode(0o666));
+        builder.permissions(fs::Permissions::from_mode(0o600));
     }
     let mut tmp = builder
         .tempfile_in(out)
@@ -4424,9 +4507,14 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
     // The reader's batches and buffers are handed back before the query
     // snapshot and the HTML load the new graph.
     crate::par::trim();
-    let old_report = fs::read_to_string(out.join("GRAPH_REPORT.md")).unwrap_or_default();
-    let same_graph =
-        graph_path.exists() && !legacy_layout && stored.full == candidate.full_digest();
+    let old_report = read_no_follow_bounded(&out.join("GRAPH_REPORT.md"), 32 << 20)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
+    let same_graph = graph_path.exists()
+        && !crate::fsutil::is_link(&graph_path)
+        && !legacy_layout
+        && stored.full == candidate.full_digest();
     // A matching graph is kept when the report matches too, or when the
     // report is missing and is restored beside it (Graphify 0.9.118).
     let report_missing = !out.join("GRAPH_REPORT.md").exists();
@@ -4689,11 +4777,15 @@ fn stat_of(m: &fs::Metadata) -> (u64, u128) {
 /// the walked folders (`.gitignore`, `.graphicleignore`), whose change
 /// reloads the ignore rules (Graphify 0.9.105, #5033).
 fn watch_snapshot(root: &Path, ignore: &mut detect::IgnoreState, ignores: &mut Stats) -> Stats {
-    let mut stack = vec![root.to_path_buf()];
+    const MAX_WATCH_DEPTH: usize = 256;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut out = BTreeMap::new();
     ignores.clear();
     let mut warnings = detect::EncodingWarnings::default();
-    while let Some(dir) = stack.pop() {
+    while let Some((dir, depth)) = stack.pop() {
+        if depth >= MAX_WATCH_DEPTH {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -4705,8 +4797,10 @@ fn watch_snapshot(root: &Path, ignore: &mut detect::IgnoreState, ignores: &mut S
             let p = e.path();
             let name = e.file_name();
             let name = name.to_string_lossy();
+            let is_symlink = e.file_type().is_ok_and(|kind| kind.is_symlink());
             if matches!(name.as_ref(), ".gitignore" | ".graphicleignore")
-                && let Ok(m) = p.metadata()
+                && !is_symlink
+                && let Ok(m) = fs::symlink_metadata(&p)
                 && m.is_file()
             {
                 ignores.insert(p.clone(), stat_of(&m));
@@ -4718,11 +4812,12 @@ fn watch_snapshot(root: &Path, ignore: &mut detect::IgnoreState, ignores: &mut S
                 continue;
             }
             if p.is_dir() {
-                if !p.is_symlink() {
-                    stack.push(p);
+                if !is_symlink {
+                    stack.push((p, depth + 1));
                 }
             } else if watched(&p)
                 && let Ok(m) = p.metadata()
+                && m.is_file()
             {
                 let ns = m
                     .modified()
@@ -4900,19 +4995,36 @@ pub fn apply_resource_limits() {
     #[cfg(unix)]
     unsafe {
         nix::libc::nice(10);
-        if let Ok(mb) = std::env::var("GRAPHICLE_REBUILD_MEMORY_LIMIT_MB")
-            && let Ok(mb) = mb.trim().parse::<u64>()
-            && let Some(limit) = mb.checked_mul(1024 * 1024)
-        {
+        if let Ok(raw) = std::env::var("GRAPHICLE_REBUILD_MEMORY_LIMIT_MB") {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let Some(limit_bytes) = trimmed
+                .parse::<u64>()
+                .ok()
+                .filter(|mb| *mb > 0)
+                .and_then(|mb| mb.checked_mul(1024 * 1024))
+            else {
+                eprintln!(
+                    "[graphicle] warning: ignoring invalid GRAPHICLE_REBUILD_MEMORY_LIMIT_MB={trimmed:?}"
+                );
+                return;
+            };
+            let limit = nix::libc::rlim_t::try_from(limit_bytes).unwrap_or(nix::libc::rlim_t::MAX);
             #[cfg(target_os = "macos")]
             let which = nix::libc::RLIMIT_DATA;
             #[cfg(not(target_os = "macos"))]
             let which = nix::libc::RLIMIT_AS;
             let mut limits = std::mem::zeroed::<nix::libc::rlimit>();
             if nix::libc::getrlimit(which, &mut limits) == 0 {
-                limits.rlim_max = limits.rlim_max.min(limit as _);
-                limits.rlim_cur = (limit as nix::libc::rlim_t).min(limits.rlim_max);
-                nix::libc::setrlimit(which, &limits);
+                limits.rlim_max = limits.rlim_max.min(limit);
+                limits.rlim_cur = limit.min(limits.rlim_max);
+                if nix::libc::setrlimit(which, &limits) != 0 {
+                    eprintln!(
+                        "[graphicle] warning: failed to apply GRAPHICLE_REBUILD_MEMORY_LIMIT_MB={trimmed:?}"
+                    );
+                }
             }
         }
     }

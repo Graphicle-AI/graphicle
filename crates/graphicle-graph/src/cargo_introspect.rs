@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub fn load_toml(path: &Path) -> Result<toml::Value> {
     // A link to another machine is refused, not followed (GHSA-g6c9-j4vm-mwq4).
-    let bytes = crate::fsutil::read_local(path)
+    let bytes = crate::fsutil::read_local_bounded(path, 16 * 1024 * 1024)
         .map_err(|error| format!("OSError: {}: {error}", path.display()))?;
     let text =
         std::str::from_utf8(&bytes).map_err(|error| format!("UnicodeDecodeError: {error}"))?;
@@ -65,7 +65,10 @@ pub fn member_manifest_paths(root: &Path, data: &toml::Value) -> Result<Vec<Path
         matches.sort();
         for member in matches {
             let manifest = member.join("Cargo.toml");
-            if !seen.contains(&manifest) && local_file(&manifest) {
+            let inside_root = crate::fsutil::resolve_missing(root).ok().is_none_or(|rr| {
+                crate::fsutil::resolve_missing(&manifest).is_ok_and(|rm| rm.starts_with(&rr))
+            });
+            if !seen.contains(&manifest) && inside_root && local_file(&manifest) {
                 seen.insert(manifest.clone());
                 paths.push(manifest);
             }
@@ -94,12 +97,9 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     parts.dedup_by(|a, b| *a == "**" && *b == "**");
     if parts.iter().any(|part| {
         (cfg!(windows) && part.contains(':'))
-            || !Path::new(part).components().all(|c| {
-                matches!(
-                    c,
-                    Component::Normal(_) | Component::CurDir | Component::ParentDir
-                )
-            })
+            || !Path::new(part)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
     }) {
         return Ok(Vec::new());
     }
@@ -115,6 +115,7 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     // entries are read once for the whole pattern however many paths name
     // it (`*/*/*` beside `a -> .` names the root 2^parts times).
     let start = crate::fsutil::resolve_missing(root).ok();
+    let root_real = start.clone();
     let mut current: Vec<(PathBuf, Option<PathBuf>)> = vec![(root.to_path_buf(), start)];
     // Folders listed for the whole pattern, by `*` parts as well as `**`:
     // `*/*/*/...` beside `a -> .` and `b -> .` would otherwise list 2^parts.
@@ -211,6 +212,9 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
                         if !entry.is_dir {
                             continue;
                         }
+                        if root_real.as_deref().is_some_and(|rr| !real.starts_with(rr)) {
+                            continue;
+                        }
                         candidates.push((path.clone(), Some(real.clone())));
                         if link {
                             links.push_back((path, real, depth + 1));
@@ -246,6 +250,11 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
                 }
             }
             for (path, real) in candidates {
+                if let (Some(rr), Some(rm)) = (root_real.as_deref(), real.as_deref())
+                    && !rm.starts_with(rr)
+                {
+                    continue;
+                }
                 let target = real.as_deref().unwrap_or(&path);
                 if last || target.is_dir() {
                     if last && !target.exists() {
@@ -361,6 +370,13 @@ pub fn local_file(path: &Path) -> bool {
 /// sorted-first candidate, mirroring `_discover_root_manifest`.
 pub fn discover_root_manifest(root: &Path) -> Option<PathBuf> {
     const MAX_DISCOVERY_DEPTH: usize = 2;
+    let root_real = crate::fsutil::resolve_missing(root).ok();
+    let inside = |p: &Path| -> bool {
+        crate::fsutil::may_follow(p)
+            && root_real.as_deref().is_none_or(|rr| {
+                crate::fsutil::resolve_missing(p).is_ok_and(|rm| rm.starts_with(rr))
+            })
+    };
     let mut found = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((current, depth)) = stack.pop() {
@@ -371,7 +387,7 @@ pub fn discover_root_manifest(root: &Path) -> Option<PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             // A link to another machine is not followed (GHSA-g6c9-j4vm-mwq4).
-            if crate::fsutil::entry_points_remote(&entry) {
+            if crate::fsutil::entry_points_remote(&entry) || !inside(&path) {
                 continue;
             }
             if path.is_dir() {

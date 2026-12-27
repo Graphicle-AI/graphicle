@@ -156,7 +156,7 @@ async function connectAccount() {
 }
 function registerOAuth(provider, title) {
   formDialog(`${title} application setup`, "Save application", form => {
-    form.append(el("p", "The workspace owner registers an OAuth app once. Teammates can then use the Connect button. Set this exact callback URL in the provider’s application settings:"), el("code", `${location.origin}/oauth/callback/${provider}`));
+    form.append(el("p", "The workspace owner or an administrator registers an OAuth app once. Only workspace owners and administrators can use the Connect button. Set this exact callback URL in the provider’s application settings:"), el("code", `${location.origin}/oauth/callback/${provider}`));
     field(form, "Application client ID", "client_id");
     field(form, "Authorized scopes", "scopes", {required: false, value: oauthDefaults[provider].scopes.join(" ")});
     const secret = field(form, "Application client secret", "secret", {required: !oauthDefaults[provider].pkce}); secret.type = "password"; secret.autocomplete = "off";

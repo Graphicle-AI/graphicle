@@ -81,12 +81,20 @@ struct Request {
     body: Vec<u8>,
 }
 fn request(stream: &mut TcpStream) -> Result<Request> {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .map_err(crate::Error::from)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let set_timeout = |s: &TcpStream| -> Result<()> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("HTTP request timed out".into());
+        }
+        s.set_read_timeout(Some(rem.min(Duration::from_secs(10))))
+            .map_err(crate::Error::from)
+    };
+    set_timeout(stream)?;
     let mut data = vec![];
     let mut buf = [0u8; 8192];
     let end = loop {
+        set_timeout(stream)?;
         let n = stream.read(&mut buf).map_err(crate::Error::from)?;
         if n == 0 {
             return Err("incomplete HTTP request".into());
@@ -113,9 +121,19 @@ fn request(stream: &mut TcpStream) -> Result<Request> {
     let mut headers = BTreeMap::new();
     for line in lines.filter(|s| !s.is_empty()) {
         let (k, v) = line.split_once(':').ok_or("Invalid HTTP header")?;
-        let k = k.to_ascii_lowercase();
-        if k == "content-length" && headers.contains_key(&k) {
-            return Err("Duplicate Content-Length".into());
+        let k = k.trim().to_ascii_lowercase();
+        if matches!(
+            k.as_str(),
+            "content-length"
+                | "transfer-encoding"
+                | "host"
+                | "origin"
+                | "authorization"
+                | "x-api-key"
+                | "mcp-session-id"
+        ) && headers.contains_key(&k)
+        {
+            return Err(format!("Duplicate {k} header").into());
         }
         headers.insert(k, v.trim().to_string());
     }
@@ -123,7 +141,7 @@ fn request(stream: &mut TcpStream) -> Result<Request> {
         if headers.contains_key("content-length") || !encoding.eq_ignore_ascii_case("chunked") {
             return Err("Invalid Transfer-Encoding or conflicting Content-Length".into());
         }
-        let body = read_chunked(stream, data[end..].to_vec())?;
+        let body = read_chunked(stream, data[end..].to_vec(), deadline)?;
         return Ok(Request {
             method,
             path,
@@ -147,6 +165,7 @@ fn request(stream: &mut TcpStream) -> Result<Request> {
         body.truncate(len);
     }
     while body.len() < len {
+        set_timeout(stream)?;
         let wanted = (len - body.len()).min(buf.len());
         let n = stream
             .read(&mut buf[..wanted])
@@ -163,9 +182,28 @@ fn request(stream: &mut TcpStream) -> Result<Request> {
         body,
     })
 }
-fn read_chunked(stream: &mut TcpStream, mut buffered: Vec<u8>) -> Result<Vec<u8>> {
-    fn fill(stream: &mut TcpStream, buf: &mut Vec<u8>, needed: usize) -> Result<()> {
-        while buf.len() < needed {
+fn read_chunked(
+    stream: &mut TcpStream,
+    mut buffered: Vec<u8>,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    fn fill(
+        stream: &mut TcpStream,
+        buf: &mut Vec<u8>,
+        pos: &mut usize,
+        needed: usize,
+        deadline: Instant,
+    ) -> Result<()> {
+        if *pos > 8192 {
+            buf.drain(..*pos);
+            *pos = 0;
+        }
+        while buf.len().saturating_sub(*pos) < needed {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err("HTTP chunked request timed out".into());
+            }
+            let _ = stream.set_read_timeout(Some(rem.min(Duration::from_secs(10))));
             let mut chunk = [0u8; 8192];
             let n = stream.read(&mut chunk).map_err(crate::Error::from)?;
             if n == 0 {
@@ -175,33 +213,40 @@ fn read_chunked(stream: &mut TcpStream, mut buffered: Vec<u8>) -> Result<Vec<u8>
         }
         Ok(())
     }
-    fn line(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Vec<u8>> {
+    fn line(
+        stream: &mut TcpStream,
+        buf: &mut Vec<u8>,
+        pos: &mut usize,
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
         loop {
-            if let Some(i) = buf.windows(2).position(|w| w == b"\r\n") {
+            let avail = &buf[*pos..];
+            if let Some(i) = avail.windows(2).position(|w| w == b"\r\n") {
                 if i > 8192 {
                     return Err("Chunk header too large".into());
                 }
-                let result = buf[..i].to_vec();
-                buf.drain(..i + 2);
+                let result = avail[..i].to_vec();
+                *pos += i + 2;
                 return Ok(result);
             }
-            if buf.len() > 8192 {
+            if avail.len() > 8192 {
                 return Err("Chunk header too large".into());
             }
-            let want = buf.len() + 1;
-            fill(stream, buf, want)?;
+            let want = avail.len() + 1;
+            fill(stream, buf, pos, want, deadline)?;
         }
     }
+    let mut pos = 0usize;
     let mut body = vec![];
     loop {
-        let header = line(stream, &mut buffered)?;
+        let header = line(stream, &mut buffered, &mut pos, deadline)?;
         let header = std::str::from_utf8(&header).map_err(|_| "Invalid chunk size")?;
         let size = usize::from_str_radix(header.split(';').next().unwrap_or("").trim(), 16)
             .map_err(|_| "Invalid chunk size")?;
         if size == 0 {
             let mut trailer_size = 0;
             loop {
-                let trailer = line(stream, &mut buffered)?;
+                let trailer = line(stream, &mut buffered, &mut pos, deadline)?;
                 trailer_size += trailer.len();
                 if trailer_size > 65536 {
                     return Err("HTTP trailers too large".into());
@@ -217,12 +262,12 @@ fn read_chunked(stream: &mut TcpStream, mut buffered: Vec<u8>) -> Result<Vec<u8>
                 limit: 16 * 1024 * 1024,
             });
         }
-        fill(stream, &mut buffered, size + 2)?;
-        if &buffered[size..size + 2] != b"\r\n" {
+        fill(stream, &mut buffered, &mut pos, size + 2, deadline)?;
+        if &buffered[pos + size..pos + size + 2] != b"\r\n" {
             return Err("Invalid chunk terminator".into());
         }
-        body.extend_from_slice(&buffered[..size]);
-        buffered.drain(..size + 2);
+        body.extend_from_slice(&buffered[pos..pos + size]);
+        pos += size + 2;
     }
 }
 fn respond(
@@ -278,6 +323,15 @@ impl HttpServer {
             .api_key
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        if ["0.0.0.0", "::", ""].contains(&options.host.as_str())
+            && options.api_key.is_none()
+            && !std::env::var("GRAPHICLE_ALLOW_UNAUTHENTICATED_WILDCARD").is_ok_and(|v| v == "1")
+        {
+            return Err(
+                "Refusing to bind wildcard host without an API key; pass --api-key / GRAPHICLE_MCP_API_KEY or set GRAPHICLE_ALLOW_UNAUTHENTICATED_WILDCARD=1"
+                    .into(),
+            );
+        }
         Ok(Self {
             server,
             options,
@@ -410,6 +464,17 @@ impl HttpServer {
                     .iter()
                     .map(|b| format!("{b:02x}"))
                     .collect::<String>();
+                const MAX_SESSIONS: usize = 4096;
+                while sessions.len() >= MAX_SESSIONS {
+                    let Some(oldest) = sessions
+                        .iter()
+                        .min_by_key(|(_, s)| s.last)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    sessions.remove(&oldest);
+                }
                 sessions.insert(
                     id.clone(),
                     Session {

@@ -39,7 +39,9 @@ pub const PI_GUARD_FILES: [(&str, &str); 2] = [
 pub fn pi_guard_dir() -> PathBuf {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .unwrap_or_default()
         .join(crate::paths::CONFIG_DIR)
         .join("pi")
@@ -48,11 +50,14 @@ pub fn pi_guard_dir() -> PathBuf {
 /// alone) and returns its folder.
 pub fn write_pi_guard() -> Result<PathBuf> {
     let dir = pi_guard_dir();
+    if !dir.is_absolute() {
+        return Err("HOME or USERPROFILE must be an absolute path for pi guard".into());
+    }
     fs::create_dir_all(&dir).map_err(crate::Error::from)?;
     for (name, text) in PI_GUARD_FILES {
         let text = crate::cli::program_text(text);
         let path = dir.join(name);
-        if fs::read_to_string(&path).ok().as_deref() != Some(text.as_ref()) {
+        if crate::fsutil::read_text_no_follow(&path).ok().as_deref() != Some(text.as_ref()) {
             crate::paths::write_text_atomic(&path, &text).map_err(crate::Error::from)?;
         }
     }
@@ -84,8 +89,12 @@ pub fn pi_guard(action: &str) -> Result<(Vec<String>, Vec<String>, i32)> {
     // Not in the working folder: see `agent_cli`.
     let place = crate::agent_cli::Place::new().map_err(crate::Error::from)?;
     let absolute = |path: &Path| std::path::absolute(path).map_err(crate::Error::from);
+    let abs_dir = absolute(&dir)?;
+    if abs_dir.to_string_lossy().starts_with('-') {
+        return Err("refusing pi guard directory starting with '-'".into());
+    }
     let mut command = std::process::Command::new(absolute(&pi)?);
-    command.arg(verb).arg(absolute(&dir)?);
+    command.arg(verb).arg(abs_dir);
     place.enter(&mut command);
     let status = command.status().map_err(crate::Error::from)?;
     Ok((vec![], vec![], status.code().unwrap_or(1)))
@@ -479,10 +488,15 @@ pub fn skill_lock(dir: &Path, home: &Path, wait: bool) -> SkillLock {
 fn stale_stamp(dst: &Path) -> Option<String> {
     let dir = dst.parent()?;
     let stamp = dir.join(".graphicle_version");
-    if !(stamp.is_file() && dst.is_file()) {
+    if !fs::symlink_metadata(&stamp).is_ok_and(|m| m.is_file())
+        || !fs::symlink_metadata(dst).is_ok_and(|m| m.is_file())
+    {
         return None;
     }
-    let installed = fs::read_to_string(&stamp).ok()?.trim().to_string();
+    let installed = crate::fsutil::read_text_no_follow(&stamp)
+        .ok()?
+        .trim()
+        .to_string();
     if installed == crate::VERSION || version_tuple(&installed) > version_tuple(crate::VERSION) {
         return None;
     }

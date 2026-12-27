@@ -255,16 +255,18 @@ pub fn nfc(text: &str) -> String {
     text.nfc().collect()
 }
 pub fn build_link_index(root: &Path) -> crate::Result<LinkIndex> {
-    fn walk(
-        dir: &Path,
-        root: &Path,
-        index: &mut LinkIndex,
-        ignored: &mut crate::detect_ignore::IgnoreState,
-        warnings: &mut crate::detect_ignore::EncodingWarnings,
-    ) -> crate::Result<()> {
-        crate::inputs::listing(dir);
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return Ok(());
+    const MAX_WALK_DEPTH: usize = 256;
+    let mut index = LinkIndex::new();
+    let mut warnings = crate::detect_ignore::EncodingWarnings::default();
+    let mut ignored = crate::detect_ignore::IgnoreState::new(root, &[], true, &mut warnings)?;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth >= MAX_WALK_DEPTH {
+            continue;
+        }
+        crate::inputs::listing(&dir);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
         };
         let mut dirs = Vec::new();
         for entry in entries.flatten() {
@@ -282,12 +284,12 @@ pub fn build_link_index(root: &Path) -> crate::Result<LinkIndex> {
                 if !name.starts_with('.')
                     && !markdown_data::SKIP_DIRS.contains(&name.as_str())
                     && !entry.file_type().is_ok_and(|kind| kind.is_symlink())
-                    && !ignored.predicate(&ignore_path, warnings)?
+                    && !ignored.predicate(&ignore_path, &mut warnings)?
                 {
                     dirs.push(path);
                 }
             } else if LINKABLE.contains(&path_syntax::suffix(&name).to_lowercase().as_str())
-                && !ignored.predicate(&ignore_path, warnings)?
+                && !ignored.predicate(&ignore_path, &mut warnings)?
             {
                 let rel = fsutil::path_string(path.strip_prefix(root).unwrap_or(&path))
                     .replace('\\', "/");
@@ -299,25 +301,29 @@ pub fn build_link_index(root: &Path) -> crate::Result<LinkIndex> {
             }
         }
         dirs.sort();
-        for dir in dirs {
-            walk(&dir, root, index, ignored, warnings)?;
+        for dir in dirs.into_iter().rev() {
+            stack.push((dir, depth + 1));
         }
-        Ok(())
     }
-    let mut index = LinkIndex::new();
-    let mut warnings = crate::detect_ignore::EncodingWarnings::default();
-    let mut ignored = crate::detect_ignore::IgnoreState::new(root, &[], true, &mut warnings)?;
-    walk(root, root, &mut index, &mut ignored, &mut warnings)?;
     Ok(index)
 }
 pub fn vault_lookup(target: &str, root: &Path) -> crate::Result<Option<PathBuf>> {
     let index = {
-        let mut cache = LINK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        match cache.entry(fsutil::path_string(root)) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry
-                .insert(std::sync::Arc::new(build_link_index(root)?))
-                .clone(),
+        let cache = LINK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let key = fsutil::path_string(root);
+        if let Some(hit) = cache.get(&key) {
+            std::sync::Arc::clone(hit)
+        } else {
+            drop(cache);
+            let built = std::sync::Arc::new(build_link_index(root)?);
+            let mut cache = LINK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= 64 && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            cache
+                .entry(key)
+                .or_insert_with(|| std::sync::Arc::clone(&built));
+            built
         }
     };
     let target = nfc(&target.replace('\\', "/"));
@@ -559,6 +565,12 @@ fn resolve_link(
         PathBuf::from(&target)
     };
     let resolved = normpath(&candidate);
+    if let Some(root) = active_scan_root() {
+        let norm_root = normpath(&root);
+        if normpath(source_dir).starts_with(&norm_root) && !resolved.starts_with(&norm_root) {
+            return Ok(None);
+        }
+    }
     if wikilink
         && relative
         && !crate::inputs::is_file(&resolved)

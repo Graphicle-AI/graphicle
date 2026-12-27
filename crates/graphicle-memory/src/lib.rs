@@ -212,12 +212,22 @@ pub unsafe extern "C" fn graphicle_call(
     if input.is_null() || length > MAX_REQUEST_BYTES {
         return std::ptr::null_mut();
     }
-    let bytes = unsafe { std::slice::from_raw_parts(input, length) };
-    let output = process(bytes).into_boxed_slice();
-    unsafe {
-        *output_length = output.len();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let bytes = unsafe { std::slice::from_raw_parts(input, length) };
+        let output = process(bytes).into_boxed_slice();
+        let len = output.len();
+        let ptr = Box::into_raw(output) as *mut u8;
+        (ptr, len)
+    }));
+    match result {
+        Ok((ptr, len)) => {
+            unsafe {
+                *output_length = len;
+            }
+            ptr
+        }
+        Err(_) => std::ptr::null_mut(),
     }
-    Box::into_raw(output) as *mut u8
 }
 
 /// # Safety

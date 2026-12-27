@@ -395,7 +395,14 @@ fn a_head_set_recorded_by_an_older_engine_is_projected_again() {
     // (rows that name the episode keep the new id, as the projection below
     // records it again; an edition's tables can hold such rows).
     let db = f.db();
-    db.pragma_update(None, "foreign_keys", false).unwrap();
+    if let Err(err) = db.pragma_update(None, "foreign_keys", false) {
+        // Least-privilege PostgreSQL roles cannot set `session_replication_role`;
+        // clear Core's `gf_timeline` child rows so relabeling `gf_episodes`
+        // keeps referential integrity intact without superuser privileges.
+        assert_eq!(err.code(), Some("42501"), "unexpected pragma error: {err}");
+        db.execute("DELETE FROM gf_timeline WHERE repository_id=?", [&f.repo])
+            .unwrap();
+    }
     db.execute(
         "UPDATE gf_episodes SET episode=? WHERE repository_id=?",
         graphicle_runtime::params![legacy, f.repo],
@@ -842,4 +849,63 @@ async fn http_routes_project_list_and_diff_and_reject_unauthorized_principals() 
     );
     let (status, _) = call(&app, "GET", &missing, Some(&f.key), Value::Null).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn yaml_in_code_graph_false_excludes_rcfile_yaml_language_override() {
+    let f = Fixture::new(&[
+        (".graphiclerc", "language.cfg=.yaml\n"),
+        ("settings.cfg", "service:\n  port: 8080\n  name: gateway\n"),
+        ("a.py", A_V1),
+    ]);
+    let projected = f.project();
+    let episode = s(&projected, "episode").to_string();
+    assert!(!episode.is_empty());
+
+    let db = f.db();
+    let loaded = graph_projection::load(&db, &f.repo, &episode).unwrap();
+    let yaml_nodes = loaded
+        .nodes()
+        .iter()
+        .filter(|n| {
+            n.attributes
+                .get("source_file")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p == "settings.cfg")
+        })
+        .count();
+    assert_eq!(
+        yaml_nodes, 0,
+        "rcfile YAML language override must stay excluded when !YAML_IN_CODE_GRAPH"
+    );
+    let py_nodes = loaded
+        .nodes()
+        .iter()
+        .filter(|n| {
+            n.attributes
+                .get("source_file")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p == "a.py")
+        })
+        .count();
+    assert!(py_nodes > 0);
+}
+
+#[test]
+fn latest_episode_fast_path_matches_historical_and_temporal_queries() {
+    let f = Fixture::new(&[("a.py", A_V1), ("b.py", B)]);
+    let ep1 = s(&f.project(), "episode").to_string();
+    f.sync(&[("a.py", A_V2), ("b.py", B)]);
+    let ep2 = s(&f.project(), "episode").to_string();
+    assert_ne!(ep1, ep2);
+
+    let db = f.db();
+    let hist = graph_projection::load(&db, &f.repo, &ep1).unwrap();
+    let latest = graph_projection::load(&db, &f.repo, &ep2).unwrap();
+    assert!(hist.node_index(&json!("a_beta")).is_some());
+    assert!(latest.node_index(&json!("a_beta")).is_none());
+    assert!(hist.node_index(&json!("a_alpha")).is_some());
+    assert!(latest.node_index(&json!("a_alpha")).is_some());
+    assert!(latest.node_index(&json!("b_run")).is_some());
+    assert_eq!(latest.node_count() + 1, hist.node_count());
 }

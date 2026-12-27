@@ -55,12 +55,15 @@ pub fn forget_sphinx_folders() {
 /// [`crate::security::MAX_TEXT_BYTES`], not reached through a link to another
 /// machine (GHSA-g6c9-j4vm-mwq4).
 fn configuration(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let limit = crate::security::MAX_TEXT_BYTES as u64;
-    let file = crate::fsutil::open_local(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    use std::io::Read as _;
+    if !fsutil::may_follow(path) {
         return None;
     }
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let limit = (crate::security::MAX_TEXT_BYTES as u64).min(1024 * 1024);
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > limit {
@@ -76,6 +79,9 @@ pub fn is_sphinx_txt(path: &Path) -> bool {
     for _ in 0..8 {
         let Some(d) = dir else { break };
         let mut cache = SPHINX_TXT.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 4096 && !cache.contains_key(d) {
+            cache.clear();
+        }
         let hit = *cache.entry(d.to_path_buf()).or_insert_with(|| {
             crate::inputs::content(&d.join("conf.py"));
             configuration(&d.join("conf.py")).is_some_and(|conf| {
@@ -169,6 +175,16 @@ fn code_shaped(literal: &str) -> bool {
             && name.chars().any(char::is_lowercase))
 }
 
+fn inside_active_root(dir: &Path, boundary: Option<&Path>) -> bool {
+    let Some(root) = boundary else {
+        return true;
+    };
+    let Ok(resolved_root) = crate::fsutil::resolve_missing(root) else {
+        return false;
+    };
+    crate::fsutil::resolve_missing(dir).is_ok_and(|d| d.starts_with(&resolved_root))
+}
+
 /// Whether dotted `names` spell a module or package of the project the page
 /// belongs to (``` ``django.contrib.auth`` ```): a module is not a
 /// definition, and its last part must not land on a function of that name.
@@ -176,11 +192,15 @@ fn names_module(dir: &Path, names: &[String]) -> bool {
     if names.len() < 2 {
         return false;
     }
+    let boundary = super::markdown::active_scan_root().or_else(super::engine::active_scan_root);
     let relative = names.join("/");
-    dir.ancestors().take(8).any(|d| {
-        let path = d.join(&relative);
-        crate::inputs::is_dir(&path) || crate::inputs::is_file(&path.with_extension("py"))
-    })
+    dir.ancestors()
+        .take(8)
+        .take_while(|d| inside_active_root(d, boundary.as_deref()))
+        .any(|d| {
+            let path = d.join(&relative);
+            crate::inputs::is_dir(&path) || crate::inputs::is_file(&path.with_extension("py"))
+        })
 }
 
 struct Page {

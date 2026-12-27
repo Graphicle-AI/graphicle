@@ -268,20 +268,19 @@ pub fn describe(action: &Value) -> String {
             action["scroll_y"].as_f64().unwrap_or(0.0)
         ),
         "type" => {
-            let text: String = action["text"]
-                .as_str()
-                .unwrap_or("")
+            let text: String = crate::fix::printable(action["text"].as_str().unwrap_or(""))
                 .chars()
                 .take(60)
                 .collect();
             format!("type {text:?}")
         }
         "keypress" => {
-            let keys: Vec<&str> = action["keys"]
+            let keys: Vec<String> = action["keys"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
+                .map(crate::fix::printable)
                 .collect();
             format!("keys {}", keys.join("+"))
         }
@@ -289,7 +288,7 @@ pub fn describe(action: &Value) -> String {
             "drag through {} points",
             action["path"].as_array().map_or(0, Vec::len)
         ),
-        other => other.to_string(),
+        other => crate::fix::printable(other),
     }
 }
 
@@ -399,6 +398,42 @@ pub struct Driver {
     timeout: Duration,
 }
 
+fn open_private_artifact(path: &Path) -> Result<std::fs::File> {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(Error::bad(format!(
+            "Refusing to write through symlink {}",
+            path.display()
+        )));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::bad(format!(
+            "Refusing non-regular output path {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+fn write_private_artifact(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = open_private_artifact(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 impl Driver {
     pub fn start(
         command: &str,
@@ -418,7 +453,7 @@ impl Driver {
             c.arg("/C").arg(command);
             c
         };
-        let errors = std::fs::File::create(log)?;
+        let errors = open_private_artifact(log)?;
         process
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -604,7 +639,10 @@ pub fn image_tokens(url: &str) -> u64 {
         crate::pixel::image_info(&bytes).map(|i| u64::from(i.width) * u64::from(i.height))
     });
     let area = size.unwrap_or(4 * IMAGE_AREA);
-    (IMAGE_TOKENS * area).div_ceil(IMAGE_AREA).max(IMAGE_TOKENS)
+    IMAGE_TOKENS
+        .saturating_mul(area)
+        .div_ceil(IMAGE_AREA)
+        .max(IMAGE_TOKENS)
 }
 
 pub fn input_estimate(instructions: &str, input: &[Value]) -> u64 {
@@ -644,8 +682,7 @@ struct Run<'a> {
 
 impl Run<'_> {
     fn save(&self, file: &str, bytes: &[u8]) -> Result<()> {
-        std::fs::write(self.out.join(file), bytes)?;
-        Ok(())
+        write_private_artifact(&self.out.join(file), bytes)
     }
 
     /// One model call under the caps: the reply (or why there is none) and
@@ -816,8 +853,24 @@ pub async fn see(store: &crate::store::Store, config: &model::Config, args: Args
             out.display()
         )));
     }
-    std::fs::create_dir_all(&out)
-        .map_err(|e| Error::bad(format!("Cannot make {}: {e}", out.display())))?;
+    if out.is_symlink() {
+        return Err(Error::bad(format!(
+            "Output directory cannot be a symlink: {}",
+            out.display()
+        )));
+    }
+    if !out.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&out)
+            .map_err(|e| Error::bad(format!("Cannot make {}: {e}", out.display())))?;
+    }
     let out = out.canonicalize().unwrap_or(out);
     let scrub = crate::fix::Scrub::of(&configuration);
     let mut screen = Driver::start(
@@ -852,12 +905,12 @@ pub async fn see(store: &crate::store::Store, config: &model::Config, args: Args
     )
     .await?;
     drop(screen);
-    std::fs::write(
-        out.join("see.json"),
-        serde_json::to_string_pretty(&report)? + "\n",
+    write_private_artifact(
+        &out.join("see.json"),
+        (serde_json::to_string_pretty(&report)? + "\n").as_bytes(),
     )?;
     if human {
-        print!("{}", report_text(&report));
+        print!("{}", crate::fix::printable(&report_text(&report)));
     } else {
         crate::cli::print(&report)?;
     }
@@ -884,7 +937,7 @@ async fn drive(
     steps: u64,
     acknowledge: bool,
 ) -> Result<Value> {
-    let mut log = std::fs::File::create(run.out.join("steps.jsonl"))?;
+    let mut log = open_private_artifact(&run.out.join("steps.jsonl"))?;
     let first = shot_of(screen.ask(&json!({"op":"screenshot"}))?)?;
     run.save("step-00.png", &first.bytes)?;
     let size = (first.image.width, first.image.height);
@@ -963,7 +1016,7 @@ async fn drive(
                     checks.len(),
                     checks
                         .iter()
-                        .map(|c| c["code"].as_str().unwrap_or("?").to_string())
+                        .map(|c| crate::fix::printable(c["code"].as_str().unwrap_or("?")))
                         .collect::<Vec<_>>()
                         .join(", ")
                 ));
@@ -976,8 +1029,8 @@ async fn drive(
             for check in &checks {
                 eprintln!(
                     "graphicle: step {step}: acknowledged the safety check {} ({}) as --acknowledge-safety-checks asks",
-                    check["code"].as_str().unwrap_or("?"),
-                    check["message"].as_str().unwrap_or("")
+                    crate::fix::printable(check["code"].as_str().unwrap_or("?")),
+                    crate::fix::printable(check["message"].as_str().unwrap_or(""))
                 );
                 acknowledged_all.push(json!({"step":step,"call_id":call_id,"check":check}));
             }
@@ -1002,7 +1055,8 @@ async fn drive(
                     size.0, size.1, shot.image.width, shot.image.height
                 );
             }
-            let file = format!("step-{step:02}.png");
+            let call_num = index + 1;
+            let file = format!("step-{step:02}-{call_num:02}.png");
             run.save(&file, &shot.bytes)?;
             if run.human {
                 eprintln!(

@@ -138,14 +138,18 @@ fn claude_transcript(cwd: &Path) -> String {
     .join("\n")
 }
 
+/// Digest of the store's database rows on PostgreSQL, or empty on SQLite
+/// (where `files(&data)` already hashes the SQLite file byte for byte).
+fn store_digest(data: &Path) -> String {
+    if !graphicle_runtime::db::postgres_configured() {
+        return String::new();
+    }
+    let db = graphicle_runtime::db::open_existing(data).unwrap();
+    graphicle_runtime::db::data_version(&db).unwrap()
+}
+
 #[test]
 fn read_only_stop_hook_leaves_the_data_folder_byte_for_byte() {
-    if graphicle_runtime::db::postgres_configured() {
-        eprintln!(
-            "skipped: read-only mode opens SQLite data folders; GRAPHICLE_DATABASE_URL is set"
-        );
-        return;
-    }
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("home");
     let docs = dir.path().join("docs");
@@ -159,7 +163,8 @@ fn read_only_stop_hook_leaves_the_data_folder_byte_for_byte() {
         sync.args(["sync", ".", "--json"]);
         ok(sync);
     }
-    let transcript = dir.path().join("session.jsonl");
+    let transcript = home.join(".claude/projects/test-repo/session.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     std::fs::write(&transcript, claude_transcript(&docs)).unwrap();
     let payload = serde_json::json!({
         "session_id": CLAUDE_SESSION,
@@ -216,6 +221,7 @@ fn read_only_stop_hook_leaves_the_data_folder_byte_for_byte() {
     }
 
     let before = files(&read_only_data);
+    let before_db = store_digest(&read_only_data);
     let mut read_only = graphicle(&home, &read_only_data, &docs);
     read_only.args(["--read-only", "hook", "claude-code", "stop"]);
     let result = hook(read_only, &payload);
@@ -232,16 +238,15 @@ fn read_only_stop_hook_leaves_the_data_folder_byte_for_byte() {
         files(&read_only_data) == before,
         "the detached import changed the read-only data folder"
     );
+    assert_eq!(
+        store_digest(&read_only_data),
+        before_db,
+        "the detached import wrote to the read-only PostgreSQL store"
+    );
 }
 
 #[test]
 fn a_read_only_query_leaves_the_data_folder_byte_for_byte() {
-    if graphicle_runtime::db::postgres_configured() {
-        eprintln!(
-            "skipped: read-only mode opens SQLite data folders; GRAPHICLE_DATABASE_URL is set"
-        );
-        return;
-    }
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("home");
     let docs = dir.path().join("docs");
@@ -265,6 +270,7 @@ fn a_read_only_query_leaves_the_data_folder_byte_for_byte() {
     )
     .unwrap();
     let before = files(&data);
+    let before_db = store_digest(&data);
 
     // Both ways of asking answer, through the flag and the environment.
     let mut context = graphicle(&home, &data, &docs);
@@ -296,6 +302,11 @@ fn a_read_only_query_leaves_the_data_folder_byte_for_byte() {
         String::from_utf8_lossy(&refused.stderr)
     );
     assert!(files(&data) == before, "the data folder changed");
+    assert_eq!(
+        store_digest(&data),
+        before_db,
+        "the PostgreSQL store changed during read-only operations"
+    );
 
     // Without the mode, a query counts the tokens it served: the store
     // changes, as before.
@@ -309,12 +320,16 @@ fn a_read_only_query_leaves_the_data_folder_byte_for_byte() {
         arguments.to_str().unwrap(),
     ]);
     ok(counted);
-    assert!(files(&data) != before, "a counted query changes the store");
+    assert!(
+        files(&data) != before || store_digest(&data) != before_db,
+        "a counted query changes the store"
+    );
 
     // A data folder last used by another version is refused, untouched.
     let stamp = data.join("version.json");
     std::fs::write(&stamp, br#"{"graphicle":"0.0.1"}"#).unwrap();
     let before = files(&data);
+    let before_db = store_digest(&data);
     let mut older = graphicle(&home, &data, &docs);
     older.args([
         "--read-only",
@@ -329,16 +344,11 @@ fn a_read_only_query_leaves_the_data_folder_byte_for_byte() {
         String::from_utf8_lossy(&refused.stderr)
     );
     assert!(files(&data) == before, "the refused folder changed");
+    assert_eq!(store_digest(&data), before_db, "the refused store changed");
 }
 
 #[test]
 fn read_only_syncs_take_no_freshness_lock() {
-    if graphicle_runtime::db::postgres_configured() {
-        eprintln!(
-            "skipped: read-only mode opens SQLite data folders; GRAPHICLE_DATABASE_URL is set"
-        );
-        return;
-    }
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("home");
     let project = dir.path().join("project");
@@ -391,12 +401,6 @@ fn read_only_syncs_take_no_freshness_lock() {
 #[test]
 fn a_read_only_folder_answers_in_read_only_mode() {
     use std::os::unix::fs::PermissionsExt;
-    if graphicle_runtime::db::postgres_configured() {
-        eprintln!(
-            "skipped: read-only mode opens SQLite data folders; GRAPHICLE_DATABASE_URL is set"
-        );
-        return;
-    }
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("home");
     let docs = dir.path().join("docs");
@@ -456,12 +460,6 @@ fn a_read_only_folder_answers_in_read_only_mode() {
 /// store (`config set`) is refused.
 #[test]
 fn a_read_only_pack_writes_no_query_file() {
-    if graphicle_runtime::db::postgres_configured() {
-        eprintln!(
-            "skipped: read-only mode opens SQLite data folders; GRAPHICLE_DATABASE_URL is set"
-        );
-        return;
-    }
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("home");
     let code = dir.path().join("code");
@@ -516,12 +514,6 @@ fn a_read_only_pack_writes_no_query_file() {
 /// read-only mode, by flag or variable, it writes nothing there.
 #[test]
 fn a_read_only_muse_pack_build_writes_nothing() {
-    if graphicle_runtime::db::postgres_configured() {
-        eprintln!(
-            "skipped: read-only mode opens SQLite data folders; GRAPHICLE_DATABASE_URL is set"
-        );
-        return;
-    }
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("home");
     let code = dir.path().join("code");
@@ -611,12 +603,6 @@ fn a_read_only_muse_pack_build_writes_nothing() {
 /// backup explicitly written outside the data folder remains allowed.
 #[test]
 fn read_only_backup_writes_only_outside_the_data_folder() {
-    if graphicle_runtime::db::postgres_configured() {
-        eprintln!(
-            "skipped: read-only mode opens SQLite data folders; GRAPHICLE_DATABASE_URL is set"
-        );
-        return;
-    }
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("home");
     let docs = dir.path().join("docs");
@@ -704,10 +690,173 @@ fn read_only_backup_writes_only_outside_the_data_folder() {
     explicit
         .args(["--read-only", "backup"])
         .arg(outside.as_os_str());
-    ok(explicit);
-    assert!(outside.is_file(), "the explicit backup was not written");
+    if graphicle_runtime::db::postgres_configured() {
+        // PostgreSQL backup uses a server-side scratch schema to scrub
+        // credentials and is refused in read-only mode.
+        let refused = output(explicit);
+        assert!(!refused.status.success());
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("read-only"),
+            "{}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(
+            !outside.exists(),
+            "a refused PostgreSQL read-only backup should not create an output file"
+        );
+    } else {
+        ok(explicit);
+        assert!(outside.is_file(), "the explicit backup was not written");
+    }
     assert!(
         files(&data) == before,
         "the explicit backup changed the data folder"
+    );
+}
+
+#[test]
+fn read_only_serve_skips_worker_and_server_json_leaving_store_unchanged() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let docs = dir.path().join("docs");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("readme.md"), "# Read-only serve\n").unwrap();
+
+    let mut sync = graphicle(&home, &data, &docs);
+    sync.args(["sync", ".", "--no-link", "--json"]);
+    ok(sync);
+
+    let before = files(&data);
+    let before_db = store_digest(&data);
+
+    let mut cmd = graphicle(&home, &data, &docs);
+    cmd.args(["--read-only", "serve", "--port", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = crate::fork_guard::spawn(&mut cmd).unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    let mut ready_addr = None;
+    while stderr.read_line(&mut line).unwrap() > 0 {
+        if let Some(rest) = line.trim().strip_prefix("Graphicle is ready at http://") {
+            ready_addr = Some(rest.to_string());
+            break;
+        }
+        line.clear();
+    }
+    let addr = ready_addr.expect("--read-only serve printed ready URL");
+    assert!(
+        !data.join("server.json").exists(),
+        "--read-only serve must not write server.json"
+    );
+
+    let mut stream = TcpStream::connect(&addr).unwrap();
+    stream
+        .write_all(
+            format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "unexpected /health response: {response}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(
+        files(&data) == before,
+        "--read-only serve modified the data folder"
+    );
+    assert_eq!(
+        store_digest(&data),
+        before_db,
+        "--read-only serve modified the PostgreSQL store"
+    );
+}
+
+#[test]
+fn read_only_refuses_offboard_wiki_pixel_see_and_keeps_sessionstart_read_only() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let docs = dir.path().join("docs");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("readme.md"), "# Read-only commands\n").unwrap();
+
+    let mut sync = graphicle(&home, &data, &docs);
+    sync.args(["sync", ".", "--no-link", "--json"]);
+    let synced: serde_json::Value = serde_json::from_str(&ok(sync)).unwrap();
+    let project = synced["repository_id"].as_str().unwrap().to_string();
+
+    let before = files(&data);
+    let before_db = store_digest(&data);
+
+    let refused_cases: &[&[&str]] = &[
+        &["--read-only", "offboard", "--project", "readme"],
+        &["--read-only", "wiki", "build"],
+        &["--read-only", "wiki", "update"],
+        &["--read-only", "wiki", "check"],
+        &["--read-only", "wiki", "hook", "on"],
+        &[
+            "--read-only",
+            "pixel",
+            "missing.png",
+            "--at",
+            "1,1",
+            "--phrase",
+            "find the button",
+        ],
+        &["--read-only", "see", "check", "--driver", "true"],
+    ];
+    for args in refused_cases {
+        let mut cmd = graphicle(&home, &data, &docs);
+        cmd.args(*args);
+        let out = output(cmd);
+        assert!(
+            !out.status.success(),
+            "expected refusal for {args:?}, got success"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("read-only"),
+            "expected read-only message for {args:?}, got: {stderr}"
+        );
+    }
+
+    // `hook claude-code sessionstart` prints context without queuing metering writes.
+    let mut start_hook = graphicle(&home, &data, &docs);
+    start_hook.args(["--read-only", "hook", "claude-code", "sessionstart"]);
+    let payload = serde_json::json!({
+        "session_id": CLAUDE_SESSION,
+        "cwd": docs,
+        "source": "startup",
+    })
+    .to_string();
+    let start_out = hook(start_hook, &payload);
+    assert!(
+        start_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let _ = project;
+
+    assert!(
+        files(&data) == before,
+        "read-only refused/hook commands modified the data folder"
+    );
+    assert_eq!(
+        store_digest(&data),
+        before_db,
+        "read-only refused/hook commands modified the PostgreSQL store"
     );
 }

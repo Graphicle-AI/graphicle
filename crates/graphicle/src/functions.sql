@@ -4,13 +4,92 @@
 -- numbers, arrays and objects as their JSON text), and object keys keep
 -- their written order (these read `json`, not `jsonb`).
 
--- '$.a.b[2]' as the path array '{a,b,2}'.
+-- '$.a.b[2]' as the path array '{a,b,2}', unquoting SQLite double-quoted
+-- key segments such as '$."jira"', '$."a.b"', and '$."a\"b"'.
 CREATE OR REPLACE FUNCTION graphicle_json_path(path text) RETURNS text[]
-LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
-  SELECT CASE WHEN path = '$' THEN ARRAY[]::text[]
-    ELSE string_to_array(
-      regexp_replace(regexp_replace(substr(path, 2), '\[(\d+)\]', '.\1', 'g'), '^\.', ''), '.')
-  END
+LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
+DECLARE
+  len integer := char_length(path);
+  i integer := 1;
+  ch text;
+  parts text[] := ARRAY[]::text[];
+  seg text;
+BEGIN
+  IF path = '$' THEN
+    RETURN parts;
+  END IF;
+  IF substr(path, 1, 1) = '$' THEN
+    i := 2;
+  END IF;
+  WHILE i <= len LOOP
+    ch := substr(path, i, 1);
+    IF ch = '.' THEN
+      i := i + 1;
+      IF i <= len AND substr(path, i, 1) = '"' THEN
+        i := i + 1;
+        seg := '';
+        WHILE i <= len LOOP
+          ch := substr(path, i, 1);
+          IF ch = '\' AND i < len THEN
+            i := i + 1;
+            ch := substr(path, i, 1);
+            IF ch = 'n' THEN seg := seg || chr(10);
+            ELSIF ch = 'r' THEN seg := seg || chr(13);
+            ELSIF ch = 't' THEN seg := seg || chr(9);
+            ELSIF ch = 'b' THEN seg := seg || chr(8);
+            ELSIF ch = 'f' THEN seg := seg || chr(12);
+            ELSE seg := seg || ch;
+            END IF;
+            i := i + 1;
+          ELSIF ch = '"' THEN
+            i := i + 1;
+            EXIT;
+          ELSE
+            seg := seg || ch;
+            i := i + 1;
+          END IF;
+        END LOOP;
+        parts := array_append(parts, seg);
+      ELSE
+        seg := '';
+        WHILE i <= len LOOP
+          ch := substr(path, i, 1);
+          EXIT WHEN ch = '.' OR ch = '[';
+          seg := seg || ch;
+          i := i + 1;
+        END LOOP;
+        IF seg <> '' THEN
+          parts := array_append(parts, seg);
+        END IF;
+      END IF;
+    ELSIF ch = '[' THEN
+      i := i + 1;
+      seg := '';
+      WHILE i <= len LOOP
+        ch := substr(path, i, 1);
+        IF ch = ']' THEN
+          i := i + 1;
+          EXIT;
+        END IF;
+        seg := seg || ch;
+        i := i + 1;
+      END LOOP;
+      parts := array_append(parts, seg);
+    ELSE
+      seg := '';
+      WHILE i <= len LOOP
+        ch := substr(path, i, 1);
+        EXIT WHEN ch = '.' OR ch = '[';
+        seg := seg || ch;
+        i := i + 1;
+      END LOOP;
+      IF seg <> '' THEN
+        parts := array_append(parts, seg);
+      END IF;
+    END IF;
+  END LOOP;
+  RETURN parts;
+END
 $$;
 
 -- `doc` as json, with its \u0000 escapes made literal text (six
@@ -140,11 +219,11 @@ $$;
 -- JSON text column in place. A text value is set as a JSON string, a
 -- number as a JSON number, and json(text) as the JSON it holds.
 CREATE OR REPLACE FUNCTION "json"(doc text) RETURNS jsonb
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT (doc::jsonb) $$;
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT graphicle_json(doc)::jsonb $$;
 
 CREATE OR REPLACE FUNCTION json_set(doc text, path text, value jsonb) RETURNS text
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-  SELECT jsonb_set((doc::jsonb), graphicle_json_path(path), coalesce(value, 'null'::jsonb), true)::text
+  SELECT jsonb_set(graphicle_json(doc)::jsonb, graphicle_json_path(path), coalesce(value, 'null'::jsonb), true)::text
 $$;
 
 CREATE OR REPLACE FUNCTION json_set(doc text, path text, value text) RETURNS text
@@ -157,7 +236,7 @@ CREATE OR REPLACE FUNCTION json_set(doc text, path text, value double precision)
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT json_set(doc, path, to_jsonb(value)) $$;
 
 CREATE OR REPLACE FUNCTION json_remove(doc text, path text) RETURNS text
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT ((doc::jsonb) #- graphicle_json_path(path))::text $$;
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT (graphicle_json(doc)::jsonb #- graphicle_json_path(path))::text $$;
 
 -- `json(?)` can resolve as a cast to json rather than the function above.
 CREATE OR REPLACE FUNCTION json_set(doc text, path text, value json) RETURNS text

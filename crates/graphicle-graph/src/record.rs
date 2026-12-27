@@ -267,9 +267,9 @@ impl Attributes {
             self.extra = None;
         }
     }
-    fn encode(&mut self, field: Field) -> u32 {
+    fn try_encode(&mut self, field: Field) -> crate::Result<u32> {
         if let Some(code) = field.code() {
-            return code;
+            return Ok(code);
         }
         let Field::Other(name) = field else {
             unreachable!("known field has a code")
@@ -280,12 +280,17 @@ impl Attributes {
             index
         } else {
             // A record cannot approach this bound within the input byte cap.
-            let index = u32::try_from(extra.names.len()).expect("too many property names");
-            assert!(index < CUSTOM_KEY, "too many property names");
+            let index = u32::try_from(extra.names.len())
+                .ok()
+                .filter(|&i| i < CUSTOM_KEY)
+                .ok_or_else(|| crate::snapshot::corrupt("too many property names"))?;
             extra.names.push(Some(name));
             index
         };
-        CUSTOM_KEY | index
+        Ok(CUSTOM_KEY | index)
+    }
+    fn encode(&mut self, field: Field) -> u32 {
+        self.try_encode(field).expect("too many property names")
     }
     fn release_name(&mut self, code: u32) {
         if code & CUSTOM_KEY != 0 {
@@ -309,18 +314,23 @@ impl Attributes {
             }
         }
     }
-    fn spill(&mut self, value: Value) -> u32 {
+    fn try_spill(&mut self, value: Value) -> crate::Result<u32> {
         let extra = self.extra_mut();
         let index = if let Some(index) = extra.complex_free.pop() {
             extra.complex[index as usize] = value;
             index
         } else {
-            let index = u32::try_from(extra.complex.len()).expect("too many values");
-            assert!(index < LOCAL, "too many values");
+            let index = u32::try_from(extra.complex.len())
+                .ok()
+                .filter(|&i| i < LOCAL)
+                .ok_or_else(|| crate::snapshot::corrupt("too many values"))?;
             extra.complex.push(value);
             index
         };
-        LOCAL | index
+        Ok(LOCAL | index)
+    }
+    fn spill(&mut self, value: Value) -> u32 {
+        self.try_spill(value).expect("too many values")
     }
     /// The value of a slot that is being removed (a clone of a shared scalar).
     fn take(&mut self, val: u32) -> Value {
@@ -607,15 +617,75 @@ impl Attributes {
             w.value(value);
         }
     }
-    pub(crate) fn read_snapshot(r: &mut crate::snapshot::Reader<'_, '_>) -> crate::Result<Self> {
+    /// Decodes snapshot attributes into per-record storage without interning into
+    /// `vtab` yet, so rejected snapshots never leak into the global table.
+    pub(crate) fn read_snapshot_staged(
+        r: &mut crate::snapshot::Reader<'_, '_>,
+    ) -> crate::Result<Self> {
         let n = r.len(2)?;
         let mut record = Self::new();
         record.slots.reserve_exact(n);
         for _ in 0..n {
             let field = r.key()?;
-            record.insert_field(field, r.value()?);
+            let value = r.value()?;
+            record.insert_staged(field, value)?;
         }
         Ok(record)
+    }
+    fn insert_staged(&mut self, key: Field, value: Value) -> crate::Result<()> {
+        let val = match &value {
+            Value::Null => VId::NULL.raw(),
+            Value::Bool(false) => VId::FALSE.raw(),
+            Value::Bool(true) => VId::TRUE.raw(),
+            _ => self.try_spill(value)?,
+        };
+        if let Some(i) = self.field_position(&key) {
+            let old = std::mem::replace(&mut self.slots[i].val, val);
+            self.release(old);
+        } else {
+            let at = self.slots.len();
+            if let Some(index) = self.extra.as_mut().and_then(|e| e.index.as_mut()) {
+                index.insert(key.name().into(), at);
+            }
+            let code = self.try_encode(key)?;
+            self.push_slot(Slot { key: code, val });
+            if !self.has_index() && self.slots.len() >= INDEX_THRESHOLD {
+                self.refresh_index();
+            }
+        }
+        Ok(())
+    }
+    /// Interns staged scalar attributes into `vtab` after snapshot validation
+    /// succeeds, leaving arrays, objects, and over-cap scalars in `Extra::complex`.
+    pub(crate) fn intern_staged(&mut self) {
+        for i in 0..self.slots.len() {
+            let val = self.slots[i].val;
+            if val & LOCAL == 0 {
+                continue;
+            }
+            let index = (val & !LOCAL) as usize;
+            let Some(extra) = self.extra.as_mut() else {
+                continue;
+            };
+            let taken = std::mem::take(&mut extra.complex[index]);
+            match vtab::intern(taken) {
+                Ok(id) => {
+                    self.slots[i].val = id.raw();
+                    extra.complex_free.push(index as u32);
+                }
+                Err(original) => {
+                    vtab::note_spill();
+                    extra.complex[index] = original;
+                }
+            }
+        }
+        if let Some(extra) = self.extra.as_mut()
+            && extra.complex_free.len() == extra.complex.len()
+        {
+            extra.complex = Vec::new();
+            extra.complex_free = Vec::new();
+        }
+        self.tidy();
     }
 }
 fn take_field(extra: &mut Option<Box<Extra>>, code: u32) -> Field {

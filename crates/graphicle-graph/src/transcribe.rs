@@ -1,14 +1,16 @@
 // Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/transcribe.py
 //! Port of graphify/transcribe.py. Native orchestration, Whisper and media IO.
-use crate::{Result, build::Diagnostics, dedup_strings::whitespace, paths};
+use crate::{Result, build::Diagnostics, dedup_strings::whitespace, fsutil, paths, security};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
+use unicode_normalization::UnicodeNormalization;
 
 pub use crate::transcribe_native::{NativeDownloader, NativeSpeech};
 pub const VIDEO_EXTENSIONS: &[&str] = &[
@@ -73,6 +75,48 @@ impl Default for Runtime {
         Self::from_env(std::env::vars().collect())
     }
 }
+fn ensure_safe_output_dir(out: &Path, is_default: bool) -> Result<()> {
+    if fsutil::chosen_folder_leads_away(out) {
+        return Err("OSError: refusing to use remote transcript output directory".into());
+    }
+    if is_default {
+        crate::fsutil::own_output_folder(Path::new(paths::OUT_DIR.as_str()), out)
+            .map_err(|e| format!("OSError: {e}"))?;
+    } else if !out.is_absolute() {
+        if out
+            .ancestors()
+            .take_while(|p| !p.as_os_str().is_empty())
+            .any(fsutil::is_link)
+        {
+            return Err("OSError: refusing to use symlinked transcript output directory".into());
+        }
+    } else if fsutil::is_link(out) {
+        return Err("OSError: refusing to use symlinked transcript output directory".into());
+    }
+    std::fs::create_dir_all(out).map_err(|e| format!("OSError: {e}"))?;
+    if fsutil::is_link(out) || fsutil::chosen_folder_leads_away(out) {
+        return Err(
+            "OSError: refusing to use symlinked or remote transcript output directory".into(),
+        );
+    }
+    Ok(())
+}
+
+fn transcript_cache_path(out: &Path, input: &str, audio: &Path) -> PathBuf {
+    let stem = audio.file_stem().unwrap_or_default().to_string_lossy();
+    let key = if is_url(input) {
+        input.to_owned()
+    } else {
+        let resolved = fsutil::resolve_missing(audio).unwrap_or_else(|_| audio.to_path_buf());
+        fsutil::path_string(&resolved)
+    };
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(key.nfc().collect::<String>().as_bytes())
+    );
+    out.join(format!("{stem}_{}.txt", &digest[..8]))
+}
+
 impl Runtime {
     pub fn from_env(env: Environment) -> Self {
         Self {
@@ -90,26 +134,32 @@ impl Runtime {
         d: &mut Diagnostics,
     ) -> Result<PathBuf> {
         let default_dir = paths::out_path(&["transcripts".into()]);
-        let out = output_dir
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(&default_dir);
-        // Not through a link in the output folder; the user may name one.
-        if out == default_dir {
-            crate::fsutil::own_output_folder(
-                Path::new(paths::OUT_DIR.as_str()),
-                &out.join("downloads"),
-            )
-            .map_err(|e| format!("OSError: {e}"))?;
-        }
-        std::fs::create_dir_all(out).map_err(|e| format!("OSError: {e}"))?;
+        let custom = output_dir.filter(|p| !p.as_os_str().is_empty());
+        let (out, is_default) = match custom {
+            Some(p) => (p, false),
+            None => (default_dir.as_path(), true),
+        };
+        ensure_safe_output_dir(out, is_default)?;
         let audio = if is_url(input) {
-            self.downloader.download(input, &out.join("downloads"), d)?
+            let downloads = out.join("downloads");
+            if is_default {
+                crate::fsutil::own_output_folder(Path::new(paths::OUT_DIR.as_str()), &downloads)
+                    .map_err(|e| format!("OSError: {e}"))?;
+            }
+            if fsutil::is_link(&downloads) || fsutil::chosen_folder_leads_away(&downloads) {
+                return Err(
+                    "OSError: refusing to use symlinked or remote downloads directory".into(),
+                );
+            }
+            self.downloader.download(input, &downloads, d)?
         } else {
             PathBuf::from(input)
         };
-        let stem = audio.file_stem().unwrap_or_default().to_string_lossy();
-        let transcript = out.join(format!("{stem}.txt"));
-        if transcript.exists() && !force {
+        let transcript = transcript_cache_path(out, input, &audio);
+        if fsutil::is_link(&transcript) {
+            return Err("OSError: refusing to use symlinked transcript path".into());
+        }
+        if std::fs::symlink_metadata(&transcript).is_ok_and(|m| m.is_file()) && !force {
             return Ok(transcript);
         }
         let model = model_name(&self.env);
@@ -155,8 +205,13 @@ impl Runtime {
                             .split_once(": ")
                             .filter(|(kind, _)| kind.ends_with("Error"))
                             .map_or(e.as_str(), |(_, m)| m);
+                        let shown_input = if is_url(input) {
+                            security::redact_url(input)
+                        } else {
+                            input.clone()
+                        };
                         d.stdout.push(format!(
-                            "  warning: could not transcribe {input}: {message}"
+                            "  warning: could not transcribe {shown_input}: {message}"
                         ));
                         None
                     }

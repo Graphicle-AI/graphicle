@@ -10,7 +10,6 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs,
     path::{Path, PathBuf},
 };
 fn partition(v: &Value) -> cluster::Communities {
@@ -86,8 +85,16 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
             "warning: {e}; continuing with community aggregation"
         ));
     }
-    let mut raw: Value = serde_json::from_slice(&fs::read(&path).map_err(crate::Error::from)?)
-        .map_err(crate::Error::from)?;
+    let bytes = crate::fsutil::read_local_bounded(
+        &path,
+        if above_cap {
+            2 * 1024 * 1024 * 1024
+        } else {
+            crate::security::max_graph_file_bytes()
+        },
+    )
+    .map_err(crate::Error::from)?;
+    let mut raw: Value = serde_json::from_slice(&bytes).map_err(crate::Error::from)?;
     stored_paths::drop_remote_sources(&mut raw, &stored_paths::Home::of(dir));
     // A graph.json written before 0.9.92 exports as a newer one does
     // (`build::mark_parallel_links`); upstream's export honours the flag.
@@ -106,12 +113,19 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
     if let Some(h) = hyperedges {
         g.attributes["hyperedges"] = h;
     }
+    let read_sidecar = |p: &Path| -> Value {
+        crate::fsutil::read_local_bounded(p, 16 * 1024 * 1024)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}))
+    };
     let analysis = a.path(
         "analysis",
         Path::new(paths::OUT_DIR.as_str()).join(".graphicle_analysis.json"),
     );
     let analysis = if stored_paths::present(&analysis) {
-        crate::install_fs::json_like(&analysis)
+        read_sidecar(&analysis)
     } else {
         json!({})
     };
@@ -158,7 +172,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
             .unwrap_or_default();
         gods = crate::analyze::god_nodes(&g, 10, None)?;
     }
-    let labels = crate::install_fs::json_like(&labels_path)
+    let labels = read_sidecar(&labels_path)
         .as_object()
         .cloned()
         .unwrap_or_default();
@@ -200,7 +214,16 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
             }
         }
         "obsidian" => {
-            let target = default_folder(a, "dir", Path::new(paths::OUT_DIR.as_str()), "obsidian")?;
+            let out_dir = Path::new(paths::OUT_DIR.as_str());
+            let target = if a.get("dir").is_some() {
+                crate::extractors::resolution::resolved(&a.path("dir", out_dir.join("obsidian")))
+            } else {
+                stored_paths::check_output_folder(out_dir)?;
+                let resolved_out = crate::extractors::resolution::resolved(out_dir);
+                let resolved_target = default_folder(a, "dir", &resolved_out, "obsidian")?;
+                paths::ensure_real_dir(&resolved_target).map_err(crate::Error::from)?;
+                resolved_target
+            };
             let n = export::to_obsidian(
                 &g,
                 &comm,
@@ -229,7 +252,15 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
             if gods.is_empty() {
                 gods = crate::analyze::god_nodes(&g, 10, None)?;
             }
-            let target = default_folder(a, "output", dir, "wiki")?;
+            let target = if a.get("output").is_some() {
+                crate::extractors::resolution::resolved(&a.path("output", dir.join("wiki")))
+            } else {
+                stored_paths::check_output_folder(dir)?;
+                let resolved_dir = crate::extractors::resolution::resolved(dir);
+                let resolved_target = default_folder(a, "output", &resolved_dir, "wiki")?;
+                paths::ensure_real_dir(&resolved_target).map_err(crate::Error::from)?;
+                resolved_target
+            };
             let (n, messages) = crate::wiki::to_wiki(
                 &g,
                 &cluster::communities_to_json(&comm),

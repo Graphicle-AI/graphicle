@@ -32,6 +32,7 @@ pub fn yaml_str(value: &Value) -> String {
             '\r' => result.push_str("\\r"),
             '\t' => result.push_str("\\t"),
             '\0' => result.push_str("\\0"),
+            '\u{85}' => result.push_str("\\x85"),
             '\u{2028}' => result.push_str("\\L"),
             '\u{2029}' => result.push_str("\\P"),
             c if c < ' ' || c == '\x7f' => result.push_str(&format!("\\x{:02x}", c as u32)),
@@ -67,7 +68,7 @@ pub fn url_parts(input: &str) -> (String, String) {
         })
         .unwrap_or(("", url));
     let (netloc, path) = if let Some(rest) = rest.strip_prefix("//") {
-        rest.find('/')
+        rest.find(['/', '\\'])
             .map_or((rest, ""), |at| (&rest[..at], &rest[at..]))
     } else {
         ("", rest)
@@ -200,7 +201,7 @@ fn urlsplit(input: &str) -> Result<[String; 5]> {
     }
     let mut netloc = String::new();
     if let Some(rest) = url.strip_prefix("//") {
-        let delim = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let delim = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
         netloc = rest[..delim].to_owned();
         url = rest[delim..].to_owned();
         let (open, close) = (netloc.contains('['), netloc.contains(']'));
@@ -635,7 +636,7 @@ impl Runtime {
         now: DateTime<Utc>,
         d: &mut Diagnostics,
     ) -> Result<PathBuf> {
-        std::fs::create_dir_all(target).map_err(|e| format!("OSError: {e}"))?;
+        ensure_safe_capture_dir(target)?;
         self.fetcher.validate(url).map_err(|e| {
             let e = e.to_string();
             format!(
@@ -717,9 +718,10 @@ impl Runtime {
                 let message = e
                     .split_once(": ")
                     .map_or(e.as_str(), |(_, message)| message);
+                let safe_msg = security::redact_secrets(message);
                 format!(
-                    "RuntimeError: ingest: failed to fetch {}: {message}",
-                    python_compat::repr_string(url)
+                    "RuntimeError: ingest: failed to fetch {}: {safe_msg}",
+                    python_compat::repr_string(&security::redact_url(url))
                 )
             } else {
                 e
@@ -829,6 +831,29 @@ pub fn query_filename(question: &str, now: DateTime<Utc>, uuid_prefix: &str) -> 
         uuid_prefix
     ))
 }
+fn ensure_safe_capture_dir(dir: &Path) -> Result<()> {
+    if crate::fsutil::chosen_folder_leads_away(dir) {
+        return Err("OSError: refusing to write through a remote capture directory".into());
+    }
+    if !dir.is_absolute() {
+        if dir
+            .ancestors()
+            .take_while(|p| !p.as_os_str().is_empty())
+            .any(crate::fsutil::is_link)
+        {
+            return Err("OSError: refusing to write through a symlinked capture directory".into());
+        }
+    } else if crate::fsutil::is_link(dir) {
+        return Err("OSError: refusing to write through a symlinked capture directory".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("OSError: {e}"))?;
+    if crate::fsutil::is_link(dir) || crate::fsutil::chosen_folder_leads_away(dir) {
+        return Err(
+            "OSError: refusing to write through a symlinked or remote capture directory".into(),
+        );
+    }
+    Ok(())
+}
 pub fn save_query_result(
     question: &str,
     answer: &str,
@@ -837,7 +862,7 @@ pub fn save_query_result(
 ) -> Result<PathBuf> {
     let now = Utc::now();
     let content = query_content(question, answer, options, now)?;
-    std::fs::create_dir_all(memory_dir).map_err(|e| format!("OSError: {e}"))?;
+    ensure_safe_capture_dir(memory_dir)?;
     for _ in 0..100 {
         let mut random = [0u8; 4];
         rand::thread_rng().fill_bytes(&mut random);

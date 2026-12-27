@@ -121,7 +121,31 @@ impl Store {
                 s(&connector, "workspace_id"),
                 config,
             )
-            .and_then(|config| self.transaction(|db| decide(db, &connector, &config)))
+            .and_then(
+                |config| match self.read(|db| prepare_decide(db, &connector, &config))? {
+                    Err(decision) => Ok(decision),
+                    Ok((args, decision, generation)) => self.transaction(|db| {
+                        let id = s(&connector, "id");
+                        let repository_id = s(&connector, "repository_id");
+                        let Ok(p) = authorize_hash(
+                            db,
+                            s(&connector, "workspace_id"),
+                            s(&connector, "capability_hash"),
+                            "propose",
+                        ) else {
+                            let mut d = decision;
+                            d["reason"] = json!("owner credential unavailable");
+                            return Ok(d);
+                        };
+                        if let Some(reason) = blocked_reason(db, repository_id, id, generation)? {
+                            let mut d = decision;
+                            d["reason"] = json!(reason);
+                            return Ok(d);
+                        }
+                        enqueue(db, &p, args, &config, decision, generation)
+                    }),
+                },
+            )
             .unwrap_or_else(
                 |e| json!({"connector_id":connector["id"],"queued":false,"reason":e.message}),
             );
@@ -188,7 +212,42 @@ fn left_over(
         .any(|d| there.contains(&(s(d, "id").to_string(), s(d, "sha256").to_string()))))
 }
 
-fn decide(db: &Connection, connector: &Value, config: &model::Config) -> Result<Value> {
+fn blocked_reason(
+    db: &Connection,
+    repository_id: &str,
+    id: &str,
+    generation: i64,
+) -> Result<Option<&'static str>> {
+    // One automatic round at a time per connector, across generations. A
+    // reflection round queued before the archive stays queued (no edition
+    // runs it) and is not waited for.
+    let active: i64 = db.query_row(
+        "SELECT count(*) FROM am_jobs WHERE repository_id=? AND kind=? AND state IN ('queued','retry','running') AND json_extract(payload,'$.auto.connector_id')=?",
+        params![repository_id, observer::KIND, id],
+        |r| r.get(0),
+    )?;
+    if active > 0 {
+        return Ok(Some("round in progress"));
+    }
+    let rounds = rows(
+        db,
+        "SELECT state FROM am_jobs WHERE repository_id=? AND kind=? AND json_extract(payload,'$.auto.connector_id')=? AND json_extract(payload,'$.auto.generation')=? ORDER BY created_at,rowid",
+        params![repository_id, observer::KIND, id, generation],
+    )?;
+    if rounds
+        .iter()
+        .any(|r| ["failed", "cancelled"].contains(&s(r, "state")))
+    {
+        return Ok(Some("a round failed; waiting for the next import or sync"));
+    }
+    Ok(None)
+}
+
+fn prepare_decide(
+    db: &Connection,
+    connector: &Value,
+    config: &model::Config,
+) -> Result<std::result::Result<(Value, Value, i64), Value>> {
     let id = s(connector, "id");
     let repository_id = s(connector, "repository_id");
     let generation = connector["generation"].as_i64().unwrap_or(0);
@@ -197,7 +256,7 @@ fn decide(db: &Connection, connector: &Value, config: &model::Config) -> Result<
     // A stored policy that turns an unsupported option on stops here, and says why.
     if let Err(error) = crate::archived::check(crate::archived::Surface::ObservePolicy, policy) {
         decision["reason"] = json!(error.message);
-        return Ok(decision);
+        return Ok(Err(decision));
     }
     let Ok(p) = authorize_hash(
         db,
@@ -206,7 +265,7 @@ fn decide(db: &Connection, connector: &Value, config: &model::Config) -> Result<
         "propose",
     ) else {
         decision["reason"] = json!("owner credential unavailable");
-        return Ok(decision);
+        return Ok(Err(decision));
     };
     // One automatic round at a time per connector, across generations. A
     // reflection round queued before the archive stays queued (no edition
@@ -218,7 +277,7 @@ fn decide(db: &Connection, connector: &Value, config: &model::Config) -> Result<
     )?;
     if active > 0 {
         decision["reason"] = json!("round in progress");
-        return Ok(decision);
+        return Ok(Err(decision));
     }
     let mut rounds = rows(
         db,
@@ -233,7 +292,7 @@ fn decide(db: &Connection, connector: &Value, config: &model::Config) -> Result<
         .any(|r| ["failed", "cancelled"].contains(&s(r, "state")))
     {
         decision["reason"] = json!("a round failed; waiting for the next import or sync");
-        return Ok(decision);
+        return Ok(Err(decision));
     }
     let max_rounds = integer(policy, "max_rounds", ROUNDS, 64)?;
     let repository = repo(db, &p, repository_id)?;
@@ -290,7 +349,8 @@ fn decide(db: &Connection, connector: &Value, config: &model::Config) -> Result<
             if waiting.len() > reach {
                 decision["left_for_next_import_at_least"] = json!(waiting.len() - reach);
             }
-            return enqueue(db, &p, args, config, decision, generation);
+            jobs::check(&args, config)?;
+            return Ok(Ok((args, decision, generation)));
         }
         idle = "observation rounds exhausted for this generation";
         decision["next"] = json!(format!(
@@ -300,7 +360,7 @@ fn decide(db: &Connection, connector: &Value, config: &model::Config) -> Result<
         ));
     }
     decision["reason"] = json!(idle);
-    Ok(decision)
+    Ok(Err(decision))
 }
 
 fn enqueue(

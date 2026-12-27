@@ -465,9 +465,13 @@ pub fn remove(text: &str, name: &str) -> Option<(String, String, usize)> {
 }
 
 /// `text` with `removed` (lines [`remove`] returned) put back at line `at`,
-/// or before the file's final newline when it is shorter now.
+/// or at the nearest safe top-level table boundary (or before the file's final
+/// newline) when the file shifted. Preserves CRLF line endings.
 pub fn reinsert(text: &str, removed: &str, at: usize) -> String {
-    let mut lines: Vec<&str> = text.split('\n').collect();
+    let (unix_text, crlf) = crate::setup::unix(text);
+    let (unix_removed, _) = crate::setup::unix(removed);
+    let kinds = classify(&unix_text);
+    let mut lines: Vec<&str> = unix_text.split('\n').collect();
     // A file ending in a newline splits into a last empty line, which stays
     // last.
     let last = if lines.len() > 1 && lines.last() == Some(&"") {
@@ -475,11 +479,48 @@ pub fn reinsert(text: &str, removed: &str, at: usize) -> String {
     } else {
         lines.len()
     };
-    let at = at.min(last);
-    let mut out: Vec<&str> = lines.drain(..at).collect();
-    out.extend(removed.split('\n'));
+    let mut pos = at.min(last);
+    while pos < last && !safe_table_boundary(&kinds, pos, last) {
+        pos += 1;
+    }
+    let adjusted = pos != at.min(last);
+    let mut out: Vec<&str> = lines.drain(..pos).collect();
+    if adjusted && pos == last && pos > 0 && !out[pos - 1].trim().is_empty() {
+        out.push("");
+    }
+    out.extend(unix_removed.split('\n'));
     out.extend(lines);
-    out.join("\n")
+    crate::setup::native(out.join("\n"), crlf)
+}
+
+fn safe_table_boundary(kinds: &[Line], pos: usize, last: usize) -> bool {
+    let prev_header = kinds[..pos].iter().rev().find_map(|line| match line {
+        Line::Header(parts) => Some(parts.as_slice()),
+        _ => None,
+    });
+    let next = (pos..last).find(|&i| !matches!(kinds[i], Line::Blank));
+    match next {
+        None => {
+            // EOF (after any trailing blanks/comments): safe as long as we are
+            // not inside an unclosed multi-line continuation.
+            !matches!(kinds.get(pos), Some(Line::Continuation))
+                && (pos == 0 || !matches!(kinds[pos - 1], Line::Continuation))
+        }
+        Some(idx) => match &kinds[idx] {
+            Line::Header(parts) => {
+                // Never insert between a table and its own subtable (e.g. [mcp_servers.a] and [mcp_servers.a.env]).
+                if let Some(prev) = prev_header {
+                    let same_parent = (parts.len() > prev.len() && parts[..prev.len()] == *prev)
+                        || (prev.len() >= 2 && parts.len() > 2 && parts[..2] == prev[..2]);
+                    if same_parent {
+                        return false;
+                    }
+                }
+                true
+            }
+            Line::Content | Line::Continuation | Line::Blank => false,
+        },
+    }
 }
 
 #[cfg(test)]

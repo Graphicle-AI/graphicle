@@ -129,8 +129,16 @@ pub struct Shortcut {
     pub resource_key: Option<String>,
     pub account: Option<String>,
 }
+pub fn valid_drive_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
 pub fn read_google_shortcut(path: &Path) -> Result<Shortcut> {
-    let bytes = std::fs::read(path).map_err(|e| {
+    let bytes = fsutil::read_local_bounded(path, 1_048_576).map_err(|e| {
         format!(
             "could not read Google Workspace shortcut {}: {}",
             fsutil::path_string(path),
@@ -169,6 +177,13 @@ pub fn read_google_shortcut(path: &Path) -> Result<Shortcut> {
             fsutil::path_string(path)
         )
     })?;
+    if !valid_drive_id(&file_id) {
+        return Err(format!(
+            "Google Workspace shortcut {} contains an invalid Drive file ID",
+            fsutil::path_string(path)
+        )
+        .into());
+    }
     Ok(Shortcut {
         file_id,
         url: (!url.is_empty()).then(|| url.clone()),
@@ -201,8 +216,11 @@ pub fn run_gws_export(
     file_id: &str,
     mime_type: &str,
     output: &Path,
-    _resource_key: Option<&str>,
+    resource_key: Option<&str>,
 ) -> Result<()> {
+    if !valid_drive_id(file_id) {
+        return Err("ValueError: invalid Google Drive file ID".into());
+    }
     let executable=executable("gws").ok_or("gws is required for Google Workspace export. Install it from https://github.com/googleworkspace/cli and run `gws auth login -s drive`.")?;
     let output = fsutil::resolve_missing(output).map_err(crate::Error::from)?;
     let parent = output
@@ -213,7 +231,8 @@ pub fn run_gws_export(
         .unwrap_or_else(|_| "120".into())
         .trim()
         .parse::<i64>()
-        .map_err(crate::Error::from)?;
+        .map_err(crate::Error::from)?
+        .clamp(1, 3600) as u64;
     let params = json!({"fileId":file_id,"mimeType":mime_type});
     // It writes below the folder it starts in, and reads its settings from
     // the first `.env` there or above: that folder is not the project's.
@@ -222,11 +241,17 @@ pub fn run_gws_export(
     let mut command = Command::new(executable);
     command
         .args(["drive", "files", "export", "--params"])
-        .arg(params.to_string())
-        .arg("-o")
-        .arg(name);
+        .arg(params.to_string());
+    if let Some(rk) = resource_key.filter(|s| !s.is_empty()) {
+        if !valid_drive_id(rk) {
+            return Err("ValueError: invalid Google Drive resource key".into());
+        }
+        let headers = json!({"X-Goog-Drive-Resource-Keys": format!("{file_id}/{rk}")});
+        command.arg("--headers").arg(headers.to_string());
+    }
+    command.arg("-o").arg(name);
     place.enter(&mut command);
-    let result = process::capture(&mut command, Duration::from_secs(timeout.max(0) as u64))
+    let result = process::capture(&mut command, Duration::from_secs(timeout))
         .map_err(|e| format!("gws export failed for {file_id}: {e}"))?;
     if !result.success {
         let bytes = if result.stderr.is_empty() {
@@ -279,8 +304,35 @@ pub fn sidecar_link_refusal(
     out_dir: &Path,
     root: Option<&Path>,
 ) -> Option<&'static str> {
-    if fsutil::is_link(out_dir) {
-        return Some("the converted folder is a symbolic link");
+    if !fsutil::may_use_output(out_dir) || fsutil::is_link(out_dir) {
+        return Some("the converted folder is a symbolic link or outside the project");
+    }
+    if let Some(root) = root {
+        if let Ok(rel) = out_dir.strip_prefix(root) {
+            let mut cur = root.to_path_buf();
+            for component in rel.components() {
+                if let std::path::Component::Normal(part) = component {
+                    cur.push(part);
+                    if fsutil::is_link(&cur) {
+                        return Some("an ancestor of the converted folder is a symbolic link");
+                    }
+                }
+            }
+            if let (Ok(resolved_root), Ok(resolved_out)) = (
+                fsutil::resolve_missing(root),
+                fsutil::resolve_missing(out_dir),
+            ) && !fsutil::path_starts_with(&resolved_out, &resolved_root)
+            {
+                return Some("the converted folder escapes the project root");
+            }
+        }
+    } else if !out_dir.is_absolute()
+        && out_dir
+            .ancestors()
+            .take_while(|p| !p.as_os_str().is_empty())
+            .any(fsutil::is_link)
+    {
+        return Some("an ancestor of the converted folder is a symbolic link");
     }
     match sidecar_path(path, out_dir, root) {
         Ok(sidecar) if fsutil::is_link(&sidecar) => {
@@ -288,6 +340,17 @@ pub fn sidecar_link_refusal(
         }
         _ => None,
     }
+}
+fn safe_html_comment_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '-' | '<' | '>' | '!' => out.push('_'),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
 }
 pub fn with_frontmatter(path: &Path, shortcut: &Shortcut, body: &str, mime_type: &str) -> String {
     let account_line = shortcut
@@ -301,6 +364,8 @@ pub fn with_frontmatter(path: &Path, shortcut: &Shortcut, body: &str, mime_type:
             )
         })
         .unwrap_or_default();
+    let comment_name =
+        safe_html_comment_text(&path.file_name().unwrap_or_default().to_string_lossy());
     format!(
         "---\nsource_file: \"{}\"\nsource_type: \"google_workspace\"\ngoogle_file_id: \"{}\"\ngoogle_export_mime_type: \"{}\"\nsource_url: \"{}\"\n{}---\n\n<!-- converted from Google Workspace shortcut: {} -->\n\n{}\n",
         safe_yaml_str(&fsutil::path_string(path)),
@@ -308,7 +373,7 @@ pub fn with_frontmatter(path: &Path, shortcut: &Shortcut, body: &str, mime_type:
         safe_yaml_str(mime_type),
         safe_yaml_str(shortcut.url.as_deref().unwrap_or("")),
         account_line,
-        path.file_name().unwrap_or_default().to_string_lossy(),
+        comment_name,
         body.trim_matches(py_space)
     )
 }

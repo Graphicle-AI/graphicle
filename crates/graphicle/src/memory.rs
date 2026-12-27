@@ -1,9 +1,9 @@
-use crate::db::{Connection, OptionalExtension, params};
+use crate::db::{Connection, params};
 use crate::memory_scope::MemoryScope;
 use crate::store::{self, Principal, Store, decode, one, repo, rows, s};
 use crate::{Error, Result, digest, id, integer, native, now, string};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub fn documents(db: &Connection, repository: &Value, p: &Principal) -> Result<Vec<Value>> {
     let mut output = repository_documents(db, repository, true)?;
@@ -131,19 +131,26 @@ pub fn load_contents(
     documents: &mut [Value],
     wanted: &BTreeSet<String>,
 ) -> Result<()> {
-    let mut load =
-        db.prepare_cached("SELECT content FROM repo_objects WHERE repository_id=? AND sha256=?")?;
+    let shas: Vec<&str> = documents
+        .iter()
+        .filter(|document| {
+            document["source_kind"] == "repository_file" && wanted.contains(s(document, "id"))
+        })
+        .map(|document| s(document, "sha256"))
+        .collect();
+    if shas.is_empty() {
+        return Ok(());
+    }
+    let blobs = crate::store::blobs_batch(db, s(repository, "id"), &shas)?;
     for document in documents.iter_mut() {
         if document["source_kind"] != "repository_file" || !wanted.contains(s(document, "id")) {
             continue;
         }
-        let content: String = load
-            .query_row(params![s(repository, "id"), s(document, "sha256")], |r| {
-                r.get(0)
-            })
-            .optional()?
+        let sha = s(document, "sha256");
+        let content = blobs
+            .get(sha)
             .ok_or_else(|| Error::bad("Source unavailable"))?;
-        if graphicle_memory::text::sha256(content.as_bytes()) != s(document, "sha256") {
+        if graphicle_memory::text::sha256(content.as_bytes()) != sha {
             return Err(Error::bad("Source integrity check failed"));
         }
         document["content"] = json!(content);
@@ -190,6 +197,40 @@ fn connector_documents_in(
         Some((connector, document)) => rows(db, &sql, params![identifier, connector, document])?,
         None => rows(db, &sql, [identifier])?,
     };
+    if listed.is_empty() {
+        return Ok(output);
+    }
+    let active_secrets: HashSet<String> = if listed
+        .iter()
+        .any(|r| s(r, "credential_env").starts_with("secret:"))
+    {
+        rows(
+            db,
+            "SELECT id FROM am_secrets WHERE workspace_id=?",
+            [&p.workspace],
+        )?
+        .into_iter()
+        .map(|r| s(&r, "id").to_string())
+        .collect()
+    } else {
+        HashSet::new()
+    };
+    let active_oauth: HashSet<String> = if listed
+        .iter()
+        .any(|r| s(r, "credential_env").starts_with("oauth:"))
+    {
+        rows(
+            db,
+            "SELECT id FROM am_oauth_accounts WHERE workspace_id=? AND state='active'",
+            [&p.workspace],
+        )?
+        .into_iter()
+        .map(|r| s(&r, "id").to_string())
+        .collect()
+    } else {
+        HashSet::new()
+    };
+    let provider_perms = crate::permissions::WorkspacePermissions::load(db, &p.workspace, p)?;
     // The Python host's workspace-source links
     // (`repo_evidence_links` over `sources`) are no longer read; nothing in
     // this program writes them. Their tables stay.
@@ -201,22 +242,12 @@ fn connector_documents_in(
             continue;
         }
         if let Some(secret) = s(&row, "credential_env").strip_prefix("secret:")
-            && one(
-                db,
-                "SELECT id FROM am_secrets WHERE workspace_id=? AND id=?",
-                params![p.workspace, secret],
-            )?
-            .is_none()
+            && !active_secrets.contains(secret)
         {
             continue;
         }
         if let Some(account) = s(&row, "credential_env").strip_prefix("oauth:")
-            && one(
-                db,
-                "SELECT id FROM am_oauth_accounts WHERE workspace_id=? AND id=? AND state='active'",
-                params![p.workspace, account],
-            )?
-            .is_none()
+            && !active_oauth.contains(account)
         {
             continue;
         }
@@ -225,14 +256,11 @@ fn connector_documents_in(
             row["metadata"]["provider_permissions"] = json!({"principals":serde_json::from_str::<Value>(s(&row,"synced_principals"))?,"complete":row["permission_complete"]==1,"checked_at":row["permission_checked_at"]});
         }
         if row["config"]["permission_mode"] == "provider"
-            && !crate::permissions::allows(
-                db,
-                &p.workspace,
+            && !provider_perms.allows(
                 crate::connectors::identity_provider(s(&row, "kind")),
                 &row["metadata"]["provider_permissions"],
-                p,
                 integer(&row["config"], "permission_max_age_seconds", 300, 3600)?.max(30) as i64,
-            )?
+            )
         {
             continue;
         }
@@ -866,7 +894,7 @@ impl Store {
         })
     }
     pub fn refresh_context(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        self.authorized(workspace, token, "read", |db, p| {
+        self.authorized_read(workspace, token, "read", |db, p| {
             let repository = repo(db, p, string(args, "repository_id", 100)?)?;
             prepare_refresh(db, &repository, p, args)
         })

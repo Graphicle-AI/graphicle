@@ -4,12 +4,7 @@
 use crate::{Result, detect_documents, manifest_ingest, path_syntax};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    fs::{self, File},
-    io::Read,
-    path::Path,
-    sync::LazyLock,
-};
+use std::{fs, io::Read, path::Path, sync::LazyLock};
 pub static CONSTANTS: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(include_str!("assets/detect/constants.json")).unwrap());
 pub fn strings(key: &str) -> impl Iterator<Item = &'static str> {
@@ -21,6 +16,9 @@ pub fn strings(key: &str) -> impl Iterator<Item = &'static str> {
 }
 pub fn contains(key: &str, value: &str) -> bool {
     strings(key).any(|s| s == value)
+}
+pub fn contains_ignore_ascii_case(key: &str, value: &str) -> bool {
+    strings(key).any(|s| s.eq_ignore_ascii_case(value))
 }
 pub fn py_space(c: char) -> bool {
     c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
@@ -123,6 +121,15 @@ pub fn is_prose_note(path: &Path) -> bool {
             .is_some_and(|m| m.start() == 0 && m.end() == stem.len())
     })
 }
+fn is_raw_graphable_source(path: &Path) -> bool {
+    let raw_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let is_raw_code = raw_name.eq_ignore_ascii_case("dockerfile")
+        || raw_name.eq_ignore_ascii_case("makefile")
+        || raw_name.eq_ignore_ascii_case("gnumakefile")
+        || raw_name.to_lowercase().ends_with(".blade.php")
+        || contains("CODE_EXTENSIONS", &suffix(path));
+    is_raw_code && !contains("_SECRET_PRONE_DATA_EXTS", &suffix(path))
+}
 pub fn is_graphable_source(path: &Path) -> bool {
     classify_file(path) == Some(FileType::Code)
         && !contains("_SECRET_PRONE_DATA_EXTS", &suffix(path))
@@ -161,15 +168,26 @@ pub fn is_sensitive(path: &Path) -> bool {
     if parents
         .iter()
         .any(|p| contains("_AMBIGUOUS_SENSITIVE_DIRS", &p.to_lowercase()))
-        && !is_graphable_source(path)
+        && !is_raw_graphable_source(path)
     {
         return true;
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    if SENSITIVE.iter().any(|p| p.is_match(&name).unwrap_or(false)) && !is_env_template(&name) {
+    let lower_name = name.to_lowercase();
+    let raw_ext = suffix(path);
+    let env_like = raw_ext == ".env"
+        || raw_ext == ".envrc"
+        || (!is_raw_graphable_source(path)
+            && (lower_name.ends_with(".env")
+                || lower_name.ends_with(".envrc")
+                || lower_name.contains(".env.")
+                || lower_name.contains(".envrc.")));
+    if (SENSITIVE.iter().any(|p| p.is_match(&name).unwrap_or(false)) || env_like)
+        && !is_env_template(&name)
+    {
         return true;
     }
-    generic_keyword_hit(&name) && !(is_graphable_source(path) || is_prose_note(path))
+    generic_keyword_hit(&name) && !(is_raw_graphable_source(path) || is_prose_note(path))
 }
 static PAPER: LazyLock<Vec<regex::Regex>> = LazyLock::new(|| {
     strings("_PAPER_SIGNALS")
@@ -181,12 +199,16 @@ static PAPER: LazyLock<Vec<regex::Regex>> = LazyLock::new(|| {
         .collect()
 });
 pub fn looks_like_paper(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    let Ok(raw) = fs::read(path) else {
+    let Ok(file) = crate::fsutil::open_local(path) else {
         return false;
     };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let mut raw = Vec::new();
+    if file.take(16 * 1024).read_to_end(&mut raw).is_err() {
+        return false;
+    }
     let text = detect_documents::decode_ignore(&raw)
         .chars()
         .take(3000)
@@ -339,7 +361,10 @@ pub fn env_command_args(args: &[String], allow_split: bool) -> Result<Vec<String
     Ok(vec![])
 }
 pub fn shebang_interpreter(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
+    let mut file = crate::fsutil::open_local(path).ok()?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return None;
+    }
     let mut first = vec![0; 256];
     let n = file.read(&mut first).ok()?;
     first.truncate(n);
@@ -613,7 +638,7 @@ pub fn is_installed_rule_file(path: &Path) -> bool {
 }
 
 pub fn is_noise_dir(part: &str, parent: Option<&Path>) -> bool {
-    if contains("_SKIP_DIRS", part) {
+    if contains_ignore_ascii_case("_SKIP_DIRS", part) {
         return true;
     }
     // The installed skill folder as `install --project` writes it (Graphify

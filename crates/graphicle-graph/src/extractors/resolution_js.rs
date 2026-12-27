@@ -46,6 +46,7 @@ static ALIASES: LazyLock<Mutex<BTreeMap<PathBuf, Aliases>>> = LazyLock::new(Defa
 static BASES: LazyLock<Mutex<BTreeMap<PathBuf, Option<PathBuf>>>> = LazyLock::new(Default::default);
 type PackageImports = BTreeMap<PathBuf, Option<(PathBuf, Value)>>;
 static IMPORTS: LazyLock<Mutex<PackageImports>> = LazyLock::new(Default::default);
+const MAX_RESOLUTION_JS_CACHE: usize = 4096;
 pub fn clear() {
     held(&ALIASES).clear();
     held(&BASES).clear();
@@ -177,8 +178,11 @@ pub fn resolve_js_import_path(p: &Path) -> PathBuf {
     p
 }
 pub fn strip_jsonc(text: &str) -> String {
-    let re = regex::Regex::new(r#"(?s)"(?:\\.|[^"\\])*"|/\*.*?\*/|//[^\n]*"#).unwrap();
-    let stripped = re.replace_all(text, |c: &regex::Captures<'_>| {
+    static COMMENT_OR_STR: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"(?s)"(?:\\.|[^"\\])*"|/\*.*?\*/|//[^\n]*"#).unwrap());
+    static TRAILING_COMMA: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r",(\s*[}\]])").unwrap());
+    let stripped = COMMENT_OR_STR.replace_all(text, |c: &regex::Captures<'_>| {
         super::base::checkpoint();
         if c[0].starts_with('"') {
             c[0].to_string()
@@ -186,10 +190,7 @@ pub fn strip_jsonc(text: &str) -> String {
             String::new()
         }
     });
-    regex::Regex::new(r",(\s*[}\]])")
-        .unwrap()
-        .replace_all(&stripped, "$1")
-        .into_owned()
+    TRAILING_COMMA.replace_all(&stripped, "$1").into_owned()
 }
 pub fn read_json_config(p: &Path) -> Option<Value> {
     crate::inputs::content(p);
@@ -285,9 +286,21 @@ fn tsconfig_aliases_at(
     }
     out
 }
+fn scan_boundary() -> Option<PathBuf> {
+    super::engine::active_scan_root()
+        .or_else(super::markdown::active_scan_root)
+        .map(|r| absolute(&r))
+}
+
 pub fn find_js_config(start: &Path) -> Option<(PathBuf, PathBuf)> {
     let start = absolute(start);
+    let boundary = scan_boundary();
     for dir in start.ancestors() {
+        if let Some(b) = &boundary
+            && !dir.starts_with(b)
+        {
+            break;
+        }
         for name in ["tsconfig.json", "jsconfig.json"] {
             let p = dir.join(name);
             if crate::inputs::exists(&p) {
@@ -302,6 +315,9 @@ pub fn load_tsconfig_aliases(start: &Path) -> Aliases {
         return Aliases::new();
     };
     let mut cache = held(&ALIASES);
+    if cache.len() >= MAX_RESOLUTION_JS_CACHE && !cache.contains_key(&p) {
+        cache.clear();
+    }
     cache
         .entry(p.clone())
         .or_insert_with(|| read_tsconfig_aliases(&p, &dir, &mut BTreeSet::new()))
@@ -310,6 +326,9 @@ pub fn load_tsconfig_aliases(start: &Path) -> Aliases {
 pub fn load_tsconfig_base_url(start: &Path) -> Option<PathBuf> {
     let (p, dir) = find_js_config(start)?;
     let mut cache = held(&BASES);
+    if cache.len() >= MAX_RESOLUTION_JS_CACHE && !cache.contains_key(&p) {
+        cache.clear();
+    }
     cache
         .entry(p.clone())
         .or_insert_with(|| {
@@ -732,8 +751,14 @@ fn build_output_path(path: &Path, package_dir: &Path) -> bool {
 }
 pub fn find_js_project_anchor(start: &Path) -> PathBuf {
     let p = absolute(start);
+    let boundary = scan_boundary();
     let home = std::env::var_os("HOME").map(PathBuf::from);
     for q in p.ancestors() {
+        if let Some(b) = &boundary
+            && !q.starts_with(b)
+        {
+            break;
+        }
         if home.as_deref() == Some(q) {
             break;
         }
@@ -744,6 +769,11 @@ pub fn find_js_project_anchor(start: &Path) -> PathBuf {
         }
     }
     for q in p.ancestors() {
+        if let Some(b) = &boundary
+            && !q.starts_with(b)
+        {
+            break;
+        }
         if [".git", ".hg", ".svn"]
             .iter()
             .any(|s| crate::inputs::exists(&q.join(s)))
@@ -755,11 +785,20 @@ pub fn find_js_project_anchor(start: &Path) -> PathBuf {
 }
 pub fn load_package_imports(start: &Path) -> Option<(PathBuf, Value)> {
     let p = absolute(start);
+    let boundary = scan_boundary();
     let mut cache = held(&IMPORTS);
+    if cache.len() >= MAX_RESOLUTION_JS_CACHE && !cache.contains_key(&p) {
+        cache.clear();
+    }
     cache
         .entry(p.clone())
         .or_insert_with(|| {
             for q in p.ancestors() {
+                if let Some(b) = &boundary
+                    && !q.starts_with(b)
+                {
+                    break;
+                }
                 let manifest = q.join("package.json");
                 if crate::inputs::is_file(&manifest) {
                     return read_json_config(&manifest).and_then(|d| {
@@ -896,10 +935,14 @@ pub fn resolve_lua_import_target(raw: &str, source: &str) -> String {
     make_id([raw])
 }
 pub fn vue_mask_non_script(src: &str) -> (String, Option<String>) {
-    let re =
+    static SCRIPT_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r#"(?i)(<script\b(?:"[^"]*"|'[^']*'|[^>"'])*>)([\s\S]*?)(</script\s*>)"#)
-            .unwrap();
-    let lang_re = regex::Regex::new(r#"(?i)\blang\s*=\s*['"]?([A-Za-z]+)['"]?"#).unwrap();
+            .unwrap()
+    });
+    static LANG_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"(?i)\blang\s*=\s*['"]?([A-Za-z]+)['"]?"#).unwrap());
+    let re = &*SCRIPT_RE;
+    let lang_re = &*LANG_RE;
     let blank = |s: &str| {
         s.chars()
             .map(|c| if c == '\n' || c == '\r' { c } else { ' ' })

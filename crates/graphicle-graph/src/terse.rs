@@ -154,6 +154,11 @@ pub struct TerseGraph {
     nodes: HashMap<String, Value>,
     order: Vec<String>,
     links: Vec<Value>,
+    /// Indices into `links` for call-relation edges keyed by callee id
+    /// (including `edge_src` when `reverse_call` is truthy).
+    call_edges_by_tgt: HashMap<String, Vec<usize>>,
+    /// Indices into `links` for `method` / `contains` edges keyed by source id.
+    member_edges_by_src: HashMap<String, Vec<usize>>,
     /// The lines of the file read last (`source_file`, lines): one file at a
     /// time, so a command that prints lines from many files holds one.
     lines: RefCell<Option<(String, Vec<String>)>>,
@@ -239,6 +244,29 @@ impl TerseGraph {
         } else {
             &raw["edges"]
         };
+        let links_vec = links.as_array().cloned().unwrap_or_default();
+        let mut call_edges_by_tgt: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut member_edges_by_src: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, e) in links_vec.iter().enumerate() {
+            if Self::relation_in(e, &CALL_RELATIONS) {
+                call_edges_by_tgt
+                    .entry(Self::edge_tgt(e))
+                    .or_default()
+                    .push(i);
+                if truthy(&e["reverse_call"]) {
+                    call_edges_by_tgt
+                        .entry(Self::edge_src(e))
+                        .or_default()
+                        .push(i);
+                }
+            }
+            if matches!(e["relation"].as_str(), Some("method" | "contains")) {
+                member_edges_by_src
+                    .entry(Self::edge_src(e))
+                    .or_default()
+                    .push(i);
+            }
+        }
         let root = (!crate::fsutil::is_unc_like(root))
             .then(|| root.canonicalize().ok())
             .flatten()
@@ -247,7 +275,9 @@ impl TerseGraph {
             root,
             nodes,
             order,
-            links: links.as_array().cloned().unwrap_or_default(),
+            links: links_vec,
+            call_edges_by_tgt,
+            member_edges_by_src,
             lines: RefCell::new(None),
             partial_files,
         }
@@ -362,11 +392,20 @@ impl TerseGraph {
 /// message to print.
 pub fn load_graph(path: &Path) -> Result<TerseGraph, String> {
     crate::stored_paths::check_graph_file(path).map_err(|e| format!("error: {e}"))?;
-    if !path.is_file() {
-        return Err(format!("error: {}", crate::cli::graph_not_found(path)));
+    if !crate::fsutil::may_follow(path) {
+        return Err(format!(
+            "error: refusing unsafe graph path: {}",
+            path.display()
+        ));
     }
-    crate::security::check_own_graph_size_cap(path).map_err(|e| format!("error: {e}"))?;
-    let bytes = std::fs::read(path).map_err(|e| format!("error: could not load graph: {e}"))?;
+    let bytes =
+        match crate::fsutil::read_local_bounded(path, crate::security::max_graph_file_bytes()) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("error: {}", crate::cli::graph_not_found(path)));
+            }
+            Err(e) => return Err(format!("error: could not load graph: {e}")),
+        };
     let mut raw: Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("error: could not load graph: {e}"))?;
     if !raw.is_object() {
@@ -630,10 +669,11 @@ type CallerRow = (String, Option<u64>, String, String);
 fn caller_rows(graph: &TerseGraph, target: &str) -> Vec<CallerRow> {
     let mut rows: Vec<CallerRow> = vec![];
     let mut seen = HashSet::new();
-    for e in &graph.links {
-        if !TerseGraph::relation_in(e, &CALL_RELATIONS) {
-            continue;
-        }
+    let Some(indices) = graph.call_edges_by_tgt.get(target) else {
+        return rows;
+    };
+    for &idx in indices {
+        let e = &graph.links[idx];
         let (caller_id, sites) = if TerseGraph::edge_tgt(e) == target {
             (TerseGraph::edge_src(e), edge_sites(e))
         } else if truthy(&e["reverse_call"]) && TerseGraph::edge_src(e) == target {
@@ -716,9 +756,12 @@ struct Frame {
     i: usize,
 }
 
+const MAX_CALLER_DEPTH: u64 = 64;
+
 /// `cmd_callers`: every call site into `name` (callers of callers, indented
 /// per hop, up to `depth`), then the source cross-check through `scan`.
 pub fn cmd_callers_with(graph: &TerseGraph, name: &str, depth: u64, scan: Scanner) -> Answer {
+    let depth = depth.min(MAX_CALLER_DEPTH);
     let mut a = Answer::default();
     let node = match resolve_one(graph, name, &mut a) {
         Ok(n) => n,
@@ -1306,16 +1349,15 @@ pub fn cmd_tests(graph: &TerseGraph, name: &str) -> Answer {
     if !crate::build_labels::is_file_node_label(&node["label"], &node["source_file"]) {
         let mut frontier: HashSet<String> = target_ids.clone();
         for _ in 0..MEMBER_EXPANSION_DEPTH {
-            let next: HashSet<String> = graph
-                .links
-                .iter()
-                .filter(|e| {
-                    matches!(e["relation"].as_str(), Some("method" | "contains"))
-                        && frontier.contains(&TerseGraph::edge_src(e))
-                })
-                .map(TerseGraph::edge_tgt)
-                .filter(|t| !target_ids.contains(t))
-                .collect();
+            let mut next = HashSet::new();
+            for src in &frontier {
+                for &idx in graph.member_edges_by_src.get(src).into_iter().flatten() {
+                    let tgt = TerseGraph::edge_tgt(&graph.links[idx]);
+                    if !target_ids.contains(&tgt) {
+                        next.insert(tgt);
+                    }
+                }
+            }
             if next.is_empty() {
                 break;
             }
@@ -1325,27 +1367,28 @@ pub fn cmd_tests(graph: &TerseGraph, name: &str) -> Answer {
     }
     let mut rows = vec![];
     let mut seen = HashSet::new();
-    for e in &graph.links {
-        if !TerseGraph::relation_in(e, &CALL_RELATIONS)
-            || !target_ids.contains(&TerseGraph::edge_tgt(e))
-        {
-            continue;
-        }
-        let src = TerseGraph::edge_src(e);
-        let caller = graph.node(&src);
-        let caller_label = graph.label_of(&src);
-        for (f, ln) in edge_sites(e) {
-            let caller_file = if f.is_empty() {
-                caller.map(|n| field(n, "source_file")).unwrap_or_default()
-            } else {
-                f
-            };
-            if !crate::paths::is_test_path(&caller_file) {
+    for tid in &target_ids {
+        for &idx in graph.call_edges_by_tgt.get(tid).into_iter().flatten() {
+            let e = &graph.links[idx];
+            if TerseGraph::edge_tgt(e) != *tid {
                 continue;
             }
-            let key = (caller_file, ln, caller_label.clone());
-            if seen.insert(key.clone()) {
-                rows.push(key);
+            let src = TerseGraph::edge_src(e);
+            let caller = graph.node(&src);
+            let caller_label = graph.label_of(&src);
+            for (f, ln) in edge_sites(e) {
+                let caller_file = if f.is_empty() {
+                    caller.map(|n| field(n, "source_file")).unwrap_or_default()
+                } else {
+                    f
+                };
+                if !crate::paths::is_test_path(&caller_file) {
+                    continue;
+                }
+                let key = (caller_file, ln, caller_label.clone());
+                if seen.insert(key.clone()) {
+                    rows.push(key);
+                }
             }
         }
     }
@@ -1488,6 +1531,7 @@ pub fn dispatch_with(cmd: &str, argv: &[String], scan: Scanner) -> Answer {
             a.err("error: --depth must be >= 1");
             return a.done(1);
         }
+        depth = depth.min(MAX_CALLER_DEPTH as i64);
     }
     let mut graph_path = crate::paths::default_graph_json();
     let mut rest = vec![];

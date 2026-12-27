@@ -113,9 +113,10 @@ fn a_recorded_root_on_another_machine_is_not_taken() {
     symlink(remote(&p.root.join("sub")), p.root.join("linked")).unwrap();
     fs::write(&marker, "linked").unwrap();
     assert_eq!(crate::hooks_runtime::saved_root(&p.root, &p.out).0, p.root);
-    // A folder on this computer goes on working.
+    // An out-of-repo folder is confined back to the project root, while an
+    // in-repo subfolder goes on working.
     fs::write(&marker, text(&p.elsewhere)).unwrap();
-    assert_eq!(crate::cli_commands::graph_root_for(&graph), p.elsewhere);
+    assert_eq!(crate::cli_commands::graph_root_for(&graph), p.root);
     fs::write(&marker, "sub").unwrap();
     assert_eq!(
         crate::hooks_runtime::saved_root(&p.root, &p.out),
@@ -128,24 +129,27 @@ fn learning_sources_on_another_machine_are_stale() {
     let p = Project::new();
     let graph = p.graph("b.py");
     let file = p.elsewhere.join("a.py");
-    let entry = |source: String| {
+    let in_repo = p.root.join("b.py");
+    let entry_for = |source: String, hashed: &Path| {
         p.write(
             crate::reflect::LEARNING_SIDECAR_NAME,
             &json!({"version":1,"nodes":{"a":{"status":"preferred","source_file":source,
-                "code_fingerprint":crate::reflect::content_hash(&file)}}}),
+                "code_fingerprint":crate::reflect::content_hash(hashed)}}}),
         );
         crate::reflect::load_learning_overlay(&graph).unwrap()["a"]["stale"].clone()
     };
-    assert_eq!(entry(text(&file)), false);
-    assert_eq!(entry(remote(&file)), true);
+    assert_eq!(entry_for("b.py".into(), &in_repo), false);
+    assert_eq!(entry_for(text(&file), &file), true);
+    assert_eq!(entry_for(remote(&file), &file), true);
     assert_eq!(
         crate::reflect::resolve_source_path(&remote(&file), &graph),
         None
     );
     fs::write(p.out.join(".graphicle_root"), remote(&p.elsewhere)).unwrap();
-    assert_eq!(entry("a.py".into()), true);
+    assert_eq!(entry_for("a.py".into(), &file), true);
     fs::write(p.out.join(".graphicle_root"), text(&p.elsewhere)).unwrap();
-    assert_eq!(entry("a.py".into()), false);
+    assert_eq!(entry_for("a.py".into(), &file), true);
+    assert_eq!(entry_for("b.py".into(), &in_repo), false);
 }
 
 #[test]

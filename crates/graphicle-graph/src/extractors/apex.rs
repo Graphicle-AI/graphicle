@@ -3,7 +3,7 @@
 //! Complete translation of Graphify's regex-based Salesforce Apex extractor.
 use super::base::{file_stem, make_id};
 use crate::{Result, fsutil, path_syntax, unicode15::WORD_RANGES};
-use fancy_regex::Regex;
+use regex::Regex;
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path, sync::LazyLock};
 
@@ -55,27 +55,26 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
     let access = r"(?:public|private|protected|global|webService)?";
     let sharing = r"(?:\s+(?:with|without|inherited)\s+sharing)?";
     let modifier = r"(?:\s+(?:abstract|virtual|override|static|final|transient|testMethod))?";
-    let annotation = r"(?:\s*@\w+(?:\s*\([^)]*\))?\s*)*";
     // A type may be namespace-qualified and carry generic arguments with commas;
     // whitespace is only allowed adjacent to `<`, `>` or `,` (upstream PR #3278).
     let ty = r"[\w.\[\]]+(?:\s*[<>,]\s*[\w.\[\]]*)*";
     Patterns {
         class: compile(&format!(
-            r"^{annotation}\s*{access}{sharing}{modifier}\s*class\s+(\w+)(?:\s+extends\s+({ty}))?(?:\s+implements\s+({ty}))?\s*\{{?"
+            r"^\s*{access}{sharing}{modifier}\s*class\s+(\w+)(?:\s+extends\s+({ty}))?(?:\s+implements\s+({ty}))?\s*\{{?"
         )),
         interface: compile(&format!(
-            r"^{annotation}\s*{access}{sharing}{modifier}\s*interface\s+(\w+)(?:\s+extends\s+({ty}))?\s*\{{?"
+            r"^\s*{access}{sharing}{modifier}\s*interface\s+(\w+)(?:\s+extends\s+({ty}))?\s*\{{?"
         )),
         enumeration: compile(&format!(
-            r"^{annotation}\s*{access}{sharing}{modifier}\s*enum\s+(\w+)\s*\{{?"
+            r"^\s*{access}{sharing}{modifier}\s*enum\s+(\w+)\s*\{{?"
         )),
         trigger: compile(r"^\s*trigger\s+(\w+)\s+on\s+(\w+)\s*\("),
         method: compile(&format!(
-            r"^{annotation}\s*{access}{modifier}\s*(?:static\s+)?{ty}\s+(\w+)\s*\([^)]*\)\s*(?:throws\s+\w+\s*)?\{{?"
+            r"^\s*{access}{modifier}\s*(?:static\s+)?{ty}\s+(\w+)\s*\([^)]*\)\s*(?:throws\s+\w+\s*)?\{{?"
         )),
         annotation: compile(r"@(\w+)"),
-        soql: compile(r"\[\s*SELECT(?!\w)[^\]]+FROM\s+(\w+)"),
-        dml: compile(r"(?<!\w)(insert|update|delete|upsert|merge|undelete)\s+\w"),
+        soql: compile(r"\[\s*SELECT\b[^\]]+FROM\s+(\w+)"),
+        dml: compile(r"(?:^|\W)(insert|update|delete|upsert|merge|undelete)\s+\w"),
     }
 });
 const CONTROL: &[&str] = &[
@@ -183,12 +182,11 @@ pub fn extract_apex(path: &Path) -> Result<Value> {
         let stripped = trim(line);
         if stripped.starts_with('@') {
             for captured in p.annotation.captures_iter(stripped) {
-                let captured = captured.map_err(crate::Error::from)?;
                 pending.push(captured[1].to_lowercase());
             }
             continue;
         }
-        if let Some(captured) = p.trigger.captures(stripped).map_err(crate::Error::from)? {
+        if let Some(captured) = p.trigger.captures(stripped) {
             let name = &captured[1];
             let object = &captured[2];
             let id = make_id([stem.as_str(), name]);
@@ -201,7 +199,7 @@ pub fn extract_apex(path: &Path) -> Result<Value> {
             pending.clear();
             continue;
         }
-        if let Some(captured) = p.class.captures(stripped).map_err(crate::Error::from)? {
+        if let Some(captured) = p.class.captures(stripped) {
             let name = &captured[1];
             if CONTROL.contains(&name.to_lowercase().as_str()) {
                 pending.clear();
@@ -224,7 +222,7 @@ pub fn extract_apex(path: &Path) -> Result<Value> {
             pending.clear();
             continue;
         }
-        if let Some(captured) = p.interface.captures(stripped).map_err(crate::Error::from)? {
+        if let Some(captured) = p.interface.captures(stripped) {
             let name = &captured[1];
             if CONTROL.contains(&name.to_lowercase().as_str()) {
                 pending.clear();
@@ -247,11 +245,7 @@ pub fn extract_apex(path: &Path) -> Result<Value> {
             pending.clear();
             continue;
         }
-        if let Some(captured) = p
-            .enumeration
-            .captures(stripped)
-            .map_err(crate::Error::from)?
-        {
+        if let Some(captured) = p.enumeration.captures(stripped) {
             let name = &captured[1];
             if CONTROL.contains(&name.to_lowercase().as_str()) {
                 pending.clear();
@@ -270,7 +264,7 @@ pub fn extract_apex(path: &Path) -> Result<Value> {
             continue;
         }
         if let Some(owner) = &current
-            && let Some(captured) = p.method.captures(stripped).map_err(crate::Error::from)?
+            && let Some(captured) = p.method.captures(stripped)
         {
             let name = &captured[1];
             if !CONTROL.contains(&name.to_lowercase().as_str()) {
@@ -289,7 +283,6 @@ pub fn extract_apex(path: &Path) -> Result<Value> {
         }
         pending.clear();
         for captured in p.soql.captures_iter(line) {
-            let captured = captured.map_err(crate::Error::from)?;
             let name = &captured[1];
             let id = make_id([name]);
             out.node(&id, name, number);
@@ -305,7 +298,6 @@ pub fn extract_apex(path: &Path) -> Result<Value> {
             );
         }
         for captured in p.dml.captures_iter(line) {
-            let captured = captured.map_err(crate::Error::from)?;
             let op = captured[1].to_lowercase();
             let id = make_id([format!("dml_{op}").as_str()]);
             out.node(&id, &op, number);

@@ -522,3 +522,18 @@ pub fn resolved_against_root(path: &str, root: &Path) -> std::path::PathBuf {
     }
     crate::fsutil::resolve_missing(&p).unwrap_or(p)
 }
+pub fn try_resolved_against_root(path: &str, root: &Path) -> std::io::Result<std::path::PathBuf> {
+    let p = Path::new(path);
+    let p = if p.is_absolute() {
+        p.to_owned()
+    } else {
+        root.join(p)
+    };
+    if !crate::stored_paths::admitted(Some(root), &p) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path on another machine",
+        ));
+    }
+    crate::fsutil::resolve_missing(&p)
+}

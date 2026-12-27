@@ -608,6 +608,62 @@ pub fn context_with(
     embedding: Option<&crate::model::Profile>,
 ) -> Result<Value> {
     crate::archived::check(crate::archived::Surface::ObserverContext, args)?;
+    let available = notes_for(db, repository, documents)?;
+    let standing_wanted = match args.get("standing") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err(Error::bad("standing must be true or false")),
+    };
+    let conflicts_wanted = match args.get("conflicts") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err(Error::bad("conflicts must be true or false")),
+    };
+    let outline_items = match args.get("outline_items") {
+        None | Some(Value::Null) => 0,
+        Some(_) => integer(args, "outline_items", 0, 200)?,
+    };
+    let conversations = if standing_wanted || conflicts_wanted || outline_items > 0 {
+        Some(crate::composition::conversations(
+            db,
+            repository,
+            documents,
+            &BTreeSet::new(),
+        )?)
+    } else {
+        None
+    };
+    context_from_notes_with(
+        repository,
+        documents,
+        &available,
+        conversations.as_deref(),
+        args,
+        embedding,
+    )
+}
+
+/// [`context_with`] over preloaded `available` notes, so callers can release
+/// any database read transaction before running local ONNX inference.
+pub fn context_from_notes(
+    repository: &str,
+    documents: &[Value],
+    available: &[Value],
+    args: &Value,
+    embedding: Option<&crate::model::Profile>,
+) -> Result<Value> {
+    context_from_notes_with(repository, documents, available, None, args, embedding)
+}
+
+pub fn context_from_notes_with(
+    _repository: &str,
+    documents: &[Value],
+    available: &[Value],
+    conversations: Option<&[Value]>,
+    args: &Value,
+    embedding: Option<&crate::model::Profile>,
+) -> Result<Value> {
+    crate::archived::check(crate::archived::Surface::ObserverContext, args)?;
     let question = string(args, "question", 8000)?;
     let max_tokens = integer(args, "max_tokens", 4000, 64000)?;
     let standing_wanted = match args.get("standing") {
@@ -619,11 +675,10 @@ pub fn context_with(
         None | Some(Value::Null) => 0,
         Some(_) => integer(args, "ranked_tokens", 0, 64000)?,
     };
-    let available = notes_for(db, repository, documents)?;
-    let (chosen, tokens) = select(&available, question, max_tokens);
+    let (chosen, tokens) = select(available, question, max_tokens);
     let support = support_windows(&chosen, documents)?;
     let mut out = json!({"contract":CONTRACT,"notes":grouped(&chosen),"selected":chosen.len(),"available":available.len(),
-        "tokens":tokens,"max_tokens":max_tokens,"support":support,"notes_state":state_of(&available),
+        "tokens":tokens,"max_tokens":max_tokens,"support":support,"notes_state":state_of(available),
         "authority":AUTHORITY,"citable":false,"human_verified":false});
     let conflicts_wanted = match args.get("conflicts") {
         None | Some(Value::Null) => false,
@@ -634,19 +689,13 @@ pub fn context_with(
         None | Some(Value::Null) => 0,
         Some(_) => integer(args, "outline_items", 0, 200)?,
     };
-    // What the user said is read from conversations only, as `compose` does:
-    // anybody who changes the repository writes its files.
-    let conversations = if standing_wanted || conflicts_wanted || outline_items > 0 {
-        crate::composition::conversations(db, repository, documents, &BTreeSet::new())?
-    } else {
-        Vec::new()
-    };
+    let conversations = conversations.unwrap_or(documents);
     if standing_wanted {
         // Verbatim user statements: citable, unlike model-written notes.
-        out["standing"] = json!(standing(&conversations, question, STANDING_LIMIT));
+        out["standing"] = json!(standing(conversations, question, STANDING_LIMIT));
     }
     if conflicts_wanted {
-        out["conflicts"] = json!(conflicts(&conversations, question));
+        out["conflicts"] = json!(conflicts(conversations, question));
     }
     // More ways to write the question's period: written days, weekdays,
     // quarters, "since" and "before". Off by default, since it changes which
@@ -657,7 +706,7 @@ pub fn context_with(
         Some(_) => return Err(Error::bad("dates must be true or false")),
     };
     if outline_items > 0 {
-        out["outline"] = json!(outline(&conversations, question, outline_items));
+        out["outline"] = json!(outline(conversations, question, outline_items));
     }
     if ranked_tokens > 0 {
         // A period the question names ("last Saturday", "the past three
@@ -672,12 +721,12 @@ pub fn context_with(
         };
         let dense = match embedding {
             Some(profile) if !available.is_empty() => {
-                Some(dense_scores(profile, &available, question)?)
+                Some(dense_scores(profile, available, question)?)
             }
             _ => None,
         };
         out["ranked"] = json!(ranked(
-            &available,
+            available,
             question,
             ranked_tokens,
             period,
@@ -1178,6 +1227,69 @@ pub fn forget_source(
     invalidation::clear_stale(db, workspace, NOTE, &artifact)?;
     forget_reflection(db, repository, source)?;
     Ok(removed)
+}
+
+/// Batched form of [`forget_source`] for many sources of one repository:
+/// deletes observer notes, dependency edges, and stale markers in batched
+/// statements, and checks `am_observer_reflections` once per repository.
+pub fn forget_sources(
+    db: &Connection,
+    workspace: &str,
+    repository: &str,
+    sources: &[String],
+) -> Result<usize> {
+    if sources.is_empty() {
+        return Ok(0);
+    }
+    let sqlite = db.engine() == crate::db::Engine::Sqlite;
+    let mut removed = 0usize;
+    let delete_notes_sql = if sqlite {
+        "DELETE FROM am_observer_notes WHERE repository_id=? AND source_id IN (SELECT value FROM json_each(?))"
+    } else {
+        "DELETE FROM am_observer_notes WHERE repository_id=? AND source_id = ANY(CAST(?::text AS text[]))"
+    };
+    let mut delete_notes = db.prepare_cached(delete_notes_sql)?;
+    let mut artifacts: Vec<String> = Vec::with_capacity(sources.len());
+    for source in sources {
+        artifacts.push(artifact_id(repository, source));
+    }
+    for chunk in sources.chunks(crate::db::Batch::ROWS) {
+        let arg = if sqlite {
+            json!(chunk).to_string()
+        } else {
+            crate::db::text_array(chunk)
+        };
+        removed += delete_notes.execute(params![repository, arg])?;
+    }
+    invalidation::forget_dependents_many(db, workspace, NOTE, &artifacts)?;
+    invalidation::clear_stale_many(db, workspace, NOTE, &artifacts)?;
+    forget_reflection_any(db, repository, sources)?;
+    Ok(removed)
+}
+
+/// Delete the project's observer reflection when it consumed any of `sources`.
+fn forget_reflection_any(db: &Connection, repository: &str, sources: &[String]) -> Result<usize> {
+    let Some(mut row) = one(
+        db,
+        "SELECT sources FROM am_observer_reflections WHERE repository_id=?",
+        [repository],
+    )?
+    else {
+        return Ok(0);
+    };
+    decode(&mut row, "sources")?;
+    let wanted: std::collections::HashSet<&str> = sources.iter().map(String::as_str).collect();
+    if row["sources"].as_array().is_some_and(|v| {
+        v.iter()
+            .filter_map(Value::as_str)
+            .any(|x| wanted.contains(x))
+    }) {
+        return Ok(db.execute(
+            "DELETE FROM am_observer_reflections WHERE repository_id=?",
+            [repository],
+        )?);
+    }
+    Ok(0)
 }
 
 /// Delete the project's observer reflection when it consumed `source`. The

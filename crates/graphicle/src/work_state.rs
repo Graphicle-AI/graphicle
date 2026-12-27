@@ -33,7 +33,7 @@ pub const MAX_KEY_CHARS: usize = 100;
 /// Entries one repository may hold (at most about 100 MB of fields).
 pub const MAX_ENTRIES: i64 = 50_000;
 
-const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS am_work_state (
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS am_work_state (
  id INTEGER PRIMARY KEY,
  repository_id TEXT NOT NULL REFERENCES repo_projects(id) ON DELETE CASCADE,
  list_name TEXT NOT NULL, fields TEXT NOT NULL,
@@ -288,7 +288,7 @@ pub fn fit(heading: &str, lines: &[String], limit: usize) -> String {
 
 /// A list name: trimmed, 1–[`MAX_LIST_CHARS`] characters on one line.
 /// Absent or blank is `None` (every list, for a read).
-fn list_name(args: &Value) -> Result<Option<String>> {
+fn list_name(args: &Value, applied: &mut Applied) -> Result<Option<String>> {
     let Some(value) = args.get("list").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -304,7 +304,17 @@ fn list_name(args: &Value) -> Result<Option<String>> {
             "list must be at most {MAX_LIST_CHARS} characters on one line"
         )));
     }
-    Ok(Some(name.to_string()))
+    let cleaned = crate::capture::clean(name, applied);
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty()
+        || cleaned.chars().count() > MAX_LIST_CHARS
+        || cleaned.chars().any(char::is_control)
+    {
+        return Err(Error::bad(format!(
+            "list must be at most {MAX_LIST_CHARS} characters on one line"
+        )));
+    }
+    Ok(Some(cleaned.to_string()))
 }
 
 /// `close_task_id`: the `#id` of the item a write closes.
@@ -346,7 +356,7 @@ fn json_chars(fields: &Map<String, Value>) -> Result<usize> {
 }
 
 /// A write's fields, checked and passed through the capture policy.
-fn write_fields(args: &Value) -> Result<(Map<String, Value>, Applied)> {
+fn write_fields(args: &Value, applied: &mut Applied) -> Result<Map<String, Value>> {
     let fields = args
         .get("fields")
         .and_then(Value::as_object)
@@ -360,7 +370,6 @@ fn write_fields(args: &Value) -> Result<(Map<String, Value>, Applied)> {
     if json_chars(fields)? > MAX_FIELDS_JSON_CHARS {
         return Err(too_long());
     }
-    let mut applied = Applied::default();
     let mut out = Map::new();
     for (key, value) in fields {
         if key.is_empty()
@@ -371,8 +380,20 @@ fn write_fields(args: &Value) -> Result<(Map<String, Value>, Applied)> {
                 "Each field name must be 1–{MAX_KEY_CHARS} characters on one line"
             )));
         }
+        let clean_key = crate::capture::clean(key, applied);
+        if clean_key.is_empty()
+            || clean_key.chars().count() > MAX_KEY_CHARS
+            || clean_key.chars().any(char::is_control)
+        {
+            return Err(Error::bad(format!(
+                "Each field name must be 1–{MAX_KEY_CHARS} characters on one line"
+            )));
+        }
+        if out.contains_key(&clean_key) {
+            return Err(Error::bad("Duplicate field name after sanitization"));
+        }
         let value = match value {
-            Value::String(text) => Value::String(crate::capture::clean(text, &mut applied)),
+            Value::String(text) => Value::String(crate::capture::clean(text, applied)),
             Value::Number(_) | Value::Bool(_) | Value::Null => value.clone(),
             _ => {
                 return Err(Error::bad(
@@ -380,13 +401,13 @@ fn write_fields(args: &Value) -> Result<(Map<String, Value>, Applied)> {
                 ));
             }
         };
-        out.insert(key.clone(), value);
+        out.insert(clean_key, value);
     }
     // Redaction markers may lengthen a value; what is stored keeps the bound.
     if json_chars(&out)? > MAX_FIELDS_JSON_CHARS {
         return Err(too_long());
     }
-    Ok((out, applied))
+    Ok(out)
 }
 
 /// The repository's entries (one list's, when named), oldest first.
@@ -454,17 +475,19 @@ impl Store {
     /// status for a name the list does not hold closes no other item: it is
     /// recorded as an item of its own, and the reply says so.
     pub fn work_state_write(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        let list = list_name(args)?.ok_or_else(|| Error::bad("list must name a list"))?;
+        let mut applied = Applied::default();
+        let list =
+            list_name(args, &mut applied)?.ok_or_else(|| Error::bad("list must name a list"))?;
         let close = close_task_id(args)?;
         let given = args.get("fields").is_some_and(|fields| {
             !fields.is_null() && fields.as_object().is_none_or(|fields| !fields.is_empty())
         });
-        let (fields, applied) = if close.is_some() && !given {
-            (Map::new(), Applied::default())
+        let fields = if close.is_some() && !given {
+            Map::new()
         } else {
-            write_fields(args)?
+            write_fields(args, &mut applied)?
         };
-        self.authorized(workspace, token, "propose", |db, p| {
+        self.authorized_row_locked_serialized(workspace, token, "propose", |db, p| {
             let repository = repo(db, p, crate::string(args, "repository_id", 100)?)?;
             let repository = s(&repository, "id");
             let held: i64 = db.query_row(
@@ -542,7 +565,8 @@ impl Store {
     /// written first; open items only unless `include_closed`, and one list
     /// when `list` names it.
     pub fn work_state_read(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-        let list = list_name(args)?;
+        let mut applied = Applied::default();
+        let list = list_name(args, &mut applied)?;
         let include_closed = match args.get("include_closed") {
             None | Some(Value::Null) => false,
             Some(value) => value
@@ -687,8 +711,12 @@ mod tests {
     #[test]
     fn prototype_named_fields_are_ordinary_keys() {
         // claude-mem #4535 had to stop `__proto__` vanishing in a JavaScript fold.
-        let (fields, _) =
-            write_fields(&json!({"fields":{"__proto__":"first","constructor":"ok"}})).unwrap();
+        let mut applied = Applied::default();
+        let fields = write_fields(
+            &json!({"fields":{"__proto__":"first","constructor":"ok"}}),
+            &mut applied,
+        )
+        .unwrap();
         assert_eq!(
             fields.keys().collect::<Vec<_>>(),
             ["__proto__", "constructor"]
@@ -754,13 +782,24 @@ mod tests {
 
     #[test]
     fn writes_are_checked_and_cleaned_before_they_are_stored() {
-        assert!(write_fields(&json!({"fields":{}})).is_err());
-        assert!(write_fields(&json!({"fields":{"":"x"}})).is_err());
-        assert!(write_fields(&json!({"fields":{"a\nb":"x"}})).is_err());
-        assert!(write_fields(&json!({"fields":{"k":["x"]}})).is_err());
-        assert!(write_fields(&json!({"fields":{"k":"x".repeat(MAX_FIELDS_JSON_CHARS)}})).is_err());
-        let (fields, applied) = write_fields(&json!({"fields":{
-            "task":"rotate","note":"key ghp_abcdefghijklmnopqrstuvwxyz0123456789 <private>home address</private>done"}}))
+        let mut scratch = Applied::default();
+        assert!(write_fields(&json!({"fields":{}}), &mut scratch).is_err());
+        assert!(write_fields(&json!({"fields":{"":"x"}}), &mut scratch).is_err());
+        assert!(write_fields(&json!({"fields":{"a\nb":"x"}}), &mut scratch).is_err());
+        assert!(write_fields(&json!({"fields":{"k":["x"]}}), &mut scratch).is_err());
+        assert!(
+            write_fields(
+                &json!({"fields":{"k":"x".repeat(MAX_FIELDS_JSON_CHARS)}}),
+                &mut scratch
+            )
+            .is_err()
+        );
+        let mut applied = Applied::default();
+        let fields = write_fields(
+            &json!({"fields":{
+            "task":"rotate","note":"key ghp_abcdefghijklmnopqrstuvwxyz0123456789 <private>home address</private>done"}}),
+            &mut applied,
+        )
         .unwrap();
         assert!(
             !fields["note"].as_str().unwrap().contains("ghp_abcdefghij"),
@@ -772,13 +811,22 @@ mod tests {
         );
         assert_eq!((applied.credentials, applied.private_spans), (1, 1));
         assert_eq!(
-            list_name(&json!({"list":"  release  "}))
+            list_name(&json!({"list":"  release  "}), &mut scratch)
                 .unwrap()
                 .as_deref(),
             Some("release")
         );
-        assert_eq!(list_name(&json!({"list":"   "})).unwrap(), None);
-        assert!(list_name(&json!({"list":"a\nb"})).is_err());
-        assert!(list_name(&json!({"list":"x".repeat(MAX_LIST_CHARS + 1)})).is_err());
+        assert_eq!(
+            list_name(&json!({"list":"   "}), &mut scratch).unwrap(),
+            None
+        );
+        assert!(list_name(&json!({"list":"a\nb"}), &mut scratch).is_err());
+        assert!(
+            list_name(
+                &json!({"list":"x".repeat(MAX_LIST_CHARS + 1)}),
+                &mut scratch
+            )
+            .is_err()
+        );
     }
 }

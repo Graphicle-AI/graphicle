@@ -45,8 +45,19 @@ graphicle --data-dir /var/lib/graphicle serve --port 8854 \
 - It listens on 127.0.0.1, so only programs on the same machine reach it.
   Keep it there, and let the reverse proxy of the next step serve your team.
 - `--public-origin` is the HTTPS address your team uses. The server checks
-  browser requests and sign-in redirects against it, and it turns off public
-  workspace creation.
+  browser requests and sign-in redirects against it, turns off public
+  workspace creation, issues `HttpOnly` session and OAuth initiator cookies,
+  restricts workspace credentials to `secret:` / `oauth:` vault references
+  (except bare env names matching an operator-declared profile in
+  `models.json`), blocks loopback/private/link-local/metadata SSRF targets
+  with DNS IP pinning on `model.configure`, `oauth.configure`,
+  `connector.add`, `vector.configure`, and `graph.neo4j.configure`, and
+  requires `GRAPHICLE_MODEL_DIR` if `local_onnx` profiles are enabled.
+- For multi-node PostgreSQL deployments or read-only standby replicas, see
+  [configuration.md](configuration.md#postgresql-optional) (`--read-only` /
+  `GRAPHICLE_READ_ONLY=1`, `--no-worker` / `GRAPHICLE_NO_WORKER=1`,
+  `sync --no-link` / `GRAPHICLE_NO_LINK_DRAIN=1`, `GRAPHICLE_IGNORE_DB_PROFILES=1`,
+  and `redis-worker --queue-config` with `GRAPHICLE_REDIS_PASSWORD`).
 
 ## 3. Add TLS
 

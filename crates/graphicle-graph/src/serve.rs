@@ -32,6 +32,9 @@ fn checked_graph_path(path: &Path) -> Result<PathBuf> {
     if path.extension().and_then(|s| s.to_str()) != Some("json") {
         return Err(format!("Graph path must be a .json file, got: {}", path.display()).into());
     }
+    if !crate::fsutil::may_follow(&path) {
+        return Err(format!("Refusing unsafe graph path: {}", path.display()).into());
+    }
     if !path.exists() {
         return Err(format!("Graph file not found: {}", path.display()).into());
     }
@@ -40,7 +43,8 @@ fn checked_graph_path(path: &Path) -> Result<PathBuf> {
 }
 /// `load_graph` without the learning overlay: everything read from graph.json.
 fn read_graph_file(path: &Path) -> Result<Graph> {
-    let b = fs::read(path).map_err(crate::Error::from)?;
+    let b = crate::fsutil::read_local_bounded(path, security::max_graph_file_bytes())
+        .map_err(crate::Error::from)?;
     let mut data = serde_json::from_slice::<Value>(&b).map_err(|e| {
         format!(
             "graph.json is corrupted ({e}). Re-run {} to rebuild.",
@@ -876,6 +880,8 @@ pub struct Server {
     pub cache: GraphContextCache,
     /// `serve --watch`: the default graph is served from memory and kept current.
     pub live: Option<Arc<crate::serve_live::LiveGraph>>,
+    /// Explicit operator-configured allowlist of additional project or graph paths.
+    pub allowed_projects: Vec<PathBuf>,
 }
 impl Server {
     pub fn new(path: &Path) -> Self {
@@ -886,6 +892,7 @@ impl Server {
             default_graph,
             cache,
             live: None,
+            allowed_projects: Vec::new(),
         }
     }
     /// A server whose default graph is the resident, self-updating `live` graph.
@@ -894,14 +901,18 @@ impl Server {
             default_graph: live.graph_path().to_path_buf(),
             cache: GraphContextCache::new(max_contexts()),
             live: Some(live),
+            allowed_projects: Vec::new(),
         }
+    }
+    pub fn with_allowed_projects(mut self, projects: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.allowed_projects = projects.into_iter().collect();
+        self
     }
     pub fn select(&self, project: Option<&str>) -> Result<(PathBuf, Arc<GraphContext>)> {
         let project = project.filter(|s| !s.is_empty());
-        // A client may name any project on this computer, not a folder on
-        // another one: opening it signs in there with this server's account
-        // (GHSA-g6c9-j4vm-mwq4). The share the served graph is on, or that
-        // the server was started with, is the user's choice.
+        // A client may name only the served project or an explicitly
+        // configured allowlist project, never a folder on another machine
+        // (GHSA-g6c9-j4vm-mwq4).
         if let Some(project) = project
             && !Home::of(self.default_graph.parent().unwrap_or(Path::new("")))
                 .admits(Path::new(project))
@@ -912,14 +923,35 @@ impl Server {
             )
             .into());
         }
-        let path = project
-            .map(|p| {
-                Path::new(p)
-                    .join(paths::OUT_DIR.as_str())
-                    .join("graph.json")
-            })
-            .unwrap_or_else(|| self.default_graph.clone());
-        let path = crate::extractors::resolution::resolved(&path);
+        let path = match project {
+            None => self.default_graph.clone(),
+            Some(p) => {
+                let project_path = Path::new(p);
+                if crate::fsutil::is_unc_like(project_path) {
+                    return Err("project_path cannot be a network path".into());
+                }
+                let candidate = crate::extractors::resolution::resolved(
+                    &project_path
+                        .join(paths::OUT_DIR.as_str())
+                        .join("graph.json"),
+                );
+                let is_default = crate::fsutil::path_key(&candidate)
+                    == crate::fsutil::path_key(&self.default_graph);
+                let in_allowlist = self.allowed_projects.iter().any(|allowed| {
+                    let allowed_graph = crate::extractors::resolution::resolved(
+                        &allowed.join(paths::OUT_DIR.as_str()).join("graph.json"),
+                    );
+                    let allowed_direct = crate::extractors::resolution::resolved(allowed);
+                    crate::fsutil::path_key(&candidate) == crate::fsutil::path_key(&allowed_graph)
+                        || crate::fsutil::path_key(&candidate)
+                            == crate::fsutil::path_key(&allowed_direct)
+                });
+                if !is_default && !in_allowlist {
+                    return Err("project_path is outside the served graph".into());
+                }
+                candidate
+            }
+        };
         if let Some(live) = self.live.as_ref().filter(|_| path == self.default_graph) {
             return Ok((path, live.context()));
         }

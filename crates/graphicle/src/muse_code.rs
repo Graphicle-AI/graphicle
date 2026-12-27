@@ -191,6 +191,9 @@ pub fn manifest(program: &str, data: Option<&Path>, pack_tokens: u64, server: &[
 /// Write the plugin package into `folder`: the manifest and the skill.
 /// Files of the package that are already the same bytes are left alone.
 pub fn write_package(folder: &Path, manifest: &Value) -> Result<bool> {
+    if folder.is_symlink() {
+        return Err(Error::bad("Muse plugin folder cannot be a symlink"));
+    }
     let files = [
         (
             folder.join(".muse-plugin/plugin.json"),
@@ -200,13 +203,24 @@ pub fn write_package(folder: &Path, manifest: &Value) -> Result<bool> {
     ];
     let mut changed = false;
     for (path, text) in files {
-        if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+        if path.is_symlink() {
+            return Err(Error::bad(format!(
+                "Muse plugin file cannot be a symlink: {}",
+                path.display()
+            )));
+        }
+        if crate::agent_files::read_no_follow_string_bounded(&path, 1024 * 1024)
+            .is_ok_and(|old| old == text)
+        {
             continue;
         }
         if let Some(parent) = path.parent() {
+            if parent.is_symlink() {
+                return Err(Error::bad("Muse plugin parent folder cannot be a symlink"));
+            }
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&path, text)?;
+        crate::agent_files::write(&path, text.as_bytes(), 0o600)?;
         changed = true;
     }
     Ok(changed)
@@ -256,12 +270,38 @@ fn plugins(muse: &Path, args: &[&str]) -> Result<(bool, Value)> {
 /// install from it (`muse plugins update`). Muse Code keeps its own record
 /// of installed plugins; `muse plugins remove graphicle` undoes this.
 pub fn install(muse: &Path, folder: &Path) -> Result<Value> {
-    let path = folder.to_string_lossy().into_owned();
-    let (installed, reply) = plugins(muse, &["install", &path, "--scope", "user"])?;
+    use crate::platform::CanonicalExt;
+    if folder.is_symlink() {
+        return Err(Error::bad("Muse plugin folder cannot be a symlink"));
+    }
+    let canonical = folder.canonical()?;
+    let path = canonical.to_string_lossy().into_owned();
+    let (installed, reply) = plugins(muse, &["install", "--scope", "user", "--", &path])?;
     if installed {
         return Ok(json!({"state":"installed","muse":reply}));
     }
-    // Installed before: refresh it from the folder.
+    // Verify provenance before updating an already-installed plugin with our ID.
+    let same_origin = crate::agent_detect::Environment::current()
+        .muse_config()
+        .as_deref()
+        .and_then(Path::parent)
+        .map(|dir| dir.join("plugins/installed.json"))
+        .and_then(|record| crate::agent_detect::json_file(&record))
+        .is_some_and(|doc| plugin_record_matches_folder(&doc, &canonical))
+        || plugins(muse, &["list"])
+            .ok()
+            .filter(|(ok, _)| *ok)
+            .is_some_and(|(_, doc)| plugin_record_matches_folder(&doc, &canonical));
+    if !same_origin {
+        return Err(Error::bad(format!(
+            "muse plugins install {path} --scope user failed (and existing {PLUGIN_ID} provenance did not match {}): {}",
+            canonical.display(),
+            match &reply {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            }
+        )));
+    }
     let (updated, again) = plugins(muse, &["update", PLUGIN_ID])?;
     if updated {
         return Ok(json!({"state":"updated","muse":again}));
@@ -273,6 +313,68 @@ pub fn install(muse: &Path, folder: &Path) -> Result<Value> {
             other => other.to_string(),
         }
     )))
+}
+
+fn plugin_record_matches_folder(doc: &Value, expected_folder: &Path) -> bool {
+    use crate::platform::CanonicalExt;
+    let matches_path = |raw: &str| {
+        Path::new(raw)
+            .canonical()
+            .ok()
+            .is_some_and(|p| p == expected_folder)
+    };
+    fn walk(value: &Value, matches_path: &dyn Fn(&str) -> bool) -> bool {
+        match value {
+            Value::Object(map) => {
+                let is_graphicle = map.get("id").and_then(Value::as_str) == Some(PLUGIN_ID)
+                    || map.get("name").and_then(Value::as_str) == Some(PLUGIN_ID)
+                    || map.get("plugin").and_then(Value::as_str) == Some(PLUGIN_ID);
+                if is_graphicle
+                    && [
+                        "path",
+                        "source",
+                        "directory",
+                        "folder",
+                        "installPath",
+                        "install_path",
+                    ]
+                    .iter()
+                    .any(|k| {
+                        map.get(*k)
+                            .and_then(Value::as_str)
+                            .is_some_and(matches_path)
+                    })
+                {
+                    return true;
+                }
+                if let Some(entry) = map.get(PLUGIN_ID)
+                    && (entry.as_str().is_some_and(matches_path)
+                        || entry.as_object().is_some_and(|sub| {
+                            [
+                                "path",
+                                "source",
+                                "directory",
+                                "folder",
+                                "installPath",
+                                "install_path",
+                            ]
+                            .iter()
+                            .any(|k| {
+                                sub.get(*k)
+                                    .and_then(Value::as_str)
+                                    .is_some_and(matches_path)
+                            })
+                        }))
+                {
+                    return true;
+                }
+                map.values().any(|v| walk(v, matches_path))
+            }
+            Value::Array(items) => items.iter().any(|v| walk(v, matches_path)),
+            _ => false,
+        }
+    }
+    walk(doc, &matches_path)
 }
 
 /// Refresh the installed plugin from its folder (`muse plugins update
@@ -356,12 +458,20 @@ pub fn sessions_root() -> Option<PathBuf> {
 /// payload's `session_id`, else `MUSE_SESSION_ID`) under the session root:
 /// `YYYY/MM/DD/<session>/session.jsonl`, sub-agents' logs left out.
 pub fn session_log(payload: &Value) -> Option<PathBuf> {
+    let root = sessions_root()?;
+    session_log_in(&root, payload)
+}
+
+fn session_log_in(root: &Path, payload: &Value) -> Option<PathBuf> {
     let given = payload["transcript_path"]
         .as_str()
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("MUSE_CURRENT_SESSION_LOG").map(PathBuf::from));
-    if let Some(path) = given.filter(|path| path.is_file()) {
-        return Some(path);
+    if let Some(path) = given
+        && let Ok(confined) = crate::agent_files::ensure_within_root(root, &path, false)
+        && std::fs::symlink_metadata(&confined).is_ok_and(|meta| meta.is_file())
+    {
+        return Some(confined);
     }
     let session = payload["session_id"]
         .as_str()
@@ -375,18 +485,25 @@ pub fn session_log(payload: &Value) -> Option<PathBuf> {
     {
         return None;
     }
-    find_session_log(&sessions_root()?, &session)
+    find_session_log(root, &session)
 }
 
 /// `<root>/YYYY/MM/DD/<session>/session.jsonl`, newest day first.
 pub fn find_session_log(root: &Path, session: &str) -> Option<PathBuf> {
+    if session.is_empty()
+        || session.contains(['/', '\\', '\0'])
+        || session == "."
+        || session == ".."
+    {
+        return None;
+    }
     let sorted = |folder: &Path| -> Vec<PathBuf> {
         let mut found: Vec<PathBuf> = std::fs::read_dir(folder)
             .into_iter()
             .flatten()
             .flatten()
             .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
+            .filter(|path| !path.is_symlink() && path.is_dir())
             .collect();
         found.sort();
         found.reverse();
@@ -396,7 +513,9 @@ pub fn find_session_log(root: &Path, session: &str) -> Option<PathBuf> {
         for month in sorted(&year) {
             for day in sorted(&month) {
                 let log = day.join(session).join("session.jsonl");
-                if log.is_file() {
+                if crate::agent_files::ensure_within_root(root, &log, false).is_ok()
+                    && std::fs::symlink_metadata(&log).is_ok_and(|meta| meta.is_file())
+                {
                     return Some(log);
                 }
             }
@@ -405,16 +524,86 @@ pub fn find_session_log(root: &Path, session: &str) -> Option<PathBuf> {
     None
 }
 
-/// Where the session pack of `project` at `tokens` is kept.
-fn pack_path(directory: &Path, project: &str, tokens: u64) -> PathBuf {
-    let safe: String = project
+fn project_pack_prefix(project: &str) -> String {
+    graphicle_memory::text::sha256(project.as_bytes())
+}
+
+fn legacy_project_pack_prefix(project: &str) -> String {
+    project
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .take(80)
-        .collect();
+        .collect()
+}
+
+/// Whether `name` in the Muse Code pack directory belongs to `project`
+/// (matching the SHA-256 prefixed `.md`/`.lock` files or legacy
+/// `<safe>-<digits>.md`/`.lock` files for `project`).
+pub fn is_project_pack_file(name: &str, project: &str) -> bool {
+    let Some(stem) = name
+        .strip_suffix(".md")
+        .or_else(|| name.strip_suffix(".lock"))
+    else {
+        return false;
+    };
+    let hashed = project_pack_prefix(project);
+    if stem
+        .strip_prefix(&format!("{hashed}-"))
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return true;
+    }
+    let legacy = legacy_project_pack_prefix(project);
+    !legacy.is_empty()
+        && stem
+            .strip_prefix(&format!("{legacy}-"))
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Delete all Muse Code session packs (and locks) belonging to `project`
+/// under `directory/muse-code-packs`. Returns the number of files removed.
+pub fn purge_packs(directory: &Path, project: &str) -> Result<usize> {
+    let folder = directory.join(PACK_FOLDER);
+    let Ok(meta) = std::fs::symlink_metadata(&folder) else {
+        return Ok(0);
+    };
+    if meta.file_type().is_symlink() {
+        return Err(Error::bad(format!(
+            "Pack folder cannot be a symlink: {}",
+            folder.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for entry in std::fs::read_dir(&folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !is_project_pack_file(name, project) {
+            continue;
+        }
+        let path = entry.path();
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(removed)
+}
+
+/// Where the session pack of `project` at `tokens` is kept.
+pub fn pack_path(directory: &Path, project: &str, tokens: u64) -> PathBuf {
     directory
         .join(PACK_FOLDER)
-        .join(format!("{safe}-{tokens}.md"))
+        .join(format!("{}-{tokens}.md", project_pack_prefix(project)))
 }
 
 /// The repository map a session of `project` starts with: the kept session
@@ -425,8 +614,14 @@ pub fn session_pack(directory: &Path, project: &str, tokens: u64) -> Option<Stri
     if tokens == 0 {
         return None;
     }
+    let folder = directory.join(PACK_FOLDER);
+    if folder.is_symlink() {
+        return None;
+    }
     let path = pack_path(directory, project, tokens);
-    let kept = std::fs::metadata(&path).ok();
+    let kept = std::fs::symlink_metadata(&path)
+        .ok()
+        .filter(|meta| meta.is_file());
     let fresh = kept
         .as_ref()
         .and_then(|meta| meta.modified().ok())
@@ -445,8 +640,10 @@ pub fn session_pack(directory: &Path, project: &str, tokens: u64) -> Option<Stri
         crate::db::pass_read_only(&mut command, crate::db::read_only());
         let _ = crate::platform::spawn_detached(&mut command);
     }
-    kept.and_then(|_| std::fs::read_to_string(&path).ok())
-        .filter(|text| !text.trim().is_empty())
+    kept.and_then(|_| {
+        crate::agent_files::read_no_follow_string_bounded(&path, 4 * 1024 * 1024).ok()
+    })
+    .filter(|text| !text.trim().is_empty())
 }
 
 /// Build and keep the session pack of `project` at `tokens`: the repository
@@ -462,43 +659,68 @@ pub fn build_pack(store: &crate::store::Store, project: &str, tokens: u64) -> Re
         return Err(Error::bad(crate::db::READ_ONLY_REFUSAL));
     }
     let session = crate::local::session(store, false)?;
+    store.authorized_read(&session.workspace, &session.capability, "read", |_, _| {
+        Ok(())
+    })?;
     let path = pack_path(&store.directory, project, tokens);
     let folder = path
         .parent()
         .ok_or_else(|| Error::bad("No pack folder"))?
         .to_path_buf();
-    std::fs::create_dir_all(&folder)?;
-    let lock = path.with_extension("lock");
-    // A lock left by a build that died is taken over after ten minutes.
-    if std::fs::metadata(&lock)
-        .and_then(|meta| meta.modified())
-        .is_ok_and(|time| time.elapsed().unwrap_or_default() > PACK_FRESH)
-    {
-        let _ = std::fs::remove_file(&lock);
+    if folder.is_symlink() {
+        return Err(Error::bad("Pack folder cannot be a symlink"));
     }
-    let Ok(_held) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock)
-    else {
-        return Ok(path);
-    };
-    let built = (|| -> Result<()> {
-        let pack = store.project_pack(
-            &session.workspace,
-            &session.capability,
-            &json!({"repository_id":project,"question":"","budget":tokens,
-                "layout":"cache","prefix_share":1.0,"style":"markdown",
-                "order":"relevant-first"}),
-        )?;
-        let text = crate::code_pack::text(&pack);
-        let mut file = tempfile::NamedTempFile::new_in(&folder)?;
-        std::io::Write::write_all(&mut file, text.as_bytes())?;
-        file.persist(&path).map_err(|error| error.error)?;
-        Ok(())
-    })();
-    let _ = std::fs::remove_file(&lock);
-    built.map(|()| path)
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&folder)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    let lock = path.with_extension("lock");
+    if lock.is_symlink() {
+        return Err(Error::bad("Pack lock cannot be a symlink"));
+    }
+    let mut lock_opts = std::fs::OpenOptions::new();
+    lock_opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock_file = lock_opts.open(&lock)?;
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(path),
+        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    let pack = store.project_pack(
+        &session.workspace,
+        &session.capability,
+        &json!({"repository_id":project,"question":"","budget":tokens,
+            "layout":"cache","prefix_share":1.0,"style":"markdown",
+            "order":"relevant-first"}),
+    )?;
+    let text = crate::code_pack::text(&pack);
+    let mut file = tempfile::NamedTempFile::new_in(&folder)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(&path).map_err(|error| error.error)?;
+    Ok(path)
 }
 
 /// The output of `graphicle hook <client> session-start` for `context`, the
@@ -988,7 +1210,12 @@ mod tests {
         );
         assert_eq!(find_session_log(root.path(), "x"), None);
         let given = json!({"transcript_path": day.join("session.jsonl")});
-        assert_eq!(session_log(&given), Some(day.join("session.jsonl")));
+        assert_eq!(
+            session_log_in(root.path(), &given),
+            Some(std::fs::canonicalize(day.join("session.jsonl")).unwrap())
+        );
+        // Outside sessions_root(), untrusted transcript_path is refused.
+        assert_eq!(session_log(&given), None);
         assert_eq!(session_log(&json!({"session_id":"../etc"})), None);
     }
 

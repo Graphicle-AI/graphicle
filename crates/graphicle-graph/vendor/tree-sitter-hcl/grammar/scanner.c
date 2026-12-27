@@ -6,72 +6,44 @@
 #include <wctype.h>
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
-
-#define VEC_RESIZE(vec, _cap)                                                  \
-    {                                                                          \
-        void *tmp = realloc((vec).data, (_cap) * sizeof((vec).data[0]));       \
-        assert(tmp != NULL);                                                   \
-        (vec).data = tmp;                                                      \
-        assert((vec).data != NULL);                                            \
-        (vec).cap = (_cap);                                                    \
-    }
-
-#define VEC_PUSH(vec, el)                                                      \
-    {                                                                          \
-        if ((vec).cap == (vec).len) {                                          \
-            VEC_RESIZE((vec), MAX(16, (vec).len * 2));                         \
-        }                                                                      \
-        (vec).data[(vec).len++] = (el);                                        \
-    }
+#define MAX_HCL_STACK 4096
+#define MAX_HCL_STRING 4096
 
 #define VEC_POP(vec)                                                           \
-    {                                                                          \
-        STRING_FREE(VEC_BACK((vec)).heredoc_identifier);                       \
-        (vec).len--;                                                           \
-    }
+    do {                                                                       \
+        if ((vec).len > 0) {                                                   \
+            STRING_FREE(VEC_BACK((vec)).heredoc_identifier);                   \
+            (vec).len--;                                                       \
+        }                                                                      \
+    } while (0)
 
 #define VEC_BACK(vec) ((vec).data[(vec).len - 1])
 
 #define VEC_FREE(vec)                                                          \
-    {                                                                          \
+    do {                                                                       \
         if ((vec).data != NULL)                                                \
             free((vec).data);                                                  \
         (vec).data = NULL;                                                     \
-    }
+        (vec).len = 0;                                                         \
+        (vec).cap = 0;                                                         \
+    } while (0)
 
 #define VEC_CLEAR(vec)                                                         \
-    {                                                                          \
+    do {                                                                       \
         for (uint32_t i = 0; i < (vec).len; i++) {                             \
             STRING_FREE((vec).data[i].heredoc_identifier);                     \
         }                                                                      \
         (vec).len = 0;                                                         \
-    }
-
-#define STRING_RESIZE(vec, _cap)                                               \
-    {                                                                          \
-        void *tmp = realloc((vec).data, ((_cap) + 1) * sizeof((vec).data[0])); \
-        assert(tmp != NULL);                                                   \
-        (vec).data = tmp;                                                      \
-        memset((vec).data + (vec).len, 0,                                      \
-               (((_cap) + 1) - (vec).len) * sizeof((vec).data[0]));            \
-        (vec).cap = (_cap);                                                    \
-    }
-
-#define STRING_GROW(vec, _cap)                                                 \
-    if ((vec).cap < (_cap)) {                                                  \
-        STRING_RESIZE((vec), (_cap));                                          \
-    }
-
-#define STRING_PUSH(vec, el)                                                   \
-    if ((vec).cap == (vec).len) {                                              \
-        STRING_RESIZE((vec), MAX(16, (vec).len * 2));                          \
-    }                                                                          \
-    (vec).data[(vec).len++] = (el);
+    } while (0)
 
 #define STRING_FREE(vec)                                                       \
-    if ((vec).data != NULL)                                                    \
-        free((vec).data);                                                      \
-    (vec).data = NULL;
+    do {                                                                       \
+        if ((vec).data != NULL)                                                \
+            free((vec).data);                                                  \
+        (vec).data = NULL;                                                     \
+        (vec).len = 0;                                                         \
+        (vec).cap = 0;                                                         \
+    } while (0)
 
 enum TokenType {
     QUOTED_TEMPLATE_START,
@@ -97,7 +69,13 @@ typedef struct {
     char *data;
 } String;
 
-static String string_new() { return (String){.cap = 16, .len = 0, .data = calloc(1, sizeof(char) * 17)}; }
+static String string_new() {
+    char *data = calloc(1, sizeof(char) * 17);
+    if (data == NULL) {
+        return (String){.cap = 0, .len = 0, .data = NULL};
+    }
+    return (String){.cap = 16, .len = 0, .data = data};
+}
 
 typedef struct {
     ContextType type;
@@ -111,6 +89,71 @@ typedef struct {
     uint32_t cap;
     Context *data;
 } context_vec;
+
+static inline bool string_resize(String *vec, uint32_t new_cap) {
+    if (new_cap > MAX_HCL_STRING || (size_t)(new_cap + 1) > SIZE_MAX / sizeof(char)) {
+        return false;
+    }
+    char *tmp = realloc(vec->data, (size_t)(new_cap + 1) * sizeof(char));
+    if (tmp == NULL) {
+        return false;
+    }
+    vec->data = tmp;
+    if (new_cap >= vec->len) {
+        memset(vec->data + vec->len, 0, ((size_t)(new_cap + 1) - vec->len) * sizeof(char));
+    }
+    vec->cap = new_cap;
+    return true;
+}
+
+static inline bool string_grow(String *vec, uint32_t cap) {
+    return vec->cap < cap ? string_resize(vec, cap) : (vec->data != NULL);
+}
+
+static inline bool string_push(String *vec, char el) {
+    if (vec->data == NULL || vec->cap == vec->len) {
+        uint32_t next = vec->len == 0 ? 16 : vec->len * 2;
+        if (next > MAX_HCL_STRING) {
+            next = MAX_HCL_STRING;
+        }
+        if (vec->len >= next || !string_resize(vec, next)) {
+            return false;
+        }
+    }
+    vec->data[vec->len++] = el;
+    return true;
+}
+
+static inline bool vec_resize(context_vec *vec, uint32_t new_cap) {
+    if (new_cap > MAX_HCL_STACK || (size_t)new_cap > SIZE_MAX / sizeof(Context)) {
+        return false;
+    }
+    Context *tmp = realloc(vec->data, (size_t)new_cap * sizeof(Context));
+    if (tmp == NULL) {
+        return false;
+    }
+    vec->data = tmp;
+    vec->cap = new_cap;
+    return true;
+}
+
+static inline bool vec_push(context_vec *vec, Context el) {
+    if (vec->cap == vec->len) {
+        uint32_t next = vec->len == 0 ? 16 : vec->len * 2;
+        if (next > MAX_HCL_STACK) {
+            next = MAX_HCL_STACK;
+        }
+        if (vec->len >= next || !vec_resize(vec, next)) {
+            return false;
+        }
+    }
+    vec->data[vec->len++] = el;
+    return true;
+}
+
+#define STRING_GROW(vec, _cap) string_grow(&(vec), (_cap))
+#define STRING_PUSH(vec, el) string_push(&(vec), (el))
+#define VEC_PUSH(vec, el) vec_push(&(vec), (el))
 
 typedef struct {
     context_vec context_stack;
@@ -137,20 +180,28 @@ static unsigned serialize(Scanner *scanner, char *buf) {
         if (context->heredoc_identifier.len > CHAR_MAX) {
             return 0;
         }
+        if (context->heredoc_identifier.len > 0 && context->heredoc_identifier.data == NULL) {
+            return 0;
+        }
         memcpy(&buf[size], &(context->type), sizeof(ContextType));
         size += sizeof(ContextType);
         memcpy(&buf[size], &(context->heredoc_identifier.len), sizeof(uint32_t));
         size += sizeof(uint32_t);
-        memcpy(&buf[size], context->heredoc_identifier.data, context->heredoc_identifier.len);
-        size += context->heredoc_identifier.len;
+        if (context->heredoc_identifier.len > 0 && context->heredoc_identifier.data != NULL) {
+            memcpy(&buf[size], context->heredoc_identifier.data, context->heredoc_identifier.len);
+            size += context->heredoc_identifier.len;
+        }
     }
     return size;
 }
 
 static void deserialize(Scanner *scanner, const char *buffer, unsigned length) {
+    if (scanner == NULL) {
+        return;
+    }
     VEC_CLEAR(scanner->context_stack);
 
-    if (length == 0) {
+    if (length == 0 || buffer == NULL || length < sizeof(uint32_t)) {
         return;
     }
 
@@ -158,7 +209,14 @@ static void deserialize(Scanner *scanner, const char *buffer, unsigned length) {
     uint32_t context_stack_size;
     memcpy(&context_stack_size, &buffer[size], sizeof(uint32_t));
     size += sizeof(uint32_t);
+    if (context_stack_size > CHAR_MAX) {
+        return;
+    }
     for (uint32_t j = 0; j < context_stack_size; j++) {
+        if (length - size < sizeof(ContextType) + sizeof(uint32_t)) {
+            VEC_CLEAR(scanner->context_stack);
+            return;
+        }
         Context ctx;
         ctx.heredoc_identifier = string_new();
 
@@ -168,15 +226,30 @@ static void deserialize(Scanner *scanner, const char *buffer, unsigned length) {
         uint32_t heredoc_identifier_size;
         memcpy(&heredoc_identifier_size, &buffer[size], sizeof(uint32_t));
         size += sizeof(uint32_t);
+        if (heredoc_identifier_size > CHAR_MAX || heredoc_identifier_size > length - size) {
+            STRING_FREE(ctx.heredoc_identifier);
+            VEC_CLEAR(scanner->context_stack);
+            return;
+        }
         if (heredoc_identifier_size > 0) {
-          STRING_GROW(ctx.heredoc_identifier, heredoc_identifier_size);
+          if (!STRING_GROW(ctx.heredoc_identifier, heredoc_identifier_size)) {
+              STRING_FREE(ctx.heredoc_identifier);
+              VEC_CLEAR(scanner->context_stack);
+              return;
+          }
           memcpy(ctx.heredoc_identifier.data, buffer + size, heredoc_identifier_size);
           ctx.heredoc_identifier.len = heredoc_identifier_size;
           size += heredoc_identifier_size;
         }
-        VEC_PUSH(scanner->context_stack, ctx);
+        if (!VEC_PUSH(scanner->context_stack, ctx)) {
+            STRING_FREE(ctx.heredoc_identifier);
+            VEC_CLEAR(scanner->context_stack);
+            return;
+        }
     }
-    assert(size == length);
+    if (size != length) {
+        VEC_CLEAR(scanner->context_stack);
+    }
 }
 
 static inline bool accept_inplace(TSLexer *lexer, enum TokenType token) {
@@ -248,7 +321,10 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
         Context ctx;
         ctx.type = QUOTED_TEMPLATE;
         ctx.heredoc_identifier = string_new();
-        VEC_PUSH(scanner->context_stack, ctx);
+        if (!VEC_PUSH(scanner->context_stack, ctx)) {
+            STRING_FREE(ctx.heredoc_identifier);
+            return false;
+        }
         return accept_and_advance(lexer, QUOTED_TEMPLATE_START);
     }
     if (valid_symbols[QUOTED_TEMPLATE_END] && in_quoted_context(scanner) && lexer->lookahead == '"') {
@@ -264,7 +340,10 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
             Context ctx;
             ctx.type = TEMPLATE_INTERPOLATION;
             ctx.heredoc_identifier = string_new();
-            VEC_PUSH(scanner->context_stack, ctx);
+            if (!VEC_PUSH(scanner->context_stack, ctx)) {
+                STRING_FREE(ctx.heredoc_identifier);
+                return false;
+            }
             return accept_and_advance(lexer, TEMPLATE_INTERPOLATION_START);
         }
         // try to scan escape sequence
@@ -290,7 +369,10 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
             Context ctx;
             ctx.type = TEMPLATE_DIRECTIVE;
             ctx.heredoc_identifier = string_new();
-            VEC_PUSH(scanner->context_stack, ctx);
+            if (!VEC_PUSH(scanner->context_stack, ctx)) {
+                STRING_FREE(ctx.heredoc_identifier);
+                return false;
+            }
             return accept_and_advance(lexer, TEMPLATE_DIRECTIVE_START);
         }
         // try to scan escape sequence
@@ -312,14 +394,20 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
     if (valid_symbols[HEREDOC_IDENTIFIER] && !in_heredoc_context(scanner)) {
         String identifier = string_new();
         // TODO: check that this is a valid identifier
-        while (iswalnum(lexer->lookahead) || lexer->lookahead == '_' || lexer->lookahead == '-') {
-            STRING_PUSH(identifier, lexer->lookahead);
+        while ((iswalnum(lexer->lookahead) || lexer->lookahead == '_' || lexer->lookahead == '-') && !lexer->eof(lexer)) {
+            if (!STRING_PUSH(identifier, (char)lexer->lookahead)) {
+                STRING_FREE(identifier);
+                return false;
+            }
             advance(lexer);
         }
         Context ctx;
         ctx.type = HEREDOC_TEMPLATE;
         ctx.heredoc_identifier = identifier;
-        VEC_PUSH(scanner->context_stack, ctx);
+        if (!VEC_PUSH(scanner->context_stack, ctx)) {
+            STRING_FREE(ctx.heredoc_identifier);
+            return false;
+        }
         return accept_inplace(lexer, HEREDOC_IDENTIFIER);
     }
     if (valid_symbols[HEREDOC_IDENTIFIER] && in_heredoc_context(scanner) && has_leading_whitespace_with_newline) {
@@ -392,27 +480,38 @@ static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
 
 void *tree_sitter_hcl_external_scanner_create() {
     Scanner *scanner = calloc(1, sizeof(Scanner));
-    scanner->context_stack.data = calloc(1, sizeof(Context));
     return scanner;
 }
 
 unsigned tree_sitter_hcl_external_scanner_serialize(void *payload, char *buffer) {
     Scanner *scanner = (Scanner *)payload;
+    if (scanner == NULL) {
+        return 0;
+    }
     return serialize(scanner, buffer);
 }
 
 void tree_sitter_hcl_external_scanner_deserialize(void *payload, const char *buffer, unsigned length) {
     Scanner *scanner = (Scanner *)payload;
+    if (scanner == NULL) {
+        return;
+    }
     deserialize(scanner, buffer, length);
 }
 
 bool tree_sitter_hcl_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
     Scanner *scanner = (Scanner *)payload;
+    if (scanner == NULL) {
+        return false;
+    }
     return scan(scanner, lexer, valid_symbols);
 }
 
 void tree_sitter_hcl_external_scanner_destroy(void *payload) {
     Scanner *scanner = (Scanner *)payload;
+    if (scanner == NULL) {
+        return;
+    }
     for (uint32_t i = 0; i < scanner->context_stack.len; i++) {
         STRING_FREE(scanner->context_stack.data[i].heredoc_identifier);
     }

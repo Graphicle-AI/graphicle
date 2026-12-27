@@ -72,13 +72,63 @@ pub fn section_0_1_0() -> String {
     .join("\n")
 }
 
-/// The lines `start..end` of the marked section in `lines`.
+/// CommonMark opening fenced code line (`0..=3` leading spaces, at least 3
+/// `` ` `` or `~`, and backtick info strings contain no `` ` ``).
+pub(crate) fn parse_fence_open(line: &str) -> Option<(char, usize)> {
+    let line = line.trim_end_matches('\r');
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let mark = rest.chars().next().filter(|&c| c == '`' || c == '~')?;
+    let run = rest.bytes().take_while(|&b| b as char == mark).count();
+    if run < 3 {
+        return None;
+    }
+    if mark == '`' && rest[run..].contains('`') {
+        return None;
+    }
+    Some((mark, run))
+}
+
+/// Whether `line` closes a fenced code block opened with `(open_mark, open_run)`.
+pub(crate) fn is_fence_close(line: &str, open_mark: char, open_run: usize) -> bool {
+    let line = line.trim_end_matches('\r');
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return false;
+    }
+    let rest = &line[indent..];
+    let run = rest.bytes().take_while(|&b| b as char == open_mark).count();
+    run >= open_run && rest[run..].trim().is_empty()
+}
+
+/// The lines `start..end` of the marked section in `lines`, ignoring markers
+/// inside CommonMark fenced code blocks.
 fn find(lines: &[&str]) -> Option<(usize, usize)> {
-    let start = lines
-        .iter()
-        .position(|line| line.trim_start().starts_with("<!-- graphicle:start"))?;
-    let end = (start + 1..lines.len()).find(|i| lines[*i].trim() == END)?;
-    Some((start, end + 1))
+    let mut fence: Option<(char, usize)> = None;
+    let mut start: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        if let Some((mark, run)) = fence {
+            if is_fence_close(line, mark, run) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = parse_fence_open(line) {
+            fence = Some(open);
+            continue;
+        }
+        if start.is_none() {
+            if line.trim_start().starts_with("<!-- graphicle:start") {
+                start = Some(i);
+            }
+        } else if line.trim() == END {
+            return Some((start?, i + 1));
+        }
+    }
+    None
 }
 
 /// Whether `text` holds the marked section.

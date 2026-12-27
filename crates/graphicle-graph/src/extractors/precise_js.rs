@@ -650,8 +650,12 @@ fn oxc_depth_bound(tree: &tree_sitter::Tree, stop: usize) -> usize {
 }
 
 fn summarize_file(path: &Path, key: String) -> Option<Summary> {
+    const MAX_JS_BYTES: usize = 64 * 1024 * 1024;
     // Read as the extractors read it: not through a link to another machine.
     let source = super::parse_cache::read(path).ok()?;
+    if source.len() > MAX_JS_BYTES {
+        return None;
+    }
     let source = std::str::from_utf8(&source).ok()?.to_owned();
     // A file nested past the depth limit is skipped here too (the main pass
     // has skipped it already when it was extracted in this run).
@@ -886,11 +890,13 @@ impl<'g> Index<'g> {
 struct Resolve<'a> {
     summaries: &'a [Summary],
     by_path: FxHashMap<PathBuf, usize>,
+    canonical_root: Option<PathBuf>,
     resolver: Resolver,
     /// The scan root's tsconfig.json, for files whose nearest tsconfig does
     /// not carry the project's `paths` (what `tsc -p <root>` sees).
     root_resolver: Option<Resolver>,
     modules: FxHashMap<(usize, String), Option<usize>>,
+    exports_memo: FxHashMap<(usize, String), Option<(usize, Ref)>>,
 }
 
 impl Resolve<'_> {
@@ -908,7 +914,15 @@ impl Resolve<'_> {
             .find_map(|resolver| {
                 let resolved = resolver.resolve(dir, spec).ok()?;
                 let path = resolved.path();
+                if !crate::fsutil::may_follow(path) {
+                    return None;
+                }
                 let path = super::resolution::resolved(path);
+                if let Some(root) = &self.canonical_root
+                    && !path.starts_with(root)
+                {
+                    return None;
+                }
                 self.by_path.get(&path).copied()
             });
         self.modules.insert(key, found);
@@ -916,28 +930,108 @@ impl Resolve<'_> {
     }
     /// The local declaration `name` exported from `file` resolves to.
     fn export(&mut self, file: usize, name: &str, hops: usize) -> Option<(usize, Ref)> {
-        if hops > MAX_HOPS {
+        let mut visited = FxHashSet::default();
+        let mut exhausted = FxHashMap::default();
+        let mut cycle_hit = false;
+        let mut steps = 0usize;
+        self.export_inner(
+            file,
+            name,
+            hops,
+            &mut visited,
+            &mut exhausted,
+            &mut cycle_hit,
+            &mut steps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn export_inner(
+        &mut self,
+        file: usize,
+        name: &str,
+        hops: usize,
+        visited: &mut FxHashSet<(usize, String)>,
+        exhausted: &mut FxHashMap<(usize, String), usize>,
+        cycle_hit: &mut bool,
+        steps: &mut usize,
+    ) -> Option<(usize, Ref)> {
+        const MAX_EXPORT_STEPS: usize = 4096;
+        if hops > MAX_HOPS || *steps >= MAX_EXPORT_STEPS {
             return None;
         }
-        let summaries = self.summaries;
-        match summaries[file].exports.get(name) {
+        *steps += 1;
+        let key = (file, name.to_string());
+        if let Some(cached) = self.exports_memo.get(&key) {
+            return cached.clone();
+        }
+        if let Some(&failed_hops) = exhausted.get(&key)
+            && hops >= failed_hops
+        {
+            return None;
+        }
+        if !visited.insert(key.clone()) {
+            *cycle_hit = true;
+            return None;
+        }
+        let mut local_cycle = false;
+        let resolved = match self.summaries[file].exports.get(name) {
             Some(Export::Local(r @ Ref::Local { .. })) => Some((file, r.clone())),
             Some(Export::Local(Ref::Import { spec, name })) | Some(Export::From { spec, name }) => {
-                let target = self.module(file, spec)?;
-                self.export(target, name, hops + 1)
+                let spec = spec.clone();
+                let name = name.clone();
+                if let Some(target) = self.module(file, &spec) {
+                    self.export_inner(
+                        target,
+                        &name,
+                        hops + 1,
+                        visited,
+                        exhausted,
+                        &mut local_cycle,
+                        steps,
+                    )
+                } else {
+                    None
+                }
             }
             None if name != "default" => {
-                for star in &summaries[file].stars {
+                let stars = self.summaries[file].stars.clone();
+                let mut found = None;
+                for star in &stars {
+                    if *steps >= MAX_EXPORT_STEPS {
+                        break;
+                    }
                     if let Some(target) = self.module(file, star)
-                        && let Some(found) = self.export(target, name, hops + 1)
+                        && let Some(hit) = self.export_inner(
+                            target,
+                            name,
+                            hops + 1,
+                            visited,
+                            exhausted,
+                            &mut local_cycle,
+                            steps,
+                        )
                     {
-                        return Some(found);
+                        found = Some(hit);
+                        break;
                     }
                 }
-                None
+                found
             }
             None => None,
+        };
+        visited.remove(&key);
+        *cycle_hit |= local_cycle;
+        if resolved.is_none() {
+            exhausted
+                .entry(key.clone())
+                .and_modify(|prev| *prev = (*prev).min(hops))
+                .or_insert(hops);
         }
+        if (resolved.is_some() || !local_cycle) && self.exports_memo.len() < 50_000 {
+            self.exports_memo.insert(key, resolved.clone());
+        }
+        resolved
     }
     fn declaration(&mut self, file: usize, r: &Ref) -> Option<(usize, Ref)> {
         match r {
@@ -1023,14 +1117,17 @@ pub fn resolve(
             Some((super::resolution::resolved(p), i))
         })
         .collect();
+    let canonical_root = Some(super::resolution::resolved(root));
     let mut r = Resolve {
         summaries: &summaries,
         by_path,
+        canonical_root,
         resolver: resolver(None),
         root_resolver: Some(root.join("tsconfig.json"))
-            .filter(|p| crate::inputs::is_file(p))
+            .filter(|p| crate::inputs::is_file(p) && crate::fsutil::may_follow(p))
             .map(|p| resolver(Some(p))),
         modules: FxHashMap::default(),
+        exports_memo: FxHashMap::default(),
     };
     let class_node =
         |file: usize, reference: &Ref, r: &mut Resolve| -> Option<(usize, String, usize)> {

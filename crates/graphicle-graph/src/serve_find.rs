@@ -217,14 +217,8 @@ fn members_named(g: &Graph, owners: &[usize], member: &str) -> Vec<usize> {
 }
 /// `_names_source_file`: is `label` a file name (`utils.py`) or path some
 /// node was extracted from? Case-insensitive, like the source-path tier.
-fn names_source_file(g: &Graph, label: &str) -> bool {
-    let fold_path = |t: &str| fold(&t.trim().replace('\\', "/")).to_lowercase();
-    let query = fold_path(label);
-    let suffix = format!("/{query}");
-    (0..g.nodes.len()).any(|i| {
-        let source = fold_path(&text(field(g, i, "source_file")));
-        !source.is_empty() && (source == query || source.ends_with(&suffix))
-    })
+fn names_source_file(index: &SearchIndex, label: &str) -> bool {
+    index.names_source_file(label)
 }
 /// `_resolve_qualified_member` (Graphify 0.9.99, #4884): member nodes named
 /// by `Type.Member` through their declaring type. A file name such as
@@ -235,7 +229,7 @@ pub fn resolve_qualified_member(g: &Graph, index: &SearchIndex, label: &str) -> 
     let Some((qualifiers, member)) = split_qualified_member(label) else {
         return vec![];
     };
-    if names_source_file(g, label) {
+    if names_source_file(index, label) {
         return vec![];
     }
     members_named(g, &qualified_member_owners(g, index, &qualifiers), &member)
@@ -249,7 +243,7 @@ pub fn no_member_match_message(g: &Graph, index: &SearchIndex, label: &str) -> O
     let (qualifiers, member) = split_qualified_member(label)?;
     let term = tokens(label).join(" ");
     let nq = fold(label).to_lowercase().trim().to_string();
-    if literal_exact(g, index, &term, &nq) || names_source_file(g, label) {
+    if literal_exact(g, index, &term, &nq) || names_source_file(index, label) {
         return None;
     }
     let bare_owners = qualified_member_owners(g, index, &qualifiers[qualifiers.len() - 1..]);
@@ -794,14 +788,14 @@ pub fn resolve_path_endpoint(
     }
     // A name made of words the graph does not know is a miss, not the top of
     // a weak ranking (Graphify 0.9.105, #5079, #5085).
-    if !query_uses_known_words(g, &terms) {
+    if !query_uses_known_words(index, &terms) {
         return (None, vec![], None);
     }
     (pick_endpoint(g, &scored, query), scored, None)
 }
 /// `_query_uses_known_words`: whether every word of the query occurs in some
 /// node's id or label, split as the scorer splits them.
-fn query_uses_known_words(g: &Graph, terms: &[String]) -> bool {
+fn query_uses_known_words(index: &SearchIndex, terms: &[String]) -> bool {
     let mut seen = BTreeSet::new();
     let words = terms
         .iter()
@@ -811,19 +805,7 @@ fn query_uses_known_words(g: &Graph, terms: &[String]) -> bool {
     if words.is_empty() {
         return false;
     }
-    words.iter().all(|word| {
-        (0..g.nodes.len()).any(|i| {
-            tokens(&id(g, i)).contains(word)
-                || tokens(
-                    g.nodes[i]
-                        .attributes
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                )
-                .contains(word)
-        })
-    })
+    words.iter().all(|word| index.has_known_token(word))
 }
 fn general(n: f64) -> String {
     if n == 0.0 {

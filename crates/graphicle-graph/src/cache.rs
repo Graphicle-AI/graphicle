@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -265,6 +265,12 @@ pub struct Stat {
 impl Stat {
     pub fn read(path: &Path) -> std::io::Result<Self> {
         let m = fs::metadata(path)?;
+        if !m.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
         #[cfg(unix)]
         let mtime_ns = {
             use std::os::unix::fs::MetadataExt;
@@ -551,7 +557,7 @@ impl ExtractionCache {
         } else if let Some(fp) = fp.filter(|s| !s.is_empty()) {
             d = d.join(format!("p{fp}"));
         }
-        if !crate::fsutil::may_use_output(&d) {
+        if !crate::fsutil::may_use_output(&d) || (d.exists() && !real_folder(&d)) {
             return Err(refused_cache(&d));
         }
         fs::create_dir_all(&d).map_err(crate::Error::from)?;
@@ -570,7 +576,7 @@ impl ExtractionCache {
         let base = self.base(location).ok()?.join("cache").join("syntax");
         let d = base.join(self.ast_version());
         // Not a folder through a link to another machine (see `base`).
-        if !crate::fsutil::may_use_output(&d) {
+        if !crate::fsutil::may_use_output(&d) || (d.exists() && !real_folder(&d)) {
             return None;
         }
         self.cleanup_stale(&base, &d);
@@ -596,7 +602,8 @@ impl ExtractionCache {
         }
         let content = match &prompt {
             Prompt::Text(s) => Ok(s.clone()),
-            Prompt::File(p) => fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned()),
+            Prompt::File(p) => crate::fsutil::read_local_bounded(p, 4 << 20)
+                .map(|b| String::from_utf8_lossy(&b).into_owned()),
         };
         match content {
             Ok(s) => {
@@ -854,7 +861,7 @@ impl ExtractionCache {
                 });
             }
             let at = self.now();
-            let raw = fs::read(p).map_err(|e| crate::io_compat::read_error(&e, p))?;
+            let raw = read_cache_source_bounded(p)?;
             let content = if markdown && !include_frontmatter {
                 body_content(&raw)
             } else {
@@ -1213,7 +1220,12 @@ impl ExtractionCache {
         // so upstream's short-write and double-close faults have no
         // counterpart here.
         if let Some(parent) = entry.parent() {
-            fs::create_dir_all(parent).map_err(crate::Error::from)?;
+            if !crate::fsutil::may_use_output(parent) || (parent.exists() && !real_folder(parent)) {
+                return Err(refused_cache(parent));
+            }
+            if !real_folder(parent) {
+                fs::create_dir_all(parent).map_err(crate::Error::from)?;
+            }
         }
         atomic_write(&entry, bytes, &format!("{hash}."))?;
         if let Some(syntax) = syntax
@@ -1278,15 +1290,18 @@ impl ExtractionCache {
             }
             Err(e) => return (None, Err(e)),
         };
-        let written = fs::create_dir_all(dir)
-            .map_err(crate::Error::from)
-            .and_then(|()| {
-                atomic_write(
-                    &dir.join(format!("{hash}.json")),
-                    bytes,
-                    &format!("{hash}."),
-                )
-            });
+        let dir_ready = if real_folder(dir) {
+            Ok(())
+        } else {
+            fs::create_dir_all(dir).map_err(crate::Error::from)
+        };
+        let written = dir_ready.and_then(|()| {
+            atomic_write(
+                &dir.join(format!("{hash}.json")),
+                bytes,
+                &format!("{hash}."),
+            )
+        });
         if written.is_ok()
             && let Some((syntax_dir, syntax)) = syntax
         {
@@ -1841,11 +1856,62 @@ fn local_file(p: &Path, home: &Option<String>) -> bool {
 fn regular_entry(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
 }
+const MAX_CACHE_SOURCE_BYTES: u64 = 128 << 20;
+const MAX_CACHE_ENTRY_BYTES: u64 = 64 << 20;
+
+fn read_cache_source_bounded(path: &Path) -> Result<Vec<u8>> {
+    if !crate::fsutil::may_follow(path) {
+        return Err(crate::Error::Io(crate::fsutil::refused()));
+    }
+    let meta = fs::metadata(path).map_err(|e| crate::io_compat::read_error(&e, path))?;
+    if !meta.is_file() {
+        return Err(crate::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        )));
+    }
+    let file = fs::File::open(path).map_err(|e| crate::io_compat::read_error(&e, path))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| crate::io_compat::read_error(&e, path))?;
+    if !fmeta.is_file() {
+        return Err(crate::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        )));
+    }
+    let mut raw = Vec::new();
+    let _ = raw
+        .try_reserve_exact(usize::try_from(fmeta.len().min(MAX_CACHE_SOURCE_BYTES)).unwrap_or(0));
+    std::io::Read::read_to_end(&mut file.take(MAX_CACHE_SOURCE_BYTES + 1), &mut raw)
+        .map_err(|e| crate::io_compat::read_error(&e, path))?;
+    if raw.len() as u64 > MAX_CACHE_SOURCE_BYTES {
+        return Err(crate::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "source file exceeds maximum cache hash size",
+        )));
+    }
+    Ok(raw)
+}
+
 /// A cache file's text, read without following a link at its name
 /// ([`crate::fsutil::open_no_follow`]).
 fn read_entry(path: &Path) -> std::io::Result<String> {
+    let file = crate::fsutil::open_no_follow(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut text = String::new();
-    std::io::Read::read_to_string(&mut crate::fsutil::open_no_follow(path)?, &mut text)?;
+    std::io::Read::read_to_string(&mut file.take(MAX_CACHE_ENTRY_BYTES + 1), &mut text)?;
+    if text.len() as u64 > MAX_CACHE_ENTRY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "cache entry exceeds maximum size",
+        ));
+    }
     Ok(text)
 }
 /// The error for a cache folder that leads to another machine.

@@ -249,6 +249,12 @@ enum Command {
         port: u16,
         #[arg(long)]
         open: bool,
+        /// Do not run the background workflow worker loop (also
+        /// GRAPHICLE_NO_WORKER=1, or automatically under --read-only). Use on
+        /// query-serving nodes of a shared PostgreSQL cluster when a dedicated
+        /// worker runs elsewhere.
+        #[arg(long)]
+        no_worker: bool,
         #[arg(long)]
         mcp_learning: bool,
         /// Publish the work-state tools on the HTTP MCP endpoint.
@@ -295,6 +301,11 @@ enum Command {
         /// `ask` and the next sync build it.
         #[arg(long)]
         no_graph: bool,
+        /// Build this project's code graph, but leave the workspace-wide
+        /// cross-repository link job queued for a worker (also
+        /// GRAPHICLE_NO_LINK_DRAIN=1).
+        #[arg(long, conflicts_with_all = ["no_graph", "background", "wait"])]
+        no_link: bool,
         /// Return only when the code graph is built and the workspace's
         /// imports are linked with it, here or by another process; fail when
         /// either fails.
@@ -1012,6 +1023,10 @@ fn arguments(path: Option<PathBuf>) -> Result<Value> {
 pub fn main_with(extensions: Extensions) -> i32 {
     let args: Vec<OsString> = std::env::args_os().collect();
     if let Some(engine_args) = crate::graph_command::requested(&args) {
+        let prefix = &args[..args.len().saturating_sub(engine_args.len())];
+        crate::db::set_read_only(
+            prefix.iter().any(|arg| arg == "--read-only") || env_flag("GRAPHICLE_READ_ONLY"),
+        );
         crate::graph_command::note_project(&args, engine_args);
         return crate::graph_command::exec(engine_args);
     }
@@ -1207,6 +1222,11 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    Box::pin(run_inner(args)).await
+}
+
+async fn run_inner(args: Vec<OsString>) -> Result<()> {
     let extensions = crate::extension::installed();
     let interface = interface();
     let mut matches = match interface.clone().try_get_matches_from(args) {
@@ -1227,7 +1247,7 @@ where
                 .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
     );
     if let Some(command) = extensions.run_cli(&matches, &context) {
-        return command.await;
+        return Box::pin(command).await;
     }
     let cli = match Cli::from_arg_matches_mut(&mut matches) {
         Ok(cli) => cli,
@@ -1261,11 +1281,22 @@ where
         return Ok(());
     }
     if let Command::DocumentWorker { path } = &command {
-        use std::io::Read;
-        let file = std::fs::File::open(path)?;
-        let mut bytes = Vec::new();
-        file.take(crate::documents::max_binary() as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        let directory = cli.data_dir.unwrap_or_else(local::data_dir);
+        let default_config = directory.join("models.json");
+        let config_path = cli
+            .config
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| default_config.is_file().then_some(default_config));
+        let config = if let Some(ref cfg_path) = config_path {
+            model::Config::load(Some(cfg_path))?
+        } else {
+            model::Config::load(None)?
+        };
+        let limits = crate::limits::Limits::from_environment(&config.limits)?;
+        crate::limits::install(limits);
+        let bytes =
+            crate::agent_files::read_no_follow_bounded(path, crate::documents::max_binary())?;
         return print(&crate::documents::extract_in_process(
             path.file_name()
                 .and_then(|p| p.to_str())
@@ -1282,23 +1313,23 @@ where
         once,
     } = &command
     {
-        let bytes = std::fs::read(queue_config)?;
-        if bytes.len() > 8192 {
-            return Err(Error::bad("Queue configuration exceeds limits"));
-        }
-        let queue: crate::distributed::Queue = serde_json::from_slice(&bytes)?;
-        let password = std::env::var(&queue.credential_ref)
-            .ok()
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                Error::bad("Worker queue credential environment variable is unavailable")
+        let bytes =
+            crate::agent_files::read_no_follow_bounded(queue_config, 8192).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    Error::bad("Queue configuration exceeds limits")
+                } else {
+                    e.into()
+                }
             })?;
+        let queue: crate::distributed::Queue = serde_json::from_slice(&bytes)?;
+        crate::distributed::validate(&queue)?;
         let config = model::Config::load(cli.config.as_deref())?;
         let (_, profile) = config.profile(model_profile.as_deref())?;
+        let password = resolve_queue_password(&queue, &config, profile)?;
         let credential = model::environment_credential(profile)
             .map_err(|_| Error::bad("Worker model credential unavailable"))?;
         let result = tokio::select! {
-            result=crate::distributed::consume(&queue,&password,profile,credential.as_deref(),*once)=>result?,
+            result=Box::pin(crate::distributed::consume(&queue,&password,profile,credential.as_deref(),*once))=>result?,
             _=tokio::signal::ctrl_c()=>json!({"stopped":true})
         };
         return print(&result);
@@ -1307,7 +1338,7 @@ where
     // Read-only mode: the commands that write the data folder outside its
     // store (or make or delete one) are refused before they start.
     if crate::db::read_only()
-        && matches!(
+        && (matches!(
             &command,
             Command::Login { .. }
                 | Command::RenewKey
@@ -1317,6 +1348,15 @@ where
                 | Command::Disconnect { .. }
                 | Command::Restore { .. }
                 | Command::ImportSqlite { .. }
+                | Command::Offboard { .. }
+                | Command::Pixel(_)
+                | Command::See(_)
+                | Command::Sync { .. }
+                | Command::Worker { .. }
+                | Command::BuildGraph { .. }
+                | Command::Sessions {
+                    action: SessionsAction::Import { .. } | SessionsAction::Forget { .. }
+                }
                 | Command::Usage {
                     clear_pending: true,
                     ..
@@ -1325,7 +1365,21 @@ where
                 | Command::Config {
                     action: Some(crate::terminal::ConfigAction::Set { .. })
                 }
-        )
+                | Command::Wiki {
+                    action: crate::project_wiki::Action::Hook(_)
+                }
+        ) || matches!(
+            &command,
+            Command::Wiki {
+                action: crate::project_wiki::Action::Build(args)
+                    | crate::project_wiki::Action::Update(args)
+            } if !args.dry_run
+        ) || matches!(
+            &command,
+            Command::Wiki {
+                action: crate::project_wiki::Action::Check(args)
+            } if !args.no_model
+        ))
     {
         return Err(Error::bad(crate::db::READ_ONLY_REFUSAL));
     }
@@ -1713,10 +1767,12 @@ where
             project,
             background,
             no_graph,
+            no_link,
             wait,
             json,
             quiet,
         } => {
+            let drain_links = !(no_link || env_flag(NO_LINK_DRAIN_ENV));
             if quiet {
                 // A hook's sync changes nothing that is not a project's.
                 let Ok(session) = local::session(&store, false) else {
@@ -1726,13 +1782,14 @@ where
                     Some(path) => path,
                     None => enclosing_folder(&store, &session, project.as_deref()),
                 };
-                return crate::fresh::sync_quiet(
+                return crate::fresh::sync_quiet_options(
                     &store,
                     &session,
                     &path,
                     project.as_deref(),
                     no_graph,
                     background,
+                    drain_links,
                 );
             }
             let mut session = local::session(&store, true)?;
@@ -1759,7 +1816,7 @@ where
                 }
                 report
             } else {
-                local::sync_graph(&store, &session, &repository, true)?
+                local::sync_graph_options(&store, &session, &repository, true, drain_links)?
             };
             let waited = if wait {
                 crate::sync_wait::complete(&store, &session, &repository, &mut synced)
@@ -1772,10 +1829,17 @@ where
         Command::BuildGraph { project } => {
             let session = local::session(&store, false)?;
             let project = local::project(&store, &session, Some(&project))?;
-            print(&local::build_graph(&store, &session, &project, false)?)
+            let drain_links = !env_flag(NO_LINK_DRAIN_ENV);
+            print(&local::build_graph_options(
+                &store,
+                &session,
+                &project,
+                false,
+                drain_links,
+            )?)
         }
         Command::Open { path, port } => {
-            let mut session = local::session(&store, true)?;
+            let mut session = local::session(&store, !crate::db::read_only())?;
             if let Some(path) = path {
                 let synced = crate::fresh::locked(&store, &path, || {
                     local::sync(&store, &mut session, &path, None)
@@ -1790,29 +1854,31 @@ where
             if let Some(url) =
                 crate::terminal::reuse_server(&store.directory, &session, port).await?
             {
-                return crate::terminal::show_url(&url);
+                return crate::terminal::show_url_in(&store.directory, &url);
             }
-            serve(
+            Box::pin(serve(
                 store,
                 config,
                 ServeOptions {
                     listen: "127.0.0.1".parse().unwrap(),
                     port,
                     open: true,
+                    no_worker: env_flag(NO_WORKER_ENV) || crate::db::read_only(),
                     learning: false,
                     work_state: false,
                     mcp: api::McpOptions::default(),
                     public_origin: None,
                     jobs: crate::serve_jobs::ServeJobs::chosen(None)?,
-                    session,
+                    session: Some(session),
                 },
-            )
+            ))
             .await
         }
         Command::Serve {
             listen,
             port,
             open,
+            no_worker,
             mcp_learning,
             mcp_work_state,
             mcp_tools,
@@ -1827,14 +1893,23 @@ where
                 fixed: api::fixed_switches(&mcp_set)?,
                 ..Default::default()
             };
-            let session = local::session(&store, true)?;
-            serve(
+            let session = if crate::db::read_only() {
+                if open {
+                    Some(local::session(&store, false)?)
+                } else {
+                    local::session(&store, false).ok()
+                }
+            } else {
+                Some(local::session(&store, true)?)
+            };
+            Box::pin(serve(
                 store,
                 config,
                 ServeOptions {
                     listen,
                     port,
                     open,
+                    no_worker: no_worker || env_flag(NO_WORKER_ENV) || crate::db::read_only(),
                     learning: mcp_learning,
                     work_state: mcp_work_state,
                     mcp,
@@ -1842,19 +1917,28 @@ where
                     jobs: crate::serve_jobs::ServeJobs::chosen(jobs)?,
                     session,
                 },
-            )
+            ))
             .await
         }
         Command::Worker { once } => {
             let worker = Worker::new(store, config)?;
             if once {
-                let (processed, linked) = worker.once_linking().await?;
+                let (processed, linked) = Box::pin(worker.once_linking()).await?;
                 if let Some(workspace) = linked {
-                    worker.link_what_waits(workspace).await?;
+                    Box::pin(worker.link_what_waits(workspace)).await?;
                 }
                 print(&json!({"processed":processed}))
             } else {
-                worker_loop(worker, &[]).await
+                let signal = shutdown_signal()?;
+                let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                let workers = vec![
+                    tokio::spawn(maintenance_loop(worker.clone(), shutdown_rx.clone())),
+                    tokio::spawn(worker_loop(worker, &[], shutdown_rx)),
+                ];
+                signal.await;
+                let _ = shutdown_tx.send(true);
+                Box::pin(join_with_grace(workers, WORKER_SHUTDOWN_GRACE)).await;
+                Ok(())
             }
         }
         Command::Mcp {
@@ -1962,25 +2046,30 @@ where
             let shutdown = shutdown_signal()?;
             tokio::pin!(shutdown);
             // The connection's projects get their code graphs without a
-            // separately started worker. The
-            // drain runs beside the requests (a query never builds; it reads
-            // the latest episode meanwhile), and leases keep it from
-            // repeating work a running `graphicle serve` holds.
+            // separately started worker. Under `--read-only`, skip the
+            // write-draining thread so read-only MCP sessions never attempt
+            // background job leases or writes.
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let drain = {
+            let drain = if crate::db::read_only() {
+                None
+            } else {
                 let (store, stop) = (store.clone(), stop.clone());
-                std::thread::spawn(move || {
+                let drain_links = !env_flag(NO_LINK_DRAIN_ENV);
+                Some(std::thread::spawn(move || {
                     for project in drained {
                         if stop.load(std::sync::atomic::Ordering::Relaxed) {
                             break;
                         }
-                        if let Err(error) =
-                            crate::jobs::drain_projection_until(&store, &project, Some(&stop))
-                        {
+                        if let Err(error) = crate::jobs::drain_projection_options(
+                            &store,
+                            &project,
+                            Some(&stop),
+                            drain_links,
+                        ) {
                             eprintln!("graphicle mcp: {}", error.message);
                         }
                     }
-                })
+                }))
             };
             let mut input = stdin_lines(MCP_MESSAGE_LIMIT);
             let mut stdout = tokio::io::stdout();
@@ -2052,7 +2141,9 @@ where
             // its lease is released rather than left to expire, and start no
             // other.
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            let _ = tokio::task::spawn_blocking(move || drain.join()).await;
+            if let Some(drain) = drain {
+                let _ = tokio::task::spawn_blocking(move || drain.join()).await;
+            }
             served
         }
         Command::Status { project, json } => {
@@ -2341,7 +2432,7 @@ where
                 prefix_share,
                 json,
             };
-            crate::long_context::ask(run, &question).await
+            Box::pin(crate::long_context::ask(run, &question)).await
         }
         Command::Fix {
             issue,
@@ -2396,7 +2487,7 @@ where
                 prefix_share,
                 json,
             };
-            crate::fix::fix(
+            Box::pin(crate::fix::fix(
                 run,
                 crate::fix::Options {
                     issue,
@@ -2409,7 +2500,7 @@ where
                     ),
                     focus,
                 },
-            )
+            ))
             .await
         }
         Command::Pixel(args) => {
@@ -2427,10 +2518,12 @@ where
                 prefix_share: None,
                 json: args.json,
             };
-            crate::pixel::pixel(run, args).await
+            Box::pin(crate::pixel::pixel(run, args)).await
         }
-        Command::See(args) => crate::computer::see(&store, &config, args).await,
-        Command::Wiki { action } => crate::project_wiki::command(&store, &config, action).await,
+        Command::See(args) => Box::pin(crate::computer::see(&store, &config, args)).await,
+        Command::Wiki { action } => {
+            Box::pin(crate::project_wiki::command(&store, &config, action)).await
+        }
         Command::Plan {
             request,
             project,
@@ -2454,7 +2547,7 @@ where
                 prefix_share,
                 json,
             };
-            crate::long_context::plan(run, &request).await
+            Box::pin(crate::long_context::plan(run, &request)).await
         }
         Command::Review(args) => {
             let (session, project, folder) =
@@ -2471,7 +2564,7 @@ where
                 prefix_share: args.prefix_share,
                 json: args.machine(),
             };
-            crate::review::review(run, args).await
+            Box::pin(crate::review::review(run, args)).await
         }
         Command::Ask {
             question,
@@ -2954,6 +3047,9 @@ fn hook(
         // The detached build of a Muse Code session's map
         // (`crate::muse_code::session_pack`).
         "pack" if muse => {
+            if crate::db::read_only() {
+                return;
+            }
             if let (Some(project), Ok(store)) = (project, Store::open(directory)) {
                 let _ = crate::muse_code::build_pack(&store, project, pack_tokens);
             }
@@ -3004,7 +3100,9 @@ fn hook(
                         &project,
                     )?;
                     if compacted
-                        && let Some(note) = crate::session_memory::compaction_note(&started)
+                        && let Some(root) = crate::capture::default_root(client)
+                        && let Some(note) =
+                            crate::session_memory::compaction_note_in(&root, &started)
                     {
                         context.push_str(&note);
                     }
@@ -3044,27 +3142,67 @@ fn hook(
             {
                 use std::io::Write;
                 let output = crate::muse_code::start_output(&context);
-                if writeln!(std::io::stdout(), "{output}").is_ok() && !call.credential.is_empty() {
+                if writeln!(std::io::stdout(), "{output}").is_ok()
+                    && !call.credential.is_empty()
+                    && !crate::db::read_only()
+                {
                     // Served: written when the program ends (`main_with`).
                     crate::metering::record(&store, &call, crate::metering::tokens(&context));
                 }
             }
         }
         "stop" | "sessionend" | "precompact" => {
-            // Muse Code names its session log by the session's id.
+            if crate::db::read_only() {
+                return;
+            }
+            // Muse Code names its session log by the session's id; other clients
+            // must also stay inside their own transcript root without symlinks/FIFOs.
+            let confine = |given: PathBuf| {
+                let root = crate::capture::default_root(client)?;
+                crate::agent_files::ensure_within_root(&root, &given, false).ok()
+            };
             let transcript = if muse {
                 crate::muse_code::session_log(&payload)
             } else if client == crate::capture::Client::Cursor {
-                crate::capture::cursor::hook_transcript(&payload)
+                crate::capture::cursor::hook_transcript(&payload).and_then(confine)
             } else {
-                payload["transcript_path"].as_str().map(PathBuf::from)
+                payload["transcript_path"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .and_then(confine)
             };
             let Some(transcript) = transcript else {
                 return;
             };
-            if transcript.extension().is_none_or(|e| e != "jsonl") || !transcript.is_file() {
+            if transcript.extension().is_none_or(|e| e != "jsonl")
+                || !std::fs::symlink_metadata(&transcript).is_ok_and(|meta| meta.is_file())
+            {
                 return;
             }
+            let cursor_folder = if client == crate::capture::Client::Cursor {
+                crate::capture::cursor::hook_folder(&payload, &transcript)
+            } else {
+                None
+            };
+            let explicit_cwd = payload["cwd"]
+                .as_str()
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from));
+            let hook_project = if let Some(cwd) = explicit_cwd.or_else(|| cursor_folder.clone()) {
+                let resolved = (|| {
+                    let store = Store::open(directory).ok()?;
+                    let session = local::session(&store, false).ok()?;
+                    crate::capture::project_for_cwd(&store, &session, &cwd)
+                        .ok()
+                        .flatten()
+                })();
+                if resolved.is_none() {
+                    return;
+                }
+                resolved
+            } else {
+                None
+            };
             let Ok(executable) = std::env::current_exe() else {
                 return;
             };
@@ -3073,11 +3211,12 @@ fn hook(
                 .arg("--data-dir")
                 .arg(directory)
                 .args(["sessions", "import", "--client", client.as_str()])
-                .args(["--upgrade", "--path"])
-                .arg(&transcript);
-            if client == crate::capture::Client::Cursor
-                && let Some(folder) = crate::capture::cursor::hook_folder(&payload, &transcript)
-            {
+                .arg("--upgrade");
+            if let Some(hook_project) = &hook_project {
+                command.args(["--project", hook_project]);
+            }
+            command.arg("--path").arg(&transcript);
+            if let Some(folder) = cursor_folder {
                 command.arg("--folder").arg(folder);
             }
             command
@@ -3101,6 +3240,9 @@ fn hook(
         }
         // Muse Code's plugin, after a batch of tool calls.
         "toolbatch" if muse => {
+            if crate::db::read_only() {
+                return;
+            }
             use std::io::Write;
             if let Some(output) = crate::muse_code::tool_batch_output(directory, &payload) {
                 let _ = writeln!(std::io::stdout(), "{output}");
@@ -3108,6 +3250,9 @@ fn hook(
         }
         // The guard hooks of `connect --graph`.
         "guardsearch" | "guardread" => {
+            if crate::db::read_only() {
+                return;
+            }
             use std::io::Write;
             let kind = if event == "guardsearch" {
                 "search"
@@ -3125,11 +3270,68 @@ fn hook(
         _ => {}
     }
 }
+fn resolve_queue_password(
+    queue: &crate::distributed::Queue,
+    config: &model::Config,
+    profile: &model::Profile,
+) -> Result<String> {
+    if let Ok(dedicated) = std::env::var("GRAPHICLE_REDIS_PASSWORD")
+        && !dedicated.is_empty()
+        && (queue.credential_ref.is_empty() || queue.credential_ref == "GRAPHICLE_REDIS_PASSWORD")
+    {
+        return Ok(dedicated);
+    }
+    let reference = queue.credential_ref.as_str();
+    let valid_env_name = !reference.is_empty()
+        && reference.len() <= 128
+        && reference
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !reference.as_bytes()[0].is_ascii_digit();
+    if !valid_env_name {
+        return Err(Error::bad(
+            "Worker queue credential environment variable is unavailable",
+        ));
+    }
+    let forbidden_envs: std::collections::BTreeSet<String> = crate::fix::Scrub::of(config)
+        .remove
+        .into_iter()
+        .chain(crate::platform::STORE_ENV.iter().map(|s| (*s).to_string()))
+        .chain(profile.key_env.iter().cloned())
+        .chain(
+            [
+                "GRAPHICLE_VAULT_KEY",
+                "DATABASE_URL",
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_SESSION_TOKEN",
+                "GITHUB_TOKEN",
+                "GH_TOKEN",
+                "VAULT_TOKEN",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .collect();
+    if forbidden_envs.contains(reference)
+        || reference.ends_with("_API_KEY")
+        || reference.ends_with("_SECRET")
+        || reference.ends_with("_SECRET_KEY")
+    {
+        return Err(Error::bad(
+            "Queue credential_ref must name a dedicated queue password variable (such as GRAPHICLE_REDIS_PASSWORD), not a store or provider secret",
+        ));
+    }
+    std::env::var(reference)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Error::bad("Worker queue credential environment variable is unavailable"))
+}
+
 /// The graph engine's own guard (`graphicle-graph hook-guard <kind>`, found
 /// as `graphicle graph` finds the engine) on the hook's input, its output
 /// passed on unchanged; nothing when the engine is missing or fails.
 fn engine_guard(kind: &str, input: &[u8]) {
-    use std::io::Write;
+    use std::io::{Read, Write};
     let program = std::env::current_exe().ok();
     let Some(engine) =
         crate::graph_command::locate(program.as_deref(), std::env::var_os("PATH").as_deref())
@@ -3145,11 +3347,43 @@ fn engine_guard(kind: &str, input: &[u8]) {
     else {
         return;
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input);
+    let writer = child.stdin.take().map(|mut stdin| {
+        let payload = input.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+        })
+    });
+    const MAX_GUARD_STDOUT: u64 = 256 * 1024;
+    let reader = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = stdout.take(MAX_GUARD_STDOUT + 1).read_to_end(&mut out);
+            ((out.len() as u64) <= MAX_GUARD_STDOUT).then_some(out)
+        })
+    });
+    let started = std::time::Instant::now();
+    let timeout = std::time::Duration::from_secs(5);
+    let succeeded = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if started.elapsed() < timeout => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if let Some(handle) = writer {
+        let _ = handle.join();
     }
-    if let Ok(output) = child.wait_with_output() {
-        let _ = std::io::stdout().write_all(&output.stdout);
+    if let Some(handle) = reader
+        && let Ok(Some(bytes)) = handle.join()
+        && succeeded
+    {
+        let _ = std::io::stdout().write_all(&bytes);
     }
 }
 async fn wait_job(
@@ -3206,17 +3440,16 @@ async fn wait_job_value(
         }
     }
 }
-async fn worker_loop(worker: Worker, left: &'static [&'static str]) -> Result<()> {
-    let mut last_schedule = std::time::Instant::now() - std::time::Duration::from_secs(60);
+const WORKER_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn worker_loop(
+    worker: Worker,
+    left: &'static [&'static str],
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
     loop {
-        if last_schedule.elapsed() >= std::time::Duration::from_secs(60) {
-            if let Err(error) = worker.store.schedule_connectors() {
-                eprintln!("graphicle source scheduler: {}", error.message);
-            }
-            if let Err(error) = worker.store.auto_observe(&worker.config, None) {
-                eprintln!("graphicle observation scheduler: {}", error.message);
-            }
-            last_schedule = std::time::Instant::now();
+        if *shutdown.borrow() {
+            break;
         }
         // Drain ready work back to back; when idle, wait for a newly queued
         // job or the next poll (retries, schedules and other processes).
@@ -3225,22 +3458,95 @@ async fn worker_loop(worker: Worker, left: &'static [&'static str]) -> Result<()
             Ok(false) => {}
             Err(error) => eprintln!("graphicle worker: {}", error.message),
         }
+        if *shutdown.borrow() {
+            break;
+        }
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
             _ = worker.store.wake.notified() => {}
+            _ = shutdown.changed() => break,
+        }
+    }
+    Ok(())
+}
+
+async fn maintenance_loop(
+    worker: Worker,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let client = crate::model::client_with_timeout(std::time::Duration::from_secs(30))?;
+    let mut last_schedule = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        if last_schedule.elapsed() >= std::time::Duration::from_secs(60) {
+            let store = worker.store.clone();
+            let config = worker.config.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                if let Err(error) = store.schedule_connectors() {
+                    eprintln!("graphicle source scheduler: {}", error.message);
+                }
+                if let Err(error) = store.auto_observe(&config, None) {
+                    eprintln!("graphicle observation scheduler: {}", error.message);
+                }
+            })
+            .await
+            {
+                eprintln!("graphicle maintenance scheduler: {error}");
+            }
+            last_schedule = std::time::Instant::now();
+        }
+        if *shutdown.borrow() {
+            break;
+        }
+        match crate::projection::once(&worker.store, &client).await {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => eprintln!("graphicle projection cleanup: {}", error.message),
+        }
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            _ = shutdown.changed() => break,
+        }
+    }
+    Ok(())
+}
+
+async fn join_with_grace(
+    handles: Vec<tokio::task::JoinHandle<Result<()>>>,
+    grace: std::time::Duration,
+) {
+    let deadline = tokio::time::Instant::now() + grace;
+    for mut handle in handles {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() || tokio::time::timeout(remaining, &mut handle).await.is_err() {
+            handle.abort();
+            let _ = handle.await;
         }
     }
 }
+const NO_WORKER_ENV: &str = "GRAPHICLE_NO_WORKER";
+const NO_LINK_DRAIN_ENV: &str = "GRAPHICLE_NO_LINK_DRAIN";
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
 struct ServeOptions {
     listen: IpAddr,
     port: u16,
     open: bool,
+    no_worker: bool,
     learning: bool,
     work_state: bool,
     mcp: api::McpOptions,
     public_origin: Option<String>,
     jobs: crate::serve_jobs::ServeJobs,
-    session: local::Session,
+    session: Option<local::Session>,
 }
 /// Host values the local server accepts for `address`. The socket always
 /// prints its port. HTTP clients omit port 80, so that form is accepted too.
@@ -3262,6 +3568,7 @@ async fn serve(store: Store, config: model::Config, options: ServeOptions) -> Re
         listen,
         port,
         open,
+        no_worker,
         learning,
         work_state,
         mcp,
@@ -3293,14 +3600,20 @@ async fn serve(store: Store, config: model::Config, options: ServeOptions) -> Re
         app = app.hosted(&origin)?;
     }
     // `graphicle open` reuses this server only when it proves it holds
-    // this secret, which the data folder's `server.json` keeps.
+    // this secret, which the data folder's `server.json` keeps. Read-only
+    // servers never write `server.json` into the data folder.
     let secret = format!("{}{}", crate::id(), crate::id());
     app.instance_secret = Some(std::sync::Arc::new(secret.clone()));
     app.address = Some(actual);
     let directory = app.worker.store.directory.to_path_buf();
-    if let Err(error) = crate::terminal::record_server(&directory, actual.port(), &secret) {
+    let recorded = if crate::db::read_only() {
+        false
+    } else if let Err(error) = crate::terminal::record_server(&directory, actual.port(), &secret) {
         eprintln!("graphicle: could not record the server ({})", error.message);
-    }
+        false
+    } else {
+        true
+    };
     let mut extension_context = ServeContext {
         store: &app.worker.store,
         public_origin: app.public_origin.as_deref(),
@@ -3314,23 +3627,44 @@ async fn serve(store: Store, config: model::Config, options: ServeOptions) -> Re
     app.jobs = jobs;
     // Install handlers before announcing readiness. A service manager can send
     // SIGTERM immediately after that announcement, before Axum polls its future.
-    let shutdown = shutdown_signal()?;
+    let signal = shutdown_signal()?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let signal_tx = shutdown_tx.clone();
+    let signal_task = tokio::spawn(async move {
+        signal.await;
+        let _ = signal_tx.send(true);
+    });
+    let mut axum_rx = shutdown_rx.clone();
+    let axum_shutdown = async move {
+        let _ = axum_rx.wait_for(|&stopped| stopped).await;
+    };
     let url = format!("http://{actual}");
     eprintln!("Graphicle is ready at {url}");
-    if open {
-        let ticket=app.browser_ticket(json!({"workspace":session.workspace,"capability":session.capability,"project":session.project}))?;
+    if open && let Some(session) = session {
+        let ticket = app.browser_ticket(json!({"workspace":session.workspace,"capability":session.capability,"project":session.project}))?;
         // A browser when one can start; else the address.
-        crate::terminal::show_url(&format!("{url}/#session={ticket}"))?;
+        crate::terminal::show_url_in(
+            app.worker.store.directory.as_path(),
+            &format!("{url}/#session={ticket}"),
+        )?;
         eprintln!("graphicle: the app runs here until you press Ctrl-C");
     }
     let mut workers = Vec::new();
-    if jobs != crate::serve_jobs::ServeJobs::None {
+    if !no_worker && jobs != crate::serve_jobs::ServeJobs::None {
+        workers.push(tokio::spawn(maintenance_loop(
+            app.worker.clone(),
+            shutdown_rx.clone(),
+        )));
         for _ in 0..app.worker.config.worker_concurrency {
-            workers.push(tokio::spawn(worker_loop(app.worker.clone(), jobs.left())));
+            workers.push(tokio::spawn(worker_loop(
+                app.worker.clone(),
+                jobs.left(),
+                shutdown_rx.clone(),
+            )));
         }
     }
     let mut background = Vec::new();
-    if let Some(line) = jobs.starting() {
+    if !no_worker && let Some(line) = jobs.starting() {
         eprintln!("{line}");
         crate::fresh::leave_background_builds();
         let store = app.worker.store.clone();
@@ -3341,15 +3675,18 @@ async fn serve(store: Store, config: model::Config, options: ServeOptions) -> Re
     }
     let service = api::router(app).into_make_service_with_connect_info::<SocketAddr>();
     let result = axum::serve(listener, service)
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown(axum_shutdown)
         .await;
-    for worker in workers {
-        worker.abort();
-    }
+    let _ = shutdown_tx.send(true);
+    signal_task.abort();
+    join_with_grace(workers, WORKER_SHUTDOWN_GRACE).await;
     for task in background {
         task.abort();
     }
-    crate::terminal::forget_server(&directory, &secret);
+    if recorded {
+        crate::terminal::forget_server(&directory, &secret);
+    }
+    crate::local::remove_all_browser_handoffs(&directory);
     result.map_err(Error::from)
 }
 
