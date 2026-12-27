@@ -57,6 +57,9 @@ fn absolute(p: &Path) -> PathBuf {
     resolve_cached(p).unwrap_or_else(|_| p.to_path_buf())
 }
 pub fn norm(p: &Path) -> PathBuf {
+    if normal_verbatim(p) {
+        return p.to_path_buf();
+    }
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {
@@ -75,6 +78,21 @@ pub fn norm(p: &Path) -> PathBuf {
         out.push(".");
     }
     out
+}
+/// Whether `p` is a verbatim Windows path (`\\?\C:\x`) that is normal as it
+/// is spelled. Joining a path to a verbatim one drops its `.` and `..` already,
+/// and std rebuilds a verbatim path whole for each part pushed onto it, so
+/// [`norm`] would take minutes over an import path of thousands of folders.
+fn normal_verbatim(p: &Path) -> bool {
+    cfg!(windows)
+        && p.to_str()
+            .and_then(|text| text.strip_prefix(r"\\?\"))
+            .is_some_and(|rest| {
+                !rest.contains('/')
+                    && rest
+                        .split('\\')
+                        .all(|part| !matches!(part, "" | "." | ".."))
+            })
 }
 /// `_JS_RESOLVE_EXTS`: suffixes appended to an import specifier, in order.
 pub const JS_RESOLVE_EXTS: &[&str] = &[
@@ -952,6 +970,24 @@ pub fn dispatch(r: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_path_is_normalised_to_the_same_spelling() {
+        let long = format!(r"\\?\C:\repo\{}b", r"a\".repeat(20_000));
+        assert!(norm(Path::new(&long)) == Path::new(&long));
+        for (path, expected) in [
+            (r"\\?\C:\repo\a\b", r"\\?\C:\repo\a\b"),
+            (r"\\?\C:\repo\a\..\b", r"\\?\C:\repo\b"),
+            (r"\\?\C:\repo\.\b", r"\\?\C:\repo\b"),
+            (r"\\?\C:\repo\a/b", r"\\?\C:\repo\a\b"),
+            (r"\\?\C:\repo\a\\b", r"\\?\C:\repo\a\b"),
+            (r"C:\repo\a\..\b", r"C:\repo\b"),
+        ] {
+            let normal = norm(Path::new(path));
+            assert_eq!(normal.as_os_str(), expected, "{path}");
+        }
+    }
 
     #[test]
     fn workspace_candidates_skip_outputs_outside_the_corpus_and_scope_is_restored() {

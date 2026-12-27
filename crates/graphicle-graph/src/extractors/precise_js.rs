@@ -41,6 +41,10 @@ type ByName<'g> = FxHashMap<String, FxHashMap<&'g str, Vec<(usize, &'g str)>>>;
 const EXTENSIONS: &[&str] = &["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"];
 /// Limit on re-export and inheritance chains.
 const MAX_HOPS: usize = 16;
+/// The most folders in a module path that is looked up; no project nests this
+/// deep. The resolver recurses once per folder and remembers the whole path of
+/// each, so one import of thousands of folders could end the program.
+const MAX_MODULE_FOLDERS: usize = 256;
 /// Aliases of one lookup are counted up to this number (`Summary::binding`).
 const HOPS: usize = 8;
 /// A declaration and its graph node may start a few lines apart (decorators,
@@ -891,6 +895,9 @@ struct Resolve<'a> {
 
 impl Resolve<'_> {
     fn module(&mut self, from: usize, spec: &str) -> Option<usize> {
+        if spec.split(['/', '\\']).nth(MAX_MODULE_FOLDERS).is_some() {
+            return None;
+        }
         let key = (from, spec.to_string());
         if let Some(hit) = self.modules.get(&key) {
             return *hit;
@@ -1243,6 +1250,38 @@ mod tests {
             calls
                 .iter()
                 .any(|(s, t, r)| s == ".describe()" && t == ".area()" && r != "oxc_type"),
+            "{calls:?}"
+        );
+    }
+
+    /// A call inside a function makes the pass look its import up, here one of
+    /// 60,000 folders; the other import of the file is still resolved.
+    #[test]
+    fn an_import_path_of_many_folders_is_not_looked_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::extractors::resolution::resolved(dir.path());
+        let far = "a/".repeat(60_000);
+        let files = vec![
+            write(&root, "near.ts", "export function near() { return 1; }\n"),
+            write(
+                &root,
+                "main.ts",
+                &format!(
+                    "import {{ far }} from './{far}b';\nimport * as lib from './near';\nexport function run() {{\n  far();\n  return lib.near();\n}}\n"
+                ),
+            ),
+        ];
+        let options = ExtractOptions {
+            root: Some(root.clone()),
+            cache_root: Some(root.clone()),
+            parallel: false,
+            precise: true,
+            ..Default::default()
+        };
+        let _serial = crate::extractors::parse_cache::test_serial();
+        let calls = calls(&extract(&files, &options).unwrap());
+        assert!(
+            calls.iter().any(|(s, t, _)| s == "run()" && t == "near()"),
             "{calls:?}"
         );
     }
