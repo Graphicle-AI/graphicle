@@ -3,7 +3,7 @@
 Notable changes to Graphicle: the graph engine (`graphicle-graph`), the memory
 library (`graphicle-memory`) and the `graphicle` program.
 
-## 0.1.29 - 2026-12-25
+## 0.1.29 - 2026-12-27
 
 Every crate is at 0.1.29, and `graphicle --version` prints
 `graphicle 0.1.29 (core)`. The Python and TypeScript SDKs are at 0.1.29 too.
