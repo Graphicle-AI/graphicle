@@ -47,6 +47,12 @@ episode.
 allowance. `project.export_memories()` remains available at the request limit.
 The service's `/docs` and `/v1/openapi.json` describe the versioned transport.
 
+Before sending a split delta import, `project.import_documents` checks that every
+document has a non-blank string ID of at most 500 UTF-8 bytes and that the
+documents serialize to JSON without non-finite numbers. The service commits
+each batch separately. A later service error can still leave earlier batches
+in place.
+
 For async applications, `AsyncClient` makes the same public instance methods
 awaitable using worker threads. Construct it synchronously; for example,
 `AsyncClient.from_session(...)` is a synchronous local session-file factory.
@@ -60,7 +66,10 @@ Requests do not follow credential-bearing redirects or automatically retry
 mutations. A timed-out write may have completed; inspect current state before
 resubmitting. A refused request raises `GraphicleError` with `status`, `message`,
 the parsed `body` and, when the service sends `Retry-After` (a spent monthly
-budget, for example), `retry_after` in seconds. Never put an access capability
+budget, for example), `retry_after` in seconds. If the response body is cut short, an HTTP error keeps its status
+and headers such as `Retry-After`. An interrupted success response raises
+`GraphicleError` with `status=None`. Check whether a write took effect before
+retrying it. Never put an access capability
 in a URL or public frontend bundle.
 
 Licensed under the Apache License 2.0; see LICENSE and NOTICE. The native

@@ -85,8 +85,9 @@ Behaviour notes (read before migrating)
 5. update() stores a new version of the session document under the same id (the service's normal
    source-update path, which drops notes derived from the old text). The session keeps its date
    line and its user's label unless the new text brings its own. Metadata is merged: given
-   keys replace stored ones and the others stay. The previous text stays in the store's version
-   table until the memory is deleted.
+   keys replace stored ones and the others stay. Both add() and update() reject metadata keys
+   that would overwrite each other when converted to JSON. The previous text stays in the store's
+   version table until the memory is deleted.
 6. history() lists the stored versions of a session (one per distinct text; metadata-only
    updates add none) and needs the workspace owner's capability, because older texts are
    returned only to the owner. Deletions are recorded as receipts (``Project.receipts()``), not
@@ -138,6 +139,7 @@ SCHEMA = "graphicle.memory-session.v1"
 SCOPES = ("user_id", "agent_id", "run_id")
 _IDENTITY = frozenset(SCOPES) | {"actor_id"}
 _DIGEST = re.compile(r"[0-9a-f]{32}")
+_FRACTIONAL_SECONDS = re.compile(r"(?<=\d{2}:\d{2}:\d{2})[.,](\d+)")
 _MAX_EXCERPTS = 40  # the service's per-request excerpt limit
 _MAX_EXCLUDED = 1000  # the most sources one request can leave out
 _WRITE_ATTEMPTS = 8  # reads and writes of one session before a conflict is raised
@@ -269,6 +271,13 @@ def _rfc3339(moment: datetime) -> Optional[str]:
     return text[:-6] + "Z" if text.endswith("+00:00") else text
 
 
+def _normalize_fractional_seconds(text: str) -> str:
+    """Give Python 3.10 the six fractional digits accepted by every supported version."""
+    return _FRACTIONAL_SECONDS.sub(
+        lambda match: "." + (match.group(1) + "000000")[:6], text, count=1
+    )
+
+
 def _session_time(value: Any) -> Tuple[Optional[str], Optional[str]]:
     """(text for the ``Conversation date:`` header, RFC 3339 source timestamp or None)."""
     if value is None:
@@ -281,8 +290,11 @@ def _session_time(value: Any) -> Tuple[Optional[str], Optional[str]]:
         text = value.strip()
         if not text or "\n" in text or "\r" in text:
             raise ValueError("timestamp text must be one non-empty line")
+        parse_text = _normalize_fractional_seconds(text)
         try:
-            parsed = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+            parsed = datetime.fromisoformat(
+                parse_text[:-1] + "+00:00" if parse_text.endswith("Z") else parse_text
+            )
         except ValueError:
             return text, None  # e.g. "2023/05/20 (Sat) 02:21": kept as written
         return text, _rfc3339(parsed)
@@ -409,6 +421,16 @@ def _json_equal(left: Any, right: Any) -> bool:
     return bool(left == right)
 
 
+def _unique_metadata_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # The JSON encoder stringifies nested object keys. For example, True and "true" become the same key.
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate metadata key after JSON conversion: {key!r}")
+        result[key] = value
+    return result
+
+
 def _clean_metadata(metadata: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     if metadata is None:
         return {}
@@ -420,9 +442,11 @@ def _clean_metadata(metadata: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
         if name in _IDENTITY:
             logger.warning("Ignoring metadata[%r]: identity fields are set by user_id, agent_id and run_id", key)
             continue
+        if name in clean:
+            raise ValueError(f"duplicate metadata key after string conversion: {name!r}")
         clean[name] = value
     # Strict JSON copy: rejects non-serializable values and non-finite floats (NaN/Infinity).
-    return json.loads(json.dumps(clean, allow_nan=False))
+    return json.loads(json.dumps(clean, allow_nan=False), object_pairs_hook=_unique_metadata_object)
 
 
 def _expiration(value: Any) -> Optional[str]:

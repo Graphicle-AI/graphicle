@@ -1,3 +1,5 @@
+import asyncio
+import threading
 import unittest
 import warnings
 from unittest.mock import patch
@@ -156,6 +158,68 @@ class AsyncWrapperTests(unittest.IsolatedAsyncioTestCase):
         wrapped = CustomAsyncClient.wrap(AsyncClient.wrap(self.client))
         self.assertIsInstance(wrapped, CustomAsyncClient)
         self.assertIs(wrapped.sync, self.client)
+
+
+class ConcurrentConnectorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrent_first_use_creates_one_connector_across_project_handles(self):
+        client = Client("http://127.0.0.1:8854", "workspace-1", "capability")
+        first = AsyncProject(Project(client, "project-1"))
+        second = AsyncProject(Project(client, "project-1"))
+        rows = []
+        listed = threading.Event()
+        overlapping = threading.Event()
+
+        def command(operation, **arguments):
+            if operation == "connector.list":
+                snapshot = list(rows)
+                # Let a concurrent lookup read the empty list too, if it runs before creation.
+                if not listed.is_set():
+                    listed.set()
+                    overlapping.wait(0.5)
+                else:
+                    overlapping.set()
+                return {"connectors": snapshot}
+            self.assertEqual(operation, "connector.add")
+            row = {"id": f"conn-{len(rows)}", "kind": "jsonl", "name": arguments["name"]}
+            rows.append(row)
+            return row
+
+        with patch.object(client, "command", side_effect=command):
+            ids = await asyncio.gather(first.connector("notes"), second.connector("notes"))
+            self.assertEqual(ids, ["conn-0", "conn-0"])
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(await first.connector("notes"), "conn-0")
+            self.assertEqual(await second.connector("notes"), "conn-0")
+
+    async def test_unrelated_connector_names_and_projects_can_resolve_together(self):
+        client = Client("http://127.0.0.1:8854", "workspace-1", "capability")
+        first = AsyncProject(Project(client, "project-1"))
+        second = AsyncProject(Project(client, "project-2"))
+        lookups = threading.Barrier(3, timeout=5)
+
+        def command(operation, **arguments):
+            if operation == "connector.list":
+                lookups.wait()
+                return {"connectors": []}
+            self.assertEqual(operation, "connector.add")
+            return {"id": arguments["name"]}
+
+        with patch.object(client, "command", side_effect=command):
+            ids = await asyncio.gather(
+                first.connector("notes"), first.connector("logs"), second.connector("notes")
+            )
+            self.assertEqual(ids, ["notes", "logs", "notes"])
+
+    async def test_a_failed_creation_does_not_block_another_lookup(self):
+        client = Client("http://127.0.0.1:8854", "workspace-1", "capability")
+        project = AsyncProject(Project(client, "project-1"))
+        empty = {"connectors": []}
+        replies = [empty, OSError("connection lost"), empty, {"id": "created"}]
+        with patch.object(client, "command", side_effect=replies) as command:
+            with self.assertRaises(OSError):
+                await project.connector("notes")
+            self.assertEqual(await project.connector("notes"), "created")
+            self.assertEqual(command.call_count, 4)
 
 
 if __name__ == "__main__":
