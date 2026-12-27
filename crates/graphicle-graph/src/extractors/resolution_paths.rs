@@ -45,11 +45,21 @@ pub fn resolve_cached(path: &Path) -> io::Result<PathBuf> {
 /// The longest path that can name a file, in bytes: `PATH_MAX`, and on
 /// Windows the limit of a long path.
 const MAX_PATH_BYTES: usize = if cfg!(windows) { 32_767 } else { 4_096 };
+/// The most folders of a path that are remembered one by one, each with its
+/// whole path; one with more is resolved in one pass and not remembered. No
+/// project nests this deep, but on Windows a path a file spells may name
+/// 16,000 folders before it is longer than any file's.
+const MAX_REMEMBERED_FOLDERS: usize = 256;
 /// Resolve an absolute `key`, memoising every directory prefix so sibling
 /// files share the symlink checks of their common ancestors.
 fn resolve_key(key: &Path) -> io::Result<PathBuf> {
     if key.as_os_str().len() > MAX_PATH_BYTES {
         return resolve_overlong(key);
+    }
+    if key.as_os_str().len() > MAX_REMEMBERED_FOLDERS
+        && key.components().nth(MAX_REMEMBERED_FOLDERS).is_some()
+    {
+        return fsutil::resolve_missing(key);
     }
     // The folders above that are not resolved yet, innermost first.
     let mut unresolved: Vec<(PathBuf, std::ffi::OsString)> = Vec::new();
@@ -241,6 +251,22 @@ mod tests {
         assert_eq!(resolve_cached(&file).unwrap(), root.join("pkg/sub/a.py"));
         let missing = root.join("pkg/missing/b.py");
         assert_eq!(resolve_cached(&missing).unwrap(), missing);
+    }
+
+    /// A path of thousands of folders that do not exist, as an import may
+    /// spell, resolves as spelled, and its folders are not remembered.
+    #[test]
+    fn a_path_of_many_missing_folders_is_resolved_and_not_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fsutil::resolve_missing(dir.path()).unwrap();
+        for folders in [300, 1_500, 15_000, 60_000] {
+            let first = root.join(format!("deep{folders}"));
+            let mut path = first.clone();
+            path.extend(std::iter::repeat_n("a", folders));
+            assert!(resolve_cached(&path).unwrap() == path, "{folders}");
+            let below = first.join("a");
+            assert!(shard(&below).peek(&below).is_none(), "{folders}");
+        }
     }
 
     /// A quoted include is looked up beside the including file however

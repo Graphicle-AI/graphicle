@@ -1025,12 +1025,16 @@ fn resolve_components(
     active: &mut HashSet<PathBuf>,
     home: Home,
 ) -> io::Result<PathBuf> {
+    // How many parts at the end of `result` are a folder that does not exist
+    // and parts below it, which cannot exist either and are not looked at.
+    let mut missing = 0;
     for component in path.components() {
         match component {
             Component::Prefix(_) | Component::RootDir => result.push(component.as_os_str()),
             Component::CurDir => (),
             Component::ParentDir => {
                 result.pop();
+                missing = missing.saturating_sub(1);
             }
             Component::Normal(name) => match verbatim_slashed(name)? {
                 // Under a verbatim prefix `/` is no separator to std, but
@@ -1042,15 +1046,16 @@ fn resolve_components(
                             "" | "." => (),
                             ".." => {
                                 result.pop();
+                                missing = missing.saturating_sub(1);
                             }
                             part => {
-                                result =
-                                    follow_part(result, std::ffi::OsStr::new(part), active, home)?;
+                                let name = std::ffi::OsStr::new(part);
+                                result = follow_part(result, name, &mut missing, active, home)?;
                             }
                         }
                     }
                 }
-                None => result = follow_part(result, name, active, home)?,
+                None => result = follow_part(result, name, &mut missing, active, home)?,
             },
         }
     }
@@ -1071,15 +1076,27 @@ fn verbatim_slashed(name: &std::ffi::OsStr) -> io::Result<Option<std::str::Split
 }
 
 /// Push `name` onto `result`, following it when it is a symbolic link
-/// ([`resolve_components`]).
+/// ([`resolve_components`]). `missing` counts the parts from the first one
+/// that does not exist: while it is above zero nothing is looked up, so a
+/// path of thousands of folders that are not there costs one lookup.
 fn follow_part(
     mut result: PathBuf,
     name: &std::ffi::OsStr,
+    missing: &mut usize,
     active: &mut HashSet<PathBuf>,
     home: Home,
 ) -> io::Result<PathBuf> {
     result.push(name);
-    if std::fs::symlink_metadata(&result).is_ok_and(|m| m.file_type().is_symlink()) {
+    if *missing > 0 {
+        *missing += 1;
+        return Ok(result);
+    }
+    let found = std::fs::symlink_metadata(&result);
+    let gone = matches!(&found, Err(e) if e.kind() == io::ErrorKind::NotFound);
+    if gone && !trimmed_by_win32(name) {
+        *missing = 1;
+    }
+    if found.is_ok_and(|m| m.file_type().is_symlink()) {
         let link = result.clone();
         let expansions = EXPANSIONS.with(|count| {
             count.set(count.get() + 1);
@@ -1101,6 +1118,13 @@ fn follow_part(
         active.remove(&link);
     }
     Ok(result)
+}
+
+/// Whether Win32 may look for another name than `name` when it ends a path:
+/// it drops dots and spaces there, but not in the middle of a path, so a
+/// folder not found by such a name may still have files below it.
+fn trimmed_by_win32(name: &std::ffi::OsStr) -> bool {
+    cfg!(windows) && matches!(name.as_encoded_bytes().last(), Some(b'.' | b' '))
 }
 
 /// Whether a link's target (joined to the link's folder when relative)
@@ -1705,5 +1729,12 @@ mod resolve_tests {
         let stepwise = resolve_missing_from(&stepwise, Path::new("a.py")).unwrap();
         assert_eq!(full, stepwise);
         assert_eq!(full, resolve_missing(&real.join("pkg/a.py")).unwrap());
+        // Nothing is looked up below a folder that does not exist, until `..`
+        // climbs back out of it: the link after it is followed.
+        let climbed = dir.path().join("none/x/../../link/pkg/a.py");
+        assert_eq!(full, resolve_missing(&climbed).unwrap());
+        let inside = dir.path().join("none/x/../link/pkg");
+        let kept = resolve_missing(dir.path()).unwrap().join("none/link/pkg");
+        assert_eq!(kept, resolve_missing(&inside).unwrap());
     }
 }
