@@ -689,10 +689,16 @@ class Project:
 
         Raises :class:`TimeoutError` after ``timeout`` seconds. The job may have failed; check
         ``state``. Jobs run only while a worker runs (``graphicle serve`` or ``graphicle worker``).
-        Each status request uses at most the remaining wait timeout.
+        Each status request uses at most the remaining wait timeout. ``timeout=0`` checks the job
+        once, within the client's own request timeout, and does not poll.
         """
         _validate_wait_timeout(timeout)
         _validate_positive_timeout(interval, "interval")
+        if timeout == 0:
+            job = self.job(job_id)
+            if job.get("state") in PENDING_STATES:
+                raise TimeoutError(f"Job {job_id} did not finish within {timeout} s")
+            return job
         deadline = time.monotonic() + timeout
         delay = min(0.05, interval)
         while True:

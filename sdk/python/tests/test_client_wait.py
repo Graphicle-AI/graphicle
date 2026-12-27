@@ -79,6 +79,41 @@ class ProjectWaitTests(unittest.TestCase):
                 self.project.wait("job-5", timeout=1.0)
         self.assertEqual(ctx.exception.status, 500)
 
+    def test_zero_timeout_checks_once_and_returns_a_finished_job(self):
+        for timeout in (0, 0.0):
+            for state in ("complete", "failed", "cancelled"):
+                finished = {"id": "job-7", "state": state}
+                with self.subTest(timeout=timeout, state=state), patch(
+                    "graphicle_sdk.client.time.sleep"
+                ) as sleep_mock, patch.object(self.client, "request", return_value=finished) as request:
+                    self.assertEqual(self.project.wait("job-7", timeout=timeout), finished)
+                request.assert_called_once()
+                # The request keeps the client's own timeout: zero is no time for a request.
+                self.assertIsNone(request.call_args.kwargs["timeout"])
+                sleep_mock.assert_not_called()
+
+    def test_zero_timeout_raises_for_a_pending_job_after_one_check(self):
+        for state in ("queued", "running"):
+            with self.subTest(state=state), patch("graphicle_sdk.client.time.sleep") as sleep_mock, patch.object(
+                self.project, "job", return_value={"id": "job-8", "state": state}
+            ) as job_mock:
+                with self.assertRaises(TimeoutError):
+                    self.project.wait("job-8", timeout=0)
+            job_mock.assert_called_once_with("job-8")
+            sleep_mock.assert_not_called()
+
+    def test_zero_timeout_reports_a_failed_request_as_it_is(self):
+        with patch.object(self.project, "job", side_effect=GraphicleError(None, "refused")):
+            with self.assertRaises(GraphicleError):
+                self.project.wait("job-9", timeout=0)
+
+    def test_answer_with_zero_timeout_returns_a_replayed_answer(self):
+        finished = {"id": "job-10", "state": "complete", "result": {"answer": "Friday"}}
+        with patch.object(self.project, "enqueue", return_value={"id": "job-10"}), patch.object(
+            self.project, "job", return_value=finished
+        ):
+            self.assertEqual(self.project.answer("When do we ship?", timeout=0), {"answer": "Friday"})
+
     def test_rejects_boolean_and_invalid_timeout_or_interval(self):
         for bad_timeout in (True, False, -1.0, float("nan"), float("inf")):
             with self.assertRaises(ValueError):
