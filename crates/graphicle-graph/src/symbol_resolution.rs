@@ -327,7 +327,7 @@ thread_local! {
 /// paths beside the fresh files' absolute ones, and both are of one crate.
 pub(crate) struct CrateBase(Option<PathBuf>);
 pub(crate) fn crate_base(root: &Path) -> CrateBase {
-    CrateBase(CRATE_BASE.replace(Some(root.to_path_buf())))
+    CrateBase(CRATE_BASE.replace(Some(fsutil::plain_root(root))))
 }
 impl Drop for CrateBase {
     fn drop(&mut self) {
@@ -349,7 +349,10 @@ pub(crate) fn rust_crate_root(source_file: &str) -> Option<String> {
     };
     for parent in path.ancestors().skip(1) {
         if crate::inputs::is_file(&parent.join("Cargo.toml")) {
-            return Some(parent.to_string_lossy().into_owned());
+            // Built from its parts, as below: on Windows a fresh file's path
+            // is spelled with `/` and one joined to the root with `\`.
+            let folder = parent.components().collect::<PathBuf>();
+            return Some(folder.to_string_lossy().into_owned());
         }
     }
     let parts = path.components().collect::<Vec<_>>();
