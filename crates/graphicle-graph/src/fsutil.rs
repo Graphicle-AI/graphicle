@@ -1027,7 +1027,7 @@ fn resolve_components(
 ) -> io::Result<PathBuf> {
     // How many parts at the end of `result` are a folder that does not exist
     // and parts below it, which cannot exist either and are not looked at.
-    let mut missing = 0;
+    let mut missing = 0_usize;
     for component in path.components() {
         match component {
             Component::Prefix(_) | Component::RootDir => result.push(component.as_os_str()),
