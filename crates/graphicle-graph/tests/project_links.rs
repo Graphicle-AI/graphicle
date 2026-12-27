@@ -146,6 +146,27 @@ fn a_user_install_follows_the_users_own_links() {
     assert!(!dotfiles.join("graphicle").exists());
 }
 
+/// A project folder that does not exist yet, below a linked folder (macOS
+/// keeps `/var` and `/tmp` behind links), is the project all the same.
+#[test]
+fn a_new_project_folder_below_a_link_is_installed_into() {
+    let f = folders();
+    let real = f.root.join("real");
+    fs::create_dir_all(&real).unwrap();
+    link(&real, &f.root.join("linked"));
+    let mut o = options(&f, true);
+    o.project_dir = f.root.join("linked/new");
+    install::configure("vscode", &o, false).unwrap();
+    assert!(real.join("new/.github/copilot-instructions.md").is_file());
+
+    o.project_dir = f.root.join("linked/other");
+    install::copy_skill("claude", &o).unwrap();
+    assert!(
+        real.join("other/.claude/skills/graphicle/SKILL.md")
+            .is_file()
+    );
+}
+
 /// Settings, rules and plugins of a project are not written or
 /// deleted through a link out of its repository.
 #[test]

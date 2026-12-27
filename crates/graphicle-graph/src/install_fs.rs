@@ -34,6 +34,9 @@ pub fn project_file(
 ) -> std::result::Result<PathBuf, String> {
     let root = fs::canonicalize(project)
         .map(|root| fsutil::plain_root(&root))
+        // A folder that is not there yet: the links above it are resolved as
+        // they are for the file below (macOS keeps `/var` behind one).
+        .or_else(|_| fsutil::resolve_missing(project))
         .unwrap_or_else(|_| crate::detect_ignore::absolute_lexical(project));
     let named = match path.strip_prefix(project) {
         Ok(relative) => root.join(relative),
