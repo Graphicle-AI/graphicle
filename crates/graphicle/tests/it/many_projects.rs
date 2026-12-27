@@ -317,7 +317,8 @@ fn without_settings_the_server_and_a_sync_do_all_the_work() {
 // A second writer
 
 /// Another process holds the store's write lock for longer than one attempt
-/// waits (10 seconds), as a large projection does.
+/// waits, as a large projection does: until the sync says that it waits. An
+/// attempt is 10 seconds of SQLite's own count, which a busy machine stretches.
 #[test]
 fn a_sync_waits_while_another_process_writes_the_store() {
     let desk = Desk::new();
@@ -328,13 +329,30 @@ fn a_sync_waits_while_another_process_writes_the_store() {
     let held = holder
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
-    let sync =
+    let mut sync =
         crate::fork_guard::spawn(&mut desk.command(&["sync", &folder, "--no-graph", "--json"]))
             .unwrap();
-    std::thread::sleep(Duration::from_secs(14));
+    let lines = BufReader::new(sync.stderr.take().unwrap()).lines();
+    let (heard, said) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in lines.map_while(Result::ok) {
+            heard.send(line).unwrap();
+        }
+    });
+    let began = Instant::now();
+    let mut error = String::new();
+    while !error.contains("the store is being written by") {
+        let left = Duration::from_secs(60).saturating_sub(began.elapsed());
+        let Ok(line) = said.recv_timeout(left) else {
+            break;
+        };
+        error.push_str(&line);
+        error.push('\n');
+    }
     held.commit().unwrap();
     let output = sync.wait_with_output().unwrap();
-    let error = String::from_utf8_lossy(&output.stderr);
+    reader.join().unwrap();
+    error.extend(said.try_iter().map(|line| line + "\n"));
     assert!(output.status.success(), "the sync failed: {error}");
     assert!(
         error.contains("the store is being written by"),
