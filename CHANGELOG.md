@@ -227,6 +227,9 @@ earlier releases are moved to a new form once, after a backup.
   that changes a project clears the markers left before.
 - Web app: an error in a form is shown in the form, a server that is away is
   named as such, and somebody who may read no project is told whom to ask.
+- macOS: the graph server over HTTP (`graphicle graph serve --transport http`)
+  waits for a request that arrives in parts. Before, it could answer such a
+  request with 400 and cut off a long answer.
 - The server image (`deploy/Dockerfile`) can be built again.
 
 ### Workspaces with many projects

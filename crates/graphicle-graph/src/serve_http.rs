@@ -457,10 +457,10 @@ impl HttpServer {
         }
     }
 }
-/// An accepted connection, in blocking mode: Windows sockets inherit the
-/// listener's non-blocking mode, Unix ones are returned unchanged.
+/// An accepted connection, in blocking mode: on Windows and macOS it inherits
+/// the listener's non-blocking mode, where a read that comes before the data
+/// fails at once and a long answer is cut off.
 fn accepted(stream: TcpStream) -> TcpStream {
-    #[cfg(windows)]
     let _ = stream.set_nonblocking(false);
     stream
 }
@@ -504,8 +504,8 @@ pub fn run(listener: TcpListener, server: Arc<HttpServer>, stop: &AtomicBool) ->
     Ok(())
 }
 
-#[cfg(all(test, windows))]
-mod windows_accept_tests {
+#[cfg(test)]
+mod accept_tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::Duration;
