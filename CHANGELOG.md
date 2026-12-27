@@ -191,6 +191,16 @@ earlier releases are moved to a new form once, after a backup.
 - Python SDK: a text update keeps the session's date and speaker, results
   carry the day of the conversation, a session keeps its own day in every
   time zone, and a memory prompt marks stored text as data.
+- Python SDK: `wait`, `answer` and `observe` with `timeout=0` check the job
+  once; they raised `TimeoutError` even for a finished job. An interrupted
+  response raises `GraphicleError`. `sources` starts over once when the list
+  changes between its pages. An import in several requests checks every id
+  and number before it sends the first. Metadata keys that JSON would make
+  equal are refused. Threads that share a `Client` create a connector once.
+  A session time may have any number of decimal places on Python 3.10.
+- TypeScript SDK: an error whose body breaks off keeps its status and retry
+  delay.
+- Git hooks are installed in a folder whose name ends in a space.
 - PDF pages without readable characters are left out and listed. A new sync
   no longer fails on originals that are already stored.
 - Stored answers to prompts that were private in full are removed once,
