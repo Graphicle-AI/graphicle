@@ -157,12 +157,16 @@ test("filters narrow by operators, AND, OR and NOT", async t => {
     [{rank: {in: [9, 10]}}, [nine]], [{rank: {nin: [9]}}, [two]], [{topic: {contains: "travel"}}, []],
     [{topic: {icontains: "TRAVEL"}}, [two]], [{tags: {contains: 3}}, [two]], [{none: "*"}, [two]], [{none: null}, [two]],
     [{topic: {ne: "x"}}, [two, nine]], [{topic: {lt: 5}}, []], [{NOT: [{rank: 9}, {rank: 10}]}, [two]],
-    [{OR: [{agent_id: "cook"}, {rank: 10}]}, [two]], [{agent_id: {in: ["cook", "maid"]}}, [two]], [{AND: [{rank: {gt: 1}}, {topic: "*"}]}, [two]]
+    [{OR: [{agent_id: "cook"}, {rank: 10}]}, [two]], [{agent_id: {in: ["cook", "maid"]}}, [two]], [{agent_id: "*"}, [two]], [{AND: [{rank: {gt: 1}}, {topic: "*"}]}, [two]]
   ];
   for (const [filters, expected] of cases) {
     const label = JSON.stringify(filters);
     assert.deepEqual(ids(await memory.getAll({filters: {user_id: "rae", ...filters}})), [...expected].sort(), label);
     if (URL_) assert.deepEqual(ids(await memory.search("budget", {filters: {user_id: "rae", ...filters}})), [...expected].sort(), label);
+  }
+  const starred = await store("Budget star.", {rank: 1}, {agent_id: "*"});  // an argument is an id, not a filter
+  for (const more of [{}, {filters: {agent_id: "*"}}]) {
+    assert.deepEqual(ids(await memory.getAll({user_id: "rae", agent_id: "*", ...more})), [starred]);
   }
   for (const bad of [{rank: {near: 1}}, {rank: {}}, {rank: {gt: true}}, {rank: {in: []}}, {OR: []}, {OR: {rank: 1, done: true}}, {AND: [{}]}, {actor_id: "x"}, {rank: NaN}]) {
     await assert.rejects(memory.search("x", {filters: {user_id: "rae", ...bad}}), TypeError, JSON.stringify(bad));

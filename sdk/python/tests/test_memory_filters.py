@@ -68,12 +68,38 @@ class MemoryFilterTests(unittest.TestCase):
             Memory(client).search("x", filters={"user_id": "ana", "run_id": {"in": ["a", "b"]}}, show_expired=True)
             with self.assertRaises(ValueError):  # the operators name no project to search
                 Memory(client).search("x", filters={"run_id": {"in": ["a", "b"]}})
-        options, by_run = seen
+            Memory(client).search("x", filters={"user_id": "ana", "run_id": "*"}, show_expired=True)
+            with self.assertRaises(ValueError):  # nor does "any run"
+                Memory(client).search("x", filters={"run_id": "*"})
+            Memory(client).search("x", user_id="ana", run_id="*", show_expired=True)
+            Memory(client).search("x", run_id="*", filters={"user_id": "ana", "run_id": "*"}, show_expired=True)
+        options, by_run, any_run, *named_run = seen
+        self.assertEqual(any_run["where"], {"path": ["run_id"], "op": "exists", "value": True})
+        self.assertEqual(any_run["metadata"], {"schema": SCHEMA, "user_id": "ana"})
+        for request in named_run:  # an argument is an id, not a filter
+            self.assertNotIn("where", request)
+            self.assertEqual(request["metadata"], {"schema": SCHEMA, "user_id": "ana", "run_id": "*"})
         self.assertEqual(by_run["where"], {"path": ["run_id"], "op": "in", "value": ["a", "b"]})
         self.assertEqual(by_run["metadata"], {"schema": SCHEMA, "user_id": "ana"})
         self.assertEqual(options["where"], {"path": ["metadata", "rank"], "op": "gte", "value": 2})
         self.assertEqual(options["metadata"], {"schema": SCHEMA, "user_id": "ana"})
         self.assertEqual(options["limit"], 3)
+
+    def test_get_all_reads_a_star_as_any_value_of_an_id(self):
+        client = Client("http://127.0.0.1:8854", "workspace-1", "capability")
+        project = Project(client, "proj-1", key="memory-api:user_id:ana")
+        stored = {"connector:c:proj-1." + "0" * 32: {"user_id": "ana", "run_id": "run-42"},
+                  "connector:c:proj-1." + "1" * 32: {"user_id": "ana"}}
+
+        def read(source_id, **_options):
+            return {"id": source_id, "content": "user: hi", "metadata": {"schema": SCHEMA, **stored[source_id]}}
+
+        with patch.object(client, "find_project", return_value=project), \
+                patch.object(Project, "sources", return_value=[{"id": item} for item in stored]), \
+                patch.object(Project, "read_document", side_effect=read):
+            for filters in ({"user_id": "ana", "run_id": "*"}, {"user_id": "ana", "AND": [{"run_id": "*"}]}):
+                found = Memory(client).get_all(filters=filters)["results"]
+                self.assertEqual([item.get("run_id") for item in found], ["run-42"], filters)
 
     def test_a_ready_context_is_refused_when_the_service_did_not_apply_the_condition(self):
         client = Client("http://127.0.0.1:8854", "workspace-1", "capability")
