@@ -109,6 +109,25 @@ class ProjectImportDocumentsTests(unittest.TestCase):
             "connector.add", kind="jsonl", name="notes",
             config={"acl": {"workspace_readers": True, "credentials": []}}, reuse=True)
 
+    def test_connector_deleted_through_another_handle_is_looked_up_again(self) -> None:
+        connectors = [{"id": "conn-1", "name": "chat", "kind": "jsonl"}]
+
+        def service(operation: str, /, **arguments):
+            if operation == "connector.list":
+                return {"connectors": list(connectors)}
+            if operation == "connector.add":
+                connectors.append({"id": "conn-2", "name": arguments["name"], "kind": "jsonl"})
+                return {"id": "conn-2"}
+            self.assertEqual(operation, "connector.delete")
+            connectors[:] = [row for row in connectors if row["id"] != arguments["connector_id"]]
+            return {"receipt": {}}
+
+        with patch.object(self.client, "command", side_effect=service):
+            deleted = self.project.connector("chat")
+            Project(self.client, "project-1").delete_connector(deleted)
+            self.assertEqual(self.project.connector("chat"), "conn-2")
+            self.assertEqual(self.project.connector("chat"), "conn-2")
+
     def test_duplicate_ids_across_batches_rejected_before_sending(self) -> None:
         documents = [
             {"id": "duplicate", "content": "first"},
