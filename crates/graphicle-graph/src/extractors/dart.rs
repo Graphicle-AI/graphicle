@@ -23,6 +23,20 @@ const VARIABLE: &[&str] = &[
     "String", "int", "double", "bool", "num", "dynamic", "Object", "List", "Map", "Set", "void",
 ];
 const FLOW: &[&str] = &["if", "for", "while", "switch", "catch", "return"];
+/// `_DART_NON_TYPE_WORDS` (Graphify 0.9.134, #6320): words that can never
+/// name a type. Inside a function body a "type" spelled like one of these is
+/// a statement (`return value;`, `await x;`), not a declaration.
+#[rustfmt::skip]
+const NON_TYPE_WORDS: &[&str] = &[
+    "assert", "break", "case", "catch", "class", "const", "continue", "default", "do",
+    "else", "enum", "extends", "false", "final", "finally", "for", "if", "in", "is",
+    "new", "null", "rethrow", "return", "super", "switch", "this", "throw", "true",
+    "try", "var", "void", "while", "with",
+    "abstract", "as", "covariant", "deferred", "export", "extension", "external",
+    "factory", "get", "implements", "import", "interface", "late", "library", "mixin",
+    "operator", "part", "required", "set", "static", "typedef",
+    "await", "yield",
+];
 fn trim(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
 }
@@ -326,6 +340,185 @@ pub fn matching_brace(text: &str, start: usize) -> usize {
     }
     text.len()
 }
+fn name_char(c: char) -> bool {
+    c == '$' || crate::ids::python_word(c)
+}
+/// `_dart_string_end` (Graphify 0.9.134, #6320): the offset just past the
+/// string literal whose opening quote is at `start`. Follows raw and
+/// triple-quoted strings, escapes, and `${...}` interpolations with strings
+/// nested inside them; a one-line string left open ends at the newline. The
+/// open strings and interpolations are kept in a list, not on the call stack.
+fn string_end(text: &str, start: usize) -> usize {
+    enum Open {
+        Text { quote: u8, triple: bool, raw: bool },
+        Interpolation { depth: usize },
+    }
+    let bytes = text.as_bytes();
+    let literal = |at: usize| {
+        let quote = bytes[at];
+        let triple = bytes.len() >= at + 3 && bytes[at..at + 3].iter().all(|b| *b == quote);
+        let raw = at > 0
+            && bytes[at - 1] == b'r'
+            && !text[..at - 1].chars().next_back().is_some_and(name_char);
+        (
+            at + if triple { 3 } else { 1 },
+            Open::Text { quote, triple, raw },
+        )
+    };
+    let (mut i, first) = literal(start);
+    let mut open = vec![first];
+    while let Some(top) = open.last_mut() {
+        let Some(&byte) = bytes.get(i) else {
+            return bytes.len();
+        };
+        match top {
+            Open::Text { quote, triple, raw } => {
+                if byte == b'\\' {
+                    i += 1;
+                    if !*raw {
+                        i += text[i..].chars().next().map_or(1, char::len_utf8);
+                    }
+                } else if byte == *quote
+                    && (!*triple
+                        || (bytes.len() >= i + 3 && bytes[i..i + 3].iter().all(|b| b == quote)))
+                {
+                    i += if *triple { 3 } else { 1 };
+                    open.pop();
+                } else if byte == b'\n' && !*triple {
+                    open.pop();
+                } else if byte == b'$' && !*raw && bytes.get(i + 1) == Some(&b'{') {
+                    i += 2;
+                    open.push(Open::Interpolation { depth: 1 });
+                } else {
+                    i += 1;
+                }
+            }
+            Open::Interpolation { depth } => match byte {
+                b'\'' | b'"' => {
+                    let (next, inner) = literal(i);
+                    i = next;
+                    open.push(inner);
+                }
+                b'{' => {
+                    *depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    *depth -= 1;
+                    i += 1;
+                    if *depth == 0 {
+                        open.pop();
+                    }
+                }
+                _ => i += 1,
+            },
+        }
+    }
+    i.min(bytes.len())
+}
+/// `_dart_code_without_strings`: `text` with every string literal blanked to
+/// spaces, offsets unchanged.
+fn without_strings(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    while let Some(quote) = text[last..].find(['\'', '"']) {
+        let start = last + quote;
+        let end = string_end(text, start);
+        out.push_str(&text[last..start]);
+        out.extend(std::iter::repeat_n(' ', end - start));
+        last = end;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+/// `_DART_TYPE_BODY_HEADER_RE`: whether the text between the previous `;`,
+/// `{` or `}` and a `{` declares a class, mixin, enum or extension. The
+/// modifiers before the word do not change the answer, so they are not read.
+fn type_body_header(header: &str) -> bool {
+    ["class", "mixin", "enum", "extension"].iter().any(|word| {
+        header.match_indices(word).any(|(at, _)| {
+            if header[..at].chars().next_back().is_some_and(name_char) {
+                return false;
+            }
+            let rest = &header[at + word.len()..];
+            let name = trim_start(rest);
+            let next = name.chars().next();
+            (name.len() < rest.len() && next.is_some_and(name_char))
+                || (*word == "extension" && next == Some('<'))
+        })
+    })
+}
+/// `_dart_function_body_spans` (Graphify 0.9.134, #6320): the sorted spans of
+/// the outermost blocks that are not type bodies. The variable and function
+/// passes record a declaration only at file top level or directly inside a
+/// type body; the body of a top-level function sits at two spaces, so their
+/// indentation limit cannot tell on its own. A `{` inside parentheses or
+/// brackets belongs to the surrounding declaration. When braces, parentheses
+/// or brackets do not balance, no span is returned and the passes keep their
+/// indentation limit alone.
+fn function_body_spans(text: &str) -> Vec<(usize, usize)> {
+    let code = without_strings(text);
+    let mut spans = vec![];
+    // One entry per open brace: (type body, open parentheses outside it).
+    let mut stack: Vec<(bool, usize)> = vec![];
+    let (mut non_type_open, mut span_start, mut boundary, mut parens) = (0usize, 0, 0, 0usize);
+    for (i, byte) in code.bytes().enumerate() {
+        match byte {
+            b'(' | b'[' => parens += 1,
+            b')' | b']' => {
+                if parens == 0 {
+                    return vec![];
+                }
+                parens -= 1;
+            }
+            b';' => boundary = i + 1,
+            b'{' => {
+                let is_type =
+                    parens == 0 && non_type_open == 0 && type_body_header(&code[boundary..i]);
+                if !is_type {
+                    if non_type_open == 0 {
+                        span_start = i;
+                    }
+                    non_type_open += 1;
+                }
+                stack.push((is_type, parens));
+                if parens == 0 {
+                    boundary = i + 1;
+                }
+                parens = 0;
+            }
+            b'}' => {
+                if parens != 0 {
+                    return vec![];
+                }
+                let Some((is_type, outside)) = stack.pop() else {
+                    return vec![];
+                };
+                parens = outside;
+                if !is_type {
+                    non_type_open -= 1;
+                    if non_type_open == 0 {
+                        spans.push((span_start, i + 1));
+                    }
+                }
+                if parens == 0 {
+                    boundary = i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if stack.is_empty() && parens == 0 {
+        spans
+    } else {
+        vec![]
+    }
+}
+/// `_in_dart_function_body`: whether `offset` falls inside one of the spans.
+fn in_function_body(spans: &[(usize, usize)], offset: usize) -> bool {
+    let after = spans.partition_point(|(start, _)| *start <= offset);
+    after > 0 && spans[after - 1].0 < offset && offset < spans[after - 1].1
+}
 fn skip_group(text: &str, open: char, close: char) -> &str {
     if !trim_start(text).starts_with(open) {
         return text;
@@ -447,6 +640,9 @@ struct Output<'a> {
     /// Declared generic type parameters and the byte span they are in
     /// scope over (Graphify 0.9.126).
     type_param_spans: Vec<(usize, usize, HashSet<String>)>,
+    /// The function bodies of the file, whose statements declare nothing
+    /// (Graphify 0.9.134).
+    body_spans: Vec<(usize, usize)>,
 }
 impl Output<'_> {
     /// `_active_type_params`: the type parameters in scope at `offset`.
@@ -823,6 +1019,7 @@ impl Output<'_> {
             self.reference(&id, target.as_str(), "extends", None, line);
         }
         self.generic_declaration_spans()?;
+        self.body_spans = function_body_spans(src);
         for m in captures(&P.variable, src)? {
             let typ = m.get(1).map(|s| s.as_str());
             if find(&P.variable_modifier, m.get(0).unwrap().as_str())?.is_none()
@@ -838,8 +1035,26 @@ impl Output<'_> {
                 if FLOW.contains(&name.as_str()) {
                     continue;
                 }
+                // A local of a function body is not a declaration of the file. A
+                // typed local still shows that the file uses the type, unless
+                // the "type" is a word no type can be named (#6320).
+                let in_body = in_function_body(&self.body_spans, name.start());
+                if in_body {
+                    let word = typ.map_or("", |t| {
+                        trim(t.split('<').next().unwrap().rsplit('.').next().unwrap())
+                            .trim_end_matches('?')
+                    });
+                    if !word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$')
+                        || !word.chars().all(name_char)
+                        || NON_TYPE_WORDS.contains(&word)
+                    {
+                        continue;
+                    }
+                }
                 let line = self.line(name.start());
-                self.declaration(name.as_str(), line);
+                if !in_body {
+                    self.declaration(name.as_str(), line);
+                }
                 if let Some(typ) = typ.filter(|s| !s.is_empty() && !VARIABLE.contains(s)) {
                     let typ = trim(typ.split('<').next().unwrap().rsplit('.').next().unwrap());
                     if self
@@ -857,6 +1072,9 @@ impl Output<'_> {
                     );
                 }
             } else if let Some(names) = m.get(3).filter(|s| !s.as_str().is_empty()) {
+                if in_function_body(&self.body_spans, names.start()) {
+                    continue;
+                }
                 let line = self.line(names.start());
                 for name in names
                     .as_str()
@@ -882,6 +1100,10 @@ impl Output<'_> {
         for m in captures(&P.method, src)? {
             // A legacy alias, declared in 2.5 (0.9.93, #4582).
             if find(&P.typedef_line, m.get(0).unwrap().as_str())?.is_some() {
+                continue;
+            }
+            // A statement, such as `return f(x);` (#6320).
+            if in_function_body(&self.body_spans, m.get(1).unwrap().start()) {
                 continue;
             }
             let name = m.get(1).unwrap().as_str().rsplit('.').next().unwrap();
@@ -1073,6 +1295,7 @@ pub fn extract_dart(path: &Path) -> Result<Value> {
         edges: vec![],
         defined: HashSet::new(),
         type_param_spans: vec![],
+        body_spans: vec![],
     };
     out.classes()?;
     out.annotations()?;

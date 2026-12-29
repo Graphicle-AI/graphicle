@@ -16,7 +16,7 @@ fn casefold(value: &str) -> String {
     out
 }
 
-fn python_word(c: char) -> bool {
+pub(crate) fn python_word(c: char) -> bool {
     let cp = c as u32;
     let index = WORD_RANGES.partition_point(|&(start, _)| start <= cp);
     index > 0 && cp <= WORD_RANGES[index - 1].1
