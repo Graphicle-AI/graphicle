@@ -136,7 +136,10 @@ pub fn remove(path: &Path) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    if !meta.file_type().is_symlink() && meta.is_dir() {
+    if meta.file_type().is_symlink() {
+        // Windows removes a link to a folder as a folder.
+        fs::remove_file(path).or_else(|e| fs::remove_dir(path).map_err(|_| e))
+    } else if meta.is_dir() {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
@@ -564,5 +567,31 @@ mod tests {
             name.starts_with(".references.") && name.ends_with(".tmp"),
             "{name}"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// The link goes and the folder it names stays.
+    #[test]
+    fn a_link_to_a_folder_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("kept.txt"), "kept").unwrap();
+        let link = dir.path().join("link");
+        // A junction needs no right that an ordinary user lacks.
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&folder)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(remove(&link).unwrap());
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(folder.join("kept.txt").is_file());
     }
 }

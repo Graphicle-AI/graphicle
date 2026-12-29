@@ -30,7 +30,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -421,18 +421,17 @@ fn answer(request: &Value) -> Value {
         return decline("cwd");
     }
     let level = usize::try_from(level).unwrap_or(usize::MAX);
-    let evidence = &crate::extractors::evidence::MIN_LEVEL;
-    let previous = evidence.swap(level, Ordering::Relaxed);
-    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut out = Output::default();
-        let result = if command == "retrieve" {
-            crate::cli_commands::retrieve(&a, &mut out)
-        } else {
-            crate::cli_commands::query(command, &a, &mut out)
-        };
-        (out, result)
-    }));
-    evidence.store(previous, Ordering::Relaxed);
+    let run = with_level(&crate::extractors::evidence::MIN_LEVEL, level, || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut out = Output::default();
+            let result = if command == "retrieve" {
+                crate::cli_commands::retrieve(&a, &mut out)
+            } else {
+                crate::cli_commands::query(command, &a, &mut out)
+            };
+            (out, result)
+        }))
+    });
     let Ok((out, result)) = run else {
         return decline("panic");
     };
@@ -640,8 +639,41 @@ mod transport {
     }
 }
 
+/// `run` with `level` in `cell`, the evidence level of the whole process,
+/// which then gets its former value back. Requests are answered on several
+/// threads and each brings its own level, so they take turns here.
+fn with_level<T>(cell: &AtomicUsize, level: usize, run: impl FnOnce() -> T) -> T {
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = cell.swap(level, Ordering::Relaxed);
+    let result = run();
+    cell.store(previous, Ordering::Relaxed);
+    result
+}
+
 #[cfg(test)]
 mod tests {
+    /// Requests that run at the same time do not see each other's level.
+    #[test]
+    fn each_request_keeps_its_own_evidence_level() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cell = AtomicUsize::new(7);
+        std::thread::scope(|scope| {
+            for level in 0..8 {
+                let cell = &cell;
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        super::with_level(cell, level, || {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            assert_eq!(cell.load(Ordering::Relaxed), level);
+                        });
+                    }
+                });
+            }
+        });
+        assert_eq!(cell.load(Ordering::Relaxed), 7);
+    }
+
     /// Every engine variable the sources read (a quoted `"GRAPHICLE_…"` name,
     /// or `${GRAPHICLE_…` in a hook script) is forwarded or deliberately not.
     #[test]

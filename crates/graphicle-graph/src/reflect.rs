@@ -920,6 +920,37 @@ pub fn resolve_source_path(source: &str, graph: &Path) -> Option<PathBuf> {
     }
     Some(resolved)
 }
+/// The file whose content tells whether a learning is stale: what
+/// [`resolve_source_path`] finds, else the file the source names outside the
+/// project, or below the folder the root marker names. Only its hash is
+/// compared, no text of it is shown.
+fn fingerprinted_file(source: &str, graph: &Path) -> Option<PathBuf> {
+    if source.is_empty() {
+        return None;
+    }
+    if let Some(path) = resolve_source_path(source, graph) {
+        return Some(path);
+    }
+    let output = parent(graph);
+    let home = stored_paths::Home::of(output);
+    let path = Path::new(source);
+    if !home.admits(path) {
+        return None;
+    }
+    if path.is_absolute() {
+        return home.is_file(path).then(|| path.to_path_buf());
+    }
+    [
+        stored_paths::root_marker(output),
+        Some(parent(output).to_path_buf()),
+        Some(output.to_path_buf()),
+        Some(PathBuf::from(".")),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|base| base.join(path))
+    .find(|candidate| home.is_file(candidate))
+}
 pub fn content_hash(path: &Path) -> String {
     use std::io::Read;
     if fsutil::chosen_folder_leads_away(path) {
@@ -965,7 +996,7 @@ pub fn code_fingerprint(node: Option<&Value>, graph: &Path) -> Result<String> {
     let node = object(node)?;
     let source = field(node, "source_file");
     let source = if truthy(source) { text(source)? } else { "" };
-    Ok(resolve_source_path(source, graph)
+    Ok(fingerprinted_file(source, graph)
         .map(|p| content_hash(&p))
         .unwrap_or_default())
 }
@@ -1075,7 +1106,7 @@ pub fn is_stale(entry: &Map<String, Value>, graph: &Path) -> Result<bool> {
     if !truthy(source) {
         return Ok(false);
     }
-    let Some(path) = resolve_source_path(text(source)?, graph) else {
+    let Some(path) = fingerprinted_file(text(source)?, graph) else {
         return Ok(true);
     };
     let stored = field(entry, "code_fingerprint");

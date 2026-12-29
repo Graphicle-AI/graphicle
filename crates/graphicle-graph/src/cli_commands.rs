@@ -577,11 +577,10 @@ pub(crate) fn resolve_viz_show_hulls(
         }
     }
 }
-pub(crate) fn read_confined_root_marker(marker: &Path, ceiling: &Path) -> Option<PathBuf> {
+/// What the root marker `marker` says: a regular file, no link, of at most
+/// 4096 bytes.
+pub(crate) fn root_marker_text(marker: &Path) -> Option<String> {
     use std::io::Read;
-    if !crate::fsutil::may_follow(marker) {
-        return None;
-    }
     let file = crate::fsutil::open_no_follow(marker).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
@@ -594,7 +593,14 @@ pub(crate) fn read_confined_root_marker(marker: &Path, ceiling: &Path) -> Option
     let text = std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
         .ok()?
         .trim();
-    if text.is_empty() || crate::fsutil::is_unc_like(Path::new(text)) {
+    (!text.is_empty()).then(|| text.to_owned())
+}
+pub(crate) fn read_confined_root_marker(marker: &Path, ceiling: &Path) -> Option<PathBuf> {
+    if !crate::fsutil::may_follow(marker) {
+        return None;
+    }
+    let text = root_marker_text(marker)?;
+    if crate::fsutil::is_unc_like(Path::new(&text)) {
         return None;
     }
     let ceiling = if ceiling.as_os_str().is_empty() {
@@ -621,7 +627,10 @@ pub(crate) fn read_confined_root_marker(marker: &Path, ceiling: &Path) -> Option
         .then(|| crate::fsutil::plain(&candidate))
 }
 
-pub(crate) fn graph_root_for(gp: &Path) -> std::path::PathBuf {
+/// The project whose own output folder holds the graph `gp`:
+/// `<project>/.graphicle/graph.json`, by the configured relative output path.
+/// None when the graph lies in a folder the user chose elsewhere.
+pub(crate) fn project_of_output(gp: &Path) -> Option<PathBuf> {
     let parent = gp
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -631,32 +640,44 @@ pub(crate) fn graph_root_for(gp: &Path) -> std::path::PathBuf {
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .collect();
-    let default_root = if !parts.is_empty()
-        && !output.is_absolute()
-        && !parts
+    if parts.is_empty()
+        || output.is_absolute()
+        || parts
             .iter()
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        let mine: Vec<_> = parent
-            .components()
-            .filter(|c| !matches!(c, std::path::Component::CurDir))
-            .collect();
-        if mine.len() >= parts.len() && mine[mine.len() - parts.len()..] == parts[..] {
-            let mut root = parent;
-            for _ in 0..parts.len() {
-                root = root.parent().unwrap_or(Path::new(""));
-            }
-            if root.as_os_str().is_empty() {
-                PathBuf::from(".")
-            } else {
-                root.to_path_buf()
-            }
-        } else {
-            parent.to_path_buf()
-        }
+        return None;
+    }
+    let mine: Vec<_> = parent
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    if mine.len() < parts.len() || mine[mine.len() - parts.len()..] != parts[..] {
+        return None;
+    }
+    let mut root = parent;
+    for _ in 0..parts.len() {
+        root = root.parent().unwrap_or(Path::new(""));
+    }
+    Some(if root.as_os_str().is_empty() {
+        PathBuf::from(".")
     } else {
-        parent.to_path_buf()
-    };
+        root.to_path_buf()
+    })
+}
+
+pub(crate) fn graph_root_for(gp: &Path) -> std::path::PathBuf {
+    let parent = gp
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // The marker can come with the repository: one that names another machine
+    // than the output folder's is not looked at (GHSA-g6c9-j4vm-mwq4). What
+    // prints source text asks `sections::section_root`, which is stricter.
+    if let Some(root) = stored_paths::root_marker(parent) {
+        return root;
+    }
+    let default_root = project_of_output(gp).unwrap_or_else(|| parent.to_path_buf());
     read_confined_root_marker(&parent.join(".graphicle_root"), &default_root)
         .unwrap_or(default_root)
 }

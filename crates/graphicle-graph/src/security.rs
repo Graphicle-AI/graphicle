@@ -625,6 +625,15 @@ pub fn check_own_graph_size_cap(path: &Path) -> Result<()> {
     .into())
 }
 
+/// The most bytes to read of the graph file at `path` once
+/// [`check_own_graph_size_cap`] lets it through: the cap, or the size of a
+/// larger graph this engine wrote itself.
+pub fn own_graph_read_limit(path: &Path) -> Result<u64> {
+    check_own_graph_size_cap(path)?;
+    let size = path.metadata().map_or(0, |metadata| metadata.len());
+    Ok(size.max(max_graph_file_bytes()))
+}
+
 /// The folder of the per-user records of large graph files this engine wrote:
 /// `~/.graphicle-graph/graph-stamps`, outside every project, so a repository
 /// cannot ship one.

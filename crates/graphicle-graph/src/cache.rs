@@ -557,8 +557,14 @@ impl ExtractionCache {
         } else if let Some(fp) = fp.filter(|s| !s.is_empty()) {
             d = d.join(format!("p{fp}"));
         }
-        if !crate::fsutil::may_use_output(&d) || (d.exists() && !real_folder(&d)) {
+        if !crate::fsutil::may_use_output(&d) {
             return Err(refused_cache(&d));
+        }
+        if d.exists() && !real_folder(&d) {
+            return Err(crate::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a link or a file, not a cache folder", ps(&d)),
+            )));
         }
         fs::create_dir_all(&d).map_err(crate::Error::from)?;
         Ok(d)
@@ -2061,6 +2067,23 @@ mod tests {
             ..Default::default()
         };
         assert!(linked_cache.base(&root).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_folder_linked_on_this_computer_is_named_as_such() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        fs::create_dir_all(root.join("out/cache")).unwrap();
+        fs::create_dir(root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("out/cache/semantic"))
+            .unwrap();
+        let mut cache = ExtractionCache {
+            output: "out".into(),
+            ..Default::default()
+        };
+        let error = cache.cache_dir(&root, "semantic", None).unwrap_err();
+        assert!(error.to_string().contains("is a link"), "{error}");
     }
 
     /// 0.1.21 review (r3): a cache folder a repository shipped as a link is

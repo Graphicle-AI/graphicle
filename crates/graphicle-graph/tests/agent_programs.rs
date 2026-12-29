@@ -33,7 +33,10 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
     fs::write(project.join(".mcp.json"), "{}").unwrap();
     fs::write(project.join("own.json"), "{}").unwrap();
     for (kind, options) in [
-        ("new", "--setting-sources --strict-mcp-config --json-schema"),
+        (
+            "new",
+            "--setting-sources --strict-mcp-config --mcp-config --tools --allowedTools --json-schema",
+        ),
         ("path", "--setting-sources --strict-mcp-config"),
         ("old", "--json-schema"),
     ] {
@@ -74,7 +77,15 @@ while [ "$folder" != / ]; do
   if [ -e "$folder/.env" ]; then : > "{notes}/found.env"; fi
   folder=$(dirname "$folder")
 done
-for name; do :; done
+[ "$1 $2 $3" = "drive files export" ] || exit 2
+shift 3
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --params) shift 2 ;;
+    -o) name="$2"; shift 2 ;;
+    *) echo "error: unexpected argument '$1' found" >&2; exit 2 ;;
+  esac
+done
 echo "The plan." > "$name"
 "#,
         notes = notes.display()
@@ -152,6 +163,8 @@ fn claude_code_starts_outside_the_project() {
     assert!(has(&["--settings", &own]), "{args:?}");
     let pictures = project.join("pictures").display().to_string();
     assert!(has(&["--add-dir", &pictures]), "{args:?}");
+    assert!(has(&["--tools", "Read"]), "{args:?}");
+    assert!(!has(&["--allowedTools"]), "{args:?}");
     assert!(has(&["--json-schema"]), "{args:?}");
 }
 
@@ -239,6 +252,34 @@ fn a_file_named_as_a_speech_model_does_not_stand_in_for_it() {
 }
 
 #[test]
+fn a_shared_or_linked_speech_model_folder_is_used() {
+    // The model's checksum decides, not who may write in the folder.
+    let folder = WORLD.path("shared-models");
+    fs::create_dir_all(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o775)).unwrap();
+    let linked = WORLD.path("linked-models");
+    std::os::unix::fs::symlink(&folder, &linked).unwrap();
+    let model = |cache: &Path| {
+        graphicle::dispatch(&json!({
+            "operation": "transcribe", "function": "model_path", "execute": true, "model": "tiny-q5_1",
+            "env": {"GRAPHICLE_WHISPER_CACHE": cache, "GRAPHICLE_WHISPER_OFFLINE": "1"},
+        }))
+        .unwrap_err()
+        .to_string()
+    };
+    for cache in [&folder, &linked] {
+        assert!(model(cache).contains("not cached"), "{}", model(cache));
+    }
+    // A model file that is itself a link is read and checked as well.
+    let stored = WORLD.path("stored-model.bin");
+    fs::write(&stored, "not a model").unwrap();
+    std::os::unix::fs::symlink(&stored, folder.join("ggml-tiny-q5_1.bin")).unwrap();
+    for cache in [&folder, &linked] {
+        assert!(model(cache).contains("wrong size"), "{}", model(cache));
+    }
+}
+
+#[test]
 fn an_export_from_google_takes_no_settings_from_the_project() {
     let project = fs::canonicalize(WORLD.path("project")).unwrap();
     let output = project.join("out/converted/plan.md");
@@ -249,4 +290,58 @@ fn an_export_from_google_takes_no_settings_from_the_project() {
     .unwrap();
     assert_eq!(fs::read_to_string(&output).unwrap(), "The plan.\n");
     assert_eq!(found(&notes("path", "gws")), Vec::<String>::new());
+}
+
+#[test]
+fn a_google_document_with_a_resource_key_is_exported() {
+    // The fake program stops at an argument `gws` does not have.
+    let output = WORLD.path("shared-plan.md");
+    graphicle::dispatch(&json!({
+        "operation": "google_workspace", "method": "export", "file_id": "doc-2",
+        "mime": "text/markdown", "path": output, "resource_key": "0-key",
+    }))
+    .unwrap();
+    assert_eq!(fs::read_to_string(&output).unwrap(), "The plan.\n");
+}
+
+#[test]
+fn yt_dlp_gets_only_options_it_has() {
+    // The fake program stops at an option yt-dlp does not have, as yt-dlp
+    // does. The names are those of its own options.py.
+    let notes = notes("path", "yt-dlp");
+    fs::create_dir_all(&notes).unwrap();
+    let program = WORLD.path("path/yt-dlp");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "{notes}/args"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ignore-config|--quiet|--no-warnings|--no-progress|--no-playlist|--print-json|--no-simulate) shift ;;
+    --paths) folder="$2"; shift 2 ;;
+    --output) name="$2"; shift 2 ;;
+    --proxy|--max-filesize|--format) shift 2 ;;
+    --) shift; break ;;
+    *) echo "yt-dlp: error: no such option: $1" >&2; exit 2 ;;
+  esac
+done
+echo sound > "$folder/${{name%.*}}.mp3"
+echo '{{"ext":"mp3"}}'
+"#,
+        notes = notes.display()
+    );
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    // The address of a media file: yt-dlp's generic extractor reads it.
+    let url = "https://8.8.8.8/talk.mp3";
+    let answer = graphicle::dispatch(&json!({
+        "operation": "transcribe", "function": "download_audio", "execute": true,
+        "url": url, "output_dir": WORLD.path("downloads"),
+        "env": {"GRAPHICLE_YT_DLP": program},
+    }))
+    .unwrap();
+    let file = PathBuf::from(answer["value"].as_str().unwrap());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "sound\n");
+    let args = args(&notes);
+    assert_eq!(args.last().unwrap(), url);
+    assert!(!args.iter().any(|a| a.contains("generic")), "{args:?}");
 }

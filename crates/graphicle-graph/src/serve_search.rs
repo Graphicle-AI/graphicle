@@ -5,7 +5,7 @@ use crate::{graph::Graph, python_compat};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{LazyLock, Mutex},
+    sync::{LazyLock, Mutex, OnceLock},
 };
 use unicode_normalization::{UnicodeNormalization, char::canonical_combining_class};
 pub static CONSTANTS: LazyLock<Value> =
@@ -395,7 +395,9 @@ pub struct SearchIndex {
     short: BTreeMap<String, Vec<usize>>,
     texts: Vec<NodeText>,
     folded_sources: BTreeSet<String>,
-    known_tokens: hashbrown::HashSet<String, crate::graph::FastState>,
+    /// The words of every id and label, collected on first use: one lookup
+    /// needs them, and a large graph has many.
+    known_tokens: OnceLock<hashbrown::HashSet<String, crate::graph::FastState>>,
     traversal: Mutex<Option<std::sync::Arc<Graph>>>,
     /// `shortest_path` adjacency, directed and undirected, built on first use.
     /// Directed, undirected, and directed with the command line's
@@ -440,7 +442,6 @@ impl SearchIndex {
         let mut short = BTreeMap::<String, Vec<usize>>::new();
         let mut texts = Vec::with_capacity(n);
         let mut folded_sources = BTreeSet::new();
-        let mut known_tokens = hashbrown::HashSet::with_hasher(Default::default());
         for (i, (node, (keys, whole))) in per_node.into_iter().enumerate() {
             for key in keys {
                 grams.entry(key).or_default().push(i);
@@ -451,8 +452,6 @@ impl SearchIndex {
             if !node.src_lower.is_empty() {
                 folded_sources.insert(fold(&node.src_lower.replace('\\', "/")).to_lowercase());
             }
-            known_tokens.extend(tokens(&node.id));
-            known_tokens.extend(tokens(&node.label));
             texts.push(node);
         }
         Self {
@@ -460,7 +459,7 @@ impl SearchIndex {
             short,
             texts,
             folded_sources,
-            known_tokens,
+            known_tokens: OnceLock::new(),
             traversal: Mutex::new(None),
             paths: Mutex::new([None, None, None]),
             size: n,
@@ -520,20 +519,17 @@ impl SearchIndex {
             texts.push(node);
         }
         let mut folded_sources = BTreeSet::new();
-        let mut known_tokens = hashbrown::HashSet::with_hasher(Default::default());
         for t in &texts {
             if !t.src_lower.is_empty() {
                 folded_sources.insert(fold(&t.src_lower.replace('\\', "/")).to_lowercase());
             }
-            known_tokens.extend(tokens(&t.id));
-            known_tokens.extend(tokens(&t.label));
         }
         Self {
             grams,
             short,
             texts,
             folded_sources,
-            known_tokens,
+            known_tokens: OnceLock::new(),
             traversal: Mutex::new(None),
             paths: Mutex::new([None, None, None]),
             size: g.nodes.len(),
@@ -552,7 +548,14 @@ impl SearchIndex {
         self.folded_sources.iter().any(|s| s.ends_with(&suffix))
     }
     pub fn has_known_token(&self, word: &str) -> bool {
-        self.known_tokens.contains(word)
+        self.known_tokens
+            .get_or_init(|| {
+                self.texts
+                    .iter()
+                    .flat_map(|t| tokens(&t.id).into_iter().chain(tokens(&t.label)))
+                    .collect()
+            })
+            .contains(word)
     }
     /// `traversal_view(g)` of the indexed graph, built on first use.
     pub fn traversal_view(&self, g: &Graph) -> crate::Result<std::sync::Arc<Graph>> {
@@ -694,20 +697,17 @@ impl SearchIndex {
         })?;
         let texts: Vec<NodeText> = texts.into_iter().flatten().collect();
         let mut folded_sources = BTreeSet::new();
-        let mut known_tokens = hashbrown::HashSet::with_hasher(Default::default());
         for t in &texts {
             if !t.src_lower.is_empty() {
                 folded_sources.insert(fold(&t.src_lower.replace('\\', "/")).to_lowercase());
             }
-            known_tokens.extend(tokens(&t.id));
-            known_tokens.extend(tokens(&t.label));
         }
         Ok(Self {
             grams,
             short,
             texts,
             folded_sources,
-            known_tokens,
+            known_tokens: OnceLock::new(),
             traversal: Mutex::new(None),
             paths: Mutex::new([None, None, None]),
             size,
@@ -1340,6 +1340,14 @@ mod index_tests {
                 .unwrap();
         }
         g
+    }
+
+    #[test]
+    fn the_known_words_are_collected_on_first_use() {
+        let index = SearchIndex::new(&sample(7));
+        assert!(index.known_tokens.get().is_none());
+        assert!(index.has_known_token("n3"));
+        assert!(!index.has_known_token("absent"));
     }
 
     #[test]

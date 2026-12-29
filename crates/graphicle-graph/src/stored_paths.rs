@@ -188,7 +188,6 @@ impl Home {
     pub(crate) fn is_file(&self, path: &Path) -> bool {
         self.may_follow(path) && path.is_file()
     }
-    #[cfg(all(test, windows))]
     pub(crate) fn is_dir(&self, path: &Path) -> bool {
         self.may_follow(path) && path.is_dir()
     }
@@ -276,6 +275,23 @@ pub(crate) fn recorded_root(out: &Path) -> RecordedRoot {
     } else {
         RecordedRoot::Elsewhere(text.into())
     }
+}
+
+/// The absolute folder `out`'s `.graphicle_root` names, resolved, when it is
+/// there and may be looked at. The marker of an output folder the user keeps
+/// outside the project names the project this way.
+pub(crate) fn root_marker(out: &Path) -> Option<PathBuf> {
+    let home = Home::of(out);
+    let marker = out.join(".graphicle_root");
+    if !home.may_follow(&marker) {
+        return None;
+    }
+    let root = PathBuf::from(crate::cli_commands::root_marker_text(&marker)?);
+    if !root.is_absolute() || !home.admits(&root) {
+        return None;
+    }
+    let resolved = fsutil::resolve_missing(&root).ok()?;
+    home.is_dir(&resolved).then_some(resolved)
 }
 
 /// An error when the graph file `graph` leads to another machine: the file

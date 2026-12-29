@@ -121,18 +121,10 @@ impl Downloader for NativeDownloader {
                     "--no-playlist",
                     "--proxy",
                     "",
-                    "--proto",
-                    "http,https",
                     "--max-filesize",
                 ])
                 .arg(max_bytes.to_string())
-                .args([
-                    "--allowed-extractors",
-                    "default,-generic",
-                    "--format",
-                    "bestaudio[ext=m4a]/bestaudio/best",
-                    "--paths",
-                ])
+                .args(["--format", "bestaudio[ext=m4a]/bestaudio/best", "--paths"])
                 .arg(&resolved_out)
                 .args([
                     "--output",
@@ -217,6 +209,9 @@ pub fn model_cache(env: &Environment) -> PathBuf {
     if let Some(home) = home {
         return home.join(".cache").join("graphicle").join("whisper");
     }
+    shared_temp_cache()
+}
+fn shared_temp_cache() -> PathBuf {
     #[cfg(unix)]
     {
         std::env::temp_dir().join(format!("graphicle-whisper-{}", nix::unistd::geteuid()))
@@ -240,7 +235,9 @@ fn create_private_dir(dir: &Path) -> Result<()> {
         Err(e) => Err(format!("OSError: {e}").into()),
     }
 }
-fn check_dir_safe(dir: &Path, require_strict_private: bool) -> Result<()> {
+/// The cache in the shared temporary folder, used where no home folder is
+/// known, is a folder of this user's own that others cannot write in.
+fn check_shared_temp_cache(dir: &Path) -> Result<()> {
     let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("OSError: {e}"))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(format!(
@@ -252,16 +249,14 @@ fn check_dir_safe(dir: &Path, require_strict_private: bool) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let euid = nix::unistd::geteuid().as_raw();
-        if meta.uid() != euid {
+        if meta.uid() != nix::unistd::geteuid().as_raw() {
             return Err(format!(
                 "OSError: refusing Whisper cache directory not owned by current user: {}",
                 dir.display()
             )
             .into());
         }
-        let mask = if require_strict_private { 0o077 } else { 0o022 };
-        if meta.mode() & mask != 0 {
+        if meta.mode() & 0o077 != 0 {
             return Err(format!(
                 "OSError: refusing overly permissive Whisper cache directory: {}",
                 dir.display()
@@ -269,28 +264,22 @@ fn check_dir_safe(dir: &Path, require_strict_private: bool) -> Result<()> {
             .into());
         }
     }
-    #[cfg(not(unix))]
-    let _ = require_strict_private;
     Ok(())
 }
-fn ensure_private_cache_dir(dir: &Path) -> Result<()> {
+/// Make the cache folder. One the user has may be a link, shared with a
+/// group or owned by another user: every model in it is taken only when its
+/// SHA-256 is the pinned one.
+fn ensure_cache_dir(dir: &Path) -> Result<()> {
     if fsutil::chosen_folder_leads_away(dir) {
         return Err("OSError: refusing remote Whisper cache directory".into());
     }
-    let temp_fallback = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with("graphicle-whisper-"));
-    if let Some(parent) = dir.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("OSError: {e}"))?;
-        }
-        if parent.file_name().and_then(|n| n.to_str()) == Some("graphicle") {
-            check_dir_safe(parent, false)?;
-        }
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("OSError: {e}"))?;
     }
     create_private_dir(dir)?;
-    check_dir_safe(dir, temp_fallback)?;
+    if dir == shared_temp_cache() {
+        check_shared_temp_cache(dir)?;
+    }
     Ok(())
 }
 fn catalogue_name(name: &str) -> &str {
@@ -319,12 +308,12 @@ pub fn model_path(name: &str, env: &Environment) -> Result<PathBuf> {
     let path = directory.join(format!("ggml-{name}.bin"));
     let expected_bytes = entry["bytes"].as_u64().unwrap();
     let expected_hash = entry["sha256"].as_str().unwrap();
-    if std::fs::symlink_metadata(&directory).is_ok() {
-        check_dir_safe(&directory, false)?;
-        if std::fs::symlink_metadata(&path).is_ok() {
-            verify_model(&path, expected_bytes, expected_hash)?;
-            return Ok(path);
-        }
+    if directory == shared_temp_cache() && std::fs::symlink_metadata(&directory).is_ok() {
+        check_shared_temp_cache(&directory)?;
+    }
+    if std::fs::symlink_metadata(&path).is_ok() {
+        verify_model(&path, expected_bytes, expected_hash)?;
+        return Ok(path);
     }
     if llm_config::yes(env, "GRAPHICLE_WHISPER_OFFLINE") {
         return Err(format!(
@@ -332,7 +321,7 @@ pub fn model_path(name: &str, env: &Environment) -> Result<PathBuf> {
             path.display()
         ).into());
     }
-    ensure_private_cache_dir(&directory)?;
+    ensure_cache_dir(&directory)?;
     let url = format!(
         "https://huggingface.co/{}/resolve/{}/ggml-{name}.bin",
         MODELS["repository"].as_str().unwrap(),
@@ -393,7 +382,7 @@ fn verify_model_file(file: &mut std::fs::File, path: &Path, bytes: u64, hash: &s
     Ok(())
 }
 fn verify_model(path: &Path, bytes: u64, hash: &str) -> Result<()> {
-    let mut file = fsutil::open_no_follow(path).map_err(|e| format!("OSError: {e}"))?;
+    let mut file = fsutil::open_local(path).map_err(|e| format!("OSError: {e}"))?;
     verify_model_file(&mut file, path, bytes, hash)
 }
 fn download_model(url: &str, bytes: u64, hash: &str, target: &mut impl Write) -> Result<()> {
@@ -424,7 +413,7 @@ fn load_verified_model_bytes(name: &str, env: &Environment) -> Result<Vec<u8>> {
     let path = model_path(name, env)?;
     let catalogue = catalogue_name(name);
     let entry = &MODELS["models"][catalogue];
-    let file = fsutil::open_no_follow(&path).map_err(|e| format!("OSError: {e}"))?;
+    let file = fsutil::open_local(&path).map_err(|e| format!("OSError: {e}"))?;
     let meta = file.metadata().map_err(|e| format!("OSError: {e}"))?;
     if !meta.is_file() {
         return Err(format!(

@@ -240,13 +240,6 @@ fn spring_layout_with(graph: &Graph, safe: bool) -> Result<Vec<[f64; 2]>> {
     if n == 1 {
         return Ok(vec![[0.0, 0.0]]);
     }
-    const MAX_SVG_LAYOUT_NODES: usize = 5000;
-    if n > MAX_SVG_LAYOUT_NODES {
-        return Err(format!(
-            "SVG export exceeds {MAX_SVG_LAYOUT_NODES}-node layout limit ({n} nodes); use HTML export for larger graphs"
-        )
-        .into());
-    }
     let mut rng = Mt19937::new(42);
     let mut pos = (0..n)
         .map(|_| [random_position(&mut rng), random_position(&mut rng)])
@@ -554,4 +547,26 @@ pub fn to_svg(
     }
     svg.push_str("</svg>\n");
     paths::write_output_text(output, &svg).map_err(crate::Error::from)
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// A graph of more than 5,000 nodes gets a picture too. The weight that
+    /// is no number ends the call before the long calculation.
+    #[test]
+    fn a_large_graph_is_not_refused() {
+        let mut graph = Graph::new(false, false);
+        for i in 0..5001 {
+            graph
+                .add_node(json!(i), crate::record::Attributes::new())
+                .unwrap();
+        }
+        let mut heavy = crate::record::Attributes::new();
+        heavy.insert("weight".into(), json!("heavy"));
+        graph.add_edge(json!(0), json!(1), None, heavy).unwrap();
+        let error = spring_layout(&graph).unwrap_err().to_string();
+        assert!(error.contains("must be numeric"), "{error}");
+    }
 }

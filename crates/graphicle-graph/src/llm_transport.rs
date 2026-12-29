@@ -289,12 +289,9 @@ pub fn plan(
                 r#"{"mcpServers":{}}"#.into(),
             ];
             if extract.is_some() && !images.is_empty() {
-                request.cli_args.extend([
-                    "--tools".into(),
-                    "Read".into(),
-                    "--allowedTools".into(),
-                    "Read".into(),
-                ]);
+                // Not `--allowedTools`, which would let it read every file of
+                // the computer unasked; the pictures' folders are added below.
+                request.cli_args.extend(["--tools".into(), "Read".into()]);
             } else {
                 request.cli_args.extend(["--tools".into(), String::new()]);
             }
@@ -806,10 +803,7 @@ impl NativeTransport {
                                 self.sleep(retry_delay(&headers, attempt));
                                 continue;
                             }
-                            if e.kind() == std::io::ErrorKind::TimedOut {
-                                return Err(Error::timeout(e.to_string()));
-                            }
-                            return Err(Error::transport(e.to_string()));
+                            return Err(body_error(&e));
                         }
                     };
                     if status.is_success() {
@@ -857,6 +851,23 @@ fn transport_error(e: reqwest::Error) -> Error {
         Error::timeout(crate::net::describe(e))
     } else {
         Error::transport(crate::net::describe(e))
+    }
+}
+/// A failure while the answer was read, as a timeout or a transport error.
+/// reqwest's own error is inside the I/O error, whose kind does not name it.
+fn body_error(e: &std::io::Error) -> Error {
+    let mut cause = e.get_ref().map(|c| c as &(dyn std::error::Error + 'static));
+    let mut timed_out = e.kind() == std::io::ErrorKind::TimedOut;
+    while let Some(inner) = cause {
+        timed_out |= inner
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout);
+        cause = inner.source();
+    }
+    if timed_out {
+        Error::timeout(e)
+    } else {
+        Error::transport(e)
     }
 }
 fn duration(s: f64) -> Result<Duration> {
@@ -931,6 +942,28 @@ mod tests {
             &mut Diagnostics::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn an_answer_that_stops_half_way_is_a_timeout() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut request = openai_request(None, None, Environment::new());
+        request.url = format!("http://{}/v1", listener.local_addr().unwrap());
+        request.timeout = 1.0;
+        request.retries = 0;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                .unwrap();
+            // Until the client gives up.
+            let _ = stream.read_to_end(&mut Vec::new());
+        });
+        let error = NativeTransport::default().http(&request).unwrap_err();
+        assert_eq!(error.kind, crate::llm::ErrorKind::Timeout, "{error}");
+        server.join().unwrap();
     }
 
     #[test]

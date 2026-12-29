@@ -113,10 +113,9 @@ fn a_recorded_root_on_another_machine_is_not_taken() {
     symlink(remote(&p.root.join("sub")), p.root.join("linked")).unwrap();
     fs::write(&marker, "linked").unwrap();
     assert_eq!(crate::hooks_runtime::saved_root(&p.root, &p.out).0, p.root);
-    // An out-of-repo folder is confined back to the project root, while an
-    // in-repo subfolder goes on working.
+    // A folder on this computer goes on working.
     fs::write(&marker, text(&p.elsewhere)).unwrap();
-    assert_eq!(crate::cli_commands::graph_root_for(&graph), p.root);
+    assert_eq!(crate::cli_commands::graph_root_for(&graph), p.elsewhere);
     fs::write(&marker, "sub").unwrap();
     assert_eq!(
         crate::hooks_runtime::saved_root(&p.root, &p.out),
@@ -139,7 +138,7 @@ fn learning_sources_on_another_machine_are_stale() {
         crate::reflect::load_learning_overlay(&graph).unwrap()["a"]["stale"].clone()
     };
     assert_eq!(entry_for("b.py".into(), &in_repo), false);
-    assert_eq!(entry_for(text(&file), &file), true);
+    assert_eq!(entry_for(text(&file), &file), false);
     assert_eq!(entry_for(remote(&file), &file), true);
     assert_eq!(
         crate::reflect::resolve_source_path(&remote(&file), &graph),
@@ -148,7 +147,7 @@ fn learning_sources_on_another_machine_are_stale() {
     fs::write(p.out.join(".graphicle_root"), remote(&p.elsewhere)).unwrap();
     assert_eq!(entry_for("a.py".into(), &file), true);
     fs::write(p.out.join(".graphicle_root"), text(&p.elsewhere)).unwrap();
-    assert_eq!(entry_for("a.py".into(), &file), true);
+    assert_eq!(entry_for("a.py".into(), &file), false);
     assert_eq!(entry_for("b.py".into(), &in_repo), false);
 }
 
@@ -247,6 +246,18 @@ fn a_report_that_is_a_link_is_not_served() {
     fs::remove_file(&graph).unwrap();
     symlink("/dev/zero", &graph).unwrap();
     assert!(crate::serve::load_graph(&graph).is_err());
+}
+
+#[test]
+fn any_project_on_this_computer_is_served() {
+    let p = Project::new();
+    let graph = p.graph("b.py");
+    let other = Project::new();
+    let theirs = other.graph("b.py");
+    let server = crate::serve::Server::new(&graph);
+    let (path, _) = server.select(other.root.to_str()).unwrap();
+    assert_eq!(path, theirs);
+    assert_eq!(server.select(None).unwrap().0, graph);
 }
 
 #[test]

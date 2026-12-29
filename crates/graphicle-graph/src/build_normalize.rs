@@ -731,27 +731,32 @@ pub fn infer_merge_root(path: &Path, output_name: &str) -> Option<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let marker = parent.join(".graphicle_root");
-    let default_root = if parent.file_name().is_some_and(|n| n == output_name) {
-        parent
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."))
-    } else {
-        parent
+    let named_output = parent.file_name().is_some_and(|n| n == output_name);
+    let above = parent
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // The marker can come with the repository: in the project's own output
+    // folder it may name a folder of the project only. An output folder the
+    // user keeps elsewhere (an absolute GRAPHICLE_OUT, another graph path)
+    // names the project it belongs to. A folder on another machine is not
+    // looked at in either (GHSA-g6c9-j4vm-mwq4).
+    let project = crate::cli_commands::project_of_output(path).or_else(|| {
+        (named_output && output_name != paths::OUT_DIR_NAME.as_str()).then(|| above.to_path_buf())
+    });
+    let recorded = match &project {
+        Some(project) => crate::cli_commands::read_confined_root_marker(&marker, project)
+            .filter(|root| stored_paths::Home::of(parent).admits(root)),
+        None => stored_paths::root_marker(parent),
     };
-    // The marker can come with the repository: it is confined within `default_root`,
-    // and a folder on another machine or through a link outside `default_root`
-    // is not looked at (GHSA-g6c9-j4vm-mwq4).
-    if let Some(confined) = crate::cli_commands::read_confined_root_marker(&marker, default_root)
-        && stored_paths::Home::of(parent).admits(&confined)
-    {
-        return Some(confined);
+    if recorded.is_some() {
+        return recorded;
     }
-    if parent.file_name().is_some_and(|n| n == output_name)
+    if named_output
         || stored_paths::present(&marker)
         || stored_paths::present(&parent.join("manifest.json"))
     {
-        return fsutil::resolve_missing(default_root).ok();
+        return fsutil::resolve_missing(above).ok();
     }
     None
 }
@@ -1346,6 +1351,34 @@ pub(crate) fn repair_extraction_field_types<E: crate::record::EdgeItem>(
 mod tests {
     use super::infer_merge_root;
     use std::fs;
+
+    #[test]
+    fn an_output_folder_outside_the_project_keeps_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let (proj, out) = (top.join("work/proj"), top.join("graphs/proj"));
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        let gp = out.join("graph.json");
+        fs::write(&gp, "{}").unwrap();
+        let marker = out.join(".graphicle_root");
+        fs::write(&marker, proj.display().to_string()).unwrap();
+        assert_eq!(infer_merge_root(&gp, ".graphicle"), Some(proj.clone()));
+        assert_eq!(crate::cli_commands::graph_root_for(&gp), proj);
+        // Not a folder that is gone, nor one on another machine.
+        for bad in [
+            top.join("gone").display().to_string(),
+            "//attacker-host/share/proj".to_string(),
+        ] {
+            fs::write(&marker, &bad).unwrap();
+            assert_eq!(
+                infer_merge_root(&gp, ".graphicle"),
+                Some(top.join("graphs")),
+                "{bad}"
+            );
+            assert_eq!(crate::cli_commands::graph_root_for(&gp), out, "{bad}");
+        }
+    }
 
     #[test]
     fn infer_merge_root_confines_marker_inside_default_root() {

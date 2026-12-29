@@ -42,12 +42,9 @@ fn id_string(v: &Value) -> String {
 /// graph that names it shares one node: an external one. Its id then holds
 /// no `::`, which stands after the project's name in every other id: an
 /// external node called `<other project>::<symbol>` is this project's own,
-/// and does not take the place of the other's. External nodes that still carry
-/// a truthy `source_file` also remain repo-prefixed.
+/// and does not take the place of the other's.
 fn keep_bare_external(node: &crate::graph::Node) -> bool {
-    node.attributes.get("external").is_some_and(truthy)
-        && !node.attributes.get("source_file").is_some_and(truthy)
-        && !id_string(&node.id).contains("::")
+    node.attributes.get("external").is_some_and(truthy) && !id_string(&node.id).contains("::")
 }
 pub fn prefix_graph_for_global(graph: &Graph, tag: &str, offset: i64) -> Result<Graph> {
     let unprefixed_keys: BTreeSet<_> = graph
@@ -256,6 +253,20 @@ mod m2c_tests {
     use super::prefix_graph_for_global;
     use crate::{graph::Graph, record::Attributes};
     use serde_json::json;
+
+    /// As in Graphify: a module that two projects use is one node, whether or
+    /// not a project recorded the file that names it.
+    #[test]
+    fn an_external_node_with_a_source_file_keeps_its_id() {
+        let mut g = Graph::new(true, false);
+        let mut external = Attributes::new();
+        external.insert("external".into(), json!(true));
+        external.insert("source_file".into(), json!("src/a.rs"));
+        g.add_node(json!("typing"), external).unwrap();
+        let prefixed = prefix_graph_for_global(&g, "repoA", 0).unwrap();
+        assert_eq!(prefixed.nodes[0].id, json!("typing"));
+        assert!(!prefixed.nodes[0].attributes.contains_key("repo"));
+    }
 
     #[test]
     fn external_nodes_with_source_file_or_separator_are_prefixed() {

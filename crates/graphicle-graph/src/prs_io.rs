@@ -135,23 +135,58 @@ fn names_a_repository(args: &[String]) -> bool {
         || matches!(args, [repo, view, name, ..]
             if repo == "repo" && view == "view" && !name.starts_with('-'))
 }
+/// Whether `repo` is a repository as `gh --repo` takes it: `OWNER/NAME`,
+/// `HOST/OWNER/NAME` or the repository's address. Nothing that `gh` would
+/// read as an option.
 pub fn valid_github_repo(repo: &str) -> bool {
-    if repo.is_empty() || repo.len() > 200 || repo.starts_with('-') {
+    if repo.len() > 200 {
         return false;
     }
-    let parts: Vec<&str> = repo.split('/').collect();
-    if parts.len() != 2 {
-        return false;
-    }
-    parts.iter().all(|seg| {
-        !seg.is_empty()
-            && *seg != "."
-            && *seg != ".."
-            && !seg.starts_with('-')
-            && seg
+    let part = |part: &str| {
+        !matches!(part, "" | "." | "..")
+            && !part.starts_with('-')
+            && part
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    })
+    };
+    let path = |path: &str| {
+        path.split_once('/')
+            .is_some_and(|(owner, name)| part(owner) && part(name))
+    };
+    let host = |host: &str| {
+        let (name, port) = match host.split_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (host, None),
+        };
+        part(name)
+            && !name.starts_with('.')
+            && port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if let Some(rest) = repo
+        .strip_prefix("https://")
+        .or_else(|| repo.strip_prefix("http://"))
+        .or_else(|| repo.strip_prefix("ssh://git@"))
+    {
+        return rest
+            .trim_end_matches('/')
+            .split_once('/')
+            .is_some_and(|(name, rest)| host(name) && path(rest));
+    }
+    if let Some(rest) = repo.strip_prefix("git@") {
+        return rest
+            .split_once(':')
+            .is_some_and(|(name, rest)| part(name) && path(rest));
+    }
+    // Three plain words are no host and repository, unless the first is the
+    // host the user chose.
+    let named = |name: &str| {
+        name.contains(['.', ':'])
+            || std::env::var("GH_HOST").is_ok_and(|chosen| name.eq_ignore_ascii_case(&chosen))
+    };
+    path(repo)
+        || repo
+            .split_once('/')
+            .is_some_and(|(name, rest)| host(name) && named(name) && path(rest))
 }
 pub fn gh(commands: &dyn Commands, args: &[String]) -> Option<Value> {
     commands
@@ -443,5 +478,59 @@ mod m2c_tests {
         assert!(!valid_github_repo("../secret/repo"));
         assert!(!valid_github_repo("owner"));
         assert!(!valid_github_repo("owner/repo/extra"));
+    }
+}
+
+#[cfg(test)]
+mod repository_tests {
+    use super::*;
+
+    /// `gh` that knows the default branch of any repository it is asked for.
+    struct Gh;
+    impl Commands for Gh {
+        fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            _: Duration,
+            _: Option<&str>,
+        ) -> Result<Completed> {
+            assert_eq!(program, "gh");
+            assert_eq!(args[..2], ["repo", "view"]);
+            Ok(Completed {
+                code: Some(0),
+                stdout: br#"{"defaultBranchRef":{"name":"trunk"}}"#.to_vec(),
+                stderr: vec![],
+            })
+        }
+    }
+
+    #[test]
+    fn a_repository_may_name_its_host() {
+        for repo in [
+            "owner/name",
+            "github.example.com/owner/name",
+            "github.example.com:8443/owner/name",
+            "https://github.example.com/owner/name",
+            "https://github.com/owner/name.git",
+            "ssh://git@github.example.com/owner/name.git",
+            "git@github.example.com:owner/name.git",
+        ] {
+            assert!(valid_github_repo(repo), "{repo}");
+            assert_eq!(detect_default_branch(&Gh, Some(repo)), "trunk", "{repo}");
+        }
+        for repo in [
+            "",
+            "https://github.com",
+            "https://github.com/owner",
+            "https://-x/owner/name",
+            "https://github.com/../name",
+            "github.com/owner/name/extra",
+            "github.com:x/owner/name",
+            "-h.com/owner/name",
+            "git@github.com:--web/name",
+        ] {
+            assert!(!valid_github_repo(repo), "{repo}");
+        }
     }
 }

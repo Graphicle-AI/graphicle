@@ -59,9 +59,11 @@ impl<'a> OwnedFiles<'a> {
         let target = self.out.join(name);
         let folder = target.parent().unwrap_or(self.out);
         // A folder of the vault that is a link (`.obsidian`) holds other
-        // files than the vault's, whatever the manifest says: refuse it with an
-        // error before checking whether `target` already exists.
-        fsutil::own_output_folder(self.out, folder).map_err(crate::Error::from)?;
+        // files than the vault's, whatever the manifest says.
+        if fsutil::own_output_folder(self.out, folder).is_err() {
+            self.skipped.push(name.into());
+            return Ok(false);
+        }
         paths::ensure_real_dir(folder).map_err(crate::Error::from)?;
         if fs::symlink_metadata(&target).is_ok() && !self.owned.contains(name) {
             self.skipped.push(name.into());

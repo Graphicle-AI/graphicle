@@ -138,8 +138,8 @@ struct Fixture {
 
 /// The source tree and its graph.json; the output folder's root marker
 /// names the source tree.
-fn write_graph(_top: &Path, src: &Path, nodes: Vec<Value>, links: Vec<Value>) -> String {
-    let out = src.join(".graphicle");
+fn write_graph(top: &Path, src: &Path, nodes: Vec<Value>, links: Vec<Value>) -> String {
+    let out = top.join("graphicle-out");
     fs::create_dir_all(&out).unwrap();
     fs::write(out.join(".graphicle_root"), src.to_str().unwrap()).unwrap();
     let gp = out.join("graph.json");
