@@ -1086,3 +1086,31 @@ async fn the_wiki_follows_an_output_folder_outside_the_project() {
     assert!(!project.join(".graphicle/wiki/written").exists());
     server.abort();
 }
+
+/// Git runs only an executable hook: `hook on` makes an existing one
+/// executable, and keeps its text.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hook_on_makes_an_existing_hook_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    models(root, "http://127.0.0.1:9/v1");
+    let project = repository(root);
+    let synced = run(root, &project, &["sync", project.to_str().unwrap()]).await;
+    assert!(synced.status.success());
+    let hook = project.join(".git/hooks/post-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho committed\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let on = run(root, &project, &["wiki", "hook", "on"]).await;
+    assert!(
+        on.status.success(),
+        "{}",
+        String::from_utf8_lossy(&on.stderr)
+    );
+    let mode = std::fs::metadata(&hook).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+    let text = std::fs::read_to_string(&hook).unwrap();
+    assert!(text.contains("echo committed"), "{text}");
+}

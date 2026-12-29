@@ -2422,7 +2422,16 @@ pub fn hook_block(
     #[cfg(not(windows))]
     let (shell, root_text, toplevel) = (
         text,
-        text(folder)?,
+        // Git's top level, as the hook spells it: the project may be a
+        // folder of the repository.
+        match crate::git_hooks::git(folder, &["rev-parse", "--show-toplevel"]) {
+            Some(printed) => {
+                use crate::platform::CanonicalExt;
+                let top = PathBuf::from(printed);
+                text(&top.canonical().unwrap_or(top))?
+            }
+            None => text(folder)?,
+        },
         "t=$(git rev-parse --show-toplevel 2>/dev/null) && t=$(cd \"$t\" && pwd -P) || exit 0",
     );
     let data = match data_dir {
@@ -2564,6 +2573,15 @@ fn hook(store: &Store, config: &model::Config, args: HookArgs) -> Result<()> {
             std::fs::create_dir_all(&hooks)?;
             crate::agent_files::backup_in(&store.directory, &path)?;
             crate::agent_files::write(&path, text.as_bytes(), 0o755)?;
+            // Git runs only an executable hook, and an existing file keeps
+            // its permission bits.
+            #[cfg(unix)]
+            if on {
+                use std::os::unix::fs::PermissionsExt;
+                let mut permissions = std::fs::metadata(&path)?.permissions();
+                permissions.set_mode(permissions.mode() | 0o755);
+                std::fs::set_permissions(&path, permissions)?;
+            }
             crate::agent_files::record(
                 &store.directory,
                 crate::agent_files::Change {
@@ -3130,6 +3148,61 @@ mod tests {
         profile.reasoning_effort = Some("high".into());
         profile.output_limit = 6_000;
         assert_eq!(output_limit(&profile, OUTPUT_TOKENS), 6_000);
+    }
+
+    /// The block runs `wiki update` for a project at the repository's top
+    /// and for one in a folder of it, and not in another repository.
+    #[cfg(unix)]
+    #[test]
+    fn the_hook_block_runs_for_a_project_in_a_folder_of_the_repository() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let init = |top: &Path| {
+            std::fs::create_dir_all(top.join("packages/a")).unwrap();
+            let done = Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(top)
+                .status()
+                .unwrap();
+            assert!(done.success());
+        };
+        let (top, other) = (root.join("repo"), root.join("other"));
+        init(&top);
+        init(&other);
+        let program = root.join("program");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nprintf '%s\\n' \"$4\" > \"$(dirname \"$0\")/$(basename \"$4\").ran\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The block starts the program in the background with the folder as
+        // the fourth argument (`wiki update --project FOLDER`); `wait`
+        // cannot see a subshell's child, so the file is waited for.
+        let ran = |folder: &Path, at: &Path, wait: u32| {
+            let block = hook_block(folder, &program, None, 0.5, None).unwrap();
+            let status = Command::new("sh")
+                .args(["-c", &block])
+                .current_dir(at)
+                .stdin(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let file = root.join(format!(
+                "{}.ran",
+                folder.file_name().unwrap().to_string_lossy()
+            ));
+            (0..wait).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                file.exists()
+            })
+        };
+        let package = top.join("packages/a");
+        assert!(!ran(&package, &other, 5));
+        assert!(ran(&package, &top, 100));
+        assert!(ran(&top, &top, 100));
     }
 
     #[test]
