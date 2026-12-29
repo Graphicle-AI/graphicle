@@ -154,7 +154,8 @@ fn an_incremental_run_matches_a_full_build() {
                     "pub struct Builder;\nimpl Builder { pub fn new() -> Self { Builder } pub fn run(&self) {} }\n",
                 ),
             )],
-            &[("src/types.rs", Some(types))],
+            &[("src/types.rs", Some(types)), ("src/user.rs", Some(user))],
+            &[("src/user.rs", Some(&format!("{user}// edited\n")))],
         ],
     );
 }

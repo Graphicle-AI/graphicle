@@ -163,15 +163,12 @@ pub fn matches_full_build(before: &[(&str, &str)], steps: &[Step<'_>]) -> Shape 
             write(&full, &files);
             cli(&full, command);
             let (found, expected) = (shape(&project), shape(&full));
+            let only =
+                |a: &Shape, b: &Shape| -> Vec<Edge> { a.1.difference(&b.1).cloned().collect() };
             assert_eq!(
-                found.1.difference(&expected.1).collect::<Vec<_>>(),
-                Vec::<&Edge>::new(),
-                "{command} step {i}: edges only the incremental run has"
-            );
-            assert_eq!(
-                expected.1.difference(&found.1).collect::<Vec<_>>(),
-                Vec::<&Edge>::new(),
-                "{command} step {i}: edges only the full build has"
+                (only(&found, &expected), only(&expected, &found)),
+                (vec![], vec![]),
+                "{command} step {i}: edges only the incremental run has, edges only the full build has"
             );
             assert_eq!(found.0, expected.0, "{command} step {i}: nodes");
             last = Some(found);

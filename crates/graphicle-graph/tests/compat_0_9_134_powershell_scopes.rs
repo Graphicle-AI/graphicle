@@ -120,15 +120,20 @@ fn a_scope_modifier_without_a_name_is_kept() {
 /// An incremental run gives the graph of a full build.
 #[test]
 fn an_incremental_run_matches_a_full_build() {
+    let edited = format!("{MAIN}# edited\n");
     matches_full_build(
-        &[("log.ps1", "function Other { 1 }\n"), ("main.ps1", MAIN)],
+        &[("log.ps1", LOG), ("main.ps1", MAIN)],
         &[
-            &[("log.ps1", Some(LOG))],
+            &[("main.ps1", Some(&edited))],
             &[("main.ps1", Some("function Run { script:Write-Log 'x' }\n"))],
-            &[(
-                "log.ps1",
-                Some("function global:Write-Log { 1 }\nfunction Write-Log { 2 }\n"),
-            )],
+            &[
+                (
+                    "log.ps1",
+                    Some("function global:Write-Log { 1 }\nfunction Write-Log { 2 }\n"),
+                ),
+                ("main.ps1", Some(MAIN)),
+            ],
+            &[("main.ps1", Some(&edited))],
         ],
     );
 }

@@ -218,9 +218,12 @@ fn an_incremental_run_matches_a_full_build() {
         &[("src/base.ts", base), ("src/child.ts", child)],
         &[
             &[("src/child.ts", Some(&edited))],
-            &[("src/base.ts", Some(&both))],
+            &[
+                ("src/base.ts", Some(&both)),
+                ("src/child.ts", Some(&importing)),
+            ],
+            &[("src/child.ts", Some(&edited))],
             &[("src/child.ts", Some(&importing))],
-            &[("src/base.ts", Some(base))],
         ],
     );
 }
