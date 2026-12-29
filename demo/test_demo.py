@@ -523,6 +523,9 @@ class ServerHardening(unittest.TestCase):
         resp = c_sock.recv(4096)
         c_sock.close()
         self.assertIn(b"503 Service Unavailable", resp)
+        head, _, body = resp.partition(b"\r\n\r\n")
+        self.assertIn(b"Content-Length: %d\r\n" % len(body), head + b"\r\n")
+        self.assertEqual(json.loads(body), {"error": "Server busy; try again later."})
         self.assertEqual(len(closed), 1)
         srv._worker_slots.release()
 

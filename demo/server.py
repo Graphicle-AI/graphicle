@@ -66,13 +66,13 @@ class ThreadingHTTPServer(_StdThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         if not self._worker_slots.acquire(blocking=False):
+            body = b'{"error": "Server busy; try again later."}'
             try:
                 request.sendall(
                     b"HTTP/1.1 503 Service Unavailable\r\n"
                     b"Content-Type: application/json; charset=utf-8\r\n"
-                    b"Content-Length: 43\r\n"
-                    b"Connection: close\r\n\r\n"
-                    b'{"error": "Server busy; try again later."}'
+                    b"Content-Length: %d\r\n"
+                    b"Connection: close\r\n\r\n%s" % (len(body), body)
                 )
             except OSError:
                 pass
