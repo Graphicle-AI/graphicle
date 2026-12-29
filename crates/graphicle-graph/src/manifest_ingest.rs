@@ -406,7 +406,8 @@ pub fn parse_pom(text: &str) -> Result<Value> {
             let mut text = String::new();
             let mut too_long = false;
             for c in prop.children().take_while(|c| !c.is_element()) {
-                if let Some(chunk) = c.text() {
+                // `text()` of a comment is its content: only text nodes count.
+                if let Some(chunk) = c.text().filter(|_| c.is_text()) {
                     if text.len().saturating_add(chunk.len()) > MAX_POM_VALUE_BYTES {
                         too_long = true;
                         break;
