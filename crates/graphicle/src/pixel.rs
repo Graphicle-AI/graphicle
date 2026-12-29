@@ -1861,7 +1861,10 @@ fn log(
 
 /// The segmentation profile: `asked`, else a configured profile whose model
 /// is `sam-*`, else SAM 3.1 at the reading profile's address when that is
-/// the Meta Model API (no price: its cost is logged as unknown), else none.
+/// the Meta Model API, else none. That last one keeps the reading profile's
+/// caps and its price, by which the caps count the call's worst case; the
+/// price is not SAM's, so the call's cost is logged as unknown
+/// ([`logged_profile`]).
 fn sam_profile(
     run: &Run<'_>,
     reader: &model::Profile,
@@ -1894,6 +1897,22 @@ fn sam_profile(
     Ok(None)
 }
 
+/// The segmentation profile a call is logged with: `profile`, without its
+/// price when no configured profile gave it ([`sam_profile`]).
+fn logged_profile(run: &Run<'_>, name: &str, profile: &model::Profile) -> Result<model::Profile> {
+    let configuration =
+        crate::settings::configuration(run.store, &run.session.workspace, run.config)?;
+    let mut logged = profile.clone();
+    if configuration
+        .models
+        .get(name)
+        .is_none_or(|own| own.model != profile.model)
+    {
+        logged.price = None;
+    }
+    Ok(logged)
+}
+
 /// Segment the point with SAM: its box (none when nothing matched), the
 /// call's log entry, and why there is no box when the call failed. A cap
 /// that refuses the call is an error.
@@ -1907,6 +1926,7 @@ async fn segment(
     data_url: &str,
     meta: &Value,
 ) -> Result<(Option<Bounds>, Value, Option<String>)> {
+    let logged = logged_profile(run, name, profile)?;
     let held = crate::spend::reserve_with_images(
         &run.store.directory,
         name,
@@ -1938,7 +1958,7 @@ async fn segment(
         ))),
         Err(error) => Err(error),
     };
-    let entry = log(run, name, profile, meta, &result, &held, 1, "segment");
+    let entry = log(run, name, &logged, meta, &result, &held, 1, "segment");
     match result {
         Ok(done) => {
             let segments = parse_segments(&done.text);
@@ -2835,5 +2855,48 @@ mod tests {
         assert_eq!(sam.max_cost_per_call, Some(0.05));
         assert_eq!(sam.max_cost_per_day, Some(0.25));
         assert_eq!(sam.price.as_ref().and_then(|p| p.per_image), Some(0.02));
+
+        // The reading model's price is not SAM's: the caps count the call's
+        // worst case by it, the log gives no cost.
+        let held = crate::spend::reserve_with_images(
+            &store.directory,
+            SAM_MODEL,
+            &sam,
+            100,
+            1,
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let logged = logged_profile(&run, SAM_MODEL, &sam).unwrap();
+        assert!(logged.price.is_none());
+        let done = Ok(model::Completion {
+            text: String::new(),
+            input_tokens: Some(100),
+            output_tokens: Some(10),
+            cached_tokens: None,
+            reasoning_tokens: None,
+            elapsed_ms: 1,
+            model: SAM_MODEL.into(),
+        });
+        let entry = log(
+            &run,
+            SAM_MODEL,
+            &logged,
+            &json!({}),
+            &done,
+            &held,
+            1,
+            "segment",
+        );
+        assert!(entry["cost_usd"].is_null(), "{entry}");
+        assert!(entry["worst_cost_usd"].as_f64().unwrap() >= 0.02, "{entry}");
+        // A configured profile's price is its own.
+        let mut config = model::Config::default();
+        config.models.insert("own".into(), sam.clone());
+        let run = Run {
+            config: &config,
+            ..run
+        };
+        assert!(logged_profile(&run, "own", &sam).unwrap().price.is_some());
     }
 }
