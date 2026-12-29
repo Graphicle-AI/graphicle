@@ -285,10 +285,13 @@ well, it drops the schema too, after a confirmation of its own.
 When serving a team with `graphicle serve --public-origin URL` (see
 [team.md](team.md)), Graphicle enforces additional operator boundaries:
 
-- **Browser sessions and OAuth:** Browser sign-ins store the session in an
-  `HttpOnly; SameSite=Lax` cookie (`__Host-graphicle_session` when
-  `--public-origin` is set, `graphicle_session` otherwise) rather than browser
-  `sessionStorage`. Local `graphicle open` / `serve --open` launches hand
+- **Browser sessions and OAuth:** Browser sign-ins store a random session
+  number in an `HttpOnly; SameSite=Lax` cookie (`__Host-graphicle_session`
+  when `--public-origin` is set, otherwise `graphicle_session_` and the port)
+  rather than browser `sessionStorage`. The number is not the workspace's key
+  and is good on this server only, for 12 hours at most. Signing out ends it,
+  and so does a restart of the server: sign in again after one, for example
+  with `graphicle open`. Local `graphicle open` / `serve --open` launches hand
   off one-time sign-in tickets through a `0600` private HTML redirect file
   inside a `0700` folder in the data folder so tickets never appear on the
   browser command line. Browser OAuth flows bind `/oauth/callback` to an
