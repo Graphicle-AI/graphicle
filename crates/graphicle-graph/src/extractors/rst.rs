@@ -56,10 +56,7 @@ pub fn forget_sphinx_folders() {
 /// machine (GHSA-g6c9-j4vm-mwq4).
 fn configuration(path: &Path) -> Option<String> {
     use std::io::Read as _;
-    if !fsutil::may_follow(path) {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
+    let file = fsutil::open_local(path).ok()?;
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return None;
     }
