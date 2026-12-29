@@ -228,7 +228,7 @@ fn callers_depth_groups_children_under_their_own_caller() {
     let top = dir.path().canonicalize().unwrap();
     let src = top.join("src");
     fs::create_dir_all(&src).unwrap();
-    let out = src.join(".graphicle");
+    let out = top.join("graphicle-out");
     fs::create_dir_all(&out).unwrap();
     fs::write(out.join(".graphicle_root"), src.to_str().unwrap()).unwrap();
     let f = |id: &str, sf: &str| json!({"id": id, "label": format!("{id}()"), "source_file": sf, "source_location": "L1", "file_type": "code", "_callable": true});
