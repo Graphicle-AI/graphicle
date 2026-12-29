@@ -322,13 +322,29 @@ When serving a team with `graphicle serve --public-origin URL` (see
   only the operator's `models.json` and environment settings apply (for
   example in CI runners). `Profile.tokenizer` cannot be set through HTTP
   `model.configure`.
-- **Distributed Redis/Valkey queues:** `queue.namespace` is bound to one
-  workspace and repository (cross-workspace collisions are rejected), Redis
-  Streams are scoped by `model_key`, and request/reply envelopes carry
+- **Distributed Redis/Valkey queues:** On one Redis server and database,
+  `queue.namespace` belongs to one workspace, whose projects may share it and
+  its workers. Redis Streams are scoped by `model_key`, and request/reply envelopes carry
   HMAC-SHA256 authentication. Workers started with
   `graphicle redis-worker --queue-config FILE` read the queue config safely
   without following symbolic links and read the queue password from
   `GRAPHICLE_REDIS_PASSWORD` (distinct from provider API keys).
+  - *One password or two:* the key that signs the envelopes comes from the
+    queue password. If the coordinator and its workers use Redis users with
+    different passwords, set `GRAPHICLE_REDIS_HMAC_KEY` to the same long random
+    value on all of them, or every envelope is refused. With it, someone who
+    knows only a Redis password cannot make a request or an answer.
+  - *Redis permissions*, on the keys that start with the namespace: the
+    coordinator needs `SET`, `GETDEL`, `DEL`, `XLEN`, `XADD`, `XINFO|GROUPS`,
+    `MULTI` and `EXEC`; a worker needs `SET`, `SETEX`, `GET`, `EXISTS`, `DEL`,
+    `EVAL`, `XGROUP|CREATE`, `XGROUP|DELCONSUMER`, `XREADGROUP`, `XAUTOCLAIM`,
+    `XACK`, `XDEL`, `MULTI` and `EXEC`. A worker that may not store an answer
+    stops when it starts, before it takes a request.
+  - *Upgrades:* requests now wait in one stream for each model profile, so a
+    coordinator and workers of 0.1.29 or earlier do not work with later ones.
+    Let the queue run empty, then upgrade and restart them all together. A job
+    whose model profile no worker serves fails after about ten seconds and
+    says so; the two profiles must have the same settings.
 
 ## Models
 

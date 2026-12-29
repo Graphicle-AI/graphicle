@@ -99,6 +99,7 @@ mod query_variants;
 mod read_only;
 mod read_only_agents;
 mod receipts;
+mod redis_queue;
 mod redis_worker;
 mod release_0_4;
 mod rerank_depth;

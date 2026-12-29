@@ -22,6 +22,11 @@ use subtle::ConstantTimeEq;
 
 const REQUEST_TTL_SECS: i64 = 220;
 const REPLY_MAX_BYTES: usize = 4 * 1024 * 1024;
+// Frozen consumer-group name: a renamed group would be created at "0" and
+// re-deliver every entry still in the stream to the workers.
+const GROUP: &str = "graphicle-inference-v1";
+/// Stores an answer while its request still waits.
+const RESULT_LUA: &str = "if redis.call('EXISTS', KEYS[1]) == 1 then return redis.call('SETEX', KEYS[2], tonumber(ARGV[1]), ARGV[2]) else return 0 end";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -204,28 +209,100 @@ fn stream_key(namespace: &str, model_key: &str) -> String {
 fn queue_error(_: redis::RedisError) -> Error {
     Error::bad("Queue operation failed")
 }
+/// The Redis database a queue lives in, however its address is written: the
+/// host without regard to case, one name for this machine, and the default
+/// port and database filled in.
+fn server_of(queue: &Queue) -> Result<(String, u16, String)> {
+    let url = validate(queue)?;
+    let host = match url.host_str().unwrap_or_default() {
+        "127.0.0.1" | "[::1]" | "::1" => "localhost".into(),
+        host => host.trim_end_matches('.').to_ascii_lowercase(),
+    };
+    let database = match url.path().trim_matches('/') {
+        "" => "0",
+        database => database,
+    };
+    Ok((host, url.port().unwrap_or(6379), database.into()))
+}
+/// Whether a worker has ever listened on `stream`, waiting up to ten seconds
+/// for one that is just starting. A queue user who may not ask is not refused.
+async fn has_worker(
+    conn: &mut redis::aio::MultiplexedConnection,
+    stream: &str,
+) -> std::result::Result<bool, redis::RedisError> {
+    let start = Instant::now();
+    loop {
+        let groups: std::result::Result<Vec<redis::Value>, _> = redis::cmd("XINFO")
+            .arg("GROUPS")
+            .arg(stream)
+            .query_async(conn)
+            .await;
+        match groups {
+            Ok(groups) if !groups.is_empty() => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.detail().is_some_and(|d| d.contains("no such key")) => {}
+            Err(error) if error.code().is_some() => return Ok(true),
+            Err(error) => return Err(error),
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+/// Store and remove one answer as [`consume`] does, before a request is
+/// taken: a queue user without the right to must not cost a model call.
+async fn may_store_results(
+    conn: &mut redis::aio::MultiplexedConnection,
+    namespace: &str,
+    consumer: &str,
+) -> Result<()> {
+    let task_key = format!("{namespace}:request:{consumer}");
+    let result_key = format!("{namespace}:result:{consumer}");
+    let stored: std::result::Result<(), _> = async {
+        let _: () = conn.set_ex(&task_key, "", 10).await?;
+        let _: redis::Value = redis::cmd("EVAL")
+            .arg(RESULT_LUA)
+            .arg(2)
+            .arg(&task_key)
+            .arg(&result_key)
+            .arg(10)
+            .arg("")
+            .query_async(conn)
+            .await?;
+        conn.del(&[&task_key, &result_key]).await
+    }
+    .await;
+    stored.map_err(|_| {
+        Error::bad(
+            "The queue user cannot store results. Give it the Redis permissions listed in docs/configuration.md",
+        )
+    })
+}
 pub fn configure(store: &Store, workspace: &str, token: &str, args: &Value) -> Result<Value> {
     store.authorized_read(workspace, token, "admin", |db, p| {
         repo(db, p, string(args, "repository_id", 100)?)?;
         Ok(())
     })?;
     let queue: Queue = serde_json::from_value(args["config"].clone())?;
-    validate(&queue)?;
+    let server = server_of(&queue)?;
     store.resolve_credential(workspace, &queue.credential_ref)?;
     store.authorized(workspace, token, "admin", |db, p| {
         let repository = repo(db, p, string(args, "repository_id", 100)?)?;
         let repo_id = s(&repository, "id").to_string();
+        // Projects of one workspace may share a queue and its workers.
         let mut stmt = db.prepare(
-            "SELECT b.config FROM am_backends b WHERE b.kind='redis' AND b.repository_id<>?",
+            "SELECT b.config FROM am_backends b JOIN repo_projects r ON r.id=b.repository_id WHERE b.kind='redis' AND r.workspace_id<>?",
         )?;
-        let mut existing = stmt.query([&repo_id])?;
+        let mut existing = stmt.query([&p.workspace])?;
         while let Some(row) = existing.next()? {
             let cfg_str: String = row.get(0)?;
             if let Ok(other) = serde_json::from_str::<Queue>(&cfg_str)
                 && other.namespace.eq_ignore_ascii_case(&queue.namespace)
+                && server_of(&other).is_ok_and(|other| other == server)
             {
                 return Err(Error::bad(
-                    "Queue namespace is already in use by another project or workspace",
+                    "This queue namespace is not available. Choose another one",
                 ));
             }
         }
@@ -339,6 +416,18 @@ pub async fn generate(
     };
     if length >= 1000 {
         return Err(Error::bad("Distributed queue is full"));
+    }
+    match has_worker(&mut conn, &stream).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(Error::bad(
+                "No queue worker serves this model. Start graphicle redis-worker of the same release with the same model profile",
+            ));
+        }
+        Err(err) => {
+            evict_worker_connection(worker, &pool_key);
+            return Err(queue_error(err));
+        }
     }
     let enqueue_res: std::result::Result<(), _> = redis::pipe()
         .atomic()
@@ -466,9 +555,7 @@ pub async fn consume(
     let secret = hmac_secret(&queue.namespace, password);
     let expected_model_key = model::key(profile);
     let stream = stream_key(&queue.namespace, &expected_model_key);
-    // Frozen consumer-group name: a renamed group would be created at "0" and
-    // re-deliver every entry still in the stream to the workers.
-    let group = "graphicle-inference-v1";
+    let group = GROUP;
     let consumer = id();
     let create: std::result::Result<(), _> = redis::cmd("XGROUP")
         .arg("CREATE")
@@ -483,7 +570,7 @@ pub async fn consume(
     {
         return Err(queue_error(error));
     }
-    const RESULT_LUA: &str = "if redis.call('EXISTS', KEYS[1]) == 1 then return redis.call('SETEX', KEYS[2], tonumber(ARGV[1]), ARGV[2]) else return 0 end";
+    may_store_results(&mut conn, &queue.namespace, &consumer).await?;
     let client = model::client()?;
     let mut processed = 0usize;
     let loop_result: Result<Value> = async {
@@ -662,6 +749,36 @@ pub async fn consume(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queue_server_is_the_same_however_its_address_is_written() {
+        let server = |endpoint: &str| {
+            server_of(&Queue {
+                endpoint: endpoint.into(),
+                namespace: "ns".into(),
+                username: None,
+                credential_ref: "secret:x".into(),
+            })
+            .unwrap()
+        };
+        let one = server("rediss://queue.example.com");
+        for same in [
+            "rediss://QUEUE.example.com:6379/",
+            "rediss://queue.example.com./0",
+        ] {
+            assert_eq!(server(same), one, "{same}");
+        }
+        for other in [
+            "rediss://queue.example.com:6380",
+            "rediss://queue.example.com/1",
+        ] {
+            assert_ne!(server(other), one, "{other}");
+        }
+        assert_eq!(
+            server("redis://127.0.0.1:6379/0"),
+            server("redis://localhost")
+        );
+    }
 
     #[test]
     fn hmac_and_stream_key_reject_tampering() {
