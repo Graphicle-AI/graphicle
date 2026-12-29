@@ -43,7 +43,7 @@ fn checked_graph_path(path: &Path) -> Result<PathBuf> {
 }
 /// `load_graph` without the learning overlay: everything read from graph.json.
 fn read_graph_file(path: &Path) -> Result<Graph> {
-    let b = crate::fsutil::read_local_bounded(path, security::max_graph_file_bytes())
+    let b = crate::fsutil::read_local_bounded(path, security::own_graph_read_limit(path)?)
         .map_err(crate::Error::from)?;
     let mut data = serde_json::from_slice::<Value>(&b).map_err(|e| {
         format!(

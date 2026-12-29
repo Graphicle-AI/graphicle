@@ -78,22 +78,21 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
     let over = crate::security::check_graph_file_size_cap(&path).err();
     let above_cap = over.is_some();
     if let Some(e) = over {
-        if kind != "html" {
-            return Err(e);
-        }
-        out.warn(format!(
-            "warning: {e}; continuing with community aggregation"
-        ));
-    }
-    let bytes = crate::fsutil::read_local_bounded(
-        &path,
-        if above_cap {
-            2 * 1024 * 1024 * 1024
+        if kind == "html" {
+            out.warn(format!(
+                "warning: {e}; continuing with community aggregation"
+            ));
         } else {
-            crate::security::max_graph_file_bytes()
-        },
-    )
-    .map_err(crate::Error::from)?;
+            // The project's own large graph is exported whatever its size.
+            crate::security::check_own_graph_size_cap(&path)?;
+        }
+    }
+    // Over the cap: a file let through above, read to the size it has.
+    let limit = path
+        .metadata()
+        .map_or(0, |m| m.len())
+        .max(crate::security::max_graph_file_bytes());
+    let bytes = crate::fsutil::read_local_bounded(&path, limit).map_err(crate::Error::from)?;
     let mut raw: Value = serde_json::from_slice(&bytes).map_err(crate::Error::from)?;
     stored_paths::drop_remote_sources(&mut raw, &stored_paths::Home::of(dir));
     // A graph.json written before 0.9.92 exports as a newer one does
@@ -114,7 +113,7 @@ pub fn run(a: &Args, out: &mut Output) -> Result<()> {
         g.attributes["hyperedges"] = h;
     }
     let read_sidecar = |p: &Path| -> Value {
-        crate::fsutil::read_local_bounded(p, 16 * 1024 * 1024)
+        crate::fsutil::read_local_bounded(p, crate::security::max_graph_file_bytes())
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .filter(Value::is_object)

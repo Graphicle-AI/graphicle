@@ -398,14 +398,14 @@ pub fn load_graph(path: &Path) -> Result<TerseGraph, String> {
             path.display()
         ));
     }
-    let bytes =
-        match crate::fsutil::read_local_bounded(path, crate::security::max_graph_file_bytes()) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(format!("error: {}", crate::cli::graph_not_found(path)));
-            }
-            Err(e) => return Err(format!("error: could not load graph: {e}")),
-        };
+    let limit = crate::security::own_graph_read_limit(path).map_err(|e| format!("error: {e}"))?;
+    let bytes = match crate::fsutil::read_local_bounded(path, limit) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("error: {}", crate::cli::graph_not_found(path)));
+        }
+        Err(e) => return Err(format!("error: could not load graph: {e}")),
+    };
     let mut raw: Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("error: could not load graph: {e}"))?;
     if !raw.is_object() {

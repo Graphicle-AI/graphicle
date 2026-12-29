@@ -3105,10 +3105,6 @@ fn read_graph(path: &Path) -> Result<Value> {
     security::check_own_graph_size_cap(path)?;
     parse_graph(path)
 }
-/// [`read_graph`] without the size cap: the rebuild's own candidate, which it
-/// wrote moments before. Upstream reads its temporary graph without the cap
-/// too (`json.loads(graph_tmp.read_text())`); the cap guards the existing
-/// graph.json.
 fn read_no_follow_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     let file = crate::fsutil::open_no_follow(path).map_err(crate::Error::from)?;
     let meta = file.metadata().map_err(crate::Error::from)?;
@@ -3157,8 +3153,12 @@ fn read_local_bounded_graph(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// [`read_graph`] without the size cap: the rebuild's own candidate, which it
+/// wrote moments before. Upstream reads its temporary graph without the cap
+/// too (`json.loads(graph_tmp.read_text())`); the cap guards the existing
+/// graph.json.
 fn parse_graph(path: &Path) -> Result<Value> {
-    let b = read_local_bounded_graph(path, 512 << 20)?;
+    let b = read_local_bounded_graph(path, u64::MAX)?;
     let mut v = serde_json::from_slice::<Value>(&b).map_err(|e| {
         format!(
             "Cannot read {}: {e}. Refusing to overwrite; repair the graph and retry.",
@@ -3256,7 +3256,7 @@ impl Candidate {
 /// is not one the stream reader takes ([`stream_candidate`]).
 fn read_candidate(path: &Path, whole: bool) -> Result<Candidate> {
     if !whole {
-        let bytes = read_no_follow_bounded(path, 512 << 20)?;
+        let bytes = read_no_follow_bounded(path, u64::MAX)?;
         if let Some(candidate) = stream_candidate(&bytes) {
             return Ok(candidate);
         }
@@ -3426,7 +3426,7 @@ fn load_stored_graph(
     edges_key: &str,
     aggregate_above: Option<i64>,
 ) -> Result<crate::graph::Graph> {
-    let bytes = read_local_bounded_graph(path, 512 << 20)?;
+    let bytes = read_local_bounded_graph(path, u64::MAX)?;
     let text = String::from_utf8(bytes)
         .map_err(|e| crate::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
     if let Some(limit) = aggregate_above
@@ -4472,7 +4472,9 @@ fn rebuild_inner(path: &Path, out: &Path, o: &RebuildOptions) -> Result<RebuildR
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o600));
+        // A new file's mode (0666 less the umask): `to_json` keeps the mode
+        // of the file it replaces, and graph.json is not private.
+        builder.permissions(fs::Permissions::from_mode(0o666));
     }
     let mut tmp = builder
         .tempfile_in(out)
