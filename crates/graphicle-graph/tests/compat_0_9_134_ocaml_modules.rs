@@ -495,6 +495,16 @@ fn large_and_cyclic_sources_end() {
     let r = one("s.ml", &opens);
     assert!(r.get("error").is_none());
     assert_eq!(resolved(&r), owned(&[("run", "n1499_f")]));
+    let including = |count: usize| {
+        let mut source = String::from("module M0 = struct let f x = x end\n");
+        for i in 1..count {
+            source.push_str(&format!("module M{i} = struct include M{} end\n", i - 1));
+        }
+        source.push_str(&format!("let run () = M{}.f 1\n", count - 1));
+        one("s.ml", &source)
+    };
+    assert_eq!(resolved(&including(100)), owned(&[("run", "m0_f")]));
+    assert!(including(20_000).get("error").is_none());
 }
 
 /// An incremental run gives the graph of a full build.

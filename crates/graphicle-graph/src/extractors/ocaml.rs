@@ -552,8 +552,13 @@ impl<'t> Extractor<'_, 't> {
         if let Some(found) = self.members.get(&key) {
             return found.clone();
         }
+        if self.steps >= MAX_MODULE_STEPS {
+            return None;
+        }
+        self.steps += 1;
         self.members.insert(key.clone(), None); // modules that include each other
         let found = self.find(space, container, name, usize::MAX);
+        self.steps -= 1;
         self.members.insert(key, found.clone());
         found
     }

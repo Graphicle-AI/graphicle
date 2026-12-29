@@ -189,10 +189,11 @@ export class Child extends HttpBase {
 }
 
 /// A cached suffix (`.astro` reads its frontmatter as TypeScript) follows the
-/// rule too, and an entry of the schema before it is not read.
+/// rule too, and the schema moved, so a cached result from before it is not
+/// read.
 #[test]
 fn astro_frontmatter_follows_the_rule_and_the_cache_schema_moved() {
-    assert_eq!(graphicle::cache::AST_CACHE_SCHEMA, 19);
+    const { assert!(graphicle::cache::AST_CACHE_SCHEMA >= 19) };
     let corpus = Corpus::new();
     let paths = write_all(
         &corpus,
