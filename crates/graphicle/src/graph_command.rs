@@ -259,7 +259,9 @@ pub fn project_note(name: &str, id: &str, serve: bool) -> String {
 /// The engine `graphicle graph` runs: `graphicle-graph` in the folder of
 /// `program` (the running program as it was started, then with symbolic
 /// links resolved), else in the first absolute folder of `path` (the `PATH`
-/// variable) that has one. Relative `PATH` entries are skipped.
+/// variable) that has one. Relative `PATH` entries are skipped. In `PATH` it
+/// may be a link (package managers link programs there), beside the program
+/// it is a file of its own.
 pub fn locate(program: Option<&Path>, path: Option<&OsStr>) -> Option<PathBuf> {
     let name = format!("{ENGINE}{}", std::env::consts::EXE_SUFFIX);
     let mut folders: Vec<PathBuf> = vec![];
@@ -269,19 +271,20 @@ pub fn locate(program: Option<&Path>, path: Option<&OsStr>) -> Option<PathBuf> {
             folders.extend(resolved.parent().map(Path::to_path_buf));
         }
     }
-    folders.extend(
-        path.into_iter()
-            .flat_map(std::env::split_paths)
-            .filter(|folder| folder.is_absolute()),
-    );
-    folders
+    let beside = folders
         .into_iter()
         .map(|folder| folder.join(&name))
-        .find(|candidate| runnable(candidate))
+        .filter(|candidate| !candidate.is_symlink());
+    let on_path = path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(&name));
+    beside.chain(on_path).find(|candidate| runnable(candidate))
 }
 
-/// Whether `path`, or the file its links lead to (package managers link
-/// programs into `PATH`), is a program that not everyone may write.
+/// Whether `path`, or the file its links lead to, is a program that not
+/// everyone may write.
 fn runnable(path: &Path) -> bool {
     #[cfg(unix)]
     {
