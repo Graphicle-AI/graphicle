@@ -289,12 +289,9 @@ pub fn plan(
                 r#"{"mcpServers":{}}"#.into(),
             ];
             if extract.is_some() && !images.is_empty() {
-                request.cli_args.extend([
-                    "--tools".into(),
-                    "Read".into(),
-                    "--allowedTools".into(),
-                    "Read".into(),
-                ]);
+                // Not `--allowedTools`, which would let it read every file of
+                // the computer unasked; the pictures' folders are added below.
+                request.cli_args.extend(["--tools".into(), "Read".into()]);
             } else {
                 request.cli_args.extend(["--tools".into(), String::new()]);
             }

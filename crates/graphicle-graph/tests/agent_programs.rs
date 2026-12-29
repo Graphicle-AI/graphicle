@@ -74,7 +74,15 @@ while [ "$folder" != / ]; do
   if [ -e "$folder/.env" ]; then : > "{notes}/found.env"; fi
   folder=$(dirname "$folder")
 done
-for name; do :; done
+[ "$1 $2 $3" = "drive files export" ] || exit 2
+shift 3
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --params) shift 2 ;;
+    -o) name="$2"; shift 2 ;;
+    *) echo "error: unexpected argument '$1' found" >&2; exit 2 ;;
+  esac
+done
 echo "The plan." > "$name"
 "#,
         notes = notes.display()
@@ -152,6 +160,8 @@ fn claude_code_starts_outside_the_project() {
     assert!(has(&["--settings", &own]), "{args:?}");
     let pictures = project.join("pictures").display().to_string();
     assert!(has(&["--add-dir", &pictures]), "{args:?}");
+    assert!(has(&["--tools", "Read"]), "{args:?}");
+    assert!(!has(&["--allowedTools"]), "{args:?}");
     assert!(has(&["--json-schema"]), "{args:?}");
 }
 
@@ -277,6 +287,18 @@ fn an_export_from_google_takes_no_settings_from_the_project() {
     .unwrap();
     assert_eq!(fs::read_to_string(&output).unwrap(), "The plan.\n");
     assert_eq!(found(&notes("path", "gws")), Vec::<String>::new());
+}
+
+#[test]
+fn a_google_document_with_a_resource_key_is_exported() {
+    // The fake program stops at an argument `gws` does not have.
+    let output = WORLD.path("shared-plan.md");
+    graphicle::dispatch(&json!({
+        "operation": "google_workspace", "method": "export", "file_id": "doc-2",
+        "mime": "text/markdown", "path": output, "resource_key": "0-key",
+    }))
+    .unwrap();
+    assert_eq!(fs::read_to_string(&output).unwrap(), "The plan.\n");
 }
 
 #[test]
