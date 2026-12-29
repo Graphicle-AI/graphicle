@@ -138,7 +138,7 @@ store. A data folder with `postgres.json` is always a PostgreSQL store.
 | `GRAPHICLE_DATABASE_POOL` | `32` | Connections each Graphicle process keeps open to the server at most (2 to 1000). Connections are opened when needed and closed after a minute idle |
 | `GRAPHICLE_DATABASE_STATEMENT_TIMEOUT` | `600` | Seconds one statement may run (`statement_timeout`); `0` for no limit. A session left idle inside a transaction for 10 minutes is ended |
 | `GRAPHICLE_DATABASE_SSLROOTCERT` | system roots | A PEM file of the certificate authorities that sign the server's certificate (libpq's `PGSSLROOTCERT` is read too) |
-| `GRAPHICLE_DATABASE_ALLOW_PLAINTEXT` | unset | `1` allows `sslmode=disable` to a server on another machine |
+| `GRAPHICLE_DATABASE_ALLOW_PLAINTEXT` | unset | `1` allows `sslmode=disable` to a server on another machine. It also lets `graphicle extract --postgres DSN` read the schema of such a server without TLS, which is refused otherwise |
 | `GRAPHICLE_NO_WORKER` | unset | `1` or `true` disables the background workflow worker loop in `graphicle serve` and `graphicle open` (same as `graphicle serve --no-worker`; always off under `--read-only`) |
 | `GRAPHICLE_NO_LINK_DRAIN` | unset | `1` or `true` skips draining workspace-wide `link` jobs locally during `graphicle sync` (same as `graphicle sync --no-link`), `build-graph` and `mcp`, leaving them queued for a dedicated `graphicle worker` |
 
@@ -285,10 +285,13 @@ well, it drops the schema too, after a confirmation of its own.
 When serving a team with `graphicle serve --public-origin URL` (see
 [team.md](team.md)), Graphicle enforces additional operator boundaries:
 
-- **Browser sessions and OAuth:** Browser sign-ins store the session in an
-  `HttpOnly; SameSite=Lax` cookie (`__Host-graphicle_session` when
-  `--public-origin` is set, `graphicle_session` otherwise) rather than browser
-  `sessionStorage`. Local `graphicle open` / `serve --open` launches hand
+- **Browser sessions and OAuth:** Browser sign-ins store a random session
+  number in an `HttpOnly; SameSite=Lax` cookie (`__Host-graphicle_session`
+  when `--public-origin` is set, otherwise `graphicle_session_` and the port)
+  rather than browser `sessionStorage`. The number is not the workspace's key
+  and is good on this server only, for 12 hours at most. Signing out ends it,
+  and so does a restart of the server: sign in again after one, for example
+  with `graphicle open`. Local `graphicle open` / `serve --open` launches hand
   off one-time sign-in tickets through a `0600` private HTML redirect file
   inside a `0700` folder in the data folder so tickets never appear on the
   browser command line. Browser OAuth flows bind `/oauth/callback` to an
@@ -324,9 +327,10 @@ When serving a team with `graphicle serve --public-origin URL` (see
 - **Local ONNX models (`local-inference`):** In `--public-origin` mode,
   a workspace's `local_onnx` profiles require `GRAPHICLE_MODEL_DIR` to name the approved
   model root directory; Graphicle confines `file://` model directories inside
-  it. In every mode it refuses a model directory, `MODEL.json` or model
-  asset that is a symbolic link: name the real directory, and copy the files
-  out of a cache that links to them.
+  it, and refuses a model directory, `MODEL.json` or model asset of such a
+  profile that is a symbolic link: name the real directory, and copy the files
+  out of a cache that links to them. Without `--public-origin` links are
+  followed.
 - **Operator-locked profiles:** Set `GRAPHICLE_IGNORE_DB_PROFILES=1` (or
   `true`) to ignore workspace-stored model profiles (`am_model_profiles`) so
   only the operator's `models.json` and environment settings apply (for

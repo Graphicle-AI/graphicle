@@ -906,6 +906,36 @@ fn request_failure(what: &str, error: &reqwest::Error) -> String {
         graphicle::net::with_hint(format!("{what}: {causes}"))
     }
 }
+/// Whether `message` is the error of a model call that a later try may pass:
+/// the provider was busy, failed on its own side or did not answer in time,
+/// or the queue to the workers was away. The words are the ones written here
+/// and in `distributed`: a call that ran on another machine comes back as its
+/// words only.
+pub(crate) fn transient(message: &str) -> bool {
+    if let Some(rest) = message.strip_prefix("Provider returned HTTP ") {
+        let status = rest.split(|c: char| !c.is_ascii_digit()).next();
+        return matches!(
+            status.and_then(|status| status.parse::<u16>().ok()),
+            Some(408 | 429 | 500..=599)
+        );
+    }
+    [
+        "Provider connection timed out",
+        "Provider request timed out",
+        "Could not establish the provider connection",
+        "Provider request failed before a response",
+        "Provider response interrupted",
+        "Embedding provider request failed",
+        "Worker model request timed out",
+        "Distributed inference timed out",
+        "Distributed queue is full",
+        "Queue operation failed",
+        "Queue connection timed out",
+        "Queue authentication or connection failed",
+    ]
+    .iter()
+    .any(|start| message.starts_with(start))
+}
 pub async fn bounded_json(mut response: reqwest::Response) -> Result<Value> {
     if !response.status().is_success() {
         return Err(Error::bad(format!(
@@ -2249,10 +2279,36 @@ pub async fn embed_role(
 mod tests {
     use super::{
         Config, Profile, checked_url, http_hosts, provider_url_with, refusal_message, reply,
-        request_body,
+        request_body, transient,
     };
     use serde_json::{Value, json};
     use std::time::Instant;
+
+    #[test]
+    fn only_a_short_outage_is_transient() {
+        for status in [408, 429, 500, 502, 503, 504, 529] {
+            assert!(transient(&refusal_message(status, b"", None)), "{status}");
+            let body = br#"{"error":{"message":"busy, try later"}}"#;
+            assert!(transient(&refusal_message(status, body, None)), "{status}");
+        }
+        for status in [400, 401, 403, 404, 413, 422] {
+            let body = br#"{"error":{"message":"HTTP 503 is not the reason"}}"#;
+            assert!(!transient(&refusal_message(status, body, None)), "{status}");
+        }
+        assert!(transient(
+            "Provider request timed out; usage may be unknown: operation timed out"
+        ));
+        for message in [
+            "",
+            "upstream timeout",
+            "Provider returned HTTP ",
+            "Provider did not return JSON",
+            "Provider response exceeds 4 MiB",
+            "Distributed result violated model budget bounds",
+        ] {
+            assert!(!transient(message), "{message}");
+        }
+    }
 
     fn profile(protocol: &str, structured: bool) -> Profile {
         serde_json::from_value(

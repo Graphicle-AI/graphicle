@@ -593,6 +593,113 @@ async fn m3a_local_session_map_cookie_logout_and_no_raw_capability_in_json() {
     assert!(hosted_cookie.contains("; Secure"), "{hosted_cookie}");
 }
 
+/// The browser's cookie holds a random number that only this server can read,
+/// under a name that no server on another port of this computer uses; it is
+/// good for nothing after the sign-out.
+#[tokio::test]
+async fn a_browser_session_is_a_random_number_that_ends_with_the_sign_out() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let ws = store.create_workspace("Session").unwrap();
+    let w = s(&ws, "id").to_string();
+    let cap = s(&ws, "capability").to_string();
+    let mut app = App::new(store, model::Config::default(), vec!["localhost".into()]).unwrap();
+    app.address = Some("127.0.0.1:7421".parse().unwrap());
+    let router = api::router(app.clone());
+    let sign_in = |held: String| {
+        let ticket = app
+            .browser_ticket(json!({"workspace": w, "capability": cap, "project": null}))
+            .unwrap();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/local-session")
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header("x-graphicle-request", "1")
+            .header("cookie", held)
+            .body(Body::from(json!({"ticket": ticket}).to_string()))
+            .unwrap();
+        let router = router.clone();
+        async move {
+            let reply = router.oneshot(request).await.unwrap();
+            assert_eq!(reply.status(), 200);
+            let set = reply.headers()[header::SET_COOKIE].to_str().unwrap();
+            set.split(';').next().unwrap().to_owned()
+        }
+    };
+    let read = |held: String| {
+        let request = Request::builder()
+            .method("GET")
+            .uri(format!("/api/workspaces/{w}"))
+            .header("host", "localhost")
+            .header("cookie", held)
+            .body(Body::empty())
+            .unwrap();
+        let router = router.clone();
+        async move { router.oneshot(request).await.unwrap().status() }
+    };
+
+    let first = sign_in("other=1".into()).await;
+    let number = first.strip_prefix("graphicle_session_7421=").unwrap();
+    assert_eq!(number.len(), 43, "{first}");
+    assert!(!first.contains(&cap));
+    assert_eq!(read(first.clone()).await, 200);
+    // A change needs the header that only the server's own pages send.
+    for (sent, status) in [(false, 403), (true, 200)] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/workspaces/{w}/browser-session"))
+            .header("host", "localhost")
+            .header("cookie", first.clone())
+            .header("content-type", "application/json");
+        if sent {
+            request = request.header("x-graphicle-request", "1");
+        }
+        let request = request.body(Body::from("{}")).unwrap();
+        let reply = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), status);
+    }
+    // A number this server did not give, and a session cookie of a server on
+    // another port, open nothing.
+    let unknown = format!("graphicle_session_7421={}", "A".repeat(43));
+    assert_eq!(read(unknown).await, 403);
+    assert_eq!(
+        read(first.replace("_7421=", "_7422=")).await,
+        403,
+        "another port's cookie"
+    );
+    // The sign-in of an extension keeps working beside a number of before.
+    let both = format!(
+        "graphicle_session_7421={}; graphicle_session={cap}",
+        "A".repeat(43)
+    );
+    assert_eq!(read(both).await, 200);
+
+    // A second sign-in of the same browser ends its first session.
+    let second = sign_in(first.clone()).await;
+    assert_ne!(first, second);
+    assert_eq!(read(first).await, 403);
+    assert_eq!(read(second.clone()).await, 200);
+    let sign_out = Request::builder()
+        .method("POST")
+        .uri("/api/local-session/logout")
+        .header("host", "localhost")
+        .header("cookie", second.clone())
+        .header("x-graphicle-request", "1")
+        .body(Body::empty())
+        .unwrap();
+    let reply = router.clone().oneshot(sign_out).await.unwrap();
+    assert_eq!(reply.status(), 200);
+    let cleared: Vec<_> = reply
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|value| value.to_str().unwrap().split(';').next().unwrap())
+        .collect();
+    assert_eq!(cleared, ["graphicle_session_7421=", "graphicle_session="]);
+    assert_eq!(read(second).await, 403);
+}
+
 #[tokio::test]
 async fn m3a_boundary_cookie_explicit_auth_host_case_and_hosted_models() {
     let _hosted_guard = HOSTED_TEST_LOCK.lock().await;
@@ -1098,7 +1205,7 @@ fn m3a_vault_settings_distributed_ssrf_and_handoff_hardening() {
         );
     }
 
-    // `local_inference::fingerprint` refuses symlinked directories and manifests.
+    // `local_inference::fingerprint` reads a linked directory or manifest as the real one.
     #[cfg(unix)]
     {
         let real_model_dir = dir.path().join("real_model");
@@ -1112,7 +1219,17 @@ fn m3a_vault_settings_distributed_ssrf_and_handoff_hardening() {
             "model": "m"
         }))
         .unwrap();
-        assert!(local_inference::fingerprint(&symlink_dir_profile).is_err());
+        let real_profile: model::Profile = serde_json::from_value(json!({
+            "protocol": "local_onnx",
+            "base_url": url::Url::from_directory_path(&real_model_dir).unwrap().as_str(),
+            "model": "m"
+        }))
+        .unwrap();
+        let real = local_inference::fingerprint(&real_profile).unwrap();
+        assert_eq!(
+            local_inference::fingerprint(&symlink_dir_profile).unwrap(),
+            real
+        );
 
         let sym_manifest_dir = dir.path().join("sym_manifest_dir");
         std::fs::create_dir_all(&sym_manifest_dir).unwrap();
@@ -1127,7 +1244,10 @@ fn m3a_vault_settings_distributed_ssrf_and_handoff_hardening() {
             "model": "m"
         }))
         .unwrap();
-        assert!(local_inference::fingerprint(&symlink_manifest_profile).is_err());
+        assert_eq!(
+            local_inference::fingerprint(&symlink_manifest_profile).unwrap(),
+            real
+        );
     }
 }
 
@@ -1254,6 +1374,34 @@ async fn m3a_request_time_hosted_ssrf_and_local_inference_enforcement() {
         }))
         .unwrap();
         assert!(local_inference::validate(&local_profile).is_err());
+    }
+
+    // A hosted server goes on refusing a linked model folder or manifest.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real = dir.path().join("real_model");
+        let manifest = dir.path().join("linked_manifest");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&manifest).unwrap();
+        std::fs::write(real.join("MODEL.json"), b"{}").unwrap();
+        symlink(&real, dir.path().join("linked_model")).unwrap();
+        symlink(real.join("MODEL.json"), manifest.join("MODEL.json")).unwrap();
+        for (folder, refused) in [
+            ("real_model", false),
+            ("linked_model", true),
+            ("linked_manifest", true),
+        ] {
+            let folder = dir.path().join(folder);
+            let profile: model::Profile = serde_json::from_value(json!({
+                "protocol": "local_onnx",
+                "base_url": url::Url::from_directory_path(&folder).unwrap().as_str(),
+                "model": "m"
+            }))
+            .unwrap();
+            let read = local_inference::fingerprint(&profile);
+            assert_eq!(read.is_err(), refused, "{}", folder.display());
+        }
     }
 }
 

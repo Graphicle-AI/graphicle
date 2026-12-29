@@ -350,7 +350,13 @@ pub fn citations(text: &str) -> Vec<Citation> {
 /// [`graphicle::path_guard`]). A link to another place in the folder is
 /// followed, and `folder` itself may be one: the user chose it.
 pub(crate) fn read_in_folder(folder: &Path, path: &str) -> Option<Vec<u8>> {
-    use graphicle::path_guard::{read_local, resolve_missing};
+    graphicle::path_guard::read_local(&in_folder(folder, path)?).ok()
+}
+
+/// Where the file `path` of `folder` really is, by the rule of
+/// [`read_in_folder`].
+fn in_folder(folder: &Path, path: &str) -> Option<PathBuf> {
+    use graphicle::path_guard::resolve_missing;
     use std::path::Component;
     let relative = Path::new(path);
     if !relative
@@ -361,10 +367,7 @@ pub(crate) fn read_in_folder(folder: &Path, path: &str) -> Option<Vec<u8>> {
     }
     let root = resolve_missing(folder).ok()?;
     let real = resolve_missing(&root.join(relative)).ok()?;
-    if !real.starts_with(&root) {
-        return None;
-    }
-    read_local(&real).ok()
+    real.starts_with(&root).then_some(real)
 }
 
 const MAX_TREE_FILE_BYTES: usize = 16 * 1024 * 1024;
@@ -383,7 +386,8 @@ impl Tree {
         }
     }
 
-    /// The number of lines of `path`, if it is a regular non-symlink file inside the tree.
+    /// The number of lines of `path`, if it is a regular file inside the tree
+    /// or a link to one there.
     pub fn lines(&mut self, path: &str) -> Option<usize> {
         use std::io::Read;
         if let Some(hit) = self.lines.get(path) {
@@ -400,12 +404,7 @@ impl Tree {
             if relative.is_absolute() || path.split(['/', '\\']).any(|part| part == "..") {
                 return None;
             }
-            let rel = crate::store::path(path).ok()?;
-            let joined = folder.join(rel);
-            if graphicle::path_guard::link_points_remote(&joined) {
-                return None;
-            }
-            let target = crate::agent_files::ensure_within_root(folder, &joined, false).ok()?;
+            let target = in_folder(folder, crate::store::path(path).ok()?)?;
             let mut opts = std::fs::OpenOptions::new();
             opts.read(true);
             #[cfg(unix)]
@@ -1316,10 +1315,9 @@ mod tests {
         symlink(format!("/{}", private.display()), folder.join("away.md")).unwrap();
         let mut tree = Tree::new(Some(folder.clone()));
         assert_eq!(tree.lines("real.md"), Some(2));
-        // `read_in_folder` allows intra-folder links while `Tree::lines`
-        // refuses leaf symlinks (`O_NOFOLLOW`) as well as escaping/remote links.
+        // Both follow a link to a file of the folder, and no other link.
         assert!(read_in_folder(&folder, "docs/inside.md").is_some());
-        assert_eq!(tree.lines("docs/inside.md"), None);
+        assert_eq!(tree.lines("docs/inside.md"), Some(2));
         for path in ["docs/outside.md", "linked/private.md", "away.md"] {
             assert_eq!(read_in_folder(&folder, path), None, "{path}");
             assert_eq!(tree.lines(path), None, "{path}");

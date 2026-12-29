@@ -470,6 +470,101 @@ fn finish_job_and_expire_leases_refuse_retry_for_unknown_usage_and_started() {
     assert_eq!(state_of("job-clean"), "retry");
 }
 
+/// A job whose model call met a short outage runs again; one whose call was
+/// refused, or ended without a known bill for another reason, does not.
+#[test]
+fn a_job_is_retried_after_a_short_outage_only() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let ws = store.create_workspace("Outage").unwrap();
+    let workspace = s(&ws, "id").to_string();
+    let owner = s(&ws, "capability").to_string();
+    let owner_hash = graphicle_memory::text::sha256(owner.as_bytes());
+    let repo = s(
+        &store
+            .register(&workspace, &owner, &json!({"project_key":"o","name":"o"}))
+            .unwrap(),
+        "id",
+    )
+    .to_string();
+    let db = store.connect().unwrap();
+    let running = |job: &str, attempt: i64, until: &str| {
+        db.execute(
+            "INSERT INTO am_jobs(id,repository_id,kind,input_hash,state,payload,principal_hash,attempt,max_attempts,lease_token,lease_until,not_before,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![
+                job, &repo, "reflect", format!("ih-{job}"), "running", "{}", &owner_hash,
+                attempt, 3, format!("lease-{job}"), until, "2000-01-01T00:00:00Z",
+                "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"
+            ],
+        )
+        .unwrap();
+    };
+    let call = |job: &str, state: &str, error: &str| {
+        db.execute(
+            "INSERT INTO am_call_reservations(id,job_id,request_hash,state,input_reserved,output_reserved,error,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            params![
+                format!("call-{job}"), job, format!("rh-{job}"), state, 10, 0, error,
+                "2026-01-01T00:00:00Z"
+            ],
+        )
+        .unwrap();
+    };
+    let state_of = |job: &str| -> String {
+        db.query_row("SELECT state FROM am_jobs WHERE id=?", [job], |r| r.get(0))
+            .unwrap()
+    };
+    for (job, attempt, error, after) in [
+        ("limit", 1, "Provider returned HTTP 429: slow down", "retry"),
+        ("server", 2, "Provider returned HTTP 503", "retry"),
+        (
+            "timeout",
+            1,
+            "Provider request timed out; usage may be unknown",
+            "retry",
+        ),
+        ("last", 3, "Provider returned HTTP 503", "failed"),
+        (
+            "refused",
+            1,
+            "Provider returned HTTP 400: no such",
+            "failed",
+        ),
+        ("no-json", 1, "Provider did not return JSON", "failed"),
+    ] {
+        running(job, attempt, "2099-01-01T00:00:00Z");
+        call(job, "unknown_usage", error);
+        let leased = Job {
+            id: job.into(),
+            repository: repo.clone(),
+            workspace: workspace.clone(),
+            principal_hash: owner_hash.clone(),
+            lease: format!("lease-{job}"),
+            kind: "reflect".into(),
+            payload: json!({}),
+        };
+        store.finish_job(&leased, Err(Error::bad(error))).unwrap();
+        assert_eq!(state_of(job), after, "{job}");
+    }
+    // Workers that stopped: the calls of an earlier run decide the same way.
+    running("stopped-limit", 2, "2000-01-01T00:00:00Z");
+    call(
+        "stopped-limit",
+        "unknown_usage",
+        "Provider returned HTTP 429",
+    );
+    running("stopped-refused", 2, "2000-01-01T00:00:00Z");
+    call(
+        "stopped-refused",
+        "unknown_usage",
+        "Provider returned HTTP 400",
+    );
+    running("stopped-last", 3, "2000-01-01T00:00:00Z");
+    store.peek_ready_kind().unwrap();
+    assert_eq!(state_of("stopped-limit"), "retry");
+    assert_eq!(state_of("stopped-refused"), "failed");
+    assert_eq!(state_of("stopped-last"), "failed");
+}
+
 #[test]
 fn link_job_aborts_early_without_doc_links_on_lease_conflict() {
     let dir = TempDir::new().unwrap();

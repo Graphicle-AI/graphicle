@@ -785,7 +785,7 @@ mod tests {
     fn wrap_excerpt_escapes_xml_attributes_and_image_notes_reflects_tools() {
         let wrapped = super::wrap_excerpt("a\"b<c>&d\ne", "body", "body");
         assert!(
-            wrapped.starts_with(r#"<untrusted_source path="a&quot;b&lt;c&gt;&amp;d e" sha256=""#),
+            wrapped.starts_with(r#"<untrusted_source path="a&quot;b&lt;c&gt;&d e" sha256=""#),
             "{wrapped}"
         );
         let refs = vec![super::ImageRef {

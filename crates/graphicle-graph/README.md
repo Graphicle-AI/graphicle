@@ -267,7 +267,26 @@ Without `bedrock` and `transcription`, the `bedrock` backend and transcription
 report that the build omits them. The `info` operation reports the enabled
 build features. External integrations still need their own credentials and
 services: URL media download needs yt-dlp, and the optional Claude CLI backend
-needs that program installed.
+needs that program installed. yt-dlp uses the proxy that `HTTPS_PROXY`,
+`HTTP_PROXY` or `ALL_PROXY` names (with `NO_PROXY`), and none that only the
+system's settings name.
+
+`GRAPHICLE_CLAUDE_CLI_ARGS` gives the Claude CLI backend extra flags, quoted
+as in a shell (`--effort low`). A flag that would change what the program may
+do, what it reads or the form of its answer stops the call with a message:
+
+- permissions and tools: `--dangerously-skip-permissions`,
+  `--allow-dangerously-skip-permissions`, `--permission-mode`,
+  `--permission-prompt-tool`, `--tools`, `--allowed-tools`,
+  `--disallowed-tools` (also written `--allowedTools`, `--disallowedTools`),
+  `--exec`, `--eval`;
+- what it loads: `--add-dir`, `--setting-sources`, `--plugin-dir`, and
+  `--mcp-config` with any server in it;
+- the instructions: `--system-prompt`, `--append-system-prompt`,
+  `--system-prompt-file`, `--append-system-prompt-file`;
+- the form of the call: `--output-format`, `--input-format`, `--json-schema`;
+- earlier conversations: `--resume`, `-r`, `--continue`, `-c`,
+  `--fork-session`, `--session-id`.
 
 `--no-default-features --features precise-js` builds the core engine: no
 Bedrock SDK, jieba or whisper.cpp, and the ten long-tail grammars (Verilog,

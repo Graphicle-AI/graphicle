@@ -25,11 +25,15 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const LOCAL_SESSION_TICKET_TTL: Duration = Duration::from_secs(180);
 const MAX_LOCAL_SESSIONS: usize = 64;
 const MAX_LOCAL_SESSIONS_PER_WORKSPACE: usize = 8;
+/// How long a browser stays signed in, by the clock.
+const BROWSER_SESSION_TTL: Duration = Duration::from_secs(43_200);
+/// Browsers signed in at one time; one more ends the oldest session.
+const MAX_BROWSER_SESSIONS: usize = 1024;
 
 #[derive(Clone)]
 pub struct LocalSessionEntry {
@@ -37,6 +41,20 @@ pub struct LocalSessionEntry {
     workspace: String,
     project: Option<String>,
     capability: String,
+}
+
+/// What the random number in a browser's session cookie stands for.
+struct BrowserSession {
+    created: SystemTime,
+    capability: String,
+}
+impl BrowserSession {
+    fn open(&self) -> bool {
+        // An error is a clock set back since then: the session is new.
+        self.created
+            .elapsed()
+            .map_or(true, |age| age < BROWSER_SESSION_TTL)
+    }
 }
 
 #[derive(Clone)]
@@ -50,6 +68,9 @@ pub struct App {
     pub mcp: McpOptions,
     pub public_origin: Option<String>,
     pub local_sessions: Arc<Mutex<HashMap<String, LocalSessionEntry>>>,
+    /// The browsers signed in here, by the hash of the number in their
+    /// cookie. In memory only: a server that starts anew has none.
+    browser_sessions: Arc<Mutex<HashMap<String, BrowserSession>>>,
     /// The secret of a local `serve`: `/health?challenge=`
     /// answers with a proof of it ([`crate::terminal::server_proof`]), so
     /// that `graphicle open` signs in only to the server of its own data
@@ -70,6 +91,7 @@ impl App {
             mcp: McpOptions::default(),
             public_origin: None,
             local_sessions: Arc::new(Mutex::new(HashMap::new())),
+            browser_sessions: Arc::new(Mutex::new(HashMap::new())),
             instance_secret: None,
             jobs: Default::default(),
             address: None,
@@ -91,6 +113,79 @@ impl App {
         Arc::make_mut(&mut self.allowed_hosts).push(host);
         self.public_origin = Some(origin);
         Ok(self)
+    }
+    /// The names a session cookie may have here, the one this server gives
+    /// first. Browsers send a cookie to every port of a host, so a local
+    /// server's own name holds its port; an extension's sign-in uses the
+    /// name without one.
+    fn session_cookie_names(&self) -> Vec<String> {
+        let name = session_cookie_name(self.public_origin.is_some());
+        match self.address {
+            Some(address) if self.public_origin.is_none() => {
+                vec![format!("{name}_{}", address.port()), name.into()]
+            }
+            _ => vec![name.into()],
+        }
+    }
+    /// Sign a browser in: the random number for its cookie, which stands for
+    /// `capability` on this server until the session ends.
+    fn start_browser_session(&self, capability: String) -> Result<String> {
+        let mut raw = [0u8; 32];
+        OsRng.fill_bytes(&mut raw);
+        let number = URL_SAFE_NO_PAD.encode(raw);
+        let mut sessions = self
+            .browser_sessions
+            .lock()
+            .map_err(|_| Error::bad("Session lock unavailable"))?;
+        sessions.retain(|_, session| session.open());
+        if sessions.len() >= MAX_BROWSER_SESSIONS
+            && let Some(oldest) = sessions
+                .iter()
+                .min_by_key(|(_, session)| session.created)
+                .map(|(hash, _)| hash.clone())
+        {
+            sessions.remove(&oldest);
+        }
+        sessions.insert(
+            graphicle_memory::text::sha256(number.as_bytes()),
+            BrowserSession {
+                created: SystemTime::now(),
+                capability,
+            },
+        );
+        Ok(number)
+    }
+    /// What a request's session cookie stands for: the credential of a
+    /// browser signed in here, else the cookie's own value, which may be the
+    /// session token of an installed extension.
+    fn session_credential(&self, headers: &HeaderMap) -> Option<String> {
+        let names = self.session_cookie_names();
+        let held: Vec<&str> = names
+            .iter()
+            .filter_map(|name| cookie(headers, name))
+            .collect();
+        let sessions = self.browser_sessions.lock().ok()?;
+        held.iter()
+            .find_map(|value| {
+                sessions
+                    .get(&graphicle_memory::text::sha256(value.as_bytes()))
+                    .filter(|session| session.open())
+                    .map(|session| session.capability.clone())
+            })
+            .or_else(|| held.last().map(|value| value.to_string()))
+    }
+    /// End the sessions whose numbers the request's cookies hold.
+    fn end_browser_sessions(&self, headers: &HeaderMap) -> Result<()> {
+        let mut sessions = self
+            .browser_sessions
+            .lock()
+            .map_err(|_| Error::bad("Session lock unavailable"))?;
+        for name in self.session_cookie_names() {
+            if let Some(value) = cookie(headers, &name) {
+                sessions.remove(&graphicle_memory::text::sha256(value.as_bytes()));
+            }
+        }
+        Ok(())
     }
     pub fn browser_ticket(&self, session: Value) -> Result<String> {
         let workspace = string(&session, "workspace", 100)?.to_owned();
@@ -579,9 +674,7 @@ async fn boundary(State(app): State<App>, mut request: Request<Body>, next: Next
     // the host check stays.
     let cross_site = request.method() == axum::http::Method::POST
         && crate::extension::installed().cross_site_post(request.uri().path());
-    let cookie_name = session_cookie_name(app.public_origin.is_some());
-    if !cross_site && let Some(cookie) = cookie(request.headers(), cookie_name).map(str::to_string)
-    {
+    if !cross_site && let Some(credential) = app.session_credential(request.headers()) {
         let explicit = request
             .headers()
             .get(header::AUTHORIZATION)
@@ -609,7 +702,7 @@ async fn boundary(State(app): State<App>, mut request: Request<Body>, next: Next
             )
                 .into_response();
         }
-        if !explicit && let Ok(value) = header::HeaderValue::from_str(&cookie) {
+        if !explicit && let Ok(value) = header::HeaderValue::from_str(&credential) {
             request
                 .headers_mut()
                 .insert("x-graphicle-browser-session", value);
@@ -822,6 +915,7 @@ async fn health(
 async fn local_session(
     State(app): State<App>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     Json(args): Json<Value>,
 ) -> Result<Response> {
     // A browser's command line, with the ticket in its address, can be read
@@ -842,15 +936,19 @@ async fn local_session(
     let workspace = entry.workspace.clone();
     let capability = entry.capability.clone();
     crate::product::blocking(move || store.workspace(&workspace, &capability).map(|_| ())).await?;
-    let name = session_cookie_name(app.public_origin.is_some());
+    // The new cookie takes the place of the one this browser held.
+    app.end_browser_sessions(&headers)?;
+    let number = app.start_browser_session(entry.capability)?;
+    let names = app.session_cookie_names();
+    let name = &names[0];
     let secure = if app.public_origin.is_some() {
         "; Secure"
     } else {
         ""
     };
     let set_cookie = format!(
-        "{name}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200{secure}",
-        entry.capability
+        "{name}={number}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{secure}",
+        BROWSER_SESSION_TTL.as_secs()
     );
     let mut response = Json(json!({
         "workspace": entry.workspace,
@@ -867,18 +965,20 @@ async fn local_session_logout(State(app): State<App>, headers: HeaderMap) -> Res
     if headers.get("x-graphicle-request").is_none_or(|v| v != "1") {
         return Err(Error::denied());
     }
-    let name = session_cookie_name(app.public_origin.is_some());
+    app.end_browser_sessions(&headers)?;
     let secure = if app.public_origin.is_some() {
         "; Secure"
     } else {
         ""
     };
-    let set_cookie = format!("{name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}");
     let mut response = Json(json!({"signed_out": true})).into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        header::HeaderValue::from_str(&set_cookie).map_err(|_| Error::denied())?,
-    );
+    for name in app.session_cookie_names() {
+        let set_cookie = format!("{name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}");
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            header::HeaderValue::from_str(&set_cookie).map_err(|_| Error::denied())?,
+        );
+    }
     Ok(response)
 }
 async fn browser_session(

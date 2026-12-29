@@ -304,6 +304,54 @@ fn a_google_document_with_a_resource_key_is_exported() {
     assert_eq!(fs::read_to_string(&output).unwrap(), "The plan.\n");
 }
 
+/// A proxy set in the environment reaches yt-dlp; without one yt-dlp is told
+/// to use none, whatever the system's settings name.
+#[test]
+fn yt_dlp_uses_a_proxy_only_when_the_user_set_one() {
+    let notes = notes("path", "yt-dlp-proxy");
+    fs::create_dir_all(&notes).unwrap();
+    let program = WORLD.path("path/yt-dlp-proxy");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "{notes}/args"
+printf '%s|%s|%s\n' "$HTTPS_PROXY" "$NO_PROXY" "$http_proxy" > "{notes}/env"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --paths) folder="$2"; shift 2 ;;
+    --output) name="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+echo sound > "$folder/${{name%.*}}.mp3"
+echo '{{"ext":"mp3"}}'
+"#,
+        notes = notes.display()
+    );
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let proxy = "http://proxy.example:3128";
+    for (folder, https, none, seen) in [
+        ("proxied", proxy, "intern.example", true),
+        ("direct", "", "intern.example", false),
+    ] {
+        graphicle::dispatch(&json!({
+            "operation": "transcribe", "function": "download_audio", "execute": true,
+            "url": "https://8.8.8.8/proxied.mp3", "output_dir": WORLD.path(folder),
+            "env": {"GRAPHICLE_YT_DLP": program, "HTTPS_PROXY": https, "NO_PROXY": none},
+        }))
+        .unwrap();
+        let env = fs::read_to_string(notes.join("env")).unwrap();
+        let args = args(&notes);
+        let told = args.iter().any(|arg| arg == "--proxy");
+        assert_eq!(told, !seen, "{folder}: {args:?}");
+        if seen {
+            assert_eq!(env, format!("{proxy}|{none}|\n"));
+        } else {
+            assert_eq!(env, "||\n");
+        }
+    }
+}
+
 #[test]
 fn yt_dlp_gets_only_options_it_has() {
     // The fake program stops at an option yt-dlp does not have, as yt-dlp
