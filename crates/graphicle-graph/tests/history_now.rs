@@ -17,7 +17,7 @@ fn now_can_be_set() {
     for no_time in ["", "yesterday", "0001-01-01T00:00:00+02:00"] {
         set(no_time);
         let now = now_iso();
-        assert!(now > "2026".to_owned() && now.ends_with("+00:00"), "{now}");
+        assert!(now.as_str() > "2026" && now.ends_with("+00:00"), "{now}");
         assert!(!now.starts_with("2030"), "{now}");
     }
 }
