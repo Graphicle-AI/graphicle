@@ -1903,7 +1903,7 @@ pub(crate) fn prepare_context_core(
         IncludeTests::Yes => false,
         IncludeTests::No => true,
         IncludeTests::Auto => {
-            let named = question_names_tests(question);
+            let named = question_names_tests(query);
             test_files["question_names_tests"] = json!(named);
             !named
         }
