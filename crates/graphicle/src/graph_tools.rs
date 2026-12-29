@@ -59,7 +59,7 @@ use graphicle_memory::graph::span;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, TryLockError},
 };
 
 /// The engine's navigation tools the unified server publishes, Graphify's
@@ -338,7 +338,13 @@ pub fn resident(db: &Connection, repository: &str, episode: &str) -> Result<Arc<
     }
     let graph = graph_projection::load(db, repository, episode)?;
     let shard = build_lock(repository, episode);
-    let _building = shard.lock().unwrap_or_else(PoisonError::into_inner);
+    // Never waited for: the build that holds it may need a connection
+    // ([`load_resident`]), and this call holds one.
+    let _building = match shard.try_lock() {
+        Err(TryLockError::WouldBlock) => None,
+        Err(TryLockError::Poisoned(lock)) => Some(lock.into_inner()),
+        Ok(lock) => Some(lock),
+    };
     if let Some(found) = held(repository, episode) {
         return Ok(found);
     }
@@ -1351,6 +1357,67 @@ mod tests {
     /// the pull-request tools' GitHub `repo` becomes `github_repo` (also in
     /// `required`), the navigation tools gain `repo` and `as_of`, and every
     /// schema is strict.
+    /// A reader that holds a connection never waits for another call's
+    /// build of the same episode, which may itself be waiting for one.
+    #[test]
+    fn a_reader_does_not_wait_for_a_build_with_its_connection_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let ws = store.create_workspace("Builds").unwrap();
+        let (workspace, key) = (s(&ws, "id"), s(&ws, "capability"));
+        let registered = store
+            .register(workspace, key, &json!({"project_key":"p","name":"p"}))
+            .unwrap();
+        let repo = s(&registered, "id").to_string();
+        let text = "def alpha():\n    return 1\n";
+        let status = store
+            .project_status(workspace, key, &json!({"repository_id":repo}))
+            .unwrap();
+        let begin = store
+            .sync_prepare(
+                workspace,
+                key,
+                &json!({"repository_id":repo,"expected_snapshot":status["repository"]["snapshot"],
+                    "manifest":[{"path":"a.py","sha256":graphicle_memory::text::sha256(text.as_bytes()),
+                        "bytes":text.len()}]}),
+            )
+            .unwrap();
+        let sync = &begin["sync_id"];
+        store
+            .sync_upload(
+                workspace,
+                key,
+                &json!({"repository_id":repo,"sync_id":sync,
+                    "files":[{"path":"a.py","content":text}]}),
+            )
+            .unwrap();
+        store
+            .sync_commit(
+                workspace,
+                key,
+                &json!({"repository_id":repo,"sync_id":sync}),
+            )
+            .unwrap();
+        crate::jobs::drain_projection(&store, &repo).unwrap();
+        let episode = store
+            .read(|db| graph_projection::current_episode(db, &repo))
+            .unwrap();
+        let shard = build_lock(&repo, &episode);
+        let building = shard.lock().unwrap();
+        let (done, answer) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn({
+            let (store, repo, episode) = (store.clone(), repo.clone(), episode.clone());
+            move || {
+                let found = store.read(|db| resident(db, &repo, &episode));
+                let _ = done.send(found.is_ok());
+            }
+        });
+        let answered = answer.recv_timeout(std::time::Duration::from_secs(60));
+        drop(building);
+        reader.join().unwrap();
+        assert_eq!(answered, Ok(true), "the reader waited for the build");
+    }
+
     #[test]
     fn engine_specs_are_rewritten_for_the_unified_server() {
         let navigation = published(
