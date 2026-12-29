@@ -500,18 +500,25 @@ fn large_and_cyclic_sources_end() {
 /// An incremental run gives the graph of a full build.
 #[test]
 fn an_incremental_run_matches_a_full_build() {
+    let user = "let go () = Geo.area 1\nlet apply f x = f x\n";
+    let edited = format!("{user}(* edited *)\n");
     matches_full_build(
         &[
             ("shapes.ml", SIBLINGS),
-            ("use.ml", "let go () = Geo.area 1\nlet apply f x = f x\n"),
+            ("geo.ml", "let area x = x\nlet f x = x\n"),
+            ("use.ml", user),
         ],
         &[
-            &[("geo.ml", Some("let area x = x\nlet f x = x\n"))],
+            &[("use.ml", Some(&edited))],
             &[(
                 "shapes.ml",
                 Some("module Circle = struct let create r = r end\n"),
             )],
-            &[("geo.ml", Some("module Inner = struct let area x = x end\n"))],
+            &[
+                ("geo.ml", Some("module Inner = struct let area x = x end\n")),
+                ("use.ml", Some(user)),
+            ],
+            &[("use.ml", Some(&edited))],
         ],
     );
 }

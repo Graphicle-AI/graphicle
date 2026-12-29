@@ -337,17 +337,17 @@ fn an_incremental_run_matches_a_full_build() {
     let edited = format!("{CONTROLLER}// edited\n");
     matches_full_build(
         &[
-            ("Service.scala", SERVICE),
-            ("Controller.scala", CONTROLLER),
-            ("Unrelated.scala", UNRELATED),
+            ("src/Service.scala", SERVICE),
+            ("src/Controller.scala", CONTROLLER),
+            ("src/Unrelated.scala", UNRELATED),
         ],
         &[
-            &[("Controller.scala", Some(&edited))],
+            &[("src/Controller.scala", Some(&edited))],
             &[(
-                "Service.scala",
+                "src/Service.scala",
                 Some("trait Service { def post(i: Int): Int }\n"),
             )],
-            &[("Unrelated.scala", None)],
+            &[("src/Unrelated.scala", None)],
         ],
     );
 }
