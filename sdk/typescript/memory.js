@@ -355,6 +355,7 @@ function queryOf(value) {
 function reading(method, values) {
   if (given(values.filters) && !isObject(values.filters)) throw new TypeError("filters must be an object");
   const filters = {...values.filters};
+  const present = SCOPES.filter(key => filters[key] === "*" && !given(values[key]));
   for (const key of SCOPES) {
     if (!given(values[key])) continue;
     if (given(filters[key]) && strip(String(filters[key])) !== strip(String(values[key]))) {
@@ -362,8 +363,8 @@ function reading(method, values) {
     }
     filters[key] = values[key];
   }
-  // An id with operators ({run_id: {in: [...]}}) is a condition, not the scope.
-  const ids = SCOPES.filter(key => !isObject(filters[key]));
+  // An id with operators ({run_id: {in: [...]}}) or a filter "*" is a condition, not the scope.
+  const ids = SCOPES.filter(key => !present.includes(key) && !isObject(filters[key]));
   const scope = scopeOf(Object.fromEntries(ids.map(key => [key, filters[key]])));
   for (const key of ids) delete filters[key];
   if (!Object.keys(scope).length) {
