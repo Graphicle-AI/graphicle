@@ -115,6 +115,10 @@ impl Extension for Probe {
             )
             .route("/probe/form", post(session_seen))
             .route("/probe/other", post(session_seen))
+            .route(
+                "/probe/body",
+                post(|body: axum::body::Bytes| async move { Json(json!({"bytes":body.len()})) }),
+            )
     }
     fn cross_site_post(&self, path: &str) -> bool {
         path == "/probe/form"
@@ -729,6 +733,27 @@ async fn extension_routes_sit_inside_the_host_boundary() {
     );
     let body = to_bytes(script.into_body(), 4096).await.unwrap();
     assert_eq!(&body[..], b"window.graphicleProbe = true;");
+}
+
+#[tokio::test]
+async fn an_extension_route_without_a_limit_of_its_own_takes_a_large_body() {
+    let f = Fixture::new();
+    let router = api::router(f.app());
+    let post = |bytes: usize| {
+        Request::post("/probe/body")
+            .header(header::HOST, "localhost")
+            .body(Body::from(vec![b'x'; bytes]))
+            .unwrap()
+    };
+    let reply = router.clone().oneshot(post(2 * 1024 * 1024)).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    let body = to_bytes(reply.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"bytes":2 * 1024 * 1024})
+    );
+    let reply = router.oneshot(post(25 * 1024 * 1024)).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
 #[tokio::test]

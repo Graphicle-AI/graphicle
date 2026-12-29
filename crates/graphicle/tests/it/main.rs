@@ -27,6 +27,7 @@ mod ask;
 mod async_requests;
 mod auto_observe;
 mod backends;
+mod busy_server;
 mod cache_review;
 mod capture;
 mod capture_clients;

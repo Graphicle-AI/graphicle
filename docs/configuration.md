@@ -349,6 +349,15 @@ When serving a team with `graphicle serve --public-origin URL` (see
   the tokens of its connected accounts included. Past that, a new one is
   refused until another is removed; renewing a connected account's tokens is
   not.
+- **Requests at once and their time** (on a server of any kind):
+  `GRAPHICLE_HTTP_MAX_CONCURRENT` (16 to 4096, default 256) is how many
+  requests the server works on at once. A further one waits up to five
+  seconds, then gets status 503; `/health` always answers.
+  `GRAPHICLE_HTTP_TIMEOUT_SECS` (10 to 3600) is how long any request may take
+  before it gets status 504. Without it the limit is five minutes, and one
+  hour for MCP, project commands, graph projection and linking, memory
+  export, import and deletion, and the routes of an extension. The work goes
+  on after a 504, so look at its result before you send the request again.
 
 ## Models
 
