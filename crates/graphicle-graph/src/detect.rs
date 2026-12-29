@@ -215,7 +215,7 @@ impl Detector {
                                 };
                                 if is_dir {
                                     dirs.push(path);
-                                } else if (!ty::contains_ignore_ascii_case(
+                                } else if (!ty::contains(
                                     "_SKIP_FILES",
                                     &entry.file_name().to_string_lossy(),
                                 )
@@ -477,7 +477,7 @@ impl Detector {
                     // These lock files can move JS/TS edges without changing
                     // source bytes: tracked for the manifest, outside the
                     // corpus (Graphify 0.9.122, #5533).
-                    if ty::contains_ignore_ascii_case(
+                    if ty::contains(
                         "_SKIP_FILES",
                         &p.file_name().unwrap_or_default().to_string_lossy(),
                     ) && crate::watch::is_resolution_input(p)

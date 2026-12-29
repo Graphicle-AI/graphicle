@@ -2071,7 +2071,7 @@ impl IgnoreState {
             return Ok(false);
         };
         let parts = rel.components().collect::<Vec<_>>();
-        if detect_types::contains_ignore_ascii_case(
+        if detect_types::contains(
             "_SKIP_FILES",
             &path.file_name().unwrap_or_default().to_string_lossy(),
         ) || detect_types::is_installed_rule_file(&path)
