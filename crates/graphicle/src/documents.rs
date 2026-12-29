@@ -1262,15 +1262,9 @@ pub fn extract(name: &str, bytes: &[u8]) -> Result<Value> {
         .stderr(std::process::Stdio::null());
     #[cfg(unix)]
     {
-        #[cfg(target_os = "linux")]
-        let as_limit: libc::rlim_t = (limits.document_bytes as u64)
-            .saturating_add(limits.archive_bytes as u64)
-            .saturating_mul(2)
-            .clamp(WORKER_MEMORY as u64, 8 * 1024 * 1024 * 1024)
-            as libc::rlim_t;
         use std::os::unix::process::CommandExt;
         unsafe {
-            command.pre_exec(move || {
+            command.pre_exec(|| {
                 let cpu = libc::rlimit {
                     rlim_cur: 30,
                     rlim_max: 30,
@@ -1281,8 +1275,8 @@ pub fn extract(name: &str, bytes: &[u8]) -> Result<Value> {
                 #[cfg(target_os = "linux")]
                 {
                     let memory = libc::rlimit {
-                        rlim_cur: as_limit,
-                        rlim_max: as_limit,
+                        rlim_cur: WORKER_MEMORY as libc::rlim_t,
+                        rlim_max: WORKER_MEMORY as libc::rlim_t,
                     };
                     if libc::setrlimit(libc::RLIMIT_AS, &memory) != 0 {
                         return Err(std::io::Error::last_os_error());
