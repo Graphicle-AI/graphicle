@@ -108,11 +108,12 @@ pub fn neutralise_sentinels(text: &str) -> String {
 pub fn wrap_untrusted(rel: &str, content: &str) -> String {
     wrap_excerpt(rel, content, content)
 }
+/// A path as the value of an attribute. `&` stays as it is: the model repeats
+/// the path as `source_file`, and `R&amp;D.md` names no file.
 fn escape_xml_attr(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            '&' => out.push_str("&amp;"),
             '"' => out.push_str("&quot;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
@@ -772,6 +773,12 @@ mod tests {
                 path.display()
             )]
         );
+    }
+
+    #[test]
+    fn an_ampersand_in_a_path_stays() {
+        let wrapped = super::wrap_excerpt("notes/R&D.md", "body", "body");
+        assert!(wrapped.contains(r#"path="notes/R&D.md""#), "{wrapped}");
     }
 
     #[test]
