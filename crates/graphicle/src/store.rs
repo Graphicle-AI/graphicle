@@ -728,10 +728,8 @@ fn run_migrations(db: &Connection) -> Result<()> {
         db.execute_batch(
             "CREATE INDEX IF NOT EXISTS am_work_state_shared ON am_work_state(repository_id,id) WHERE memory_namespace IS NULL;
              CREATE INDEX IF NOT EXISTS am_work_state_ns ON am_work_state(repository_id,memory_namespace,id) WHERE memory_namespace IS NOT NULL;
-             CREATE INDEX IF NOT EXISTS gf_stale_id_pattern ON gf_stale(workspace,kind,id text_pattern_ops);
              CREATE INDEX IF NOT EXISTS gf_stale_id_c ON gf_stale(workspace,id COLLATE \"C\");
              CREATE INDEX IF NOT EXISTS gf_stale_kind_id_c ON gf_stale(workspace,kind,id COLLATE \"C\");
-             CREATE INDEX IF NOT EXISTS gf_dependencies_dep_pattern ON gf_dependencies(workspace,dependent_kind,dependent_id text_pattern_ops);
              CREATE INDEX IF NOT EXISTS gf_dependencies_dep_c ON gf_dependencies(workspace,dependent_kind,dependent_id COLLATE \"C\");",
         )?;
     }
@@ -832,7 +830,11 @@ pub fn migrate_pool(pool: &Arc<crate::db::Database>) -> Result<()> {
         check_reader(&tx)?;
         if !schema_current(&tx, &digest)? {
             let db: &Connection = &tx;
-            db.execute_batch("SET LOCAL client_min_messages = warning")?;
+            // The indexes of a large store can take longer to build than any
+            // one query may run.
+            db.execute_batch(
+                "SET LOCAL client_min_messages = warning; SET LOCAL statement_timeout = 0",
+            )?;
             db.execute_batch(include_str!("functions.sql"))?;
             db.execute_batch(READERS)?;
             db.execute_batch(STORE_SCHEMA)?;
