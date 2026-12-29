@@ -221,6 +221,10 @@ pub fn run_gws_export(
     if !valid_drive_id(file_id) {
         return Err("ValueError: invalid Google Drive file ID".into());
     }
+    // `gws` has no option for a request header, so the key cannot be sent.
+    if resource_key.is_some_and(|key| !key.is_empty() && !valid_drive_id(key)) {
+        return Err("ValueError: invalid Google Drive resource key".into());
+    }
     let executable=executable("gws").ok_or("gws is required for Google Workspace export. Install it from https://github.com/googleworkspace/cli and run `gws auth login -s drive`.")?;
     let output = fsutil::resolve_missing(output).map_err(crate::Error::from)?;
     let parent = output
@@ -241,15 +245,9 @@ pub fn run_gws_export(
     let mut command = Command::new(executable);
     command
         .args(["drive", "files", "export", "--params"])
-        .arg(params.to_string());
-    if let Some(rk) = resource_key.filter(|s| !s.is_empty()) {
-        if !valid_drive_id(rk) {
-            return Err("ValueError: invalid Google Drive resource key".into());
-        }
-        let headers = json!({"X-Goog-Drive-Resource-Keys": format!("{file_id}/{rk}")});
-        command.arg("--headers").arg(headers.to_string());
-    }
-    command.arg("-o").arg(name);
+        .arg(params.to_string())
+        .arg("-o")
+        .arg(name);
     place.enter(&mut command);
     let result = process::capture(&mut command, Duration::from_secs(timeout))
         .map_err(|e| format!("gws export failed for {file_id}: {e}"))?;
