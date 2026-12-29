@@ -1015,6 +1015,14 @@ fn propose(
         Ok(result) => {
             json!({"status":"proposed","memory_id":result["memory_id"],"state":result["state"]})
         }
+        // The key names one proposal: the model words the same finding
+        // differently on each run, and the first draft stands.
+        Err(error)
+            if error.status == axum::http::StatusCode::CONFLICT
+                && error.message.starts_with("Idempotency key already refers") =>
+        {
+            json!({"status":"already_proposed","reason":"an earlier check proposed a draft for this memory and these sources"})
+        }
         Err(error) => json!({"status":"not_proposed","reason":error.message}),
     }
 }
@@ -1119,6 +1127,8 @@ pub fn text(report: &Value) -> String {
                 "; draft {} awaits approval",
                 s(&item["proposal"], "memory_id")
             ));
+        } else if item["proposal"]["status"] == "already_proposed" {
+            line.push_str("; an earlier check proposed a draft");
         }
         if let Some(error) = item["error"].as_str() {
             line.push_str(&format!(" ({error})"));

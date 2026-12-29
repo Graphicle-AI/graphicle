@@ -33,6 +33,8 @@ struct Mock {
     cut: Arc<AtomicBool>,
     /// Replies carry no usage, as from a server that reports none.
     no_usage: Arc<AtomicBool>,
+    /// Corrected texts are worded differently.
+    reworded: Arc<AtomicBool>,
 }
 
 /// The first `path:line` the text gives after `marker`.
@@ -96,7 +98,13 @@ async fn responses(State(mock): State<Mock>, Json(request): Json<Value>) -> impl
         request["instructions"].as_str().unwrap_or(""),
         request["input"].as_str().unwrap_or("")
     );
-    let text = reply_for(&request).to_string();
+    let mut text = reply_for(&request).to_string();
+    if mock.reworded.load(Ordering::SeqCst) {
+        text = text.replace(
+            "which lowercases names and values",
+            "which puts names and values in lower case",
+        );
+    }
     let article = request["instructions"]
         .as_str()
         .unwrap_or("")
@@ -499,6 +507,29 @@ async fn the_wiki_is_written_kept_current_and_checked() {
         proposed_memory["citations"],
         json!(["wire/parse.py:1"]),
         "{proposed_pass}"
+    );
+
+    // The same finding in other words, over the same sources: the first
+    // draft stands, and the report says so.
+    mock.reworded.store(true, Ordering::SeqCst);
+    let again = printed(
+        &run(
+            root,
+            &project,
+            &["wiki", "check", "--json", "--propose", "--max-cost", "5"],
+        )
+        .await,
+    );
+    mock.reworded.store(false, Ordering::SeqCst);
+    let again_memory = again["model_pass"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "memory")
+        .unwrap_or_else(|| panic!("{again}"));
+    assert_eq!(
+        again_memory["proposal"]["status"], "already_proposed",
+        "{again}"
     );
 
     // A cap below one call's worst case sends nothing.
