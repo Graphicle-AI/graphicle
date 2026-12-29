@@ -203,7 +203,7 @@ fn parse_conninfo_kv(dsn: &str) -> Result<Vec<(String, String)>> {
             }
             val
         } else {
-            let vstart = i;
+            let mut val = String::new();
             while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
                 if bytes[i] == b'\\' {
                     i += 1;
@@ -211,9 +211,11 @@ fn parse_conninfo_kv(dsn: &str) -> Result<Vec<(String, String)>> {
                         return Err("Trailing escape in PostgreSQL DSN".into());
                     }
                 }
-                i += 1;
+                let ch = dsn[i..].chars().next().ok_or("Invalid UTF-8 in DSN")?;
+                val.push(ch);
+                i += ch.len_utf8();
             }
-            dsn[vstart..i].to_string()
+            val
         };
         if key.is_empty() {
             return Err("Empty parameter key in PostgreSQL DSN".into());
@@ -266,6 +268,11 @@ pub fn validate_pg_dsn(dsn: &str) -> Result<String> {
             }
         } else {
             return Err("PostgreSQL URI must specify a host".into());
+        }
+        // libpq reads `%20` as a space and `+` as itself.
+        if let Some(query) = parsed.query() {
+            let query = query.replace('+', "%2B");
+            parsed.set_query(Some(&query));
         }
         let mut pairs = Vec::new();
         for (k, v) in parsed.query_pairs() {
@@ -324,6 +331,8 @@ pub fn validate_pg_dsn(dsn: &str) -> Result<String> {
                 qp.append_pair(k, v);
             }
         }
+        let query = parsed.query().unwrap_or("").replace('+', "%20");
+        parsed.set_query(Some(&query));
         return Ok(parsed.to_string());
     }
 
