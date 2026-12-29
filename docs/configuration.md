@@ -316,7 +316,9 @@ When serving a team with `graphicle serve --public-origin URL` (see
 - **Local ONNX models (`local-inference`):** In `--public-origin` mode,
   a workspace's `local_onnx` profiles require `GRAPHICLE_MODEL_DIR` to name the approved
   model root directory; Graphicle confines `file://` model directories inside
-  it and refuses symbolic links on `MODEL.json` and model assets.
+  it. In every mode it refuses a model directory, `MODEL.json` or model
+  asset that is a symbolic link: name the real directory, and copy the files
+  out of a cache that links to them.
 - **Operator-locked profiles:** Set `GRAPHICLE_IGNORE_DB_PROFILES=1` (or
   `true`) to ignore workspace-stored model profiles (`am_model_profiles`) so
   only the operator's `models.json` and environment settings apply (for
