@@ -1730,55 +1730,23 @@ impl<'r> GoModules<'r> {
         self.files[key].as_deref()
     }
     fn file(&mut self, source: &Path) -> Option<String> {
-        let relative = !source.is_absolute();
-        let p = if relative {
-            self.root.join(source)
-        } else {
+        let p = if source.is_absolute() {
             source.to_path_buf()
+        } else {
+            self.root.join(source)
         };
         let p = resolved(&p);
         let dir = p.parent()?;
-        let ceiling = self.ceiling_for(dir, relative)?;
         if let Some(path) = self.dirs.get(dir) {
             return path.clone();
         }
-        let path = self.directory(dir, ceiling.as_deref());
+        let path = self.directory(dir);
         self.dirs.insert(dir.to_path_buf(), path.clone());
         path
     }
-    /// Ceiling directory above which `go.mod` probing must not climb, or `None`
-    /// if `dir` itself escapes an explicit root boundary.
-    fn ceiling_for(&self, dir: &Path, relative: bool) -> Option<Option<PathBuf>> {
-        if let Some(named) = crate::fsutil::named_root() {
-            if !named.holds(dir, Some(dir)) {
-                return None;
-            }
-            return Some(Some(named.resolved));
-        }
-        if !self.root.as_os_str().is_empty() {
-            let resolved_root = resolved(self.root);
-            if dir.starts_with(&resolved_root) {
-                return Some(Some(resolved_root));
-            }
-            if relative {
-                return None;
-            }
-        }
-        Some(crate::fsutil::scan_root_of(dir))
-    }
     /// The import path of the package in the resolved directory `dir`.
-    fn directory(&mut self, dir: &Path, ceiling: Option<&Path>) -> Option<String> {
-        if let Some(limit) = ceiling
-            && !dir.starts_with(limit)
-        {
-            return None;
-        }
+    fn directory(&mut self, dir: &Path) -> Option<String> {
         for base in dir.ancestors() {
-            if let Some(limit) = ceiling
-                && !base.starts_with(limit)
-            {
-                break;
-            }
             let module = match self
                 .mods
                 .entry(base.to_path_buf())
