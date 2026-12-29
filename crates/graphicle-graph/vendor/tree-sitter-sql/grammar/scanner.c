@@ -15,7 +15,10 @@ enum TokenType {
 
 typedef struct LexerState {
   char* start_tag;
-  unsigned eof_fail_count;
+  // Tags that ran to the end of the file unclosed: [0] the others, [1] those
+  // that begin with a digit. `$1,$2` reads as the tag `$1,$`, so numbered
+  // parameters must not use up the budget of real tags.
+  unsigned eof_fail_count[2];
 } LexerState;
 
 void *tree_sitter_sql_external_scanner_create() {
@@ -150,9 +153,6 @@ bool tree_sitter_sql_external_scanner_scan(void *payload, TSLexer *lexer, const 
   }
 
   if (valid_symbols[DOLLAR_QUOTED_STRING]) {
-    if (state->eof_fail_count >= EOF_FAIL_BUDGET) {
-      return false;
-    }
     lexer->mark_end(lexer);
     while (iswspace(lexer->lookahead) && !lexer->eof(lexer)) lexer->advance(lexer, true);
 
@@ -166,12 +166,18 @@ bool tree_sitter_sql_external_scanner_scan(void *payload, TSLexer *lexer, const 
       return false;
     }
 
+    unsigned* eof_fail_count = &state->eof_fail_count[start_tag[1] >= '0' && start_tag[1] <= '9'];
+    if (*eof_fail_count >= EOF_FAIL_BUDGET) {
+      free(start_tag);
+      return false;
+    }
+
     char* end_tag = NULL;
     while (true) {
       if (lexer->eof(lexer)) {
         free(start_tag);
         free(end_tag);
-        state->eof_fail_count++;
+        (*eof_fail_count)++;
         return false;
       }
 
@@ -184,7 +190,7 @@ bool tree_sitter_sql_external_scanner_scan(void *payload, TSLexer *lexer, const 
       if (strcmp(end_tag, start_tag) == 0) {
         free(start_tag);
         free(end_tag);
-        state->eof_fail_count = 0;
+        *eof_fail_count = 0;
         lexer->mark_end(lexer);
         lexer->result_symbol = DOLLAR_QUOTED_STRING;
         return true;

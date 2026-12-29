@@ -153,7 +153,7 @@ impl Output<'_> {
     }
 }
 pub fn extract_mcp_config(path: &Path) -> Value {
-    let raw = match fsutil::read_local_bounded(path, MAX_BYTES) {
+    let raw = match fsutil::read_source_bounded(path, MAX_BYTES) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
             return refused("mcp config too large to index");

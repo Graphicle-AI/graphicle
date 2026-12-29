@@ -404,7 +404,6 @@ pub fn read_local(path: &Path) -> io::Result<Vec<u8>> {
 /// at the leaf, inside an active scan root, or remote/network paths, failing
 /// with `InvalidData` if larger.
 pub fn read_local_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
-    use std::io::Read;
     if !may_follow(path) {
         return Err(refused());
     }
@@ -432,7 +431,31 @@ pub fn read_local_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
             "not a regular file",
         ));
     }
-    let file = open_no_follow(path)?;
+    read_bounded(open_no_follow(path)?, max_bytes)
+}
+
+/// [`read_local_bounded`] for a source file of a scan: a link is followed
+/// when what it names lies inside the scan root, as detection lists such a
+/// file. Any other link is refused.
+pub fn read_source_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    if !may_follow(path) {
+        return Err(refused());
+    }
+    let real = resolve_missing(path)?;
+    let abs = crate::detect_ignore::absolute_lexical(path);
+    let inside = scan_root_holding(&abs, Some(&real))
+        .and_then(|root| resolve_missing(&root).ok())
+        .is_some_and(|root| real.starts_with(root));
+    if inside {
+        return read_bounded(open_no_follow(&real)?, max_bytes);
+    }
+    read_local_bounded(path, max_bytes)
+}
+
+/// Up to `max_bytes` of the regular file `file`, failing with `InvalidData`
+/// if it is larger.
+fn read_bounded(file: std::fs::File, max_bytes: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(

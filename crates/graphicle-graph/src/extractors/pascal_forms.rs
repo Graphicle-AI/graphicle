@@ -110,7 +110,7 @@ pub fn extract_lazarus_form(path: &Path) -> Value {
 }
 
 pub fn extract_delphi_form(path: &Path) -> Value {
-    let bytes = match fsutil::read_local_bounded(path, 16 * 1024 * 1024) {
+    let bytes = match fsutil::read_source_bounded(path, 16 * 1024 * 1024) {
         Ok(bytes) => bytes,
         Err(error) => {
             return json!({"nodes":[],"edges":[],"error":io_compat::read_error(&error,path)});

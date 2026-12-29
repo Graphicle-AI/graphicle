@@ -591,7 +591,16 @@ fn package_members(masked: &str, start: usize, limit: usize) -> Result<Vec<Packa
     let mut pos = pkg_head_end;
     while let Some(tok) = P.plsql_block.captures_at(text, pos) {
         let whole = tok.get(0).unwrap();
-        if !plsql_block_boundaries_ok(text, whole.start(), whole.end()) {
+        // `END if_valid;` is a plain END and a name beginning with IF, LOOP
+        // or CASE, not `END IF`.
+        let plain_end = tok.get(1).is_none() && tok.get(2).is_none();
+        let (whole_end, suffix) =
+            if plain_end && !plsql_block_boundaries_ok(text, whole.start(), whole.end()) {
+                (whole.start() + "END".len(), None)
+            } else {
+                (whole.end(), tok.get(3))
+            };
+        if !plsql_block_boundaries_ok(text, whole.start(), whole_end) {
             pos = whole.start()
                 + text[whole.start()..]
                     .chars()
@@ -599,7 +608,7 @@ fn package_members(masked: &str, start: usize, limit: usize) -> Result<Vec<Packa
                     .map_or(1, char::len_utf8);
             continue;
         }
-        pos = whole.end().max(whole.start() + 1);
+        pos = whole_end.max(whole.start() + 1);
         if let Some(name) = tok.get(1).filter(|g| !g.as_str().is_empty()) {
             if stack.last() == Some(&false) {
                 continue;
@@ -625,7 +634,7 @@ fn package_members(masked: &str, start: usize, limit: usize) -> Result<Vec<Packa
                 in_init = in_init || (stack.is_empty() && begin);
                 stack.push(false);
             }
-        } else if tok.get(3).is_none_or(|g| g.as_str().is_empty()) {
+        } else if suffix.is_none_or(|g| g.as_str().is_empty()) {
             if stack.is_empty() {
                 break;
             }

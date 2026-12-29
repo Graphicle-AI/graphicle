@@ -4,10 +4,19 @@
   "files": {
     "LICENSE": "3b3e4e4252d5d7d1c18e1257005f23242bf0580ad619204fd093c99b8c56748d",
     "grammar/parser.c": "add99a0bddfd4d210fa60df11046a19eb0a4d3ebf5bcaa065c674b0c9220ef6e",
-    "grammar/scanner.c": "de17b5cffc3c86f56cf6630abb969330c3c839a81ece0b901bdac0ecee93c403",
+    "grammar/scanner.c": "6c32f5a76f982aa7e9ab067f9817b9e9bdfbdb199dd0051c00c749ea92710964",
     "grammar/tree_sitter/parser.h": "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2",
     "grammar/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
-    "grammar/tree_sitter/array.h": "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94"
+    "grammar/tree_sitter/array.h": "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94",
+    "scanner-hardening.patch": "272cf214bc9b638c4f11b958a6738a7ab1a9ed68575a318d4edd66754e16fb25"
   },
-  "note": "Native parser dependency. Python's pinned 0.3.11 uses tree-sitter ABI 15; crates.io sequel 0.3.11 ships ABI 14. Retain the exact pinned generated source."
+  "patched": {
+    "grammar/scanner.c": {
+      "upstream_sha256": "de17b5cffc3c86f56cf6630abb969330c3c839a81ece0b901bdac0ecee93c403",
+      "patch": "scanner-hardening.patch",
+      "patch_sha256": "272cf214bc9b638c4f11b958a6738a7ab1a9ed68575a318d4edd66754e16fb25",
+      "patch_source": "written for this repository"
+    }
+  },
+  "note": "Native parser dependency. Python's pinned 0.3.11 uses tree-sitter ABI 15; crates.io sequel 0.3.11 ships ABI 14. Retain the exact pinned generated source. Every file is the sdist's except grammar/scanner.c, which carries the patch: dollar tags are freed, grow by reallocation and end at 64 KiB, a failed allocation or a malformed saved state is survived, and after 16 tags without a closing tag no further one is searched to the end of the file. Tags that begin with a digit, as `$1,$2` reads, are counted apart."
 }

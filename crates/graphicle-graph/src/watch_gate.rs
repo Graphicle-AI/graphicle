@@ -609,7 +609,7 @@ impl Snapshot {
                     crate::inputs::Kind::File => {
                         path.parent().is_some_and(|dir| walked.contains(dir))
                             && path.file_name().is_some_and(|name| {
-                                !crate::detect_types::contains_ignore_ascii_case(
+                                !crate::detect_types::contains(
                                     "_SKIP_FILES",
                                     &name.to_string_lossy(),
                                 )

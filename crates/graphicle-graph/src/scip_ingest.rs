@@ -212,12 +212,9 @@ pub fn ingest_scip_json(doc: &Value, source_file: &Value, language: &Value) -> V
             per_doc
                 .entry((symbol_id.into(), doc_path.into()))
                 .or_insert_with(|| node_id.clone());
-            const MAX_SCIP_GLOBAL_SYMBOLS: usize = 50_000;
-            if global.len() < MAX_SCIP_GLOBAL_SYMBOLS || global.contains_key(symbol_id) {
-                let candidates = global.entry(symbol_id.into()).or_default();
-                if candidates.len() < 2 && !candidates.contains(&node_id) {
-                    candidates.push(node_id.clone());
-                }
+            let candidates = global.entry(symbol_id.into()).or_default();
+            if candidates.len() < 2 && !candidates.contains(&node_id) {
+                candidates.push(node_id.clone());
             }
             records.push(Record {
                 node_id,

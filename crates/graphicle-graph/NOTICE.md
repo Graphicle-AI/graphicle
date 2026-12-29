@@ -95,6 +95,12 @@ each with a native Rust binding; licenses and checksummed provenance are in
 `vendor/tree-sitter-{kotlin,php}/`. `tools/vendor_engine_grammars.py` reproduces
 them and Groovy from the pinned archives.
 
+The external scanners of the SQL, HCL, R, Erlang, Kotlin, PHP and Python parsers
+above are changed for this repository: they check allocations and saved state,
+and limit repeated searches to the end of a file. Each change is the
+`scanner-hardening.patch` in the parser's `vendor/` folder, which its
+`SOURCE.json` records.
+
 The Groovy parser retains the generated C grammar of `tree-sitter-groovy` 0.1.2
 (tag v0.1.2 of amaanq/tree-sitter-groovy). Its licence basis is a declaration:
 the upstream Cargo.toml, retained as

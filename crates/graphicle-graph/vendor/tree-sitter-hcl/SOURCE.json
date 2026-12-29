@@ -4,10 +4,19 @@
   "files": {
     "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
     "grammar/parser.c": "0358f3edfad58c43a1a954efd1a77509faf8e7515e9034574580776353b02ee1",
-    "grammar/scanner.c": "846b6e63d4b352c6cf9de1255ca100100e52b1a3f8a7b9805c501bbc83d41966",
+    "grammar/scanner.c": "29a36ba81df3f6699f2c594189060f900da833901c31b9e5952dba98e5aa5b3c",
     "grammar/tree_sitter/parser.h": "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2",
     "grammar/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
-    "grammar/tree_sitter/array.h": "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94"
+    "grammar/tree_sitter/array.h": "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94",
+    "scanner-hardening.patch": "f6e7dbc5c24ddecccb493bc93b8f343fbb5c18911ad1a66757e778f5c04f16bd"
   },
-  "note": "Native dependency, not Graphify application code. Exact generated parser differs from crates.io 1.1.0."
+  "patched": {
+    "grammar/scanner.c": {
+      "upstream_sha256": "846b6e63d4b352c6cf9de1255ca100100e52b1a3f8a7b9805c501bbc83d41966",
+      "patch": "scanner-hardening.patch",
+      "patch_sha256": "f6e7dbc5c24ddecccb493bc93b8f343fbb5c18911ad1a66757e778f5c04f16bd",
+      "patch_source": "written for this repository"
+    }
+  },
+  "note": "Native dependency, not Graphify application code. Exact generated parser differs from crates.io 1.1.0. Every file is the sdist's except grammar/scanner.c, which carries the patch: a failed allocation or a malformed saved state no longer ends the process, a heredoc identifier ends at 4,096 bytes and the template stack at 4,096 levels."
 }

@@ -763,7 +763,7 @@ fn empty(key: &str, value: impl Into<Value>) -> Value {
 /// `extract_yaml`: structural nodes and edges of a `.yaml`/`.yml` file.
 pub fn extract_yaml(path: &Path) -> Value {
     let refused = |reason: String| crate::extract::content_failure(empty("error", reason));
-    let raw = match fsutil::read_local_bounded(path, YAML_MAX_BYTES as u64) {
+    let raw = match fsutil::read_source_bounded(path, YAML_MAX_BYTES as u64) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
             return refused("yaml file too large to index".into());

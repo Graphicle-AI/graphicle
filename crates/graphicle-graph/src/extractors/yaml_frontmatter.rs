@@ -362,7 +362,12 @@ fn scalar(text: &str, explicit: &str, implicit: bool) -> Result<Value> {
         _ => Err("Unsupported safe YAML scalar tag".into()),
     }
 }
-const YAML_EXPANSION_BUDGET: usize = 10_000;
+/// The steps an expansion may take past those its written nodes need. Only
+/// aliases and merges use them: a few nested ones can stand for more values
+/// than memory holds.
+const YAML_EXPANSION_BUDGET: usize = 200_000;
+/// The bytes of a text that count as one node of its [`Budget`].
+const TEXT_PER_VALUE: usize = 32;
 const YAML_MAX_EXPANDED_BYTES: usize = 16 << 20;
 
 #[derive(Clone, Copy, Debug)]
@@ -371,16 +376,16 @@ pub struct Budget {
     bytes: usize,
 }
 
-impl Default for Budget {
-    fn default() -> Self {
+impl Budget {
+    /// The allowance of a text of `text_len` bytes composed as `nodes`: what
+    /// is written in it always fits, whatever its size.
+    fn for_text(nodes: usize, text_len: usize) -> Self {
         Self {
-            nodes: YAML_EXPANSION_BUDGET,
+            nodes: 2 * (nodes + text_len / TEXT_PER_VALUE) + YAML_EXPANSION_BUDGET,
             bytes: YAML_MAX_EXPANDED_BYTES,
         }
     }
-}
 
-impl Budget {
     fn step(&mut self) -> Result<()> {
         if self.nodes == 0 {
             return Err("YAML alias or merge expansion limit exceeded".into());
@@ -653,7 +658,7 @@ fn parse_one(text: &str, noted: bool) -> Result<Value> {
     }
     match builder.roots.first() {
         Some(&root) => {
-            let mut budget = Budget::default();
+            let mut budget = Budget::for_text(builder.nodes.len(), text.len());
             expand(&builder.nodes, root, 0, &mut budget)
         }
         None => Ok(Value::Null),
@@ -856,7 +861,7 @@ impl Tree {
         Ok(id)
     }
     pub fn pairs(&self, id: usize) -> Vec<(String, usize, usize)> {
-        let mut budget = Budget::default();
+        let mut budget = Budget::for_text(self.nodes.len(), 0);
         self.pairs_at(id, 0, &mut budget).unwrap_or_default()
     }
     pub fn pairs_at(
@@ -944,7 +949,7 @@ pub fn parse_all_with_tree(text: &str) -> Result<(Vec<Loaded>, Tree)> {
     if let Some(error) = builder.error {
         return Err((error).into());
     }
-    let mut budget = Budget::default();
+    let mut budget = Budget::for_text(builder.nodes.len(), text.len());
     let docs = builder
         .roots
         .iter()
@@ -1074,11 +1079,24 @@ mod tests {
 
     #[test]
     fn large_scalar_alias_amplification_exhausts_byte_budget() {
-        // 512 KiB scalar aliased 64 times stays well under 10,000 nodes (~32 MiB > 16 MiB).
+        // 512 KiB scalar aliased 64 times stays well under the node limit (~32 MiB > 16 MiB).
         let big = "a".repeat(512 * 1024);
         let refs = vec!["*big"; 64].join(", ");
         let payload = format!("big: &big \"{big}\"\ncopies: [{refs}]");
         assert!(parse(&payload).is_err());
         assert!(super::parse_all_with_tree(&payload).is_err());
+    }
+
+    /// What a file writes out is never refused, however many pairs it holds:
+    /// only aliases and merges are limited.
+    #[test]
+    fn a_large_plain_file_is_within_its_budget() {
+        let text: String = (0..12_000).map(|i| format!("key{i}: value{i}\n")).collect();
+        assert_eq!(parse(&text).unwrap().as_object().unwrap().len(), 12_000);
+        let (docs, tree) = super::parse_all_with_tree(&text).unwrap();
+        assert!(matches!(&docs[0], super::Loaded::Map(pairs) if pairs.len() == 12_000));
+        assert_eq!(tree.pairs(tree.roots[0]).len(), 12_000);
+        let items = format!("items:\n{}", "  - {name: a, value: b}\n".repeat(9_000));
+        assert!(super::parse_all_with_tree(&items).is_ok());
     }
 }

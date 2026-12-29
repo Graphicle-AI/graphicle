@@ -46,10 +46,7 @@ pub(crate) fn pubspec_name(dir: &Path) -> Option<String> {
     const MAX_PUBSPEC_BYTES: u64 = 1024 * 1024;
     let path = dir.join("pubspec.yaml");
     // Not through a link to another machine (GHSA-g6c9-j4vm-mwq4), and never a non-regular file.
-    if !crate::fsutil::may_follow(&path) {
-        return None;
-    }
-    let file = std::fs::File::open(&path).ok()?;
+    let file = crate::fsutil::open_local(&path).ok()?;
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return None;
     }
@@ -99,7 +96,7 @@ pub fn resolve(nodes: &mut Vec<Value>, edges: &mut [Value], context_nodes: &[Val
             if let Some(name) = pubspec_name(&dir) {
                 break Some((dir.clone(), name));
             }
-            if dir == root || !dir.starts_with(root) || !dir.pop() {
+            if !dir.starts_with(root) || !dir.pop() {
                 break None;
             }
         };

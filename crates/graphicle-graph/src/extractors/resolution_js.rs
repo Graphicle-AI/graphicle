@@ -286,21 +286,9 @@ fn tsconfig_aliases_at(
     }
     out
 }
-fn scan_boundary() -> Option<PathBuf> {
-    super::engine::active_scan_root()
-        .or_else(super::markdown::active_scan_root)
-        .map(|r| absolute(&r))
-}
-
 pub fn find_js_config(start: &Path) -> Option<(PathBuf, PathBuf)> {
     let start = absolute(start);
-    let boundary = scan_boundary();
     for dir in start.ancestors() {
-        if let Some(b) = &boundary
-            && !dir.starts_with(b)
-        {
-            break;
-        }
         for name in ["tsconfig.json", "jsconfig.json"] {
             let p = dir.join(name);
             if crate::inputs::exists(&p) {
@@ -751,14 +739,8 @@ fn build_output_path(path: &Path, package_dir: &Path) -> bool {
 }
 pub fn find_js_project_anchor(start: &Path) -> PathBuf {
     let p = absolute(start);
-    let boundary = scan_boundary();
     let home = std::env::var_os("HOME").map(PathBuf::from);
     for q in p.ancestors() {
-        if let Some(b) = &boundary
-            && !q.starts_with(b)
-        {
-            break;
-        }
         if home.as_deref() == Some(q) {
             break;
         }
@@ -769,11 +751,6 @@ pub fn find_js_project_anchor(start: &Path) -> PathBuf {
         }
     }
     for q in p.ancestors() {
-        if let Some(b) = &boundary
-            && !q.starts_with(b)
-        {
-            break;
-        }
         if [".git", ".hg", ".svn"]
             .iter()
             .any(|s| crate::inputs::exists(&q.join(s)))
@@ -785,7 +762,6 @@ pub fn find_js_project_anchor(start: &Path) -> PathBuf {
 }
 pub fn load_package_imports(start: &Path) -> Option<(PathBuf, Value)> {
     let p = absolute(start);
-    let boundary = scan_boundary();
     let mut cache = held(&IMPORTS);
     if cache.len() >= MAX_RESOLUTION_JS_CACHE && !cache.contains_key(&p) {
         cache.clear();
@@ -794,11 +770,6 @@ pub fn load_package_imports(start: &Path) -> Option<(PathBuf, Value)> {
         .entry(p.clone())
         .or_insert_with(|| {
             for q in p.ancestors() {
-                if let Some(b) = &boundary
-                    && !q.starts_with(b)
-                {
-                    break;
-                }
                 let manifest = q.join("package.json");
                 if crate::inputs::is_file(&manifest) {
                     return read_json_config(&manifest).and_then(|d| {

@@ -1461,12 +1461,9 @@ pub fn extract_go(path: &Path) -> Value {
     // binds only to a `T` declared at the path the caller imports `pkg` from
     // (Graphify 0.9.102, #3368), and an interface says it is one.
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let boundary = crate::fsutil::named_root()
-        .map(|n| n.resolved)
-        .or_else(|| crate::fsutil::scan_root_of(&absolute));
     let package_path = crate::extractors::resolution_types::go_import_path_for_file(
         &absolute,
-        boundary.as_deref().unwrap_or(Path::new("")),
+        absolute.parent().unwrap_or(Path::new("")),
     );
     for n in &mut ex.nodes {
         let id = n["id"].as_str().unwrap_or("");

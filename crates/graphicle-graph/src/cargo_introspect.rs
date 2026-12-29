@@ -65,9 +65,10 @@ pub fn member_manifest_paths(root: &Path, data: &toml::Value) -> Result<Vec<Path
         matches.sort();
         for member in matches {
             let manifest = member.join("Cargo.toml");
-            let inside_root = crate::fsutil::resolve_missing(root).ok().is_none_or(|rr| {
-                crate::fsutil::resolve_missing(&manifest).is_ok_and(|rm| rm.starts_with(&rr))
-            });
+            let inside_root = climbs(pattern)
+                || crate::fsutil::resolve_missing(root).ok().is_none_or(|rr| {
+                    crate::fsutil::resolve_missing(&manifest).is_ok_and(|rm| rm.starts_with(&rr))
+                });
             if !seen.contains(&manifest) && inside_root && local_file(&manifest) {
                 seen.insert(manifest.clone());
                 paths.push(manifest);
@@ -75,6 +76,15 @@ pub fn member_manifest_paths(root: &Path, data: &toml::Value) -> Result<Vec<Path
         }
     }
     Ok(paths)
+}
+
+/// Whether a `members` pattern names a folder beside the workspace itself
+/// (`../shared`), which Cargo allows. Any other pattern stays inside the
+/// workspace, links included.
+fn climbs(pattern: &str) -> bool {
+    Path::new(pattern)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
 }
 
 /// The paths a workspace `members` pattern matches below `root`, as `glob`
@@ -97,9 +107,12 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     parts.dedup_by(|a, b| *a == "**" && *b == "**");
     if parts.iter().any(|part| {
         (cfg!(windows) && part.contains(':'))
-            || !Path::new(part)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+            || !Path::new(part).components().all(|c| {
+                matches!(
+                    c,
+                    Component::Normal(_) | Component::CurDir | Component::ParentDir
+                )
+            })
     }) {
         return Ok(Vec::new());
     }
@@ -115,7 +128,7 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     // entries are read once for the whole pattern however many paths name
     // it (`*/*/*` beside `a -> .` names the root 2^parts times).
     let start = crate::fsutil::resolve_missing(root).ok();
-    let root_real = start.clone();
+    let root_real = start.clone().filter(|_| !climbs(pattern));
     let mut current: Vec<(PathBuf, Option<PathBuf>)> = vec![(root.to_path_buf(), start)];
     // Folders listed for the whole pattern, by `*` parts as well as `**`:
     // `*/*/*/...` beside `a -> .` and `b -> .` would otherwise list 2^parts.

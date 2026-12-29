@@ -17,9 +17,6 @@ pub fn strings(key: &str) -> impl Iterator<Item = &'static str> {
 pub fn contains(key: &str, value: &str) -> bool {
     strings(key).any(|s| s == value)
 }
-pub fn contains_ignore_ascii_case(key: &str, value: &str) -> bool {
-    strings(key).any(|s| s.eq_ignore_ascii_case(value))
-}
 pub fn py_space(c: char) -> bool {
     c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
 }
@@ -121,14 +118,15 @@ pub fn is_prose_note(path: &Path) -> bool {
             .is_some_and(|m| m.start() == 0 && m.end() == stem.len())
     })
 }
+/// [`is_graphable_source`] by the file's own name or content: an extension
+/// that is code only through a language set in `.graphiclerc` does not count,
+/// so a project cannot declare its secret files to be source.
 fn is_raw_graphable_source(path: &Path) -> bool {
-    let raw_name = path.file_name().unwrap_or_default().to_string_lossy();
-    let is_raw_code = raw_name.eq_ignore_ascii_case("dockerfile")
-        || raw_name.eq_ignore_ascii_case("makefile")
-        || raw_name.eq_ignore_ascii_case("gnumakefile")
-        || raw_name.to_lowercase().ends_with(".blade.php")
-        || contains("CODE_EXTENSIONS", &suffix(path));
-    is_raw_code && !contains("_SECRET_PRONE_DATA_EXTS", &suffix(path))
+    let own = suffix(path);
+    is_graphable_source(path)
+        && (contains("CODE_EXTENSIONS", &own)
+            || manifest_ingest::is_package_manifest_path(path)
+            || crate::rcfile::effective_suffix(path).to_lowercase() == own)
 }
 pub fn is_graphable_source(path: &Path) -> bool {
     classify_file(path) == Some(FileType::Code)
@@ -177,11 +175,11 @@ pub fn is_sensitive(path: &Path) -> bool {
     let raw_ext = suffix(path);
     let env_like = raw_ext == ".env"
         || raw_ext == ".envrc"
-        || (!is_raw_graphable_source(path)
-            && (lower_name.ends_with(".env")
-                || lower_name.ends_with(".envrc")
-                || lower_name.contains(".env.")
-                || lower_name.contains(".envrc.")));
+        || ((lower_name.ends_with(".env")
+            || lower_name.ends_with(".envrc")
+            || lower_name.contains(".env.")
+            || lower_name.contains(".envrc."))
+            && !is_raw_graphable_source(path));
     if (SENSITIVE.iter().any(|p| p.is_match(&name).unwrap_or(false)) || env_like)
         && !is_env_template(&name)
     {
@@ -638,7 +636,7 @@ pub fn is_installed_rule_file(path: &Path) -> bool {
 }
 
 pub fn is_noise_dir(part: &str, parent: Option<&Path>) -> bool {
-    if contains_ignore_ascii_case("_SKIP_DIRS", part) {
+    if contains("_SKIP_DIRS", part) {
         return true;
     }
     // The installed skill folder as `install --project` writes it (Graphify

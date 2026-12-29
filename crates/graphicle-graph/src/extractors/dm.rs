@@ -347,7 +347,7 @@ pub fn read_dmi_description(data: &[u8]) -> Result<String> {
     Ok(String::new())
 }
 pub fn extract_dmi(path: &Path) -> Result<Value> {
-    let data = match fsutil::read_local_bounded(path, 50 * 1024 * 1024) {
+    let data = match fsutil::read_source_bounded(path, 50 * 1024 * 1024) {
         Ok(s) => s,
         Err(e) => return Ok(read_failure(path, &e)),
     };
