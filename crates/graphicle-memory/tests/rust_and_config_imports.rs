@@ -429,7 +429,7 @@ fn module_named_src_still_finds_outer_crate_root() {
 
 #[test]
 fn structure_revision_reflects_updated_rust_analysis_output() {
-    assert_eq!(REVISION, "graphicle-static-rust-8");
+    assert_eq!(REVISION, "graphicle-static-rust-9");
     let analyzed = analyze("src/lib.rs", "use crate::util::*;\n").unwrap();
     assert_eq!(analyzed["revision"], REVISION);
 }

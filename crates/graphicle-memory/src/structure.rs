@@ -13,8 +13,9 @@ use tree_sitter::{Language, Node, Parser};
 /// The revision stored with every parse a repository sync caches
 /// (`repo_parses`): a new value re-parses cached files once. Bump it whenever
 /// the analysis output changes. 8: Rust glob `use` strips `::*` and Rust
-/// imports inside inline `mod` blocks record `mod_path`.
-pub const REVISION: &str = "graphicle-static-rust-8";
+/// imports inside inline `mod` blocks record `mod_path`. 9: the import of a long
+/// grouped `use` is kept.
+pub const REVISION: &str = "graphicle-static-rust-9";
 
 /// Per-file analysis limits. No limit fails an analysis: a
 /// file past one is analysed as far as the limit allows, its analysis is
