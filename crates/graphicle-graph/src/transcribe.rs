@@ -102,7 +102,17 @@ fn ensure_safe_output_dir(out: &Path, is_default: bool) -> Result<()> {
     Ok(())
 }
 
-fn transcript_cache_path(out: &Path, input: &str, audio: &Path) -> PathBuf {
+/// Where the transcript of `audio` goes: `{stem}.txt`, or, when that is the
+/// transcript of another recording of the same name, `{stem}_{hash}.txt`.
+/// With it, the file that records whose transcript `{stem}.txt` is, and this
+/// recording's own mark. A transcript without such a record (an older
+/// version wrote none) is taken for this recording's.
+struct TranscriptPlace {
+    path: PathBuf,
+    record: Option<PathBuf>,
+    mark: String,
+}
+fn transcript_place(out: &Path, input: &str, audio: &Path) -> TranscriptPlace {
     let stem = audio.file_stem().unwrap_or_default().to_string_lossy();
     let key = if is_url(input) {
         input.to_owned()
@@ -114,7 +124,20 @@ fn transcript_cache_path(out: &Path, input: &str, audio: &Path) -> PathBuf {
         "{:x}",
         Sha256::digest(key.nfc().collect::<String>().as_bytes())
     );
-    out.join(format!("{stem}_{}.txt", &digest[..8]))
+    let plain = out.join(format!("{stem}.txt"));
+    let record = out.join(format!(".{stem}.txt.source"));
+    let of_another = std::fs::symlink_metadata(&plain).is_ok()
+        && crate::stored_paths::read_own(&record, 64)
+            .is_ok_and(|recorded| recorded != digest.as_bytes());
+    TranscriptPlace {
+        path: if of_another {
+            out.join(format!("{stem}_{}.txt", &digest[..8]))
+        } else {
+            plain
+        },
+        record: (!of_another).then_some(record),
+        mark: digest,
+    }
 }
 
 impl Runtime {
@@ -155,7 +178,8 @@ impl Runtime {
         } else {
             PathBuf::from(input)
         };
-        let transcript = transcript_cache_path(out, input, &audio);
+        let place = transcript_place(out, input, &audio);
+        let transcript = place.path;
         if fsutil::is_link(&transcript) {
             return Err("OSError: refusing to use symlinked transcript path".into());
         }
@@ -177,6 +201,9 @@ impl Runtime {
             .map(|s| s.trim_matches(whitespace))
             .filter(|s| !s.is_empty())
             .collect();
+        if let Some(record) = &place.record {
+            paths::write_output_text(record, &place.mark).map_err(|e| format!("OSError: {e}"))?;
+        }
         paths::write_output_text(&transcript, &lines.join("\n"))
             .map_err(|e| format!("OSError: {e}"))?;
         d.stdout.push(format!(
@@ -218,5 +245,73 @@ impl Runtime {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod transcript_name_tests {
+    use super::*;
+
+    struct Fixed;
+    impl SpeechEngine for Fixed {
+        fn transcribe(&self, path: &Path, _: &str, _: &str) -> Result<Transcript> {
+            Ok(Transcript {
+                segments: vec![fsutil::path_string(path)],
+                language: "en".into(),
+            })
+        }
+    }
+    impl Downloader for Fixed {
+        fn download(&self, _: &str, _: &Path, _: &mut Diagnostics) -> Result<PathBuf> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_transcript_is_named_after_its_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let out = top.join("transcripts");
+        let runtime = Runtime {
+            env: Environment::new(),
+            speech: Arc::new(Fixed),
+            downloader: Arc::new(Fixed),
+        };
+        let run = |name: &str, force: bool| {
+            let audio = top.join(name);
+            let path = runtime
+                .transcribe(
+                    audio.to_str().unwrap(),
+                    Some(&out),
+                    None,
+                    force,
+                    &mut Diagnostics::default(),
+                )
+                .unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            (path, text)
+        };
+        let text = |name: &str| fsutil::path_string(&top.join(name));
+        assert_eq!(
+            run("a/talk.mp3", false),
+            (out.join("talk.txt"), text("a/talk.mp3"))
+        );
+        // Another recording of that name has a file of its own, and both
+        // keep theirs.
+        let (other, said) = run("b/talk.mp3", false);
+        assert_ne!(other, out.join("talk.txt"));
+        assert_eq!(said, text("b/talk.mp3"));
+        assert_eq!(run("a/talk.mp3", false).0, out.join("talk.txt"));
+        assert_eq!(run("b/talk.mp3", true).0, other);
+        assert_eq!(
+            run("a/talk.mp3", true),
+            (out.join("talk.txt"), text("a/talk.mp3"))
+        );
+        // A transcript of an older version is used, not made again.
+        std::fs::write(out.join("old.txt"), "made before").unwrap();
+        assert_eq!(
+            run("a/old.mp3", false),
+            (out.join("old.txt"), "made before".into())
+        );
     }
 }
