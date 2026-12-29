@@ -1901,6 +1901,7 @@ pub struct Worker {
 }
 impl Worker {
     pub fn new(store: Store, config: model::Config) -> Result<Self> {
+        let config = config.owned();
         config.validate()?;
         Ok(Self {
             store,

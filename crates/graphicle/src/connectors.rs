@@ -1080,6 +1080,24 @@ fn slack_refusal(reply: &Value) -> Error {
     }
 }
 
+/// Whether `base` is the address that the configuration of whoever runs this
+/// program sets for connectors of `kind`, not one a workspace supplied.
+fn operators_endpoint(worker: &Worker, kind: &str, base: &str) -> bool {
+    worker
+        .config
+        .connector_endpoints
+        .get(kind)
+        .is_some_and(|own| own == base)
+}
+/// The checked address `base` of a connector of `kind`. The hosted rule
+/// applies to an address a workspace supplied, not to the operator's own.
+fn checked_base(worker: &Worker, kind: &str, base: &str) -> Result<url::Url> {
+    model::checked_url_for(
+        base,
+        model::is_hosted() && !operators_endpoint(worker, kind, base),
+    )
+}
+
 /// One connector job's view of its provider: the API base, the request
 /// budget and the provider permissions already fetched in this run.
 pub struct Remote<'a> {
@@ -1140,12 +1158,16 @@ impl Remote<'_> {
             self.base.trim_end_matches('/'),
             path.trim_start_matches('/')
         );
-        let client = model::client_for_hosted_or_default(
-            &endpoint,
-            std::time::Duration::from_secs(180),
-            &self.worker.client,
-        )
-        .map_err(local)?;
+        let client = if operators_endpoint(self.worker, kind, &self.base) {
+            self.worker.client.clone()
+        } else {
+            model::client_for_hosted_or_default(
+                &endpoint,
+                std::time::Duration::from_secs(180),
+                &self.worker.client,
+            )
+            .map_err(local)?
+        };
         let mut request = client
             .request(method, endpoint)
             .header("User-Agent", "Graphicle/0.4")
@@ -1361,7 +1383,7 @@ pub async fn probe(worker: &Worker, job: &Job) -> Result<Value> {
         .get(kind)
         .cloned()
         .unwrap_or(default);
-    let url = model::checked_url_for(&endpoint, model::is_hosted())?;
+    let url = checked_base(worker, kind, &endpoint)?;
     let loopback = model::loopback(&url);
     let mut remote = Remote {
         worker,
@@ -2520,6 +2542,28 @@ mod tests {
         ] {
             assert_eq!(next_link(header), None, "{header}");
         }
+    }
+
+    /// Hosted mode checks an address that a workspace supplied, not one from
+    /// the `connector_endpoints` of whoever runs the program.
+    #[tokio::test]
+    async fn hosted_mode_keeps_the_operators_own_connector_endpoint() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let own = "http://127.0.0.1:9/jira";
+        let mut config = model::Config::default();
+        config.connector_endpoints.insert("jira".into(), own.into());
+        let worker = Worker::new(store, config).unwrap();
+        model::with_hosted_mode(true, || {
+            assert!(checked_base(&worker, "jira", own).is_ok());
+            for supplied in ["http://127.0.0.1:9/wiki", "https://10.0.0.5/wiki"] {
+                assert!(checked_base(&worker, "jira", supplied).is_err());
+                assert!(checked_base(&worker, "confluence", own).is_err());
+            }
+        });
+        model::with_hosted_mode(false, || {
+            assert!(checked_base(&worker, "confluence", own).is_ok());
+        });
     }
 
     /// Replies of HTTP 403 as the providers send them.

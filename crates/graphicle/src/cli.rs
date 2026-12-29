@@ -1921,6 +1921,7 @@ async fn run_inner(args: Vec<OsString>) -> Result<()> {
             .await
         }
         Command::Worker { once } => {
+            model::set_hosted_mode(model::hosted_environment()?);
             let worker = Worker::new(store, config)?;
             if once {
                 let (processed, linked) = Box::pin(worker.once_linking()).await?;
@@ -3598,6 +3599,9 @@ async fn serve(store: Store, config: model::Config, options: ServeOptions) -> Re
     let mut app = App::new(store, config, hosts)?;
     if let Some(origin) = public_origin {
         app = app.hosted(&origin)?;
+        // For the whole process: its background workers and tasks check the
+        // addresses workspaces supplied as its requests do.
+        model::set_hosted_mode(true);
     }
     // `graphicle open` reuses this server only when it proves it holds
     // this secret, which the data folder's `server.json` keeps. Read-only

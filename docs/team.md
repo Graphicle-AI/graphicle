@@ -52,7 +52,8 @@ graphicle --data-dir /var/lib/graphicle serve --port 8854 \
   `models.json`), blocks loopback/private/link-local/metadata SSRF targets
   with DNS IP pinning on `model.configure`, `oauth.configure`,
   `connector.add`, `vector.configure`, and `graph.neo4j.configure`, and
-  requires `GRAPHICLE_MODEL_DIR` if `local_onnx` profiles are enabled.
+  requires `GRAPHICLE_MODEL_DIR` if workspaces use `local_onnx` profiles.
+  Models in your own `models.json` may be on loopback or a private network.
 - For multi-node PostgreSQL deployments or read-only standby replicas, see
   [configuration.md](configuration.md#postgresql-optional) (`--read-only` /
   `GRAPHICLE_READ_ONLY=1`, `--no-worker` / `GRAPHICLE_NO_WORKER=1`,
@@ -147,9 +148,12 @@ a worker beside it on the same data folder:
 ```sh
 graphicle --data-dir /var/lib/graphicle serve --port 8854 \
   --public-origin https://memory.example.com --jobs no-graph
-graphicle --data-dir /var/lib/graphicle worker
+GRAPHICLE_HOSTED=1 graphicle --data-dir /var/lib/graphicle worker
 ```
 
+- `GRAPHICLE_HOSTED=1` tells the worker that its server is a hosted one. It
+  then refuses private and loopback addresses that a workspace supplied, as
+  the server does. Your own `models.json` may name them.
 - Give each its own memory limit, as two containers or two services. When the
   worker is stopped in the middle of a job, the server goes on. The job starts
   again once its lease has expired, within four minutes; until then no other

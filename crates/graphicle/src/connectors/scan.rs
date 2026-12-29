@@ -355,7 +355,7 @@ fn base_url(worker: &Worker, connector: &Value) -> Result<String> {
         .get(kind)
         .cloned()
         .unwrap_or(default);
-    model::checked_url_for(&base, model::is_hosted())?;
+    checked_base(worker, kind, &base)?;
     Ok(base)
 }
 

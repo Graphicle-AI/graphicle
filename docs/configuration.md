@@ -302,9 +302,19 @@ When serving a team with `graphicle serve --public-origin URL` (see
   outbound hosted model, OAuth, connector, Qdrant vector, and Neo4j HTTP
   requests pin those validated DNS addresses (`resolve_to_addrs`);
   `worker.configure` uses `distributed::validate` (`rediss://` or loopback
-  `redis://`).
+  `redis://`). The rule is for addresses that a workspace supplies, wherever
+  the call is made: in a request or in a background job. The model profiles
+  and `connector_endpoints` of the operator's own `models.json` keep the
+  ordinary rule, so a model on loopback or on your private network works on a
+  hosted server. So does a workspace's profile whose host is listed in
+  `GRAPHICLE_PROVIDER_HTTP_HOSTS` or `GRAPHICLE_PROVIDER_HTTP_KEY_HOSTS`.
+- **Separate worker processes:** `graphicle worker` cannot see that the server
+  beside it runs with `--public-origin`. Start it with `GRAPHICLE_HOSTED=1`
+  (or `true`), and it applies the same rule to the addresses that workspaces
+  supplied. Without it the worker follows the ordinary rule. Any other value
+  than `1`, `true`, `0` or `false` is refused.
 - **Local ONNX models (`local-inference`):** In `--public-origin` mode,
-  `local_onnx` profiles require `GRAPHICLE_MODEL_DIR` to name the approved
+  a workspace's `local_onnx` profiles require `GRAPHICLE_MODEL_DIR` to name the approved
   model root directory; Graphicle confines `file://` model directories inside
   it and refuses symbolic links on `MODEL.json` and model assets.
 - **Operator-locked profiles:** Set `GRAPHICLE_IGNORE_DB_PROFILES=1` (or
@@ -1100,7 +1110,9 @@ run some of them in another process, start the server with `--jobs`, or set
 
 `graphicle worker` works on the same data folder and runs until it is stopped;
 `graphicle worker --once` runs one job, and after a `link` job also the one
-that came in meanwhile. `graphicle sync` runs the graph jobs of the project it
+that came in meanwhile. Beside a server with `--public-origin`, start it with
+`GRAPHICLE_HOSTED=1`
+([Hosted server](#hosted-server-and-distributed-workers)). `graphicle sync` runs the graph jobs of the project it
 syncs whatever the setting says. A `POST …/graph/link` request and the
 `graph_link` tool link in the process that answers them.
 
