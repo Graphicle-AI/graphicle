@@ -371,11 +371,13 @@ pub fn patch_with(
                     .as_str()
                     .is_some_and(|s| forms.iter().any(|f| f == s))
         });
-        // Symlinks (local or remote) and sensitive files are not followed or
-        // extracted during live patching.
+        // A path that is now a link to another machine, or is a sensitive
+        // file, counts as removed and is not extracted
+        // (GHSA-g6c9-j4vm-mwq4). A link on this computer is read, as in a
+        // build.
         if crate::fsutil::may_follow(path)
             && !crate::detect_types::is_sensitive(path)
-            && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            && path.is_file()
             && extract::get_extractor(path).is_some()
             && !semantic
         {
@@ -1010,6 +1012,29 @@ mod tests {
         let g = Graph::new(false, false);
         let changed = BTreeSet::from([remote(&file)]);
         assert!(patch(&g, &root, &root, &changed).unwrap().is_none());
+    }
+
+    /// A source that is a link on this computer stays in the graph when it
+    /// changes.
+    #[test]
+    fn a_changed_source_that_is_a_local_link_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::fsutil::resolve_missing(dir.path()).unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("real/a.py"), "def f():\n    return 1\n").unwrap();
+        let link = root.join("a.py");
+        std::os::unix::fs::symlink(root.join("real/a.py"), &link).unwrap();
+        let g = Graph::new(false, false);
+        let patched = patch(&g, &root, &root, &BTreeSet::from([link]))
+            .unwrap()
+            .unwrap();
+        let labels: Vec<_> = patched
+            .graph
+            .nodes
+            .iter()
+            .map(|n| &n.attributes["label"])
+            .collect();
+        assert!(labels.iter().any(|l| *l == "f()"), "{labels:?}");
     }
 
     /// 0.1.21 (O9): a changed path below a link to another machine counts
