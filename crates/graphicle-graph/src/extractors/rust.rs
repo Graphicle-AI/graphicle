@@ -694,12 +694,20 @@ struct Extractor<'source, 'tree> {
 /// What a call's receiver expression says about its type (Graphify
 /// 0.9.133): the type whose in-file method is called, the written path of a
 /// struct literal, and the factory call of `Foo::new().bar()` (its path, ""
-/// for a free function, and its name).
+/// for a free function, and its name). `chained` when the receiver is itself
+/// a method call, `a.b().c()` (Graphify 0.9.134, #6311): only the one return
+/// type of that method, in `qualifier`, says what is called then.
 #[derive(Default)]
 struct ReceiverHint {
     qualifier: Option<String>,
     literal: Option<String>,
     factory: Option<(String, String)>,
+    chained: bool,
+}
+/// `rets` when it names one type.
+fn only(rets: Option<&BTreeSet<String>>) -> Option<String> {
+    rets.filter(|r| r.len() == 1)
+        .and_then(|r| r.first().cloned())
 }
 impl<'tree> Extractor<'_, 'tree> {
     /// Whether a path starting with `first` stays in this crate as far as
@@ -711,6 +719,66 @@ impl<'tree> Extractor<'_, 'tree> {
                 .all(|r| matches!(r.as_str(), "crate" | "super" | "self"))
         })
     }
+    /// The type of a receiver whose method is called in turn, from the one
+    /// return type each call in the chain declares (Graphify 0.9.134, #6311).
+    fn chain_type(
+        &self,
+        receiver: Node<'_>,
+        self_type: Option<&str>,
+        depth: u32,
+    ) -> Option<String> {
+        if depth > 16 {
+            return None;
+        }
+        let receiver = unwrap_receiver(receiver)?;
+        let text = |n: Option<Node<'_>>| n.map(|n| read_text(n, self.source)).unwrap_or_default();
+        let own_type = || self_type.filter(|s| !s.is_empty()).map(str::to_string);
+        // A path into another module or crate is not resolved.
+        let here = |written: &str| {
+            let first = first_segment(written);
+            self.local_root(first) && (!written.contains("::") || first == "self")
+        };
+        if receiver.kind() == "self" {
+            return own_type();
+        }
+        if receiver.kind() == "struct_expression" {
+            let name = receiver.child_by_field_name("name");
+            let ty = qualifier_type(name, self.source)?;
+            if ty == "Self" {
+                return own_type();
+            }
+            return here(trim(&text(name))).then_some(ty);
+        }
+        if receiver.kind() != "call_expression" {
+            return None;
+        }
+        let function = receiver.child_by_field_name("function")?;
+        match function.kind() {
+            "scoped_identifier" => {
+                let path = function.child_by_field_name("path");
+                let mut written = trim(&text(path)).to_string();
+                let mut ty = qualifier_type(path, self.source)?;
+                if ty == "Self" {
+                    ty = own_type()?;
+                    written = ty.clone();
+                }
+                let factory = text(function.child_by_field_name("name"));
+                (!written.is_empty() && here(&written))
+                    .then(|| only(self.impl_rets.get(&(type_last_segment(&ty), factory))))?
+            }
+            "identifier" => {
+                let factory = read_text(function, self.source);
+                (!is_language_builtin(&factory)).then(|| only(self.fn_rets.get(&factory)))?
+            }
+            "field_expression" => {
+                let method = read_text(function.child_by_field_name("field")?, self.source);
+                let receiver = function.child_by_field_name("value")?;
+                let owner = self.chain_type(receiver, self_type, depth + 1)?;
+                only(self.impl_rets.get(&(type_last_segment(&owner), method)))
+            }
+            _ => None,
+        }
+    }
     /// `Foo {}.bar()`, `(&Foo {}).bar()` (Graphify 0.9.133, #6243) and
     /// `Foo::new().bar()`, `make_foo().bar()` (#6245).
     fn receiver_hint(&self, receiver: Node<'_>, self_type: Option<&str>) -> ReceiverHint {
@@ -719,10 +787,6 @@ impl<'tree> Extractor<'_, 'tree> {
             return hint;
         };
         let text = |n: Option<Node<'_>>| n.map(|n| read_text(n, self.source)).unwrap_or_default();
-        let only = |rets: Option<&BTreeSet<String>>| {
-            rets.filter(|r| r.len() == 1)
-                .and_then(|r| r.first().cloned())
-        };
         let own_type = self_type.unwrap_or("").to_string();
         if receiver.kind() == "struct_expression" {
             let name = receiver.child_by_field_name("name");
@@ -772,6 +836,9 @@ impl<'tree> Extractor<'_, 'tree> {
                     hint.qualifier = only(self.fn_rets.get(&factory));
                     hint.factory = Some((String::new(), factory));
                 }
+            } else if function.kind() == "field_expression" {
+                hint.chained = true;
+                hint.qualifier = self.chain_type(receiver, self_type, 0);
             }
         }
         hint
@@ -1438,6 +1505,7 @@ impl<'tree> Extractor<'_, 'tree> {
                         && qualifier.is_some()
                         && hint.literal.is_none()
                         && hint.factory.is_none()
+                        && !hint.chained
                     {
                         // `Enum::Variant(x)` constructs a value: the variant node.
                         target = self
@@ -1448,7 +1516,11 @@ impl<'tree> Extractor<'_, 'tree> {
                     }
                     target
                 } else if member {
-                    self.method_labels.get(&name).cloned()
+                    // An untyped chained receiver binds nothing.
+                    self.method_labels
+                        .get(&name)
+                        .filter(|_| !hint.chained)
+                        .cloned()
                 } else if scoped {
                     // `m::f()` names module m: in this file only for
                     // `self::f()` or an inline `mod m { .. }` declared here
@@ -1490,8 +1562,9 @@ impl<'tree> Extractor<'_, 'tree> {
                     if !qualifier.is_empty() && self.local_root(first_segment(&qualifier)) {
                         self.raw_calls.push(json!({"caller_nid":caller,"callee":name,"is_member_call":false,"is_scoped_call":true,"scope_qualifier":qualifier,"source_file":self.path,"source_location":format!("L{}",node.start_position().row+1)}));
                     }
-                } else if hint.factory.is_some()
-                    || !TRAIT_METHOD_BLOCKLIST.contains(&name.to_lowercase().as_str())
+                } else if !hint.chained
+                    && (hint.factory.is_some()
+                        || !TRAIT_METHOD_BLOCKLIST.contains(&name.to_lowercase().as_str()))
                 {
                     // A chained factory call has its receiver's one type, so
                     // even `Foo::new().build()` is safe to leave to the
