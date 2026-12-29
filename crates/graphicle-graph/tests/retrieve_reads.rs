@@ -86,6 +86,40 @@ fn secret_files_are_not_read_and_secrets_are_redacted() {
     assert!(text.contains("last = 2"), "{text}");
 }
 
+/// The lines below a private key keep their numbers.
+#[test]
+fn a_private_key_does_not_move_the_lines_below_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = graphicle::extractors::resolution::resolved(dir.path());
+    let key = format!("{}\n", "A".repeat(64)).repeat(5);
+    fs::write(
+        project.join("app.py"),
+        format!(
+            "K = '''-----BEGIN RSA PRIVATE KEY-----\n{key}-----END RSA PRIVATE KEY-----'''\nsession = 'below'\n"
+        ),
+    )
+    .unwrap();
+    let out = project.join(".graphicle");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(
+        out.join("graph.json"),
+        json!({"directed": false, "multigraph": false, "graph": {}, "links": [], "nodes": [
+            {"id": "s", "label": "session", "file_type": "code", "source_file": "app.py", "source_location": "L8"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let graph = out.join("graph.json").display().to_string();
+    let args = ["retrieve", "session", "--graph", &graph].map(String::from);
+    let answer = graphicle::cli::run(&args);
+    assert!(
+        answer.stdout.contains("session = 'below'"),
+        "{}",
+        answer.stdout
+    );
+    assert!(!answer.stdout.contains("AAAA"), "{}", answer.stdout);
+}
+
 /// A graph that lies in no output folder of the usual name takes a marker
 /// beside it only for a folder near it: its own, one below it, or one beside
 /// it in the folder that holds both, never one above.

@@ -582,7 +582,6 @@ fn read_source(root: &Path, rel: &str) -> Option<Vec<String>> {
     }
     let path = crate::sections::resolve_inside(rel, root)?;
     let text = crate::sections::read_bounded(&path).ok()?;
-    let text = crate::security::redact_secrets(&text);
     // Code is quoted verbatim except for control characters (terminal
     // escapes); tabs stay.
     let mut lines: Vec<String> = text
@@ -593,7 +592,12 @@ fn read_source(root: &Path, rel: &str) -> Option<Vec<String>> {
                 .collect()
         })
         .collect();
+    // Line by line, so that every line keeps its number: a private key would
+    // otherwise become one marker.
     hide_private_keys(&mut lines);
+    for line in &mut lines {
+        *line = crate::security::redact_secrets(line);
+    }
     Some(lines)
 }
 
