@@ -1302,8 +1302,35 @@ fn still_valid(db: &Connection, job: &Job) -> Result<(Principal, Value)> {
 /// The error of a job whose process stopped without finishing it.
 pub(crate) const LEASE_EXPIRED: &str = "Worker lease expired; inference billing may be unknown";
 
+/// Whether another run of the job could pay twice for one answer: a model
+/// call of it is still open, or ended without a known bill for any other
+/// reason than a short outage ([`model::transient`]).
+fn unsettled_call(db: &Connection, job: &str) -> Result<bool> {
+    Ok(rows(
+        db,
+        "SELECT state,error FROM am_call_reservations WHERE job_id=? AND state IN ('unknown_usage','started')",
+        [job],
+    )?
+    .iter()
+    .any(|call| {
+        s(call, "state") == "started" || !call["error"].as_str().is_some_and(model::transient)
+    }))
+}
+
 fn expire_leases(db: &Connection, stamp: &str) -> Result<()> {
-    db.execute("UPDATE am_jobs SET state=CASE WHEN attempt<max_attempts AND NOT EXISTS(SELECT 1 FROM am_call_reservations r WHERE r.job_id=am_jobs.id AND r.state IN ('unknown_usage','started')) THEN 'retry' ELSE 'failed' END,error=?,lease_token=NULL,lease_until=NULL,updated_at=? WHERE state='running' AND lease_until<?",params![LEASE_EXPIRED,stamp,stamp])?;
+    for job in rows(
+        db,
+        "SELECT id FROM am_jobs WHERE state='running' AND lease_until<? ORDER BY id",
+        params![stamp],
+    )? {
+        let id = s(&job, "id");
+        let again = if unsettled_call(db, id)? {
+            "failed"
+        } else {
+            "retry"
+        };
+        db.execute("UPDATE am_jobs SET state=CASE WHEN attempt<max_attempts THEN ? ELSE 'failed' END,error=?,lease_token=NULL,lease_until=NULL,updated_at=? WHERE id=? AND state='running' AND lease_until<?",params![again,LEASE_EXPIRED,stamp,id,stamp])?;
+    }
     Ok(())
 }
 
@@ -1872,12 +1899,7 @@ impl Store {
             if s(&current,"lease_token")!=job.lease || current["state"]!="running" {return Ok(());}
             let (state,value,error)=match result {Ok(value)=>("complete",Some(value.to_string()),None),Err(error)=>{
                 db.execute("DELETE FROM am_model_cache WHERE repository_id=? AND request_hash IN (SELECT request_hash FROM am_model_calls WHERE job_id=?)",params![job.repository,job.id])?;
-                let has_unknown_or_started: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM am_call_reservations WHERE job_id=? AND state IN ('unknown_usage','started'))",
-                    [&job.id],
-                    |r| r.get(0),
-                )?;
-                let retry=!has_unknown_or_started && current["attempt"].as_u64()<current["max_attempts"].as_u64() && error.status!=axum::http::StatusCode::CONFLICT && error.status!=axum::http::StatusCode::FORBIDDEN;
+                let retry=!unsettled_call(db,&job.id)? && current["attempt"].as_u64()<current["max_attempts"].as_u64() && error.status!=axum::http::StatusCode::CONFLICT && error.status!=axum::http::StatusCode::FORBIDDEN;
                 (if retry {"retry"}else{"failed"},None,Some(error.message))
             }};
             // Exponential backoff per attempt (G08): 30 s, 60 s, 120 s, ... capped.
