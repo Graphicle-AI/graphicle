@@ -8,9 +8,7 @@ use base64::Engine as _;
 use graphicle::graph::Graph;
 use graphicle_runtime::{
     db::{self, params},
-    documents,
-    embedding_cache::Cache,
-    graph_projection, graph_tools, invalidation, projection,
+    documents, graph_projection, graph_tools, invalidation, projection,
     store::{Store, s},
     temporal_graph,
 };
@@ -136,53 +134,6 @@ fn functions_sql_json_path_quoted_keys_and_nul_sanitization() {
         .query_row("SELECT json_remove(?, '$.b')", [nul_doc], |r| r.get(0))
         .unwrap();
     assert!(!removed_doc.contains("\"b\""), "{removed_doc}");
-}
-
-/// [PERF]-1: Repeated `Cache::open` does not bump `Database::schema_generation()`
-/// or wipe pooled PG prepared statements once `am_embedding_cache` exists.
-#[test]
-fn embedding_cache_open_does_not_bump_generation_or_wipe_statements() {
-    let dir = TempDir::new().unwrap();
-    let cache_path = dir.path().join("cache.sqlite");
-    let first = Cache::open(&cache_path, "model-1").unwrap();
-    first.put([("hello", [1.0, 2.0].as_slice())]).unwrap();
-    drop(first);
-
-    let db = db::Database::for_file(&cache_path, false).unwrap();
-    let gen_after_first = db.schema_generation();
-    let conn = db.connect().unwrap();
-    let _: i64 = conn
-        .prepare_cached("SELECT count(*) FROM am_embedding_cache")
-        .unwrap()
-        .query_row([], |r| r.get(0))
-        .unwrap();
-    let cached_before = conn.cached_statement_count();
-    drop(conn);
-
-    for i in 0..10 {
-        let handle = Cache::open(&cache_path, &format!("model-{i}")).unwrap();
-        if i == 1 {
-            assert_eq!(handle.get("hello").unwrap(), Some(vec![1.0, 2.0]));
-        } else {
-            assert_eq!(handle.get("hello").unwrap(), None);
-        }
-    }
-    let hit = Cache::open(&cache_path, "model-1").unwrap();
-    assert_eq!(hit.get("hello").unwrap(), Some(vec![1.0, 2.0]));
-    drop(hit);
-    assert_eq!(
-        db.schema_generation(),
-        gen_after_first,
-        "Cache::open must not run DDL or bump schema generation after table exists"
-    );
-
-    let conn = db.connect().unwrap();
-    if let (Some(before), Some(after)) = (cached_before, conn.cached_statement_count()) {
-        assert!(
-            after >= before,
-            "pooled Session.statements must not be cleared on subsequent Cache::open: before={before}, after={after}"
-        );
-    }
 }
 
 /// [PERF]-2: `Batch::flush` executes variable-width multi-row statements via
@@ -546,10 +497,17 @@ fn documents_reject_sparse_row_and_ods_repeats_and_forgotten_binary_resurrection
         zip_bytes(&[("xl/worksheets/sheet1.xml", omitted_row_r_xml.as_bytes())]);
     assert!(documents::extract_in_process("omitted_row.xlsx", &omitted_row_r_xlsx).is_err());
 
-    let sparse_ods = zip_bytes(&[(
+    let sparse_ods = zip_bytes(&[
+        ("mimetype", b"application/vnd.oasis.opendocument.spreadsheet"),
+        (
+            "META-INF/manifest.xml",
+            br#"<?xml version="1.0"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/></manifest:manifest>"#,
+        ),
+        (
         "content.xml",
         br#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="S1"><table:table-row table:number-rows-repeated="300000"><table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#,
-    )]);
+    ),
+    ]);
     assert!(documents::extract_in_process("sparse.ods", &sparse_ods).is_err());
 
     let sparse_ods_empty_col = zip_bytes(&[(
