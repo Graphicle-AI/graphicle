@@ -699,18 +699,19 @@ fn session_cookie_name(hosted: bool) -> &'static str {
         "graphicle_session"
     }
 }
-fn oauth_cookie_spec(public_origin: Option<&str>) -> (&'static str, &'static str, &'static str) {
+/// The cookie that binds the OAuth sign-ins open in a browser to it, and its
+/// attributes. Its path is `/`, so that a second start sees it and keeps its
+/// value: the callback of the first one is still accepted.
+fn oauth_cookie_spec(public_origin: Option<&str>) -> (&'static str, &'static str) {
     if public_origin.is_some_and(|origin| origin.starts_with("https://")) {
         (
             "__Host-graphicle_oauth",
             "HttpOnly; SameSite=Lax; Path=/; Max-Age=600; Secure",
-            "HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure",
         )
     } else {
         (
             "graphicle_oauth",
-            "HttpOnly; SameSite=Lax; Path=/oauth/callback; Max-Age=600",
-            "HttpOnly; SameSite=Lax; Path=/oauth/callback; Max-Age=0",
+            "HttpOnly; SameSite=Lax; Path=/; Max-Age=600",
         )
     }
 }
@@ -1581,9 +1582,19 @@ async fn oauth_start(
         .clone()
         .unwrap_or_else(|| format!("http://{host}"));
     let redirect = format!("{origin}/oauth/callback/{provider}");
-    let mut raw = [0u8; 32];
-    OsRng.fill_bytes(&mut raw);
-    let nonce = URL_SAFE_NO_PAD.encode(raw);
+    let (cookie_name, cookie_attrs) = oauth_cookie_spec(app.public_origin.as_deref());
+    let nonce = cookie(&headers, cookie_name)
+        .filter(|open| {
+            URL_SAFE_NO_PAD
+                .decode(open)
+                .is_ok_and(|raw| raw.len() == 32)
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let mut raw = [0u8; 32];
+            OsRng.fill_bytes(&mut raw);
+            URL_SAFE_NO_PAD.encode(raw)
+        });
     let initiator_hash = graphicle_memory::text::sha256(nonce.as_bytes());
     let payload = crate::product::blocking(move || {
         crate::oauth::start_with_initiator(
@@ -1596,7 +1607,6 @@ async fn oauth_start(
         )
     })
     .await?;
-    let (cookie_name, cookie_attrs, _) = oauth_cookie_spec(app.public_origin.as_deref());
     let mut response = Json(payload).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
@@ -1614,7 +1624,7 @@ async fn oauth_callback(
     if args.contains_key("error") {
         return Err(Error::bad("Provider declined account connection"));
     }
-    let (cookie_name, _, clear_attrs) = oauth_cookie_spec(app.public_origin.as_deref());
+    let (cookie_name, _) = oauth_cookie_spec(app.public_origin.as_deref());
     let nonce = cookie(&headers, cookie_name).ok_or_else(Error::denied)?;
     let initiator_hash = graphicle_memory::text::sha256(nonce.as_bytes());
     crate::oauth::callback_with_initiator(
@@ -1626,17 +1636,13 @@ async fn oauth_callback(
         Some(&initiator_hash),
     )
     .await?;
-    let mut response = (
+    // The cookie stays until it expires: another sign-in may still be open. Each
+    // connection request is used once all the same.
+    Ok((
         [("content-type", "text/html; charset=utf-8")],
         "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Account connected — Graphicle</title><h1>Account connected</h1><p>Your credential is encrypted in this workspace.</p><p><a href=/>Return to Graphicle</a></p></html>",
     )
-        .into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        header::HeaderValue::from_str(&format!("{cookie_name}=; {clear_attrs}"))
-            .map_err(|_| Error::denied())?,
-    );
-    Ok(response)
+        .into_response())
 }
 /// Every operation `command` and `command_async` serve themselves. An
 /// extension may not claim one of these, except the overridable ones

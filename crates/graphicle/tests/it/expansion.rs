@@ -1041,6 +1041,60 @@ async fn a_full_credential_store_still_takes_a_renewed_token() {
     assert!(put(300).is_err(), "the limit still holds");
     server.abort();
 }
+#[tokio::test]
+async fn two_connections_opened_in_one_browser_both_complete() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+    let (_dir, store, ws, token, _project) = fixture();
+    let (_state, server, _base) = provider(&store, &ws, &token).await;
+    let router = graphicle_runtime::api::router(
+        graphicle_runtime::api::App::new(
+            store.clone(),
+            model::Config::default(),
+            vec!["localhost".into()],
+        )
+        .unwrap(),
+    );
+    // The browser's one cookie, and the state of each connection it opened.
+    let mut held = String::new();
+    let mut states = vec![];
+    for _ in 0..2 {
+        let request = Request::post(format!("/api/workspaces/{ws}/oauth/start"))
+            .header(header::HOST, "localhost")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, held.clone())
+            .body(Body::from(json!({"provider":"github"}).to_string()))
+            .unwrap();
+        let reply = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let cookie = reply.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            cookie.split("; ").any(|part| part == "Path=/"),
+            "the next start sees it: {cookie}"
+        );
+        held = cookie.split(';').next().unwrap().to_owned();
+        let body = to_bytes(reply.into_body(), 8192).await.unwrap();
+        states.push(state_of(&serde_json::from_slice(&body).unwrap()));
+    }
+    for state in &states {
+        let request = Request::get(format!("/oauth/callback/github?state={state}&code=c"))
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, held.clone())
+            .body(Body::empty())
+            .unwrap();
+        let reply = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(
+            !reply.headers().contains_key(header::SET_COOKIE),
+            "the other connection still needs the cookie"
+        );
+    }
+    server.abort();
+}
 #[test]
 fn expanded_grammars_find_real_java_and_go_definitions() {
     let java = graphicle_memory::structure::analyze(
