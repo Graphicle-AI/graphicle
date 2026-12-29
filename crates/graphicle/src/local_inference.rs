@@ -6,6 +6,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Whether links count as they do for a workspace of a hosted server: refused.
+/// On a person's own computer a model folder or file may be a link, as those
+/// of a download cache are.
+fn hosted(profile: &Profile) -> bool {
+    crate::model::is_hosted() && !profile.operator
+}
+
 fn reject_symlink(path: &Path) -> Result<()> {
     let clean: PathBuf = path.components().collect();
     let meta = std::fs::symlink_metadata(&clean)
@@ -18,8 +25,14 @@ fn reject_symlink(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn open_regular_nofollow(path: &Path) -> Result<std::fs::File> {
-    reject_symlink(path)?;
+fn open_asset(path: &Path, hosted: bool) -> Result<std::fs::File> {
+    let path = if hosted {
+        reject_symlink(path)?;
+        path.to_path_buf()
+    } else {
+        path.canonicalize()
+            .map_err(|_| Error::bad("Local model directory or asset is unavailable"))?
+    };
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -40,8 +53,8 @@ fn open_regular_nofollow(path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-fn read_manifest_bytes(path: &Path) -> Result<Vec<u8>> {
-    let mut file = open_regular_nofollow(path)?;
+fn read_manifest_bytes(path: &Path, hosted: bool) -> Result<Vec<u8>> {
+    let mut file = open_asset(path, hosted)?;
     let len = file
         .metadata()
         .map_err(|_| Error::bad("Local model manifest is unavailable"))?
@@ -69,11 +82,15 @@ fn checked_directory(profile: &Profile, hosted: bool) -> Result<PathBuf> {
     }
     if let Some(root) = std::env::var_os("GRAPHICLE_MODEL_DIR") {
         let root_path = PathBuf::from(root);
-        reject_symlink(&root_path)?;
+        if hosted {
+            reject_symlink(&root_path)?;
+        }
         let canon_root = root_path
             .canonicalize()
             .map_err(|_| Error::bad("GRAPHICLE_MODEL_DIR is unavailable"))?;
-        reject_symlink(&dir)?;
+        if hosted {
+            reject_symlink(&dir)?;
+        }
         let canon_dir = dir
             .canonicalize()
             .map_err(|_| Error::bad("Local model directory is unavailable"))?;
@@ -105,13 +122,15 @@ pub fn directory(profile: &Profile) -> Result<PathBuf> {
 }
 pub fn fingerprint(profile: &Profile) -> Result<String> {
     let dir = directory(profile)?;
-    reject_symlink(&dir)?;
-    let file = dir.join("MODEL.json");
-    let data = read_manifest_bytes(&file)?;
+    let hosted = hosted(profile);
+    if hosted {
+        reject_symlink(&dir)?;
+    }
+    let data = read_manifest_bytes(&dir.join("MODEL.json"), hosted)?;
     Ok(graphicle_memory::text::sha256(&data))
 }
 pub fn validate(profile: &Profile) -> Result<()> {
-    validate_for_mode(profile, crate::model::is_hosted() && !profile.operator)
+    validate_for_mode(profile, hosted(profile))
 }
 pub fn validate_for_hosted(profile: &Profile) -> Result<()> {
     validate_for_mode(profile, true)
@@ -126,7 +145,7 @@ fn validate_for_mode(profile: &Profile, hosted: bool) -> Result<()> {
         return Err(Error::bad("Local model profiles do not use credentials"));
     }
     let dir = checked_directory(profile, hosted)?;
-    let _ = read_manifest_bytes(&dir.join("MODEL.json"))?;
+    let _ = read_manifest_bytes(&dir.join("MODEL.json"), hosted)?;
     Ok(())
 }
 
@@ -271,11 +290,11 @@ mod cpu {
             .map(|n| n.clamp(1, 16))
             .unwrap_or(3)
     }
-    fn verify(path: &Path, expected: &str) -> Result<()> {
+    fn verify(path: &Path, expected: &str, hosted: bool) -> Result<()> {
         if expected.len() != 64 {
             return Err(Error::bad("Model assets need SHA-256 digests"));
         }
-        let mut input = open_regular_nofollow(path)?;
+        let mut input = open_asset(path, hosted)?;
         if input.metadata()?.len() > 2 * 1024 * 1024 * 1024 {
             return Err(Error::bad("Local model asset exceeds 2 GiB"));
         }
@@ -294,13 +313,16 @@ mod cpu {
         Ok(())
     }
     fn load(profile: &Profile) -> Result<Shared> {
-        let dir = checked_directory(profile, crate::model::is_hosted() && !profile.operator)?;
-        reject_symlink(&dir)?;
+        let hosted = hosted(profile);
+        let dir = checked_directory(profile, hosted)?;
+        if hosted {
+            reject_symlink(&dir)?;
+        }
         let dir = dir
             .canonicalize()
             .map_err(|_| Error::bad("Local model directory is unavailable"))?;
         let manifest_path = dir.join("MODEL.json");
-        let manifest_bytes = read_manifest_bytes(&manifest_path)?;
+        let manifest_bytes = read_manifest_bytes(&manifest_path, hosted)?;
         let fp = graphicle_memory::text::sha256(&manifest_bytes);
         let key = format!("{}:{}:{}", dir.display(), profile.model, fp);
         {
@@ -342,6 +364,7 @@ mod cpu {
                     .get(file)
                     .ok_or_else(|| Error::bad("Model manifest must pin weights and tokenizer"))?
                     .sha256,
+                hosted,
             )?;
         }
         // ONNX Runtime is installed by the operator; this code has no downloader.

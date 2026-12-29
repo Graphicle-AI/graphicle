@@ -1205,7 +1205,7 @@ fn m3a_vault_settings_distributed_ssrf_and_handoff_hardening() {
         );
     }
 
-    // `local_inference::fingerprint` refuses symlinked directories and manifests.
+    // `local_inference::fingerprint` reads a linked directory or manifest as the real one.
     #[cfg(unix)]
     {
         let real_model_dir = dir.path().join("real_model");
@@ -1219,7 +1219,17 @@ fn m3a_vault_settings_distributed_ssrf_and_handoff_hardening() {
             "model": "m"
         }))
         .unwrap();
-        assert!(local_inference::fingerprint(&symlink_dir_profile).is_err());
+        let real_profile: model::Profile = serde_json::from_value(json!({
+            "protocol": "local_onnx",
+            "base_url": url::Url::from_directory_path(&real_model_dir).unwrap().as_str(),
+            "model": "m"
+        }))
+        .unwrap();
+        let real = local_inference::fingerprint(&real_profile).unwrap();
+        assert_eq!(
+            local_inference::fingerprint(&symlink_dir_profile).unwrap(),
+            real
+        );
 
         let sym_manifest_dir = dir.path().join("sym_manifest_dir");
         std::fs::create_dir_all(&sym_manifest_dir).unwrap();
@@ -1234,7 +1244,10 @@ fn m3a_vault_settings_distributed_ssrf_and_handoff_hardening() {
             "model": "m"
         }))
         .unwrap();
-        assert!(local_inference::fingerprint(&symlink_manifest_profile).is_err());
+        assert_eq!(
+            local_inference::fingerprint(&symlink_manifest_profile).unwrap(),
+            real
+        );
     }
 }
 
@@ -1361,6 +1374,34 @@ async fn m3a_request_time_hosted_ssrf_and_local_inference_enforcement() {
         }))
         .unwrap();
         assert!(local_inference::validate(&local_profile).is_err());
+    }
+
+    // A hosted server goes on refusing a linked model folder or manifest.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real = dir.path().join("real_model");
+        let manifest = dir.path().join("linked_manifest");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&manifest).unwrap();
+        std::fs::write(real.join("MODEL.json"), b"{}").unwrap();
+        symlink(&real, dir.path().join("linked_model")).unwrap();
+        symlink(real.join("MODEL.json"), manifest.join("MODEL.json")).unwrap();
+        for (folder, refused) in [
+            ("real_model", false),
+            ("linked_model", true),
+            ("linked_manifest", true),
+        ] {
+            let folder = dir.path().join(folder);
+            let profile: model::Profile = serde_json::from_value(json!({
+                "protocol": "local_onnx",
+                "base_url": url::Url::from_directory_path(&folder).unwrap().as_str(),
+                "model": "m"
+            }))
+            .unwrap();
+            let read = local_inference::fingerprint(&profile);
+            assert_eq!(read.is_err(), refused, "{}", folder.display());
+        }
     }
 }
 
