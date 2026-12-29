@@ -209,6 +209,13 @@ fn xlsx(kind: &str, target: &str, sheet: &str, string: &str) -> Vec<u8> {
 }
 /// An `.xlsb` workbook of one sheet of numbers, in the order of its rows.
 fn xlsb(cells: &[(u32, u32, f64)]) -> Vec<u8> {
+    let cells: Vec<_> = cells.iter().map(|(r, c, v)| (*r, *c, Some(*v))).collect();
+    xlsb_sheet([0; 4], &cells, &[])
+}
+/// An `.xlsb` workbook of one sheet that declares its size (first and last
+/// row, first and last column), then holds these cells, those without a
+/// number only styled, and last these rows without cells.
+fn xlsb_sheet(size: [u32; 4], cells: &[(u32, u32, Option<f64>)], empty_rows: &[u32]) -> Vec<u8> {
     fn record(part: &mut Vec<u8>, kind: u16, data: &[u8]) {
         if kind < 0x80 {
             part.push(kind as u8);
@@ -238,20 +245,31 @@ fn xlsb(cells: &[(u32, u32, f64)]) -> Vec<u8> {
     record(&mut book, 0x84, &[]);
     let mut sheet = Vec::new();
     record(&mut sheet, 0x81, &[]);
-    record(&mut sheet, 0x94, &[0; 16]);
+    record(&mut sheet, 0x94, &size.map(u32::to_le_bytes).concat());
     record(&mut sheet, 0x91, &[]);
+    let row_header = |sheet: &mut Vec<u8>, row: u32| {
+        let mut data = row.to_le_bytes().to_vec();
+        data.resize(17, 0);
+        record(sheet, 0x00, &data);
+    };
     let mut current = None;
     for (row, column, value) in cells {
         if current != Some(*row) {
             current = Some(*row);
-            let mut data = row.to_le_bytes().to_vec();
-            data.resize(17, 0);
-            record(&mut sheet, 0x00, &data);
+            row_header(&mut sheet, *row);
         }
         let mut data = column.to_le_bytes().to_vec();
         data.resize(8, 0);
-        data.extend(value.to_le_bytes());
-        record(&mut sheet, 0x05, &data);
+        match value {
+            Some(value) => {
+                data.extend(value.to_le_bytes());
+                record(&mut sheet, 0x05, &data);
+            }
+            None => record(&mut sheet, 0x01, &data),
+        }
+    }
+    for row in empty_rows {
+        row_header(&mut sheet, *row);
     }
     record(&mut sheet, 0x92, &[]);
     record(&mut sheet, 0x82, &[]);
@@ -401,6 +419,110 @@ fn a_sheet_is_measured_by_the_cells_the_reader_finds() {
     let bytes = [b"before".as_slice(), &ods(&[&gap])].concat();
     let error = documents::extract("sheet.ods", &bytes).unwrap_err();
     assert!(error.message.contains("unfold"), "{error}");
+}
+/// `.xlsx` and `.xlsb` follow one rule: the cells from the first filled one to
+/// the last count. A size the sheet declares, cells that hold only a style and
+/// rows without cells do not, however far they reach.
+#[test]
+fn a_sheet_is_measured_by_its_filled_cells_in_both_formats() {
+    let xml = |size: &str, rows: &str| {
+        let sheet = format!(
+            r#"<worksheet><dimension ref="{size}"/><sheetData>{rows}</sheetData></worksheet>"#
+        );
+        xlsx("worksheet", "xl/worksheets/sheet1.xml", &sheet, "")
+    };
+    let one = r#"<row r="1"><c r="A1"><v>7</v></c></row>"#;
+    let whole = [0, 1_048_575, 0, 16_383];
+    let filled = (0, 0, Some(7.0));
+    let mut wrong = Vec::new();
+    for (what, sheet, binary) in [
+        (
+            "declared size",
+            xml("A1:XFD1048576", one),
+            xlsb_sheet(whole, &[filled], &[]),
+        ),
+        (
+            "styled cells",
+            xml(
+                "A1",
+                &format!(r#"{one}<row r="6000"><c r="XFD6000" s="0"/></row>"#),
+            ),
+            xlsb_sheet([0; 4], &[filled, (5_999, 16_383, None)], &[]),
+        ),
+        (
+            "rows without cells",
+            xml(
+                "A1",
+                r#"<row r="1"><c r="A1"><v>7</v></c><c r="C1"><v>7</v></c></row><row r="1048576"/>"#,
+            ),
+            xlsb_sheet([0; 4], &[filled, (0, 2, Some(7.0))], &[1_048_575]),
+        ),
+    ] {
+        for (name, bytes) in [("sheet.xlsx", sheet), ("sheet.xlsb", binary)] {
+            let answer = refusal(name, &bytes);
+            if !(answer.starts_with("read: ") && answer.contains('7')) {
+                wrong.push((what, name, answer));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let far = xml(
+        "A1",
+        &format!(r#"{one}<row r="6000"><c r="XFD6000"><v>7</v></c></row>"#),
+    );
+    let far_binary = xlsb_sheet([0; 4], &[filled, (5_999, 16_383, Some(7.0))], &[]);
+    for (name, bytes) in [("sheet.xlsx", far), ("sheet.xlsb", far_binary)] {
+        let answer = refusal(name, &bytes);
+        assert!(answer.contains("coordinate limit"), "{name}: {answer}");
+    }
+}
+/// The sheets and tables that `documents_reject_sparse_row_and_ods_repeats...`
+/// (tests/db_hardening.rs) gives as archives without a workbook, here in whole
+/// workbooks: what is refused is refused for its size, and a sheet whose rows
+/// are only far apart or empty is read.
+#[test]
+fn whole_workbooks_with_sparse_rows_are_judged_by_their_size() {
+    let sheet = |rows: &str| {
+        let sheet = format!("<worksheet><sheetData>{rows}</sheetData></worksheet>");
+        xlsx("worksheet", "xl/worksheets/sheet1.xml", &sheet, "")
+    };
+    let cells = |count: usize| "<c><v>1</v></c>".repeat(count);
+    for (what, rows) in [
+        ("empty row", r#"<row r="500000"/>"#.to_string()),
+        (
+            "cells without a place",
+            format!(r#"<row r="199999">{}</row>"#, cells(100)),
+        ),
+        (
+            "rows without a place",
+            format!("{}<row>{}</row>", "<row/>".repeat(100_000), cells(10)),
+        ),
+    ] {
+        let answer = refusal("sheet.xlsx", &sheet(&rows));
+        assert!(answer.starts_with("read: "), "{what}: {answer}");
+    }
+    // The same rows with one cell in the first: the span is what counts.
+    let far = format!(
+        r#"<row r="1"><c r="A1"><v>1</v></c></row><row r="199999">{}</row>"#,
+        cells(100)
+    );
+    let answer = refusal("sheet.xlsx", &sheet(&far));
+    assert!(answer.contains("coordinate limit"), "{answer}");
+    let rows = format!(
+        r#"<table:table-row table:number-rows-repeated="300000">{ODS_ONE}</table:table-row>"#
+    );
+    let answer = refusal("sheet.ods", &ods(&[&rows]));
+    assert!(
+        answer.contains("Spreadsheet cell limit reached"),
+        "{answer}"
+    );
+    let columns = format!(
+        r#"<table:table-row><table:table-cell table:number-columns-repeated="500000"/>{ODS_ONE}</table:table-row>"#
+    );
+    // A row keeps 16,384 columns: the cell after them is dropped, and the
+    // sheet is small.
+    let answer = refusal("sheet.ods", &ods(&[&columns]));
+    assert!(answer.starts_with("read: "), "{answer}");
 }
 /// A string that many cells share is written once for each until the text is
 /// too long, and is not copied into all of them first.
