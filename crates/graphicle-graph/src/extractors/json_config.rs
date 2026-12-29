@@ -374,7 +374,7 @@ impl Extractor<'_> {
 }
 
 pub fn extract_json(path: &Path) -> Value {
-    let source = match crate::fsutil::read_local_bounded(path, JSON_MAX_BYTES as u64) {
+    let source = match crate::fsutil::read_source_bounded(path, JSON_MAX_BYTES as u64) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
             // Declined by design, like the data-JSON branch: as an error the file

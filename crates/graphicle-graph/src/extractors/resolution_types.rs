@@ -57,7 +57,7 @@ fn go_package_clause(path: &Path) -> Option<String> {
     static PACKAGE: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
         regex::bytes::Regex::new(r"(?m)^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
     });
-    let source = crate::fsutil::read_local_bounded(path, 64 * 1024 * 1024).ok()?;
+    let source = crate::fsutil::read_source_bounded(path, 64 * 1024 * 1024).ok()?;
     let clean = COMMENT.replace_all(&source, |_: &regex::bytes::Captures<'_>| {
         super::base::checkpoint();
         &b" "[..]
