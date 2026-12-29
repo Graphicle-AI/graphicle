@@ -3,10 +3,9 @@
 //! Types of the names in scope at a Scala call (Graphify 0.9.134, #6338).
 use super::{
     base::{each_child, in_time, read_text},
-    engine::{MAX_ANCESTORS, next_bases},
     engine_types::{children, first_child, named},
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tree_sitter::Node;
 
 /// `_SCALA_OWNER_TYPES`.
@@ -484,25 +483,20 @@ fn value_pattern(stmt: Node<'_>) -> Option<Node<'_>> {
 /// order Scala looks a member up. The rightmost base comes first, and a base
 /// reached twice counts where it comes last, so an override precedes what it
 /// overrides. That is the reverse of the order in which a depth-first walk
-/// leaves the bases. Only the [`MAX_ANCESTORS`] nearest are read.
-fn linearization(class: &str, bases: &BTreeMap<String, Vec<String>>) -> Vec<String> {
-    let mut near = BTreeSet::new();
-    let mut level = vec![class.to_string()];
-    while !level.is_empty() {
-        near.extend(level.iter().cloned());
-        level = next_bases(bases, &level, &near);
-    }
+/// leaves the bases.
+fn linearization<'a>(class: &'a str, bases: &'a BTreeMap<String, Vec<String>>) -> Vec<&'a str> {
     let of = |class: &str| bases.get(class).map_or(&[][..], Vec::as_slice);
     let mut entered = HashSet::from([class]);
     let mut order = vec![];
     let mut stack = vec![(class, of(class).iter())];
     while let Some((current, rest)) = stack.last_mut() {
         if let Some(base) = rest.next() {
-            if near.contains(base) && entered.insert(base) {
+            if entered.insert(base) {
+                in_time();
                 stack.push((base, of(base).iter()));
             }
         } else {
-            order.push(current.to_string());
+            order.push(*current);
             stack.pop();
         }
     }
@@ -544,8 +538,8 @@ impl ScalaMembers {
         let own = method(owner).filter(|_| !inherited);
         let target = own.cloned().or_else(|| {
             let found: Vec<&String> = linearization(owner, bases)
-                .iter()
-                .filter_map(|class| method(class))
+                .into_iter()
+                .filter_map(method)
                 .collect();
             found
                 .iter()
@@ -590,14 +584,14 @@ mod tests {
     }
 
     #[test]
-    fn a_cycle_ends_and_a_long_chain_stops() {
+    fn a_cycle_ends_and_a_long_chain_is_read() {
         let cycle = bases(&[("A", &["B"]), ("B", &["A"])]);
         assert_eq!(linearization("A", &cycle), ["B"]);
         let chain: BTreeMap<String, Vec<String>> = (0..5000)
             .map(|i| (format!("C{i}"), vec![format!("C{}", i + 1)]))
             .collect();
         let order = linearization("C0", &chain);
-        assert_eq!(order.first().map(String::as_str), Some("C1"));
-        assert!(order.len() <= MAX_ANCESTORS);
+        assert_eq!(order.first(), Some(&"C1"));
+        assert_eq!(order.len(), 5000);
     }
 }

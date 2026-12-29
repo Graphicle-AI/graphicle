@@ -3,7 +3,7 @@
 use super::{
     base::{make_id, read_text},
     engine::Engine,
-    engine_types::{children, first_child, named, set},
+    engine_types::{KindName, children, first_child, named, set},
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
