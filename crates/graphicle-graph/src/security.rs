@@ -591,7 +591,8 @@ fn graph_stamp(path: &Path) -> Option<(PathBuf, String)> {
 /// which atomic writes, `paths::replace_file` and the rebuild's temporary
 /// graph go through): a graph.json, or its history.json, larger than the
 /// default cap gets a record for [`check_own_graph_size_cap`]; a smaller one
-/// drops a record its path had. Failures are ignored: without a record the cap applies, as before.
+/// drops a record its path had. Failures are ignored: without a record the
+/// cap applies, as before.
 pub fn note_written_graph(path: &Path) {
     let name = path.file_name().and_then(|name| name.to_str());
     if !matches!(name, Some("graph.json" | "history.json")) {

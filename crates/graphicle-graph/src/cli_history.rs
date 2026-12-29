@@ -501,11 +501,11 @@ fn ingest(place: &Place, graph: &str, how: Ingest, out: &mut Output) -> Result<(
     };
     let report = history.ingest(&read, &how)?;
     place.save(&history)?;
-    let commit = commit.filter(|commit| !commit.is_empty());
+    let recorded = commit.as_deref().filter(|commit| !commit.is_empty());
     out.line(format!(
         "ingested {graph} with policy={} (valid_time={valid_time}, commit={}):",
         how.policy.as_str(),
-        crate::bitemporal::short(commit.as_deref().unwrap_or("-"))
+        crate::bitemporal::short(recorded.unwrap_or("-"))
     ));
     out.line(format!(
         "  +{} new, {} reappeared, {} revised, {} corrected, {} kept, {} tombstoned, \
