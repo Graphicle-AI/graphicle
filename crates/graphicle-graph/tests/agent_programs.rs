@@ -239,6 +239,34 @@ fn a_file_named_as_a_speech_model_does_not_stand_in_for_it() {
 }
 
 #[test]
+fn a_shared_or_linked_speech_model_folder_is_used() {
+    // The model's checksum decides, not who may write in the folder.
+    let folder = WORLD.path("shared-models");
+    fs::create_dir_all(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o775)).unwrap();
+    let linked = WORLD.path("linked-models");
+    std::os::unix::fs::symlink(&folder, &linked).unwrap();
+    let model = |cache: &Path| {
+        graphicle::dispatch(&json!({
+            "operation": "transcribe", "function": "model_path", "execute": true, "model": "tiny-q5_1",
+            "env": {"GRAPHICLE_WHISPER_CACHE": cache, "GRAPHICLE_WHISPER_OFFLINE": "1"},
+        }))
+        .unwrap_err()
+        .to_string()
+    };
+    for cache in [&folder, &linked] {
+        assert!(model(cache).contains("not cached"), "{}", model(cache));
+    }
+    // A model file that is itself a link is read and checked as well.
+    let stored = WORLD.path("stored-model.bin");
+    fs::write(&stored, "not a model").unwrap();
+    std::os::unix::fs::symlink(&stored, folder.join("ggml-tiny-q5_1.bin")).unwrap();
+    for cache in [&folder, &linked] {
+        assert!(model(cache).contains("wrong size"), "{}", model(cache));
+    }
+}
+
+#[test]
 fn an_export_from_google_takes_no_settings_from_the_project() {
     let project = fs::canonicalize(WORLD.path("project")).unwrap();
     let output = project.join("out/converted/plan.md");
