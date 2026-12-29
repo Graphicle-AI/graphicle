@@ -191,27 +191,109 @@ enum Answer {
 /// `session_id`) already had one of this `kind`: recorded in the data folder
 /// (`hooks/prompt-context-notes.json`, the sessions of the last 7 days).
 pub(crate) fn note_once(directory: &Path, session: &str, kind: &str, note: &str) -> Option<String> {
+    note_once_with(directory, session, kind, note, crate::db::read_only())
+}
+
+fn note_once_with(
+    directory: &Path,
+    session: &str,
+    kind: &str,
+    note: &str,
+    read_only: bool,
+) -> Option<String> {
     if session.is_empty() {
         return Some(note.to_string());
     }
-    let path = directory.join("hooks").join("prompt-context-notes.json");
+    let hooks_dir = directory.join("hooks");
+    let path = hooks_dir.join("prompt-context-notes.json");
+    if hooks_dir.is_symlink() || path.is_symlink() {
+        return Some(note.to_string());
+    }
     let now = chrono::Utc::now().timestamp();
-    let mut seen: serde_json::Map<String, Value> = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    seen.retain(|_, at| at["at"].as_i64().is_some_and(|at| now - at < 7 * 24 * 3600));
     let key = format!("{session}:{kind}");
+    if read_only {
+        let mut seen: serde_json::Map<String, Value> =
+            crate::agent_files::read_no_follow_bounded(&path, 512 * 1024)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+        seen.retain(|_, at| at["at"].as_i64().is_some_and(|at| now - at < 7 * 24 * 3600));
+        return if seen.contains_key(&key) {
+            None
+        } else {
+            Some(note.to_string())
+        };
+    }
+
+    if !hooks_dir.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        if builder.create(&hooks_dir).is_err() {
+            return Some(note.to_string());
+        }
+    }
+    let lock_path = hooks_dir.join("prompt-context-notes.lock");
+    if lock_path.is_symlink() {
+        return Some(note.to_string());
+    }
+    let mut lock_opts = std::fs::OpenOptions::new();
+    lock_opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let _lock = match lock_opts.open(&lock_path) {
+        Ok(file) => {
+            let mut held = false;
+            for _ in 0..10 {
+                match file.try_lock() {
+                    Ok(()) => {
+                        held = true;
+                        break;
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            if !held {
+                return Some(note.to_string());
+            }
+            Some(file)
+        }
+        Err(_) => return Some(note.to_string()),
+    };
+
+    let mut seen: serde_json::Map<String, Value> =
+        crate::agent_files::read_no_follow_bounded(&path, 512 * 1024)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+    seen.retain(|_, at| at["at"].as_i64().is_some_and(|at| now - at < 7 * 24 * 3600));
     if seen.contains_key(&key) {
         return None;
     }
+    const MAX_NOTES: usize = 1024;
+    if seen.len() >= MAX_NOTES {
+        let mut by_age: Vec<(i64, String)> = seen
+            .iter()
+            .map(|(k, v)| (v["at"].as_i64().unwrap_or(0), k.clone()))
+            .collect();
+        by_age.sort_by_key(|(at, _)| *at);
+        let drop_count = seen.len() + 1 - MAX_NOTES;
+        for (_, old_key) in by_age.into_iter().take(drop_count) {
+            seen.remove(&old_key);
+        }
+    }
     seen.insert(key, json!({"at": now}));
-    let written = std::fs::create_dir_all(path.parent()?).and_then(|_| {
-        crate::local::write_private(&path, Value::Object(seen).to_string().as_bytes())
-            .map_err(|error| std::io::Error::other(error.message))
-    });
-    // A note that cannot be recorded is still shown once now.
-    let _ = written;
+    let _ = crate::local::write_private(&path, Value::Object(seen).to_string().as_bytes());
     Some(note.to_string())
 }
 
@@ -294,14 +376,20 @@ fn context_of(
         let _ = child.wait();
         return Ok(None);
     }
-    let Some(mut stdout) = child.stdout.take() else {
+    let Some(stdout) = child.stdout.take() else {
         return Ok(None);
     };
-    // Read as it is written: a packet larger than the pipe's buffer would
-    // otherwise hold the process up.
+    // Read as it is written, capped to 1 MiB: a packet larger than the
+    // pipe's buffer would otherwise hold the process up.
+    const MAX_STDOUT: u64 = 1024 * 1024;
     let reader = std::thread::spawn(move || {
         let mut printed = Vec::new();
-        stdout.read_to_end(&mut printed).ok().map(|_| printed)
+        stdout
+            .take(MAX_STDOUT + 1)
+            .read_to_end(&mut printed)
+            .ok()
+            .filter(|_| (printed.len() as u64) <= MAX_STDOUT)
+            .map(|_| printed)
     });
     let started = Instant::now();
     loop {
@@ -311,9 +399,13 @@ fn context_of(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 return Err(());
             }
-            _ => return Ok(None),
+            _ => {
+                let _ = reader.join();
+                return Ok(None);
+            }
         }
     }
     let Some(printed) = reader.join().ok().flatten() else {
@@ -408,6 +500,24 @@ mod tests {
         // Without a session id there is nothing to remember it by.
         assert!(note_once(dir.path(), "", "time", "slow").is_some());
         assert!(note_once(dir.path(), "", "time", "slow").is_some());
+    }
+
+    #[test]
+    fn note_once_respects_read_only_without_creating_hooks_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert_eq!(
+            note_once_with(dir.path(), "s-ro", "index", "not ready", true).as_deref(),
+            Some("not ready")
+        );
+        assert!(!dir.path().join("hooks").exists());
+        assert!(note_once_with(dir.path(), "s-ro", "index", "not ready", false).is_some());
+        assert!(
+            dir.path()
+                .join("hooks")
+                .join("prompt-context-notes.json")
+                .exists()
+        );
+        assert!(note_once_with(dir.path(), "s-ro", "index", "not ready", true).is_none());
     }
 
     #[test]

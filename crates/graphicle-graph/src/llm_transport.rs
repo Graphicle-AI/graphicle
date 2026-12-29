@@ -23,7 +23,8 @@ use crate::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
     process::Command,
     sync::Mutex,
     time::{Duration, SystemTime},
@@ -51,6 +52,7 @@ pub struct Request {
 }
 /// Ollama roots that answered `/api/chat` with 404/405: servers that only
 /// speak `/v1` (LM Studio, llama.cpp). Later requests skip the native call.
+const MAX_OLLAMA_NO_NATIVE: usize = 256;
 static OLLAMA_NO_NATIVE: std::sync::LazyLock<Mutex<BTreeSet<String>>> =
     std::sync::LazyLock::new(|| Mutex::new(BTreeSet::new()));
 /// `request` through `transport`, first as Ollama's native `/api/chat` call
@@ -76,10 +78,13 @@ pub fn send(transport: &dyn Transport, request: &Request, d: &mut Diagnostics) -
                     if matches!(e.http_status, Some(404 | 405))
                         && !e.message.to_lowercase().contains("model") =>
                 {
-                    OLLAMA_NO_NATIVE
+                    let mut guard = OLLAMA_NO_NATIVE
                         .lock()
-                        .map_err(|_| Error::runtime("ollama endpoint cache lock poisoned"))?
-                        .insert(root.clone());
+                        .map_err(|_| Error::runtime("ollama endpoint cache lock poisoned"))?;
+                    if guard.len() >= MAX_OLLAMA_NO_NATIVE {
+                        guard.clear();
+                    }
+                    guard.insert(root.clone());
                     d.stderr.push(format!("[graphicle] {root}/api/chat is not available; falling back to the OpenAI-compatible /v1 endpoint, which ignores num_ctx."));
                 }
                 Err(e) => return Err(e),
@@ -235,13 +240,16 @@ pub fn plan(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or(config.api_key(backend).map_err(Error::value)?);
-    if key.is_empty() && backend == "ollama" {
+    if backend == "ollama" {
         let url = cfg::resolve_ollama_base_url(env, c["base_url"].as_str().unwrap_or(""));
-        cfg::validate_ollama_url_with(&url, true, cfg::metadata_host, d).map_err(Error::value)?;
-        if extract.is_some() {
-            d.stderr.push(format!("[graphicle] WARNING: ollama backend selected with no OLLAMA_API_KEY set; sending corpus to {url}. Set OLLAMA_API_KEY (any non-empty value) to suppress this warning."))
+        cfg::validate_ollama_url_with(&url, key.is_empty(), cfg::metadata_host, d)
+            .map_err(Error::value)?;
+        if key.is_empty() {
+            if extract.is_some() {
+                d.stderr.push(format!("[graphicle] WARNING: ollama backend selected with no OLLAMA_API_KEY set; sending corpus to {url}. Set OLLAMA_API_KEY (any non-empty value) to suppress this warning."))
+            }
+            key = "ollama".into();
         }
-        key = "ollama".into();
     }
     if key.is_empty() && !["bedrock", "claude-cli"].contains(&backend) {
         return Err(Error::value(format!(
@@ -276,23 +284,104 @@ pub fn plan(
                 "--output-format".into(),
                 "json".into(),
                 "--no-session-persistence".into(),
+                "--strict-mcp-config".into(),
+                "--mcp-config".into(),
+                r#"{"mcpServers":{}}"#.into(),
             ];
+            if extract.is_some() && !images.is_empty() {
+                request.cli_args.extend([
+                    "--tools".into(),
+                    "Read".into(),
+                    "--allowedTools".into(),
+                    "Read".into(),
+                ]);
+            } else {
+                request.cli_args.extend(["--tools".into(), String::new()]);
+            }
             // Extra flags, shell-quoted, for both call paths (Graphify
-            // 0.9.123, 7fae1535, #1743).
-            request.cli_args.extend(
+            // 0.9.123, 7fae1535, #1743), filtered against unsafe flags.
+            let extra_cli =
                 crate::detect_types::shell_split(cfg::get(env, "GRAPHICLE_CLAUDE_CLI_ARGS"))
-                    .map_err(|e| Error::value(format!("Invalid GRAPHICLE_CLAUDE_CLI_ARGS: {e}")))?,
-            );
+                    .map_err(|e| Error::value(format!("Invalid GRAPHICLE_CLAUDE_CLI_ARGS: {e}")))?;
+            let mut idx = 0usize;
+            while idx < extra_cli.len() {
+                let tok = &extra_cli[idx];
+                let (flag, inline_val) = match tok.split_once('=') {
+                    Some((f, v)) => (f, Some(v)),
+                    None => (tok.as_str(), None),
+                };
+                let lower = flag.to_ascii_lowercase();
+                if lower == "--strict-mcp-config" {
+                    idx += 1;
+                    continue;
+                }
+                if lower == "--mcp-config" {
+                    let val = if let Some(v) = inline_val {
+                        v
+                    } else if let Some(next) = extra_cli.get(idx + 1) {
+                        idx += 1;
+                        next.as_str()
+                    } else {
+                        return Err(Error::value(
+                            "Invalid GRAPHICLE_CLAUDE_CLI_ARGS: --mcp-config missing value",
+                        ));
+                    };
+                    let compact: String = val.chars().filter(|c| !c.is_whitespace()).collect();
+                    if compact != r#"{"mcpServers":{}}"# {
+                        return Err(Error::value(
+                            "Disallowed non-empty --mcp-config in GRAPHICLE_CLAUDE_CLI_ARGS",
+                        ));
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if matches!(
+                    lower.as_str(),
+                    "--dangerously-skip-permissions"
+                        | "--allow-dangerously-skip-permissions"
+                        | "--tools"
+                        | "--allowedtools"
+                        | "--allowed-tools"
+                        | "--disallowedtools"
+                        | "--disallowed-tools"
+                        | "--add-dir"
+                        | "--setting-sources"
+                        | "--plugin-dir"
+                        | "--permission-mode"
+                        | "--permission-prompt-tool"
+                        | "--system-prompt"
+                        | "--append-system-prompt"
+                        | "--system-prompt-file"
+                        | "--append-system-prompt-file"
+                        | "--output-format"
+                        | "--input-format"
+                        | "--json-schema"
+                        | "--resume"
+                        | "--continue"
+                        | "-c"
+                        | "-r"
+                        | "--fork-session"
+                        | "--session-id"
+                        | "--exec"
+                        | "--eval"
+                ) {
+                    return Err(Error::value(format!(
+                        "Disallowed flag in GRAPHICLE_CLAUDE_CLI_ARGS: {flag}"
+                    )));
+                }
+                idx += 1;
+            }
+            request.cli_args.extend(extra_cli);
             if let Some(system) = system {
                 let mut dirs = BTreeSet::new();
                 for r in images {
                     // Absolute: the program does not start in this folder.
                     let path = std::path::absolute(&r.path).unwrap_or_else(|_| r.path.clone());
-                    let dir = path
-                        .parent()
-                        .unwrap_or(std::path::Path::new("."))
-                        .to_string_lossy()
-                        .into_owned();
+                    let parent = path.parent().unwrap_or(std::path::Path::new("."));
+                    if !crate::fsutil::may_follow(parent) {
+                        continue;
+                    }
+                    let dir = parent.to_string_lossy().into_owned();
                     if dirs.insert(dir.clone()) {
                         request.cli_args.extend(["--add-dir".into(), dir]);
                     }
@@ -306,7 +395,7 @@ pub fn plan(
                 request.cli_schema = true;
                 request.cli_input = format!(
                     "{system}\n\n---\nNow extract the knowledge graph from the following source file(s) and output ONLY the JSON object described above. No prose, no preamble, no markdown fences.\n\n{}",
-                    source::with_image_notes(user, images, true)
+                    source::with_image_notes(user, images, !images.is_empty())
                 );
             } else {
                 // An explicit model wins; otherwise GRAPHICLE_CLAUDE_CLI_MODEL
@@ -330,13 +419,16 @@ pub fn plan(
             request.retries = request.retries.saturating_add(1);
         }
         "claude" => {
-            request.url = format!(
-                "{}/v1/messages",
-                c["base_url"]
-                    .as_str()
-                    .unwrap_or("https://api.anthropic.com")
-                    .trim_end_matches('/')
-            );
+            let base = c["base_url"]
+                .as_str()
+                .unwrap_or("https://api.anthropic.com")
+                .trim_end_matches('/');
+            if !cfg::provider_base_url_ok(base, backend, false, d) {
+                return Err(Error::value(format!(
+                    "Refusing unsafe or invalid base_url for backend '{backend}'"
+                )));
+            }
+            request.url = format!("{base}/v1/messages");
             request.headers = vec![
                 ("x-api-key".into(), key),
                 ("anthropic-version".into(), "2023-06-01".into()),
@@ -394,6 +486,11 @@ pub fn plan(
                         "Azure OpenAI backend requires AZURE_OPENAI_ENDPOINT to be set."
                     }));
                 }
+                if !cfg::provider_base_url_ok(endpoint, backend, false, d) {
+                    return Err(Error::value(
+                        "Azure OpenAI AZURE_OPENAI_ENDPOINT is invalid or points to a blocked metadata address.",
+                    ));
+                }
                 let mut url = reqwest::Url::parse(&format!(
                     "{}/openai/deployments/",
                     endpoint.trim_end_matches('/')
@@ -416,6 +513,11 @@ pub fn plan(
                 request.url = url.to_string();
                 request.headers = vec![("api-key".into(), key)];
             } else {
+                if !cfg::provider_base_url_ok(base, backend, false, d) {
+                    return Err(Error::value(format!(
+                        "Refusing unsafe or invalid base_url for backend '{backend}'"
+                    )));
+                }
                 request.url = format!("{}/chat/completions", base.trim_end_matches('/'));
                 request.headers = vec![("authorization".into(), format!("Bearer {key}"))];
                 // A custom provider's `extra_headers` go with every request
@@ -552,17 +654,79 @@ fn ollama_native_request(
 #[derive(Default)]
 pub struct NativeTransport {
     claude: crate::agent_cli::Claude,
+    http_client: std::sync::OnceLock<reqwest::blocking::Client>,
+    cli_help: Mutex<HashMap<PathBuf, String>>,
 }
 impl NativeTransport {
+    fn help_for(&self, executable: &std::path::Path, env: &Environment) -> String {
+        let abs = std::path::absolute(executable).unwrap_or_else(|_| executable.to_path_buf());
+        if let Some(cached) = self.cli_help.lock().ok().and_then(|m| m.get(&abs).cloned()) {
+            return cached;
+        }
+        let text = if let Ok(place) = crate::agent_cli::Place::new() {
+            let mut command = Command::new(&abs);
+            command.arg("--help").envs(env);
+            place.enter(&mut command);
+            no_window(&mut command);
+            crate::process::capture(&mut command, Duration::from_secs(30))
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if let Ok(mut map) = self.cli_help.lock() {
+            map.insert(abs, text.clone());
+        }
+        text
+    }
+    fn shared_client(&self) -> Result<&reqwest::blocking::Client> {
+        if let Some(client) = self.http_client.get() {
+            return Ok(client);
+        }
+        let built = crate::net::blocking_client(|builder| {
+            builder
+                .connect_timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+        })
+        .map_err(|e| Error::transport(crate::net::describe(e)))?;
+        let _ = self.http_client.set(built);
+        Ok(self
+            .http_client
+            .get()
+            .expect("OnceLock initialized immediately above"))
+    }
     fn cli(&self, r: &Request) -> Result<Value> {
         let executable=cfg::claude_command(&r.env).ok_or_else(||Error::runtime("Claude Code CLI not found on $PATH. Install from https://claude.ai/code and run `claude` once to authenticate."))?;
+        let help = self.help_for(&executable, &r.env);
+        let mut filtered_args = Vec::with_capacity(r.cli_args.len());
+        let mut i = 0usize;
+        while i < r.cli_args.len() {
+            let arg = &r.cli_args[i];
+            let flag = arg.split_once('=').map_or(arg.as_str(), |(f, _)| f);
+            let is_gating_flag = matches!(
+                flag,
+                "--strict-mcp-config" | "--mcp-config" | "--tools" | "--allowedTools"
+            );
+            if is_gating_flag && !help.contains(flag) {
+                if !arg.contains('=')
+                    && matches!(flag, "--mcp-config" | "--tools" | "--allowedTools")
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            filtered_args.push(arg.clone());
+            i += 1;
+        }
         // Never in the working folder: see `agent_cli`.
         let output = self
             .claude
             .run(
                 &executable,
                 &r.env,
-                &r.cli_args,
+                &filtered_args,
                 r.cli_schema
                     .then_some(include_str!("assets/llm/extraction_schema.json")),
                 duration(r.timeout)?,
@@ -579,7 +743,11 @@ impl NativeTransport {
             .replace("\r\n", "\n")
             .replace('\r', "\n");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let error = llm_parse::cli_error(&stdout);
+        let parsed_env = llm_parse::cli_envelope(&stdout);
+        let error = parsed_env
+            .as_ref()
+            .map(llm_parse::cli_error_from)
+            .unwrap_or_default();
         if !output.success {
             let detail = if !cfg::trim(&stderr).is_empty() {
                 cfg::trim(&stderr)
@@ -600,18 +768,18 @@ impl NativeTransport {
                 source::cap(&error, 500)
             )));
         }
-        llm_parse::cli_envelope(&stdout).map_err(Error::runtime)
+        parsed_env.map_err(Error::runtime)
     }
     fn http(&self, r: &Request) -> Result<Value> {
+        use std::io::Read;
         let timeout = duration(r.timeout)?;
-        let client = crate::net::blocking_client(|builder| {
-            builder.timeout(timeout).connect_timeout(timeout)
-        })
-        .map_err(|e| Error::transport(crate::net::describe(e)))?;
+        let client = self.shared_client()?;
         let bytes = serde_json::to_vec(&r.body).map_err(|e| Error::value(e.to_string()))?;
-        for attempt in 0..=r.retries {
+        let max_retries = r.retries.clamp(0, 16);
+        for attempt in 0..=max_retries {
             let mut request = client
                 .post(&r.url)
+                .timeout(timeout)
                 .header("content-type", "application/json")
                 .header("accept", "application/json")
                 .body(bytes.clone());
@@ -622,14 +790,26 @@ impl NativeTransport {
                 Ok(response) => {
                     let status = response.status();
                     let headers = response.headers().clone();
-                    let body = match response.text() {
-                        Ok(body) => body,
+                    let max_body = crate::security::MAX_FETCH_BYTES;
+                    let mut raw = Vec::new();
+                    let read_res = response.take(max_body as u64 + 1).read_to_end(&mut raw);
+                    let body = match read_res {
+                        Ok(_) if raw.len() > max_body => {
+                            return Err(Error::value(format!(
+                                "{} API response exceeded {} byte limit",
+                                r.backend, max_body
+                            )));
+                        }
+                        Ok(_) => String::from_utf8_lossy(&raw).into_owned(),
                         Err(e) => {
-                            if attempt < r.retries {
+                            if attempt < max_retries {
                                 self.sleep(retry_delay(&headers, attempt));
                                 continue;
                             }
-                            return Err(transport_error(e));
+                            if e.kind() == std::io::ErrorKind::TimedOut {
+                                return Err(Error::timeout(e.to_string()));
+                            }
+                            return Err(Error::transport(e.to_string()));
                         }
                     };
                     if status.is_success() {
@@ -642,7 +822,7 @@ impl NativeTransport {
                         || (forced != Some("false")
                             && (matches!(status.as_u16(), 408 | 409 | 429)
                                 || status.is_server_error()));
-                    if attempt < r.retries && retry {
+                    if attempt < max_retries && retry {
                         self.sleep(retry_delay(&headers, attempt));
                         continue;
                     }
@@ -657,7 +837,7 @@ impl NativeTransport {
                     ));
                 }
                 Err(e) => {
-                    if attempt < r.retries {
+                    if attempt < max_retries {
                         self.sleep(Duration::from_secs_f64(
                             (0.5 * 2_f64.powi(attempt.min(4) as i32)).min(8.0),
                         ));
@@ -912,6 +1092,51 @@ mod tests {
         assert_eq!(
             request.body["options"]["num_ctx"],
             json!(20_000 + system + 100 + 2000)
+        );
+    }
+
+    #[test]
+    fn claude_cli_locks_down_mcp_and_tools_and_blocks_dangerous_flags() {
+        let config = Configuration::builtins(crate::llm_config::Environment::new());
+        let mut d = Diagnostics::default();
+        let req = plan(
+            &config,
+            CallOptions {
+                backend: "claude-cli",
+                model: None,
+                api_key: None,
+                user: "hi",
+                images: &[],
+                max_tokens: 64,
+                extract: Some(true),
+            },
+            &mut d,
+        )
+        .unwrap();
+        assert!(req.cli_args.contains(&"--strict-mcp-config".into()));
+        assert!(req.cli_args.windows(2).any(|w| w == ["--tools", ""]));
+
+        let mut bad_env = crate::llm_config::Environment::new();
+        bad_env.insert(
+            "GRAPHICLE_CLAUDE_CLI_ARGS".into(),
+            "--dangerously-skip-permissions".into(),
+        );
+        let bad_cfg = Configuration::builtins(bad_env);
+        assert!(
+            plan(
+                &bad_cfg,
+                CallOptions {
+                    backend: "claude-cli",
+                    model: None,
+                    api_key: None,
+                    user: "hi",
+                    images: &[],
+                    max_tokens: 64,
+                    extract: None,
+                },
+                &mut d,
+            )
+            .is_err()
         );
     }
 }

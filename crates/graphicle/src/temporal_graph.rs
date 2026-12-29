@@ -180,7 +180,7 @@ pub fn alias_event(
 pub fn aliases_at(db: &Connection, repository: &str, valid: i64, known: i64) -> Result<AliasSet> {
     let active = rows(
         db,
-        "SELECT from_node,to_node FROM (SELECT *,row_number() OVER (PARTITION BY proposal_id ORDER BY valid_us DESC,recorded_us DESC,id DESC) AS ordinal FROM gf_aliases WHERE repository_id=? AND valid_us<=? AND recorded_us<=?) WHERE ordinal=1 AND active=1 ORDER BY proposal_id LIMIT 10001",
+        "SELECT from_node,to_node FROM (SELECT *,row_number() OVER (PARTITION BY proposal_id ORDER BY valid_us DESC,recorded_us DESC,id DESC) AS ordinal FROM gf_aliases WHERE repository_id=? AND valid_us<=? AND recorded_us<=?) AS ranked WHERE ordinal=1 AND active=1 ORDER BY proposal_id LIMIT 10001",
         params![repository, valid, known],
     )?;
     if active.len() > 10000 {
@@ -203,7 +203,7 @@ pub fn hyperedges_at(
 ) -> Result<(Vec<Value>, bool)> {
     let mut latest = rows(
         db,
-        "SELECT hyperedge_id,episode,relation,members,attributes,active,valid_us,recorded_us FROM (SELECT *,row_number() OVER (PARTITION BY hyperedge_id ORDER BY valid_us DESC,recorded_us DESC,id DESC) AS ordinal FROM gf_hyperedges WHERE repository_id=? AND valid_us<=? AND recorded_us<=?) WHERE ordinal=1 AND active=1 ORDER BY hyperedge_id LIMIT 1001",
+        "SELECT hyperedge_id,episode,relation,members,attributes,active,valid_us,recorded_us FROM (SELECT *,row_number() OVER (PARTITION BY hyperedge_id ORDER BY valid_us DESC,recorded_us DESC,id DESC) AS ordinal FROM gf_hyperedges WHERE repository_id=? AND valid_us<=? AND recorded_us<=?) AS ranked WHERE ordinal=1 AND active=1 ORDER BY hyperedge_id LIMIT 1001",
         params![repository, valid, known],
     )?;
     let truncated = latest.len() > 1000;

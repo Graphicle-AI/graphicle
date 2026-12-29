@@ -42,8 +42,24 @@ fn normalize(p: &Path) -> PathBuf {
 }
 /// `name:` of a pubspec, if it declares one at top level.
 pub(crate) fn pubspec_name(dir: &Path) -> Option<String> {
-    // Not through a link to another machine (GHSA-g6c9-j4vm-mwq4).
-    let bytes = crate::fsutil::read_local(&dir.join("pubspec.yaml")).ok()?;
+    use std::io::Read as _;
+    const MAX_PUBSPEC_BYTES: u64 = 1024 * 1024;
+    let path = dir.join("pubspec.yaml");
+    // Not through a link to another machine (GHSA-g6c9-j4vm-mwq4), and never a non-regular file.
+    if !crate::fsutil::may_follow(&path) {
+        return None;
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PUBSPEC_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_PUBSPEC_BYTES {
+        return None;
+    }
     let text = String::from_utf8(bytes).ok()?;
     text.lines().find_map(|l| {
         let rest = l.strip_prefix("name:")?;
@@ -83,7 +99,7 @@ pub fn resolve(nodes: &mut Vec<Value>, edges: &mut [Value], context_nodes: &[Val
             if let Some(name) = pubspec_name(&dir) {
                 break Some((dir.clone(), name));
             }
-            if !dir.starts_with(root) || !dir.pop() {
+            if dir == root || !dir.starts_with(root) || !dir.pop() {
                 break None;
             }
         };

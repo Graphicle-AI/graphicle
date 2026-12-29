@@ -7,10 +7,16 @@ use crate::{
 };
 use serde_json::{Value, json};
 
-pub fn configuration(
+fn ignore_db_profiles() -> bool {
+    std::env::var("GRAPHICLE_IGNORE_DB_PROFILES")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+fn load_configuration(
     store: &Store,
     workspace: &str,
     base: &model::Config,
+    strip_db_tokenizer: bool,
 ) -> Result<model::Config> {
     let mut config = base.clone();
     for row in rows(
@@ -19,9 +25,11 @@ pub fn configuration(
         [workspace],
     )? {
         let name = s(&row, "name").to_string();
-        config
-            .models
-            .insert(name.clone(), serde_json::from_str(s(&row, "profile"))?);
+        let mut profile: model::Profile = serde_json::from_str(s(&row, "profile"))?;
+        if strip_db_tokenizer {
+            profile.tokenizer = None;
+        }
+        config.models.insert(name.clone(), profile);
         if row["is_default"] == 1 {
             config.default_model = Some(name.clone());
         }
@@ -31,6 +39,26 @@ pub fn configuration(
     }
     config.validate()?;
     Ok(config)
+}
+
+pub fn configuration(
+    store: &Store,
+    workspace: &str,
+    base: &model::Config,
+) -> Result<model::Config> {
+    if ignore_db_profiles() {
+        base.validate()?;
+        return Ok(base.clone());
+    }
+    load_configuration(store, workspace, base, true)
+}
+
+pub fn scrub_configuration(
+    store: &Store,
+    workspace: &str,
+    base: &model::Config,
+) -> Result<model::Config> {
+    load_configuration(store, workspace, base, false)
 }
 /// Whether the configuration of whoever runs this process sends the same
 /// variable's key to the same address as `profile` does. The key then goes
@@ -60,7 +88,7 @@ pub fn credential(
     store.resolve_credential(workspace, reference).map(Some)
 }
 pub fn status(store: &Store, workspace: &str, token: &str, base: &model::Config) -> Result<Value> {
-    store.authorized(workspace, token, "read", |_, _| Ok(()))?;
+    store.authorized_read(workspace, token, "read", |_, _| Ok(()))?;
     let config = configuration(store, workspace, base)?;
     let mut value = config.status();
     for item in value["models"].as_array_mut().unwrap() {
@@ -76,9 +104,32 @@ pub fn configure(
     base: &model::Config,
     args: &Value,
 ) -> Result<Value> {
-    store.authorized(workspace, token, "admin", |_, _| Ok(()))?;
+    configure_with_hosted(store, workspace, token, base, args, false)
+}
+
+pub fn configure_with_hosted(
+    store: &Store,
+    workspace: &str,
+    token: &str,
+    base: &model::Config,
+    args: &Value,
+    hosted: bool,
+) -> Result<Value> {
+    store.authorized_read(workspace, token, "admin", |_, _| Ok(()))?;
     let name = string(args, "name", 100)?;
     let profile: model::Profile = serde_json::from_value(args["profile"].clone())?;
+    if profile.tokenizer.is_some() {
+        return Err(Error::bad(
+            "Workspace model profiles cannot configure tokenizer paths",
+        ));
+    }
+    if hosted {
+        if profile.protocol == "local_onnx" {
+            crate::local_inference::validate_for_hosted(&profile)?;
+        } else {
+            let _ = model::provider_url_for(&profile.base_url, profile.key_env.is_some(), true)?;
+        }
+    }
     credential(store, workspace, base, &profile)?;
     let mut config = configuration(store, workspace, base)?;
     config.models.insert(name.into(), profile.clone());

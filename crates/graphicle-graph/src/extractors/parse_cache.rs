@@ -188,15 +188,18 @@ impl Drop for RunScope {
                 },
             );
             drop(cache);
-            let _ = std::thread::Builder::new()
-                .name("parse-cache-release".into())
-                .spawn(move || drop(retired));
+            crate::par::drop_later(retired);
         }
     }
 }
 
 fn active(cache: &Cache) -> bool {
     cache.active > 0
+}
+
+/// Whether an extraction [`RunScope`] is currently active.
+pub fn is_active() -> bool {
+    active(&lock())
 }
 
 /// The cache's current generation. Take it before reading the bytes that
@@ -216,6 +219,39 @@ pub fn refuse_remote(path: &Path) -> io::Result<()> {
     }
 }
 
+const MAX_PARSE_CACHE_READ_BYTES: u64 = 128 << 20;
+
+fn read_checked_local(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    let _ = bytes.try_reserve_exact(
+        usize::try_from(meta.len().min(MAX_PARSE_CACHE_READ_BYTES)).unwrap_or(0),
+    );
+    file.take(MAX_PARSE_CACHE_READ_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PARSE_CACHE_READ_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "source file exceeds maximum read budget",
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Read a file, serving repeat reads from the run cache when one is active.
 pub fn read(path: &Path) -> io::Result<Source> {
     refuse_remote(path)?;
@@ -224,7 +260,7 @@ pub fn read(path: &Path) -> io::Result<Source> {
         let cache = lock();
         if !active(&cache) {
             drop(cache);
-            return std::fs::read(path).map(Source::from);
+            return read_checked_local(path).map(Source::from);
         }
         let current = cache.generation;
         match cache.sources.get(path) {
@@ -235,7 +271,7 @@ pub fn read(path: &Path) -> io::Result<Source> {
             None => (None, current),
         }
     };
-    match std::fs::read(path) {
+    match read_checked_local(path) {
         Ok(bytes) => Ok(store_source(path, earlier, bytes, current)),
         Err(e) => {
             // The file is gone or unreadable now: an earlier generation's

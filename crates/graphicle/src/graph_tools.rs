@@ -94,7 +94,7 @@ const STABLE_ID_IN_TEXT: usize = 12;
 /// (`structuredContent` has the whole id).
 const EPISODE_IN_TEXT: usize = 12;
 /// Episodes kept resident for the graph tools, most recently used last.
-const RESIDENT_LIMIT: usize = 2;
+const RESIDENT_LIMIT: usize = 8;
 /// Arguments the server reads itself; the engine never sees them.
 const SERVER_ARGUMENTS: [&str; 5] = ["tool", "repo", "as_of", "repository_id", "github_repo"];
 
@@ -294,10 +294,26 @@ pub struct Resident {
 }
 
 static RESIDENT: Mutex<VecDeque<Arc<Resident>>> = Mutex::new(VecDeque::new());
-/// Held while an episode is built: one build at a time, so a call that
-/// arrives while the same episode is built waits for it and reuses it, and
-/// first calls on several episodes never hold several builds in memory.
-static BUILDING: Mutex<()> = Mutex::new(());
+
+/// Sharded per-`(repository, episode)` build lock so unrelated projects build
+/// concurrently while concurrent requests for the same episode share one build.
+fn build_lock(repository: &str, episode: &str) -> Arc<Mutex<()>> {
+    use std::sync::{OnceLock, Weak};
+    type ShardLockMap = Mutex<HashMap<(String, String), Weak<Mutex<()>>>>;
+    static SHARDS: OnceLock<ShardLockMap> = OnceLock::new();
+    let key = (repository.to_string(), episode.to_string());
+    let mut map = SHARDS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    map.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = map.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
+}
 
 /// The resident entry of `episode` of `repository`, most recently used last.
 fn held(repository: &str, episode: &str) -> Option<Arc<Resident>> {
@@ -314,16 +330,41 @@ fn held(repository: &str, episode: &str) -> Option<Arc<Resident>> {
 /// recorded tables once, clustered, and kept for the next calls (at most
 /// [`RESIDENT_LIMIT`] episodes). A recorded episode never changes, so the
 /// entry stays valid; access is checked on every call before it is read.
-/// Builds are serialized ([`BUILDING`]).
+/// DB loads run before taking the per-episode build lock so unrelated episodes
+/// never serialize across database transactions.
 pub fn resident(db: &Connection, repository: &str, episode: &str) -> Result<Arc<Resident>> {
     if let Some(found) = held(repository, episode) {
         return Ok(found);
     }
-    let _building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
+    let graph = graph_projection::load(db, repository, episode)?;
+    let shard = build_lock(repository, episode);
+    let _building = shard.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(found) = held(repository, episode) {
         return Ok(found);
     }
-    let mut graph = graph_projection::load(db, repository, episode)?;
+    build_and_cache_resident(repository, episode, graph)
+}
+
+/// Load a resident episode using `store` without holding any database
+/// transaction across the per-episode build lock or community clustering.
+pub fn load_resident(store: &Store, repository: &str, episode: &str) -> Result<Arc<Resident>> {
+    if let Some(found) = held(repository, episode) {
+        return Ok(found);
+    }
+    let shard = build_lock(repository, episode);
+    let _building = shard.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(found) = held(repository, episode) {
+        return Ok(found);
+    }
+    let graph = store.read(|db| graph_projection::load(db, repository, episode))?;
+    build_and_cache_resident(repository, episode, graph)
+}
+
+fn build_and_cache_resident(
+    repository: &str,
+    episode: &str,
+    mut graph: Graph,
+) -> Result<Arc<Resident>> {
     let communities = graphicle::cluster::cluster(&graph, 1.0, None, "auto")?;
     let labels = graphicle::cluster::label_communities_by_hub(&graph, &communities);
     // The community numbers the engine's export writes (`community`), so the
@@ -386,6 +427,13 @@ pub fn current(db: &Connection, p: &Principal, repository: &str) -> Result<Arc<R
     resident(db, repository, &reading.episode)
 }
 
+/// [`current`] backed by `store` so clustering and resident build locks run
+/// outside any database transaction.
+pub fn current_store(store: &Store, p: &Principal, repository: &str) -> Result<Arc<Resident>> {
+    let episode = store.read(|db| Ok(reading(db, p, repository, None)?.episode))?;
+    load_resident(store, repository, &episode)
+}
+
 /// The `graph.navigate` operation: run the navigation tool `tool` (one of
 /// [`NAVIGATION`]) on `repository_id`'s episode (`as_of`, else its current
 /// code graph) and return the engine's text with the episode read and the
@@ -405,32 +453,64 @@ pub fn call(store: &Store, workspace: &str, token: &str, args: &Value) -> Result
         )));
     }
     let engine = engine_arguments(args);
-    store.authorized_read(workspace, token, "read", |db, p| {
+    let as_of = match args.get("as_of") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(string(args, "as_of", 128)?.to_string()),
+    };
+    let (identifier, reading) = store.authorized_read(workspace, token, "read", |db, p| {
         let repository = repo(db, p, string(args, "repository_id", 100)?)?;
-        let identifier = s(&repository, "id");
-        let as_of = match args.get("as_of") {
-            None | Some(Value::Null) => None,
-            Some(_) => Some(string(args, "as_of", 128)?),
-        };
-        let reading = reading(db, p, identifier, as_of)?;
-        let resident = resident(db, identifier, &reading.episode)?;
-        let text = graphicle::serve::call_graph_tool(&resident.context, tool, &engine, None)?;
-        let named = named_nodes(&resident, tool, &engine, &text);
-        let omitted = named.nodes.len().saturating_sub(CITED_LIMIT);
-        // Under a lag (or `as_of`), whether a relation read from an unchanged
-        // file reaches each node the answer reaches through a relation.
-        let checks = (reading.episode != reading.current).then(|| {
-            relation_checks(&resident.context.graph, &named, |path| {
-                reading.current_file(path)
-            })
-        });
-        let mut contents = HashMap::new();
+        let identifier = s(&repository, "id").to_string();
+        let reading = reading(db, p, &identifier, as_of.as_deref())?;
+        Ok((identifier, reading))
+    })?;
+    let resident = load_resident(store, &identifier, &reading.episode)?;
+    let text = graphicle::serve::call_graph_tool(&resident.context, tool, &engine, None)?;
+    let named = named_nodes(&resident, tool, &engine, &text);
+    let omitted = named.nodes.len().saturating_sub(CITED_LIMIT);
+    // Under a lag (or `as_of`), whether a relation read from an unchanged
+    // file reaches each node the answer reaches through a relation.
+    let checks = (reading.episode != reading.current).then(|| {
+        relation_checks(&resident.context.graph, &named, |path| {
+            reading.current_file(path)
+        })
+    });
+    let mut needed_shas: Vec<String> = Vec::new();
+    let mut seen_shas: BTreeSet<String> = BTreeSet::new();
+    for &i in named.nodes.iter().take(CITED_LIMIT) {
+        let node = &resident.context.graph.nodes()[i];
+        if let Some(path) = code_graph_arm::relpath(&node.attributes)
+            && reading.current_file(&path)
+            && let Some(sha) = reading.heads.get(&path)
+            && seen_shas.insert(sha.clone())
+        {
+            needed_shas.push(sha.clone());
+        }
+    }
+    let nodes = store.authorized_read(workspace, token, "read", |db, p| {
+        let repository = repo(db, p, &identifier)?;
+        let sha_refs: Vec<&str> = needed_shas.iter().map(String::as_str).collect();
+        let blobs = crate::store::blobs_batch(db, &identifier, &sha_refs)?;
+        let mut contents: HashMap<String, Option<String>> = HashMap::new();
+        for &i in named.nodes.iter().take(CITED_LIMIT) {
+            let node = &resident.context.graph.nodes()[i];
+            if let Some(path) = code_graph_arm::relpath(&node.attributes)
+                && reading.current_file(&path)
+                && let Some(sha) = reading.heads.get(&path)
+                && !contents.contains_key(&path)
+            {
+                let content = blobs
+                    .get(sha)
+                    .filter(|c| graphicle_memory::text::sha256(c.as_bytes()) == *sha)
+                    .cloned();
+                contents.insert(path, content);
+            }
+        }
         let mut nodes = named
             .nodes
             .iter()
             .take(CITED_LIMIT)
             .map(|&i| {
-                let mut fact = citation(db, identifier, &resident, &reading, i, &mut contents)?;
+                let mut fact = citation(db, &identifier, &resident, &reading, i, &mut contents)?;
                 if let Some(checked) = checks.as_ref().and_then(|checks| checks.get(&i)) {
                     fact["relation_checked"] = json!(checked);
                 }
@@ -441,23 +521,24 @@ pub fn call(store: &Store, workspace: &str, token: &str, args: &Value) -> Result
         if tool == "get_node" {
             crate::symbol_links::attach(db, p, &repository, &mut nodes)?;
         }
-        let mut reply = json!({"tool":tool,"text":text,"repo":identifier,
-            "episode":reading.episode,"current_episode":reading.current,"episode_lag":reading.lag(),
-            "nodes":nodes});
-        if let Some(selector) = as_of {
-            reply["as_of"] = json!(selector);
-        }
-        if omitted > 0 {
-            reply["nodes_omitted"] = json!(omitted);
-        }
-        if named.unmatched > 0 {
-            reply["nodes_unmatched"] = json!(named.unmatched);
-        }
-        if let Some(checks) = &checks {
-            reply["relations_unchecked"] = json!(checks.values().filter(|c| !**c).count());
-        }
-        Ok(reply)
-    })
+        Ok(nodes)
+    })?;
+    let mut reply = json!({"tool":tool,"text":text,"repo":identifier,
+        "episode":reading.episode,"current_episode":reading.current,"episode_lag":reading.lag(),
+        "nodes":nodes});
+    if let Some(selector) = as_of {
+        reply["as_of"] = json!(selector);
+    }
+    if omitted > 0 {
+        reply["nodes_omitted"] = json!(omitted);
+    }
+    if named.unmatched > 0 {
+        reply["nodes_unmatched"] = json!(named.unmatched);
+    }
+    if let Some(checks) = &checks {
+        reply["relations_unchecked"] = json!(checks.values().filter(|c| !**c).count());
+    }
+    Ok(reply)
 }
 
 /// The short block that follows the engine's text in a graph tool's
@@ -633,18 +714,54 @@ pub fn pull_request(
     if !PULL_REQUESTS.contains(&tool) {
         return Err(Error::bad("Unknown pull-request tool"));
     }
+    if let Some(raw_repo) = args.get("github_repo").filter(|v| !v.is_null()) {
+        let slug = raw_repo
+            .as_str()
+            .ok_or_else(|| Error::bad("github_repo must be a string"))?;
+        let mut parts = slug.split('/');
+        let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(Error::bad("Invalid github_repo: expected owner/repo"));
+        };
+        let valid_seg = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 100
+                && s != "."
+                && s != ".."
+                && !s.starts_with('-')
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+        };
+        if slug.len() > 200 || !valid_seg(owner) || !valid_seg(name) {
+            return Err(Error::bad("Invalid github_repo: expected owner/repo"));
+        }
+    }
+    if let Some(raw_base) = args.get("base").filter(|v| !v.is_null()) {
+        let base = raw_base
+            .as_str()
+            .ok_or_else(|| Error::bad("base must be a string"))?;
+        if base.is_empty()
+            || base.len() > 200
+            || base.starts_with('-')
+            || base.contains("..")
+            || base.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(Error::bad("Invalid base branch name"));
+        }
+    }
     let impact = tool != "list_prs";
-    let (identifier, episode, resident) =
-        store.authorized_read(workspace, token, "read", |db, p| {
-            let repository = repo(db, p, repository)?;
-            let identifier = s(&repository, "id").to_string();
-            if !impact {
-                return Ok((identifier, None, None));
-            }
-            let reading = reading(db, p, &identifier, None)?;
-            let resident = resident(db, &identifier, &reading.episode)?;
-            Ok((identifier, Some(reading.episode), Some(resident)))
-        })?;
+    let (identifier, episode) = store.authorized_read(workspace, token, "read", |db, p| {
+        let repository = repo(db, p, repository)?;
+        let identifier = s(&repository, "id").to_string();
+        if !impact {
+            return Ok((identifier, None));
+        }
+        let reading = reading(db, p, &identifier, None)?;
+        Ok((identifier, Some(reading.episode)))
+    })?;
+    let resident = episode
+        .as_deref()
+        .map(|ep| load_resident(store, &identifier, ep))
+        .transpose()?;
     // `gh` may take its time: outside the store's read transaction.
     let arguments = engine_arguments(args);
     let text = match &resident {
@@ -677,82 +794,93 @@ pub fn read_resource(
     repository: &str,
     uri: &str,
 ) -> Result<String> {
-    store.authorized_read(workspace, token, "read", |db, p| {
-        let repository = repo(db, p, repository)?;
-        let identifier = s(&repository, "id");
-        let reading = reading(db, p, identifier, None)?;
-        let resident = resident(db, identifier, &reading.episode)?;
-        let ctx = &resident.context;
-        let g = &ctx.graph;
-        // Members by node id, in the order the engine's server derives them.
-        let communities: graphicle::cluster::Communities = ctx
-            .communities
-            .iter()
-            .map(|(cid, members)| (*cid, members.iter().map(|i| g.nodes()[*i].id.clone()).collect()))
-            .collect();
-        let labels = resident.labels.as_object().cloned().unwrap_or_default();
-        Ok(match uri {
-            "graphicle-graph://report" => graphicle::report::generate(
-                g,
-                &json!({"communities":graphicle::cluster::communities_to_json(&communities),
-                    "cohesion_scores":graphicle::cluster::score_all(g, &communities),
-                    "community_labels":resident.labels,
-                    "god_node_list":graphicle::analyze::god_nodes(g, 10, None)?,
-                    "surprise_list":graphicle::analyze::surprising_connections(g, &communities, graphicle::analyze::SURPRISES_TOP_N)?,
-                    "detection_result":{"warning":format!("Graphicle project episode {}: files and their coverage are in repository_status", reading.episode)},
-                    "token_cost":{"input":0,"output":0},
-                    "root":s(&repository, "name"),
-                    "suggested_questions":graphicle::analyze::suggest_questions(g, &communities, &labels, graphicle::analyze::QUESTIONS_TOP_N)?,
-                    "min_community_size":3,"built_at_commit":null,"learning":null}),
-            )?,
-            "graphicle-graph://stats" => {
-                graphicle::serve::call_graph_tool(ctx, "graph_stats", &json!({}), None)?
-            }
-            "graphicle-graph://audit" => audit(g),
-            "graphicle-graph://god-nodes" => {
-                graphicle::serve::call_graph_tool(ctx, "god_nodes", &json!({"top_n":10}), None)?
-            }
-            "graphicle-graph://surprises" => {
-                let found = graphicle::analyze::surprising_connections(g, &communities, 10)?;
-                if found.is_empty() {
-                    "No surprising connections found.".into()
-                } else {
-                    let text = graphicle::serve_search::text;
-                    std::iter::once("Surprising cross-community connections:".to_string())
-                        .chain(found.iter().map(|c| {
-                            format!(
-                                "  {} <-> {} [{}]",
-                                text(&c["source"]),
-                                text(&c["target"]),
-                                text(&c["relation"])
-                            )
-                        }))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                }
-            }
-            "graphicle-graph://questions" => {
-                let questions = graphicle::analyze::suggest_questions(g, &communities, &labels, 10)?;
-                if questions.is_empty() {
-                    "No suggested questions available.".into()
-                } else {
-                    std::iter::once("Suggested questions:".to_string())
-                        .chain(questions.iter().map(|q| {
-                            format!(
-                                "  - {}",
-                                if q.is_object() {
-                                    graphicle::serve_search::text(&q["question"])
-                                } else {
-                                    graphicle::serve_search::string(q)
-                                }
-                            )
-                        }))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                }
-            }
-            _ => return Err(Error::bad(format!("Unknown resource: {uri}"))),
+    let (identifier, repo_name, episode) =
+        store.authorized_read(workspace, token, "read", |db, p| {
+            let repository = repo(db, p, repository)?;
+            let identifier = s(&repository, "id").to_string();
+            let reading = reading(db, p, &identifier, None)?;
+            Ok((
+                identifier,
+                s(&repository, "name").to_string(),
+                reading.episode,
+            ))
+        })?;
+    let resident = load_resident(store, &identifier, &episode)?;
+    let ctx = &resident.context;
+    let g = &ctx.graph;
+    // Members by node id, in the order the engine's server derives them.
+    let communities: graphicle::cluster::Communities = ctx
+        .communities
+        .iter()
+        .map(|(cid, members)| {
+            (
+                *cid,
+                members.iter().map(|i| g.nodes()[*i].id.clone()).collect(),
+            )
         })
+        .collect();
+    let labels = resident.labels.as_object().cloned().unwrap_or_default();
+    Ok(match uri {
+        "graphicle-graph://report" => graphicle::report::generate(
+            g,
+            &json!({"communities":graphicle::cluster::communities_to_json(&communities),
+                "cohesion_scores":graphicle::cluster::score_all(g, &communities),
+                "community_labels":resident.labels,
+                "god_node_list":graphicle::analyze::god_nodes(g, 10, None)?,
+                "surprise_list":graphicle::analyze::surprising_connections(g, &communities, graphicle::analyze::SURPRISES_TOP_N)?,
+                "detection_result":{"warning":format!("Graphicle project episode {episode}: files and their coverage are in repository_status")},
+                "token_cost":{"input":0,"output":0},
+                "root":repo_name,
+                "suggested_questions":graphicle::analyze::suggest_questions(g, &communities, &labels, graphicle::analyze::QUESTIONS_TOP_N)?,
+                "min_community_size":3,"built_at_commit":null,"learning":null}),
+        )?,
+        "graphicle-graph://stats" => {
+            graphicle::serve::call_graph_tool(ctx, "graph_stats", &json!({}), None)?
+        }
+        "graphicle-graph://audit" => audit(g),
+        "graphicle-graph://god-nodes" => {
+            graphicle::serve::call_graph_tool(ctx, "god_nodes", &json!({"top_n":10}), None)?
+        }
+        "graphicle-graph://surprises" => {
+            let found = graphicle::analyze::surprising_connections(g, &communities, 10)?;
+            if found.is_empty() {
+                "No surprising connections found.".into()
+            } else {
+                let text = graphicle::serve_search::text;
+                std::iter::once("Surprising cross-community connections:".to_string())
+                    .chain(found.iter().map(|c| {
+                        format!(
+                            "  {} <-> {} [{}]",
+                            text(&c["source"]),
+                            text(&c["target"]),
+                            text(&c["relation"])
+                        )
+                    }))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        "graphicle-graph://questions" => {
+            let questions = graphicle::analyze::suggest_questions(g, &communities, &labels, 10)?;
+            if questions.is_empty() {
+                "No suggested questions available.".into()
+            } else {
+                std::iter::once("Suggested questions:".to_string())
+                    .chain(questions.iter().map(|q| {
+                        format!(
+                            "  - {}",
+                            if q.is_object() {
+                                graphicle::serve_search::text(&q["question"])
+                            } else {
+                                graphicle::serve_search::string(q)
+                            }
+                        )
+                    }))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        _ => return Err(Error::bad(format!("Unknown resource: {uri}"))),
     })
 }
 

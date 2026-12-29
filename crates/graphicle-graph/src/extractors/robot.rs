@@ -14,7 +14,6 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -710,7 +709,11 @@ pub fn extract_source(path: &Path, source: &str) -> Value {
     b.finish(None)
 }
 pub fn extract_robot(path: &Path) -> Value {
-    match fs::read_to_string(path) {
+    let read = fsutil::read_local_bounded(path, 16 * 1024 * 1024).and_then(|bytes| {
+        String::from_utf8(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    });
+    match read {
         Ok(source) => extract_source(path, &source),
         Err(e) => {
             let mut r = extract_source(path, "");

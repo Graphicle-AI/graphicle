@@ -616,7 +616,7 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
         let config = env.codex_config();
         let text = config
             .as_deref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|path| agent_files::read_no_follow_string_bounded(path, 4 * 1024 * 1024).ok())
             .unwrap_or_default();
         let command_text = command.to_string_lossy().into_owned();
         let tables = codex_config::tables(&text);
@@ -854,6 +854,11 @@ pub fn connect_with(store: &Store, options: &Connect<'_>, policy: Policy) -> Res
             "{reason}; replace the link with a folder of the project, or name the file itself with --config-path"
         )));
     }
+    let destination = if shipped {
+        agent_files::ensure_within_root(&folder, &destination, false)?
+    } else {
+        destination
+    };
     // The reply names the file as given; the record, absolutely.
     let recorded = std::path::absolute(&destination)?;
     let existed = destination.exists();
@@ -1306,18 +1311,19 @@ fn write_codex_table(
 /// (`{}` and no text when the file is absent). Comments and trailing
 /// commas (VS Code's JSONC) are read.
 fn read_config(destination: &Path, what: &str) -> Result<(Value, Option<String>)> {
-    if destination.is_symlink() {
+    if std::fs::symlink_metadata(destination).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(Error::bad(format!(
             "{what} configuration cannot be a symlink"
         )));
     }
-    if !destination.exists() {
-        return Ok((json!({}), None));
-    }
-    let bytes = std::fs::read(destination)?;
-    if bytes.len() > 1024 * 1024 {
-        return Err(Error::bad("Client configuration exceeds 1 MiB"));
-    }
+    let bytes = match agent_files::read_no_follow_bounded(destination, 1024 * 1024) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((json!({}), None)),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            return Err(Error::bad("Client configuration exceeds 1 MiB"));
+        }
+        Err(error) => return Err(error.into()),
+    };
     let text = String::from_utf8(bytes).map_err(|_| {
         Error::bad(format!(
             "{} is not UTF-8 text, so Graphicle left it alone",
@@ -1604,6 +1610,33 @@ fn hook_specs(client: &str, capture: bool, guards: bool, directory: &Path) -> Ve
     specs
 }
 
+fn hook_prefix_checked(client: &str, program: &Path, directory: &Path) -> Result<String> {
+    let check_value = |value: &Path, label: &str| -> Result<()> {
+        let s = value.to_string_lossy();
+        if s.contains(['\0', '\r', '\n']) {
+            return Err(Error::bad(format!(
+                "{label} path cannot contain control characters or line breaks: {}",
+                value.display()
+            )));
+        }
+        #[cfg(windows)]
+        if s.contains(['"', '`', '%', '!'])
+            || s.contains("$(")
+            || s.contains("${")
+            || (s.contains('\'') && s.contains('$'))
+        {
+            return Err(Error::bad(format!(
+                "{label} path contains characters unsafe for Windows hook shells: {}",
+                value.display()
+            )));
+        }
+        Ok(())
+    };
+    check_value(program, "Program")?;
+    check_value(directory, "Data folder")?;
+    Ok(hook_prefix(client, program, directory))
+}
+
 /// Where a client reads Graphicle's hooks: Claude Code's personal project
 /// settings, Codex's user-level hooks file.
 fn hook_file(client: &str, cwd: &Path) -> Result<PathBuf> {
@@ -1647,6 +1680,11 @@ fn read_hooks(client: &str, cwd: &Path) -> Result<(PathBuf, Value, Option<String
         )));
     }
     let file = hook_file(client, cwd)?;
+    let file = if user_hooks(client) {
+        file
+    } else {
+        agent_files::ensure_within_root(cwd, &file, false)?
+    };
     let (document, text) = read_config(&file, "hook")?;
     Ok((file, document, text))
 }
@@ -1702,7 +1740,7 @@ fn plan_hooks(
     let Some(table) = document["hooks"].as_object_mut() else {
         return Err(Error::bad("Existing hooks configuration is not an object"));
     };
-    let prefix = hook_prefix(client, program, directory);
+    let prefix = hook_prefix_checked(client, program, directory)?;
     let mut outcomes = Vec::new();
     for spec in specs {
         let mut handler = json!({"type":"command","command":format!("{prefix}{}", spec.argument),"timeout":spec.timeout});
@@ -2273,6 +2311,9 @@ pub(crate) fn nudge_cap() -> u64 {
 /// written, is not budgeted.
 pub(crate) fn nudge_allowed(directory: &Path, payload: &Value, cap: u64) -> bool {
     use sha2::Digest;
+    if crate::db::read_only() {
+        return true;
+    }
     let session = payload["session_id"].as_str().unwrap_or("");
     // A marker file name: `[^A-Za-z0-9_-]` becomes `_`, at most 64 characters.
     let mut key: String = session
@@ -2299,11 +2340,17 @@ pub(crate) fn nudge_allowed(directory: &Path, payload: &Value, cap: u64) -> bool
         key.extend(digest.iter().take(8).map(|byte| format!("{byte:02x}")));
     }
     let folder = directory.join("hook-nudges");
+    if agent_files::ensure_within_root(directory, &folder, false).is_err() {
+        return true;
+    }
     if std::fs::create_dir_all(&folder).is_err() {
         return true;
     }
     let marker = folder.join(format!("{key}.nudges"));
-    let count: u64 = std::fs::read_to_string(&marker)
+    if marker.is_symlink() {
+        return true;
+    }
+    let count: u64 = agent_files::read_no_follow_string_bounded(&marker, 64)
         .ok()
         .and_then(|text| text.trim().parse().ok())
         .unwrap_or(0);
@@ -2313,18 +2360,27 @@ pub(crate) fn nudge_allowed(directory: &Path, payload: &Value, cap: u64) -> bool
     if count == 0 {
         let day = std::time::Duration::from_secs(86_400);
         for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
-            if entry
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .is_ok_and(|time| time.elapsed().unwrap_or_default() > day)
-            {
-                let _ = std::fs::remove_file(entry.path());
+            let entry_path = entry.path();
+            if std::fs::symlink_metadata(&entry_path).is_ok_and(|meta| {
+                meta.is_file()
+                    && meta
+                        .modified()
+                        .is_ok_and(|t| t.elapsed().unwrap_or_default() > day)
+            }) {
+                let _ = std::fs::remove_file(entry_path);
             }
         }
     }
-    // Written whole, then renamed over the marker.
+    // Written whole, then renamed over the marker with private permissions.
     let _ = tempfile::NamedTempFile::new_in(&folder).and_then(|mut file| {
         use std::io::Write;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
         file.write_all((count + 1).to_string().as_bytes())?;
         file.persist(&marker).map_err(|error| error.error)
     });
@@ -2335,6 +2391,10 @@ pub(crate) fn nudge_allowed(directory: &Path, payload: &Value, cap: u64) -> bool
 /// `ack`, `ag`, `git grep`), behind wrappers such as `sudo` or `xargs`, in
 /// any of its pipeline or list segments; quoted text is not a command.
 pub(crate) fn runs_a_search(command: &str) -> bool {
+    static QUOTED: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"'[^']*'|"[^"]*""#).expect("quoted text"));
+    static SEPARATORS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"[|;&\n(){}`]|\$\(").expect("separators"));
     const WRAPPERS: [&str; 12] = [
         "sudo", "command", "exec", "nohup", "time", "nice", "ionice", "env", "xargs", "timeout",
         "stdbuf", "doas",
@@ -2342,10 +2402,8 @@ pub(crate) fn runs_a_search(command: &str) -> bool {
     const SEARCHES: [&str; 10] = [
         "grep", "egrep", "fgrep", "zgrep", "rg", "ripgrep", "find", "fd", "ack", "ag",
     ];
-    let quoted = regex::Regex::new(r#"'[^']*'|"[^"]*""#).expect("quoted text");
-    let text = quoted.replace_all(command, " ");
-    let separators = regex::Regex::new(r"[|;&\n(){}`]|\$\(").expect("separators");
-    separators.split(&text).any(|segment| {
+    let text = QUOTED.replace_all(command, " ");
+    SEPARATORS.split(&text).any(|segment| {
         let mut words = segment.split_whitespace().peekable();
         while let Some(word) = words.next() {
             if word.contains('=') && !word.starts_with(['-', '/']) {

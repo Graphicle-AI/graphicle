@@ -153,25 +153,72 @@ pub fn record(parameters: &Value, timestamp: &str, responses: bool) -> Result<Va
     }
     Ok(record)
 }
+const MAX_QUERY_LOG_BYTES: u64 = 10 * 1024 * 1024;
+
 pub fn write_with(parameters: &Value, env: &HashMap<String, String>, home: &Path, timestamp: &str) {
     let _ = (|| -> Result<()> {
         let Some(path) = log_path(env, home)? else {
             return Ok(());
         };
+        if fsutil::is_unc_like(&path) || !fsutil::may_follow(&path) {
+            return Err("Refusing unsafe query log path".into());
+        }
         let record = record(parameters, timestamp, log_responses(env))?;
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        std::fs::create_dir_all(parent).map_err(crate::Error::from)?;
+        if fsutil::is_unc_like(parent) || !fsutil::may_follow(parent) {
+            return Err("Refusing unsafe query log directory".into());
+        }
+        if !parent.exists() {
+            let mut dir_builder = std::fs::DirBuilder::new();
+            dir_builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                dir_builder.mode(0o700);
+            }
+            dir_builder.create(parent).map_err(crate::Error::from)?;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("Refusing non-regular query log file".into());
+            }
+            if meta.len() >= MAX_QUERY_LOG_BYTES {
+                let mut rotated_name = path
+                    .file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_default();
+                rotated_name.push(".1");
+                let rotated = path.with_file_name(rotated_name);
+                if let Ok(rmeta) = std::fs::symlink_metadata(&rotated)
+                    && rmeta.file_type().is_symlink()
+                {
+                    return Err("Refusing symlink at rotated query log path".into());
+                }
+                let _ = std::fs::rename(&path, &rotated);
+            }
+        }
         let mut data = serde_json::to_vec(&record).map_err(crate::Error::from)?;
         data.push(b'\n');
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .and_then(|mut file| file.write_all(&data))
-            .map_err(crate::Error::from)
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(nix::libc::O_NOFOLLOW).mode(0o600);
+        }
+        let mut file = opts.open(&path).map_err(crate::Error::from)?;
+        if !file.metadata().map_err(crate::Error::from)?.is_file() {
+            return Err("Refusing non-regular query log descriptor".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(&data).map_err(crate::Error::from)
     })();
 }
 pub fn log_query(parameters: &Value) {

@@ -69,7 +69,7 @@ const NOT_COVERED: &[&str] = &[
     "backups taken before the deletion",
     "model-provider retention of requests already sent",
     "copies exported from Graphicle before the deletion",
-    "wiki files written to project folders on users' computers (.graphicle/wiki/)",
+    "wiki files written to project folders on users' computers (.graphicle/wiki/ and .graphicle/wiki/namespaces/<namespace>/)",
     "vectors in a shared embedding cache (GRAPHICLE_EMBEDDING_CACHE) that this process was not given, or of text that was no longer stored",
 ];
 /// Records of work and access rather than memory. They are excluded from
@@ -1812,6 +1812,12 @@ pub fn rows_receipt(
         .as_object()
         .is_none_or(|counts| counts.values().all(|n| n.as_u64() == Some(0)))
         && residue["matches"].as_array().is_none_or(Vec::is_empty);
+    let cleanups = if operation == "memory.delete" {
+        external(db, repository)?
+    } else {
+        Vec::new()
+    };
+    let pending = cleanups.iter().any(|c| c["state"] != "complete");
     let receipt = json!({
         "contract":CONTRACT,"operation":operation,"workspace_id":p.workspace,
         "repository_id":repository,"target":target,"requested_by":p.credential,"deleted_at":now(),
@@ -1820,7 +1826,8 @@ pub fn rows_receipt(
             "hashes_listed":hashes.len() <= LISTED_HASHES,"identifiers_retained":false}},
         "remaining":remaining,
         "residue":{"references":residue,"history_references":history},
-        "verified_local":clean,"external_pending":false,"complete":clean,
+        "external_cleanup":cleanups,
+        "verified_local":clean,"external_pending":pending,"complete":clean && !pending,
         "not_covered":NOT_COVERED,"storage":{"secure_delete":secure_delete(db)?}
     });
     append(db, &p.workspace, repository, operation, target, receipt)

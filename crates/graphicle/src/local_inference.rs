@@ -1,7 +1,91 @@
 //! Optional, bounded CPU ONNX inference; model assets never download at runtime.
 //! A digest-pinned MODEL.json binds the tokenizer, weights, pooling and model key.
 use crate::{Error, Result, model::Profile};
-use std::path::PathBuf;
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+fn reject_symlink(path: &Path) -> Result<()> {
+    let clean: PathBuf = path.components().collect();
+    let meta = std::fs::symlink_metadata(&clean)
+        .map_err(|_| Error::bad("Local model directory or asset is unavailable"))?;
+    if meta.file_type().is_symlink() {
+        return Err(Error::bad(
+            "Local model files and directories cannot be symlinks",
+        ));
+    }
+    Ok(())
+}
+
+fn open_regular_nofollow(path: &Path) -> Result<std::fs::File> {
+    reject_symlink(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| Error::bad("Local model asset is unavailable"))?;
+    if !file
+        .metadata()
+        .map_err(|_| Error::bad("Local model asset is unavailable"))?
+        .is_file()
+    {
+        return Err(Error::bad("Local model asset must be a regular file"));
+    }
+    Ok(file)
+}
+
+fn read_manifest_bytes(path: &Path) -> Result<Vec<u8>> {
+    let mut file = open_regular_nofollow(path)?;
+    let len = file
+        .metadata()
+        .map_err(|_| Error::bad("Local model manifest is unavailable"))?
+        .len();
+    if len > 65536 {
+        return Err(Error::bad("Model manifest exceeds 64 KiB"));
+    }
+    let mut data = Vec::with_capacity((len as usize).min(65536));
+    let mut limited = file.by_ref().take(65537);
+    limited
+        .read_to_end(&mut data)
+        .map_err(|_| Error::bad("Local model manifest is unavailable"))?;
+    if data.len() > 65536 {
+        return Err(Error::bad("Model manifest exceeds 64 KiB"));
+    }
+    Ok(data)
+}
+
+fn checked_directory(profile: &Profile, hosted: bool) -> Result<PathBuf> {
+    let dir = directory(profile)?;
+    if hosted && std::env::var_os("GRAPHICLE_MODEL_DIR").is_none() {
+        return Err(Error::bad(
+            "Local ONNX profiles require GRAPHICLE_MODEL_DIR in hosted mode",
+        ));
+    }
+    if let Some(root) = std::env::var_os("GRAPHICLE_MODEL_DIR") {
+        let root_path = PathBuf::from(root);
+        reject_symlink(&root_path)?;
+        let canon_root = root_path
+            .canonicalize()
+            .map_err(|_| Error::bad("GRAPHICLE_MODEL_DIR is unavailable"))?;
+        reject_symlink(&dir)?;
+        let canon_dir = dir
+            .canonicalize()
+            .map_err(|_| Error::bad("Local model directory is unavailable"))?;
+        if !canon_dir.starts_with(&canon_root) {
+            return Err(Error::bad(
+                "Local model directory must reside inside GRAPHICLE_MODEL_DIR",
+            ));
+        }
+        return Ok(canon_dir);
+    }
+    Ok(dir)
+}
 
 pub fn directory(profile: &Profile) -> Result<PathBuf> {
     let url = url::Url::parse(&profile.base_url)
@@ -16,27 +100,33 @@ pub fn directory(profile: &Profile) -> Result<PathBuf> {
         ));
     }
     url.to_file_path()
+        .map(|path| path.components().collect())
         .map_err(|_| Error::bad("Invalid local model directory"))
 }
 pub fn fingerprint(profile: &Profile) -> Result<String> {
-    let file = directory(profile)?.join("MODEL.json");
-    if std::fs::metadata(&file)?.len() > 65536 {
-        return Err(Error::bad("Model manifest exceeds 64 KiB"));
-    }
-    let data = std::fs::read(file)?;
+    let dir = directory(profile)?;
+    reject_symlink(&dir)?;
+    let file = dir.join("MODEL.json");
+    let data = read_manifest_bytes(&file)?;
     Ok(graphicle_memory::text::sha256(&data))
 }
 pub fn validate(profile: &Profile) -> Result<()> {
-    directory(profile)?;
-    fingerprint(profile)?;
-    if profile.key_env.is_some() {
-        return Err(Error::bad("Local model profiles do not use credentials"));
-    }
+    validate_for_mode(profile, crate::model::is_hosted())
+}
+pub fn validate_for_hosted(profile: &Profile) -> Result<()> {
+    validate_for_mode(profile, true)
+}
+fn validate_for_mode(profile: &Profile, hosted: bool) -> Result<()> {
     if !cfg!(feature = "local-inference") {
         return Err(Error::bad(
             "This binary was built without the local-inference feature",
         ));
     }
+    if profile.key_env.is_some() {
+        return Err(Error::bad("Local model profiles do not use credentials"));
+    }
+    let dir = checked_directory(profile, hosted)?;
+    let _ = read_manifest_bytes(&dir.join("MODEL.json"))?;
     Ok(())
 }
 
@@ -160,17 +250,32 @@ mod cpu {
     type Shared = Arc<Mutex<Model>>;
     type Cache = VecDeque<(String, Shared)>;
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    static ORT_INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
     pub fn loaded() -> bool {
         CACHE.get().is_some()
     }
     fn fail(e: impl std::fmt::Display) -> Error {
         Error::bad(format!("Local ONNX inference: {e}"))
     }
+    fn intra_threads_count() -> usize {
+        std::env::var("GRAPHICLE_LOCAL_INFERENCE_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(1, 64))
+            .unwrap_or(2)
+    }
+    fn cache_capacity() -> usize {
+        std::env::var("GRAPHICLE_LOCAL_INFERENCE_CACHE_CAP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(1, 16))
+            .unwrap_or(3)
+    }
     fn verify(path: &Path, expected: &str) -> Result<()> {
         if expected.len() != 64 {
             return Err(Error::bad("Model assets need SHA-256 digests"));
         }
-        let mut input = std::fs::File::open(path)?;
+        let mut input = open_regular_nofollow(path)?;
         if input.metadata()?.len() > 2 * 1024 * 1024 * 1024 {
             return Err(Error::bad("Local model asset exceeds 2 GiB"));
         }
@@ -189,26 +294,33 @@ mod cpu {
         Ok(())
     }
     fn load(profile: &Profile) -> Result<Shared> {
-        let dir = directory(profile)?.canonicalize()?;
-        let key = format!(
-            "{}:{}:{}",
-            dir.display(),
-            profile.model,
-            fingerprint(profile)?
-        );
-        let mut cache = CACHE
-            .get_or_init(|| Mutex::new(VecDeque::new()))
-            .lock()
-            .map_err(|_| Error::bad("Local model cache unavailable"))?;
-        if let Some(i) = cache.iter().position(|(k, _)| k == &key) {
-            let entry = cache
-                .remove(i)
-                .ok_or_else(|| Error::bad("Local model cache changed"))?;
-            let model = entry.1.clone();
-            cache.push_back(entry);
-            return Ok(model);
+        let dir = checked_directory(profile, crate::model::is_hosted())?;
+        reject_symlink(&dir)?;
+        let dir = dir
+            .canonicalize()
+            .map_err(|_| Error::bad("Local model directory is unavailable"))?;
+        let manifest_path = dir.join("MODEL.json");
+        let manifest_bytes = read_manifest_bytes(&manifest_path)?;
+        let fp = graphicle_memory::text::sha256(&manifest_bytes);
+        let key = format!("{}:{}:{}", dir.display(), profile.model, fp);
+        {
+            let mut cache = CACHE
+                .get_or_init(|| Mutex::new(VecDeque::new()))
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(i) = cache.iter().position(|(k, _)| k == &key) {
+                let entry = cache
+                    .remove(i)
+                    .ok_or_else(|| Error::bad("Local model cache changed"))?;
+                let model = entry.1.clone();
+                cache.push_back(entry);
+                return Ok(model);
+            }
         }
-        let manifest: Manifest = serde_json::from_slice(&std::fs::read(dir.join("MODEL.json"))?)?;
+        // Run disk I/O, SHA-256 verification, and ONNX session compilation
+        // completely outside `CACHE` so cache hits and concurrent model loads
+        // never serialize behind heavyweight I/O/compilation.
+        let manifest: Manifest = serde_json::from_slice(&manifest_bytes)?;
         if manifest.model != profile.model
             || !(8..=1024).contains(&manifest.max_length)
             || !matches!(
@@ -240,15 +352,20 @@ mod cpu {
                 "ORT_DYLIB_PATH must be an existing absolute library path",
             ));
         }
-        ort::init_from(path)
-            .with_telemetry(false)
-            .commit()
-            .map_err(fail)?;
+        if let Err(message) = ORT_INIT.get_or_init(|| {
+            ort::init_from(&path)
+                .with_telemetry(false)
+                .commit()
+                .map(|_| ())
+                .map_err(|e| format!("Local ONNX inference: {e}"))
+        }) {
+            return Err(Error::bad(message.clone()));
+        }
         let session = Session::builder()
             .map_err(fail)?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(fail)?
-            .with_intra_threads(2)
+            .with_intra_threads(intra_threads_count())
             .map_err(fail)?
             .with_inter_threads(1)
             .map_err(fail)?
@@ -267,9 +384,22 @@ mod cpu {
             tokenizer,
             manifest,
         }));
-        // An embedder and a cross-encoder can serve one request; the three
-        // most recent models stay loaded.
-        while cache.len() >= 3 {
+        let mut cache = CACHE
+            .get_or_init(|| Mutex::new(VecDeque::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(i) = cache.iter().position(|(k, _)| k == &key) {
+            let entry = cache
+                .remove(i)
+                .ok_or_else(|| Error::bad("Local model cache changed"))?;
+            let existing = entry.1.clone();
+            cache.push_back(entry);
+            return Ok(existing);
+        }
+        // An embedder and a cross-encoder can serve one request; the
+        // most recent models stay loaded up to `cache_capacity()`.
+        let cap = cache_capacity();
+        while cache.len() >= cap {
             cache.pop_front();
         }
         cache.push_back((key, model.clone()));

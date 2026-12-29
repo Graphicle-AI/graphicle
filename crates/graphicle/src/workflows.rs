@@ -157,15 +157,6 @@ pub async fn execute(worker: &Worker, job: &Job) -> Result<Value> {
         return Err(Error::conflict(error.message));
     }
     match job.kind.as_str() {
-        crate::observer::KIND => crate::observer::execute(worker, job).await,
-        "extract" => extract(worker, job).await,
-        "basic" => crate::search::basic(worker, job).await,
-        "reflect" => reflect(worker, job).await,
-        "refresh" => refresh(worker, job).await,
-        "embed" => embed(worker, job).await,
-        "recall" => recall(worker, job).await,
-        "connector" => crate::connectors::sync(worker, job).await,
-        "connector_probe" => crate::connectors::probe(worker, job).await,
         "project" => {
             let store = worker.store.clone();
             let job = job.clone();
@@ -181,14 +172,30 @@ pub async fn execute(worker: &Worker, job: &Job) -> Result<Value> {
                 .await
                 .map_err(|_| Error::bad("Cross-repository linking interrupted"))?
         }
-        _ => match crate::extension::installed().job(worker, job) {
-            Some(run) => run.await,
-            // Known by name, run only by an extension (never leased without one).
-            None if job.kind == jobs::PERMISSIONS => {
-                Err(Error::bad(crate::connectors::PROVIDER_SYNC_UNAVAILABLE))
-            }
-            None => Err(Error::bad("Unknown workflow")),
-        },
+        _ => {
+            jobs::with_lease_heartbeat_async(&worker.store, job, jobs::LEASE_HEARTBEAT, async {
+                match job.kind.as_str() {
+                    crate::observer::KIND => crate::observer::execute(worker, job).await,
+                    "extract" => extract(worker, job).await,
+                    "basic" => crate::search::basic(worker, job).await,
+                    "reflect" => reflect(worker, job).await,
+                    "refresh" => refresh(worker, job).await,
+                    "embed" => embed(worker, job).await,
+                    "recall" => recall(worker, job).await,
+                    "connector" => crate::connectors::sync(worker, job).await,
+                    "connector_probe" => crate::connectors::probe(worker, job).await,
+                    _ => match crate::extension::installed().job(worker, job) {
+                        Some(run) => run.await,
+                        // Known by name, run only by an extension (never leased without one).
+                        None if job.kind == jobs::PERMISSIONS => {
+                            Err(Error::bad(crate::connectors::PROVIDER_SYNC_UNAVAILABLE))
+                        }
+                        None => Err(Error::bad("Unknown workflow")),
+                    },
+                }
+            })
+            .await
+        }
     }
 }
 pub async fn extract(worker: &Worker, job: &Job) -> Result<Value> {
@@ -755,13 +762,13 @@ async fn semantic_rankings_role(
     Ok(result)
 }
 pub async fn recall(worker: &Worker, job: &Job) -> Result<Value> {
-    let mut snap = jobs::guarded(&worker.store, job, |db, p, repo| {
+    let mut snap = jobs::guarded_read(&worker.store, job, |db, p, repo| {
         query::snapshot(db, repo, p)
     })?;
     if job.payload["memory_retrieval"] == false {
         snap.memories.clear();
     }
-    let graph = jobs::guarded(&worker.store, job, |db, p, repo| {
+    let graph = jobs::guarded_read(&worker.store, job, |db, p, repo| {
         crate::graph::for_query(db, repo, p, &snap, &job.payload)
     })?;
     let question = string(&job.payload, "question", 8000)?;
@@ -799,7 +806,7 @@ fn reviewed_excerpts(snap: &query::Snapshot, packet: &Value) -> Vec<Value> {
 }
 
 pub async fn reflect(worker: &Worker, job: &Job) -> Result<Value> {
-    let mut snap = jobs::guarded(&worker.store, job, |db, p, repo| {
+    let mut snap = jobs::guarded_read(&worker.store, job, |db, p, repo| {
         query::snapshot(db, repo, p)
     })?;
     if job.payload["memory_retrieval"] == false {
@@ -810,7 +817,7 @@ pub async fn reflect(worker: &Worker, job: &Job) -> Result<Value> {
     let (_, profile) = configuration.profile(job.payload["model"].as_str())?;
     let question = string(&job.payload, "question", 8000)?;
     let budget = crate::answer_review::selected_budget(&job.payload, profile.input_limit)?;
-    let graph = jobs::guarded(&worker.store, job, |db, p, repo| {
+    let graph = jobs::guarded_read(&worker.store, job, |db, p, repo| {
         crate::graph::for_query(db, repo, p, &snap, &job.payload)
     })?;
     let initial_rankings = crate::graph::add_rankings(
@@ -1112,7 +1119,7 @@ const REFLECT: &str = "Answer the user's entire question from supplied sources. 
 /// (`MemoryScope::bind_passage`). Memory ids are unique in a project, so a
 /// memory passage's identity is one scope's only.
 pub async fn embed(worker: &Worker, job: &Job) -> Result<Value> {
-    let (snap, scope) = jobs::guarded(&worker.store, job, |db, p, repo| {
+    let (snap, scope) = jobs::guarded_read(&worker.store, job, |db, p, repo| {
         Ok((query::snapshot(db, repo, p)?, p.memory_scope().clone()))
     })?;
     let (candidates, _) = query::candidates(&snap)?;
@@ -1121,7 +1128,7 @@ pub async fn embed(worker: &Worker, job: &Job) -> Result<Value> {
     let (_, profile) = configuration.profile(job.payload["model"].as_str())?;
     let key = model::key(profile);
     let existing: std::collections::HashSet<(String, String)> =
-        jobs::guarded(&worker.store, job, |db, p, _| {
+        jobs::guarded_read(&worker.store, job, |db, p, _| {
             rows(
                 db,
                 "SELECT identity,source_sha FROM am_vectors WHERE repository_id=? AND model_key=? AND (memory_namespace IS NOT DISTINCT FROM ? OR identity NOT LIKE 'memory:%')",

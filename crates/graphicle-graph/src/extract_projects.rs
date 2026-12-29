@@ -20,7 +20,9 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
 };
 /// Whether a source that a project's own file leads to may be read for it: a
 /// regular file on this machine that no link leads out of `boundary`, the
@@ -34,9 +36,14 @@ fn readable(path: &Path, boundary: Option<&Path>) -> bool {
 fn read(path: &Path, kind: &str) -> Result<String> {
     use std::io::Read;
     const LIMIT: u64 = 2 * 1024 * 1024;
+    let file =
+        crate::fsutil::open_local(path).map_err(|_| format!("cannot read {}", path.display()))?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(format!("cannot read {}", path.display()).into());
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
         .map_err(|_| format!("cannot read {}", path.display()))?;
     if bytes.len() as u64 > LIMIT {
         return Err(format!("{kind} file too large").into());
@@ -556,9 +563,11 @@ pub fn codebehind_symbols(
         .lines()
         .map(str::to_string)
         .collect::<Vec<_>>();
-    let re =
+    static EVENT_HANDLER: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"\(\s*object\??\s+\w+\s*,\s*[\w.]*EventArgs(?:<[^>]*>)?\s+\w+\s*\)")
-            .unwrap();
+            .unwrap()
+    });
+    let re = &*EVENT_HANDLER;
     let mut methods = BTreeMap::new();
     for n in result["nodes"].as_array().into_iter().flatten() {
         if class.is_some() && !ids.contains(s(n, "id")) {
@@ -625,8 +634,14 @@ pub fn inferred_viewmodels(view: &str) -> Vec<String> {
     out
 }
 pub fn project_root(path: &Path, boundary: Option<&Path>) -> PathBuf {
+    let bounded_root = boundary.map(resolved);
     let mut root = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     for dir in root.clone().ancestors() {
+        if let Some(b) = &bounded_root
+            && !resolved(dir).starts_with(b)
+        {
+            break;
+        }
         crate::inputs::listing(dir);
         if std::fs::read_dir(dir).is_ok_and(|es| {
             es.flatten().any(|e| {
@@ -638,24 +653,44 @@ pub fn project_root(path: &Path, boundary: Option<&Path>) -> PathBuf {
             break;
         }
     }
-    if let Some(b) = boundary {
-        let b = resolved(b);
-        if !resolved(&root).starts_with(&b) {
-            return b;
-        }
+    if let Some(b) = bounded_root
+        && !resolved(&root).starts_with(&b)
+    {
+        return b;
     }
     root
 }
+type ViewModelCache = lru::LruCache<(u64, PathBuf), BTreeMap<String, Vec<Value>>>;
+static VIEWMODEL_CACHE: LazyLock<Mutex<ViewModelCache>> = LazyLock::new(|| {
+    Mutex::new(lru::LruCache::new(
+        NonZeroUsize::new(16).expect("non-zero capacity"),
+    ))
+});
+
 pub fn csharp_viewmodels(path: &Path, boundary: Option<&Path>) -> BTreeMap<String, Vec<Value>> {
     // A walk of the C# project that does not apply the scan ignore rules.
     crate::inputs::uncovered("C# view models are looked up over the whole project");
     let root = project_root(path, boundary);
+    let run_active = crate::extractors::parse_cache::is_active();
+    let cache_key = (
+        crate::extractors::parse_cache::generation(),
+        resolved(&root),
+    );
+    if run_active
+        && let Ok(mut cache) = VIEWMODEL_CACHE.lock()
+        && let Some(cached) = cache.get(&cache_key)
+    {
+        return cached.clone();
+    }
     let mut warnings = crate::detect_ignore::EncodingWarnings::default();
     let patterns =
         crate::detect_ignore::load_ignore_file(&root, true, &mut warnings).unwrap_or_default();
     let mut cache = HashMap::new();
-    let (mut dirs, mut files, mut count) = (vec![root.clone()], vec![], 0);
-    while let Some(dir) = dirs.pop() {
+    let (mut dirs, mut files, mut count) = (vec![(root.clone(), 0usize)], vec![], 0usize);
+    while let Some((dir, depth)) = dirs.pop() {
+        if depth >= 64 {
+            continue;
+        }
         count += 1;
         if count > 20000 {
             break;
@@ -665,13 +700,18 @@ pub fn csharp_viewmodels(path: &Path, boundary: Option<&Path>) -> BTreeMap<Strin
                 if crate::fsutil::entry_points_remote(&e) {
                     continue;
                 }
+                let Ok(ft) = e.file_type() else {
+                    continue;
+                };
                 let name = e.file_name().to_string_lossy().into_owned();
-                if e.file_type().is_ok_and(|t| t.is_dir())
+                if ft.is_dir()
+                    && !ft.is_symlink()
                     && !name.starts_with('.')
                     && !crate::detect_types::is_noise_dir(&name, None)
                 {
-                    dirs.push(e.path());
-                } else if name.ends_with(".cs")
+                    dirs.push((e.path(), depth + 1));
+                } else if !ft.is_dir()
+                    && name.ends_with(".cs")
                     && readable(&e.path(), Some(boundary.unwrap_or(&root)))
                 {
                     files.push(e.path());
@@ -699,6 +739,9 @@ pub fn csharp_viewmodels(path: &Path, boundary: Option<&Path>) -> BTreeMap<Strin
             }
         }
     }
+    if run_active && let Ok(mut cache) = VIEWMODEL_CACHE.lock() {
+        cache.put(cache_key, classes.clone());
+    }
     classes
 }
 pub fn pascal_name(name: &str) -> Option<String> {
@@ -718,8 +761,12 @@ pub fn toolkit_members(vm: &Value) -> (BTreeMap<String, Value>, Vec<Value>) {
     let Ok(source) = read_source_text(Path::new(sf), false) else {
         return (BTreeMap::new(), vec![]);
     };
-    let field = regex::Regex::new(r"\b(_?m?_?[A-Za-z_]\w*)\s*(?:=.*)?;").unwrap();
-    let method = regex::Regex::new(r"\b([A-Za-z_]\w*)\s*\(").unwrap();
+    static FIELD_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\b(_?m?_?[A-Za-z_]\w*)\s*(?:=.*)?;").unwrap());
+    static METHOD_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\b([A-Za-z_]\w*)\s*\(").unwrap());
+    let field = &*FIELD_RE;
+    let method = &*METHOD_RE;
     let mut pending = None;
     let mut members = BTreeMap::new();
     let mut edges = vec![];
@@ -818,7 +865,9 @@ fn xaml(path: &Path, boundary: Option<&Path>) -> Result<Value> {
     }
     let mut has_context = false;
     let mut names = vec![];
-    let design = regex::Regex::new(r"\bType\s*=\s*(?:\{x:Type\s+)?([\w.:+]+)").unwrap();
+    static DESIGN_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\bType\s*=\s*(?:\{x:Type\s+)?([\w.:+]+)").unwrap());
+    let design = &*DESIGN_RE;
     let mut autowire = false;
     for n in top.descendants().filter(|n| n.is_element()) {
         let tag = n.tag_name().name();

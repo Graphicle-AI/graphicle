@@ -394,6 +394,8 @@ pub struct SearchIndex {
     grams: Postings,
     short: BTreeMap<String, Vec<usize>>,
     texts: Vec<NodeText>,
+    folded_sources: BTreeSet<String>,
+    known_tokens: hashbrown::HashSet<String, crate::graph::FastState>,
     traversal: Mutex<Option<std::sync::Arc<Graph>>>,
     /// `shortest_path` adjacency, directed and undirected, built on first use.
     /// Directed, undirected, and directed with the command line's
@@ -437,6 +439,8 @@ impl SearchIndex {
         let mut grams = Postings::default();
         let mut short = BTreeMap::<String, Vec<usize>>::new();
         let mut texts = Vec::with_capacity(n);
+        let mut folded_sources = BTreeSet::new();
+        let mut known_tokens = hashbrown::HashSet::with_hasher(Default::default());
         for (i, (node, (keys, whole))) in per_node.into_iter().enumerate() {
             for key in keys {
                 grams.entry(key).or_default().push(i);
@@ -444,12 +448,19 @@ impl SearchIndex {
             if let Some(whole) = whole {
                 short.entry(whole).or_default().push(i);
             }
+            if !node.src_lower.is_empty() {
+                folded_sources.insert(fold(&node.src_lower.replace('\\', "/")).to_lowercase());
+            }
+            known_tokens.extend(tokens(&node.id));
+            known_tokens.extend(tokens(&node.label));
             texts.push(node);
         }
         Self {
             grams,
             short,
             texts,
+            folded_sources,
+            known_tokens,
             traversal: Mutex::new(None),
             paths: Mutex::new([None, None, None]),
             size: n,
@@ -508,15 +519,40 @@ impl SearchIndex {
             }
             texts.push(node);
         }
+        let mut folded_sources = BTreeSet::new();
+        let mut known_tokens = hashbrown::HashSet::with_hasher(Default::default());
+        for t in &texts {
+            if !t.src_lower.is_empty() {
+                folded_sources.insert(fold(&t.src_lower.replace('\\', "/")).to_lowercase());
+            }
+            known_tokens.extend(tokens(&t.id));
+            known_tokens.extend(tokens(&t.label));
+        }
         Self {
             grams,
             short,
             texts,
+            folded_sources,
+            known_tokens,
             traversal: Mutex::new(None),
             paths: Mutex::new([None, None, None]),
             size: g.nodes.len(),
             idf: Mutex::new(BTreeMap::new()),
         }
+    }
+    pub fn names_source_file(&self, label: &str) -> bool {
+        let query = fold(&label.trim().replace('\\', "/")).to_lowercase();
+        if query.is_empty() {
+            return false;
+        }
+        if self.folded_sources.contains(&query) {
+            return true;
+        }
+        let suffix = format!("/{query}");
+        self.folded_sources.iter().any(|s| s.ends_with(&suffix))
+    }
+    pub fn has_known_token(&self, word: &str) -> bool {
+        self.known_tokens.contains(word)
     }
     /// `traversal_view(g)` of the indexed graph, built on first use.
     pub fn traversal_view(&self, g: &Graph) -> crate::Result<std::sync::Arc<Graph>> {
@@ -546,7 +582,10 @@ impl SearchIndex {
         build: impl FnOnce() -> PathAdjacency,
     ) -> std::sync::Arc<PathAdjacency> {
         let mut slots = self.paths.lock().unwrap_or_else(|e| e.into_inner());
-        slots[slot]
+        let Some(entry) = slots.get_mut(slot) else {
+            return std::sync::Arc::new(build());
+        };
+        entry
             .get_or_insert_with(|| std::sync::Arc::new(build()))
             .clone()
     }
@@ -631,6 +670,9 @@ impl SearchIndex {
             for _ in 0..count {
                 let key = r.uvar()?;
                 let list = r.indices(nodes)?;
+                if !list.windows(2).all(|w| w[0] < w[1]) {
+                    return Err(corrupt("unsorted posting list"));
+                }
                 if grams.insert(key, list).is_some() {
                     return Err(corrupt("duplicate gram"));
                 }
@@ -643,14 +685,29 @@ impl SearchIndex {
             for _ in 0..count {
                 let key = r.string()?;
                 let list = r.indices(nodes)?;
+                if !list.windows(2).all(|w| w[0] < w[1]) {
+                    return Err(corrupt("unsorted posting list"));
+                }
                 short.insert(key, list);
             }
             Ok(short)
         })?;
+        let texts: Vec<NodeText> = texts.into_iter().flatten().collect();
+        let mut folded_sources = BTreeSet::new();
+        let mut known_tokens = hashbrown::HashSet::with_hasher(Default::default());
+        for t in &texts {
+            if !t.src_lower.is_empty() {
+                folded_sources.insert(fold(&t.src_lower.replace('\\', "/")).to_lowercase());
+            }
+            known_tokens.extend(tokens(&t.id));
+            known_tokens.extend(tokens(&t.label));
+        }
         Ok(Self {
             grams,
             short,
-            texts: texts.into_iter().flatten().collect(),
+            texts,
+            folded_sources,
+            known_tokens,
             traversal: Mutex::new(None),
             paths: Mutex::new([None, None, None]),
             size,
@@ -711,7 +768,7 @@ impl SearchIndex {
         let mut cache = self.idf.lock().unwrap_or_else(|e| e.into_inner());
         // The words come from the questions of whoever may ask, for as long
         // as the graph is served.
-        if cache.len() > MAX_IDF_WORDS {
+        if cache.len().saturating_add(terms.len()) > MAX_IDF_WORDS {
             cache.clear();
         }
         let n = g.nodes.len().max(1) as f64;

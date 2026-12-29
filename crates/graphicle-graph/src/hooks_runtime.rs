@@ -82,7 +82,7 @@ fn sequence(root: &Path) -> Sequence {
     if !todo.is_file() {
         return Sequence::Outside;
     }
-    let text = fs::read(&todo).unwrap_or_default();
+    let text = crate::fsutil::read_local_bounded(&todo, 1_048_576).unwrap_or_default();
     let first = first_line(&text);
     let (verb, rest) = first
         .split_once(' ')
@@ -116,7 +116,11 @@ fn sequence(root: &Path) -> Sequence {
     Sequence::Last(
         head_file
             .is_file()
-            .then(|| first_line(&fs::read(&head_file).unwrap_or_default()))
+            .then(|| {
+                first_line(
+                    &crate::fsutil::read_local_bounded(&head_file, 65_536).unwrap_or_default(),
+                )
+            })
             // git writes a commit's name there; anything else could be read as
             // an option.
             .filter(|base| !base.is_empty() && base.bytes().all(|b| b.is_ascii_hexdigit())),
@@ -249,23 +253,31 @@ pub fn launch(path: &Path, event: &str) -> Result<String> {
     {
         return Ok(String::new());
     }
-    let log = std::env::var_os("GRAPHICLE_REBUILD_LOG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
+    let log = match std::env::var_os("GRAPHICLE_REBUILD_LOG").filter(|s| !s.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let home = std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir)
-                .join(".cache/graphicle/rebuild.log")
-        });
+                .filter(|p| p.is_absolute())
+                .ok_or(
+                    "HOME/USERPROFILE or GRAPHICLE_REBUILD_LOG must be set; refusing shared temp directory",
+                )?;
+            home.join(".cache/graphicle/rebuild.log")
+        }
+    };
     if let Some(parent) = log.parent() {
         fs::create_dir_all(parent).map_err(crate::Error::from)?;
     }
-    let file = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&log)
-        .map_err(crate::Error::from)?;
+    let mut opts = OpenOptions::new();
+    opts.append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::libc::O_NOFOLLOW).mode(0o600);
+    }
+    let file = opts.open(&log).map_err(crate::Error::from)?;
     let err = file.try_clone().map_err(crate::Error::from)?;
     let mut cmd = Command::new(std::env::current_exe().map_err(crate::Error::from)?);
     cmd.args(["hook", "run", event])

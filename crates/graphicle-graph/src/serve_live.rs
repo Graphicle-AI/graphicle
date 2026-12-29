@@ -371,10 +371,11 @@ pub fn patch_with(
                     .as_str()
                     .is_some_and(|s| forms.iter().any(|f| f == s))
         });
-        // A path that is now a link to another machine counts as removed and
-        // is not followed (GHSA-g6c9-j4vm-mwq4).
-        if !crate::fsutil::link_points_remote(path)
-            && path.is_file()
+        // Symlinks (local or remote) and sensitive files are not followed or
+        // extracted during live patching.
+        if crate::fsutil::may_follow(path)
+            && !crate::detect_types::is_sensitive(path)
+            && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
             && extract::get_extractor(path).is_some()
             && !semantic
         {
@@ -847,9 +848,15 @@ impl LiveGraph {
             let mut batch = BTreeSet::new();
             let mut first_seen = None;
             if let Ok(first) = rx.recv_timeout(Duration::from_millis(100)) {
-                first_seen = Some(Instant::now());
+                let started = Instant::now();
+                first_seen = Some(started);
                 batch.insert(first);
-                while let Ok(next) = rx.recv_timeout(DEBOUNCE) {
+                const MAX_DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
+                const MAX_DEBOUNCE_EVENTS: usize = 4096;
+                while started.elapsed() < MAX_DEBOUNCE_WINDOW && batch.len() < MAX_DEBOUNCE_EVENTS {
+                    let Ok(next) = rx.recv_timeout(DEBOUNCE) else {
+                        break;
+                    };
                     batch.insert(next);
                 }
             }
@@ -873,6 +880,7 @@ impl LiveGraph {
             }
             if let Some(batch) = self.take_batch(true) {
                 let live = self.clone();
+                let batch_backup = batch.clone();
                 // The rebuild extracts: the parse stack.
                 let settled = crate::par::spawn_parse_thread("graphicle-live-rebuild", move || {
                     let started = Instant::now();
@@ -888,6 +896,13 @@ impl LiveGraph {
                     }
                 });
                 if let Err(e) = settled {
+                    {
+                        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        pending.running = false;
+                        pending.exact.extend(batch_backup);
+                        pending.failures = pending.failures.saturating_add(1);
+                        pending.retry_at = Some(Instant::now() + retry_delay(pending.failures));
+                    }
                     eprintln!("Live rebuild failed: {e}");
                     self.fail(e);
                 }

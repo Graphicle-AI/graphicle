@@ -191,6 +191,9 @@ fn check_netloc(_url: &str, rest: &str) -> Result<()> {
             "containing embedded credentials (credentials redacted from error)",
         ));
     }
+    if netloc.contains('\\') {
+        return Err(refuse("containing a backslash in the authority"));
+    }
     let (host, port) = match netloc.split_once('[') {
         Some((_, bracketed)) => {
             let (host, after) = bracketed.split_once(']').unwrap_or((bracketed, ""));
@@ -248,9 +251,32 @@ fn urljoin_text(current: &Url, location: &str, joined: &Url) -> String {
     }
 }
 
-pub fn validate_url_with(url: &str, resolver: &impl Resolver) -> Result<String> {
+pub fn redact_url(raw: &str) -> String {
+    if let Ok(mut parsed) = Url::parse(raw) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.to_string();
+    }
+    let stripped = raw.split(['?', '#']).next().unwrap_or(raw);
+    redact_secrets(stripped)
+}
+
+pub(crate) fn validate_and_resolve_url_with(
+    url: &str,
+    resolver: &impl Resolver,
+    https_only: bool,
+) -> Result<(Url, Option<SocketAddr>)> {
     let parsed = parsed_url(url)?;
-    if let Some(host) = parsed.host_str() {
+    if https_only && parsed.scheme() != "https" {
+        return Err(format!(
+            "ValueError: Blocked URL scheme '{}' - only https is allowed.",
+            parsed.scheme()
+        )
+        .into());
+    }
+    let resolved = if let Some(host) = parsed.host_str() {
         // A trailing dot (`metadata.google.internal.`) names the same host
         // and must not slip past the block list (Graphify 0.9.131, #6100).
         let host = host.trim_end_matches('.');
@@ -263,11 +289,15 @@ pub fn validate_url_with(url: &str, resolver: &impl Resolver) -> Result<String> 
         ) {
             return Err(format!("ValueError: Blocked cloud metadata endpoint '{host}'").into());
         }
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if https_only { 443 } else { 80 });
         // A resolved address is a typed IP, so upstream's unparseable
         // address case cannot arise here.
         let addresses = resolver
-            .resolve(host, parsed.port_or_known_default().unwrap_or(80))
+            .resolve(host, port)
             .map_err(|error| format!("ValueError: DNS resolution failed for '{host}': {error}"))?;
+        let mut first = None;
         for address in addresses {
             if ip_is_blocked(address.ip()) {
                 return Err(format!(
@@ -276,8 +306,24 @@ pub fn validate_url_with(url: &str, resolver: &impl Resolver) -> Result<String> 
                 )
                 .into());
             }
+            if first.is_none() {
+                first = Some(address);
+            }
         }
-    }
+        if first.is_none() {
+            return Err(
+                format!("OSError: SSRF blocked: no usable address resolved from '{host}'").into(),
+            );
+        }
+        first
+    } else {
+        None
+    };
+    Ok((parsed, resolved))
+}
+
+pub fn validate_url_with(url: &str, resolver: &impl Resolver) -> Result<String> {
+    validate_and_resolve_url_with(url, resolver, false)?;
     Ok(url.to_owned())
 }
 
@@ -352,27 +398,26 @@ impl Transport for PinnedHttpTransport {
     }
 }
 
-pub fn safe_fetch_with(
+pub(crate) fn safe_fetch_stream_with(
     url: &str,
-    max_bytes: usize,
+    max_bytes: u64,
     timeout: Duration,
+    https_only: bool,
     resolver: &impl Resolver,
     transport: &mut impl Transport,
-) -> Result<Vec<u8>> {
-    validate_url_with(url, resolver)?;
-    let mut current = parsed_url(url)?;
+    mut on_chunk: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<u64> {
+    let started = std::time::Instant::now();
+    let (mut current, mut address) = validate_and_resolve_url_with(url, resolver, https_only)?;
     let mut redirects = HashMap::new();
     let mut redirect_count = 0;
     loop {
-        let host = current
-            .host_str()
-            .ok_or("ValueError: URL has no hostname")?;
-        let address = resolve_and_validate(
-            host,
-            current.port_or_known_default().unwrap_or(80),
-            resolver,
-        )?;
-        let mut response = transport.get(&current, address, timeout)?;
+        let remaining = timeout
+            .checked_sub(started.elapsed())
+            .filter(|d| !d.is_zero())
+            .ok_or("OSError: download timed out")?;
+        let addr = address.ok_or("ValueError: URL has no hostname")?;
+        let mut response = transport.get(&current, addr, remaining)?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308)
             && let Some(location) = response.location
         {
@@ -384,23 +429,32 @@ pub fn safe_fetch_with(
             // absolute or scheme-relative Location's netloc as given, so
             // `https://@example.com/` is refused (an empty username) instead
             // of being normalised to `https://example.com/` and followed.
-            validate_url_with(&urljoin_text(&current, &location, &target), resolver)?;
-            validate_url_with(target.as_str(), resolver)?;
-            let count = redirects.entry(target.as_str().to_owned()).or_insert(0);
+            validate_and_resolve_url_with(
+                &urljoin_text(&current, &location, &target),
+                resolver,
+                https_only,
+            )?;
+            let (validated, next_addr) =
+                validate_and_resolve_url_with(target.as_str(), resolver, https_only)?;
+            let count = redirects.entry(validated.as_str().to_owned()).or_insert(0);
             *count += 1;
             redirect_count += 1;
             if *count > 4 || redirect_count > 10 {
                 return Err(format!("HTTPError: {}: redirect loop", response.status).into());
             }
-            current = target;
+            current = validated;
+            address = next_addr;
             continue;
         }
         if !(200..300).contains(&response.status) {
             return Err(format!("HTTPError: {}: HTTP {}", response.status, response.status).into());
         }
-        let mut content = Vec::new();
+        let mut total = 0u64;
         let mut buffer = [0u8; 65_536];
         loop {
+            if started.elapsed() > timeout {
+                return Err("OSError: download timed out".into());
+            }
             let count = response
                 .body
                 .read(&mut buffer)
@@ -408,18 +462,43 @@ pub fn safe_fetch_with(
             if count == 0 {
                 break;
             }
-            if count > max_bytes.saturating_sub(content.len()) {
+            let next_total = total.saturating_add(count as u64);
+            if next_total > max_bytes {
                 return Err(format!(
                     "OSError: Response from {} exceeds size limit ({} MB). Aborting download.",
-                    repr_string(url),
+                    repr_string(&redact_url(url)),
                     max_bytes / 1_048_576
                 )
                 .into());
             }
-            content.extend_from_slice(&buffer[..count]);
+            on_chunk(&buffer[..count])?;
+            total = next_total;
         }
-        return Ok(content);
+        return Ok(total);
     }
+}
+
+pub fn safe_fetch_with(
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    resolver: &impl Resolver,
+    transport: &mut impl Transport,
+) -> Result<Vec<u8>> {
+    let mut content = Vec::new();
+    safe_fetch_stream_with(
+        url,
+        max_bytes as u64,
+        timeout,
+        false,
+        resolver,
+        transport,
+        |chunk| {
+            content.extend_from_slice(chunk);
+            Ok(())
+        },
+    )?;
+    Ok(content)
 }
 
 pub fn safe_fetch(url: &str, max_bytes: usize, timeout: Duration) -> Result<Vec<u8>> {

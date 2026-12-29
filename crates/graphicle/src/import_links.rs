@@ -902,6 +902,30 @@ fn same_unresolved(
     Ok(previous == next)
 }
 
+fn packages_recorded(db: &Connection, workspace: &str, project: &Linked) -> Result<bool> {
+    if project.surface.packages.is_empty() {
+        return Ok(true);
+    }
+    let existing = rows(
+        db,
+        "SELECT workspace_id,ecosystem,name,version FROM gf_cross_packages WHERE repository_id=? AND episode=?",
+        params![project.at.id, project.at.episode],
+    )?;
+    for package in &project.surface.packages {
+        let wanted_version = package.version.as_deref();
+        let matched = existing.iter().any(|row| {
+            s(row, "workspace_id") == workspace
+                && s(row, "ecosystem") == package.ecosystem.as_str()
+                && s(row, "name") == package.name
+                && row["version"].as_str() == wanted_version
+        });
+        if !matched {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn record_packages(db: &Connection, workspace: &str, project: &Linked) -> Result<()> {
     for package in &project.surface.packages {
         db.execute(
@@ -1296,11 +1320,23 @@ pub fn link(
     principal: &str,
     held: &dyn Fn(&Connection) -> Result<()>,
 ) -> Result<Value> {
+    link_with_probe(store, workspace, principal, held, &|_| Ok(()))
+}
+
+/// [`link`] with a read-phase probe invoked inside read-only snapshot phases.
+pub fn link_with_probe(
+    store: &Store,
+    workspace: &str,
+    principal: &str,
+    held: &dyn Fn(&Connection) -> Result<()>,
+    on_read: &dyn Fn(&Connection) -> Result<()>,
+) -> Result<Value> {
     Pass {
         store,
         workspace,
         principal,
         held,
+        on_read,
         incremental: true,
     }
     .run()
@@ -1319,6 +1355,7 @@ pub fn link_full(
         workspace,
         principal,
         held,
+        on_read: &|_| Ok(()),
         incremental: false,
     }
     .run()
@@ -1614,6 +1651,7 @@ struct Pass<'a> {
     workspace: &'a str,
     principal: &'a str,
     held: &'a dyn Fn(&Connection) -> Result<()>,
+    on_read: &'a dyn Fn(&Connection) -> Result<()>,
     incremental: bool,
 }
 
@@ -1646,6 +1684,7 @@ impl Pass<'_> {
             scratch,
             mut readings,
         } = self.store.read(|db| {
+            (self.on_read)(db)?;
             let p = authorize_hash(db, self.workspace, self.principal, "read")?;
             view(db, self.workspace, &p)
         })?;
@@ -1681,22 +1720,55 @@ impl Pass<'_> {
         }
         let skipped: Vec<&str> = shadowed.iter().map(|copy| copy.at.id.as_str()).collect();
         if complete && (!shadowed.is_empty() || projects.len() >= 2) {
-            self.write(&mut readings, |db, readings| {
-                // Which copies are skipped depends on what every project
-                // exports.
-                if !readings.hold() {
-                    return Ok(());
-                }
-                for copy in &shadowed {
-                    close_copy(db, &copy.at)?;
-                }
-                if projects.len() >= 2 {
-                    for project in &projects {
-                        record_packages(db, self.workspace, project)?;
+            let need_write = if self.incremental {
+                self.store.read(|db| {
+                    for copy in &shadowed {
+                        let has_live = one(
+                            db,
+                            "SELECT 1 AS yes FROM gf_cross_edges WHERE (source_repository_id=?1 OR target_repository_id=?1) AND valid_to_episode IS NULL \
+                             UNION ALL SELECT 1 AS yes FROM gf_cross_unresolved WHERE source_repository_id=?1 AND valid_to_episode IS NULL LIMIT 1",
+                            [&copy.at.id],
+                        )?
+                        .is_some();
+                        if has_live {
+                            return Ok(true);
+                        }
                     }
-                }
-                Ok(())
-            })?;
+                    if projects.len() >= 2 {
+                        for project in &projects {
+                            if !packages_recorded(db, self.workspace, project)? {
+                                return Ok(true);
+                            }
+                        }
+                        for at in 0..projects.len() {
+                            if !matches!(stored_link(db, &projects, at)?, Some(Stored::Settled { .. })) {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    Ok(false)
+                })?
+            } else {
+                true
+            };
+            if need_write {
+                self.write(&mut readings, |db, readings| {
+                    // Which copies are skipped depends on what every project
+                    // exports.
+                    if !readings.hold() {
+                        return Ok(());
+                    }
+                    for copy in &shadowed {
+                        close_copy(db, &copy.at)?;
+                    }
+                    if projects.len() >= 2 {
+                        for project in &projects {
+                            record_packages(db, self.workspace, project)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
         }
         if projects.len() < 2 {
             let mut summary = too_few(&projects.iter().map(|p| &p.at).collect::<Vec<_>>());
@@ -1955,6 +2027,7 @@ impl Pass<'_> {
         let importer = &projects[at].at;
         let resolved = crate::phase::phase("link_imports", || {
             self.store.read(|db| {
+                (self.on_read)(db)?;
                 // The indexes first: one that must be built needs a graph of
                 // its own, which is gone before the importer's is read.
                 if !self.incremental {
@@ -1978,18 +2051,25 @@ impl Pass<'_> {
                 }
                 let heads = episode_heads(db, &importer.id, &importer.episode)?.unwrap_or_default();
                 let manifests = manifests(db, &importer.id, &heads)?;
+                let importing = xrepo::importing_relpaths(&graph);
+                let shas: Vec<&str> = importing
+                    .iter()
+                    .filter_map(|relpath| heads.get(relpath).map(String::as_str))
+                    .collect();
+                let blobs = crate::store::blobs_batch(db, &importer.id, &shas)?;
                 let source_of = |relpath: &str| -> Option<String> {
-                    blob(db, &importer.id, heads.get(relpath)?).ok().flatten()
+                    heads.get(relpath).and_then(|sha| blobs.get(sha)).cloned()
                 };
+                let lookup = xrepo::ExportLookup::from_slice(&indexes.list);
                 let report = crate::jobs::contained("Linking a project's imports", || {
                     #[cfg(test)]
                     tests::stop_at(tests::Reading::Imports, &importer.id);
-                    Ok(xrepo::link(
+                    Ok(xrepo::link_with_lookup(
                         &graph,
                         &importer.id,
                         Some(&importer.episode),
                         &manifests,
-                        &indexes.list,
+                        &lookup,
                         &source_of,
                     ))
                 });
@@ -2027,17 +2107,18 @@ impl Pass<'_> {
     /// return its id. What changed it mostly queued one itself, but that one
     /// may have run already, beside this pass.
     fn follow(&self, db: &Connection, p: &Principal) -> Result<Value> {
-        let Some(first) = one(
+        for row in rows(
             db,
-            "SELECT id FROM repo_projects WHERE workspace_id=? ORDER BY created_at,id LIMIT 1",
+            "SELECT id FROM repo_projects WHERE workspace_id=? ORDER BY created_at,id",
             [self.workspace],
-        )?
-        else {
-            return Ok(Value::Null);
-        };
-        let first = s(&first, "id");
-        let episode = crate::graph_projection::current_episode(db, first)?;
-        Ok(jobs::enqueue_link(db, first, p, &episode)?["id"].clone())
+        )? {
+            let id = s(&row, "id");
+            if repo_readable(db, p, id)? {
+                let episode = crate::graph_projection::current_episode(db, id)?;
+                return Ok(jobs::enqueue_link(db, id, p, &episode)?["id"].clone());
+            }
+        }
+        Ok(Value::Null)
     }
 }
 
@@ -2344,5 +2425,68 @@ mod tests {
         assert_eq!(package_part("@scope/ui/button"), "@scope/ui");
         assert_eq!(package_part("@scope"), "@scope");
         assert_eq!(package_part("alib.core"), "alib.core");
+    }
+
+    #[test]
+    fn follow_skips_unreadable_first_repo_and_picks_readable_repo() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let ws = store.create_workspace("Followup").unwrap();
+        let workspace = s(&ws, "id").to_string();
+        let owner = s(&ws, "capability").to_string();
+        let granted = store
+            .grant(
+                &workspace,
+                &owner,
+                &json!({"role":"reader","label":"limited"}),
+            )
+            .unwrap();
+        let reader_id = s(&granted, "id").to_string();
+        let reader_token = s(&granted, "capability").to_string();
+        let _repo_a = s(
+            &store
+                .register(&workspace, &owner, &json!({"project_key":"ra","name":"ra"}))
+                .unwrap(),
+            "id",
+        )
+        .to_string();
+        let _repo_b = s(
+            &store
+                .register(&workspace, &owner, &json!({"project_key":"rb","name":"rb"}))
+                .unwrap(),
+            "id",
+        )
+        .to_string();
+        let ordered = store.workspace_projects(&workspace, &owner).unwrap();
+        assert_eq!(ordered.len(), 2);
+        let blocked = ordered[0].clone();
+        let readable = ordered[1].clone();
+        store
+            .graph_access(
+                &workspace,
+                &owner,
+                &json!({"repository_id":blocked,"credential_id":reader_id,"state":"revoked"}),
+            )
+            .unwrap();
+        let principal = store
+            .authorized_read(&workspace, &reader_token, "read", |_, p| Ok(p.clone()))
+            .unwrap();
+        let pass = Pass {
+            store: &store,
+            workspace: &workspace,
+            principal: &principal.hash,
+            held: &|_| Ok(()),
+            on_read: &|_| Ok(()),
+            incremental: true,
+        };
+        let queued = store.transaction(|db| pass.follow(db, &principal)).unwrap();
+        assert!(queued.is_string(), "{queued}");
+        assert!(store.lease_job_of_kind(&blocked, "link").unwrap().is_none());
+        assert!(
+            store
+                .lease_job_of_kind(&readable, "link")
+                .unwrap()
+                .is_some()
+        );
     }
 }

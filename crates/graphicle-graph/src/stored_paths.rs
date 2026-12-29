@@ -188,6 +188,7 @@ impl Home {
     pub(crate) fn is_file(&self, path: &Path) -> bool {
         self.may_follow(path) && path.is_file()
     }
+    #[cfg(all(test, windows))]
     pub(crate) fn is_dir(&self, path: &Path) -> bool {
         self.may_follow(path) && path.is_dir()
     }
@@ -274,14 +275,6 @@ pub(crate) fn recorded_root(out: &Path) -> RecordedRoot {
         RecordedRoot::Folder(text.into())
     } else {
         RecordedRoot::Elsewhere(text.into())
-    }
-}
-
-/// [`recorded_root`] when it is a folder that may be looked at.
-pub(crate) fn root_marker(out: &Path) -> Option<PathBuf> {
-    match recorded_root(out) {
-        RecordedRoot::Folder(root) => Some(root),
-        _ => None,
     }
 }
 

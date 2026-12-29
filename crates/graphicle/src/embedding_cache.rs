@@ -81,15 +81,39 @@ impl Cache {
         if db.engine() == crate::db::Engine::Sqlite {
             db.pragma_update(None, "journal_mode", "WAL")?;
             db.pragma_update(None, "secure_delete", true)?;
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='am_embedding_cache')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                db.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS am_embedding_cache(
+                        model_key TEXT NOT NULL,
+                        text_sha256 TEXT NOT NULL,
+                        vector BLOB NOT NULL,
+                        PRIMARY KEY(model_key, text_sha256)
+                    ) WITHOUT ROWID",
+                )?;
+            }
+        } else if !db.database().embedding_cache_ready() {
+            let exists: bool = db.query_row(
+                "SELECT to_regclass(format('%I.am_embedding_cache', current_schema())) IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                db.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS am_embedding_cache(
+                        model_key TEXT NOT NULL,
+                        text_sha256 TEXT NOT NULL,
+                        vector BLOB NOT NULL,
+                        PRIMARY KEY(model_key, text_sha256)
+                    ) WITHOUT ROWID",
+                )?;
+            }
+            db.database().mark_embedding_cache_ready();
         }
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS am_embedding_cache(
-                model_key TEXT NOT NULL,
-                text_sha256 TEXT NOT NULL,
-                vector BLOB NOT NULL,
-                PRIMARY KEY(model_key, text_sha256)
-            ) WITHOUT ROWID",
-        )?;
         Ok(Self {
             db,
             namespace: format!("passage:{model_key}"),

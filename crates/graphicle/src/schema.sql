@@ -92,6 +92,7 @@
                 CREATE INDEX IF NOT EXISTS repo_parses_object ON repo_parses(repository_id,sha256);
                 CREATE INDEX IF NOT EXISTS repo_heads_object ON repo_heads(repository_id,sha256);
                 CREATE INDEX IF NOT EXISTS repo_syncs_project ON repo_syncs(repository_id);
+                CREATE INDEX IF NOT EXISTS repo_syncs_state ON repo_syncs(repository_id,state);
                 -- Sizes without reading content: a sync's missing-object check
                 -- and the retained-sources total (the Core limits).
                 CREATE INDEX IF NOT EXISTS repo_objects_size ON repo_objects(repository_id,sha256,bytes);
@@ -305,6 +306,8 @@
                     valid_to_episode TEXT, valid_to_repository_id TEXT);
                 CREATE INDEX IF NOT EXISTS gf_cross_edges_target ON gf_cross_edges(target_repository_id,valid_to_episode,target_node_id);
                 CREATE INDEX IF NOT EXISTS gf_cross_edges_pair ON gf_cross_edges(source_repository_id,target_repository_id,valid_to_episode);
+                CREATE INDEX IF NOT EXISTS gf_cross_edges_ws_source ON gf_cross_edges(workspace_id,source_repository_id);
+                CREATE INDEX IF NOT EXISTS gf_cross_edges_ws_target ON gf_cross_edges(workspace_id,target_repository_id);
                 CREATE TABLE IF NOT EXISTS gf_cross_unresolved (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -322,6 +325,7 @@
                     episode TEXT NOT NULL, ecosystem TEXT NOT NULL, name TEXT NOT NULL, version TEXT,
                     created_at TEXT NOT NULL,
                     PRIMARY KEY(repository_id,episode,ecosystem,name));
+                CREATE INDEX IF NOT EXISTS gf_cross_packages_workspace ON gf_cross_packages(workspace_id);
                 -- Incremental cross-repository linking (import_links.rs):
                 -- per project, the export index of the episode it last took
                 -- part with and that index in short (`surface`), the names
@@ -334,11 +338,13 @@
                     episode TEXT NOT NULL, format TEXT NOT NULL, export_index TEXT NOT NULL,
                     inputs TEXT, edges INTEGER, unresolved INTEGER, created_at TEXT NOT NULL,
                     surface TEXT, mentions TEXT);
+                CREATE INDEX IF NOT EXISTS gf_cross_link_state_workspace ON gf_cross_link_state(workspace_id);
                 CREATE TABLE IF NOT EXISTS gf_repo_access (
                     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
                     repository_id TEXT NOT NULL REFERENCES repo_projects(id) ON DELETE CASCADE,
                     credential_id TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL,
                     PRIMARY KEY(repository_id,credential_id));
+                CREATE INDEX IF NOT EXISTS gf_repo_access_credential ON gf_repo_access(credential_id,state);
                 -- An additive role per project. `pr_scratch`
                 -- marks the projects `graphicle pr` registers for a commit
                 -- range (graph_projection::PR_SCRATCH); no data moves.

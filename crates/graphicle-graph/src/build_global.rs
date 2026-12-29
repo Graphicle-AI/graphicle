@@ -42,20 +42,40 @@ fn id_string(v: &Value) -> String {
 /// graph that names it shares one node: an external one. Its id then holds
 /// no `::`, which stands after the project's name in every other id: an
 /// external node called `<other project>::<symbol>` is this project's own,
-/// and does not take the place of the other's.
-fn shared(id: &Value, external: Option<&Value>) -> bool {
-    external.is_some_and(truthy) && !id_string(id).contains("::")
+/// and does not take the place of the other's. External nodes that still carry
+/// a truthy `source_file` also remain repo-prefixed.
+fn keep_bare_external(node: &crate::graph::Node) -> bool {
+    node.attributes.get("external").is_some_and(truthy)
+        && !node.attributes.get("source_file").is_some_and(truthy)
+        && !id_string(&node.id).contains("::")
 }
 pub fn prefix_graph_for_global(graph: &Graph, tag: &str, offset: i64) -> Result<Graph> {
+    let unprefixed_keys: BTreeSet<_> = graph
+        .nodes
+        .iter()
+        .filter(|n| keep_bare_external(n))
+        .filter_map(|n| scalar_key(&n.id))
+        .collect();
     let mapping: Vec<_> = graph
         .nodes
         .iter()
-        .filter(|n| !shared(&n.id, n.attributes.get("external")))
+        .filter(|n| !keep_bare_external(n))
         .map(|n| (n.id.clone(), json!(format!("{tag}::{}", id_string(&n.id)))))
+        .collect();
+    for (_, new_id) in &mapping {
+        if let Some(k) = scalar_key(new_id)
+            && unprefixed_keys.contains(&k)
+        {
+            return Err("Prefixed node identifier collides with external node identifier".into());
+        }
+    }
+    let remap: BTreeMap<_, _> = mapping
+        .iter()
+        .filter_map(|(old, new_id)| Some((scalar_key(old)?, new_id.clone())))
         .collect();
     let mut out = graph.relabel_copy(&mapping)?;
     for node in &mut out.nodes {
-        if shared(&node.id, node.attributes.get("external")) {
+        if keep_bare_external(node) {
             continue;
         }
         node.attributes.insert("repo".into(), json!(tag));
@@ -112,10 +132,7 @@ pub fn prefix_graph_for_global(graph: &Graph, tag: &str, offset: i64) -> Result<
             if let Some(value) = attrs.get(name) {
                 let key =
                     scalar_key(value).ok_or("TypeError: unhashable directional edge identifier")?;
-                if let Some((_, id)) = mapping
-                    .iter()
-                    .find(|(old, _)| scalar_key(old).as_ref() == Some(&key))
-                {
+                if let Some(id) = remap.get(&key) {
                     attrs.insert(name.into(), id.clone());
                 }
             }
@@ -132,9 +149,7 @@ pub fn prefix_graph_for_global(graph: &Graph, tag: &str, offset: i64) -> Result<
                 if let Some(members) = he.get_mut("nodes").and_then(Value::as_array_mut) {
                     for member in members {
                         if let Some(key) = scalar_key(member)
-                            && let Some((_, new)) = mapping
-                                .iter()
-                                .find(|(old, _)| scalar_key(old).as_ref() == Some(&key))
+                            && let Some(new) = remap.get(&key)
                         {
                             *member = new.clone();
                         }
@@ -234,4 +249,33 @@ pub fn distinct_repo_tags(paths: &[String]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod m2c_tests {
+    use super::prefix_graph_for_global;
+    use crate::{graph::Graph, record::Attributes};
+    use serde_json::json;
+
+    #[test]
+    fn external_nodes_with_source_file_or_separator_are_prefixed() {
+        let mut g = Graph::new(true, false);
+        let mut ext_with_src = Attributes::new();
+        ext_with_src.insert("external".into(), json!(true));
+        ext_with_src.insert("source_file".into(), json!("src/a.rs"));
+        g.add_node(json!("id1"), ext_with_src).unwrap();
+
+        let mut ext_with_sep = Attributes::new();
+        ext_with_sep.insert("external".into(), json!(true));
+        g.add_node(json!("other::id2"), ext_with_sep).unwrap();
+
+        let prefixed = prefix_graph_for_global(&g, "repoA", 0).unwrap();
+        let ids: Vec<String> = prefixed
+            .nodes
+            .iter()
+            .map(|n| n.id.as_str().unwrap().to_string())
+            .collect();
+        assert!(ids.contains(&"repoA::id1".to_string()), "{ids:?}");
+        assert!(ids.contains(&"repoA::other::id2".to_string()), "{ids:?}");
+    }
 }

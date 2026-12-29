@@ -64,7 +64,7 @@ fn run(c: &mut ExtractionCache, r: &Value) -> Result<Value> {
     let root = path(a, "root", ".");
     let txt = |k: &str| a[k].as_str().unwrap_or("");
     Ok(match name {
-        "snapshot" => serde_json::to_value(&*c).unwrap(),
+        "snapshot" => serde_json::to_value(&*c).map_err(crate::Error::from)?,
         "_cleanup_stale_ast_entries" => {
             c.cleanup_stale(&path(a, "ast_base", "."), &path(a, "current_dir", "."));
             Value::Null
@@ -130,7 +130,7 @@ fn run(c: &mut ExtractionCache, r: &Value) -> Result<Value> {
             &root,
             a["cache_root"].as_str().map(Path::new),
         )?)
-        .unwrap(),
+        .map_err(crate::Error::from)?,
         "complete_word_count" => c.complete_word_count(
             serde_json::from_value(a["ticket"].clone()).map_err(crate::Error::from)?,
             a["value"].clone(),
@@ -226,25 +226,31 @@ fn run(c: &mut ExtractionCache, r: &Value) -> Result<Value> {
         _ => return Err(format!("unknown cache function: {name}").into()),
     })
 }
-fn response(c: &mut ExtractionCache, r: &Value) -> Value {
+fn response(c: &mut ExtractionCache, r: &Value) -> Result<Value> {
     let before = c.warnings.len();
     let result = run(c, r);
     let warnings = c.warnings[before..].to_vec();
-    let state = serde_json::to_value(&*c).unwrap();
-    match result {
-        Ok(value) => json!({"value":value,"state":state,"warnings":warnings}),
-        Err(error) => json!({"error":error,"state":state,"warnings":warnings}),
-    }
+    let state = if r.get("state").is_some() {
+        Some(serde_json::to_value(&*c).map_err(crate::Error::from)?)
+    } else {
+        None
+    };
+    Ok(match (result, state) {
+        (Ok(value), Some(state)) => json!({"value":value,"state":state,"warnings":warnings}),
+        (Err(error), Some(state)) => json!({"error":error,"state":state,"warnings":warnings}),
+        (Ok(value), None) => json!({"value":value,"warnings":warnings}),
+        (Err(error), None) => json!({"error":error,"warnings":warnings}),
+    })
 }
 pub fn dispatch(r: &Value) -> Result<Value> {
     if let Some(state) = r.get("state") {
         let mut c: ExtractionCache =
             serde_json::from_value(state.clone()).map_err(crate::Error::from)?;
-        return Ok(response(&mut c, r));
+        return response(&mut c, r);
     }
     let mut c = CACHE
         .get_or_init(|| Mutex::new(ExtractionCache::default()))
         .lock()
         .map_err(crate::Error::from)?;
-    Ok(response(&mut c, r))
+    response(&mut c, r)
 }

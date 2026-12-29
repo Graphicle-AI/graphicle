@@ -48,9 +48,12 @@ fn names_a_known_host(repo: &str, chosen: Option<&str>) -> bool {
 pub fn call(g: &Graph, name: &str, args: &Value, commands: &dyn prs::Commands) -> Result<String> {
     let repo = args["repo"].as_str().filter(|s| !s.is_empty());
     if let Some(repo) = repo
-        && !names_a_known_host(repo, std::env::var("GH_HOST").ok().as_deref())
+        && (!crate::prs_io::valid_github_repo(repo)
+            || !names_a_known_host(repo, std::env::var("GH_HOST").ok().as_deref()))
     {
-        return Ok("error: repo must be OWNER/NAME. For a GitHub Enterprise server, start this server with GH_HOST set to its host name".into());
+        return Err(crate::Error::invalid(
+            "Invalid GitHub repository slug; expected owner/repo",
+        ));
     }
     let now = chrono::Utc::now().timestamp_micros();
     if name == "get_pr_impact" {
@@ -75,10 +78,17 @@ pub fn call(g: &Graph, name: &str, args: &Value, commands: &dyn prs::Commands) -
         if number < 1 {
             return refused();
         }
-        let mut view=vec!["pr".into(),"view".into(),number.to_string(),"--json".into(),"title,headRefName,baseRefName,author,isDraft,reviewDecision,statusCheckRollup,updatedAt".into()];
+        let mut view = vec![
+            "pr".into(),
+            "view".into(),
+            "--json".into(),
+            "title,headRefName,baseRefName,author,isDraft,reviewDecision,statusCheckRollup,updatedAt"
+                .into(),
+        ];
         if let Some(repo) = repo {
             view.extend(["--repo".into(), repo.into()]);
         }
+        view.extend(["--".into(), number.to_string()]);
         let pr = prs::gh(commands, &view)
             .ok_or_else(|| format!("PR #{number} not found or gh not authenticated."))?;
         let files = prs::fetch_pr_files(commands, number, repo);

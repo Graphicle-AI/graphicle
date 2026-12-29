@@ -8,6 +8,7 @@ CREATE INDEX IF NOT EXISTS am_original_documents_connector ON am_original_docume
 CREATE TABLE IF NOT EXISTS am_secrets (
  id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
  name TEXT NOT NULL, ciphertext BLOB NOT NULL, nonce BLOB NOT NULL, updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS am_secrets_workspace ON am_secrets(workspace_id);
 CREATE TABLE IF NOT EXISTS am_oauth_pending (
  state_hash TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
  principal_hash TEXT NOT NULL, provider TEXT NOT NULL, redirect_uri TEXT NOT NULL,
@@ -19,6 +20,7 @@ CREATE TABLE IF NOT EXISTS am_oauth_accounts (
  token_secret TEXT NOT NULL REFERENCES am_secrets(id) ON DELETE CASCADE,
  refresh_secret TEXT REFERENCES am_secrets(id) ON DELETE SET NULL,
  expires_at TEXT, scopes TEXT NOT NULL, state TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS am_oauth_accounts_lookup ON am_oauth_accounts(workspace_id,provider,state);
 CREATE TABLE IF NOT EXISTS am_provider_identities (
  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
  provider TEXT NOT NULL, external_id TEXT NOT NULL, credential_id TEXT NOT NULL,

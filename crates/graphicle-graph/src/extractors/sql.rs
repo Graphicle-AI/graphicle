@@ -3,7 +3,7 @@
 //! Native translation of graphify/extractors/sql.py, including recovery semantics.
 use super::base::{file_stem, make_id};
 use crate::{Result, fsutil, io_compat, unicode15::WORD_RANGES};
-use fancy_regex::Regex;
+use regex::Regex;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -254,7 +254,7 @@ fn compile_flags(flags: &str, pattern: &str) -> Regex {
             .map(|(a, b)| format!(r"\u{{{a:x}}}-\u{{{b:x}}}"))
             .collect::<String>()
     );
-    let boundary = r"(?:(?<!\w)(?=\w)|(?<=\w)(?!\w))";
+    let boundary = r"\b";
     let space = fsutil::PY_WHITESPACE
         .trim_start_matches('[')
         .trim_end_matches(']');
@@ -272,9 +272,140 @@ const IDENT: &str = concat!(
     r#"(?:"(?:[^"\n]|"")+"|\[(?:[^\]\n]|\]\])+\]|[\w$]+)"#,
     r#"(?:\s*\.\s*(?:"(?:[^"\n]|"")+"|\[(?:[^\]\n]|\]\])+\]|[\w$]+))*"#
 );
-/// `_BODY_TAIL`: the identifier atom never backtracks to a prefix of a longer
-/// name (`tempdb..#x`, `dbo.fn(`, `tbl@link`).
-const BODY_TAIL: &str = r"(?![\w$@]|\s*\.)";
+/// Check that the text immediately following a body table identifier does not
+/// continue with identifier/`$`/`@` characters or a dot (`tempdb..#x`, `dbo.fn(`, `tbl@link`).
+fn is_body_tail_ok(after: &str) -> bool {
+    if let Some(ch) = after.chars().next()
+        && (ch.is_alphanumeric() || matches!(ch, '_' | '$' | '@'))
+    {
+        return false;
+    }
+    !after.trim_start_matches(python_space).starts_with('.')
+}
+
+fn is_plsql_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '$' | '#')
+}
+
+fn plsql_block_boundaries_ok(text: &str, start: usize, end: usize) -> bool {
+    let before_ok = text[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !is_plsql_word_char(ch) && !matches!(ch, '.' | ':' | '"'));
+    let after_ok = text[end..]
+        .chars()
+        .next()
+        .is_none_or(|ch| !is_plsql_word_char(ch) && ch != '"');
+    before_ok && after_ok
+}
+
+fn plsql_head_end_boundaries_ok(text: &str, start: usize, end: usize) -> bool {
+    if &text[start..end] == ";" {
+        return true;
+    }
+    let before_ok = text[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !is_plsql_word_char(ch) && ch != '.');
+    let after_ok = text[end..]
+        .chars()
+        .next()
+        .is_none_or(|ch| !is_plsql_word_char(ch));
+    before_ok && after_ok
+}
+
+fn find_plsql_head_end(text: &str, start: usize) -> Option<(usize, usize)> {
+    let mut pos = start;
+    while let Some(m) = P.plsql_head_end.find_at(text, pos) {
+        if plsql_head_end_boundaries_ok(text, m.start(), m.end()) {
+            return Some((m.start(), m.end()));
+        }
+        pos = m.end().max(pos + 1);
+    }
+    None
+}
+
+fn find_body_end(text: &str, start: usize) -> Option<usize> {
+    static TEMP_TABLE: LazyLock<Regex> = LazyLock::new(|| compile(r"^\s+TABLE\s+[#@]"));
+    let mut pos = start;
+    while let Some(m) = P.body_end.find_at(text, pos) {
+        if TEMP_TABLE.is_match(&text[m.end()..]) {
+            pos = m.end().max(pos + 1);
+            continue;
+        }
+        return Some(m.start());
+    }
+    None
+}
+
+fn resolve_package_match<'a>(c: &regex::Captures<'a>) -> (bool, &'a str, usize) {
+    if let Some(body) = c.get(1)
+        && matches!(c[2].to_ascii_uppercase().as_str(), "IS" | "AS")
+    {
+        return (false, body.as_str(), body.end());
+    }
+    (
+        c.get(1).is_some(),
+        c.get(2).unwrap().as_str(),
+        c.get(0).unwrap().end(),
+    )
+}
+
+struct MaskIndex {
+    line_starts: Vec<usize>,
+    is_ascii: bool,
+    checkpoints: Vec<(usize, usize)>,
+}
+
+impl MaskIndex {
+    fn new(text: &str) -> Self {
+        let mut line_starts = vec![0usize];
+        let mut is_ascii = true;
+        for (idx, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(idx + 1);
+            }
+            if b >= 0x80 {
+                is_ascii = false;
+            }
+        }
+        let mut checkpoints = Vec::new();
+        if !is_ascii {
+            for (chars, (byte, _)) in text.char_indices().enumerate() {
+                if chars & 0xff == 0 {
+                    checkpoints.push((byte, chars));
+                }
+            }
+        }
+        Self {
+            line_starts,
+            is_ascii,
+            checkpoints,
+        }
+    }
+
+    fn line_of(&self, byte_pos: usize) -> usize {
+        self.line_starts.partition_point(|&s| s <= byte_pos)
+    }
+
+    fn char_at(&self, text: &str, byte_pos: usize) -> usize {
+        if self.is_ascii {
+            return byte_pos;
+        }
+        let idx = self.checkpoints.partition_point(|&(b, _)| b <= byte_pos);
+        if idx == 0 {
+            text[..byte_pos].chars().count()
+        } else {
+            let (base_b, base_c) = self.checkpoints[idx - 1];
+            base_c + text[base_b..byte_pos].chars().count()
+        }
+    }
+}
+
+fn in_masked_span(char_pos: usize, spans: &[(usize, usize)]) -> bool {
+    let idx = spans.partition_point(|&(s, _)| s <= char_pos);
+    idx > 0 && char_pos < spans[idx - 1].1
+}
 /// `_BODY_TABLE_IDENT`: a table name with an optional `@dblink` suffix
 /// (Graphify 0.9.108, #5169).
 const BODY_TABLE_IDENT: &str = concat!(
@@ -405,17 +536,15 @@ static P: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     // line, or the end.
     body_end: compile_flags(
         "(?m)",
-        r"^[ \t]*(?:GO(?:[ \t]+\d+)?[ \t\r]*;?[ \t\r]*$|(?:CREATE|ALTER)\b(?!\s+TABLE\s+[#@]))",
+        r"^[ \t]*(?:GO(?:[ \t]+\d+)?[ \t\r]*;?[ \t\r]*$|(?:CREATE|ALTER)\b)",
     ),
-    body_read: compile(&format!(
-        r"\b(?:FROM|JOIN)\s+({BODY_TABLE_IDENT}){BODY_TAIL}"
-    )),
+    body_read: compile(&format!(r"\b(?:FROM|JOIN)\s+({BODY_TABLE_IDENT})")),
     body_write: compile(&format!(
-        r"\b(INSERT(?:\s+INTO)?|UPDATE(?:\s+TOP\s*\([^)]*\))?|DELETE(?:\s+TOP\s*\([^)]*\))?(?:\s+FROM)?|MERGE(?:\s+INTO)?|INTO)\s+({BODY_TABLE_IDENT}){BODY_TAIL}"
+        r"\b(INSERT(?:\s+INTO)?|UPDATE(?:\s+TOP\s*\([^)]*\))?|DELETE(?:\s+TOP\s*\([^)]*\))?(?:\s+FROM)?|MERGE(?:\s+INTO)?|INTO)\s+({BODY_TABLE_IDENT})"
     )),
     // `_BODY_COMMA_TABLE_RX.match(masked, pos)`: the next table of a comma
     // join (`FROM a, b`), anchored (Graphify 0.9.108, #5169).
-    body_comma_table: compile(&format!(r"^\s*,\s*({BODY_TABLE_IDENT}){BODY_TAIL}")),
+    body_comma_table: compile(&format!(r"^\s*,\s*({BODY_TABLE_IDENT})")),
     // `_BODY_ALIAS_RX.match(masked, end)`, anchored at the text it is given.
     body_alias: compile("^\\s+(?:AS\\s+)?([A-Za-z\u{130}\u{131}\u{17f}\u{212a}_][\\w$]*)"),
     body_event: compile(r"(?:\b(?:ON|FOR|AFTER|BEFORE|OF)|,)\s*$"),
@@ -428,16 +557,16 @@ static P: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     // `_PACKAGE_RECOVERY_RX` (Graphify 0.9.110, #5168): `CREATE PACKAGE body
     // IS` names a package called body.
     package: compile(&format!(
-        r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?PACKAGE\s+(BODY\s+(?!(?:IS|AS)\b))?(?:IF\s+NOT\s+EXISTS\s+)?({IDENT})"
+        r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?PACKAGE\s+(?:(BODY)\s+)?(?:IF\s+NOT\s+EXISTS\s+)?({IDENT})"
     )),
     // `_PLSQL_BLOCK_RX`: subprogram heads, block openers and ENDs. `END IF` /
     // `END LOOP` close openers that are not tracked; `END CASE` is consumed
-    // whole. The lookarounds exclude `$END`, `rec.end`, `:new.end`, `"END"`.
+    // whole. Lookaround boundaries checked in `plsql_block_boundaries_ok`.
     plsql_block: compile(concat!(
-        r#"(?<![\w$#.:"])(?:(?:PROCEDURE|FUNCTION)\s+("(?:[^"\n]|"")+"|[\w$#]+)"#,
-        r#"|(BEGIN|CASE)|END(?:\s+(IF|LOOP)|\s+CASE)?)(?![\w$#"])"#
+        r#"(?:(?:PROCEDURE|FUNCTION)\s+("(?:[^"\n]|"")+"|[\w$#]+)"#,
+        r#"|(BEGIN|CASE)|END(?:\s+(IF|LOOP)|\s+CASE)?)"#
     )),
-    plsql_head_end: compile(r"(?:;|(?<![\w$#.])(?:IS|AS)(?![\w$#]))"),
+    plsql_head_end: compile(r"(?:;|(?:IS|AS))"),
     // `PROCEDURE p AS LANGUAGE JAVA NAME ...;` is a definition with no block.
     plsql_call_spec: compile(r"^\s*(?:LANGUAGE|EXTERNAL)\b"),
 });
@@ -448,14 +577,10 @@ static P: LazyLock<Patterns> = LazyLock::new(|| Patterns {
 type PackageMember = (String, usize, Option<(usize, usize)>, bool);
 fn package_members(masked: &str, start: usize, limit: usize) -> Result<Vec<PackageMember>> {
     let text = &masked[..limit];
-    let Some(pkg_head) = P
-        .plsql_head_end
-        .find_from_pos(text, start)
-        .map_err(crate::Error::from)?
-    else {
+    let Some((pkg_head_start, pkg_head_end)) = find_plsql_head_end(text, start) else {
         return Ok(vec![]);
     };
-    if pkg_head.as_str() == ";" {
+    if &text[pkg_head_start..pkg_head_end] == ";" {
         return Ok(vec![]);
     }
     let mut members: Vec<PackageMember> = vec![];
@@ -463,34 +588,32 @@ fn package_members(masked: &str, start: usize, limit: usize) -> Result<Vec<Packa
     let mut stack: Vec<bool> = vec![];
     let mut open_member: Option<(usize, usize)> = None;
     let mut in_init = false;
-    let mut pos = pkg_head.end();
-    while let Some(tok) = P
-        .plsql_block
-        .captures_from_pos(text, pos)
-        .map_err(crate::Error::from)?
-    {
+    let mut pos = pkg_head_end;
+    while let Some(tok) = P.plsql_block.captures_at(text, pos) {
         let whole = tok.get(0).unwrap();
+        if !plsql_block_boundaries_ok(text, whole.start(), whole.end()) {
+            pos = whole.start()
+                + text[whole.start()..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+            continue;
+        }
         pos = whole.end().max(whole.start() + 1);
         if let Some(name) = tok.get(1).filter(|g| !g.as_str().is_empty()) {
             if stack.last() == Some(&false) {
                 continue;
             }
-            let head = P
-                .plsql_head_end
-                .find_from_pos(text, whole.end())
-                .map_err(crate::Error::from)?;
-            let is_def = head.as_ref().is_some_and(|h| h.as_str() != ";");
+            let head = find_plsql_head_end(text, whole.end());
+            let is_def = head.is_some_and(|(s, e)| &text[s..e] != ";");
             if stack.is_empty() {
                 members.push((name.as_str().to_string(), whole.start(), None, is_def));
             }
-            if let Some(head) = head.filter(|_| is_def)
-                && !P
-                    .plsql_call_spec
-                    .is_match(&text[head.end()..])
-                    .map_err(crate::Error::from)?
+            if let Some((_, head_end)) = head.filter(|_| is_def)
+                && !P.plsql_call_spec.is_match(&text[head_end..])
             {
                 if stack.is_empty() {
-                    open_member = Some((members.len() - 1, head.end()));
+                    open_member = Some((members.len() - 1, head_end));
                 }
                 stack.push(true);
             }
@@ -560,13 +683,15 @@ fn routine_body_refs(masked: &str, plsql: bool) -> Result<Vec<(&'static str, Str
     let mut writes: Vec<(usize, usize, String)> = vec![];
     for m in captures(&P.body_write, masked)? {
         let whole = m.get(0).unwrap();
+        if !is_body_tail_ok(&masked[whole.end()..]) {
+            continue;
+        }
         if plsql && m[1].to_uppercase() == "INTO" {
             continue;
         }
         if m[1].to_uppercase() != "INTO"
             && P.body_event
                 .is_match(chars_before(masked, whole.start(), 30))
-                .map_err(crate::Error::from)?
         {
             continue;
         }
@@ -578,6 +703,9 @@ fn routine_body_refs(masked: &str, plsql: bool) -> Result<Vec<(&'static str, Str
     let mut aliases: HashMap<String, String> = HashMap::new();
     for m in captures(&P.body_read, masked)? {
         let whole = m.get(0).unwrap();
+        if !is_body_tail_ok(&masked[whole.end()..]) {
+            continue;
+        }
         if writes
             .iter()
             .any(|(s, e, _)| *s <= whole.start() && whole.start() < *e)
@@ -586,7 +714,6 @@ fn routine_body_refs(masked: &str, plsql: bool) -> Result<Vec<(&'static str, Str
         }
         if P.body_from_not_table
             .is_match(chars_before(masked, whole.start(), 200))
-            .map_err(crate::Error::from)?
         {
             continue;
         }
@@ -600,11 +727,7 @@ fn routine_body_refs(masked: &str, plsql: bool) -> Result<Vec<(&'static str, Str
         }
         reads.push((whole.start(), m[1].to_owned()));
         let mut pos = whole.end();
-        if let Some(alias) = P
-            .body_alias
-            .captures(&masked[pos..])
-            .map_err(crate::Error::from)?
-        {
+        if let Some(alias) = P.body_alias.captures(&masked[pos..]) {
             let end = alias.get(0).unwrap().end();
             let alias = alias[1].to_lowercase();
             if !non_tables.contains(&alias) {
@@ -620,13 +743,10 @@ fn routine_body_refs(masked: &str, plsql: bool) -> Result<Vec<(&'static str, Str
             .get(..4)
             .is_some_and(|w| w.eq_ignore_ascii_case("from"))
         {
-            while let Some(c) = P
-                .body_comma_table
-                .captures(&masked[pos..])
-                .map_err(crate::Error::from)?
-            {
+            while let Some(c) = P.body_comma_table.captures(&masked[pos..]) {
                 let (table, end) = (c.get(1).unwrap(), c.get(0).unwrap().end());
-                if !usable(table.as_str())
+                if !is_body_tail_ok(&masked[pos + end..])
+                    || !usable(table.as_str())
                     || masked[pos + end..]
                         .trim_start_matches(python_space)
                         .starts_with('(')
@@ -635,11 +755,7 @@ fn routine_body_refs(masked: &str, plsql: bool) -> Result<Vec<(&'static str, Str
                 }
                 reads.push((pos + table.start(), table.as_str().to_owned()));
                 pos += end;
-                if let Some(alias) = P
-                    .body_alias
-                    .captures(&masked[pos..])
-                    .map_err(crate::Error::from)?
-                {
+                if let Some(alias) = P.body_alias.captures(&masked[pos..]) {
                     let end = alias.get(0).unwrap().end();
                     let alias = alias[1].to_lowercase();
                     if !non_tables.contains(&alias) {
@@ -681,7 +797,7 @@ fn go_separators(source: &[u8]) -> Result<Vec<(usize, usize)>> {
     let (masked, _) = scan_sql(text);
     // The mask keeps character offsets, not byte offsets: map through them.
     let masked_chars: Vec<char> = masked.chars().collect();
-    let char_at = |byte: usize| masked[..byte].chars().count();
+    let mask_index = MaskIndex::new(&masked);
     let text_bytes: Vec<usize> = text
         .char_indices()
         .map(|(i, _)| i)
@@ -690,8 +806,8 @@ fn go_separators(source: &[u8]) -> Result<Vec<(usize, usize)>> {
     let mut spans = vec![];
     for m in captures(&P.go_line, &masked)? {
         let (whole, go) = (m.get(0).unwrap(), m.get(1).unwrap());
-        let mut before = char_at(whole.start()) as isize - 1;
-        let mut after = char_at(whole.end());
+        let mut before = mask_index.char_at(&masked, whole.start()) as isize - 1;
+        let mut after = mask_index.char_at(&masked, whole.end());
         while before >= 0 && python_space(masked_chars[before as usize]) {
             before -= 1;
         }
@@ -704,16 +820,14 @@ fn go_separators(source: &[u8]) -> Result<Vec<(usize, usize)>> {
             continue;
         }
         spans.push((
-            text_bytes[char_at(go.start())],
-            text_bytes[char_at(go.end())],
+            text_bytes[mask_index.char_at(&masked, go.start())],
+            text_bytes[mask_index.char_at(&masked, go.end())],
         ));
     }
     Ok(spans)
 }
-fn captures<'a>(rx: &Regex, text: &'a str) -> Result<Vec<fancy_regex::Captures<'a>>> {
-    rx.captures_iter(text)
-        .map(|r| r.map_err(crate::Error::from))
-        .collect()
+fn captures<'a>(rx: &Regex, text: &'a str) -> Result<Vec<regex::Captures<'a>>> {
+    Ok(rx.captures_iter(text).collect())
 }
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     super::base::each_child(node)
@@ -1189,7 +1303,7 @@ impl Extractor<'_> {
             }
             "fb_proc_or_trigger" => {
                 let text = read(node, self.source);
-                if let Some(c) = P.fb.captures(&text).map_err(crate::Error::from)? {
+                if let Some(c) = P.fb.captures(&text) {
                     let name = &c[2];
                     let trigger = c[1].to_uppercase() == "TRIGGER";
                     let id = make_id([self.stem.as_str(), name]);
@@ -1199,9 +1313,7 @@ impl Extractor<'_> {
                         format!("{name}()")
                     };
                     self.add_node(&id, &label, line);
-                    if trigger
-                        && let Some(c) = P.for_table.captures(&text).map_err(crate::Error::from)?
-                    {
+                    if trigger && let Some(c) = P.for_table.captures(&text) {
                         let target = self.resolve(&c[1]);
                         self.edge(&id, &target, "triggers", line);
                     }
@@ -1296,10 +1408,11 @@ pub fn extract_sql(path: &Path, content: Option<&[u8]>) -> Result<Value> {
     // is emitted with the recovered routines and triggers below.
     if root.has_error() {
         let (masked, spans) = scan_sql(&text);
+        let mask_index = MaskIndex::new(&masked);
         for c in captures(&P.table_recovery, &masked)? {
             let pos = c.get(0).unwrap().start();
-            let character = masked[..pos].chars().count();
-            if spans.iter().any(|(s, e)| *s <= character && character < *e) {
+            let character = mask_index.char_at(&masked, pos);
+            if in_masked_span(character, &spans) {
                 continue;
             }
             extractor
@@ -1373,7 +1486,7 @@ pub fn extract_sql(path: &Path, content: Option<&[u8]>) -> Result<Value> {
         let pos = c.get(0).unwrap().start();
         let line = text[..pos].bytes().filter(|b| *b == b'\n').count() + 1;
         let tail = &text[pos..];
-        let end = P.end.find(&tail[1..]).map_err(crate::Error::from)?;
+        let end = P.end.find(&tail[1..]);
         let block = if let Some(end) = end {
             &tail[..end.start() + 1]
         } else {
@@ -1388,12 +1501,13 @@ pub fn extract_sql(path: &Path, content: Option<&[u8]>) -> Result<Value> {
     }
     if root.has_error() {
         let (masked, spans) = scan_sql(&text);
-        let line_of = |pos: usize| masked[..pos].bytes().filter(|b| *b == b'\n').count() + 1;
+        let mask_index = MaskIndex::new(&masked);
+        let line_of = |pos: usize| mask_index.line_of(pos);
         let routine_matches = captures(&P.routines, &masked)?
             .into_iter()
             .filter(|c| {
-                let character = masked[..c.get(0).unwrap().start()].chars().count();
-                !spans.iter().any(|(s, e)| *s <= character && character < *e)
+                let character = mask_index.char_at(&masked, c.get(0).unwrap().start());
+                !in_masked_span(character, &spans)
             })
             .collect::<Vec<_>>();
         // Every routine the scan finds, by line: a walked routine on a
@@ -1436,11 +1550,7 @@ pub fn extract_sql(path: &Path, content: Option<&[u8]>) -> Result<Value> {
             // The body, read as text (0.9.94, #4635): tree-sitter-sql has no
             // procedure production.
             let start = c.get(0).unwrap().end();
-            let end = P
-                .body_end
-                .find_from_pos(&masked, start)
-                .map_err(crate::Error::from)?
-                .map_or(masked.len(), |m| m.start());
+            let end = find_body_end(&masked, start).unwrap_or(masked.len());
             let mut seen_refs: HashSet<(&str, String)> = extractor
                 .edges
                 .iter()
@@ -1462,11 +1572,7 @@ pub fn extract_sql(path: &Path, content: Option<&[u8]>) -> Result<Value> {
                 if !seen_refs.insert((relation, target.clone())) {
                     continue;
                 }
-                let line = masked[..start + offset]
-                    .bytes()
-                    .filter(|b| *b == b'\n')
-                    .count()
-                    + 1;
+                let line = line_of(start + offset);
                 extractor.edge(&id, &target, relation, line);
             }
         }
@@ -1477,26 +1583,22 @@ pub fn extract_sql(path: &Path, content: Option<&[u8]>) -> Result<Value> {
         let mut packages = captures(&P.package, &masked)?
             .into_iter()
             .filter(|c| {
-                let character = masked[..c.get(0).unwrap().start()].chars().count();
-                !spans.iter().any(|(s, e)| *s <= character && character < *e)
+                let character = mask_index.char_at(&masked, c.get(0).unwrap().start());
+                !in_masked_span(character, &spans)
             })
             .collect::<Vec<_>>();
-        packages.sort_by_key(|c| c.get(1).is_none());
+        packages.sort_by_key(|c| !resolve_package_match(c).0);
         let mut member_refs: HashMap<String, HashSet<(&str, String)>> = HashMap::new();
         for c in &packages {
             let whole = c.get(0).unwrap();
-            let package = &c[2];
+            let (is_body, package, head_end) = resolve_package_match(c);
             let package_id = make_id([extractor.stem.as_str(), package]);
             let package_line = line_of(whole.start());
             extractor.add_node(&package_id, &clean_ident(package), package_line);
-            let limit = P
-                .body_end
-                .find_from_pos(&masked, whole.end())
-                .map_err(crate::Error::from)?
-                .map_or(masked.len(), |m| m.start());
+            let limit = find_body_end(&masked, head_end).unwrap_or(masked.len());
             let limit_line = line_of(limit);
-            for (member, pos, span, is_def) in package_members(&masked, whole.end(), limit)? {
-                if c.get(1).is_some() && !is_def {
+            for (member, pos, span, is_def) in package_members(&masked, head_end, limit)? {
+                if is_body && !is_def {
                     continue;
                 }
                 let member_id = make_id([extractor.stem.as_str(), &format!("{package}.{member}")]);
@@ -1543,8 +1645,8 @@ pub fn extract_sql(path: &Path, content: Option<&[u8]>) -> Result<Value> {
         // cleanly parsed trigger already owns the id.
         for c in captures(&P.triggers, &masked)? {
             let pos = c.get(0).unwrap().start();
-            let character = masked[..pos].chars().count();
-            if spans.iter().any(|(s, e)| *s <= character && character < *e) {
+            let character = mask_index.char_at(&masked, pos);
+            if in_masked_span(character, &spans) {
                 continue;
             }
             let name = c[1].to_string();
@@ -1552,7 +1654,7 @@ pub fn extract_sql(path: &Path, content: Option<&[u8]>) -> Result<Value> {
             if extractor.seen.contains(&id) {
                 continue;
             }
-            let line = masked[..pos].bytes().filter(|b| *b == b'\n').count() + 1;
+            let line = line_of(pos);
             extractor.add_node(&id, &name, line);
             let target = extractor.resolve(&c[2]);
             extractor.edge(&id, &target, "triggers", line);
@@ -1562,11 +1664,11 @@ pub fn extract_sql(path: &Path, content: Option<&[u8]>) -> Result<Value> {
         // label is cleaned, the id keyed off the raw name.
         for c in captures(&P.table_recovery, &masked)? {
             let pos = c.get(0).unwrap().start();
-            let character = masked[..pos].chars().count();
-            if spans.iter().any(|(s, e)| *s <= character && character < *e) {
+            let character = mask_index.char_at(&masked, pos);
+            if in_masked_span(character, &spans) {
                 continue;
             }
-            let line = masked[..pos].bytes().filter(|b| *b == b'\n').count() + 1;
+            let line = line_of(pos);
             let id = make_id([extractor.stem.as_str(), &c[1]]);
             extractor.add_node(&id, &clean_ident(&c[1]), line);
         }

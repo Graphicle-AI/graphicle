@@ -1470,11 +1470,36 @@ fn hooks_add_context_at_start_and_import_after_stop_without_blocking() {
         );
     }
 
-    let transcript = f.dir.path().join("session.jsonl");
+    let claude_home = f.dir.path().join("home");
+    let before_docs = f.stored("am_connector_docs").len();
+    let outside = f.dir.path().join("outside.jsonl");
+    std::fs::write(&outside, claude(&f.root.to_string_lossy(), true)).unwrap();
+    let outside_stop = json!({"session_id":CLAUDE_SESSION,"transcript_path":outside,"cwd":cwd,"hook_event_name":"Stop","stop_hook_active":false});
+    let mut outside_cmd = binary(&f);
+    outside_cmd
+        .args(["hook", "claude-code", "stop"])
+        .env("HOME", &claude_home)
+        .env("USERPROFILE", &claude_home)
+        .env_remove("CLAUDE_CONFIG_DIR");
+    let outside_out = run_with_input(outside_cmd, &outside_stop.to_string());
+    assert!(outside_out.status.success());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(
+        f.stored("am_connector_docs").len(),
+        before_docs,
+        "transcript outside ~/.claude/projects should not be imported"
+    );
+
+    let transcript = claude_home.join(".claude/projects/test-repo/session.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     std::fs::write(&transcript, claude(&f.root.to_string_lossy(), true)).unwrap();
     let stop = json!({"session_id":CLAUDE_SESSION,"transcript_path":transcript,"cwd":cwd,"hook_event_name":"Stop","stop_hook_active":false});
     let mut command = binary(&f);
-    command.args(["hook", "claude-code", "stop"]);
+    command
+        .args(["hook", "claude-code", "stop"])
+        .env("HOME", &claude_home)
+        .env("USERPROFILE", &claude_home)
+        .env_remove("CLAUDE_CONFIG_DIR");
     let (output, waited) = run_timed(command, &stop.to_string());
     assert!(output.status.success());
     // The import runs in a detached process.
@@ -1534,19 +1559,9 @@ fn muse_code_session_start_stays_within_its_hook_output_limit() {
         }
         map.push_str("```\n\n");
     }
-    let safe: String = f
-        .repo
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .take(80)
-        .collect();
-    let packs = f.store.directory.join(muse_code::PACK_FOLDER);
-    std::fs::create_dir_all(&packs).unwrap();
-    std::fs::write(
-        packs.join(format!("{safe}-{}.md", muse_code::SESSION_PACK_TOKENS)),
-        &map,
-    )
-    .unwrap();
+    let pack = muse_code::pack_path(&f.store.directory, &f.repo, muse_code::SESSION_PACK_TOKENS);
+    std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
+    std::fs::write(&pack, &map).unwrap();
 
     let start = json!({"session_id":"m-1","cwd":f.root,"hook_event_name":"SessionStart","source":"startup"});
     let mut command = binary(&f);

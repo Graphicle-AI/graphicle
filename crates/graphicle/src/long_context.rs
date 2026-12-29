@@ -156,6 +156,21 @@ pub fn budget_with(
     ratio: Option<f64>,
 ) -> Result<usize> {
     let room = profile.input_limit.saturating_sub(RESERVE);
+    if let Some(budget) = asked
+        && budget.min(crate::code_pack::MAX_BUDGET) > room
+    {
+        let budget = budget.min(crate::code_pack::MAX_BUDGET);
+        return Err(Error::bad(format!(
+            "--budget {budget} does not fit the model's input limit of {} tokens with room for the question ({} tokens at most)",
+            profile.input_limit, room
+        )));
+    }
+    if room < crate::code_pack::MIN_BUDGET {
+        return Err(Error::bad(format!(
+            "The model's input limit ({} tokens) leaves no room for a pack: raise it with `graphicle config set models.NAME.input_limit ...`",
+            profile.input_limit
+        )));
+    }
     let calibrated = ratio
         .filter(|r| r.is_finite() && *r > 0.0)
         .map(|r| ((room as f64) * (1.0 - CALIBRATION_MARGIN) / r) as usize);
@@ -165,12 +180,6 @@ pub fn budget_with(
         return Ok(budget.clamp(crate::code_pack::MIN_BUDGET, crate::code_pack::MAX_BUDGET));
     }
     let budget = asked.unwrap_or(room).min(crate::code_pack::MAX_BUDGET);
-    if budget > room {
-        return Err(Error::bad(format!(
-            "--budget {budget} does not fit the model's input limit of {} tokens with room for the question ({} tokens at most)",
-            profile.input_limit, room
-        )));
-    }
     if budget < crate::code_pack::MIN_BUDGET {
         return Err(Error::bad(format!(
             "The model's input limit ({} tokens) leaves no room for a pack: raise it with `graphicle config set models.NAME.input_limit ...`",
@@ -189,7 +198,8 @@ const CALIBRATION_FILE: &str = "pack-calibration.json";
 /// estimate of the same prompt, from earlier `ask --pack` and `plan` calls
 /// of the same model.
 pub fn calibration(store: &Store, name: &str, profile: &model::Profile) -> Option<f64> {
-    let text = std::fs::read_to_string(store.directory.join(CALIBRATION_FILE)).ok()?;
+    let path = store.directory.join(CALIBRATION_FILE);
+    let text = crate::agent_files::read_no_follow_string_bounded(&path, 512 * 1024).ok()?;
     let all: Value = serde_json::from_str(&text).ok()?;
     let entry = &all[name];
     (entry["model"] == profile.model.as_str())
@@ -213,19 +223,64 @@ pub fn record_calibration(
     }
     let ratio = (prompt_tokens as f64 / estimated as f64).clamp(0.3, 2.0);
     let path = store.directory.join(CALIBRATION_FILE);
-    let mut all: Value = std::fs::read_to_string(&path)
+    let lock_path = store.directory.join("pack-calibration.lock");
+    if path.is_symlink() || lock_path.is_symlink() {
+        return;
+    }
+    let mut lock_opts = std::fs::OpenOptions::new();
+    lock_opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let Ok(lock_file) = lock_opts.open(&lock_path) else {
+        return;
+    };
+    let mut held = false;
+    for _ in 0..10 {
+        match lock_file.try_lock() {
+            Ok(()) => {
+                held = true;
+                break;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => break,
+        }
+    }
+    if !held {
+        return;
+    }
+    let mut all: Value = crate::agent_files::read_no_follow_string_bounded(&path, 512 * 1024)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
-    let ratio = match calibration(store, name, profile) {
-        Some(earlier) => (earlier + ratio) / 2.0,
+    let earlier = all[name]
+        .as_object()
+        .filter(|entry| entry.get("model").and_then(Value::as_str) == Some(profile.model.as_str()))
+        .and_then(|entry| entry.get("ratio").and_then(Value::as_f64))
+        .filter(|r| (0.3..=2.0).contains(r));
+    let ratio = match earlier {
+        Some(prev) => (prev + ratio) / 2.0,
         None => ratio,
     };
     let calls = all[name]["calls"].as_u64().unwrap_or(0) + 1;
     all[name] =
         json!({"model":profile.model,"ratio":(ratio * 10_000.0).round() / 10_000.0,"calls":calls});
-    let _ = std::fs::write(&path, format!("{all:#}\n"));
+    let _ = tempfile::NamedTempFile::new_in(&*store.directory).and_then(|mut file| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(format!("{all:#}\n").as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(&path).map_err(|error| error.error)
+    });
 }
 
 /// Graphicle's estimate of a request: the pack's tokens, and the
@@ -261,6 +316,8 @@ static CITATION: LazyLock<regex::Regex> = LazyLock::new(|| {
 /// The citations in `text`, each once, in order.
 pub fn citations(text: &str) -> Vec<Citation> {
     let mut found: Vec<Citation> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, usize, usize)> =
+        std::collections::HashSet::new();
     for capture in CITATION.captures_iter(text) {
         let path = capture[1].trim_start_matches("./").to_string();
         // A standalone numeric token such as `1.2:3` is a version, not a
@@ -279,9 +336,8 @@ pub fn citations(text: &str) -> Vec<Citation> {
             .get(3)
             .and_then(|m| m.as_str().parse::<usize>().ok())
             .unwrap_or(line);
-        let citation = Citation { path, line, end };
-        if !found.contains(&citation) {
-            found.push(citation);
+        if seen.insert((path.clone(), line, end)) {
+            found.push(Citation { path, line, end });
         }
     }
     found
@@ -311,6 +367,8 @@ pub(crate) fn read_in_folder(folder: &Path, path: &str) -> Option<Vec<u8>> {
     read_local(&real).ok()
 }
 
+const MAX_TREE_FILE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Line counts of the working tree's files, read once each.
 pub struct Tree {
     folder: Option<PathBuf>,
@@ -325,17 +383,62 @@ impl Tree {
         }
     }
 
-    /// The number of lines of `path`, if it is a file of the tree
-    /// ([`read_in_folder`]).
+    /// The number of lines of `path`, if it is a regular non-symlink file inside the tree.
     pub fn lines(&mut self, path: &str) -> Option<usize> {
+        use std::io::Read;
         if let Some(hit) = self.lines.get(path) {
             return *hit;
         }
-        let count = self
-            .folder
-            .as_ref()
-            .and_then(|folder| read_in_folder(folder, path))
-            .map(|text| String::from_utf8_lossy(&text).lines().count());
+        let count = self.folder.as_ref().and_then(|folder| {
+            if path.is_empty()
+                || path.contains('\0')
+                || graphicle::path_guard::link_points_remote(folder)
+            {
+                return None;
+            }
+            let relative = Path::new(path);
+            if relative.is_absolute() || path.split(['/', '\\']).any(|part| part == "..") {
+                return None;
+            }
+            let rel = crate::store::path(path).ok()?;
+            let joined = folder.join(rel);
+            if graphicle::path_guard::link_points_remote(&joined) {
+                return None;
+            }
+            let target = crate::agent_files::ensure_within_root(folder, &joined, false).ok()?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let mut file = opts.open(&target).ok()?;
+            if !file.metadata().ok()?.is_file() {
+                return None;
+            }
+            let mut buf = [0u8; 8192];
+            let mut total = 0usize;
+            let mut newlines = 0usize;
+            let mut last = None;
+            loop {
+                let n = file.read(&mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n);
+                if total > MAX_TREE_FILE_BYTES {
+                    return None;
+                }
+                newlines += buf[..n].iter().filter(|&&b| b == b'\n').count();
+                last = Some(buf[n - 1]);
+            }
+            Some(match last {
+                None => 0,
+                Some(b'\n') => newlines,
+                Some(_) => newlines + 1,
+            })
+        });
         self.lines.insert(path.to_string(), count);
         count
     }
@@ -818,7 +921,7 @@ pub async fn ask(run: Run<'_>, question: &str) -> Result<()> {
     }
     tail.push_str(&crate::spend::line(&usage));
     tail.push('\n');
-    print!("{tail}");
+    print!("{}", crate::fix::printable(&tail));
     Ok(())
 }
 
@@ -1005,7 +1108,7 @@ pub async fn plan(run: Run<'_>, request: &str) -> Result<()> {
     }
     text.push_str(&crate::spend::line(&usage));
     text.push('\n');
-    print!("{text}");
+    print!("{}", crate::fix::printable(&text));
     Ok(())
 }
 
@@ -1213,15 +1316,19 @@ mod tests {
         symlink(format!("/{}", private.display()), folder.join("away.md")).unwrap();
         let mut tree = Tree::new(Some(folder.clone()));
         assert_eq!(tree.lines("real.md"), Some(2));
-        assert_eq!(tree.lines("docs/inside.md"), Some(2));
+        // `read_in_folder` allows intra-folder links while `Tree::lines`
+        // refuses leaf symlinks (`O_NOFOLLOW`) as well as escaping/remote links.
+        assert!(read_in_folder(&folder, "docs/inside.md").is_some());
+        assert_eq!(tree.lines("docs/inside.md"), None);
         for path in ["docs/outside.md", "linked/private.md", "away.md"] {
+            assert_eq!(read_in_folder(&folder, path), None, "{path}");
             assert_eq!(tree.lines(path), None, "{path}");
             assert!(!tree.exists(path), "{path}");
         }
         // The folder itself may be a link: the user chose it.
         symlink(&folder, top.join("chosen")).unwrap();
         let mut tree = Tree::new(Some(top.join("chosen")));
-        assert_eq!(tree.lines("docs/inside.md"), Some(2));
+        assert_eq!(tree.lines("real.md"), Some(2));
         assert_eq!(tree.lines("docs/outside.md"), None);
     }
 

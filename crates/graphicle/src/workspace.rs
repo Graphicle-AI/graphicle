@@ -192,6 +192,191 @@ fn project_args(args: &Value, repository: &str) -> Value {
     args
 }
 
+/// `context` with `scope: "workspace"` over a [`Store`], releasing any DB
+/// read transaction before running local ONNX embedding or reranking (`[LOCK]-19`).
+pub(crate) fn context_store(
+    store: &Store,
+    workspace: &str,
+    token: &str,
+    args: &Value,
+    embedding: Option<&crate::model::Profile>,
+    reranker: Option<&crate::model::Profile>,
+) -> Result<Value> {
+    let question = crate::string(args, "question", 16000)?;
+    let cap = integer(args, "max_projects", FANOUT, MAX_FANOUT)?.max(1);
+    let max_tokens = integer(args, "max_tokens", 3000, 16000)?.max(256);
+    let max_chars = integer(args, "max_chars", 12000, 64000)?.max(2000);
+    let anchor = match args.get("repository_id") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(crate::string(args, "repository_id", 100)?),
+    };
+
+    enum Stage1 {
+        Ready(Box<Read>),
+        Prepared {
+            position: usize,
+            repository: Value,
+            pargs: Value,
+            prepared: Box<query::PreparedProjectDb>,
+        },
+    }
+    struct Stage2Pending {
+        position: usize,
+        repository: Value,
+        pargs: Value,
+        snap: query::Snapshot,
+        folder: Option<std::path::PathBuf>,
+        identifier_report: Value,
+        filter: Option<Value>,
+        freshness: Value,
+        dense_report: Value,
+        dense_calls: u64,
+        ctx: query::PreparedContext,
+    }
+    enum Stage2 {
+        Ready(Box<Read>),
+        Pending(Box<Stage2Pending>),
+    }
+
+    let (left_out, stage1, mut failed) =
+        store.authorized_read(workspace, token, "read", |db, p| {
+            let (repositories, left_out) = projects(db, p, anchor, cap)?;
+            let mut items = Vec::with_capacity(repositories.len());
+            let mut failed: Vec<(usize, Value, Error)> = Vec::new();
+            for (position, repository) in repositories.into_iter().enumerate() {
+                let id = s(&repository, "id").to_string();
+                let pargs = project_args(args, &id);
+                if pargs["graph_only"] == true {
+                    match crate::indexed_query::graph_only_packet(db, p, &repository, &pargs) {
+                        Ok((snapshot, packet)) => items.push(Stage1::Ready(Box::new(Read {
+                            position,
+                            repository,
+                            snapshot,
+                            packet,
+                        }))),
+                        Err(error) if anchor.is_none() || position > 0 => {
+                            failed.push((position, repository, error));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    match query::prepare_project_db(db, p, &repository, &pargs, embedding) {
+                        Ok(prepared) => items.push(Stage1::Prepared {
+                            position,
+                            repository,
+                            pargs,
+                            prepared: Box::new(prepared),
+                        }),
+                        Err(error) if anchor.is_none() || position > 0 => {
+                            failed.push((position, repository, error));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            Ok((left_out, items, failed))
+        })?;
+
+    let mut stage2 = Vec::with_capacity(stage1.len());
+    for item in stage1 {
+        match item {
+            Stage1::Ready(read) => stage2.push(Stage2::Ready(read)),
+            Stage1::Prepared {
+                position,
+                repository,
+                pargs,
+                mut prepared,
+            } => {
+                let outcome = match query::run_project_dense(&mut prepared, embedding, &pargs) {
+                    Ok((dense_report, dense_calls)) => query::prepare_context_core(
+                        &prepared.snap,
+                        &pargs,
+                        prepared.rankings,
+                        Some(&prepared.arm),
+                        reranker,
+                        prepared.shared,
+                        None,
+                    )
+                    .map(|ctx| (dense_report, dense_calls, ctx)),
+                    Err(error) => Err(error),
+                };
+                match outcome {
+                    Ok((dense_report, dense_calls, ctx)) => {
+                        stage2.push(Stage2::Pending(Box::new(Stage2Pending {
+                            position,
+                            repository,
+                            pargs,
+                            snap: prepared.snap,
+                            folder: prepared.folder,
+                            identifier_report: prepared.identifier_report,
+                            filter: prepared.filter,
+                            freshness: prepared.freshness,
+                            dense_report,
+                            dense_calls,
+                            ctx,
+                        })))
+                    }
+                    Err(error) if anchor.is_none() || position > 0 => {
+                        failed.push((position, repository, error));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+
+    store.authorized_read(workspace, token, "read", |db, p| {
+        let mut reads = Vec::with_capacity(stage2.len());
+        for item in stage2 {
+            match item {
+                Stage2::Ready(read) => reads.push(*read),
+                Stage2::Pending(pending) => {
+                    let Stage2Pending {
+                        position,
+                        repository,
+                        pargs,
+                        snap,
+                        folder,
+                        identifier_report,
+                        filter,
+                        freshness,
+                        dense_report,
+                        dense_calls,
+                        ctx,
+                    } = *pending;
+                    let lookup =
+                        crate::doc_links::Lookup::new(db, s(&repository, "id")).with_folder(folder);
+                    match query::finish_context_core(&snap, &pargs, ctx, Some(&lookup), None) {
+                        Ok(mut packet) => {
+                            query::apply_project_packet_metadata(
+                                &mut packet,
+                                dense_report,
+                                identifier_report,
+                                filter,
+                                dense_calls,
+                                freshness,
+                            );
+                            reads.push(Read {
+                                position,
+                                repository,
+                                snapshot: snap,
+                                packet,
+                            });
+                        }
+                        Err(error) if anchor.is_none() || position > 0 => {
+                            failed.push((position, repository, error));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }
+        assemble_context_packet(
+            db, p, args, question, anchor, cap, max_tokens, max_chars, left_out, reads, failed,
+        )
+    })
+}
+
 /// `context` with `scope: "workspace"` for `p` (see the module comment).
 /// `repository_id`, when given, names the project read first.
 pub fn context(
@@ -237,6 +422,25 @@ pub fn context(
             Err(error) => return Err(error),
         }
     }
+    assemble_context_packet(
+        db, p, args, question, anchor, cap, max_tokens, max_chars, left_out, reads, failed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_context_packet(
+    db: &Connection,
+    p: &Principal,
+    args: &Value,
+    question: &str,
+    anchor: Option<&str>,
+    cap: usize,
+    max_tokens: usize,
+    max_chars: usize,
+    left_out: usize,
+    mut reads: Vec<Read>,
+    mut failed: Vec<(usize, Value, Error)>,
+) -> Result<Value> {
     // No project could be read: the request is at fault, or the store.
     if reads.is_empty() && !failed.is_empty() {
         return Err(failed.swap_remove(0).2);

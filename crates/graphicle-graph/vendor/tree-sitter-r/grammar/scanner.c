@@ -69,9 +69,21 @@ const Scope SCOPE_BRACKET2 = 4;
 // 1) A deserialization call restoring state from a previous serialization (len > 0).
 // 2) A deserialization call when there wasn't a previous serialization (len = 0), where
 //    we'd have to repush an initial `SCOPE_TOP_LEVEL`.
+#define R_EOF_MEMO_CAP 16
+#define R_EOF_FAIL_BUDGET 8
+
+typedef struct {
+  char quote;
+  char bracket;
+  uint32_t hyphens;
+} RawStringOpener;
+
 typedef struct {
   Scope* arr;
   unsigned len;
+  RawStringOpener eof_memo[R_EOF_MEMO_CAP];
+  unsigned eof_memo_len;
+  unsigned eof_fail_count;
 } Stack;
 
 static Stack* stack_new(void) {
@@ -83,12 +95,15 @@ static Stack* stack_new(void) {
 
   Stack* stack = ts_malloc(sizeof(Stack));
   if (stack == NULL) {
+    ts_free(arr);
     debug_print("`stack_new()` failed. Can't allocate stack.");
     return NULL;
   }
 
   stack->arr = arr;
   stack->len = 0;
+  stack->eof_memo_len = 0;
+  stack->eof_fail_count = 0;
   return stack;
 }
 
@@ -144,6 +159,9 @@ static bool stack_pop(Stack* stack, Scope scope) {
 
 static unsigned stack_serialize(Stack* stack, char* buffer) {
   unsigned len = stack->len;
+  if (len > TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
+    len = TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
+  }
   if (len > 0) {
     memcpy(buffer, stack->arr, len);
   }
@@ -151,8 +169,13 @@ static unsigned stack_serialize(Stack* stack, char* buffer) {
 }
 
 static void stack_deserialize(Stack* stack, const char* buffer, unsigned len) {
-  if (len > 0) {
+  if (len > TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
+    len = TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
+  }
+  if (len > 0 && buffer != NULL) {
     memcpy(stack->arr, buffer, len);
+  } else {
+    len = 0;
   }
   stack->len = len;
 }
@@ -280,7 +303,29 @@ static inline bool scan_else_with_leading_newlines(TSLexer* lexer) {
   return true;
 }
 
-static inline bool scan_raw_string_literal(TSLexer* lexer) {
+static bool raw_string_memo_contains(const Stack* stack, char quote, char bracket, uint32_t hyphens) {
+  for (unsigned i = 0; i < stack->eof_memo_len; i++) {
+    if (stack->eof_memo[i].quote == quote &&
+        stack->eof_memo[i].bracket == bracket &&
+        stack->eof_memo[i].hyphens == hyphens) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void raw_string_memo_record(Stack* stack, char quote, char bracket, uint32_t hyphens) {
+  stack->eof_fail_count++;
+  if (stack->eof_memo_len < R_EOF_MEMO_CAP && !raw_string_memo_contains(stack, quote, bracket, hyphens)) {
+    stack->eof_memo[stack->eof_memo_len++] = (RawStringOpener){
+      .quote = quote,
+      .bracket = bracket,
+      .hyphens = hyphens,
+    };
+  }
+}
+
+static inline bool scan_raw_string_literal(TSLexer* lexer, Stack* stack) {
   // Scan a raw string literal; see R source code for implementation:
   // https://github.com/wch/r-source/blob/52b730f217c12ba3d95dee0cd1f330d1977b5ea3/src/main/gram.y#L3102
 
@@ -300,9 +345,12 @@ static inline bool scan_raw_string_literal(TSLexer* lexer) {
   lexer->advance(lexer, false);
 
   // Start counting '-' characters
-  int hyphen_count = 0;
-  while (lexer->lookahead == '-') {
+  uint32_t hyphen_count = 0;
+  while (lexer->lookahead == '-' && !lexer->eof(lexer)) {
     lexer->advance(lexer, false);
+    if (hyphen_count == UINT32_MAX) {
+      return false;
+    }
     hyphen_count += 1;
   }
 
@@ -320,6 +368,11 @@ static inline bool scan_raw_string_literal(TSLexer* lexer) {
     closing_bracket = '}';
     lexer->advance(lexer, false);
   } else {
+    return false;
+  }
+
+  if (stack->eof_fail_count >= R_EOF_FAIL_BUDGET ||
+      raw_string_memo_contains(stack, closing_quote, closing_bracket, hyphen_count)) {
     return false;
   }
 
@@ -366,7 +419,7 @@ static inline bool scan_raw_string_literal(TSLexer* lexer) {
     // (Start "matched" for the case of 0 hyphens)
     bool matched_hyphens = true;
 
-    for (int i = 0; i < hyphen_count; i++) {
+    for (uint32_t i = 0; i < hyphen_count; i++) {
       if (lexer->lookahead != '-') {
         matched_hyphens = false;
         break;
@@ -388,6 +441,8 @@ static inline bool scan_raw_string_literal(TSLexer* lexer) {
     lexer->advance(lexer, false);
 
     // Success!
+    stack->eof_memo_len = 0;
+    stack->eof_fail_count = 0;
     lexer->mark_end(lexer);
     lexer->result_symbol = RAW_STRING_LITERAL;
     return true;
@@ -395,6 +450,7 @@ static inline bool scan_raw_string_literal(TSLexer* lexer) {
 
   // If we get here, this implies we hit eof (and so we have
   // an unclosed raw string)
+  raw_string_memo_record(stack, closing_quote, closing_bracket, hyphen_count);
   return false;
 }
 
@@ -525,7 +581,7 @@ static bool scan(TSLexer* lexer, Stack* stack, const bool* valid_symbols) {
     // in favor of this branch.
     return scan_close_bracket2(lexer, stack);
   } else if (valid_symbols[RAW_STRING_LITERAL] && (lexer->lookahead == 'r' || lexer->lookahead == 'R')) {
-    return scan_raw_string_literal(lexer);
+    return scan_raw_string_literal(lexer, stack);
   } else if (valid_symbols[ELSE] && lexer->lookahead == 'e') {
     return scan_else(lexer);
   } else if (valid_symbols[ELSE] && stack_peek(stack) == SCOPE_BRACE && lexer->lookahead == '\n') {

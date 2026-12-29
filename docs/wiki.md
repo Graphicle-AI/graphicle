@@ -19,9 +19,9 @@ logged, and nothing leaves your machine except the model calls you start.
 graphicle wiki build --dry-run          # the articles to write and the worst case of their cost
 graphicle wiki build --max-cost 2       # write the wiki, stopping before a call would pass 2 US dollars
 graphicle wiki update                   # write again only what changed
-graphicle wiki check --no-model         # health checks with no model
-graphicle wiki check --max-cost 0.5     # and proposed corrections, for your approval
-graphicle wiki hook on --max-cost 0.25  # update after each commit (off by default)
+graphicle wiki check --no-model             # health checks with no model
+graphicle wiki check --propose --max-cost 0.5  # propose memory draft corrections, for your approval
+graphicle wiki hook on --max-cost 0.25      # update after each commit (off by default)
 ```
 
 It needs a synced project (`graphicle sync .`), run in its folder so that
@@ -189,17 +189,19 @@ the current code it names, and answers that it still holds, that it is
 outdated (with a corrected text and the code lines it cites), or that it
 cannot tell. A passage that names several changed definitions is one call.
 Only files whose bytes are the ones last synced are read and sent: a file
-the sync leaves out, or one changed since, is skipped (sync first). The
-pass counts failed calls as `build` does. The results are proposals;
-Graphicle never changes your files:
+the sync leaves out, or one changed since, is skipped (sync first), and
+repository source lines are delimited as untrusted content in prompts.
+The pass counts failed calls as `build` does. Graphicle never changes your
+files; `wiki check` reports findings without modifying the memory queue
+unless `--propose` is passed:
 
 - a doc's correction is written as a patch in `proposals/` in the wiki's
   folder, which you can read and apply with `git apply` (it keeps CRLF line
   ends and a last line without a line end; a later check replaces the patch
   for the same passage);
-- a memory's correction becomes a draft memory in the approval queue of
-  `graphicle open`, citing the code lines it rests on, for a member to
-  review.
+- with `--propose`, a memory's correction becomes a draft memory in the
+  approval queue of `graphicle open`, citing the code lines it rests on, for
+  a member to review.
 
 A correction that cites no code line that holds, among the lines its
 request showed, is not kept. One more call

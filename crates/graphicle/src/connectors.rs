@@ -8,7 +8,7 @@ use crate::{
 };
 use axum::http::StatusCode;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod scan;
 pub(crate) use scan::revision;
@@ -88,12 +88,13 @@ pub fn identity_providers() -> Value {
 }
 
 fn validate_acl(db: &Connection, workspace: &str, acl: &Value) -> Result<()> {
-    if !acl.is_object()
-        || !acl["workspace_readers"].is_boolean()
-        || !acl["credentials"].is_array()
-        || acl
-            .as_object()
-            .unwrap()
+    let Some(fields) = acl.as_object() else {
+        return Err(Error::bad(
+            "Set workspace_readers and an explicit credentials list",
+        ));
+    };
+    if !acl["workspace_readers"].is_boolean()
+        || fields
             .keys()
             .any(|k| !["workspace_readers", "credentials"].contains(&k.as_str()))
     {
@@ -101,7 +102,11 @@ fn validate_acl(db: &Connection, workspace: &str, acl: &Value) -> Result<()> {
             "Set workspace_readers and an explicit credentials list",
         ));
     }
-    let ids = acl["credentials"].as_array().unwrap();
+    let Some(ids) = acl["credentials"].as_array() else {
+        return Err(Error::bad(
+            "Set workspace_readers and an explicit credentials list",
+        ));
+    };
     if ids.len() > 200 {
         return Err(Error::bad("Too many source readers"));
     }
@@ -127,16 +132,16 @@ fn validate_acl(db: &Connection, workspace: &str, acl: &Value) -> Result<()> {
 /// configuration of its kind, and a credential of the workspace
 /// ([`crate::vault::saved`]) when it names one.
 pub fn check_new(args: &Value) -> Result<()> {
-    validate_config(string(args, "kind", 30)?, &args["config"])?;
     match args["credential_ref"]
         .as_str()
         .or(args["credential_env"].as_str())
     {
         Some(reference) if !crate::vault::saved(reference) => {
-            Err(Error::bad(crate::vault::NOT_SAVED))
+            return Err(Error::bad(crate::vault::NOT_SAVED));
         }
-        _ => Ok(()),
+        _ => {}
     }
+    validate_config(string(args, "kind", 30)?, &args["config"])
 }
 fn validate_config(kind: &str, config: &Value) -> Result<()> {
     let mut allowed = match kind {
@@ -209,20 +214,20 @@ fn validate_config(kind: &str, config: &Value) -> Result<()> {
             "Source sync interval must be at least five minutes",
         ));
     }
-    if !config.is_object()
-        || config
-            .as_object()
-            .unwrap()
-            .keys()
-            .any(|k| !allowed.contains(&k.as_str()))
-    {
+    let Some(config_fields) = config.as_object() else {
+        return Err(Error::bad("Connector configuration must be an object"));
+    };
+    if config_fields.keys().any(|k| !allowed.contains(&k.as_str())) {
         return Err(Error::bad("Unknown connector configuration field"));
     }
     integer(config, "max_age_seconds", 86400, 604800)?;
     if ["jira", "confluence"].contains(&kind) {
         crate::atlassian::validate(kind, config)?;
+        if let Some(base) = config["base_url"].as_str() {
+            model::checked_url_for(base, model::is_hosted())?;
+        }
         if let Some(site) = config["site_url"].as_str() {
-            model::checked_url(site)?;
+            model::checked_url_for(site, model::is_hosted())?;
         }
     }
     if let Some(source) = crate::extension::installed().source(kind) {
@@ -230,11 +235,20 @@ fn validate_config(kind: &str, config: &Value) -> Result<()> {
     }
     if kind == "github" {
         let name = string(config, "repository", 200)?;
-        if name.split('/').count() != 2
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b))
-        {
+        let mut parts = name.split('/');
+        let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(Error::bad("Use GitHub owner/repository"));
+        };
+        let valid_seg = |seg: &str| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && !seg.starts_with('-')
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+        };
+        if !valid_seg(owner) || !valid_seg(repo) {
             return Err(Error::bad("Use GitHub owner/repository"));
         }
     }
@@ -346,12 +360,12 @@ impl Store {
     pub fn connector_add(&self, workspace: &str, token: &str, args: &Value) -> Result<Value> {
         self.authorized(workspace,token,"admin",|db,p| {
             let repository=repo(db,p,string(args,"repository_id",100)?)?;let kind=string(args,"kind",30)?;let name=string(args,"name",150)?;
-            let config=args["config"].clone();validate_config(kind,&config)?;validate_acl(db,workspace,&config["acl"])?;
             let credential=args["credential_ref"].as_str().or(args["credential_env"].as_str());
             if kind!="jsonl" && credential.is_none(){return Err(Error::bad("Connect an account or choose a saved source credential"));}
             if credential.is_some_and(|v|v.is_empty() || v.len()>100 || !v.bytes().all(|b|b.is_ascii_alphanumeric() || b"_:-".contains(&b))) {return Err(Error::bad("Invalid credential reference"));}
             if let Some(reference)=credential.filter(|v|v.starts_with("secret:"))&& one(db,"SELECT id FROM am_secrets WHERE workspace_id=? AND id=?",params![workspace,&reference[7..]])?.is_none(){return Err(Error::denied());}
             if let Some(reference)=credential.filter(|v|v.starts_with("oauth:")) {let provider=identity_provider(kind);if one(db,"SELECT id FROM am_oauth_accounts WHERE workspace_id=? AND id=? AND provider=? AND state='active'",params![workspace,&reference[6..],provider])?.is_none(){return Err(Error::denied());}}
+            let config=args["config"].clone();validate_config(kind,&config)?;validate_acl(db,workspace,&config["acl"])?;
             if args["reuse"]==true {
                 if kind!="jsonl" {return Err(Error::bad("Only a JSONL source can be reused by name"));}
                 if let Some(row)=one(db,"SELECT id,state FROM am_connectors WHERE repository_id=? AND kind='jsonl' AND name=? ORDER BY created_at,id LIMIT 1",params![s(&repository,"id"),name])? {
@@ -371,7 +385,7 @@ impl Store {
                 let max_age=value["config"]["max_age_seconds"].as_i64().unwrap_or(86400).max(60);
                 value["source_snapshot_expired"]=json!(value["kind"]!="jsonl" && value["last_sync"].as_str().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).is_none_or(|t|chrono::Utc::now().signed_duration_since(t).num_seconds()>max_age));
                 let max_permission_age=value["config"]["permission_max_age_seconds"].as_i64().unwrap_or(300);
-                let mut permissions=one(db,"SELECT count(*) AS sources,coalesce(sum(CASE WHEN p.complete=1 AND p.generation=d.generation THEN 1 ELSE 0 END),0) AS checked,min(p.checked_at) AS oldest_check FROM am_connector_docs d LEFT JOIN am_source_permissions p ON p.connector_id=d.connector_id AND p.source_id=d.id WHERE d.connector_id=? AND d.present=1",[s(value,"id")])?.unwrap();
+                let mut permissions=one(db,"SELECT count(*) AS sources,coalesce(sum(CASE WHEN p.complete=1 AND p.generation=d.generation THEN 1 ELSE 0 END),0) AS checked,min(p.checked_at) AS oldest_check FROM am_connector_docs d LEFT JOIN am_source_permissions p ON p.connector_id=d.connector_id AND p.source_id=d.id WHERE d.connector_id=? AND d.present=1",[s(value,"id")])?.unwrap_or_default();
                 let fresh=permissions["oldest_check"].as_str().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).is_some_and(|t|chrono::Utc::now().signed_duration_since(t).num_seconds()<=max_permission_age);
                 value["provider_permissions_synced"]=json!(value["config"]["permission_mode"]=="provider" && permissions["sources"].as_i64().unwrap_or(0)>0 && permissions["checked"]==permissions["sources"] && fresh);
                 permissions["max_age_seconds"]=json!(max_permission_age);value["permissions"]=permissions;
@@ -636,6 +650,16 @@ pub(crate) fn prepare(doc: &Value) -> Result<Prepared<'_>> {
     })
 }
 pub(crate) fn stage(db: &Connection, connector: &Value, scan: &str, doc: &Value) -> Result<()> {
+    stage_with_bytes(db, connector, scan, doc, None)
+}
+
+pub(crate) fn stage_with_bytes(
+    db: &Connection,
+    connector: &Value,
+    scan: &str,
+    doc: &Value,
+    staged_bytes: Option<&mut usize>,
+) -> Result<()> {
     // A forgotten document stays forgotten, even if its provider still has it.
     if crate::deletion::forgotten_document(db, s(connector, "id"), doc)? {
         return Ok(());
@@ -645,6 +669,30 @@ pub(crate) fn stage(db: &Connection, connector: &Value, scan: &str, doc: &Value)
         content,
         metadata,
     } = prepare(doc)?;
+    let cap = crate::limits::current().connector_snapshot_bytes;
+    let previous_bytes = if staged_bytes.is_some() {
+        one(
+            db,
+            "SELECT octet_length(content) AS bytes FROM am_connector_stage WHERE connector_id=? AND scan_id=? AND id=?",
+            params![s(connector, "id"), scan, identifier],
+        )?
+        .and_then(|r| r["bytes"].as_u64())
+        .unwrap_or(0) as usize
+    } else {
+        0
+    };
+    if let Some(total) = staged_bytes.as_deref() {
+        let next = total
+            .saturating_sub(previous_bytes)
+            .saturating_add(content.len());
+        if next > cap {
+            return Err(Error::bad(format!(
+                "Connector snapshot exceeds {}; narrow the source's scope, or raise the limit with {}",
+                crate::limits::size(cap),
+                crate::limits::raise("connector_snapshot_bytes")
+            )));
+        }
+    }
     let sha = graphicle_memory::text::sha256(content.as_bytes());
     db.execute(
         "INSERT INTO am_connector_stage VALUES(?,?,?,?,?,?,?) ON CONFLICT(connector_id,scan_id,id) DO UPDATE SET content=excluded.content,sha256=excluded.sha256,metadata=excluded.metadata,acl=excluded.acl",
@@ -658,6 +706,11 @@ pub(crate) fn stage(db: &Connection, connector: &Value, scan: &str, doc: &Value)
             connector["config"]["acl"].to_string()
         ],
     )?;
+    if let Some(total) = staged_bytes {
+        *total = total
+            .saturating_sub(previous_bytes)
+            .saturating_add(content.len());
+    }
     Ok(())
 }
 /// How many documents a scan or an import stages between two looks at the
@@ -1037,8 +1090,24 @@ pub struct Remote<'a> {
     pub calls: usize,
     pub limit: usize,
     pub permissions: BTreeMap<String, Value>,
+    pub(crate) last_renewed: Option<std::time::Instant>,
 }
 impl Remote<'_> {
+    fn ensure_lease(&mut self) -> Result<()> {
+        const RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(45);
+        if self
+            .last_renewed
+            .is_none_or(|at| at.elapsed() >= RENEW_INTERVAL)
+        {
+            jobs::guarded(&self.worker.store, self.job, |db, _, _| {
+                jobs::renew(db, self.job)
+            })?;
+            self.last_renewed = Some(std::time::Instant::now());
+        } else {
+            jobs::active_lightweight(&self.worker.store, self.job)?;
+        }
+        Ok(())
+    }
     /// Send one provider request within the job's budget, with the
     /// connector's credential. Any reply but a success is an error
     /// ([`refusal`]).
@@ -1055,10 +1124,7 @@ impl Remote<'_> {
                 format!("{BUDGET}; staged progress can be resumed"),
             ));
         }
-        jobs::guarded(&self.worker.store, self.job, |db, _, _| {
-            jobs::renew(db, self.job)
-        })
-        .map_err(local)?;
+        self.ensure_lease().map_err(local)?;
         self.calls += 1;
         let secret = crate::oauth::for_connector(
             &self.worker.store,
@@ -1074,9 +1140,13 @@ impl Remote<'_> {
             self.base.trim_end_matches('/'),
             path.trim_start_matches('/')
         );
-        let mut request = self
-            .worker
-            .client
+        let client = model::client_for_hosted_or_default(
+            &endpoint,
+            std::time::Duration::from_secs(180),
+            &self.worker.client,
+        )
+        .map_err(local)?;
+        let mut request = client
             .request(method, endpoint)
             .header("User-Agent", "Graphicle/0.4")
             .query(query);
@@ -1291,10 +1361,8 @@ pub async fn probe(worker: &Worker, job: &Job) -> Result<Value> {
         .get(kind)
         .cloned()
         .unwrap_or(default);
-    let url = model::checked_url(&endpoint)?;
-    let loopback = url
-        .host_str()
-        .is_some_and(|s| s == "localhost" || s == "127.0.0.1" || s == "[::1]");
+    let url = model::checked_url_for(&endpoint, model::is_hosted())?;
+    let loopback = model::loopback(&url);
     let mut remote = Remote {
         worker,
         job,
@@ -1303,6 +1371,7 @@ pub async fn probe(worker: &Worker, job: &Job) -> Result<Value> {
         calls: 0,
         limit: 8,
         permissions: BTreeMap::new(),
+        last_renewed: None,
     };
     let (identity, target) = match kind {
         "github" => {
@@ -1374,12 +1443,12 @@ pub async fn probe(worker: &Worker, job: &Job) -> Result<Value> {
                     Some(json!({"jql":cfg["jql"],"maxResults":1,"fields":["summary"]})),
                 )
                 .await?;
-            if !target["issues"].is_array() {
-                return Err(Error::bad("Jira did not return an issue listing"));
-            }
+            let issues = target["issues"]
+                .as_array()
+                .ok_or_else(|| Error::bad("Jira did not return an issue listing"))?;
             (
                 json!({"id":who["accountId"],"name":who["displayName"]}),
-                json!({"query_accepted":true,"sample_items":target["issues"].as_array().unwrap().len(),"zero_matches_is_not_proof_of_project_access":true}),
+                json!({"query_accepted":true,"sample_items":issues.len(),"zero_matches_is_not_proof_of_project_access":true}),
             )
         }
         "confluence" => {
@@ -1534,12 +1603,16 @@ async fn listing(remote: &mut Remote<'_>, cursor: &Value) -> Result<(Vec<Value>,
             }
         }
         "slack" => {
-            let channels = config["channels"].as_array().unwrap();
+            let channels = config["channels"]
+                .as_array()
+                .ok_or_else(|| Error::bad("Select Slack channel IDs explicitly"))?;
             let index = cursor["channel"].as_u64().unwrap_or(0) as usize;
             if index >= channels.len() {
                 return Ok((vec![], Value::Null));
             }
-            let channel = channels[index].as_str().unwrap();
+            let channel = channels[index]
+                .as_str()
+                .ok_or_else(|| Error::bad("Invalid Slack channel ID"))?;
             let mut query = vec![pair("channel", channel), pair("limit", 100)];
             if let Some(next) = cursor["next"].as_str() {
                 query.push(pair("cursor", next));
@@ -1575,7 +1648,7 @@ async fn listing(remote: &mut Remote<'_>, cursor: &Value) -> Result<(Vec<Value>,
         "notion" => Ok((
             config["page_ids"]
                 .as_array()
-                .unwrap()
+                .ok_or_else(|| Error::bad("Select Notion page IDs explicitly"))?
                 .iter()
                 .map(|id| json!({"id":id}))
                 .collect(),
@@ -1588,18 +1661,33 @@ async fn listing(remote: &mut Remote<'_>, cursor: &Value) -> Result<(Vec<Value>,
                 return Ok((ids.iter().map(|id| json!({"id":id})).collect(), Value::Null));
             }
             let root = string(&config, "folder_id", 200)?;
-            let mut folders = cursor["folders"]
+            let mut folders: VecDeque<String> = match cursor["folders"].as_array() {
+                Some(arr) => arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect(),
+                None => VecDeque::from([root.to_string()]),
+            };
+            let mut visited: BTreeSet<String> = cursor["visited"]
                 .as_array()
-                .cloned()
-                .unwrap_or_else(|| vec![json!(root)]);
-            let mut visited = cursor["visited"].as_array().cloned().unwrap_or_default();
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut seen_pages: BTreeSet<String> = cursor["seen_pages"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
             if folders.is_empty() {
                 return Ok((vec![], Value::Null));
             }
-            let folder = folders[0]
-                .as_str()
-                .ok_or_else(|| Error::bad("Invalid Drive folder cursor"))?
-                .to_string();
+            let folder = folders[0].clone();
             if !folder
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
@@ -1616,21 +1704,26 @@ async fn listing(remote: &mut Remote<'_>, cursor: &Value) -> Result<(Vec<Value>,
                 pair("supportsAllDrives", "true"),
                 pair("includeItemsFromAllDrives", "true"),
             ];
-            if let Some(next) = cursor["next"].as_str() {
+            let current_page = cursor["next"].as_str().map(str::to_string);
+            if let Some(next) = &current_page {
+                seen_pages.insert(next.clone());
                 query.push(pair("pageToken", next));
             }
             let response = remote.get("files", query).await?;
             let mut files = Vec::new();
+            let mut queued: BTreeSet<String> = folders.iter().cloned().collect();
             for file in response["files"]
                 .as_array()
                 .ok_or_else(|| Error::bad("Missing Drive file list"))?
             {
                 if file["mimeType"] == "application/vnd.google-apps.folder" {
                     if config["recursive"] != false
-                        && !folders.contains(&file["id"])
-                        && !visited.contains(&file["id"])
+                        && let Some(sub_id) = file["id"].as_str()
+                        && !sub_id.is_empty()
+                        && !visited.contains(sub_id)
+                        && queued.insert(sub_id.to_string())
                     {
-                        folders.push(file["id"].clone());
+                        folders.push_back(sub_id.to_string());
                     }
                 } else {
                     files.push(file.clone());
@@ -1644,14 +1737,31 @@ async fn listing(remote: &mut Remote<'_>, cursor: &Value) -> Result<(Vec<Value>,
                     crate::limits::raise("connector_documents")
                 )));
             }
-            let next = if let Some(page) = response["nextPageToken"].as_str() {
-                json!({"folders":folders,"visited":visited,"next":page})
+            let next = if let Some(page) =
+                response["nextPageToken"].as_str().filter(|p| !p.is_empty())
+            {
+                if !seen_pages.insert(page.to_string()) {
+                    return Err(Error::bad(
+                        "Drive folder listing repeated a pagination token",
+                    ));
+                }
+                if seen_pages.len() > cap {
+                    return Err(Error::bad("Drive folder listing exceeded page limit"));
+                }
+                let folders_vec: Vec<String> = folders.into_iter().collect();
+                let visited_vec: Vec<String> = visited.into_iter().collect();
+                let pages_vec: Vec<String> = seen_pages.into_iter().collect();
+                json!({"folders":folders_vec,"visited":visited_vec,"seen_pages":pages_vec,"next":page})
             } else {
-                visited.push(folders.remove(0));
+                if let Some(done) = folders.pop_front() {
+                    visited.insert(done);
+                }
                 if folders.is_empty() {
                     Value::Null
                 } else {
-                    json!({"folders":folders,"visited":visited})
+                    let folders_vec: Vec<String> = folders.into_iter().collect();
+                    let visited_vec: Vec<String> = visited.into_iter().collect();
+                    json!({"folders":folders_vec,"visited":visited_vec})
                 }
             };
             Ok((files, next))
@@ -1921,9 +2031,15 @@ async fn slack_document(
     let timestamp = string(item, "ts", 100)?;
     let mut messages = Vec::new();
     let mut cursor = String::new();
+    let mut seen_cursors = BTreeSet::new();
+    let mut text_bytes = 0usize;
     if item["message"]["reply_count"].as_u64().unwrap_or(0) == 0
         && item["message"]["ts"] == item["ts"]
     {
+        text_bytes = text_bytes.saturating_add(s(&item["message"], "text").len());
+        if text_bytes > crate::documents::max_text() {
+            return Err(text_too_large("a Slack thread", text_bytes));
+        }
         messages.push(item["message"].clone());
     } else {
         loop {
@@ -1936,12 +2052,16 @@ async fn slack_document(
                 query.push(pair("cursor", &cursor));
             }
             let response = remote.get("conversations.replies", query).await?;
-            messages.extend(
-                response["messages"]
-                    .as_array()
-                    .ok_or_else(|| Error::bad("Missing Slack thread"))?
-                    .clone(),
-            );
+            let page = response["messages"]
+                .as_array()
+                .ok_or_else(|| Error::bad("Missing Slack thread"))?;
+            for msg in page {
+                text_bytes = text_bytes.saturating_add(s(msg, "text").len() + 64);
+                if text_bytes > crate::documents::max_text() {
+                    return Err(text_too_large("a Slack thread", text_bytes));
+                }
+            }
+            messages.extend(page.clone());
             let cap = crate::limits::current().connector_items;
             if messages.len() > cap {
                 return Err(too_large(
@@ -1956,6 +2076,9 @@ async fn slack_document(
             cursor = s(&response["response_metadata"], "next_cursor").to_string();
             if cursor.is_empty() {
                 break;
+            }
+            if !seen_cursors.insert(cursor.clone()) {
+                return Err(Error::bad("Slack thread pagination cursor repeated"));
             }
         }
     }
@@ -2094,6 +2217,7 @@ async fn notion_document(
     let mut work = vec![Pending::Page(page_id.to_string(), 0, String::new())];
     let mut blocks = Vec::new();
     let mut unsupported = BTreeSet::new();
+    let mut seen_cursors = BTreeSet::new();
     let mut visited = 0;
     while let Some(item) = work.pop() {
         match item {
@@ -2112,11 +2236,11 @@ async fn notion_document(
                     .as_array()
                     .ok_or_else(|| Error::bad("Missing Notion blocks"))?;
                 if result["has_more"] == true {
-                    work.push(Pending::Page(
-                        block_id,
-                        depth,
-                        string(&result, "next_cursor", 500)?.to_string(),
-                    ));
+                    let next_cursor = string(&result, "next_cursor", 500)?.to_string();
+                    if !seen_cursors.insert((block_id.clone(), next_cursor.clone())) {
+                        return Err(Error::bad("Notion block pagination cursor repeated"));
+                    }
+                    work.push(Pending::Page(block_id, depth, next_cursor));
                 }
                 for child in children.iter().rev() {
                     work.push(Pending::Block(child.clone(), depth));
@@ -2244,6 +2368,7 @@ pub fn keep_original(
     let source = format!("connector:{}:{document}", s(remote.connector, "id"));
     // No room is about this document; any other failure here is the store's.
     jobs::guarded(&remote.worker.store, remote.job, |db, _, _| {
+        ensure_connector(db, remote.connector)?;
         // Forgotten while it was fetched: its file is not kept either.
         if crate::deletion::forgotten(db, s(remote.connector, "id"), document)? {
             return Ok(Ok(()));
@@ -2306,6 +2431,13 @@ async fn drive_document(
     stored: Option<&scan::Stored>,
 ) -> Result<Option<Value>> {
     let file_id = string(item, "id", 200)?;
+    let forgotten = jobs::guarded_read(&remote.worker.store, remote.job, |db, _, _| {
+        ensure_connector(db, remote.connector)?;
+        crate::deletion::forgotten(db, s(remote.connector, "id"), file_id)
+    })?;
+    if forgotten {
+        return Ok(None);
+    }
     if let Some(error) = drive_unreadable(s(item, "mimeType"), s(item, "name")) {
         return Err(error);
     }

@@ -99,6 +99,40 @@ fn build(
         "SELECT * FROM am_entity_links WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ?",
         params![s(repository, "id"), principal.memory_scope().bind()],
     )?;
+    let needed_entities: BTreeSet<String> = links
+        .iter()
+        .flat_map(|l| {
+            [
+                s(l, "subject_id").to_string(),
+                s(l, "object_id").to_string(),
+            ]
+        })
+        .collect();
+    let mut loaded_entities: BTreeMap<String, Value> = BTreeMap::new();
+    if !needed_entities.is_empty() {
+        let sqlite = db.engine() == crate::db::Engine::Sqlite;
+        let sql = if sqlite {
+            "SELECT * FROM am_entities WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? AND id IN (SELECT value FROM json_each(?))"
+        } else {
+            "SELECT * FROM am_entities WHERE repository_id=? AND memory_namespace IS NOT DISTINCT FROM ? AND id = ANY(CAST(?::text AS text[]))"
+        };
+        let ids: Vec<&str> = needed_entities.iter().map(String::as_str).collect();
+        for chunk in ids.chunks(256) {
+            let arg = if sqlite {
+                json!(chunk).to_string()
+            } else {
+                crate::db::text_array(chunk)
+            };
+            for mut e in rows(
+                db,
+                sql,
+                params![s(repository, "id"), principal.memory_scope().bind(), arg],
+            )? {
+                decode(&mut e, "data")?;
+                loaded_entities.insert(s(&e, "id").to_string(), e);
+            }
+        }
+    }
     let mut timeline = Vec::new();
     for fact in &facts {
         let id = format!("claim:{}", s(fact, "id"));
@@ -117,19 +151,11 @@ fn build(
         }
         for link in links.iter().filter(|l| l["claim_id"] == fact["id"]) {
             for (field, direction) in [("subject_id", "subject"), ("object_id", "object")] {
-                let entity_id = format!("entity:{}", s(link, field));
+                let raw_id = s(link, field);
+                let entity_id = format!("entity:{raw_id}");
                 if !nodes.contains_key(&entity_id)
-                    && let Some(mut e) = one(
-                        db,
-                        "SELECT * FROM am_entities WHERE repository_id=? AND id=? AND memory_namespace IS NOT DISTINCT FROM ?",
-                        params![
-                            s(repository, "id"),
-                            s(link, field),
-                            principal.memory_scope().bind()
-                        ],
-                    )?
+                    && let Some(e) = loaded_entities.get(raw_id)
                 {
-                    decode(&mut e, "data")?;
                     nodes.insert(entity_id.clone(),json!({"id":entity_id,"kind":"entity","name":e["name"],"entity_kind":e["kind"],"aliases":e["data"]["aliases"]}));
                 }
                 edge(
@@ -223,7 +249,7 @@ fn build(
 
 /// Key of a property graph built without documents' edges to code
 /// (`doc_links: false`): its seed search leaves them out too.
-const DOCUMENT_EDGES: &str = "document_edges";
+pub(crate) const DOCUMENT_EDGES: &str = "document_edges";
 
 /// The property graph `graph_local` ranks over, when the query asks for it
 /// or a current reviewed memory exists. Past its budget the
@@ -295,7 +321,7 @@ pub fn add_rankings_on(
 }
 
 pub fn read(store: &Store, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-    store.authorized(workspace,token,"read",|db,p|{
+    store.authorized_read(workspace,token,"read",|db,p|{
         let repository=repo(db,p,string(args,"repository_id",100)?)?;
         let snap=query::snapshot(db,&repository,p)?;
         let graph=match build(db,&repository,p,&snap,true)? {
@@ -339,12 +365,11 @@ pub fn local_rankings(snap: &query::Snapshot, graph: &Value, question: &str) -> 
 /// and the walk share them instead of chunking the documents twice more
 ///. The seed is still a lexical `context` of its own, so
 /// what `graph_local` ranks is unchanged.
-pub fn local_rankings_on(
-    snap: &query::Snapshot,
+pub(crate) fn walk_distances(
     graph: &Value,
+    seed: &Value,
     question: &str,
-    passages: Option<&query::Passages>,
-) -> Result<Value> {
+) -> Option<BTreeMap<String, usize>> {
     let mut adjacency = BTreeMap::<&str, Vec<&str>>::new();
     for edge in graph["edges"].as_array().into_iter().flatten().filter(|e| {
         [
@@ -369,29 +394,8 @@ pub fn local_rankings_on(
             .push(s(edge, "source"));
     }
     if adjacency.is_empty() {
-        return Ok(json!({"graph_local":[]}));
+        return None;
     }
-    let owned;
-    let passages = match passages {
-        Some(passages) => passages,
-        None => {
-            owned = query::passages(snap)?;
-            &owned
-        }
-    };
-    let mut seed_args = json!({"question":question,"limit":8,"max_tokens":1500,"max_chars":6000});
-    if graph.get(DOCUMENT_EDGES).is_some() {
-        seed_args["doc_links"] = json!(false);
-    }
-    let seed = query::context_on(
-        snap,
-        &seed_args,
-        json!([]),
-        None,
-        None,
-        Some(passages.clone()),
-        None,
-    )?;
     let mut distances = BTreeMap::<String, usize>::new();
     let mut queue = VecDeque::new();
     for source in seed["evidence"].as_array().into_iter().flatten() {
@@ -442,11 +446,16 @@ pub fn local_rankings_on(
             }
         }
     }
-    // Only source passages can be reached here (a memory row has no source).
-    let candidates = &passages.rows;
-    // Rank the exact cited portions of reached originals ahead of unrelated
-    // prefixes. A document-level join must not turn into "read its first page".
-    let docs: BTreeMap<_, _> = snap.documents.iter().map(|d| (s(d, "id"), d)).collect();
+    Some(distances)
+}
+
+pub(crate) fn score_reached_rows<'a>(
+    graph: &Value,
+    distances: &BTreeMap<String, usize>,
+    docs: &BTreeMap<&str, &Value>,
+    candidates: impl Iterator<Item = (&'a str, usize, usize, &'a str, String)>,
+    question: &str,
+) -> Vec<String> {
     let mut quote_ranges = BTreeMap::<&str, BTreeSet<(usize, usize)>>::new();
     let mut seen_quotes = BTreeSet::new();
     for edge in graph["edges"].as_array().into_iter().flatten().filter(|e| {
@@ -473,45 +482,105 @@ pub fn local_rankings_on(
         .filter(|t| t.len() > 2)
         .collect();
     let mut ranked = candidates
-        .iter()
-        .filter_map(|row| {
-            let source_id = s(&row["source"], "id");
+        .filter_map(|(source_id, a, b, text, identity)| {
             let depth = *distances.get(source_id)?;
             // Repeating the seed list is not an independent graph signal.
             if depth == 0 {
                 return None;
             }
-            let a = row["source"]["byte_start"].as_u64()? as usize;
-            let b = row["source"]["byte_end"].as_u64()? as usize;
             let cited = quote_ranges
                 .get(source_id)
                 .is_some_and(|ranges| ranges.iter().any(|(x, y)| *x < b && *y > a));
-            let words: BTreeSet<_> = graphicle_memory::text::words(s(row, "text"))
-                .into_iter()
-                .collect();
+            let words: BTreeSet<_> = graphicle_memory::text::words(text).into_iter().collect();
             let overlap = terms.iter().filter(|t| words.contains(*t)).count();
             if quote_ranges.contains_key(source_id) && !cited && overlap == 0 {
                 return None;
             }
-            Some((
-                !cited,
-                depth,
-                std::cmp::Reverse(overlap),
-                s(row, "identity").to_string(),
-            ))
+            Some((!cited, depth, std::cmp::Reverse(overlap), identity))
         })
         .collect::<Vec<_>>();
     ranked.sort();
-    Ok(json!({"graph_local":ranked.into_iter().take(200).map(|(_,_,_,id)|id).collect::<Vec<_>>()}))
+    ranked
+        .into_iter()
+        .take(200)
+        .map(|(_, _, _, id)| id)
+        .collect()
+}
+
+pub fn local_rankings_on(
+    snap: &query::Snapshot,
+    graph: &Value,
+    question: &str,
+    passages: Option<&query::Passages>,
+) -> Result<Value> {
+    if !graph["edges"].as_array().into_iter().flatten().any(|e| {
+        [
+            "supported_by",
+            "subject",
+            "object",
+            "semantic",
+            "causal",
+            "code",
+            "derived_from",
+            "uses_memory",
+        ]
+        .contains(&s(e, "kind"))
+    }) {
+        return Ok(json!({"graph_local":[]}));
+    }
+    let owned;
+    let passages = match passages {
+        Some(passages) => passages,
+        None => {
+            owned = query::passages(snap)?;
+            &owned
+        }
+    };
+    let mut seed_args = json!({"question":question,"limit":8,"max_tokens":1500,"max_chars":6000});
+    if graph.get(DOCUMENT_EDGES).is_some() {
+        seed_args["doc_links"] = json!(false);
+    }
+    let seed = query::context_on(
+        snap,
+        &seed_args,
+        json!([]),
+        None,
+        None,
+        Some(passages.clone()),
+        None,
+    )?;
+    let Some(distances) = walk_distances(graph, &seed, question) else {
+        return Ok(json!({"graph_local":[]}));
+    };
+    let docs: BTreeMap<_, _> = snap.documents.iter().map(|d| (s(d, "id"), d)).collect();
+    let ranked = score_reached_rows(
+        graph,
+        &distances,
+        &docs,
+        passages.rows.iter().filter_map(|row| {
+            let source_id = s(&row["source"], "id");
+            let a = row["source"]["byte_start"].as_u64()? as usize;
+            let b = row["source"]["byte_end"].as_u64()? as usize;
+            Some((
+                source_id,
+                a,
+                b,
+                s(row, "text"),
+                s(row, "identity").to_string(),
+            ))
+        }),
+        question,
+    );
+    Ok(json!({"graph_local":ranked}))
 }
 
 pub fn configure_neo4j(store: &Store, workspace: &str, token: &str, args: &Value) -> Result<Value> {
-    store.authorized(workspace, token, "admin", |db, p| {
+    store.authorized_read(workspace, token, "admin", |db, p| {
         repo(db, p, string(args, "repository_id", 100)?)?;
         Ok(())
     })?;
     let endpoint = string(args, "endpoint", 2000)?;
-    model::checked_url(endpoint)?;
+    model::checked_url_for(endpoint, model::is_hosted())?;
     let database = args["database"].as_str().unwrap_or("neo4j");
     if database.is_empty()
         || database.len() > 100
@@ -543,6 +612,11 @@ async fn cypher(
         s(config, "endpoint").trim_end_matches('/'),
         s(config, "database")
     );
+    let client = model::client_for_hosted_or_default(
+        &endpoint,
+        std::time::Duration::from_secs(180),
+        client,
+    )?;
     let response = model::bounded_json(
         client
             .post(endpoint)
@@ -569,7 +643,7 @@ pub async fn neo4j(
     args: &Value,
     publish: bool,
 ) -> Result<Value> {
-    let (config, graph, revision) = store.authorized(workspace, token, "admin", |db, p| {
+    let (config, graph, revision) = store.authorized_read(workspace, token, "admin", |db, p| {
         let repository = repo(db, p, string(args, "repository_id", 100)?)?;
         let mut backend = one(
             db,
@@ -610,7 +684,7 @@ pub async fn neo4j(
         ]);
         touched=true;
         cypher(store, client, workspace, &config, statements).await?;
-        let still_current = store.authorized(workspace, token, "admin", |db, p| {
+        let still_current = store.authorized_read(workspace, token, "admin", |db, p| {
             let repository = repo(db, p, scope)?;
             Ok(snapshot(db, &repository, p)?["source_state"] == graph["source_state"] && crate::projection::marker(db, scope, "neo4j", &config)? == revision)
         })?;
@@ -640,7 +714,7 @@ pub async fn neo4j(
     } else {
         let results=cypher(store,client,workspace,&config,json!([{"statement":"MATCH (n:Graphicle {scope:$scope}) WHERE toLower(n.name) CONTAINS toLower($query) RETURN n.id AS id LIMIT $limit","parameters":{"scope":scope,"query":args["query"].as_str().unwrap_or(""),"limit":integer(args,"limit",20,200)?}}])).await?;
         // Read a new canonical view after the network request, so revocation wins.
-        store.authorized(workspace,token,"admin",|db,p|{
+        store.authorized_read(workspace,token,"admin",|db,p|{
             let repository=repo(db,p,scope)?;let current=snapshot(db,&repository,p)?;
             let ids=results[0]["data"].as_array().into_iter().flatten().filter_map(|v|v["row"][0].as_str()).collect::<BTreeSet<_>>();
             Ok(json!({"nodes":current["nodes"].as_array().unwrap().iter().filter(|n|ids.contains(s(n,"id"))).collect::<Vec<_>>(),"canonical_revalidation":true,"source_state":current["source_state"]}))

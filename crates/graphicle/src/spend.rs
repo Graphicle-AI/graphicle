@@ -260,10 +260,31 @@ fn read_pending(directory: &Path) -> Result<BTreeMap<String, Value>> {
 
 /// Replace the reservations, through a temporary file.
 fn write_pending(directory: &Path, pending: &BTreeMap<String, Value>) -> Result<()> {
+    use std::io::Write;
     let path = directory.join(PENDING_FILE);
-    let temporary = directory.join(format!("{PENDING_FILE}.{}", std::process::id()));
-    std::fs::write(&temporary, serde_json::to_vec(pending)?)?;
-    std::fs::rename(&temporary, &path)?;
+    if path.is_symlink() {
+        return Err(Error::bad("Spend pending file cannot be a symlink"));
+    }
+    let temporary = directory.join(format!("{PENDING_FILE}.{}", crate::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&temporary)?;
+    let bytes = serde_json::to_vec(pending)?;
+    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err.into());
+    }
+    drop(file);
+    if let Err(err) = std::fs::rename(&temporary, &path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -335,6 +356,19 @@ pub fn reserve(
     input: u64,
     now: DateTime<Utc>,
 ) -> Result<Reservation> {
+    reserve_with_images(directory, name, p, input, 0, now)
+}
+
+/// [`reserve`] accounting for `images` billed at `price.per_image` in addition
+/// to input/output tokens.
+pub fn reserve_with_images(
+    directory: &Path,
+    name: &str,
+    p: &Profile,
+    input: u64,
+    images: u64,
+    now: DateTime<Utc>,
+) -> Result<Reservation> {
     let Some(price) = &p.price else {
         return Ok(Reservation {
             id: None,
@@ -342,7 +376,15 @@ pub fn reserve(
         });
     };
     let output = p.output_limit as u64;
-    let worst = price.cost(input, 0, output);
+    let image_cost = price
+        .per_image
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .unwrap_or(0.0)
+        * images as f64;
+    let worst = price.cost(input, 0, output) + image_cost;
+    if !worst.is_finite() {
+        return Err(Error::bad("Computed worst-case call cost is not finite"));
+    }
     if let Some(cap) = p.max_cost_per_call
         && worst > cap
     {

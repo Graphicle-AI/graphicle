@@ -53,7 +53,8 @@ pub fn run(command: &str, a: &Args, out: &mut Output) -> Result<()> {
             let cur = expand(a.positional(1).unwrap());
             let other = expand(a.positional(2).unwrap());
             for p in [&cur, &other] {
-                if p.metadata().map_err(crate::Error::from)?.len() > 50 * 1024 * 1024 {
+                let file = crate::fsutil::open_local(p).map_err(crate::Error::from)?;
+                if file.metadata().map_err(crate::Error::from)?.len() > 50 * 1024 * 1024 {
                     return Err("merge graph exceeds 50 MiB cap".into());
                 }
             }
@@ -109,16 +110,19 @@ pub fn run(command: &str, a: &Args, out: &mut Output) -> Result<()> {
                         format!("--previous file not found: {}", prev.to_string_lossy()).into(),
                     );
                 }
-                let raw = std::fs::read(prev)
-                    .map_err(|e| e.to_string())
-                    .and_then(|b| String::from_utf8(b).map_err(|e| e.to_string()))
-                    .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
-                    .map_err(|e| {
-                        format!(
-                            "--previous file is not readable JSON: {} ({e})",
-                            prev.to_string_lossy()
-                        )
-                    })?;
+                let raw = crate::fsutil::read_local_bounded(
+                    prev,
+                    crate::security::max_graph_file_bytes(),
+                )
+                .map_err(|e| e.to_string())
+                .and_then(|b| String::from_utf8(b).map_err(|e| e.to_string()))
+                .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
+                .map_err(|e| {
+                    format!(
+                        "--previous file is not readable JSON: {} ({e})",
+                        prev.to_string_lossy()
+                    )
+                })?;
                 for n in raw
                     .get("nodes")
                     .and_then(Value::as_array)

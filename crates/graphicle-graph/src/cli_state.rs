@@ -122,9 +122,30 @@ pub fn stamped(
 /// through a link to another machine, and a source it names there is blanked
 /// ([`stored_paths::drop_remote_sources`]).
 pub fn read_graph(path: &Path) -> Result<Value> {
+    use std::io::Read;
     stored_paths::check_graph_file(path)?;
     crate::security::check_own_graph_size_cap(path)?;
-    let mut data = serde_json::from_slice(&std::fs::read(path).map_err(crate::Error::from)?)
+    let file = crate::fsutil::open_local(path).map_err(crate::Error::from)?;
+    let meta = file.metadata().map_err(crate::Error::from)?;
+    if !meta.is_file() {
+        return Err(format!("expected regular file for graph: {}", path.display()).into());
+    }
+    let stamped_cap = if crate::security::check_graph_file_size_cap(path).is_ok() {
+        crate::security::max_graph_file_bytes()
+    } else {
+        meta.len()
+    };
+    if meta.len() > stamped_cap {
+        return Err(format!("graph file exceeds size limit: {}", path.display()).into());
+    }
+    let mut bytes = Vec::new();
+    file.take(stamped_cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(crate::Error::from)?;
+    if bytes.len() as u64 > stamped_cap {
+        return Err(format!("graph file exceeds size limit: {}", path.display()).into());
+    }
+    let mut data = serde_json::from_slice(&bytes)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))
         .map_err(crate::Error::from)?;
     stored_paths::drop_remote_sources(&mut data, &graph_home(path));
@@ -208,7 +229,11 @@ pub fn stale_sources_in(
         // file name of its sidecar (`extract_normalize::portable_spelling`),
         // unless the root holds a file of that name: while the scan lists the
         // sidecar, the document is in the corpus and nothing left it.
-        if !p.is_absolute() && !sf.contains(['/', '\\']) && !home.exists(&root.join(sf)) {
+        if !p.is_absolute()
+            && !sf.contains(['/', '\\'])
+            && crate::fsutil::may_follow(&root.join(sf))
+            && !home.exists(&root.join(sf))
+        {
             let sidecar = crate::detect_ignore::absolute_lexical(&converted.join(sf));
             if seen.contains(&npath(&sidecar)) || seen.contains(&npath(&resolve(&sidecar))) {
                 continue;
@@ -236,7 +261,10 @@ pub fn stale_sources_in(
         {
             continue;
         }
-        let alive = inside.iter().filter(|p| home.exists(p)).collect::<Vec<_>>();
+        let alive = inside
+            .iter()
+            .filter(|p| crate::fsutil::may_follow(p) && home.exists(p))
+            .collect::<Vec<_>>();
         if !alive.is_empty() {
             if alive.iter().all(|p| excluded(p)) {
                 stale.push(sf.into());
@@ -338,27 +366,38 @@ pub fn prune_sources(graph: &Path, stale: &[String]) -> Result<usize> {
     if !data.is_object() {
         return Ok(0);
     }
+    let stale_set: std::collections::HashSet<&str> = stale.iter().map(String::as_str).collect();
     let old = ar(&data["nodes"]);
-    let removed = old
-        .iter()
-        .filter(|n| {
-            n["source_file"]
-                .as_str()
-                .is_some_and(|s| stale.iter().any(|p| p == s))
-        })
-        .map(|n| n["id"].clone())
-        .collect::<Vec<_>>();
-    let ns = old
-        .iter()
-        .filter(|n| {
-            n.is_object()
-                && !n["source_file"]
-                    .as_str()
-                    .is_some_and(|s| stale.iter().any(|p| p == s))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let n = old.iter().filter(|n| n.is_object()).count() - ns.len();
+    let mut removed_scalars = std::collections::HashSet::<String>::new();
+    let mut removed_complex = Vec::<Value>::new();
+    let mut ns = Vec::with_capacity(old.len());
+    let mut obj_count = 0usize;
+    for node in old {
+        if node.is_object() {
+            obj_count += 1;
+        }
+        let drop_node = node["source_file"]
+            .as_str()
+            .is_some_and(|s| stale_set.contains(s));
+        if drop_node {
+            let id = &node["id"];
+            if !id.is_object() && !id.is_array() {
+                removed_scalars.insert(id.to_string());
+            } else {
+                removed_complex.push(id.clone());
+            }
+        } else if node.is_object() {
+            ns.push(node.clone());
+        }
+    }
+    let is_removed = |v: &Value| -> bool {
+        if !v.is_object() && !v.is_array() {
+            removed_scalars.contains(&v.to_string())
+        } else {
+            removed_complex.contains(v)
+        }
+    };
+    let n = obj_count - ns.len();
     let key = if data.get("links").is_some() {
         "links"
     } else {
@@ -370,13 +409,13 @@ pub fn prune_sources(graph: &Path, stale: &[String]) -> Result<usize> {
             e.is_object()
                 && !e["source_file"]
                     .as_str()
-                    .is_some_and(|s| stale.iter().any(|p| p == s))
-                && !removed.contains(&e["source"])
-                && !removed.contains(&e["target"])
+                    .is_some_and(|s| stale_set.contains(s))
+                && !is_removed(&e["source"])
+                && !is_removed(&e["target"])
         })
         .cloned()
         .collect::<Vec<_>>();
-    let is_stale = |v: &Value| v.as_str().is_some_and(|s| stale.iter().any(|p| p == s));
+    let is_stale = |v: &Value| v.as_str().is_some_and(|s| stale_set.contains(s));
     // Drop stale-owned hyperedges and removed-node members, as a merge does:
     // members whose nodes are gone are dropped, and the hyperedge itself only
     // when no valid member remains; an unhashable (array or object) member
@@ -404,7 +443,7 @@ pub fn prune_sources(graph: &Path, stale: &[String]) -> Result<usize> {
                 for key in &member_keys {
                     let valid: Vec<Value> = ar(&h[*key])
                         .iter()
-                        .filter(|m| !m.is_array() && !m.is_object() && !removed.contains(m))
+                        .filter(|m| !m.is_array() && !m.is_object() && !is_removed(m))
                         .cloned()
                         .collect();
                     filtered.insert((*key).to_string(), Value::Array(valid));

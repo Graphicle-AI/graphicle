@@ -242,11 +242,39 @@ fn held_in(db: &Connection, project: &str, scope: &[String], workspace: &str) ->
 
 /// [`held_in`] for a backup file: a SQLite file opened immutable, or an
 /// archive read into a scratch copy, so that reading it changes nothing;
-/// `None` when it is not a readable Graphicle backup.
-fn held(path: &Path, project: &str, scope: &[String], workspace: &str) -> Option<Held> {
+/// `Ok(None)` when it is not a readable Graphicle backup, or `Err` if
+/// opening or reading a valid PostgreSQL archive fails (for example in
+/// `--read-only` mode).
+fn held(path: &Path, project: &str, scope: &[String], workspace: &str) -> Result<Option<Held>> {
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Err(Error::bad(format!(
+            "Refusing symlinked or non-regular backup {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    let expected_identity = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let check = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let meta = check.metadata()?;
+        if !meta.is_file() {
+            return Err(Error::bad(format!(
+                "Refusing non-regular backup {}",
+                path.display()
+            )));
+        }
+        (meta.dev(), meta.ino())
+    };
     if crate::db::is_sqlite_file(path) {
+        let Some(path_str) = path.to_str() else {
+            return Ok(None);
+        };
         let mut uri = String::from("file:");
-        for c in path.to_str()?.chars() {
+        for c in path_str.chars() {
             match c {
                 '%' => uri.push_str("%25"),
                 '?' => uri.push_str("%3f"),
@@ -255,20 +283,43 @@ fn held(path: &Path, project: &str, scope: &[String], workspace: &str) -> Option
             }
         }
         uri.push_str("?immutable=1");
-        let lite = rusqlite::Connection::open_with_flags(
+        let Ok(lite) = rusqlite::Connection::open_with_flags(
             &uri,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-        )
-        .ok()?;
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ) else {
+            return Ok(None);
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || (meta.dev(), meta.ino()) != expected_identity {
+                return Err(Error::bad(format!(
+                    "Backup {} changed or became a symbolic link while opening",
+                    path.display()
+                )));
+            }
+        }
         let db = Connection::from_sqlite(lite, path);
-        return held_in(&db, project, scope, workspace).ok();
+        if !crate::store::table_exists(&db, "repo_projects")? {
+            return Ok(None);
+        }
+        return Ok(Some(held_in(&db, project, scope, workspace)?));
     }
     if !crate::db::postgres_configured() {
-        return None;
+        return Ok(None);
     }
-    let scratch = crate::archive::open_scratch(path).ok()?;
-    let db = scratch.connect().ok()?;
-    held_in(&db, project, scope, workspace).ok()
+    let Ok(verified) = crate::archive::VerifiedArchive::open(path) else {
+        return Ok(None);
+    };
+    let scratch = crate::archive::open_scratch_verified(verified)?;
+    let db = scratch.connect()?;
+    if !crate::store::table_exists(&db, "repo_projects")? {
+        return Ok(None);
+    }
+    Ok(Some(held_in(&db, project, scope, workspace)?))
 }
 
 /// The backups in the data folder's `backups` folder that hold a project of
@@ -322,7 +373,7 @@ fn backups(
             refused.push(json!({"path": relative, "reason": reason}));
             continue;
         }
-        let Some(held) = held(&path, project, scope, workspace) else {
+        let Some(held) = held(&path, project, scope, workspace)? else {
             skipped.push(json!({"path": relative, "reason": "not a readable Graphicle store"}));
             continue;
         };
@@ -396,6 +447,41 @@ pub fn plan(store: &Store, session: &local::Session, requested: &str) -> Result<
             }
         }
     }
+    let mut code_packs = Vec::new();
+    match inside(&root, &["muse-code-packs"]) {
+        Ok(Some(packs_dir)) => {
+            let mut entries = std::fs::read_dir(&packs_dir)?
+                .filter_map(std::result::Result::ok)
+                .collect::<Vec<_>>();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !scope
+                    .iter()
+                    .any(|repository| crate::muse_code::is_project_pack_file(&name, repository))
+                {
+                    continue;
+                }
+                let relative = format!("muse-code-packs/{name}");
+                match inside(&root, &["muse-code-packs", &name]) {
+                    Ok(Some(pack_path)) => {
+                        let bytes = std::fs::symlink_metadata(&pack_path).map_or(0, |m| m.len());
+                        code_packs.push(json!({"path": relative, "bytes": bytes}));
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        blocked = true;
+                        refused.push(json!({"path": relative, "reason": reason, "blocks": true}));
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(reason) => {
+            blocked = true;
+            refused.push(json!({"path": "muse-code-packs", "reason": reason, "blocks": true}));
+        }
+    }
     let found = backups(
         &root,
         &id,
@@ -407,8 +493,8 @@ pub fn plan(store: &Store, session: &local::Session, requested: &str) -> Result<
     let snapshot = s(&project, "snapshot").to_string();
     let material = json!({
         "project": id, "snapshot": snapshot, "pr_scratch_projects": copies,
-        "store_rows": store_rows, "graph_cache": cache, "backups": found,
-        "refused": refused,
+        "store_rows": store_rows, "graph_cache": cache, "muse_code_packs": code_packs,
+        "backups": found, "refused": refused,
     });
     let plan_hash = digest(&material);
     let next = if blocked {
@@ -425,6 +511,7 @@ pub fn plan(store: &Store, session: &local::Session, requested: &str) -> Result<
         "pr_scratch_projects": copies,
         "store_rows": store_rows,
         "graph_cache": cache,
+        "muse_code_packs": code_packs,
         "backups": found,
         "refused": refused,
         "skipped": skipped,
@@ -490,6 +577,7 @@ pub fn apply(
     let offboarding = json!({
         "plan_hash": expected,
         "graph_cache": shown["graph_cache"],
+        "muse_code_packs": shown["muse_code_packs"],
         "backups": cleaned,
         "refused": shown["refused"],
         "not_covered": NOT_COVERED,
@@ -520,7 +608,17 @@ pub fn apply(
                 ..error
             }
         })?;
+    for repository in &scope {
+        crate::muse_code::purge_packs(&root, repository)?;
+    }
     let cache_left: Vec<&str> = shown["graph_cache"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| s(entry, "path"))
+        .filter(|path| root.join(path).exists())
+        .collect();
+    let packs_left: Vec<&str> = shown["muse_code_packs"]
         .as_array()
         .into_iter()
         .flatten()
@@ -540,6 +638,7 @@ pub fn apply(
     let refused = shown["refused"].as_array().map_or(0, Vec::len);
     let verified = deleted["receipt"]["verified_local"] == true
         && cache_left.is_empty()
+        && packs_left.is_empty()
         && cleaned.iter().all(|backup| backup["verified"] == true)
         && refused == 0;
     Ok(json!({
@@ -550,6 +649,8 @@ pub fn apply(
         "pr_scratch_projects": deleted["pr_scratch_projects"],
         "graph_cache": shown["graph_cache"],
         "graph_cache_left": cache_left,
+        "muse_code_packs": shown["muse_code_packs"],
+        "muse_code_packs_left": packs_left,
         "backups": cleaned,
         "refused": shown["refused"],
         "not_covered": NOT_COVERED,
@@ -613,6 +714,7 @@ fn scrub(
             id,
             json!({"offboarding": {"backup": relative}}),
             false,
+            None,
         )?;
         receipts.push(json!({
             "sequence": receipt["sequence"],
@@ -723,11 +825,34 @@ fn scrub_sqlite(
             "{relative} changed since the plan was shown; run graphicle offboard again"
         ))
     };
+    #[cfg(unix)]
+    let expected_identity = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let check = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let meta = check.metadata()?;
+        if !meta.is_file() {
+            return Err(Error::bad(format!("{relative} is not a regular file")));
+        }
+        (meta.dev(), meta.ino())
+    };
     let lite = rusqlite::Connection::open_with_flags(
         path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(crate::db::Error::from)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || (meta.dev(), meta.ino()) != expected_identity {
+            return Err(changed());
+        }
+    }
     let mut db = Connection::from_sqlite(lite, path);
     db.busy_timeout(std::time::Duration::from_secs(10))?;
     db.pragma_update(None, "foreign_keys", true)?;
@@ -749,6 +874,7 @@ fn scrub_sqlite(
             id,
             json!({"offboarding": {"backup": relative}}),
             false,
+            None,
         )?;
         receipts.push(json!({
             "sequence": receipt["sequence"],
@@ -930,5 +1056,21 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn held_refuses_symlinked_sqlite_backup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("real.sqlite3");
+        let sqlite = rusqlite::Connection::open(&target).unwrap();
+        sqlite
+            .execute_batch("CREATE TABLE repo_projects(id TEXT PRIMARY KEY, workspace_id TEXT);")
+            .unwrap();
+        drop(sqlite);
+        let link = dir.path().join("link.sqlite3");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let scope = vec!["p1".to_string()];
+        assert!(held(&link, "p1", &scope, "ws1").is_err());
     }
 }

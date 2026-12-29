@@ -143,11 +143,13 @@
       ["#2E86C1","#1B4F72","#A9CCE3"], ["#28B463","#196F3D","#A9DFBF"],
       ["#AF7AC5","#6C3483","#D2B4DE"],
     ];
-    const phaseColors = {{ "Root": {{ fill: "#4A4A4A", stroke: "#333333", collapsedFill: "#6C757D" }},
-                          "Default": {{ fill: "#BDC3C7", stroke: "#95A5A6", collapsedFill: "#ECF0F1" }} }};
+    const phaseColors = new Map([
+      ["Root", {{ fill: "#4A4A4A", stroke: "#333333", collapsedFill: "#6C757D" }}],
+      ["Default", {{ fill: "#BDC3C7", stroke: "#95A5A6", collapsedFill: "#ECF0F1" }}]
+    ]);
     (initialJsonData.children || []).forEach((c, i) => {{
       const pal = PALETTE[i % PALETTE.length];
-      phaseColors[c.name] = {{ fill: pal[0], stroke: pal[1], collapsedFill: pal[2] }};
+      phaseColors.set(c.name, {{ fill: pal[0], stroke: pal[1], collapsedFill: pal[2] }});
     }});
 
     const levelSpecificPalettes = {{
@@ -232,7 +234,7 @@
             if (d.depth === 0) {{
                 palette = levelSpecificPalettes[0];
             }} else if (d.depth === 1) {{
-                palette = phaseColors[d.data.originalStageName] || phaseColors.Default;
+                palette = phaseColors.get(d.data.originalStageName) || phaseColors.get("Default");
             }} else {{
                 palette = levelSpecificPalettes[d.depth] || levelSpecificPalettes.default;
             }}
@@ -245,7 +247,7 @@
             if (d.depth === 0) {{
                 palette = levelSpecificPalettes[0];
             }} else if (d.depth === 1) {{
-                palette = phaseColors[d.data.originalStageName] || phaseColors.Default;
+                palette = phaseColors.get(d.data.originalStageName) || phaseColors.get("Default");
             }} else {{
                 palette = levelSpecificPalettes[d.depth] || levelSpecificPalettes.default;
             }}

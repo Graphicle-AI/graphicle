@@ -347,6 +347,8 @@ fn merge(into: &mut Counts, from: Counts) {
 struct Pending {
     store: Store,
     counts: Counts,
+    /// Distinct non-folded sessions seen today per `(workspace, credential, day)`.
+    sessions: BTreeMap<(String, String, String), std::collections::BTreeSet<String>>,
     /// Batches being written, by number.
     writing: BTreeMap<u64, Counts>,
     /// Results being counted on threads of their own.
@@ -363,6 +365,7 @@ impl Pending {
             .or_insert_with(|| Pending {
                 store: store.clone(),
                 counts: Counts::new(),
+                sessions: BTreeMap::new(),
                 writing: BTreeMap::new(),
                 counting: 0,
                 scheduled: false,
@@ -411,21 +414,44 @@ pub fn record(store: &Store, call: &Call, tokens: u64) {
 
 /// Add `calls` calls and `tokens` tokens to `call`'s counter.
 fn add(store: &Store, call: &Call, calls: u64, tokens: u64) {
-    if call.workspace.is_empty() || call.repository.is_empty() {
+    if call.workspace.is_empty() || call.repository.is_empty() || crate::db::read_only() {
         return;
     }
-    let key = Key {
-        workspace: call.workspace.clone(),
-        repository: call.repository.clone(),
-        day: today(),
-        credential: call.credential.clone(),
-        session: call.session.clone(),
-        channel: call.channel,
-        kind: call.kind.chars().take(KIND_MAX).collect(),
-    };
+    let today = today();
     let schedule = {
         let mut registry = registry();
         let pending = Pending::of(&mut registry, store);
+        pending.sessions.retain(|(_, _, day), _| day == &today);
+        let session = if call.session.is_empty()
+            || call.session == UNVERIFIED_SESSION
+            || call.session == OTHER_SESSIONS
+        {
+            call.session.clone()
+        } else {
+            let day_key = (
+                call.workspace.clone(),
+                call.credential.clone(),
+                today.clone(),
+            );
+            let seen = pending.sessions.entry(day_key).or_default();
+            if seen.contains(&call.session) {
+                call.session.clone()
+            } else if (seen.len() as i64) < SESSIONS_PER_DAY {
+                seen.insert(call.session.clone());
+                call.session.clone()
+            } else {
+                OTHER_SESSIONS.to_string()
+            }
+        };
+        let key = Key {
+            workspace: call.workspace.clone(),
+            repository: call.repository.clone(),
+            day: today,
+            credential: call.credential.clone(),
+            session,
+            channel: call.channel,
+            kind: call.kind.chars().take(KIND_MAX).collect(),
+        };
         let count = pending.counts.entry(key).or_default();
         count.calls = count.calls.saturating_add(calls);
         count.tokens = count.tokens.saturating_add(tokens);
@@ -1910,5 +1936,37 @@ mod tests {
         assert_eq!(Channel::of(&headers), Channel::Web);
         assert_eq!(next_day("2026-12-31").unwrap(), "2027-01-01");
         assert!(next_day("tomorrow").is_err());
+    }
+
+    #[test]
+    fn add_enforces_sessions_per_day_in_memory_before_flush() {
+        let (_dir, store, workspace, _, repository) = fixture();
+        for n in 0..SESSIONS_PER_DAY + 25 {
+            record(
+                &store,
+                &call(
+                    &workspace,
+                    &repository,
+                    "mem-cap-key",
+                    &format!("agent:{n:04}"),
+                ),
+                1,
+            );
+        }
+        let distinct_before_flush = {
+            let guard = registry();
+            let key = place(&store);
+            guard
+                .stores
+                .get(&key)
+                .map(|p| {
+                    p.counts
+                        .keys()
+                        .filter(|k| k.workspace == workspace && k.credential == "mem-cap-key")
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!(distinct_before_flush as i64, SESSIONS_PER_DAY + 1);
     }
 }

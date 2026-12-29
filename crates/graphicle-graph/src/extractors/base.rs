@@ -6,7 +6,7 @@ use super::parse_cache::Source;
 use crate::path_syntax::{posix_join, posix_name, posix_parts, suffix};
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     path::Path,
     sync::{LazyLock, Mutex},
@@ -340,8 +340,34 @@ pub fn decode_source(raw: &[u8]) -> (Cow<'_, [u8]>, Option<&'static str>) {
     (Cow::Owned(text.into_bytes()), Some("latin-1"))
 }
 
+const MAX_WARNED_SOURCE_ENCODINGS: usize = 4096;
+const MAX_SOURCE_READ_BYTES: u64 = 128 << 20;
+
+#[derive(Default)]
+struct BoundedEncodingWarnings {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedEncodingWarnings {
+    fn insert(&mut self, key: String) -> bool {
+        if self.set.contains(&key) {
+            return false;
+        }
+        if self.order.len() >= MAX_WARNED_SOURCE_ENCODINGS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.set.insert(key.clone());
+        self.order.push_back(key);
+        true
+    }
+}
+
 /// Paths already named by the not-UTF-8 warning in this process.
-static WARNED_SOURCE_ENCODINGS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+static WARNED_SOURCE_ENCODINGS: LazyLock<Mutex<BoundedEncodingWarnings>> =
+    LazyLock::new(Mutex::default);
 
 /// `_read_source_bytes`: read a source file as the UTF-8 bytes tree-sitter
 /// parses (see [`decode_source`]). A file read through a guessed encoding is
@@ -351,8 +377,32 @@ static WARNED_SOURCE_ENCODINGS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new
 /// ([`super::parse_cache::read`]), whose entries outlive a rewrite of the file while
 /// another extraction run in the process keeps the cache open.
 pub fn read_source_bytes(path: &Path, warn: bool) -> io::Result<Source> {
+    use std::io::Read;
     super::parse_cache::refuse_remote(path)?;
-    let raw = std::fs::read(path)?;
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut raw = Vec::new();
+    let _ =
+        raw.try_reserve_exact(usize::try_from(meta.len().min(MAX_SOURCE_READ_BYTES)).unwrap_or(0));
+    file.take(MAX_SOURCE_READ_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_SOURCE_READ_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "source file exceeds maximum read budget",
+        ));
+    }
     let (decoded, guessed) = match decode_source(&raw) {
         (Cow::Borrowed(_), guessed) => (None, guessed),
         (Cow::Owned(bytes), guessed) => (Some(bytes), guessed),
@@ -636,6 +686,53 @@ impl Go for std::ops::ControlFlow<()> {
     }
 }
 
+/// Maximum single-file wall-clock budget for tree-sitter parsing (5 seconds).
+pub const PARSE_TIMEOUT_MICROS: u64 = 5_000_000;
+
+/// Parse `source` with a bounded wall-clock timeout and progress-callback
+/// cancellation check so pathological inputs cannot stall workers indefinitely.
+pub fn parse_with_timeout(
+    parser: &mut tree_sitter::Parser,
+    source: &[u8],
+) -> Option<tree_sitter::Tree> {
+    parse_with_timeout_micros(parser, source, PARSE_TIMEOUT_MICROS)
+}
+
+/// Configurable variant of [`parse_with_timeout`] (also useful in tests).
+pub fn parse_with_timeout_micros(
+    parser: &mut tree_sitter::Parser,
+    source: &[u8],
+    timeout_micros: u64,
+) -> Option<tree_sitter::Tree> {
+    let len = source.len();
+    let timeout = std::time::Duration::from_micros(timeout_micros);
+    let start = std::time::Instant::now();
+    let mut ticks: u32 = 0;
+    let mut on_progress = |_: &tree_sitter::ParseState| {
+        ticks = ticks.wrapping_add(1);
+        let stop = timeout_micros > 0
+            && (ticks & 0x3f == 0 || timeout_micros <= 1_000)
+            && start.elapsed() >= timeout;
+        Go::unless(stop)
+    };
+    let options = tree_sitter::ParseOptions::new().progress_callback(&mut on_progress);
+    let tree = parser.parse_with_options(
+        &mut |i, _| {
+            if i < len {
+                &source[i..]
+            } else {
+                Default::default()
+            }
+        },
+        None,
+        Some(options),
+    );
+    if tree.is_none() {
+        parser.reset();
+    }
+    tree
+}
+
 /// [`parse`], or why there is no tree: `Err(Some(depth))`
 /// for a tree that nests deeper than [`MAX_TREE_DEPTH`] (refused, and noted
 /// for the file being extracted), `Err(None)` when the parser produced none.
@@ -706,11 +803,16 @@ pub fn scanner_depth(language: &str, source: &[u8]) -> usize {
 /// counted as [`xml_depth`] counts it. A document of more elements and
 /// attributes than the parser gets through is refused as well
 /// ([`MAX_XML_PARTS`]).
+const XML_EXPANSION_ERROR: &str = "the entities of the document expand to more than 8 MiB";
+
 pub fn xml_within_depth(text: &str) -> crate::Result<&str> {
-    let (deepest, parts) = xml_counts(text);
+    let (deepest, parts, overflow) = xml_counts(text);
     if deepest > MAX_TREE_DEPTH {
         note_too_deep(None, deepest);
         return Err(TOO_DEEP_ERROR.into());
+    }
+    if overflow {
+        return Err(XML_EXPANSION_ERROR.into());
     }
     parts.within()?;
     Ok(text)
@@ -720,19 +822,22 @@ pub fn xml_within_depth(text: &str) -> crate::Result<&str> {
 /// being extracted (a part of an Office file read only for names or
 /// styles): refused the same way, but not noted.
 pub fn xml_within_depth_unnoted(text: &str) -> crate::Result<&str> {
-    let (deepest, parts) = xml_counts(text);
+    let (deepest, parts, overflow) = xml_counts(text);
     if deepest > MAX_TREE_DEPTH {
         return Err(TOO_DEEP_ERROR.into());
+    }
+    if overflow {
+        return Err(XML_EXPANSION_ERROR.into());
     }
     parts.within()?;
     Ok(text)
 }
 
 /// The nesting of the XML `text` and what else its tags take to parse.
-fn xml_counts(text: &str) -> (usize, XmlParts) {
+fn xml_counts(text: &str) -> (usize, XmlParts, bool) {
     let mut state = XmlDepth::new(text, MAX_TREE_DEPTH);
-    let deepest = state.content(text, true, XML_ENTITY_NESTING);
-    (deepest, state.parts)
+    let (deepest, _) = state.content(text, true, XML_ENTITY_NESTING);
+    (deepest, state.parts, state.entity_overflow)
 }
 
 /// The most tags, comments and attributes of an XML document: the parser
@@ -791,7 +896,9 @@ impl XmlParts {
 /// the elements the entity's text expands to, at the depth of the
 /// reference: a parser that allows a document type expands them.
 pub fn xml_depth(text: &str, stop: usize) -> usize {
-    XmlDepth::new(text, stop).content(text, true, XML_ENTITY_NESTING)
+    XmlDepth::new(text, stop)
+        .content(text, true, XML_ENTITY_NESTING)
+        .0
 }
 
 /// The most bytes the entities of an XML document may expand to, all their
@@ -818,14 +925,17 @@ pub fn xml_expansion(text: &str) -> usize {
 const XML_ENTITY_NESTING: usize = 16;
 
 /// The state of [`xml_depth`]: the general entities of the internal subset
-/// (their text as written) and the depth each expands to with a number of
-/// references left to follow, once counted.
+/// (their text as written) and the depth + expanded byte size each expands to
+/// with a number of references left to follow, once counted.
 struct XmlDepth<'t> {
     text: &'t str,
     entities: HashMap<String, String>,
-    depths: HashMap<(String, usize), usize>,
+    depths: HashMap<(String, usize), (usize, usize)>,
     stop: usize,
     parts: XmlParts,
+    entity_limit: usize,
+    total_entity_bytes: usize,
+    entity_overflow: bool,
 }
 
 impl<'t> XmlDepth<'t> {
@@ -836,18 +946,30 @@ impl<'t> XmlDepth<'t> {
             depths: HashMap::new(),
             stop,
             parts: XmlParts::default(),
+            entity_limit: MAX_XML_EXPANSION,
+            total_entity_bytes: 0,
+            entity_overflow: false,
         }
     }
 
-    /// The deepest nesting in `text` (the document, or an entity's text),
-    /// following entity references `budget` deep.
-    fn content(&mut self, text: &str, document: bool, budget: usize) -> usize {
+    /// The deepest nesting and expanded byte estimate in `text` (the document,
+    /// or an entity's text), following entity references `budget` deep.
+    fn content(&mut self, text: &str, document: bool, budget: usize) -> (usize, usize) {
         let bytes = text.as_bytes();
         let (mut i, mut depth, mut deepest) = (0usize, 0usize, 0usize);
+        let mut expanded_bytes = if document { 0 } else { text.len() };
+        if !document && expanded_bytes > self.entity_limit {
+            self.entity_overflow = true;
+            return (deepest, expanded_bytes);
+        }
         // The namespaces declared around each open element that declares
         // some, with its depth.
         let mut scopes = vec![(0usize, 0usize)];
-        while i < bytes.len() && deepest <= self.stop && self.parts.within().is_ok() {
+        while i < bytes.len()
+            && deepest <= self.stop
+            && self.parts.within().is_ok()
+            && !self.entity_overflow
+        {
             let Some(p) = text[i..].find(['<', '&']) else {
                 break;
             };
@@ -861,7 +983,21 @@ impl<'t> XmlDepth<'t> {
                     && bytes.get(end) == Some(&b';')
                     && !matches!(name, "lt" | "gt" | "amp" | "apos" | "quot")
                 {
-                    deepest = deepest.max(depth + self.entity(name, budget));
+                    let (ent_depth, ent_bytes) = self.entity(name, budget);
+                    deepest = deepest.max(depth + ent_depth);
+                    if document {
+                        self.total_entity_bytes = self.total_entity_bytes.saturating_add(ent_bytes);
+                        if self.total_entity_bytes > self.entity_limit {
+                            self.entity_overflow = true;
+                            break;
+                        }
+                    } else {
+                        expanded_bytes = expanded_bytes.saturating_add(ent_bytes);
+                        if expanded_bytes > self.entity_limit {
+                            self.entity_overflow = true;
+                            break;
+                        }
+                    }
                     i = end + 1;
                 } else {
                     i = end.max(at + 1);
@@ -883,24 +1019,55 @@ impl<'t> XmlDepth<'t> {
                 depth = depth.saturating_sub(1);
                 i = skip_past(text, at + 2, ">");
             } else {
-                // An opening tag: to its `>`, past quoted attribute values.
+                // An opening tag: to its `>`, charging entity expansion inside
+                // quoted attribute values without changing element depth.
                 let (mut j, mut quote, mut closed) = (at + 1, None, false);
                 let mut attributes = 0;
-                while j < bytes.len() {
+                while j < bytes.len() && !self.entity_overflow {
                     match (quote, bytes[j]) {
-                        (Some(q), b) if b == q => quote = None,
-                        (Some(_), _) => {}
+                        (Some(q), b) if b == q => {
+                            quote = None;
+                            j += 1;
+                        }
+                        (Some(_), b'&') => {
+                            let end = xml_name_end(bytes, j + 1);
+                            let name = &text[j + 1..end];
+                            if end > j + 1
+                                && bytes.get(end) == Some(&b';')
+                                && !matches!(name, "lt" | "gt" | "amp" | "apos" | "quot")
+                            {
+                                let (_ent_depth, ent_bytes) = self.entity(name, budget);
+                                if document {
+                                    self.total_entity_bytes =
+                                        self.total_entity_bytes.saturating_add(ent_bytes);
+                                    if self.total_entity_bytes > self.entity_limit {
+                                        self.entity_overflow = true;
+                                        break;
+                                    }
+                                } else {
+                                    expanded_bytes = expanded_bytes.saturating_add(ent_bytes);
+                                    if expanded_bytes > self.entity_limit {
+                                        self.entity_overflow = true;
+                                        break;
+                                    }
+                                }
+                                j = end + 1;
+                            } else {
+                                j = end.max(j + 1);
+                            }
+                        }
+                        (Some(_), _) => j += 1,
                         (None, b'"' | b'\'') => {
                             quote = Some(bytes[j]);
                             attributes += 1;
+                            j += 1;
                         }
                         (None, b'>') => {
                             closed = true;
                             break;
                         }
-                        _ => {}
+                        _ => j += 1,
                     }
-                    j += 1;
                 }
                 let scope = scopes.last().map_or(0, |scope| scope.1);
                 let declared = if attributes > 0 {
@@ -919,7 +1086,7 @@ impl<'t> XmlDepth<'t> {
                 i = (j + 1).min(bytes.len());
             }
         }
-        deepest
+        (deepest, expanded_bytes)
     }
 
     /// The document type declaration from just after `<!DOCTYPE`: the
@@ -1044,24 +1211,24 @@ impl<'t> XmlDepth<'t> {
     /// references may still be followed (0 for an entity not declared, or
     /// with no budget left: the parser refuses a document whose references
     /// nest that deep).
-    fn entity(&mut self, name: &str, budget: usize) -> usize {
-        if budget == 0 {
-            return 0;
+    fn entity(&mut self, name: &str, budget: usize) -> (usize, usize) {
+        if budget == 0 || self.entity_overflow {
+            return (0, 0);
         }
         let key = (name.to_string(), budget);
-        if let Some(&depth) = self.depths.get(&key) {
-            return depth;
+        if let Some(&cached) = self.depths.get(&key) {
+            return cached;
         }
-        let depth = match self.entities.remove(name) {
+        let result = match self.entities.remove(name) {
             Some(value) => {
-                let depth = self.content(&value, false, budget - 1);
+                let result = self.content(&value, false, budget - 1);
                 self.entities.insert(name.to_string(), value);
-                depth
+                result
             }
-            None => 0,
+            None => (0, 0),
         };
-        self.depths.insert(key, depth);
-        depth
+        self.depths.insert(key, result);
+        result
     }
 }
 

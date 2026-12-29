@@ -347,7 +347,7 @@ pub fn read_dmi_description(data: &[u8]) -> Result<String> {
     Ok(String::new())
 }
 pub fn extract_dmi(path: &Path) -> Result<Value> {
-    let data = match std::fs::read(path) {
+    let data = match fsutil::read_local_bounded(path, 50 * 1024 * 1024) {
         Ok(s) => s,
         Err(e) => return Ok(read_failure(path, &e)),
     };
@@ -441,7 +441,13 @@ static GRID: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex_compat::compile(&r"(?m)^\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)\s*=".replace(r"\d", &digits))
 });
 pub fn extract_dmm(path: &Path) -> Value {
-    match std::fs::metadata(path) {
+    match fsutil::local_metadata(path) {
+        Ok(m) if !m.is_file() => {
+            return read_failure(
+                path,
+                &std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"),
+            );
+        }
         Ok(m) if m.len() > 50 * 1024 * 1024 => {
             return crate::extract::content_failure(
                 json!({"nodes":[],"edges":[],"error":"file too large (>50 MB)"}),

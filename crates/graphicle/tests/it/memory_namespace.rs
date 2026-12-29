@@ -950,7 +950,7 @@ fn every_sql_statement_on_namespaced_tables_is_scoped() {
             4,
             "whole-store backup/restore copy and PostgreSQL identity-sequence reset (owner/CLI only)",
         ),
-        ("auto_observe.rs", "am_jobs", 2, OWNER_ONLY),
+        ("auto_observe.rs", "am_jobs", 4, OWNER_ONLY),
         (
             "capture/opencode.rs",
             "<dynamic>",
@@ -1059,10 +1059,16 @@ fn every_sql_statement_on_namespaced_tables_is_scoped() {
             1,
             "the per-project queue byte bound, a total over every namespace that returns no row",
         ),
-        ("jobs.rs", "am_call_reservations", 9, JOB_QUEUE),
-        ("jobs.rs", "am_jobs", 31, JOB_QUEUE),
+        ("jobs.rs", "am_call_reservations", 11, JOB_QUEUE),
+        ("jobs.rs", "am_jobs", 32, JOB_QUEUE),
         ("jobs.rs", "am_model_cache", 1, JOB_QUEUE),
         ("jobs.rs", "am_model_calls", 6, JOB_QUEUE),
+        (
+            "maintenance.rs",
+            "<dynamic>",
+            6,
+            "storage.prune batched count/delete on shared repo_snapshots, repo_objects, and connector rows (owner-only)",
+        ),
         ("maintenance.rs", "am_jobs", 2, OWNER_ONLY),
         ("maintenance.rs", "am_model_cache", 1, OWNER_ONLY),
         ("maintenance.rs", "repo_memories", 1, OWNER_ONLY),
@@ -1119,8 +1125,8 @@ fn every_sql_statement_on_namespaced_tables_is_scoped() {
         (
             "passage_index.rs",
             "<dynamic>",
-            2,
-            "shared source passage-index table cleanup (not namespaced)",
+            3,
+            "shared source passage-index table cleanup and empty-segment pruning (not namespaced)",
         ),
         (
             "private_turns.rs",
@@ -1138,7 +1144,7 @@ fn every_sql_statement_on_namespaced_tables_is_scoped() {
         ("product.rs", "am_jobs", 2, OWNER_ONLY),
         ("product.rs", "am_model_calls", 1, OWNER_ONLY),
         ("search.rs", "am_call_reservations", 1, JOB_QUEUE),
-        ("retention.rs", "<dynamic>", 1, OWNER_ONLY),
+        ("retention.rs", "<dynamic>", 2, OWNER_ONLY),
         (
             "serve_jobs.rs",
             "am_jobs",
@@ -1163,7 +1169,7 @@ fn every_sql_statement_on_namespaced_tables_is_scoped() {
             "store.rs",
             "credentials",
             4,
-            "credential revocation (3, admin/owner only) and one JSON path `'$.credentials'` in connector ACL lookup (1)",
+            "credential revocation (2, admin/owner only), one JSON path `'$.credentials'` in connector ACL lookup (1), and hosted active-credential boolean check `verify_any_credential` (1)",
         ),
         (
             "temporal_graph.rs",
@@ -2999,15 +3005,16 @@ fn memory_writes_and_shared_deletes_preserve_other_namespaces_caches() {
 /// mid-query with `no such column`.
 #[test]
 fn read_only_open_refuses_store_missing_namespace_columns() {
-    if graphicle_runtime::db::postgres_configured() {
-        eprintln!("skipped: read-only mode opens SQLite data folders only");
-        return;
-    }
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("home");
     let data = dir.path().join("data");
     std::fs::create_dir_all(&home).unwrap();
     let store = Store::open(&data).unwrap();
+    std::fs::write(
+        data.join("version.json"),
+        serde_json::json!({"graphicle": env!("CARGO_PKG_VERSION")}).to_string(),
+    )
+    .unwrap();
     {
         let db = store.connect().unwrap();
         db.execute(
@@ -3039,7 +3046,7 @@ fn read_only_open_refuses_store_missing_namespace_columns() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("upgraded") || stderr.contains("read-only"),
+        stderr.contains("upgraded") && stderr.contains("memory-namespace"),
         "{stderr}"
     );
 }
@@ -3624,10 +3631,12 @@ async fn vector_publish_skips_draft_and_retired_private_memories() {
 }
 
 /// R15c: On PostgreSQL (READ COMMITTED), a concurrent `erase` holding
-/// `FOR UPDATE` on `am_memory_namespaces` serializes against an in-flight
-/// `Store::authorized` write that already passed its first `authorize_hash`:
-/// once `erase` commits and revokes the key, the blocked write re-checks
-/// authorization and fails with 403 without writing any row.
+/// `FOR UPDATE` on `am_memory_namespaces` (without holding the schema-wide
+/// advisory lock) serializes against an in-flight `work_state.write`
+/// (`Store::authorized_row_locked`) that already passed its first
+/// `authorize_hash` and blocks on `FOR KEY SHARE`: once `erase` commits and
+/// revokes the key, the blocked write re-checks authorization and fails with
+/// 403 without writing any row.
 #[test]
 fn postgres_namespace_delete_serializes_concurrent_writes() {
     if !graphicle_runtime::db::postgres_configured() {
@@ -3645,10 +3654,12 @@ fn postgres_namespace_delete_serializes_concurrent_writes() {
         )
         .unwrap();
 
-    // Open a second connection simulating `erase`: acquire `FOR UPDATE` on
-    // `am_memory_namespaces` and revoke the key inside an uncommitted tx.
+    // Open a second connection using `row_lock_transaction` (NO schema-wide
+    // advisory lock): acquire `FOR UPDATE` on `am_memory_namespaces` and
+    // revoke the key inside an uncommitted tx so the writer genuinely blocks
+    // on `FOR KEY SHARE` rather than `pg_advisory_xact_lock`.
     let mut eraser = f.store.connect().unwrap();
-    let tx = eraser.transaction().unwrap();
+    let tx = eraser.row_lock_transaction().unwrap();
     let locked: i64 = tx
         .query_row(
             "SELECT 1 FROM am_memory_namespaces WHERE workspace_id=? AND name='race-ns' FOR UPDATE",
@@ -3663,9 +3674,9 @@ fn postgres_namespace_delete_serializes_concurrent_writes() {
     )
     .unwrap();
 
-    // Spawn a writer that enters `Store::authorized` BEFORE `tx` commits
-    // (so its first `authorize_hash` sees `revoked_at IS NULL`), then blocks
-    // on `UPDATE am_memory_namespaces`.
+    // Spawn a writer that enters `Store::authorized_row_locked` BEFORE `tx`
+    // commits (so its first `authorize_hash` sees `revoked_at IS NULL`), then
+    // blocks on `SELECT 1 FROM am_memory_namespaces ... FOR KEY SHARE`.
     let store = f.store.clone();
     let workspace = f.workspace.clone();
     let repo = f.repo.clone();
@@ -3690,7 +3701,7 @@ fn postgres_namespace_delete_serializes_concurrent_writes() {
 
     started.wait();
     // Give the writer thread time to run its first `authorize_hash` and block
-    // on `UPDATE am_memory_namespaces` behind our `FOR UPDATE` lock.
+    // on `FOR KEY SHARE` behind our `FOR UPDATE` lock.
     std::thread::sleep(std::time::Duration::from_millis(120));
     tx.commit().unwrap();
 
@@ -3707,4 +3718,432 @@ fn postgres_namespace_delete_serializes_concurrent_writes() {
         )
         .unwrap();
     assert_eq!(rows_left, 0, "blocked write must not have inserted any row");
+}
+
+/// Live multi-session PostgreSQL proof of the `FOR KEY SHARE` vs `FOR UPDATE`
+/// lock contract: two concurrent sessions in one namespace hold `FOR KEY SHARE`
+/// simultaneously (crossing a barrier while both transactions are open), while
+/// a third session attempting `FOR UPDATE` (`namespace_delete` / `import`)
+/// blocks until both holders commit.
+#[test]
+fn postgres_for_key_share_allows_concurrent_writers_and_blocks_erase() {
+    if !graphicle_runtime::db::postgres_configured() {
+        eprintln!("skipped: PostgreSQL multi-session FOR KEY SHARE test");
+        return;
+    }
+    let f = Fixture::new();
+    let _a = f.key("agent", Some("shared-lock-ns"), Some(true));
+
+    let both_locked = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let release_writers = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let store = f.store.clone();
+        let workspace = f.workspace.clone();
+        let locked = both_locked.clone();
+        let release = release_writers.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut conn = store.connect().unwrap();
+            let tx = conn.row_lock_transaction().unwrap();
+            let row: i64 = tx
+                .query_row(
+                    "SELECT 1 FROM am_memory_namespaces WHERE workspace_id=? AND name='shared-lock-ns' FOR KEY SHARE",
+                    [&workspace],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(row, 1);
+            // Both writers must reach this barrier simultaneously while still
+            // inside their open transactions; if FOR KEY SHARE self-conflicted,
+            // this would deadlock.
+            locked.wait();
+            release.wait();
+            tx.commit().unwrap();
+        }));
+    }
+
+    // Wait until both writers hold FOR KEY SHARE at the same time.
+    both_locked.wait();
+
+    // A third session requesting FOR UPDATE NOWAIT must fail with lock_not_available
+    // (55P03) because FOR KEY SHARE excludes FOR UPDATE.
+    let mut probe = f.store.connect().unwrap();
+    let probe_tx = probe.row_lock_transaction().unwrap();
+    let busy = probe_tx
+        .query_row(
+            "SELECT 1 FROM am_memory_namespaces WHERE workspace_id=? AND name='shared-lock-ns' FOR UPDATE NOWAIT",
+            [&f.workspace],
+            |r| r.get::<_, i64>(0),
+        )
+        .expect_err("FOR UPDATE must conflict with active FOR KEY SHARE holders");
+    assert_eq!(busy.code(), Some("55P03"), "{busy}");
+    probe_tx.rollback().unwrap();
+
+    // Release both writers; once they commit, FOR UPDATE NOWAIT succeeds.
+    release_writers.wait();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let after_tx = probe.row_lock_transaction().unwrap();
+    let got: i64 = after_tx
+        .query_row(
+            "SELECT 1 FROM am_memory_namespaces WHERE workspace_id=? AND name='shared-lock-ns' FOR UPDATE NOWAIT",
+            [&f.workspace],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(got, 1);
+    after_tx.commit().unwrap();
+}
+
+/// Reverse direction of the erase race on PostgreSQL: an in-flight row-locked
+/// writer holds `FOR KEY SHARE` and inserts an uncommitted `am_work_state` row;
+/// a real `namespace_delete` blocks on `FOR UPDATE` until the writer commits,
+/// and then erases that newly committed row too, leaving zero orphans.
+#[test]
+fn postgres_erase_waits_for_in_flight_row_locked_writer_leaving_no_orphan() {
+    if !graphicle_runtime::db::postgres_configured() {
+        eprintln!("skipped: PostgreSQL reverse erase-race test");
+        return;
+    }
+    let f = Fixture::new();
+    let _a = f.key("agent", Some("in-flight-ns"), Some(true));
+
+    let mut writer = f.store.connect().unwrap();
+    let tx = writer.row_lock_transaction().unwrap();
+    let locked: i64 = tx
+        .query_row(
+            "SELECT 1 FROM am_memory_namespaces WHERE workspace_id=? AND name='in-flight-ns' FOR KEY SHARE",
+            [&f.workspace],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(locked, 1);
+    tx.execute(
+        "INSERT INTO am_work_state(repository_id,list_name,fields,created_at,memory_namespace) VALUES(?,?,?,?,?)",
+        graphicle_runtime::db::params![
+            &f.repo,
+            "inflight",
+            r#"{"task":"must-be-erased","status":"todo"}"#,
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "in-flight-ns"
+        ],
+    )
+    .unwrap();
+
+    let store = f.store.clone();
+    let workspace = f.workspace.clone();
+    let owner = f.owner.clone();
+    let erase_started = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let erase_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let erase_started_bg = erase_started.clone();
+    let erase_done_bg = erase_done.clone();
+    let handle = std::thread::spawn(move || {
+        erase_started_bg.wait();
+        let out = store.namespace_delete(&workspace, &owner, "in-flight-ns");
+        erase_done_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+        out
+    });
+
+    erase_started.wait();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    assert!(
+        !erase_done.load(std::sync::atomic::Ordering::SeqCst),
+        "namespace_delete must wait for in-flight FOR KEY SHARE writer"
+    );
+    tx.commit().unwrap();
+
+    let receipt = handle.join().unwrap().unwrap();
+    assert_eq!(receipt["remaining"], 0, "{receipt}");
+    let db = f.store.connect().unwrap();
+    let rows_left: i64 = db
+        .query_row(
+            "SELECT count(*) FROM am_work_state WHERE repository_id=? AND memory_namespace='in-flight-ns'",
+            [&f.repo],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        rows_left, 0,
+        "erase must remove rows committed by an in-flight writer"
+    );
+}
+
+/// Private-namespace `work_state.write` calls run via `authorized_row_locked`
+/// without taking the schema-wide `pg_advisory_xact_lock`, so concurrent
+/// agents across namespaces progress even while a shared store write holds the
+/// schema advisory lock, with zero cross-namespace or shared leakage.
+#[test]
+fn postgres_private_work_state_writes_run_concurrently_without_leakage() {
+    if !graphicle_runtime::db::postgres_configured() {
+        eprintln!("skipped: PostgreSQL concurrent private work_state isolation test");
+        return;
+    }
+    let f = Fixture::new();
+    let a = f.key("agent", Some("conc-a"), Some(true));
+    let b = f.key("agent", Some("conc-b"), Some(true));
+
+    // Hold the schema-wide advisory write lock on a separate connection
+    // (simulating a long shared sync or graph projection transaction).
+    let mut holder = f.store.connect().unwrap();
+    let held_tx = holder.transaction().unwrap();
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for (idx, (ns, token)) in [
+        ("conc-a", a.capability.clone()),
+        ("conc-a", a.capability.clone()),
+        ("conc-b", b.capability.clone()),
+        ("conc-b", b.capability.clone()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let store = f.store.clone();
+        let workspace = f.workspace.clone();
+        let repo = f.repo.clone();
+        let b_ref = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            b_ref.wait();
+            for step in 0..5 {
+                let marker = format!("secret-{ns}-w{idx}-s{step}");
+                let saved = store
+                    .work_state_write(
+                        &workspace,
+                        &token,
+                        &json!({
+                            "repository_id": &repo,
+                            "list": "concurrent",
+                            "fields": {"task": &marker, "status": "todo"}
+                        }),
+                    )
+                    .unwrap();
+                assert_eq!(saved["saved"], true, "{saved}");
+                let read = store
+                    .work_state_read(&workspace, &token, &json!({"repository_id": &repo}))
+                    .unwrap();
+                let text = read["text"].as_str().unwrap_or("");
+                assert!(text.contains(&marker), "own marker missing: {text}");
+                let foreign = if ns == "conc-a" {
+                    "secret-conc-b-"
+                } else {
+                    "secret-conc-a-"
+                };
+                assert!(
+                    !text.contains(foreign),
+                    "cross-namespace leak in {ns}: {text}"
+                );
+            }
+        }));
+    }
+
+    // All 4 concurrent writers must finish while `held_tx` still holds the
+    // schema-wide advisory lock.
+    for h in handles {
+        h.join().unwrap();
+    }
+    held_tx.commit().unwrap();
+
+    // Verify strict isolation after all concurrent writes complete.
+    let read_a = f
+        .store
+        .work_state_read(
+            &f.workspace,
+            &a.capability,
+            &json!({"repository_id": &f.repo}),
+        )
+        .unwrap();
+    let read_b = f
+        .store
+        .work_state_read(
+            &f.workspace,
+            &b.capability,
+            &json!({"repository_id": &f.repo}),
+        )
+        .unwrap();
+    let read_shared = f
+        .store
+        .work_state_read(&f.workspace, &f.owner, &json!({"repository_id": &f.repo}))
+        .unwrap();
+    let text_a = read_a["text"].as_str().unwrap_or("");
+    let text_b = read_b["text"].as_str().unwrap_or("");
+    let text_shared = read_shared["text"].as_str().unwrap_or("");
+    assert!(text_a.contains("secret-conc-a-") && !text_a.contains("secret-conc-b-"));
+    assert!(text_b.contains("secret-conc-b-") && !text_b.contains("secret-conc-a-"));
+    assert!(!text_shared.contains("secret-conc-a-") && !text_shared.contains("secret-conc-b-"));
+
+    let db = f.store.connect().unwrap();
+    for ns in ["conc-a", "conc-b"] {
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM am_work_state WHERE repository_id=? AND memory_namespace=?",
+                graphicle_runtime::db::params![&f.repo, ns],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 10, "expected 10 rows for {ns}, got {count}");
+    }
+}
+
+/// R1-PR1 / [LOCK]-8: concurrent `work_state.write` calls in the same private
+/// namespace serialize via `FOR NO KEY UPDATE` on PostgreSQL (and `BEGIN
+/// IMMEDIATE` on SQLite) so `MAX_ENTRIES` cannot be exceeded under concurrency.
+#[test]
+fn concurrent_work_state_writes_enforce_max_entries_cap() {
+    let f = Fixture::new();
+    let ns = "cap-ns";
+    let key = f.key("agent", Some(ns), Some(true));
+    {
+        let mut db = f.store.connect().unwrap();
+        let tx = db.transaction().unwrap();
+        let mut batch = tx.batch(
+            "INSERT INTO am_work_state(repository_id,list_name,fields,created_at,memory_namespace) VALUES",
+            5,
+            "",
+        );
+        let at = graphicle_runtime::now();
+        let target = graphicle_runtime::work_state::MAX_ENTRIES - 1;
+        for i in 0..target {
+            batch
+                .push(graphicle_runtime::db::params![
+                    &f.repo,
+                    "seed",
+                    format!("{{\"task\":\"t{i}\",\"status\":\"done\"}}"),
+                    &at,
+                    ns
+                ])
+                .unwrap();
+        }
+        batch.flush().unwrap();
+        tx.commit().unwrap();
+    }
+
+    let workers = 4usize;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers));
+    let mut handles = Vec::with_capacity(workers);
+    for idx in 0..workers {
+        let store = f.store.clone();
+        let workspace = f.workspace.clone();
+        let repo = f.repo.clone();
+        let token = key.capability.clone();
+        let barrier_ref = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier_ref.wait();
+            store.work_state_write(
+                &workspace,
+                &token,
+                &json!({
+                    "repository_id": &repo,
+                    "list": "race",
+                    "fields": {"task": format!("race-{idx}"), "status": "todo"}
+                }),
+            )
+        }));
+    }
+    let mut ok = 0usize;
+    let mut err = 0usize;
+    for h in handles {
+        match h.join().unwrap() {
+            Ok(_) => ok += 1,
+            Err(_) => err += 1,
+        }
+    }
+    assert_eq!(
+        ok, 1,
+        "expected exactly 1 winner at MAX_ENTRIES-1, ok={ok} err={err}"
+    );
+    assert_eq!(err, workers - 1);
+
+    let db = f.store.connect().unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM am_work_state WHERE repository_id=? AND memory_namespace=?",
+            graphicle_runtime::db::params![&f.repo, ns],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, graphicle_runtime::work_state::MAX_ENTRIES);
+}
+
+/// R1-PR1 / [LOCK]-13: `Store::revoke` acquires `FOR UPDATE` on the revoked
+/// credential's `am_memory_namespaces` row, waiting for any in-flight
+/// row-locked writer in that namespace before committing.
+#[test]
+fn postgres_revoke_waits_for_in_flight_row_locked_writer() {
+    if !graphicle_runtime::db::postgres_configured() {
+        eprintln!("skipped: PostgreSQL revoke/in-flight writer ordering test");
+        return;
+    }
+    let f = Fixture::new();
+    let ns = "revoke-race-ns";
+    let made = f
+        .store
+        .grant(
+            &f.workspace,
+            &f.owner,
+            &json!({"role":"agent","label":"rev-race","memory_namespace":ns,"self_review":true}),
+        )
+        .unwrap();
+    let cred_id = s(&made, "id").to_string();
+    let token = s(&made, "capability").to_string();
+
+    // Hold a row-locked transaction with `FOR KEY SHARE` on the namespace row,
+    // representing an already-authorized in-flight `authorized_row_locked` call.
+    let mut writer_conn = f.store.connect().unwrap();
+    let writer_tx = writer_conn.row_lock_transaction().unwrap();
+    let _: i64 = writer_tx
+        .query_row(
+            "SELECT 1 FROM am_memory_namespaces WHERE workspace_id=? AND name=? FOR KEY SHARE",
+            graphicle_runtime::db::params![&f.workspace, ns],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    let (tx_started, rx_started) = std::sync::mpsc::channel();
+    let (tx_done, rx_done) = std::sync::mpsc::channel();
+    let store = f.store.clone();
+    let workspace = f.workspace.clone();
+    let owner = f.owner.clone();
+    let revoke_handle = std::thread::spawn(move || {
+        tx_started.send(()).unwrap();
+        let res = store.revoke(&workspace, &owner, &cred_id);
+        tx_done.send(()).unwrap();
+        res
+    });
+
+    rx_started.recv().unwrap();
+    assert!(
+        rx_done
+            .recv_timeout(std::time::Duration::from_millis(150))
+            .is_err(),
+        "Store::revoke must wait for the in-flight namespace row lock holder"
+    );
+
+    // Finish the in-flight writer before `revoke` commits.
+    writer_tx
+        .execute(
+            "INSERT INTO am_work_state(repository_id,list_name,fields,created_at,memory_namespace) VALUES(?,?,?,?,?)",
+            graphicle_runtime::db::params![
+                &f.repo,
+                "inflight",
+                "{\"task\":\"before-revoke\",\"status\":\"todo\"}",
+                graphicle_runtime::now(),
+                ns
+            ],
+        )
+        .unwrap();
+    writer_tx.commit().unwrap();
+
+    revoke_handle.join().unwrap().unwrap();
+
+    // Any subsequent write with the revoked token must be rejected.
+    assert!(
+        f.store
+            .work_state_write(
+                &f.workspace,
+                &token,
+                &json!({"repository_id": &f.repo, "list": "after", "fields": {"task": "blocked", "status": "todo"}}),
+            )
+            .is_err()
+    );
 }

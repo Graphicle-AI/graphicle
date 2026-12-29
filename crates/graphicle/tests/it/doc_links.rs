@@ -2246,3 +2246,146 @@ async fn basic_answers_and_mcp_recall_take_the_switch() {
         .await;
     assert!(cites(&asked, "file:wire.py"), "{:?}", windows(&asked));
 }
+
+#[test]
+fn cross_project_doc_links_past_32_repositories() {
+    let f = Fixture::new();
+    let mut libs = Vec::new();
+    for i in 0..35 {
+        let repo = f.project(&format!("pkg-{i:02}"));
+        let src = format!(
+            "def unique_sym_{i:02}(v):\n    return v + {i}\n\ndef common_util():\n    return {i}\n"
+        );
+        f.sync(&repo, &[("lib.py", &src)]);
+        jobs::drain_projection_options(&f.store, &repo, None, false).unwrap();
+        libs.push(repo);
+    }
+    let docs = f.project("docs-hub");
+    f.sync(
+        &docs,
+        &[(
+            "README.md",
+            "# Workspace Guide\n\n\
+             Calls `unique_sym_00`, `unique_sym_34`, `common_util`, \
+             `unknown_alpha`, `unknown_beta`, and `unknown_gamma`.\n",
+        )],
+    );
+    f.drain(&docs);
+
+    let rows = f.rows(&docs);
+    let first = by_mention(&rows, "unique_sym_00");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["state"], "linked");
+    assert_eq!(first[0]["scope"], "workspace");
+    assert_eq!(first[0]["target_repository_id"], libs[0]);
+
+    let last = by_mention(&rows, "unique_sym_34");
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0]["state"], "linked");
+    assert_eq!(last[0]["scope"], "workspace");
+    assert_eq!(last[0]["target_repository_id"], libs[34]);
+
+    let ambig = by_mention(&rows, "common_util");
+    assert_eq!(ambig.len(), 1);
+    assert_eq!(ambig[0]["state"], "ambiguous");
+    assert_eq!(ambig[0]["scope"], "workspace");
+    assert_eq!(ambig[0]["candidates"], 35);
+
+    for missing in ["unknown_alpha", "unknown_beta", "unknown_gamma"] {
+        let found = by_mention(&rows, missing);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["state"], "unresolved");
+    }
+
+    // A second relink pass on the unchanged 36-repo workspace is a clean no-op.
+    let owner_hash = f
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT capability_hash FROM workspaces WHERE id=?",
+                [&f.workspace],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+    let replay = doc_links::relink(&f.store, &f.workspace, &owner_hash, |_| Ok(())).unwrap();
+    assert_eq!(replay["relinked"], 0, "{replay}");
+}
+
+#[test]
+fn relink_checks_lease_and_principal_before_phase_1() {
+    let f = Fixture::new();
+    let repo = f.project("links-auth");
+    f.sync(&repo, &[("wire.py", WIRE), ("guide.md", GUIDE)]);
+    f.drain(&repo);
+    f.store
+        .transaction(|db| {
+            db.execute("DELETE FROM gf_doc_links", [])?;
+            db.execute("DELETE FROM gf_doc_link_sources", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let owner_hash = f
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT capability_hash FROM workspaces WHERE id=?",
+                [&f.workspace],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+
+    // Invalid principal fails in Phase 1 before inserting any link rows.
+    let unauthorized =
+        doc_links::relink(&f.store, &f.workspace, "nonexistent-principal", |_| Ok(()));
+    assert!(unauthorized.is_err());
+    assert!(f.rows(&repo).is_empty(), "unauthorized relink wrote rows");
+
+    // Lost lease fails in Phase 1 before writing any rows.
+    let expired = doc_links::relink(&f.store, &f.workspace, &owner_hash, |_| {
+        Err(graphicle_runtime::Error::conflict("Lease expired"))
+    })
+    .unwrap_err();
+    assert_eq!(expired.status, axum::http::StatusCode::CONFLICT);
+    assert!(f.rows(&repo).is_empty(), "expired-lease relink wrote rows");
+
+    // Valid lease & principal completes cleanly.
+    let linked = doc_links::relink(&f.store, &f.workspace, &owner_hash, |_| Ok(())).unwrap();
+    assert!(linked["relinked"].as_u64().unwrap_or(0) >= 1, "{linked}");
+    assert!(!f.rows(&repo).is_empty());
+}
+
+#[test]
+fn passage_naming_matches_passages_naming_across_symbols() {
+    let f = Fixture::new();
+    let repo = f.project("naming-cache");
+    f.sync(
+        &repo,
+        &[
+            ("src/wire.py", WIRE),
+            ("other.py", OTHER),
+            ("guide.md", GUIDE),
+        ],
+    );
+    f.drain(&repo);
+    let ids: BTreeSet<String> = f
+        .rows(&repo)
+        .into_iter()
+        .filter(|r| r["state"] == "linked")
+        .filter_map(|r| r["stable_id"].as_str().map(str::to_string))
+        .collect();
+    assert!(!ids.is_empty());
+
+    f.store
+        .read(|db| {
+            let heads = store::heads(db, &repo)?;
+            let hoisted = doc_links::PassageNaming::open(db, &repo, &heads)?;
+            assert_eq!(
+                hoisted.naming(&ids, 4, 240),
+                doc_links::passages_naming(db, &repo, &ids, 4, 240)?
+            );
+            Ok(())
+        })
+        .unwrap();
+}

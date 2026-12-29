@@ -6,6 +6,7 @@ use crate::{Result, graph::Graph, python_compat, python_json};
 use network_partitions::{leiden, network::prelude::*};
 use rand::SeedableRng;
 use rand_xorshift::XorShiftRng;
+use rustc_hash::FxHashMap;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -105,20 +106,40 @@ fn stable_graph(graph: &Graph) -> Result<Graph> {
     }
     let mut rows = Vec::new();
     for (u, v, edge) in graph.iter_edges() {
-        let a = texts[u].clone();
-        let b = texts[v].clone();
+        let a = texts[u].as_str();
+        let b = texts[v].as_str();
         let (low, high) = if a <= b { (a, b) } else { (b, a) };
-        let mut attributes = Vec::new();
-        python_json::write(
-            &mut attributes,
-            &sorted_json(&Value::Object(edge.attributes.to_map())),
-            None,
-            false,
-        )
-        .map_err(crate::Error::from)?;
-        rows.push(((low, high, attributes), u, v, edge));
+        rows.push(((low, high), u, v, edge));
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut i = 0;
+    while i < rows.len() {
+        let mut j = i + 1;
+        while j < rows.len() && rows[j].0 == rows[i].0 {
+            j += 1;
+        }
+        if j - i > 1 {
+            let mut keyed = Vec::with_capacity(j - i);
+            for &(_, u, v, edge) in &rows[i..j] {
+                let mut attributes = Vec::new();
+                python_json::write(
+                    &mut attributes,
+                    &sorted_json(&Value::Object(edge.attributes.to_map())),
+                    None,
+                    false,
+                )
+                .map_err(crate::Error::from)?;
+                keyed.push((attributes, u, v, edge));
+            }
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            for (offset, (_, u, v, edge)) in keyed.into_iter().enumerate() {
+                rows[i + offset].1 = u;
+                rows[i + offset].2 = v;
+                rows[i + offset].3 = edge;
+            }
+        }
+        i = j;
+    }
     for (_, u, v, edge) in rows {
         // Both partition backends read only `weight`; parallel rows still merge
         // it last-wins exactly as merging whole attribute records would.
@@ -334,30 +355,52 @@ impl PythonRandom {
 #[derive(Clone)]
 struct WeightedGraph {
     neighbors: Vec<Vec<(usize, f64)>>,
+    edge_index: Vec<FxHashMap<usize, usize>>,
     originals: Vec<BTreeSet<usize>>,
 }
 impl WeightedGraph {
     fn new(n: usize) -> Self {
         Self {
             neighbors: vec![vec![]; n],
+            edge_index: (0..n).map(|_| FxHashMap::default()).collect(),
             originals: (0..n).map(|i| BTreeSet::from([i])).collect(),
         }
     }
     fn add(&mut self, u: usize, v: usize, w: f64, accumulate: bool) {
-        fn insert(row: &mut Vec<(usize, f64)>, v: usize, w: f64, accumulate: bool) {
-            if let Some((_, old)) = row.iter_mut().find(|(n, _)| *n == v) {
+        fn insert(
+            row: &mut Vec<(usize, f64)>,
+            index: &mut FxHashMap<usize, usize>,
+            v: usize,
+            w: f64,
+            accumulate: bool,
+        ) {
+            if let Some(&pos) = index.get(&v) {
                 if accumulate {
-                    *old += w;
+                    row[pos].1 += w;
                 } else {
-                    *old = w;
+                    row[pos].1 = w;
                 }
             } else {
+                let pos = row.len();
+                index.insert(v, pos);
                 row.push((v, w));
             }
         }
-        insert(&mut self.neighbors[u], v, w, accumulate);
+        insert(
+            &mut self.neighbors[u],
+            &mut self.edge_index[u],
+            v,
+            w,
+            accumulate,
+        );
         if u != v {
-            insert(&mut self.neighbors[v], u, w, accumulate);
+            insert(
+                &mut self.neighbors[v],
+                &mut self.edge_index[v],
+                u,
+                w,
+                accumulate,
+            );
         }
     }
     fn edges(&self) -> Vec<(usize, usize, f64)> {
@@ -376,8 +419,8 @@ impl WeightedGraph {
             .iter()
             .enumerate()
             .map(|(u, row)| {
-                row.iter().map(|(_, w)| *w).sum::<f64>()
-                    + row.iter().find(|(v, _)| *v == u).map_or(0.0, |(_, w)| *w)
+                let self_loop = self.edge_index[u].get(&u).map_or(0.0, |&idx| row[idx].1);
+                row.iter().map(|(_, w)| *w).sum::<f64>() + self_loop
             })
             .collect()
     }
@@ -389,16 +432,29 @@ impl WeightedGraph {
         }
         let m = total / 2.0;
         let norm = 1.0 / (total * total);
+        let mut node_to_cid = vec![0usize; self.neighbors.len()];
+        let mut comm_degree = vec![0.0f64; partition.len()];
+        for (cid, members) in partition.iter().enumerate() {
+            let mut deg = 0.0;
+            for &node in members {
+                node_to_cid[node] = cid;
+                deg += degrees[node];
+            }
+            comm_degree[cid] = deg;
+        }
+        let mut comm_internal = vec![0.0f64; partition.len()];
+        for (u, row) in self.neighbors.iter().enumerate() {
+            let cu = node_to_cid[u];
+            for &(v, w) in row {
+                if v >= u && node_to_cid[v] == cu {
+                    comm_internal[cu] += w;
+                }
+            }
+        }
         let mut score = 0.0;
-        for members in partition {
-            let internal = self
-                .edges()
-                .into_iter()
-                .filter(|(u, v, _)| members.contains(u) && members.contains(v))
-                .map(|(_, _, w)| w)
-                .sum::<f64>();
-            let degree = members.iter().map(|i| degrees[*i]).sum::<f64>();
-            score += internal / m - resolution * degree * degree * norm;
+        for cid in 0..partition.len() {
+            score +=
+                comm_internal[cid] / m - resolution * comm_degree[cid] * comm_degree[cid] * norm;
         }
         Ok(score)
     }
@@ -434,27 +490,40 @@ fn one_level(
     let mut order: Vec<_> = (0..n).collect();
     rng.shuffle(&mut order);
     let mut improved = false;
+    let mut weights: Vec<(usize, f64)> = Vec::new();
+    let mut comm_gen = vec![0u64; n];
+    let mut comm_pos = vec![0usize; n];
+    let mut generation = 0u64;
     loop {
         let mut moves = 0;
         for &u in &order {
             let current = node2com[u];
-            let mut weights: Vec<(usize, f64)> = Vec::new();
+            weights.clear();
+            generation = generation.wrapping_add(1);
+            if generation == 0 {
+                comm_gen.fill(0);
+                generation = 1;
+            }
             for &(v, w) in &graph.neighbors[u] {
                 if v == u {
                     continue;
                 }
                 let cid = node2com[v];
-                if let Some((_, sum)) = weights.iter_mut().find(|(c, _)| *c == cid) {
-                    *sum += w;
+                if comm_gen[cid] == generation {
+                    weights[comm_pos[cid]].1 += w;
                 } else {
+                    comm_gen[cid] = generation;
+                    comm_pos[cid] = weights.len();
                     weights.push((cid, w));
                 }
             }
             let degree = degrees[u];
             total[current] -= degree;
-            let own = if let Some((_, w)) = weights.iter().find(|(c, _)| *c == current) {
-                *w
+            let own = if comm_gen[current] == generation {
+                weights[comm_pos[current]].1
             } else {
+                comm_gen[current] = generation;
+                comm_pos[current] = weights.len();
                 weights.push((current, 0.0));
                 0.0
             };
@@ -730,10 +799,13 @@ fn degree(graph: &Graph, node: usize) -> usize {
 }
 fn grouped(partition: Partition) -> Communities {
     let mut groups: Communities = Vec::new();
+    let mut cid_to_idx: FxHashMap<i64, usize> = FxHashMap::default();
     for (node, cid) in partition {
-        if let Some((_, members)) = groups.iter_mut().find(|(c, _)| *c == cid) {
-            members.push(node);
+        if let Some(&idx) = cid_to_idx.get(&cid) {
+            groups[idx].1.push(node);
         } else {
+            let idx = groups.len();
+            cid_to_idx.insert(cid, idx);
             groups.push((cid, vec![node]));
         }
     }
@@ -1013,7 +1085,9 @@ fn cluster_core(
             .collect::<Vec<_>>(),
     )?;
     let mut assignment = vec![None; graph.nodes.len()];
-    for (c, nodes) in &raw {
+    let mut cid_to_idx: FxHashMap<i64, usize> = FxHashMap::default();
+    for (idx, (c, nodes)) in raw.iter().enumerate() {
+        cid_to_idx.insert(*c, idx);
         for node in nodes {
             assignment[graph.node_index(node).unwrap()] = Some(*c);
         }
@@ -1033,13 +1107,10 @@ fn cluster_core(
             .iter()
             .min_by_key(|(cid, votes)| (std::cmp::Reverse(**votes), **cid))
         {
-            raw.iter_mut()
-                .find(|(c, _)| *c == best)
-                .unwrap()
-                .1
-                .push(hub);
+            raw[cid_to_idx[&best]].1.push(hub);
             assignment[index] = Some(best);
         } else {
+            cid_to_idx.insert(next, raw.len());
             raw.push((next, vec![hub]));
             assignment[index] = Some(next);
             next += 1;
@@ -1064,13 +1135,10 @@ fn cluster_core(
             .iter()
             .min_by_key(|(cid, votes)| (std::cmp::Reverse(**votes), **cid))
         {
-            raw.iter_mut()
-                .find(|(c, _)| *c == best)
-                .unwrap()
-                .1
-                .push(node);
+            raw[cid_to_idx[&best]].1.push(node);
             assignment[index] = Some(best);
         } else {
+            cid_to_idx.insert(next, raw.len());
             raw.push((next, vec![node]));
             assignment[index] = Some(next);
             next += 1;

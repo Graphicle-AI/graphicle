@@ -120,9 +120,10 @@ const KEY_VARIABLES: &[&str] = &[
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "AZURE_OPENAI_API_KEY",
-    // The PostgreSQL store's address, which may hold its password: a test
-    // or driver never needs the store.
+    // The PostgreSQL store's address and password file: a test or driver
+    // never needs the store.
     crate::db::URL_ENV,
+    "PGPASSFILE",
 ];
 
 /// What `fix` is asked for.
@@ -670,7 +671,11 @@ impl Scrub {
     /// `fix` passes the merged configuration, with the profiles stored in
     /// the workspace.
     pub fn of(config: &model::Config) -> Self {
-        let mut names: BTreeSet<String> = KEY_VARIABLES.iter().map(|n| n.to_string()).collect();
+        let mut names: BTreeSet<String> = KEY_VARIABLES
+            .iter()
+            .chain(crate::platform::STORE_ENV.iter())
+            .map(|n| n.to_string())
+            .collect();
         for profile in config.models.values() {
             if let Some(name) = &profile.key_env
                 && !name.is_empty()
@@ -1097,6 +1102,20 @@ pub fn run_test(dir: &Path, command: &str, timeout: Duration, scrub: &Scrub) -> 
         seconds,
         timed_out,
         tail: digest(&text, &early, OUTPUT_TAIL),
+    }
+}
+
+/// Streaming ANSI/control-character sanitizer matching [`printable`].
+/// Safe to feed arbitrary UTF-8 chunks (`ask --pack`, SSE streams) without
+/// splitting multi-byte escape sequences across chunk boundaries.
+#[derive(Default)]
+pub struct PrintableStream {
+    inner: crate::printing::Cleaner,
+}
+
+impl PrintableStream {
+    pub fn push(&mut self, chunk: &str, out: &mut String) {
+        out.push_str(&self.inner.push(chunk));
     }
 }
 
@@ -2172,7 +2191,7 @@ pub async fn fix(run: Run<'_>, options: Options) -> Result<()> {
     // then what the last round left, each request fitted to the input limit.
     let schema = edits_schema();
     let plan_json = serde_json::to_string(&plan)?;
-    let mut scrub = Scrub::of(&crate::settings::configuration(
+    let mut scrub = Scrub::of(&crate::settings::scrub_configuration(
         run.store,
         &run.session.workspace,
         run.config,
@@ -3143,6 +3162,20 @@ mod tests {
             "{shown}"
         );
         assert_eq!(printable("plain text\n"), "plain text\n");
+        let mut streamed = String::new();
+        let mut ps = PrintableStream::default();
+        for ch in text.as_bytes().chunks(3) {
+            if let Ok(s) = std::str::from_utf8(ch) {
+                ps.push(s, &mut streamed);
+            }
+        }
+        let mut split_esc = String::new();
+        let mut ps2 = PrintableStream::default();
+        ps2.push("A\u{1b}", &mut split_esc);
+        ps2.push("[31mB\u{1b}", &mut split_esc);
+        ps2.push("]0;title\u{1b}", &mut split_esc);
+        ps2.push("\\C", &mut split_esc);
+        assert_eq!(split_esc, "ABC");
     }
 
     #[test]

@@ -1691,7 +1691,7 @@ fn freshly_mounts(path: &Path) -> bool {
     let Some((tag, language)) = language(path) else {
         return false;
     };
-    let Ok(bytes) = crate::fsutil::read_local(path) else {
+    let Ok(bytes) = crate::fsutil::read_local_bounded(path, 64 * 1024 * 1024) else {
         return false;
     };
     MOUNT_TEXT.is_match(&bytes)

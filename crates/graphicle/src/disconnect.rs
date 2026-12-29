@@ -281,7 +281,7 @@ fn scan_folder(folder: &Path, client: Option<&str>) -> Vec<Change> {
             }
         }
         if let Some((root, exclude)) = agent_files::work_tree(folder)
-            && std::fs::read_to_string(&exclude)
+            && agent_files::read_no_follow_string_bounded(&exclude, 1024 * 1024)
                 .is_ok_and(|text| text.contains(agent_files::EXCLUDE_START))
         {
             found.push(Change {
@@ -302,7 +302,18 @@ fn scan_folder(folder: &Path, client: Option<&str>) -> Vec<Change> {
                 || agent_files::led_out(folder, &change.path).is_none()
         })
         .filter(|change| {
-            !graphicle::path_guard::link_points_remote(&change.path) && change.path.is_file()
+            !graphicle::path_guard::link_points_remote(&change.path)
+                && std::fs::symlink_metadata(&change.path).is_ok_and(|meta| meta.is_file())
+                && change.folder.as_deref().is_none_or(|folder| {
+                    change.kind == "exclude"
+                        || change.kind == "git-hook"
+                        || agent_files::ensure_within_root(
+                            folder,
+                            &change.path,
+                            change.kind == "instructions",
+                        )
+                        .is_ok()
+                })
         })
         .collect()
 }
@@ -472,7 +483,7 @@ fn undo_file(path: &Path, targets: &[Target], all: bool, data: &Path) -> Result<
             "a link on the way now leads to another computer; remove the link, then run graphicle disconnect again",
         ));
     }
-    if !path.is_file() || path.is_symlink() {
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
         return Ok(None);
     }
     let created = targets.iter().any(|target| target.change.created);
@@ -484,7 +495,8 @@ fn undo_file(path: &Path, targets: &[Target], all: bool, data: &Path) -> Result<
     let mut removed = Vec::new();
     let (bytes, same, empty): (Vec<u8>, SameAsBackup, bool) = match kind {
         "mcp" | "hooks" | "removed-mcp" => {
-            let raw = std::fs::read_to_string(path).unwrap_or_default();
+            let raw = agent_files::read_no_follow_string_bounded(path, 16 * 1024 * 1024)
+                .unwrap_or_default();
             let Some(mut document) = crate::json_edit::parse(&raw).filter(Value::is_object) else {
                 // A recorded change in a file that is no longer a JSON
                 // object stays recorded, for the next disconnect.
@@ -642,7 +654,7 @@ fn undo_file(path: &Path, targets: &[Target], all: bool, data: &Path) -> Result<
             )
         }
         "instructions" | "git-hook" | "codex" | "removed-codex" | "exclude" => {
-            let Ok(raw) = std::fs::read_to_string(path) else {
+            let Ok(raw) = agent_files::read_no_follow_string_bounded(path, 16 * 1024 * 1024) else {
                 return Ok(None);
             };
             let (mut text, crlf) = unix(&raw);
@@ -889,6 +901,13 @@ pub fn uninstall(data: &Path, purge: bool, yes: bool, json_flag: bool) -> Result
         },
         &env,
     )?;
+    if purge
+        && confirmed
+        && let Some(ref store) = store
+        && store.pool.engine() == crate::db::Engine::Postgres
+    {
+        store.pool.drop_schema()?;
+    }
     drop(store);
     let executable = std::env::current_exe()?.canonical()?;
     let install = crate::terminal::installed(&executable);

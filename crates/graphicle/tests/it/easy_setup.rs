@@ -1315,7 +1315,10 @@ fn muse_code_gets_the_plugin_with_hooks() {
     let package = m.data.join("muse-code-plugin");
     assert_eq!(
         std::fs::read_to_string(&calls).unwrap().trim(),
-        format!("plugins install {} --scope user --json", package.display())
+        format!(
+            "plugins install --scope user -- {} --json",
+            package.display()
+        )
     );
     let manifest = read_json(&package.join(".muse-plugin/plugin.json"));
     assert_eq!(manifest["name"], "graphicle");
@@ -1374,9 +1377,11 @@ fn muse_code_gets_the_plugin_with_hooks() {
     );
     assert!(built.status.success());
     // Built here, or by the build connect started (which holds the lock).
-    let map = m
-        .data
-        .join(format!("muse-code-packs/{project}-{tokens}.md"));
+    let map = graphicle_runtime::muse_code::pack_path(
+        &m.data,
+        &project,
+        graphicle_runtime::muse_code::SESSION_PACK_TOKENS,
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     while !map.is_file() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(200));

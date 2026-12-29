@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 
 /// One lexical hit with the facts a host needs to cite it.
@@ -443,42 +443,47 @@ pub fn expand(graph: &Graph, seed_ids: &[Value], options: &ExpandOptions) -> Res
 
 struct CachedIndex {
     graph: std::sync::Weak<Graph>,
-    index: Arc<SearchIndex>,
+    cell: Arc<OnceLock<Arc<SearchIndex>>>,
 }
 
 static INDEXES: LazyLock<Mutex<HashMap<String, CachedIndex>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// The trigram index for a resident graph, built once per graph instance.
+/// The trigram index for a resident graph, built once per graph instance
+/// outside the global `INDEXES` lock so concurrent graphs do not serialize.
 /// A graph re-opened under the same name gets a fresh index.
 pub fn resident_index(graph_ref: &str, handle: &GraphHandle) -> Arc<SearchIndex> {
     // Release a cached index as soon as its reference is closed.
     static FORGET_ON_CLOSE: std::sync::Once = std::sync::Once::new();
     FORGET_ON_CLOSE.call_once(|| session::on_close(forget_index));
     let graph = handle.downgrade();
-    let mut cache = INDEXES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(entry) = cache.get(graph_ref)
-        && entry.graph.ptr_eq(&graph)
-    {
-        return Arc::clone(&entry.index);
-    }
-    // Drop indexes for graphs the registry has since closed or replaced.
-    cache.retain(|name, entry| {
-        session::registry()
-            .peek(name)
-            .is_some_and(|h| entry.graph.ptr_eq(&h.downgrade()))
-    });
-    let index = Arc::new(SearchIndex::new(handle));
-    cache.insert(
-        graph_ref.to_string(),
-        CachedIndex {
-            graph,
-            index: Arc::clone(&index),
-        },
-    );
-    index
+    let cell = {
+        let mut cache = INDEXES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.get(graph_ref)
+            && entry.graph.ptr_eq(&graph)
+        {
+            Arc::clone(&entry.cell)
+        } else {
+            // Drop indexes for graphs the registry has since closed or replaced.
+            cache.retain(|name, entry| {
+                session::registry()
+                    .peek(name)
+                    .is_some_and(|h| entry.graph.ptr_eq(&h.downgrade()))
+            });
+            let cell = Arc::new(OnceLock::new());
+            cache.insert(
+                graph_ref.to_string(),
+                CachedIndex {
+                    graph,
+                    cell: Arc::clone(&cell),
+                },
+            );
+            cell
+        }
+    };
+    Arc::clone(cell.get_or_init(|| Arc::new(SearchIndex::new(handle))))
 }
 
 /// Make `index` the cached index of the resident graph `handle` (opened as
@@ -488,6 +493,8 @@ pub fn resident_index(graph_ref: &str, handle: &GraphHandle) -> Arc<SearchIndex>
 pub fn install_index(graph_ref: &str, handle: &GraphHandle, index: SearchIndex) {
     static FORGET_ON_CLOSE: std::sync::Once = std::sync::Once::new();
     FORGET_ON_CLOSE.call_once(|| session::on_close(forget_index));
+    let cell = Arc::new(OnceLock::new());
+    let _ = cell.set(Arc::new(index));
     INDEXES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -495,7 +502,7 @@ pub fn install_index(graph_ref: &str, handle: &GraphHandle, index: SearchIndex) 
             graph_ref.to_string(),
             CachedIndex {
                 graph: handle.downgrade(),
-                index: Arc::new(index),
+                cell,
             },
         );
 }

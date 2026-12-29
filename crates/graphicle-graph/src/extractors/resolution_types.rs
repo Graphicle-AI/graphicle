@@ -57,7 +57,7 @@ fn go_package_clause(path: &Path) -> Option<String> {
     static PACKAGE: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
         regex::bytes::Regex::new(r"(?m)^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
     });
-    let source = crate::fsutil::read_local(path).ok()?;
+    let source = crate::fsutil::read_local_bounded(path, 64 * 1024 * 1024).ok()?;
     let clean = COMMENT.replace_all(&source, |_: &regex::bytes::Captures<'_>| {
         super::base::checkpoint();
         &b" "[..]
@@ -1662,10 +1662,25 @@ impl GoMod {
         if !crate::inputs::is_file(&gm) {
             return GoMod::Absent;
         }
-        let Some(raw) = crate::fsutil::read_local(&gm)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-        else {
+        let Some(raw) = (|| -> Option<String> {
+            use std::io::Read as _;
+            const MAX_GO_MOD_BYTES: u64 = 1024 * 1024;
+            if !crate::fsutil::may_follow(&gm) {
+                return None;
+            }
+            let file = std::fs::File::open(&gm).ok()?;
+            if !file.metadata().is_ok_and(|m| m.is_file()) {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_GO_MOD_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            if bytes.len() as u64 > MAX_GO_MOD_BYTES {
+                return None;
+            }
+            String::from_utf8(bytes).ok()
+        })() else {
             return GoMod::Unusable;
         };
         MODULE
@@ -1715,23 +1730,55 @@ impl<'r> GoModules<'r> {
         self.files[key].as_deref()
     }
     fn file(&mut self, source: &Path) -> Option<String> {
-        let p = if source.is_absolute() {
-            source.to_path_buf()
-        } else {
+        let relative = !source.is_absolute();
+        let p = if relative {
             self.root.join(source)
+        } else {
+            source.to_path_buf()
         };
         let p = resolved(&p);
         let dir = p.parent()?;
+        let ceiling = self.ceiling_for(dir, relative)?;
         if let Some(path) = self.dirs.get(dir) {
             return path.clone();
         }
-        let path = self.directory(dir);
+        let path = self.directory(dir, ceiling.as_deref());
         self.dirs.insert(dir.to_path_buf(), path.clone());
         path
     }
+    /// Ceiling directory above which `go.mod` probing must not climb, or `None`
+    /// if `dir` itself escapes an explicit root boundary.
+    fn ceiling_for(&self, dir: &Path, relative: bool) -> Option<Option<PathBuf>> {
+        if let Some(named) = crate::fsutil::named_root() {
+            if !named.holds(dir, Some(dir)) {
+                return None;
+            }
+            return Some(Some(named.resolved));
+        }
+        if !self.root.as_os_str().is_empty() {
+            let resolved_root = resolved(self.root);
+            if dir.starts_with(&resolved_root) {
+                return Some(Some(resolved_root));
+            }
+            if relative {
+                return None;
+            }
+        }
+        Some(crate::fsutil::scan_root_of(dir))
+    }
     /// The import path of the package in the resolved directory `dir`.
-    fn directory(&mut self, dir: &Path) -> Option<String> {
+    fn directory(&mut self, dir: &Path, ceiling: Option<&Path>) -> Option<String> {
+        if let Some(limit) = ceiling
+            && !dir.starts_with(limit)
+        {
+            return None;
+        }
         for base in dir.ancestors() {
+            if let Some(limit) = ceiling
+                && !base.starts_with(limit)
+            {
+                break;
+            }
             let module = match self
                 .mods
                 .entry(base.to_path_buf())

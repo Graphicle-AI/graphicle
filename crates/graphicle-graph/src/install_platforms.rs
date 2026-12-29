@@ -369,7 +369,8 @@ pub fn configure(name: &str, o: &Options, remove: bool) -> Result<Vec<String>> {
                 for rel in CLAUDE_AGENTS_MD_FILES {
                     let path = p.join(rel);
                     if f::project_file(p, &path, f::Reach::Computer).is_ok()
-                        && fs::read(&path)
+                        && crate::fsutil::may_follow(&path)
+                        && crate::fsutil::read_local_bounded(&path, 4 * 1024 * 1024)
                             .is_ok_and(|b| String::from_utf8_lossy(&b).contains("## graphicle"))
                     {
                         messages.push(format!(

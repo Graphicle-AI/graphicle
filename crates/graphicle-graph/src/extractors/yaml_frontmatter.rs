@@ -362,41 +362,73 @@ fn scalar(text: &str, explicit: &str, implicit: bool) -> Result<Value> {
         _ => Err("Unsupported safe YAML scalar tag".into()),
     }
 }
-/// How much the values of a text may hold in all: what is written in it, and
-/// 200,000 values or their weight in text more. Only aliases go past what is
-/// written: a few nested ones can stand for more values than memory holds.
-fn room(nodes: &[Node], text: &str) -> usize {
-    2 * (nodes.len() + text.len() / TEXT_PER_VALUE) + 200_000
+const YAML_EXPANSION_BUDGET: usize = 10_000;
+const YAML_MAX_EXPANDED_BYTES: usize = 16 << 20;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Budget {
+    nodes: usize,
+    bytes: usize,
 }
-/// The bytes of a scalar that count as one value of [`room`].
-const TEXT_PER_VALUE: usize = 32;
-/// Take one value off `left`, or refuse the text when none is left.
-fn take(node: &Node, left: &mut usize) -> Result<()> {
-    let weight = match node {
-        Node::Scalar(Value::String(text)) => 1 + text.len() / TEXT_PER_VALUE,
-        _ => 1,
-    };
-    *left = left
-        .checked_sub(weight)
-        .ok_or("YAML aliases stand for too many values")?;
-    Ok(())
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            nodes: YAML_EXPANSION_BUDGET,
+            bytes: YAML_MAX_EXPANDED_BYTES,
+        }
+    }
 }
-fn expand(nodes: &[Node], id: usize, depth: usize, left: &mut usize) -> Result<Value> {
+
+impl Budget {
+    fn step(&mut self) -> Result<()> {
+        if self.nodes == 0 {
+            return Err("YAML alias or merge expansion limit exceeded".into());
+        }
+        self.nodes -= 1;
+        Ok(())
+    }
+
+    fn charge_nodes(&mut self, count: usize) -> Result<()> {
+        if self.nodes < count {
+            self.nodes = 0;
+            return Err("YAML alias or merge expansion limit exceeded".into());
+        }
+        self.nodes -= count;
+        Ok(())
+    }
+
+    fn charge_bytes(&mut self, len: usize) -> Result<()> {
+        if self.bytes < len {
+            self.bytes = 0;
+            return Err("YAML expanded byte limit exceeded".into());
+        }
+        self.bytes -= len;
+        Ok(())
+    }
+}
+
+fn expand(nodes: &[Node], id: usize, depth: usize, budget: &mut Budget) -> Result<Value> {
     // Refuse recursive aliases before materializing JSON; the Python exporter
     // cannot serialize these either. The caller uses its flat fallback.
     if depth > 128 {
         return Err("Recursive or excessively nested YAML".into());
     }
-    take(&nodes[id], left)?;
+    budget.step()?;
     match &nodes[id] {
-        Node::Scalar(value) => Ok(value.clone()),
+        Node::Scalar(value) => {
+            if let Value::String(text) = value {
+                budget.charge_bytes(text.len())?;
+            }
+            Ok(value.clone())
+        }
         Node::NonFinite(_) => Err(NON_JSON_FLOAT.into()),
         Node::Merge => Ok(json!("<<")),
-        Node::Alias(id) => expand(nodes, *id, depth + 1, left),
+        Node::Alias(id) => expand(nodes, *id, depth + 1, budget),
         Node::Sequence(children, kind) => {
             let mut values = Vec::new();
             for &child in children {
-                let value = expand(nodes, child, depth + 1, left)?;
+                let value = expand(nodes, child, depth + 1, budget)?;
                 if kind == "seq" {
                     values.push(value);
                 } else {
@@ -416,19 +448,17 @@ fn expand(nodes: &[Node], id: usize, depth: usize, left: &mut usize) -> Result<V
                 std::collections::BTreeMap::new();
             let mut inherited = Map::new();
             for pair in children.chunks_exact(2) {
-                let key = expand(nodes, pair[0], depth + 1, left)?;
-                let value = expand(nodes, pair[1], depth + 1, left)?;
+                let key = expand(nodes, pair[0], depth + 1, budget)?;
+                let value = expand(nodes, pair[1], depth + 1, budget)?;
                 if matches!(nodes[pair[0]], Node::Merge) {
                     if let Value::Object(map) = value {
+                        budget.charge_nodes(map.len())?;
                         inherited.extend(map);
                     } else if let Value::Array(values) = value {
                         for value in values.into_iter().rev() {
-                            inherited.extend(
-                                value
-                                    .as_object()
-                                    .ok_or("Invalid YAML merge sequence")?
-                                    .clone(),
-                            );
+                            let map = value.as_object().ok_or("Invalid YAML merge sequence")?;
+                            budget.charge_nodes(map.len())?;
+                            inherited.extend(map.clone());
                         }
                     } else {
                         return Err("Invalid YAML merge".into());
@@ -622,7 +652,10 @@ fn parse_one(text: &str, noted: bool) -> Result<Value> {
         return Err("Expected one YAML document".into());
     }
     match builder.roots.first() {
-        Some(&root) => expand(&builder.nodes, root, 0, &mut room(&builder.nodes, text)),
+        Some(&root) => {
+            let mut budget = Budget::default();
+            expand(&builder.nodes, root, 0, &mut budget)
+        }
         None => Ok(Value::Null),
     }
 }
@@ -642,52 +675,56 @@ pub enum Loaded {
     /// A dict: `(key, value)` in insertion order.
     Map(Vec<(Value, Loaded)>),
 }
-fn expand_loaded(nodes: &[Node], id: usize, depth: usize, left: &mut usize) -> Result<Loaded> {
+fn expand_loaded(nodes: &[Node], id: usize, depth: usize, budget: &mut Budget) -> Result<Loaded> {
     if depth > 128 {
         return Err("Recursive or excessively nested YAML".into());
     }
-    take(&nodes[id], left)?;
+    budget.step()?;
     match &nodes[id] {
-        Node::Alias(target) => expand_loaded(nodes, *target, depth + 1, left),
+        Node::Alias(target) => expand_loaded(nodes, *target, depth + 1, budget),
         Node::Sequence(children, kind) if kind == "seq" => Ok(Loaded::Seq(
             children
                 .iter()
-                .map(|&child| expand_loaded(nodes, child, depth + 1, left))
+                .map(|&child| expand_loaded(nodes, child, depth + 1, budget))
                 .collect::<Result<_>>()?,
         )),
         Node::Sequence(children, _) => {
             // `!!omap`/`!!pairs`: validated as the single-pair mappings they
             // must be; each becomes a tuple.
-            expand(nodes, id, depth, left)?;
+            expand(nodes, id, depth, budget)?;
             Ok(Loaded::Seq(vec![
                 Loaded::Other(Value::Null);
                 children.len()
             ]))
         }
         Node::Mapping(_, kind) if kind == "set" => {
-            Ok(Loaded::Other(expand(nodes, id, depth, left)?))
+            Ok(Loaded::Other(expand(nodes, id, depth, budget)?))
         }
         Node::Mapping(children, _) => {
             let mut merged: Vec<(Value, Loaded)> = Vec::new();
             let mut own: Vec<(Value, Loaded)> = Vec::new();
             for pair in children.chunks_exact(2) {
                 if matches!(nodes[pair[0]], Node::Merge) {
-                    match expand_loaded(nodes, pair[1], depth + 1, left)? {
-                        Loaded::Map(entries) => merged.extend(entries),
+                    match expand_loaded(nodes, pair[1], depth + 1, budget)? {
+                        Loaded::Map(entries) => {
+                            budget.charge_nodes(entries.len())?;
+                            merged.extend(entries);
+                        }
                         Loaded::Seq(values) => {
                             // PyYAML merges a sequence's mappings last to first.
                             for value in values.into_iter().rev() {
                                 let Loaded::Map(entries) = value else {
                                     return Err("Invalid YAML merge sequence".into());
                                 };
+                                budget.charge_nodes(entries.len())?;
                                 merged.extend(entries);
                             }
                         }
                         Loaded::Other(_) => return Err("Invalid YAML merge".into()),
                     }
                 } else {
-                    let key = loaded_key(nodes, pair[0], depth + 1, left)?;
-                    own.push((key, expand_loaded(nodes, pair[1], depth + 1, left)?));
+                    let key = loaded_key(nodes, pair[0], depth + 1, budget)?;
+                    own.push((key, expand_loaded(nodes, pair[1], depth + 1, budget)?));
                 }
             }
             let mut entries: Vec<(Value, Loaded)> = Vec::new();
@@ -711,21 +748,22 @@ fn expand_loaded(nodes: &[Node], id: usize, depth: usize, left: &mut usize) -> R
         }
         // Only its type matters to a walk: neither a string nor a collection.
         Node::NonFinite(_) => Ok(Loaded::Other(Value::Null)),
-        Node::Scalar(_) | Node::Merge => Ok(Loaded::Other(expand(nodes, id, depth, left)?)),
+        Node::Scalar(_) | Node::Merge => Ok(Loaded::Other(expand(nodes, id, depth, budget)?)),
     }
 }
 /// A mapping key of [`expand_loaded`]. A non-finite float key becomes the
 /// text Python's `str()` gives it, tagged so that it stays apart from the
 /// string of the same spelling ([`loaded_key_identity`]).
-fn loaded_key(nodes: &[Node], id: usize, depth: usize, left: &mut usize) -> Result<Value> {
+fn loaded_key(nodes: &[Node], id: usize, depth: usize, budget: &mut Budget) -> Result<Value> {
+    budget.step()?;
     match &nodes[id] {
-        Node::Alias(target) if depth <= 128 => loaded_key(nodes, *target, depth + 1, left),
+        Node::Alias(target) if depth <= 128 => loaded_key(nodes, *target, depth + 1, budget),
         Node::NonFinite(value) => {
             let mut key = Map::new();
             key.insert(NONFINITE_KEY.into(), json!(python_float_text(*value)));
             Ok(Value::Object(key))
         }
-        _ => expand(nodes, id, depth, left),
+        _ => expand(nodes, id, depth, budget),
     }
 }
 const NONFINITE_KEY: &str = "\u{0}float";
@@ -807,23 +845,41 @@ impl Tree {
     /// the order the constructed dict would hold them. A `<<` merge gives its
     /// mappings' pairs first; a repeated key keeps its first position and
     /// takes the last value and line; a non-scalar key is skipped.
-    pub fn pairs(&self, id: usize) -> Vec<(String, usize, usize)> {
-        self.pairs_at(id, 0)
+    fn resolve_counted(&self, mut id: usize, budget: &mut Budget) -> Result<usize> {
+        for _ in 0..=128 {
+            budget.step()?;
+            match self.nodes[id] {
+                Node::Alias(target) => id = target,
+                _ => return Ok(id),
+            }
+        }
+        Ok(id)
     }
-    fn pairs_at(&self, id: usize, depth: usize) -> Vec<(String, usize, usize)> {
-        let Node::Mapping(children, _) = &self.nodes[self.resolve(id)] else {
-            return vec![];
+    pub fn pairs(&self, id: usize) -> Vec<(String, usize, usize)> {
+        let mut budget = Budget::default();
+        self.pairs_at(id, 0, &mut budget).unwrap_or_default()
+    }
+    pub fn pairs_at(
+        &self,
+        id: usize,
+        depth: usize,
+        budget: &mut Budget,
+    ) -> Result<Vec<(String, usize, usize)>> {
+        budget.step()?;
+        let resolved = self.resolve_counted(id, budget)?;
+        let Node::Mapping(children, _) = &self.nodes[resolved] else {
+            return Ok(vec![]);
         };
         if depth > 128 {
-            return vec![];
+            return Ok(vec![]);
         }
         let mut merged = vec![];
         let mut explicit = vec![];
         for pair in children.chunks_exact(2) {
-            let key = self.resolve(pair[0]);
+            let key = self.resolve_counted(pair[0], budget)?;
             match &self.nodes[key] {
                 Node::Merge => {
-                    let value = self.resolve(pair[1]);
+                    let value = self.resolve_counted(pair[1], budget)?;
                     let sources = match &self.nodes[value] {
                         Node::Sequence(items, _) => items.clone(),
                         _ => vec![value],
@@ -833,12 +889,19 @@ impl Tree {
                     // last write winning below, the sources go last to first.
                     for source in sources.into_iter().rev() {
                         if self.kind(source) == TreeKind::Map {
-                            merged.extend(self.pairs_at(source, depth + 1));
+                            let entries = self.pairs_at(source, depth + 1, budget)?;
+                            budget.charge_nodes(entries.len())?;
+                            for (k, _, _) in &entries {
+                                budget.charge_bytes(k.len())?;
+                            }
+                            merged.extend(entries);
                         }
                     }
                 }
                 Node::Scalar(_) | Node::NonFinite(_) => {
                     if let Some(text) = &self.texts[key] {
+                        budget.step()?;
+                        budget.charge_bytes(text.len())?;
                         explicit.push((text.clone(), self.lines[key], pair[1]));
                     }
                 }
@@ -856,7 +919,7 @@ impl Tree {
                 }
             }
         }
-        out
+        Ok(out)
     }
 }
 /// `yaml.load_all(text, Loader=_permissive_loader())`: every document of the
@@ -881,11 +944,11 @@ pub fn parse_all_with_tree(text: &str) -> Result<(Vec<Loaded>, Tree)> {
     if let Some(error) = builder.error {
         return Err((error).into());
     }
-    let mut left = room(&builder.nodes, text);
+    let mut budget = Budget::default();
     let docs = builder
         .roots
         .iter()
-        .map(|&root| expand_loaded(&builder.nodes, root, 0, &mut left))
+        .map(|&root| expand_loaded(&builder.nodes, root, 0, &mut budget))
         .collect::<Result<Vec<_>>>()?;
     let tree = Tree {
         nodes: builder.nodes,
@@ -983,5 +1046,39 @@ mod tests {
         assert_eq!(fm["weight"], json!(30));
         assert_eq!(fm["categories"], json!([]));
         assert_eq!(fm["aliases"].as_array().map(Vec::len), Some(9));
+    }
+
+    #[test]
+    fn alias_and_merge_billion_laughs_exhausts_budget() {
+        let mut lines = vec!["a0: &a0 [x, x]".to_string()];
+        for i in 1..=16 {
+            lines.push(format!("a{i}: &a{i} [*a{}, *a{}]", i - 1, i - 1));
+        }
+        lines.push("root: *a16".to_string());
+        let alias_bomb = lines.join("\n");
+        assert!(parse(&alias_bomb).is_err());
+        assert!(super::parse_all_with_tree(&alias_bomb).is_err());
+
+        let mut merge_lines = vec!["m0: &m0 {k0: 1, k1: 2}".to_string()];
+        for i in 1..=14 {
+            merge_lines.push(format!(
+                "m{i}: &m{i}\n  <<: *m{}\n  x{i}: [*m{}, *m{}]",
+                i - 1,
+                i - 1,
+                i - 1
+            ));
+        }
+        let merge_bomb = merge_lines.join("\n");
+        assert!(parse(&merge_bomb).is_err());
+    }
+
+    #[test]
+    fn large_scalar_alias_amplification_exhausts_byte_budget() {
+        // 512 KiB scalar aliased 64 times stays well under 10,000 nodes (~32 MiB > 16 MiB).
+        let big = "a".repeat(512 * 1024);
+        let refs = vec!["*big"; 64].join(", ");
+        let payload = format!("big: &big \"{big}\"\ncopies: [{refs}]");
+        assert!(parse(&payload).is_err());
+        assert!(super::parse_all_with_tree(&payload).is_err());
     }
 }

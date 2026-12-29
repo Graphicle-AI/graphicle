@@ -151,7 +151,13 @@ impl Store {
                     let memories=memory::list(db,&repository,p,true)?;let old=memories.iter().find(|m|m["id"]==args["memory_id"]).ok_or_else(||Error::bad("Memory unavailable"))?;
                     if args["state"]!="retired"{return Err(Error::bad("Use draft review to approve a memory"));}
                     let data=old["data"].clone();let result=memory::save_scoped(db,identifier,p.memory_scope(),Some(s(old,"id")),args["expected_revision"].as_i64(),s(old,"kind"),s(old,"title"),s(old,"body"),"retired",&data)?;
-                    db.execute("UPDATE am_claims SET state='retired',updated_at=? WHERE repository_id=? AND memory_id=? AND memory_namespace IS NOT DISTINCT FROM ?",params![now(),identifier,s(old,"id"),p.memory_scope().bind()])?;Ok(result)
+                    db.execute("UPDATE am_claims SET state='retired',updated_at=? WHERE repository_id=? AND memory_id=? AND memory_namespace IS NOT DISTINCT FROM ?",params![now(),identifier,s(old,"id"),p.memory_scope().bind()])?;
+                    if p.memory_scope().is_shared() {
+                        purge_shared_cache(db,identifier,p.memory_scope())?;
+                    } else {
+                        purge_namespace_cache(db,identifier,p.memory_scope())?;
+                    }
+                    Ok(result)
                 },
                 "memory.delete"=>{
                     let memories=memory::list(db,&repository,p,true)?;let memory_id=string(args,"memory_id",100)?;

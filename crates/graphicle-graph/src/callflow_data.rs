@@ -442,9 +442,12 @@ pub fn safe_mermaid(t: &str) -> String {
 /// Text for an HTML comment, which it cannot end: it holds no `<` or `>` and
 /// no two hyphens side by side.
 pub fn comment(t: &str) -> String {
-    let mut t = t.replace(['\n', '<', '>'], " ");
+    let mut t = t.replace(['\r', '\n', '<', '>'], " ");
     while t.contains("--") {
         t = t.replace("--", "- -");
+    }
+    if t.ends_with('-') {
+        t.push(' ');
     }
     t
 }

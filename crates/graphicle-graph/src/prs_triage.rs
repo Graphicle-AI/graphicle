@@ -8,7 +8,11 @@ use crate::{
     prs::{Commands, Output, PRInfo, RenderContext},
 };
 use serde_json::{Value, json};
-use std::{io::BufRead, sync::Arc, time::Duration};
+use std::{
+    io::{BufRead, Read},
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 pub trait Triage: Send + Sync {
     fn resolve(&self) -> Result<(String, String)>;
@@ -77,6 +81,7 @@ pub struct NativeTriage {
     pub runtime: Runtime,
     pub commands: Arc<dyn Commands>,
 }
+static TRIAGE_CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
 fn available(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|paths| {
         // As `llm_config::executable` finds it.
@@ -105,6 +110,8 @@ pub fn consume_sse(
 ) -> Result<()> {
     let mut data = String::new();
     let mut line = String::new();
+    let mut total_bytes: usize = 0;
+    const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
     fn dispatch(data: &str, anthropic: bool, on_text: &mut dyn FnMut(&str)) -> Result<bool> {
         if data.is_empty() {
             return Ok(false);
@@ -147,6 +154,10 @@ pub fn consume_sse(
             dispatch(data.trim_end_matches('\n'), anthropic, on_text)?;
             return Ok(());
         }
+        total_bytes = total_bytes.saturating_add(count);
+        if total_bytes > MAX_STREAM_BYTES {
+            return Err("Provider SSE stream exceeded 16 MiB limit".into());
+        }
         if line.len() + data.len() > 1024 * 1024 {
             return Err("Provider stream event exceeds one MiB".into());
         }
@@ -175,7 +186,15 @@ impl Triage for NativeTriage {
     ) -> Result<()> {
         if backend == "claude-cli" {
             let output = self.commands.run_claude(
-                &["-p".into(), "--no-session-persistence".into()],
+                &[
+                    "-p".into(),
+                    "--no-session-persistence".into(),
+                    "--strict-mcp-config".into(),
+                    "--mcp-config".into(),
+                    r#"{"mcpServers":{}}"#.into(),
+                    "--tools".into(),
+                    String::new(),
+                ],
                 Duration::from_secs(120),
                 prompt,
             )?;
@@ -225,9 +244,9 @@ impl Triage for NativeTriage {
         let config = self.runtime.config.backend(backend)?;
         let key = self.runtime.config.api_key(backend)?;
         let anthropic = backend == "claude";
-        let url = if anthropic {
-            let base = self
-                .runtime
+        let mut diag = Diagnostics::default();
+        let base_url = if anthropic {
+            self.runtime
                 .config
                 .env
                 .get("ANTHROPIC_BASE_URL")
@@ -237,21 +256,31 @@ impl Triage for NativeTriage {
                     config["base_url"]
                         .as_str()
                         .unwrap_or("https://api.anthropic.com"),
-                );
-            format!("{}/v1/messages", base.trim_end_matches('/'))
+                )
         } else {
-            format!(
-                "{}/chat/completions",
-                config["base_url"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim_end_matches('/')
-            )
+            config["base_url"].as_str().unwrap_or("")
+        };
+        if !crate::llm_config::provider_base_url_ok(base_url, backend, false, &mut diag) {
+            return Err(format!("Refusing unsafe base_url for triage backend '{backend}'").into());
+        }
+        let url = if anthropic {
+            format!("{}/v1/messages", base_url.trim_end_matches('/'))
+        } else {
+            format!("{}/chat/completions", base_url.trim_end_matches('/'))
         };
         let body = triage_body(config, backend, model, prompt);
-        let client =
-            crate::net::blocking_client(|builder| builder.timeout(Duration::from_secs(600)))
-                .map_err(crate::Error::from)?;
+        let client = if let Some(c) = TRIAGE_CLIENT.get() {
+            c
+        } else {
+            let built = crate::net::blocking_client(|builder| {
+                builder
+                    .timeout(Duration::from_secs(600))
+                    .redirect(reqwest::redirect::Policy::none())
+            })
+            .map_err(crate::Error::from)?;
+            let _ = TRIAGE_CLIENT.set(built);
+            TRIAGE_CLIENT.get().expect("OnceLock initialized")
+        };
         for attempt in 0..3 {
             let mut request = client
                 .post(&url)
@@ -278,7 +307,8 @@ impl Triage for NativeTriage {
                     if !status.is_success() {
                         return Err(format!("Triage provider returned HTTP {status}").into());
                     }
-                    return consume_sse(&mut std::io::BufReader::new(response), anthropic, on_text);
+                    let mut limited = std::io::BufReader::new(response.take(16 * 1024 * 1024 + 1));
+                    return consume_sse(&mut limited, anthropic, on_text);
                 }
                 Err(_) if attempt < 2 => self
                     .runtime
