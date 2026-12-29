@@ -3,10 +3,16 @@
 import os
 import hashlib,io,json,tarfile,urllib.request
 from pathlib import Path
+from vendor_patched_grammars import harden
 ROOT=Path(__file__).resolve().parents[1]
 SPECS={
     "kotlin":("1.1.0","https://files.pythonhosted.org/packages/58/bb/bdab3665eeca21246130eec79c76e42456cfa72d59606266ecdbf37f9a96/tree_sitter_kotlin-1.1.0.tar.gz","322a35bdae75e25ae64dae6027be609c5422fab282084117816c4ebcda6168da"),
     "php":("0.24.1","https://codeload.github.com/tree-sitter/tree-sitter-php/tar.gz/refs/tags/v0.24.1","3320ba539ea988967a02568dbf41945df0044ecb9fa88ea38daa1116489093db"),
+}
+# The scanner of each that carries the patch beside it, and what the patch does.
+HARDENED={
+    "kotlin":("src/scanner.c","Every file is the sdist's except src/scanner.c, which carries the patch, and the ABI headers: scans for an annotation end at the end of the file, and after 8 block comments without a closing `*/`, or one when the rest of the file holds none, no further one is searched to the end of the file."),
+    "php":("common/scanner.h","Every file is the tag's except common/scanner.h, which carries the patch: a failed allocation or a malformed saved state no longer ends the process, the deserializer checks each length against the buffer and starts from an empty heredoc stack, and a heredoc word ends at 4,096 characters."),
 }
 def archive(url,sha):
     data=urllib.request.urlopen(url,timeout=30).read()
@@ -30,6 +36,8 @@ for lang,(version,url,sha) in SPECS.items():
         headers=next((Path(os.environ.get("CARGO_HOME",Path.home()/".cargo"))/"registry/src").glob("*/tree-sitter-java-0.23.5/src/tree_sitter"))
         for path in headers.glob("*.h"):save(target,"src/tree_sitter/"+path.name,path.read_bytes(),files)
         extra={"header_source":"tree-sitter-java 0.23.5 (MIT); Kotlin sdist omits these public ABI headers"}
+    scanner,note=HARDENED[lang]
+    extra.update(harden(target,scanner,files,note))
     (target/"SOURCE.json").write_text(json.dumps({"url":url,"sha256":sha,"files":files,**extra},indent=2)+"\n")
 # Groovy's generated parser is compared directly with its Python sdist.
 target=ROOT/"vendor/tree-sitter-groovy";files={}

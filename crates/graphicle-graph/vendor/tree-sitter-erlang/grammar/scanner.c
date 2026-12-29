@@ -104,10 +104,6 @@ bool tree_sitter_erlang_external_scanner_scan(
     const bool* valid_symbols) {
   ErlangScanner* state = (ErlangScanner*)payload;
 
-  if (valid_symbols[ERROR_SENTINEL]) {
-    return false;
-  }
-
   if (valid_symbols[TQ_STRING] || valid_symbols[TQ_SIGIL_STRING]) {
     /* Skip any leading whitespace */
     while (is_whitespace(lexer) && !lexer->eof(lexer)) {

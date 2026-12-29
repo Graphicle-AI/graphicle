@@ -4,7 +4,8 @@
 Graphify loads these through Python packages: tree-sitter-vb-dotnet 0.3.0,
 tree-sitter-solidity 1.2.13 and tree-sitter-language-pack 0.11.0 (R, Erlang).
 The generated parsers are retained verbatim from those exact sdists so the
-native parse trees are the ones the Python oracle sees. crates.io has no
+native parse trees are the ones the Python oracle sees. The scanners of R and
+Erlang then get the `scanner-hardening.patch` of their folder. crates.io has no
 equivalent for VB.NET (its `tree-sitter-vb-dotnet` is a different grammar).
 
 Usage: vendor_extractor_grammars.py [--cache DIR]
@@ -17,6 +18,8 @@ import json
 import tarfile
 import urllib.request
 from pathlib import Path
+
+from vendor_patched_grammars import harden
 
 ROOT = Path(__file__).resolve().parents[1]
 TSLP = ("https://files.pythonhosted.org/packages/40/20/b21748c3386effa68bc7ab6d2bd9b78eabe391adc5797b7d37b24930f3b3/"
@@ -52,7 +55,8 @@ GRAMMARS = {
         "license": ("https://raw.githubusercontent.com/r-lib/tree-sitter-r/0e6ef7741712c09dc3ee6e81c42e919820cc65ef/LICENSE",
                     "de2e49529f03d573bc3fa229dc83acfe22c63a5ad1766b289563edfd45b72dea"),
         "grammar": {"repo": "https://github.com/r-lib/tree-sitter-r", "rev": "0e6ef7741712c09dc3ee6e81c42e919820cc65ef"},
-        "note": "tree-sitter-language-pack 0.11.0 bundled R parser (ABI 14).",
+        "hardened": "grammar/scanner.c",
+        "note": "tree-sitter-language-pack 0.11.0 bundled R parser (ABI 14). Every file is the archive's except grammar/scanner.c, which carries the patch: the scope stack is saved and restored within the buffer, and a raw string opener that ran to the end of the file unclosed is not searched there again, nor any after 8 such openers.",
     },
     "tree-sitter-erlang": {
         "url": TSLP[0], "sha256": TSLP[1],
@@ -61,7 +65,8 @@ GRAMMARS = {
         "license": ("https://raw.githubusercontent.com/WhatsApp/tree-sitter-erlang/a260cb65eaa6e055289a34434f98c3aae6137ed5/LICENSE",
                     "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"),
         "grammar": {"repo": "https://github.com/WhatsApp/tree-sitter-erlang", "rev": "a260cb65eaa6e055289a34434f98c3aae6137ed5"},
-        "note": "tree-sitter-language-pack 0.11.0 bundled Erlang parser (ABI 14).",
+        "hardened": "grammar/scanner.c",
+        "note": "tree-sitter-language-pack 0.11.0 bundled Erlang parser (ABI 14). Every file is the archive's except grammar/scanner.c, which carries the patch: the quotes of a delimiter are counted in 32 bits, and a delimiter that ran to the end of the file unclosed is not searched there again, nor any after 8 such delimiters.",
     },
 }
 
@@ -106,6 +111,8 @@ def main():
         (crate / "LICENSE").write_bytes(license_blob)
         files["LICENSE"] = hashlib.sha256(license_blob).hexdigest()
         receipt = {"url": spec["url"], "sha256": spec["sha256"], "files": files, "note": spec["note"]}
+        if "hardened" in spec:
+            receipt.update(harden(crate, spec["hardened"], files, spec["note"]))
         if "grammar" in spec:
             receipt["grammar"] = spec["grammar"]
         if license_source.startswith("https://"):

@@ -3,7 +3,7 @@
   "sha256": "3320ba539ea988967a02568dbf41945df0044ecb9fa88ea38daa1116489093db",
   "files": {
     "LICENSE": "664764fabf40c0b318e06324a5a12379092a2df25b8cbf2415f71bc0bb352346",
-    "common/scanner.h": "de8eb36bc8f517ab9f3eaf82e3825d7b3e11b62e9471545f4c906100cfce0e07",
+    "common/scanner.h": "dce5591133fcfa200cf010845ba3a172c160b746ba48fe2cc0e24b028623a87b",
     "php/src/parser.c": "581b6e091cbe64e1cb71208211dff27de08b199b46e1fea3463f69750ce6f421",
     "php/src/scanner.c": "58c92cafe4ebda509c3ad3864fa6fc0e9877bbac26e17a03d23ea2101c291ad5",
     "php/src/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
@@ -13,6 +13,16 @@
     "php_only/src/scanner.c": "7a91ec341bef67f006e508f720edcd70b0d0eb73773584afa87ab7d12be25b14",
     "php_only/src/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
     "php_only/src/tree_sitter/array.h": "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94",
-    "php_only/src/tree_sitter/parser.h": "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2"
-  }
+    "php_only/src/tree_sitter/parser.h": "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2",
+    "scanner-hardening.patch": "6fc888280729bdf5bc207984baf575bf42cdf4fbc98aa81cad6b6d0e3e373cae"
+  },
+  "patched": {
+    "common/scanner.h": {
+      "upstream_sha256": "de8eb36bc8f517ab9f3eaf82e3825d7b3e11b62e9471545f4c906100cfce0e07",
+      "patch": "scanner-hardening.patch",
+      "patch_sha256": "6fc888280729bdf5bc207984baf575bf42cdf4fbc98aa81cad6b6d0e3e373cae",
+      "patch_source": "written for this repository"
+    }
+  },
+  "note": "Every file is the tag's except common/scanner.h, which carries the patch: a failed allocation or a malformed saved state no longer ends the process, the deserializer checks each length against the buffer and starts from an empty heredoc stack, and a heredoc word ends at 4,096 characters."
 }

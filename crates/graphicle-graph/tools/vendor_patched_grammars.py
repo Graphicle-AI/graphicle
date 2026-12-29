@@ -119,6 +119,32 @@ def patched(text, patch):
     return text
 
 
+HARDENING = "scanner-hardening.patch"
+
+
+def harden(target, scanner, files, note):
+    """Apply the folder's own `scanner-hardening.patch` to the published
+    `scanner` just written there. Gives the entries for SOURCE.json: `files`
+    gets both checksums, and `note` says what the patch does."""
+    patch = (target / HARDENING).read_text(encoding="utf-8")
+    published = (target / scanner).read_bytes()
+    blob = patched(published.decode(), patch).encode()
+    (target / scanner).write_bytes(blob)
+    files[scanner] = digest(blob)
+    files[HARDENING] = digest(patch.encode())
+    return {
+        "patched": {
+            scanner: {
+                "upstream_sha256": digest(published),
+                "patch": HARDENING,
+                "patch_sha256": digest(patch.encode()),
+                "patch_source": "written for this repository",
+            }
+        },
+        "note": note,
+    }
+
+
 def main():
     for language, spec in SPECS.items():
         name = f"tree-sitter-{language}"

@@ -4,10 +4,20 @@
   "files": {
     "LICENSE": "0eea8dc45e89deeb03c7799bbbc7b4688f365fb274562f4540ecfebdea82e727",
     "src/parser.c": "9ff65161845b9e9c9d62c12e9a4e4b8d8628bdc31c681ec7e6b4bd3bd6444cb3",
-    "src/scanner.c": "164c2bb928d23765ed38c3a322deaef9b52d6e147cec7cdf45add90d4fa6101c",
+    "src/scanner.c": "519435a7de874677049ae013dffb0240941802483843fd8e94eb2e41c9f1e805",
     "src/tree_sitter/parser.h": "a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a",
     "src/tree_sitter/array.h": "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94",
-    "src/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea"
+    "src/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
+    "scanner-hardening.patch": "967cc6f9b6cb3015b0435611a21bea1435fe0b1109081e854aeb2700be8c7d78"
   },
-  "header_source": "tree-sitter-java 0.23.5 (MIT); Kotlin sdist omits these public ABI headers"
+  "header_source": "tree-sitter-java 0.23.5 (MIT); Kotlin sdist omits these public ABI headers",
+  "patched": {
+    "src/scanner.c": {
+      "upstream_sha256": "164c2bb928d23765ed38c3a322deaef9b52d6e147cec7cdf45add90d4fa6101c",
+      "patch": "scanner-hardening.patch",
+      "patch_sha256": "967cc6f9b6cb3015b0435611a21bea1435fe0b1109081e854aeb2700be8c7d78",
+      "patch_source": "written for this repository"
+    }
+  },
+  "note": "Every file is the sdist's except src/scanner.c, which carries the patch, and the ABI headers: scans for an annotation end at the end of the file, and after 8 block comments without a closing `*/`, or one when the rest of the file holds none, no further one is searched to the end of the file."
 }
