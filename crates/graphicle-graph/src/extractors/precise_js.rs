@@ -932,7 +932,7 @@ impl Resolve<'_> {
     fn export(&mut self, file: usize, name: &str, hops: usize) -> Option<(usize, Ref)> {
         let mut visited = FxHashSet::default();
         let mut exhausted = FxHashMap::default();
-        let mut cycle_hit = false;
+        let mut cut = false;
         let mut steps = 0usize;
         self.export_inner(
             file,
@@ -940,11 +940,13 @@ impl Resolve<'_> {
             hops,
             &mut visited,
             &mut exhausted,
-            &mut cycle_hit,
+            &mut cut,
             &mut steps,
         )
     }
 
+    /// `cut` is set when a cycle or a limit ended a search below: a name not
+    /// found then may still be found from another file, so it is not kept.
     #[allow(clippy::too_many_arguments)]
     fn export_inner(
         &mut self,
@@ -953,11 +955,12 @@ impl Resolve<'_> {
         hops: usize,
         visited: &mut FxHashSet<(usize, String)>,
         exhausted: &mut FxHashMap<(usize, String), usize>,
-        cycle_hit: &mut bool,
+        cut: &mut bool,
         steps: &mut usize,
     ) -> Option<(usize, Ref)> {
         const MAX_EXPORT_STEPS: usize = 4096;
         if hops > MAX_HOPS || *steps >= MAX_EXPORT_STEPS {
+            *cut = true;
             return None;
         }
         *steps += 1;
@@ -968,13 +971,14 @@ impl Resolve<'_> {
         if let Some(&failed_hops) = exhausted.get(&key)
             && hops >= failed_hops
         {
+            *cut = true;
             return None;
         }
         if !visited.insert(key.clone()) {
-            *cycle_hit = true;
+            *cut = true;
             return None;
         }
-        let mut local_cycle = false;
+        let mut local_cut = false;
         let resolved = match self.summaries[file].exports.get(name) {
             Some(Export::Local(r @ Ref::Local { .. })) => Some((file, r.clone())),
             Some(Export::Local(Ref::Import { spec, name })) | Some(Export::From { spec, name }) => {
@@ -987,7 +991,7 @@ impl Resolve<'_> {
                         hops + 1,
                         visited,
                         exhausted,
-                        &mut local_cycle,
+                        &mut local_cut,
                         steps,
                     )
                 } else {
@@ -999,6 +1003,7 @@ impl Resolve<'_> {
                 let mut found = None;
                 for star in &stars {
                     if *steps >= MAX_EXPORT_STEPS {
+                        local_cut = true;
                         break;
                     }
                     if let Some(target) = self.module(file, star)
@@ -1008,7 +1013,7 @@ impl Resolve<'_> {
                             hops + 1,
                             visited,
                             exhausted,
-                            &mut local_cycle,
+                            &mut local_cut,
                             steps,
                         )
                     {
@@ -1021,14 +1026,14 @@ impl Resolve<'_> {
             None => None,
         };
         visited.remove(&key);
-        *cycle_hit |= local_cycle;
+        *cut |= local_cut;
         if resolved.is_none() {
             exhausted
                 .entry(key.clone())
                 .and_modify(|prev| *prev = (*prev).min(hops))
                 .or_insert(hops);
         }
-        if (resolved.is_some() || !local_cycle) && self.exports_memo.len() < 50_000 {
+        if (resolved.is_some() || !local_cut) && self.exports_memo.len() < 50_000 {
             self.exports_memo.insert(key, resolved.clone());
         }
         resolved
