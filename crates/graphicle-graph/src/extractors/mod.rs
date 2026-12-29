@@ -5,6 +5,7 @@ pub mod apex;
 pub mod base;
 pub mod bash;
 pub mod blade;
+pub mod blood;
 mod builtins_data;
 pub mod cobol;
 pub mod commonlisp;

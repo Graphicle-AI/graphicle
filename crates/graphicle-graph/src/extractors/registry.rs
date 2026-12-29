@@ -27,6 +27,7 @@ pub static LANGUAGE_EXTRACTORS: LazyLock<BTreeMap<&'static str, Extractor>> = La
         ("apex", F(apex::extract_apex)),
         ("bash", F(bash::extract_bash)),
         ("blade", I(blade::extract_blade)),
+        ("blood", I(blood::extract_blood)),
         ("cobol", I(cobol::extract_cobol)),
         ("liquid", I(liquid::extract_liquid)),
         (
@@ -68,10 +69,11 @@ pub static LANGUAGE_EXTRACTORS: LazyLock<BTreeMap<&'static str, Extractor>> = La
     ])
 });
 /// Registry keys in upstream insertion order (`vbnet` follows `verilog`).
-const ORDER: [&str; 35] = [
+const ORDER: [&str; 36] = [
     "apex",
     "bash",
     "blade",
+    "blood",
     "cobol",
     "liquid",
     "shopify_theme_json",

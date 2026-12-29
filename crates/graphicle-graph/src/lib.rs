@@ -21,6 +21,7 @@ mod analyze_data;
 pub mod api;
 pub mod archived;
 pub mod benchmark;
+pub mod blood_dispatch;
 pub mod build;
 mod build_api;
 mod build_global;
@@ -978,6 +979,9 @@ fn dispatch_inner(request: &Value) -> Result<Value> {
         Some("extract.blade") => Ok(extractors::blade::extract_blade(std::path::Path::new(
             request["path"].as_str().ok_or("Expected path")?,
         ))),
+        Some("extract.blood") => Ok(extractors::blood::extract_blood(std::path::Path::new(
+            request["path"].as_str().ok_or("Expected path")?,
+        ))),
         Some("extract.lazarus_form") => Ok(extractors::pascal_forms::extract_lazarus_form(
             std::path::Path::new(request["path"].as_str().ok_or("Expected path")?),
         )),
@@ -1309,6 +1313,9 @@ fn dispatch_inner(request: &Value) -> Result<Value> {
         }
         Some(operation) if operation.starts_with("swift_dispatch.") => {
             swift_dispatch::dispatch(request)
+        }
+        Some(operation) if operation.starts_with("blood_dispatch.") => {
+            blood_dispatch::dispatch(request)
         }
         Some(operation) if operation.starts_with("paths.") => paths::dispatch(request),
         Some(operation) if operation.starts_with("pascal_resolution.") => {

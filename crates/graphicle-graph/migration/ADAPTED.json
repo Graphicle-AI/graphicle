@@ -14,6 +14,9 @@
     "src/benchmark.rs": [
       "graphify/benchmark.py"
     ],
+    "src/blood_dispatch.rs": [
+      "graphify/blood_dispatch.py"
+    ],
     "src/build.rs": [
       "graphify/build.py"
     ],
@@ -206,6 +209,10 @@
     ],
     "src/extractors/blade.rs": [
       "graphify/extractors/blade.py"
+    ],
+    "src/extractors/blood.rs": [
+      "graphify/extractors/blood.py",
+      "graphify/extractors/blood_ts.py"
     ],
     "src/extractors/builtins_data.rs": [
       "graphify/extractors/base.py"

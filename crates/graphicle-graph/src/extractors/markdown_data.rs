@@ -10,6 +10,7 @@ pub const CODE_EXTENSIONS: &[&str] = &[
     ".asd",
     ".astro",
     ".bash",
+    ".blood",
     ".c",
     ".cbl",
     ".cc",

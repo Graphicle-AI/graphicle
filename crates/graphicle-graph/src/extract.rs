@@ -726,6 +726,13 @@ pub fn register_resolvers() {
             &[".swift"],
             Arc::new(|p, n, e| crate::swift_dispatch::resolve_swift_protocol_dispatch(p, n, e)),
         );
+        // `Cart.new()` and `std.num.by_key()`: the type's method and the
+        // namespace's function (Graphify 0.9.137).
+        add(
+            "blood_dispatch",
+            &[".blood"],
+            Arc::new(|p, n, e| crate::blood_dispatch::resolve_blood_dispatch_calls(p, n, e)),
+        );
         // Go interfaces are satisfied implicitly: the implementers are inferred
         // from method sets (Graphify 0.9.102).
         add(
@@ -847,6 +854,12 @@ pub fn register_resolvers() {
                 "swift_protocol_dispatch",
                 resolver_registry::any_form!(|p, n, e| {
                     crate::swift_dispatch::resolve_swift_protocol_dispatch_any(p, n, e)
+                }),
+            ),
+            (
+                "blood_dispatch",
+                resolver_registry::any_form!(|p, n, e| {
+                    crate::blood_dispatch::resolve_blood_dispatch_calls_any(p, n, e)
                 }),
             ),
             (

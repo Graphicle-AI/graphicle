@@ -118,7 +118,8 @@
     ".hrl",
     ".escript",
     ".yaml",
-    ".yml"
+    ".yml",
+    ".blood"
   ],
   "DOC_EXTENSIONS": [
     ".html",
