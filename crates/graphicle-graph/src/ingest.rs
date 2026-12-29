@@ -831,28 +831,18 @@ pub fn query_filename(question: &str, now: DateTime<Utc>, uuid_prefix: &str) -> 
         uuid_prefix
     ))
 }
+/// Create the folder a capture goes to. It may be a link on this computer, as
+/// a notes folder often is; one that leads to another machine is refused.
 fn ensure_safe_capture_dir(dir: &Path) -> Result<()> {
-    if crate::fsutil::chosen_folder_leads_away(dir) {
-        return Err("OSError: refusing to write through a remote capture directory".into());
-    }
-    if !dir.is_absolute() {
-        if dir
-            .ancestors()
-            .take_while(|p| !p.as_os_str().is_empty())
-            .any(crate::fsutil::is_link)
-        {
-            return Err("OSError: refusing to write through a symlinked capture directory".into());
+    let refuse_remote = || -> Result<()> {
+        if crate::fsutil::chosen_folder_leads_away(dir) {
+            return Err("OSError: refusing to write through a remote capture directory".into());
         }
-    } else if crate::fsutil::is_link(dir) {
-        return Err("OSError: refusing to write through a symlinked capture directory".into());
-    }
+        Ok(())
+    };
+    refuse_remote()?;
     std::fs::create_dir_all(dir).map_err(|e| format!("OSError: {e}"))?;
-    if crate::fsutil::is_link(dir) || crate::fsutil::chosen_folder_leads_away(dir) {
-        return Err(
-            "OSError: refusing to write through a symlinked or remote capture directory".into(),
-        );
-    }
-    Ok(())
+    refuse_remote()
 }
 pub fn save_query_result(
     question: &str,
