@@ -85,8 +85,8 @@ fn js_construction_whose_caller_is_the_file() {
     }
 }
 
-/// `export const Shape = Box` is another name of the class: a construction by
-/// it ends on the constructor too.
+/// `export const Shape = Box` has a node of its own: a construction by that
+/// name ends there, as upstream, and not on the constructor of `Box`.
 #[test]
 fn ts_construction_through_an_inline_export_alias() {
     let class = "export class Box {\n  constructor(v: number) {}\n}\n";
@@ -98,7 +98,11 @@ fn ts_construction_through_an_inline_export_alias() {
         &[("box.ts", class), ("middle.ts", middle), ("main.ts", user)],
         &[&[("main.ts", Some(&edited))]],
     );
-    assert!(has(&shape, "main_make", "box_box_constructor"), "{shape:?}");
+    assert!(has(&shape, "main_make", "middle_shape"), "{shape:?}");
+    assert!(
+        !has(&shape, "main_make", "box_box_constructor"),
+        "{shape:?}"
+    );
 }
 
 /// A bare call named like a method stays unbound beside a construction.
