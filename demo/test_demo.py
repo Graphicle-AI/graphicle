@@ -615,6 +615,42 @@ class BrowserDriverHardening(unittest.TestCase):
         self.assertFalse(r6.fulfilled)
         self.assertEqual(driver.blocked, 5)
 
+    def test_an_event_stream_is_passed_through_and_not_awaited(self):
+        allowed = {browser_driver.origin("http://127.0.0.1:3101/")}
+        driver = type("D", (), {"blocked": 0})()
+        guard = browser_driver.make_guard(allowed, lambda: driver)
+
+        class StreamRoute:
+            def __init__(self, url):
+                self.request = type("Req", (), {
+                    "url": url,
+                    "resource_type": "eventsource",
+                    "is_navigation_request": staticmethod(lambda: False),
+                    "frame": None,
+                })()
+                self.done = []
+
+            def fetch(self, max_redirects=None):
+                raise TimeoutError("the stream does not end")
+
+            def abort(self):
+                self.done.append("abort")
+
+            def fulfill(self, response=None):
+                self.done.append("fulfill")
+
+            def continue_(self):
+                self.done.append("continue")
+
+        stream = StreamRoute("http://127.0.0.1:3101/events")
+        guard(stream)
+        self.assertEqual((stream.done, driver.blocked), (["continue"], 0))
+
+        # Its address is checked as any other.
+        elsewhere = StreamRoute("http://169.254.169.254/events")
+        guard(elsewhere)
+        self.assertEqual((elsewhere.done, driver.blocked), (["abort"], 1))
+
     def test_driver_reply_refuses_disallowed_page_and_validates_inputs(self):
         class FakeMouse:
             def click(self, *_a, **_k):
