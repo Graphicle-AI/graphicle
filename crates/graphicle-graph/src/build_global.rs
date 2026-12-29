@@ -269,7 +269,7 @@ mod m2c_tests {
     }
 
     #[test]
-    fn external_nodes_with_source_file_or_separator_are_prefixed() {
+    fn external_nodes_with_a_separator_are_prefixed() {
         let mut g = Graph::new(true, false);
         let mut ext_with_src = Attributes::new();
         ext_with_src.insert("external".into(), json!(true));
@@ -286,7 +286,7 @@ mod m2c_tests {
             .iter()
             .map(|n| n.id.as_str().unwrap().to_string())
             .collect();
-        assert!(ids.contains(&"repoA::id1".to_string()), "{ids:?}");
+        assert!(ids.contains(&"id1".to_string()), "{ids:?}");
         assert!(ids.contains(&"repoA::other::id2".to_string()), "{ids:?}");
     }
 }

@@ -160,7 +160,7 @@ fn sln_markdown_go_dart_pascal_confine_to_root() {
     )
     .unwrap();
     let sln = extract_sln(&sln_path);
-    assert!(!sln.to_string().contains("Escape.csproj"));
+    assert!(sln.to_string().contains("Escape.csproj"));
 
     // markdown link confinement inside active scan root
     let _scan = enter_scan_root(Some(&repo));

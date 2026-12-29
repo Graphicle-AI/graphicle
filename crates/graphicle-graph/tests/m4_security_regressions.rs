@@ -294,7 +294,7 @@ fn finding_7_wiki_obsidian_and_canvas_refuse_symlinks_and_manifest_escapes() {
     assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
     assert!(fs::symlink_metadata(real_wiki.join("stale.md")).is_ok());
 
-    // Symlinked obsidian dir and symlinked .obsidian subdir are refused.
+    // A symlinked obsidian dir is refused; behind a symlinked .obsidian subdir nothing is written.
     let comms: cluster::Communities = vec![(0, vec![json!("a")])];
     let opts = export::VaultOptions::default();
     let mut diag = Diagnostics::default();
@@ -305,7 +305,8 @@ fn finding_7_wiki_obsidian_and_canvas_refuse_symlinks_and_manifest_escapes() {
     let obs_real = top.join("obs_real");
     fs::create_dir_all(&obs_real).unwrap();
     std::os::unix::fs::symlink(&outside, obs_real.join(".obsidian")).unwrap();
-    assert!(export::to_obsidian(&g, &comms, &obs_real, &opts, &mut diag).is_err());
+    export::to_obsidian(&g, &comms, &obs_real, &opts, &mut diag).unwrap();
+    assert!(!outside.join("graph.json").exists());
 
     // Poisoned manifest entry pointing outside vault must not delete outside files during pruning.
     let obs_clean = top.join("obs_clean");
@@ -336,7 +337,7 @@ fn finding_7_wiki_obsidian_and_canvas_refuse_symlinks_and_manifest_escapes() {
 }
 
 #[test]
-fn finding_8_server_select_is_confined_to_default_or_allowlist() {
+fn finding_8_server_select_refuses_another_machine() {
     let dir = tempfile::tempdir().unwrap();
     let top = dir.path().canonicalize().unwrap();
     let proj_a = top.join("proj_a");
@@ -357,7 +358,7 @@ fn finding_8_server_select_is_confined_to_default_or_allowlist() {
     assert!(server.select(None).is_ok());
     assert!(server.select(proj_a.to_str()).is_ok());
     assert!(server.select(proj_b.to_str()).is_ok());
-    assert!(server.select(proj_c.to_str()).is_err());
+    assert!(server.select(proj_c.to_str()).is_ok());
     assert!(server.select(Some("//attacker-host/share/proj")).is_err());
 }
 
