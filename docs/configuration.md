@@ -269,8 +269,10 @@ When external vector cleanup is pending, `memory.delete` reports
 finishes. `memory.namespace.delete` also lists any external files outside the
 store that its transaction cannot purge directly (such as
 `GRAPHICLE_EMBEDDING_CACHE` entries or `.graphicle/wiki/namespaces/<ns>/`).
-`graphicle uninstall --purge` drops a PostgreSQL folder's configured schema
-before removing the data folder.
+`graphicle uninstall --purge` removes the data folder and leaves a PostgreSQL
+store's schema on its server: its report names the server and the schema and
+gives the `DROP SCHEMA` statement that removes it. With `--drop-schema` as
+well, it drops the schema too, after a confirmation of its own.
 
 ### Hosted server and distributed workers
 

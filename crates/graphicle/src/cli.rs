@@ -886,7 +886,12 @@ enum Command {
         /// Also delete the data folder, after confirmation.
         #[arg(long)]
         purge: bool,
-        /// Confirm --purge without asking.
+        /// With --purge, also drop the PostgreSQL schema that holds the
+        /// store, after a confirmation of its own; without it, the schema
+        /// stays on the server.
+        #[arg(long, requires = "purge")]
+        drop_schema: bool,
+        /// Confirm --purge (and --drop-schema) without asking.
         #[arg(long, short = 'y')]
         yes: bool,
         /// Print the JSON report.
@@ -1438,8 +1443,14 @@ async fn run_inner(args: Vec<OsString>) -> Result<()> {
         }
         return Ok(());
     }
-    if let Command::Uninstall { purge, yes, json } = command {
-        return crate::disconnect::uninstall(&directory, purge, yes, json);
+    if let Command::Uninstall {
+        purge,
+        drop_schema,
+        yes,
+        json,
+    } = command
+    {
+        return crate::disconnect::uninstall(&directory, purge, drop_schema, yes, json);
     }
     // Commands that read the data folder without creating it.
     match command {

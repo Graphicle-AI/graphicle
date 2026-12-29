@@ -2145,6 +2145,107 @@ fn uninstall_disconnects_and_purges_only_when_confirmed() {
     );
 }
 
+/// A PostgreSQL store's schema is on a server others may use: `--purge`
+/// leaves it and says so, `--drop-schema` drops it, and never for a folder
+/// that is then refused.
+#[test]
+fn a_purge_leaves_the_postgresql_schema_unless_asked() {
+    use graphicle_runtime::store::Store;
+    let Ok(url) = std::env::var(graphicle_runtime::db::URL_ENV) else {
+        eprintln!("skipped: a PostgreSQL store; GRAPHICLE_DATABASE_URL is not set");
+        return;
+    };
+    let keep = TempDir::new().unwrap();
+    let watch = Store::open(keep.path()).unwrap();
+    let there = |schema: &str| {
+        let count: i64 = watch
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM pg_namespace WHERE nspname=?",
+                [schema],
+                |r| r.get(0),
+            )
+            .unwrap();
+        count > 0
+    };
+    let uninstall = |m: &Machine, home: &Path, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_graphicle"));
+        m.environment(&mut command);
+        command
+            .env("HOME", home)
+            .env(graphicle_runtime::db::URL_ENV, &url)
+            .current_dir(&m.repo)
+            .arg("--data-dir")
+            .arg(&m.data)
+            .args(args);
+        output(command)
+    };
+    let machine = || {
+        let m = Machine::new();
+        let schema = Store::open(&m.data).unwrap().schema().to_string();
+        assert!(there(&schema));
+        (m, schema)
+    };
+
+    let (m, schema) = machine();
+    let done = uninstall(&m, &m.home, &["uninstall", "--purge", "--yes"]);
+    assert!(done.status.success(), "{done:?}");
+    let report: Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!(report["purged"], true, "{report:#}");
+    assert!(!m.data.exists());
+    assert!(there(&schema), "the schema was dropped unasked");
+    let left = &report["postgres_schema"];
+    assert_eq!(left["state"], "left", "{report:#}");
+    assert_eq!(left["schema"], schema.as_str());
+    assert!(!left["server"].as_str().unwrap().is_empty());
+    let remove = left["remove"].as_str().unwrap();
+    assert_eq!(remove, format!("DROP SCHEMA \"{schema}\" CASCADE"));
+    watch.connect().unwrap().execute_batch(remove).unwrap();
+
+    // The home folder is never deleted, so its schema stays as well.
+    let (m, schema) = machine();
+    let refused = uninstall(
+        &m,
+        &m.data,
+        &["uninstall", "--purge", "--drop-schema", "--yes"],
+    );
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("delete it yourself"),
+        "{refused:?}"
+    );
+    assert!(m.data.exists());
+    assert!(there(&schema), "dropped for a folder that was refused");
+
+    let done = uninstall(
+        &m,
+        &m.home,
+        &["uninstall", "--purge", "--drop-schema", "--yes"],
+    );
+    assert!(done.status.success(), "{done:?}");
+    let report: Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!(report["postgres_schema"]["state"], "dropped", "{report:#}");
+    assert!(!m.data.exists());
+    assert!(!there(&schema));
+    watch.pool.drop_schema().unwrap();
+}
+
+/// `--drop-schema` is refused for a store that is not in PostgreSQL, and
+/// nothing is undone.
+#[test]
+fn drop_schema_is_refused_for_a_sqlite_store() {
+    let m = Machine::new();
+    m.graphicle(&["setup", "--yes", "--no-hooks"]);
+    let alone = m.run(&m.repo, &["uninstall", "--drop-schema", "--yes"]);
+    assert!(!alone.status.success());
+    let refused = m.run(&m.repo, &["uninstall", "--purge", "--drop-schema", "--yes"]);
+    assert!(!refused.status.success());
+    let error = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(error.contains("--drop-schema"), "{error}");
+    assert!(m.data.exists());
+}
+
 /// A package of a monorepo may link its `.claude` to the top one: setup and
 /// disconnect follow it, as the engine's installer does.
 #[cfg(unix)]
