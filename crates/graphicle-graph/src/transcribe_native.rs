@@ -121,18 +121,10 @@ impl Downloader for NativeDownloader {
                     "--no-playlist",
                     "--proxy",
                     "",
-                    "--proto",
-                    "http,https",
                     "--max-filesize",
                 ])
                 .arg(max_bytes.to_string())
-                .args([
-                    "--allowed-extractors",
-                    "default,-generic",
-                    "--format",
-                    "bestaudio[ext=m4a]/bestaudio/best",
-                    "--paths",
-                ])
+                .args(["--format", "bestaudio[ext=m4a]/bestaudio/best", "--paths"])
                 .arg(&resolved_out)
                 .args([
                     "--output",

@@ -250,3 +250,45 @@ fn an_export_from_google_takes_no_settings_from_the_project() {
     assert_eq!(fs::read_to_string(&output).unwrap(), "The plan.\n");
     assert_eq!(found(&notes("path", "gws")), Vec::<String>::new());
 }
+
+#[test]
+fn yt_dlp_gets_only_options_it_has() {
+    // The fake program stops at an option yt-dlp does not have, as yt-dlp
+    // does. The names are those of its own options.py.
+    let notes = notes("path", "yt-dlp");
+    fs::create_dir_all(&notes).unwrap();
+    let program = WORLD.path("path/yt-dlp");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "{notes}/args"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ignore-config|--quiet|--no-warnings|--no-progress|--no-playlist|--print-json|--no-simulate) shift ;;
+    --paths) folder="$2"; shift 2 ;;
+    --output) name="$2"; shift 2 ;;
+    --proxy|--max-filesize|--format) shift 2 ;;
+    --) shift; break ;;
+    *) echo "yt-dlp: error: no such option: $1" >&2; exit 2 ;;
+  esac
+done
+echo sound > "$folder/${{name%.*}}.mp3"
+echo '{{"ext":"mp3"}}'
+"#,
+        notes = notes.display()
+    );
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    // The address of a media file: yt-dlp's generic extractor reads it.
+    let url = "https://8.8.8.8/talk.mp3";
+    let answer = graphicle::dispatch(&json!({
+        "operation": "transcribe", "function": "download_audio", "execute": true,
+        "url": url, "output_dir": WORLD.path("downloads"),
+        "env": {"GRAPHICLE_YT_DLP": program},
+    }))
+    .unwrap();
+    let file = PathBuf::from(answer["value"].as_str().unwrap());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "sound\n");
+    let args = args(&notes);
+    assert_eq!(args.last().unwrap(), url);
+    assert!(!args.iter().any(|a| a.contains("generic")), "{args:?}");
+}
