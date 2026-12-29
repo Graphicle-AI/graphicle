@@ -1353,10 +1353,6 @@ fn citation(
 mod tests {
     use super::*;
 
-    /// The rewrite is generic over the engine's specs: `project_path` goes,
-    /// the pull-request tools' GitHub `repo` becomes `github_repo` (also in
-    /// `required`), the navigation tools gain `repo` and `as_of`, and every
-    /// schema is strict.
     /// A reader that holds a connection never waits for another call's
     /// build of the same episode, which may itself be waiting for one.
     #[test]
@@ -1418,6 +1414,10 @@ mod tests {
         assert_eq!(answered, Ok(true), "the reader waited for the build");
     }
 
+    /// The rewrite is generic over the engine's specs: `project_path` goes,
+    /// the pull-request tools' GitHub `repo` becomes `github_repo` (also in
+    /// `required`), the navigation tools gain `repo` and `as_of`, and every
+    /// schema is strict.
     #[test]
     fn engine_specs_are_rewritten_for_the_unified_server() {
         let navigation = published(
