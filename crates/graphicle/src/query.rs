@@ -2724,7 +2724,11 @@ impl Store {
                     )?;
                     let repo_id = s(&prepared.repository, "id").to_string();
                     let folder = prepared.folder.clone();
-                    let mut packet = self.authorized_read(workspace, token, "read", |db, _p| {
+                    #[cfg(test)]
+                    crate::workspace::between_reads();
+                    let mut packet = self.authorized_read(workspace, token, "read", |db, p| {
+                        // Access may have been revoked while the model ran.
+                        repo(db, p, &repo_id)?;
                         let lookup =
                             crate::doc_links::Lookup::new(db, &repo_id).with_folder(folder.clone());
                         finish_context_core(&prepared.snap, args, ctx, Some(&lookup), None)
