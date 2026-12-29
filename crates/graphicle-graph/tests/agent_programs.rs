@@ -33,7 +33,10 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
     fs::write(project.join(".mcp.json"), "{}").unwrap();
     fs::write(project.join("own.json"), "{}").unwrap();
     for (kind, options) in [
-        ("new", "--setting-sources --strict-mcp-config --json-schema"),
+        (
+            "new",
+            "--setting-sources --strict-mcp-config --mcp-config --tools --allowedTools --json-schema",
+        ),
         ("path", "--setting-sources --strict-mcp-config"),
         ("old", "--json-schema"),
     ] {
