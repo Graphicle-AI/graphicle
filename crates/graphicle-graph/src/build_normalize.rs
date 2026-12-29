@@ -619,7 +619,7 @@ pub fn shortest_unique_suffix(source: &str, sources: &BTreeSet<String>) -> Strin
     parts.join("/")
 }
 pub fn file_label_reassignments(items: &[(Value, Value, Value)]) -> Vec<(Value, String)> {
-    let mut groups: Vec<Vec<(Value, String)>> = Vec::new();
+    let mut groups: Vec<(String, Vec<(Value, String, String)>)> = Vec::new();
     let mut indices = BTreeMap::new();
     for (key, label, sf) in items {
         if crate::build_labels::is_file_node_label(label, sf) {
@@ -627,21 +627,31 @@ pub fn file_label_reassignments(items: &[(Value, Value, Value)]) -> Vec<(Value, 
             let norm = sf.replace('\\', "/");
             let base = norm.rsplit('/').next().unwrap_or("").to_owned();
             let next = groups.len();
-            let g = *indices.entry(base).or_insert_with(|| {
-                groups.push(Vec::new());
+            let g = *indices.entry(base.clone()).or_insert_with(|| {
+                groups.push((base, Vec::new()));
                 next
             });
-            groups[g].push((key.clone(), sf));
+            groups[g]
+                .1
+                .push((key.clone(), sf, python_compat::string(label)));
         }
     }
     let mut out = Vec::new();
-    for group in groups {
-        let distinct: BTreeSet<_> = group.iter().map(|(_, s)| s.clone()).collect();
+    for (base, group) in groups {
+        let distinct: BTreeSet<_> = group.iter().map(|(_, s, _)| s.clone()).collect();
         if distinct.len() < 2 {
+            // No collision: the bare basename. A node carried over from an
+            // earlier graph can still hold the qualified label it had beside a
+            // same-named file that is gone (Graphify 0.9.134, #6136).
+            for (key, _, label) in group {
+                if label != base {
+                    out.push((key, base.clone()));
+                }
+            }
             continue;
         }
         let suffixes = shortest_unique_suffixes(&distinct);
-        for (key, sf) in group {
+        for (key, sf, _) in group {
             let suffix = suffixes[&sf].clone();
             out.push((key, suffix));
         }

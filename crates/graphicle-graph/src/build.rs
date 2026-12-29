@@ -1389,7 +1389,23 @@ pub fn build_from_json_consuming(
     root: Option<&Path>,
     messages: &mut Diagnostics,
 ) -> Result<Graph> {
-    build_from_json_core(extraction, directed, false, root, messages, true, true)
+    build_from_json_core(
+        extraction, directed, false, root, messages, true, true, true,
+    )
+}
+/// [`build_from_json`] of a saved graph that is only clustered again
+/// (`prune_external_stubs=False`, Graphify 0.9.134, #6258): an external
+/// import node with no edge left stays, as no import is extracted again and
+/// the write guard refuses a graph that lost a node.
+pub fn build_from_saved_json(
+    extraction: &mut Value,
+    directed: bool,
+    root: Option<&Path>,
+    messages: &mut Diagnostics,
+) -> Result<Graph> {
+    build_from_json_core(
+        extraction, directed, false, root, messages, false, true, false,
+    )
 }
 /// `build_from_json` with the multigraph choice explicit: when `multigraph`
 /// is set, edges are keyed by relation so that distinct relations between the
@@ -1414,7 +1430,7 @@ pub fn build_from_json_dedup(
     messages: &mut Diagnostics,
 ) -> Result<Graph> {
     build_from_json_core(
-        extraction, directed, multigraph, root, messages, false, dedup,
+        extraction, directed, multigraph, root, messages, false, dedup, true,
     )
 }
 /// Shared body of [`build_from_json_dedup`] and [`build_owned`]. With
@@ -1423,6 +1439,7 @@ pub fn build_from_json_dedup(
 /// pass `false` and see it exactly as before. `dedup: false` (0.9.77) keeps
 /// distinct non-AST IDs that merely share a file and label; AST twins and
 /// document-file twins still reconcile.
+#[allow(clippy::too_many_arguments)]
 fn build_from_json_core(
     extraction: &mut Value,
     directed: bool,
@@ -1431,6 +1448,7 @@ fn build_from_json_core(
     messages: &mut Diagnostics,
     consume: bool,
     dedup: bool,
+    prune_external_stubs: bool,
 ) -> Result<Graph> {
     if !extraction.is_object() {
         return Err("Expected extraction object".into());
@@ -1456,6 +1474,7 @@ fn build_from_json_core(
         messages,
         consume,
         dedup,
+        prune_external_stubs,
     );
     if let Some(Value::Array(slot)) = extraction.get_mut("edges") {
         *slot = edges;
@@ -1485,6 +1504,7 @@ fn build_core<R: Record, E: EdgeItem<Record = R>>(
     messages: &mut Diagnostics,
     consume: bool,
     dedup: bool,
+    prune_external_stubs: bool,
 ) -> Result<Graph> {
     if extraction.get("hyperedges").is_none()
         && let Some(hyper) = extraction["graph"]["hyperedges"].as_array()
@@ -1704,7 +1724,7 @@ fn build_core<R: Record, E: EdgeItem<Record = R>>(
     // A carried-over stub whose edges now resolve elsewhere is referenced
     // by nothing; a cold build never mints it, and the raw write path drops
     // it too (#5723).
-    if !stub_ids.is_empty() {
+    if prune_external_stubs && !stub_ids.is_empty() {
         let mut members = FxHashSet::default();
         for he in extraction
             .get("hyperedges")
@@ -2422,6 +2442,13 @@ fn add_edges<R: Record, E: EdgeItem<Record = R>>(
             {
                 continue;
             }
+            // A file that both imports a symbol and calls it from module-level
+            // code keeps the call: the call implies the import, not the other
+            // way round (Graphify 0.9.134, #6297).
+            if relation == "imports" && old.get("relation").and_then(Value::as_str) == Some("calls")
+            {
+                continue;
+            }
             if old.get("relation") == attrs.get("relation") {
                 same_relation = Some(same_relation_is_weaker(old, &attrs));
                 if repeats.is_none() {
@@ -2667,6 +2694,7 @@ fn build_combined<R: Record, E: EdgeItem<Record = R>>(
         messages,
         true,
         options.dedup,
+        true,
     )?;
     // Which ids dedup folded into which survivor, for the write guard
     // (Graphify 0.9.101, #4940).

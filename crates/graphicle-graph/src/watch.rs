@@ -2856,7 +2856,10 @@ fn rebuild_unwarmed(path: &Path, options: &RebuildOptions) -> Result<RebuildResu
         let pending = drain_pending(&out);
         let incremental = options.incremental || queued_incremental;
         let full = queued_full || (options.changed_paths.is_none() && !incremental);
-        opts.changed_paths = if full {
+        // Its derived change set already contains this caller's own paths, and
+        // passing them would suppress the derivation the queued request is
+        // waiting for (Graphify 0.9.134, #6153).
+        opts.changed_paths = if full || queued_incremental {
             None
         } else {
             options

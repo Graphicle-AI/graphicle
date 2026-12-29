@@ -115,7 +115,12 @@ use std::{
 /// Objective-C dot receivers; Python submodule imports, local receivers and
 /// module-qualified annotations; and TypeScript static factory returns on
 /// class nodes.
-pub const AST_CACHE_SCHEMA: i64 = 18;
+///
+/// 19 carries the extraction changes of Graphify 0.9.134 to 0.9.137: Dart
+/// function bodies; OCaml definitions by module; PowerShell scope modifiers;
+/// Zig, Rust, Scala and Ruby receivers by type; and bare JavaScript and
+/// TypeScript calls.
+pub const AST_CACHE_SCHEMA: i64 = 19;
 /// Where an AST entry lists the `target_file` stamps that named an existing
 /// file when it was written; a hit whose target is gone is a miss (#4185).
 pub const CACHED_TARGETS_KEY: &str = "_cached_target_files";

@@ -60,7 +60,7 @@ pub fn run(command: &str, a: &Args, out: &mut Output) -> Result<()> {
     // dicts the build rewrote in place (alias folds, id remaps). The build
     // here moves a links-only file's links to `edges` and remaps those.
     let links_moved = truthy(raw.get("links")) && raw.get("edges").is_none();
-    let g = build::build_from_json(&mut raw, directed, None, &mut d)?;
+    let g = build::build_from_saved_json(&mut raw, directed, None, &mut d)?;
     let original_links = if links_moved {
         raw.get("edges")
     } else if truthy(raw.get("links")) {
