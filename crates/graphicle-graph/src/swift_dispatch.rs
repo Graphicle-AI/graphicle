@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.137 (1ecd1cd3), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/swift_dispatch.py
 //! The `.swift` gate over [`crate::interface_dispatch`]: a call through an
 //! injected protocol lands on the requirement, and every conformer's method

@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.137 (1ecd1cd3), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/scip_ingest.py
 //! Native port of Graphify's simplified SCIP JSON ingestion, not SCIP protobuf.
 use crate::security;

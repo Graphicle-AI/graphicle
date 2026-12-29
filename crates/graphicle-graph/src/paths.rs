@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.137 (1ecd1cd3), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/paths.py
 //! Port of graphify/paths.py: durable identity spelling and atomic output helpers.
 pub use crate::security::{DEFAULT_OUT_DIR, OUT_DIR};

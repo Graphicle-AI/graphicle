@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.137 (1ecd1cd3), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/exporters/html.py
 //! Interactive graph view. Browser HTML/JS/CSS remains in its native format;
 //! graph assembly, aggregation, annotation and output are implemented in Rust.

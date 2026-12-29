@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.137 (1ecd1cd3), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/hooks.py
 //! Detached native hook workers. No interpreter discovery or runtime fallback.
 use crate::{Result, hooks::*, paths, watch};

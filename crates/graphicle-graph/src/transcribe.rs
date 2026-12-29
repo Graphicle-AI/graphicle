@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.137 (1ecd1cd3), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/transcribe.py
 //! Port of graphify/transcribe.py. Native orchestration, Whisper and media IO.
 use crate::{Result, build::Diagnostics, dedup_strings::whitespace, paths};

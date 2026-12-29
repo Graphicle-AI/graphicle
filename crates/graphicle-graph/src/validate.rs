@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.137 (1ecd1cd3), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/validate.py
 //! Port of graphify/validate.py at 20a20d30d8e7eef77675651f0199d87f913bd3e7.
 use crate::{

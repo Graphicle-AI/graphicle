@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.137 (1ecd1cd3), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/bitemporal.py
 //! The history of a graph as an indexed SQLite database, for a history too
 //! large to load whole: a question reads the rows it needs. The database is

@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.137 (1ecd1cd3), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/blood.py, graphify/extractors/blood_ts.py
 //! Port of the Blood extractor (Graphify 0.9.135 to 0.9.137): files,
 //! namespaces, functions, types with their methods and variants, constants,

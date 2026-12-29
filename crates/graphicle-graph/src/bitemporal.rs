@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.137 (1ecd1cd3), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/bitemporal.py
 //! The history of a graph (Graphify 0.9.136): a log beside graph.json
 //! (`history.json`) that keeps every fact each folded graph held, on three

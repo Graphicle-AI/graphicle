@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.137 (1ecd1cd3), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/sections.py
 //! The text of a Markdown section, read from its source file (Graphify
 //! 0.9.110, 0391b037; #5385; 1eafd65a).

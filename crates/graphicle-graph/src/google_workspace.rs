@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.137 (1ecd1cd3), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/google_workspace.py
 //! Google Drive shortcut metadata and the optional `gws` export integration.
 use crate::{Result, fsutil, io_compat, process, python_compat};

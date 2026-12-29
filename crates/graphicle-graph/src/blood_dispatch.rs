@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.137 (1ecd1cd3), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/blood_dispatch.py
 //! Qualified calls of Blood code. The extractor keeps the whole dotted path
 //! of a call that is nothing but identifiers (`blood_path`); this pass turns

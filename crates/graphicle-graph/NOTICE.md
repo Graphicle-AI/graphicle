@@ -5,8 +5,8 @@ Apache License, Version 2.0 (`LICENSE`); `NOTICE` carries the notices that
 Apache-2.0 section 4(d) requires. This file describes each adapted source and
 where its licence text is kept.
 
-This package ports Graphify 0.9.133, commit
-`93060102f482ff4c757344187fe51b0192bdc3ad`.
+This package ports Graphify 0.9.137, commit
+`1ecd1cd3829bd02332ef0f11e3ea66ded9602560`.
 Original authors and notices are retained in `licenses/`.
 Adapted implementation files identify the corresponding upstream file.
 

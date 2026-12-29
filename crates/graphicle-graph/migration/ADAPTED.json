@@ -1,6 +1,6 @@
 {
-  "upstream_version": "0.9.133",
-  "upstream_commit": "93060102f482ff4c757344187fe51b0192bdc3ad",
+  "upstream_version": "0.9.137",
+  "upstream_commit": "1ecd1cd3829bd02332ef0f11e3ea66ded9602560",
   "files": {
     "src/affected.rs": [
       "graphify/affected.py"
@@ -375,6 +375,9 @@
     ],
     "src/extractors/rust.rs": [
       "graphify/extractors/rust.py"
+    ],
+    "src/extractors/scala_scopes.rs": [
+      "graphify/extractors/engine.py"
     ],
     "src/extractors/shopify_theme_json.rs": [
       "graphify/extractors/shopify_theme_json.py"

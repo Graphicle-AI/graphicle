@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.137 (1ecd1cd3), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/extractors/solidity.py
 //! Port of graphify/extractors/solidity.py (Graphify 0.9.69, #3716):
 //! contracts, interfaces and libraries with their state, events, errors,

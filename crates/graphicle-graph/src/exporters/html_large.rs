@@ -1,4 +1,4 @@
-// Adapted from Graphify 0.9.133 (93060102), Apache-2.0; see NOTICE.md.
+// Adapted from Graphify 0.9.137 (1ecd1cd3), Apache-2.0; see NOTICE.md.
 // Upstream: graphify/exporters/html_large.py
 //! The Canvas renderer for large graphs (Graphify 0.9.121, 03340395 and
 //! f6d6924d; community sidebar order 0.9.124, ccb36413).

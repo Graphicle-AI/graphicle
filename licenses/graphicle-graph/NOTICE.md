@@ -5,8 +5,8 @@ Apache License, Version 2.0 (`LICENSE`); `NOTICE` carries the notices that
 Apache-2.0 section 4(d) requires. This file describes each adapted source and
 where its licence text is kept.
 
-This package ports Graphify 0.9.95, commit
-`92741d162b2094ffc2fed58cfbd8ee823e9da62c`.
+This package ports Graphify 0.9.137, commit
+`1ecd1cd3829bd02332ef0f11e3ea66ded9602560`.
 Original authors and notices are retained in `licenses/`.
 Adapted implementation files identify the corresponding upstream file.
 
@@ -216,8 +216,9 @@ adapted files, by upstream file, are listed in `migration/ADAPTED.json`.
 
 Graph adjacency stores single-edge groups inline with `smallvec` (MIT or
 Apache-2.0) and uses randomized `foldhash` (Zlib) for internal lookup tables.
-The standalone executable uses `mimalloc` and `libmimalloc-sys` (MIT) as its
-Rust allocator; library consumers retain their own allocator choice. These
+The standalone executable links `mimalloc` and `libmimalloc-sys` (MIT) and, on
+Linux, uses them as its Rust allocator (macOS and Windows use the system
+allocator); library consumers retain their own allocator choice. These
 dependency notices are retained under `licenses/`, with versions in Cargo.lock.
 
 
