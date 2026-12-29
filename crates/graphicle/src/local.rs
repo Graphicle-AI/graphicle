@@ -193,10 +193,25 @@ pub(crate) const SKIPPED_NAMES: &[&str] = &[
     "graphify-out",
 ];
 
+/// The folders of [`SKIPPED_NAMES`] that hold keys or sign-ins. They are
+/// skipped however their name is written; a build folder by its exact name
+/// only, since `Build/` or `Target/` may hold sources.
+const SECRET_FOLDERS: &[&str] = &[
+    ".git",
+    ".ssh",
+    ".aws",
+    ".azure",
+    ".gnupg",
+    ".gcloud",
+    ".codex",
+    ".graphicle",
+];
+
 pub(crate) fn skipped_name(name: &str) -> bool {
-    SKIPPED_NAMES
-        .iter()
-        .any(|skipped| name.eq_ignore_ascii_case(skipped))
+    SKIPPED_NAMES.contains(&name)
+        || SECRET_FOLDERS
+            .iter()
+            .any(|secret| name.eq_ignore_ascii_case(secret))
 }
 
 /// Files a folder sync skips by name: credentials, keys and the session file.
@@ -2393,6 +2408,19 @@ mod tests {
         assert!(!sensitive("notes.md"));
         for dir in [".SSH", ".Aws", ".Gnupg", ".Gcloud", ".GIT"] {
             assert!(skipped_name(dir), "expected skipped: {dir}");
+        }
+    }
+
+    #[test]
+    fn build_folders_are_skipped_by_their_exact_name() {
+        for dir in SKIPPED_NAMES {
+            assert!(skipped_name(dir), "expected skipped: {dir}");
+        }
+        for dir in ["Build", "Dist", "Target", "TARGET", "Venv"] {
+            assert!(!skipped_name(dir), "expected read: {dir}");
+        }
+        for dir in SECRET_FOLDERS {
+            assert!(SKIPPED_NAMES.contains(dir), "not in both lists: {dir}");
         }
     }
 }
