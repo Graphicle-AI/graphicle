@@ -2145,6 +2145,27 @@ fn uninstall_disconnects_and_purges_only_when_confirmed() {
     );
 }
 
+/// A package of a monorepo may link its `.claude` to the top one: setup and
+/// disconnect follow it, as the engine's installer does.
+#[cfg(unix)]
+#[test]
+fn a_package_may_link_its_client_folder_to_the_repositorys() {
+    let m = Machine::new();
+    m.graphicle(&["setup", "--yes", "--no-hooks"]);
+    let package = m.repo.join("packages/a");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::create_dir_all(m.repo.join(".claude")).unwrap();
+    write(&package.join("one.py"), "def one():\n    return 1\n");
+    std::os::unix::fs::symlink("../../.claude", package.join(".claude")).unwrap();
+    m.graphicle_in(&package, &["connect", "claude-code", "--hooks"]);
+    let settings = m.repo.join(".claude/settings.local.json");
+    assert!(read_json(&settings)["hooks"]["Stop"].is_array());
+    assert!(package.join(".claude").is_symlink());
+    m.graphicle_in(&package, &["disconnect"]);
+    let left = std::fs::read_to_string(&settings).unwrap_or_default();
+    assert!(!left.contains("graphicle"), "{left}");
+}
+
 /// A client whose file cannot be read is reported with the entry to paste,
 /// the others are connected, and setup exits with an error that names it;
 /// VS Code's JSONC (comments, trailing commas) is read and edited in place.

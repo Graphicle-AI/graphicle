@@ -80,6 +80,25 @@ pub(crate) fn led_out(folder: &Path, path: &Path) -> Option<String> {
         .err()
 }
 
+/// Where `path`, one of its files in the project folder `folder`, really
+/// lies: inside the project's repository, by the rule of [`led_out`] (a
+/// package of a monorepo may link its `.claude` to the top one). A file
+/// that is itself a link is refused unless `follow_leaf_symlink`.
+pub(crate) fn project_file(
+    folder: &Path,
+    path: &Path,
+    follow_leaf_symlink: bool,
+) -> Result<PathBuf> {
+    if !follow_leaf_symlink && path.is_symlink() {
+        return Err(Error::bad(format!(
+            "Refusing to access symlink {}",
+            path.display()
+        )));
+    }
+    graphicle::path_guard::project_file(folder, path, graphicle::path_guard::Reach::Repository)
+        .map_err(Error::bad)
+}
+
 /// The text of `path`, a file a repository can ship; `None` when it cannot
 /// be read, is no UTF-8 text, or lies behind a link to another computer,
 /// which is not followed.

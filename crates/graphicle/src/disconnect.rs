@@ -307,7 +307,7 @@ fn scan_folder(folder: &Path, client: Option<&str>) -> Vec<Change> {
                 && change.folder.as_deref().is_none_or(|folder| {
                     change.kind == "exclude"
                         || change.kind == "git-hook"
-                        || agent_files::ensure_within_root(
+                        || agent_files::project_file(
                             folder,
                             &change.path,
                             change.kind == "instructions",
