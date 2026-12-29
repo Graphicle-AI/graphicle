@@ -1925,8 +1925,8 @@ fn percent_decode_secret(raw: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&raw[i + 1..i + 3], 16)
+            && let Some(digits) = raw.get(i + 1..i + 3)
+            && let Ok(byte) = u8::from_str_radix(digits, 16)
         {
             out.push(byte);
             i += 3;
@@ -4641,6 +4641,9 @@ mod tests {
             !redacted_encoded.contains("p%40ssword") && !redacted_encoded.contains("p@ssword"),
             "{redacted_encoded}"
         );
+        // A percent sign before a character of several bytes is no escape.
+        let unescaped_url = "postgres://user:%a\u{20ac}pass@localhost/db?sslmode=nonsense";
+        assert!(!redact("failed with %a\u{20ac}pass", unescaped_url).contains("%a\u{20ac}pass"));
         let settings = Settings {
             url: url.into(),
             pool: 2,
