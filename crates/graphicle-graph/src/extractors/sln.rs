@@ -46,15 +46,6 @@ pub fn extract_sln(path: &Path) -> Value {
     let mut edges = Vec::new();
     let mut seen = HashSet::from([file_nid.clone()]);
     let mut guid_to_nid = HashMap::new();
-    let active_root =
-        super::engine::active_scan_root().and_then(|b| fsutil::resolve_missing(&b).ok());
-    let resolved_parent = path.parent().and_then(|p| fsutil::resolve_missing(p).ok());
-    let boundary = match (active_root, resolved_parent) {
-        (Some(root), Some(parent)) if parent.starts_with(&root) => Some(root),
-        (_, Some(parent)) => Some(parent),
-        (Some(root), None) => Some(root),
-        (None, None) => None,
-    };
     for captures in PROJECT.captures_iter(&src) {
         let project_type = captures[1].trim_matches(['{', '}']).to_lowercase();
         let name = &captures[2];
@@ -63,27 +54,20 @@ pub fn extract_sln(path: &Path) -> Value {
         if project_type == SOLUTION_FOLDER_TYPE_GUID {
             continue;
         }
-        let Ok(resolved_project) =
+        let source =
             fsutil::resolve_missing(&path.parent().unwrap_or(Path::new(".")).join(&project))
-        else {
-            continue;
-        };
-        if let Some(b) = &boundary
-            && !resolved_project.starts_with(b)
-        {
-            continue;
-        }
-        let source = {
-            // Windows: `/`-separated like the solution's own node.
-            #[cfg(windows)]
-            {
-                fsutil::path_string(&resolved_project)
-            }
-            #[cfg(not(windows))]
-            {
-                resolved_project.to_string_lossy().into_owned()
-            }
-        };
+                .map(|path| {
+                    // Windows: `/`-separated like the solution's own node.
+                    #[cfg(windows)]
+                    {
+                        fsutil::path_string(&path)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        path.to_string_lossy().into_owned()
+                    }
+                })
+                .unwrap_or(project);
         let nid = make_id([source.as_str()]);
         if !nid.is_empty() && seen.insert(nid.clone()) {
             nodes.push(json!({"id":nid,"label":name,"file_type":"code","source_file":source,"source_location":null}));
