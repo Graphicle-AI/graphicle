@@ -138,7 +138,7 @@ store. A data folder with `postgres.json` is always a PostgreSQL store.
 | `GRAPHICLE_DATABASE_POOL` | `32` | Connections each Graphicle process keeps open to the server at most (2 to 1000). Connections are opened when needed and closed after a minute idle |
 | `GRAPHICLE_DATABASE_STATEMENT_TIMEOUT` | `600` | Seconds one statement may run (`statement_timeout`); `0` for no limit. A session left idle inside a transaction for 10 minutes is ended |
 | `GRAPHICLE_DATABASE_SSLROOTCERT` | system roots | A PEM file of the certificate authorities that sign the server's certificate (libpq's `PGSSLROOTCERT` is read too) |
-| `GRAPHICLE_DATABASE_ALLOW_PLAINTEXT` | unset | `1` allows `sslmode=disable` to a server on another machine |
+| `GRAPHICLE_DATABASE_ALLOW_PLAINTEXT` | unset | `1` allows `sslmode=disable` to a server on another machine. It also lets `graphicle extract --postgres DSN` read the schema of such a server without TLS, which is refused otherwise |
 | `GRAPHICLE_NO_WORKER` | unset | `1` or `true` disables the background workflow worker loop in `graphicle serve` and `graphicle open` (same as `graphicle serve --no-worker`; always off under `--read-only`) |
 | `GRAPHICLE_NO_LINK_DRAIN` | unset | `1` or `true` skips draining workspace-wide `link` jobs locally during `graphicle sync` (same as `graphicle sync --no-link`), `build-graph` and `mcp`, leaving them queued for a dedicated `graphicle worker` |
 

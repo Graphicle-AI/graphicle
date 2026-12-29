@@ -240,8 +240,20 @@ fn quote_conninfo_val(val: &str) -> String {
 /// Validates a PostgreSQL DSN (URI or `key=value`) against unsafe libpq
 /// parameters (`passfile`, `sslkey`, `service`, `options`, etc.), SSRF
 /// metadata/link-local targets, TLS requirements for non-loopback hosts, and
-/// `connect_timeout` bounds (`1..=30` seconds).
+/// `connect_timeout` bounds (`1..=30` seconds). With
+/// `GRAPHICLE_DATABASE_ALLOW_PLAINTEXT=1` it asks for no TLS.
 pub fn validate_pg_dsn(dsn: &str) -> Result<String> {
+    let plaintext = std::env::var(PLAINTEXT_ENV).is_ok_and(|v| v.trim() == "1");
+    validate_pg_dsn_with(dsn, plaintext)
+}
+
+/// The user's leave to read a server on another machine without TLS; the
+/// store's own connection reads the same variable.
+const PLAINTEXT_ENV: &str = "GRAPHICLE_DATABASE_ALLOW_PLAINTEXT";
+const TLS_REQUIRED: &str = "Non-loopback PostgreSQL DSN requires sslmode=require, verify-ca, or verify-full; on a network you trust, set GRAPHICLE_DATABASE_ALLOW_PLAINTEXT=1 to connect without TLS";
+
+/// [`validate_pg_dsn`], with the leave to connect without TLS given.
+pub fn validate_pg_dsn_with(dsn: &str, plaintext: bool) -> Result<String> {
     if dsn.chars().any(|c| c.is_control()) {
         return Err("Refusing control character in PostgreSQL DSN".into());
     }
@@ -311,15 +323,10 @@ pub fn validate_pg_dsn(dsn: &str) -> Result<String> {
                 pairs.push((key, val));
             }
         }
-        if !all_loopback || !saw_host {
+        if !plaintext && (!all_loopback || !saw_host) {
             match sslmode.as_deref() {
                 Some("require" | "verify-ca" | "verify-full") => {}
-                _ => {
-                    return Err(
-                        "Non-loopback PostgreSQL DSN requires sslmode=require, verify-ca, or verify-full"
-                            .into(),
-                    );
-                }
+                _ => return Err(TLS_REQUIRED.into()),
             }
         }
         let bounded_timeout = timeout_secs.unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
@@ -375,15 +382,10 @@ pub fn validate_pg_dsn(dsn: &str) -> Result<String> {
         // Empty host defaults to local Unix socket, which stays on-host.
         all_loopback = true;
     }
-    if !all_loopback {
+    if !plaintext && !all_loopback {
         match sslmode.as_deref() {
             Some("require" | "verify-ca" | "verify-full") => {}
-            _ => {
-                return Err(
-                    "Non-loopback PostgreSQL DSN requires sslmode=require, verify-ca, or verify-full"
-                        .into(),
-                );
-            }
+            _ => return Err(TLS_REQUIRED.into()),
         }
     }
     let bounded_timeout = timeout_secs.unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
