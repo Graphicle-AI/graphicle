@@ -1403,6 +1403,40 @@ fn a_restricted_reader_stores_nothing() {
     assert_eq!(link_rows(&db, false), before);
 }
 
+/// A key that may read every project but not collect links the imports and
+/// gets their result, which says that the documents were left out.
+#[test]
+fn a_reader_links_the_imports_without_the_documents() {
+    let Shared { f, .. } = shared();
+    let reader = f
+        .store
+        .grant(
+            &f.workspace,
+            &f.key,
+            &json!({"role": "reader", "label": "reader"}),
+        )
+        .unwrap();
+    let db = f.store.connect().unwrap();
+    let linked = link_rows(&db, true).len();
+    assert!(linked > 0);
+    for table in ["gf_cross_edges", "gf_cross_unresolved"] {
+        db.execute(&format!("DELETE FROM {table}"), []).unwrap();
+    }
+    let summary = f
+        .store
+        .graph_link_full(&f.workspace, s(&reader, "capability"))
+        .unwrap();
+    assert_eq!(summary["persisted"], true, "{summary}");
+    assert_eq!(
+        summary["documents"],
+        json!({"persisted": false, "skipped": "collect_permission"}),
+        "{summary}"
+    );
+    assert_eq!(link_rows(&db, true).len(), linked);
+    let owner = f.store.graph_link(&f.workspace, &f.key).unwrap();
+    assert!(owner["documents"]["relinked"].is_number(), "{owner}");
+}
+
 // ---------------------------------------------------------------------------
 // Between the projects of a link that is not finished
 

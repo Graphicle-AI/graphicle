@@ -2224,7 +2224,8 @@ impl Store {
     /// Link imports across all repositories of the workspace (`graph.link`),
     /// then run the `link` job's document step now
     /// ([`crate::doc_links::relink`]): its summary, or its error, is the
-    /// result's `documents`.
+    /// result's `documents`. A key without `collect` links the imports alone;
+    /// `documents` then says that they were left out.
     pub fn graph_link(&self, workspace: &str, token: &str) -> Result<Value> {
         self.graph_link_with(workspace, token, crate::import_links::link)
     }
@@ -2245,7 +2246,16 @@ impl Store {
             result["documents"] = json!({"persisted": false, "skipped": "hidden_repositories"});
             return Ok(result);
         }
-        self.authorized_read(workspace, token, "collect", |_, _| Ok(()))?;
+        if let Err(error) = self.authorized_read(workspace, token, "collect", |_, _| Ok(())) {
+            if error.status != axum::http::StatusCode::FORBIDDEN {
+                return Err(error);
+            }
+            // The imports are linked by now, so a key that may still read
+            // gets their result.
+            self.authorized_read(workspace, token, "read", |_, _| Ok(()))?;
+            result["documents"] = json!({"persisted": false, "skipped": "collect_permission"});
+            return Ok(result);
+        }
         result["documents"] =
             match crate::doc_links::relink(self, workspace, &principal, |_| Ok(())) {
                 Ok(summary) => summary,
