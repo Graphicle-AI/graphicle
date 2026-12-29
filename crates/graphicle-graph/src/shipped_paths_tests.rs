@@ -250,6 +250,18 @@ fn a_report_that_is_a_link_is_not_served() {
 }
 
 #[test]
+fn any_project_on_this_computer_is_served() {
+    let p = Project::new();
+    let graph = p.graph("b.py");
+    let other = Project::new();
+    let theirs = other.graph("b.py");
+    let server = crate::serve::Server::new(&graph);
+    let (path, _) = server.select(other.root.to_str()).unwrap();
+    assert_eq!(path, theirs);
+    assert_eq!(server.select(None).unwrap().0, graph);
+}
+
+#[test]
 fn a_project_path_on_another_machine_is_refused() {
     let p = Project::new();
     p.graph("b.py");
