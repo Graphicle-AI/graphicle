@@ -279,54 +279,44 @@ pub fn graphify_name(name: &str) -> bool {
 /// AGENTS.md text (Graphify's own marker): its heading to the line before
 /// the next heading of level 1 or 2 (`# `, `## `) or HTML comment line
 /// (another tool's marker), outside fenced code blocks, without the blank
-/// lines that end it. Whatever follows the section is never part of it.
+/// lines that end it. Whatever follows the section is never part of it. A
+/// fence that is never closed hides neither the section nor its end.
 pub fn graphify_section(text: &str) -> Option<(usize, usize)> {
     let lines: Vec<&str> = text.split('\n').collect();
-    let mut outer_fence: Option<(char, usize)> = None;
-    let mut start = None;
-    for (i, line) in lines.iter().enumerate() {
-        if let Some((mark, run)) = outer_fence {
-            if crate::agent_instructions::is_fence_close(line, mark, run) {
-                outer_fence = None;
-            }
-            continue;
-        }
-        if let Some(open) = crate::agent_instructions::parse_fence_open(line) {
-            outer_fence = Some(open);
-            continue;
-        }
-        if line.trim().eq_ignore_ascii_case("## graphify") {
-            start = Some(i);
-            break;
-        }
-    }
-    let start = start?;
-    let mut fence: Option<(char, usize)> = None;
-    let mut end = lines.len();
-    for (i, line) in lines.iter().enumerate().skip(start + 1) {
-        if let Some((mark, run)) = fence {
-            if crate::agent_instructions::is_fence_close(line, mark, run) {
-                fence = None;
-            }
-            continue;
-        }
-        if let Some(open) = crate::agent_instructions::parse_fence_open(line) {
-            fence = Some(open);
-            continue;
-        }
+    let start = outside_fences(&lines, 0, |line| {
+        line.trim().eq_ignore_ascii_case("## graphify")
+    })?;
+    let mut end = outside_fences(&lines, start + 1, |line| {
         let no_indent = line.trim_start_matches(' ');
         let indent = line.len() - no_indent.len();
-        if (indent <= 3 && (no_indent.starts_with("# ") || no_indent.starts_with("## ")))
+        (indent <= 3 && (no_indent.starts_with("# ") || no_indent.starts_with("## ")))
             || line.trim_start().starts_with("<!--")
-        {
-            end = i;
-            break;
-        }
-    }
+    })
+    .unwrap_or(lines.len());
     while end > start + 1 && lines[end - 1].trim().is_empty() {
         end -= 1;
     }
     Some((start, end))
+}
+
+/// The first line from `from` on that `wanted` accepts, outside fenced code
+/// blocks. When there is none and a fence is still open at the end, the
+/// lines below that fence are searched as plain text.
+fn outside_fences(lines: &[&str], from: usize, wanted: impl Fn(&str) -> bool) -> Option<usize> {
+    let mut fence: Option<(usize, char, usize)> = None;
+    for (i, line) in lines.iter().enumerate().skip(from) {
+        if let Some((_, mark, run)) = fence {
+            if crate::agent_instructions::is_fence_close(line, mark, run) {
+                fence = None;
+            }
+        } else if let Some((mark, run)) = crate::agent_instructions::parse_fence_open(line) {
+            fence = Some((i, mark, run));
+        } else if wanted(line) {
+            return Some(i);
+        }
+    }
+    let (opened, ..) = fence?;
+    (opened + 1..lines.len()).find(|i| wanted(lines[*i]))
 }
 
 /// A Graphify MCP entry in a client's configuration.
@@ -693,5 +683,25 @@ mod tests {
             section("## graphify\nUse it.\n<!-- other:start -->\nOther.\n"),
             "## graphify\nUse it."
         );
+    }
+
+    /// A fence that is never closed hides neither the section below it nor
+    /// the text that follows the section.
+    #[test]
+    fn an_unclosed_fence_hides_neither_the_graphify_section_nor_its_end() {
+        let lines = |text: &str| {
+            graphify_section(text)
+                .map(|(start, end)| text.split('\n').collect::<Vec<_>>()[start..end].join("\n"))
+        };
+        assert_eq!(
+            lines("# Rules\n\n```sh\nmake test\n\n## graphify\nUse it.\n\n## Style\nTabs.\n"),
+            Some("## graphify\nUse it.".into())
+        );
+        assert_eq!(
+            lines("## graphify\nUse it.\n~~~\ngraphify .\n\n## Style\nTabs.\n"),
+            Some("## graphify\nUse it.\n~~~\ngraphify .".into())
+        );
+        // An example in a closed fence is still not the section.
+        assert_eq!(lines("```md\n## graphify\n```\n\n```sh\nmake\n"), None);
     }
 }
