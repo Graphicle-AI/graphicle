@@ -379,3 +379,52 @@ fn sqlite_import_keeps_format_2_namespace_reader_record() {
         .unwrap();
     assert_eq!(format, 2);
 }
+
+/// The first start of a new version changes the tables of a large store, and
+/// builds their indexes, for longer than one statement may otherwise run.
+#[test]
+fn a_migration_is_not_stopped_by_the_statement_timeout() {
+    if !postgres_store() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let folder = dir.path().join("data");
+    let store = Store::open(&folder).unwrap();
+    let digest = |store: &Store| -> String {
+        store
+            .connect()
+            .unwrap()
+            .query_row("SELECT digest FROM store_schema WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let current = digest(&store);
+    // The store of another version, one statement of whose migration takes
+    // longer than the second allowed below.
+    store
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "UPDATE store_schema SET digest='earlier';
+             CREATE FUNCTION slow_step() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_sleep(2); RETURN NEW; END $$;
+             CREATE TRIGGER slow_step BEFORE UPDATE ON store_schema
+             FOR EACH ROW EXECUTE FUNCTION slow_step();",
+        )
+        .unwrap();
+    let opened = std::process::Command::new(env!("CARGO_BIN_EXE_graphicle"))
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("GRAPHICLE_NO_UPDATE_NOTIFIER", "1")
+        .env("GRAPHICLE_DATABASE_STATEMENT_TIMEOUT", "1")
+        .arg("--data-dir")
+        .arg(&folder)
+        .arg("status")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&opened.stderr);
+    assert!(!said.contains("statement timeout"), "{said}");
+    assert_eq!(digest(&store), current, "{said}");
+}

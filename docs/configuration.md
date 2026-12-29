@@ -201,6 +201,12 @@ connection's `application_name` is the command that opened it
 (`graphicle serve`, `graphicle sync`), so `pg_stat_activity` shows which
 process holds the lock.
 
+**Updating a large store.** The first start of a new version changes the
+tables and builds the new indexes in one transaction that holds the write lock
+and has no statement timeout. On a large store this can take minutes, in which
+other processes fail with "database is locked": stop them (`graphicle serve`,
+`graphicle worker` and syncs) before you start the new version.
+
 **Multi-node clusters.** When several hosts share one PostgreSQL schema
 (for example, read/MCP servers on multiple nodes and remote indexing
 runners), run `graphicle serve --no-worker` (or set `GRAPHICLE_NO_WORKER=1`)

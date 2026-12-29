@@ -174,8 +174,8 @@ project.
   the project's folders first. Backups written elsewhere and the project's
   `.graphicle/` folder are outside the data folder: delete them yourself.
   Memories that `memory.import_pack` copied into other projects belong to
-  those projects and stay. A path it refuses (a link, or a backup with
-  another name) is never changed and may still hold the project, so the
+  those projects and stay. A path it refuses (a link, a backup with
+  another name, or one that cannot be read) is never changed and may still hold the project, so the
   offboarding then reports that it is not fully verified.
 - The app retires memories and deletes connectors.
 - To remove everything, delete the data folder ([install.md](install.md#uninstall)).

@@ -323,8 +323,9 @@ fn held(path: &Path, project: &str, scope: &[String], workspace: &str) -> Result
 }
 
 /// The backups in the data folder's `backups` folder that hold a project of
-/// `scope`; links and files outside the data folder are added to `refused`,
-/// files that are not readable Graphicle stores to `skipped`.
+/// `scope`; links, files outside the data folder and Graphicle stores that
+/// cannot be read are added to `refused`, files that are not Graphicle stores
+/// to `skipped`.
 fn backups(
     root: &Path,
     project: &str,
@@ -373,9 +374,23 @@ fn backups(
             refused.push(json!({"path": relative, "reason": reason}));
             continue;
         }
-        let Some(held) = held(&path, project, scope, workspace)? else {
-            skipped.push(json!({"path": relative, "reason": "not a readable Graphicle store"}));
-            continue;
+        let held = match held(&path, project, scope, workspace) {
+            Ok(Some(held)) => held,
+            Ok(None) => {
+                skipped.push(json!({"path": relative, "reason": "not a readable Graphicle store"}));
+                continue;
+            }
+            // Read-only mode refuses the whole plan. A damaged backup may
+            // still hold the project: it is named and never changed, and the
+            // others are still planned.
+            Err(error) if crate::db::read_only() => return Err(error),
+            Err(error) => {
+                refused.push(json!({
+                    "path": relative,
+                    "reason": format!("cannot be read: {}", error.message),
+                }));
+                continue;
+            }
         };
         if held.ids.is_empty() {
             continue;

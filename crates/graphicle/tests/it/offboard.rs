@@ -603,3 +603,48 @@ fn a_restore_again_replaces_its_own_unfinished_store_but_never_a_running_one() {
         .unwrap();
     assert_eq!(gone, 0);
 }
+
+/// A backup that is a store but cannot be read is named as refused, because it
+/// may still hold the project; the project is removed from the others.
+#[test]
+fn offboarding_names_a_damaged_backup_and_cleans_the_others() {
+    crate::edition_setup();
+    let mut f = Fixture::new();
+    let id = f.project("client-a", "zebracorn-alpha-7731");
+    f.drain();
+    let backup = f
+        .store
+        .backup(&offboard::backup_path(&f.store).unwrap())
+        .unwrap();
+    let kept = PathBuf::from(s(&backup, "path"));
+    let name = format!(
+        "{}/{}",
+        offboard::BACKUPS,
+        kept.file_name().unwrap().to_str().unwrap()
+    );
+    // A store whose table of projects has lost a column.
+    let damaged = kept.with_file_name("damaged.sqlite3");
+    rusqlite::Connection::open(&damaged)
+        .unwrap()
+        .execute_batch("CREATE TABLE repo_projects(id TEXT PRIMARY KEY);")
+        .unwrap();
+    let damaged_sha = sha(&damaged);
+
+    let plan = offboard::plan(&f.store, &f.session, &id).unwrap();
+    assert_eq!(plan["blocked"], false, "{plan:#}");
+    assert_eq!(paths(&plan["backups"]), vec![name], "{plan:#}");
+    assert_eq!(
+        paths(&plan["refused"]),
+        vec![format!("{}/damaged.sqlite3", offboard::BACKUPS)],
+        "{plan:#}"
+    );
+    assert!(
+        s(&plan["refused"][0], "reason").starts_with("cannot be read: "),
+        "{plan:#}"
+    );
+    let done = offboard::apply(&f.store, &f.session, &id, s(&plan, "plan_hash")).unwrap();
+    assert_eq!(done["backups"][0]["verified"], true, "{done:#}");
+    assert_eq!(done["verified"], false, "{done:#}");
+    assert!(!f.exists(&id));
+    assert_eq!(sha(&damaged), damaged_sha);
+}

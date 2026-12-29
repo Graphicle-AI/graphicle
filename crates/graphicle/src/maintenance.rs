@@ -502,7 +502,11 @@ impl Store {
             // The passage index keeps the terms of files that changed or went
             // away until it is merged: merged outside the write transaction
             // so segment merging never holds the store write lock.
-            crate::passage_index::merge_store(self, &identifier)?;
+            // The prune is committed by now: its receipt is returned
+            // whatever happens to the merge, which a later one does again.
+            if let Err(error) = crate::passage_index::merge_store(self, &identifier) {
+                result["passage_index"] = json!({"error": error.message});
+            }
         }
         if result.get("receipt").is_some() {
             // After commit, flush the deleted pages' old images out of the WAL.

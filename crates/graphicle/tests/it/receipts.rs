@@ -172,6 +172,55 @@ fn storage_prune_signs_a_receipt_for_removed_snapshots_and_objects() {
     assert!(again.get("receipt").is_none(), "{again}");
 }
 
+/// The prune is committed before the passage index is merged: when the merge
+/// fails, the receipt is still returned, with the merge's error beside it.
+#[test]
+fn storage_prune_returns_its_receipt_when_the_passage_index_cannot_be_merged() {
+    let f = Fixture::new();
+    let root = f._dir.path().join("folder");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut session = local::Session {
+        workspace: f.workspace.clone(),
+        capability: f.key.clone(),
+        project: Some(f.repo.clone()),
+    };
+    for day in ["Monday", "Tuesday"] {
+        std::fs::write(
+            root.join("notes.md"),
+            format!("The on-call rotation changes every {day}.\n"),
+        )
+        .unwrap();
+        local::sync(&f.store, &mut session, &root, Some(&f.repo)).unwrap();
+    }
+    // A number whose last byte is missing.
+    let damaged = f
+        .store
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE am_passage_terms SET postings=? WHERE repository_id=?",
+            graphicle_runtime::params![vec![0x80u8], f.repo],
+        )
+        .unwrap();
+    assert!(damaged > 0, "the project has a passage index");
+    let pruned = f
+        .store
+        .maintain(
+            &f.workspace,
+            &f.key,
+            "storage.prune",
+            &f.args(json!({"keep_snapshots": 1})),
+        )
+        .unwrap();
+    let receipt = &pruned["receipt"];
+    assert_eq!(receipt["operation"], "storage.prune", "{pruned:#}");
+    assert_eq!(f.verify(receipt)["complete"], true);
+    assert!(
+        s(&pruned["passage_index"], "error").contains("corrupt"),
+        "{pruned:#}"
+    );
+}
+
 #[test]
 fn source_retention_forgets_exactly_the_previewed_documents() {
     let f = Fixture::new();

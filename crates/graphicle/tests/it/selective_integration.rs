@@ -223,6 +223,16 @@ fn test_files_follow_the_code_unless_the_question_names_tests() {
         Some("file:tests/test_parser.py"),
         "{kept:?}"
     );
+    // A test named only in a part the query leaves out (here a web address)
+    // does not count.
+    let linked = "how does parse_header split a raw header https://ci.example.com/runs/test_parser";
+    let (code_first, report) = files(linked, None);
+    assert_eq!(report["question_names_tests"], false, "{report}");
+    assert_eq!(
+        code_first.first().map(String::as_str),
+        Some("file:parser.py"),
+        "{code_first:?}"
+    );
     assert!(
         query::context(
             &snap,

@@ -332,7 +332,7 @@ are the ones `graphicle sync` or `graph_link` last recorded.
 | `prepare_memory_refresh` | Prepares current evidence for updating a memory |
 | `workflow_status` | Shows queued jobs and their model usage |
 | `graph_episodes`, `graph_as_of`, `graph_history_stats` | Read the project's recorded code-graph history and its storage |
-| `graph_link` | Links imports across the workspace's repositories, then recomputes the links from documents to the code they name. Only the projects that changed, or that import from a project whose exports changed, are linked again (`relinked`); the others keep their links (`reused`) |
+| `graph_link` | Links imports across the workspace's repositories, then recomputes the links from documents to the code they name. Only the projects that changed, or that import from a project whose exports changed, are linked again (`relinked`); the others keep their links (`reused`). A key without `collect` links the imports only |
 | `prepare_observations` | Prepares source excerpts so the agent's own model can propose facts |
 | `session_timeline` | Browses captured Claude Code and Codex turns |
 | `query_graph` | Searches the code graph breadth-first or depth-first around a question and returns the relevant nodes and edges |
