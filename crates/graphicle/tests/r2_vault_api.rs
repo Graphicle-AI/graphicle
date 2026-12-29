@@ -1257,6 +1257,87 @@ async fn m3a_request_time_hosted_ssrf_and_local_inference_enforcement() {
     }
 }
 
+/// A server that accepts connections, counts them and answers none.
+fn counting_listener() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = reached.clone();
+    std::thread::spawn(move || {
+        for _ in listener.incoming() {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    (url, reached)
+}
+
+/// Hosted mode's address rule is for what a workspace supplies. The model
+/// of whoever runs the server may be on loopback or a private network, and
+/// a workspace cannot claim that its own profile is theirs.
+#[tokio::test]
+async fn hosted_mode_calls_the_operators_own_loopback_model_and_no_workspaces() {
+    let _guard = HOSTED_TEST_LOCK.lock().await;
+    let _reset = ResetHostedMode;
+    model::set_hosted_mode(false);
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let ws = store.create_workspace("Hosted").unwrap();
+    let (w, cap) = (s(&ws, "id").to_string(), s(&ws, "capability").to_string());
+    let (url, reached) = counting_listener();
+    let profile = json!({"protocol": "chat", "base_url": url, "model": "m"});
+    let file = dir.path().join("models.json");
+    std::fs::write(
+        &file,
+        json!({"default_model": "own", "models": {
+            "own": profile,
+            "private": {"protocol": "chat", "base_url": "https://10.0.0.5/v1", "model": "m"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    model::set_hosted_mode(true);
+    let base = model::Config::load(Some(&file)).unwrap();
+    let config = settings::configuration(&store, &w, &base).unwrap();
+    let client = model::client().unwrap();
+    let embed = async |profile: &model::Profile| {
+        model::embed_role(&client, profile, &["hello".to_string()], None, false)
+            .await
+            .unwrap_err()
+            .message
+    };
+    let count = || reached.load(std::sync::atomic::Ordering::SeqCst);
+    let refusal = embed(&config.models["own"]).await;
+    assert!(!refusal.contains("Hosted mode"), "{refusal}");
+    assert!(count() >= 1, "the operator's model was not called");
+
+    // The same address, stored by a workspace: refused when it is stored,
+    // when it is read, and when it is called.
+    let stored = json!({"name": "mine", "profile": profile});
+    let before = count();
+    let error = settings::configure(&store, &w, &cap, &base, &stored).unwrap_err();
+    assert!(error.message.contains("Hosted mode"), "{}", error.message);
+    model::set_hosted_mode(false);
+    settings::configure(&store, &w, &cap, &base, &stored).unwrap();
+    let earlier = settings::configuration(&store, &w, &base).unwrap();
+    model::set_hosted_mode(true);
+    let error = settings::configuration(&store, &w, &base).err().unwrap();
+    assert!(error.message.contains("Hosted mode"), "{}", error.message);
+    let refusal = embed(&earlier.models["mine"]).await;
+    assert!(refusal.contains("Hosted mode"), "{refusal}");
+    assert_eq!(count(), before, "a workspace's address was called");
+
+    // Where a profile comes from is not a field that input can set.
+    let mut forged = profile.clone();
+    forged["operator"] = json!(true);
+    assert!(serde_json::from_value::<model::Profile>(forged).is_err());
+    assert!(
+        serde_json::to_value(&config.models["own"])
+            .unwrap()
+            .get("operator")
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn owns_a_workspace_gate_denies_unauthenticated_and_allows_owner_or_instance_secret() {
     let _hosted_guard = HOSTED_TEST_LOCK.lock().await;

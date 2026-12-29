@@ -128,6 +128,11 @@ def make_guard(allowed, get_driver):
                 driver.blocked += 1
             route.abort()
             return
+        # An event stream has no end, so it cannot be fetched whole and checked first. Chromium follows its
+        # redirects itself.
+        if getattr(route.request, "resource_type", None) == "eventsource":
+            route.continue_()
+            return
         try:
             response = route.fetch(max_redirects=0)
         except Exception:

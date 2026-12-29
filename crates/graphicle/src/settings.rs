@@ -18,7 +18,7 @@ fn load_configuration(
     base: &model::Config,
     strip_db_tokenizer: bool,
 ) -> Result<model::Config> {
-    let mut config = base.clone();
+    let mut config = base.clone().owned();
     for row in rows(
         &store.connect()?,
         "SELECT * FROM am_model_profiles WHERE workspace_id=? ORDER BY name",
@@ -47,8 +47,9 @@ pub fn configuration(
     base: &model::Config,
 ) -> Result<model::Config> {
     if ignore_db_profiles() {
-        base.validate()?;
-        return Ok(base.clone());
+        let config = base.clone().owned();
+        config.validate()?;
+        return Ok(config);
     }
     load_configuration(store, workspace, base, true)
 }

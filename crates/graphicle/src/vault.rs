@@ -95,6 +95,23 @@ impl Store {
         }
     }
     pub fn save_secret(&self, workspace: &str, name: &str, value: &str) -> Result<String> {
+        let counted = !name.starts_with("oauth-verifier:") && !name.starts_with("oauth-config:");
+        self.seal_secret(workspace, name, value, counted)
+    }
+    /// [`Store::save_secret`] for a value that takes the place of a stored
+    /// one, which its caller deletes next: the workspace's credential limit
+    /// does not apply. The provider has issued the new token by now, and may
+    /// have ended the old one, so refusing it would lose the connection.
+    pub(crate) fn renew_secret(&self, workspace: &str, name: &str, value: &str) -> Result<String> {
+        self.seal_secret(workspace, name, value, false)
+    }
+    fn seal_secret(
+        &self,
+        workspace: &str,
+        name: &str,
+        value: &str,
+        counted: bool,
+    ) -> Result<String> {
         if value.is_empty() || value.len() > 32768 {
             return Err(Error::bad("Credential must contain 1–32768 bytes"));
         }
@@ -117,7 +134,7 @@ impl Store {
             )
             .map_err(|_| Error::bad("Credential encryption failed"))?;
         self.transaction(|db| {
-            if !name.starts_with("oauth-verifier:") && !name.starts_with("oauth-config:") {
+            if counted {
                 let count: i64 = db.query_row(
                     "SELECT COUNT(*) FROM am_secrets WHERE workspace_id=? AND name NOT LIKE 'oauth-verifier:%' AND name NOT LIKE 'oauth-config:%'",
                     [workspace],

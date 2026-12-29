@@ -415,9 +415,16 @@ pub fn router(app: App) -> Router {
             "/mcp/{workspace}/{repository}",
             post(mcp_http).layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
         )
-        // Inside the layers below: extension routes keep the body limit, the
+        .layer(middleware::from_fn(time_limit))
+        // Inside the layers below: extension routes keep the
         // request meter and the host, origin and browser-session boundary.
-        .merge(crate::extension::installed().routes())
+        // A body limit an extension sets on its own route is the one applied.
+        .merge(
+            crate::extension::installed()
+                .routes()
+                .layer(middleware::from_fn(long_time_limit))
+                .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(middleware::from_fn_with_state(
             app.clone(),
@@ -513,6 +520,56 @@ async fn admission(State(app): State<App>, request: Request<Body>, next: Next) -
         Err(error) => error.into_response(),
     }
 }
+/// Seconds a request may take: `GRAPHICLE_HTTP_TIMEOUT_SECS` for every route,
+/// else five minutes, or an hour for a route whose work grows with the
+/// project. The work goes on after the limit, so a client that then tries
+/// again starts it twice.
+fn time_limit_secs(long: bool, configured: Option<&str>) -> u64 {
+    configured
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|secs| secs.clamp(10, 3600))
+        .unwrap_or(if long { 3600 } else { 300 })
+}
+/// Whether the core route `pattern` projects, syncs, exports, imports or
+/// deletes what a project or namespace holds, or runs any operation.
+fn long_route(pattern: &str) -> bool {
+    pattern.starts_with("/mcp/")
+        || [
+            "/command",
+            "/commands",
+            "/graph/project",
+            "/graph/link",
+            "/export",
+            "/import",
+            "/delete",
+        ]
+        .iter()
+        .any(|end| pattern.ends_with(end))
+}
+async fn time_limit(request: Request<Body>, next: Next) -> Response {
+    let long = request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|path| long_route(path.as_str()));
+    within_time(long, request, next).await
+}
+/// [`time_limit`] for an extension's routes, whose work the core cannot tell.
+async fn long_time_limit(request: Request<Body>, next: Next) -> Response {
+    within_time(true, request, next).await
+}
+async fn within_time(long: bool, request: Request<Body>, next: Next) -> Response {
+    let configured = std::env::var("GRAPHICLE_HTTP_TIMEOUT_SECS").ok();
+    let limit = Duration::from_secs(time_limit_secs(long, configured.as_deref()));
+    tokio::time::timeout(limit, next.run(request))
+        .await
+        .unwrap_or_else(|_| {
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(json!({"error":"Request timed out"})),
+            )
+                .into_response()
+        })
+}
 async fn boundary(State(app): State<App>, mut request: Request<Body>, next: Next) -> Response {
     // This header is internal only; untrusted HTTP clients cannot supply session authority.
     request.headers_mut().remove("x-graphicle-browser-session");
@@ -603,32 +660,22 @@ async fn boundary(State(app): State<App>, mut request: Request<Body>, next: Next
         .map(|n| n.clamp(16, 4096))
         .unwrap_or(256);
     let semaphore = IN_FLIGHT.get_or_init(|| tokio::sync::Semaphore::new(max_concurrent));
-    let Ok(Ok(_permit)) = tokio::time::timeout(Duration::from_secs(5), semaphore.acquire()).await
-    else {
+    // A busy server still tells a health check that it is up.
+    let _permit = if request.uri().path() == "/health" {
+        None
+    } else if let Ok(Ok(permit)) =
+        tokio::time::timeout(Duration::from_secs(5), semaphore.acquire()).await
+    {
+        Some(permit)
+    } else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error":"Server is busy; retry shortly"})),
         )
             .into_response();
     };
-    let timeout_secs = std::env::var("GRAPHICLE_HTTP_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(|n| n.clamp(10, 3600))
-        .unwrap_or(300);
     let hosted = app.public_origin.is_some();
-    let Ok(mut result) = tokio::time::timeout(
-        Duration::from_secs(timeout_secs),
-        model::scope_hosted_mode(hosted, next.run(request)),
-    )
-    .await
-    else {
-        return (
-            StatusCode::GATEWAY_TIMEOUT,
-            Json(json!({"error":"Request timed out"})),
-        )
-            .into_response();
-    };
+    let mut result = model::scope_hosted_mode(hosted, next.run(request)).await;
     let headers = result.headers_mut();
     headers.insert(
         header::CACHE_CONTROL,
@@ -652,18 +699,19 @@ fn session_cookie_name(hosted: bool) -> &'static str {
         "graphicle_session"
     }
 }
-fn oauth_cookie_spec(public_origin: Option<&str>) -> (&'static str, &'static str, &'static str) {
+/// The cookie that binds the OAuth sign-ins open in a browser to it, and its
+/// attributes. Its path is `/`, so that a second start sees it and keeps its
+/// value: the callback of the first one is still accepted.
+fn oauth_cookie_spec(public_origin: Option<&str>) -> (&'static str, &'static str) {
     if public_origin.is_some_and(|origin| origin.starts_with("https://")) {
         (
             "__Host-graphicle_oauth",
             "HttpOnly; SameSite=Lax; Path=/; Max-Age=600; Secure",
-            "HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure",
         )
     } else {
         (
             "graphicle_oauth",
-            "HttpOnly; SameSite=Lax; Path=/oauth/callback; Max-Age=600",
-            "HttpOnly; SameSite=Lax; Path=/oauth/callback; Max-Age=0",
+            "HttpOnly; SameSite=Lax; Path=/; Max-Age=600",
         )
     }
 }
@@ -1534,9 +1582,19 @@ async fn oauth_start(
         .clone()
         .unwrap_or_else(|| format!("http://{host}"));
     let redirect = format!("{origin}/oauth/callback/{provider}");
-    let mut raw = [0u8; 32];
-    OsRng.fill_bytes(&mut raw);
-    let nonce = URL_SAFE_NO_PAD.encode(raw);
+    let (cookie_name, cookie_attrs) = oauth_cookie_spec(app.public_origin.as_deref());
+    let nonce = cookie(&headers, cookie_name)
+        .filter(|open| {
+            URL_SAFE_NO_PAD
+                .decode(open)
+                .is_ok_and(|raw| raw.len() == 32)
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let mut raw = [0u8; 32];
+            OsRng.fill_bytes(&mut raw);
+            URL_SAFE_NO_PAD.encode(raw)
+        });
     let initiator_hash = graphicle_memory::text::sha256(nonce.as_bytes());
     let payload = crate::product::blocking(move || {
         crate::oauth::start_with_initiator(
@@ -1549,7 +1607,6 @@ async fn oauth_start(
         )
     })
     .await?;
-    let (cookie_name, cookie_attrs, _) = oauth_cookie_spec(app.public_origin.as_deref());
     let mut response = Json(payload).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
@@ -1567,7 +1624,7 @@ async fn oauth_callback(
     if args.contains_key("error") {
         return Err(Error::bad("Provider declined account connection"));
     }
-    let (cookie_name, _, clear_attrs) = oauth_cookie_spec(app.public_origin.as_deref());
+    let (cookie_name, _) = oauth_cookie_spec(app.public_origin.as_deref());
     let nonce = cookie(&headers, cookie_name).ok_or_else(Error::denied)?;
     let initiator_hash = graphicle_memory::text::sha256(nonce.as_bytes());
     crate::oauth::callback_with_initiator(
@@ -1579,17 +1636,13 @@ async fn oauth_callback(
         Some(&initiator_hash),
     )
     .await?;
-    let mut response = (
+    // The cookie stays until it expires: another sign-in may still be open. Each
+    // connection request is used once all the same.
+    Ok((
         [("content-type", "text/html; charset=utf-8")],
         "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Account connected — Graphicle</title><h1>Account connected</h1><p>Your credential is encrypted in this workspace.</p><p><a href=/>Return to Graphicle</a></p></html>",
     )
-        .into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        header::HeaderValue::from_str(&format!("{cookie_name}=; {clear_attrs}"))
-            .map_err(|_| Error::denied())?,
-    );
-    Ok(response)
+        .into_response())
 }
 /// Every operation `command` and `command_async` serve themselves. An
 /// extension may not claim one of these, except the overridable ones
@@ -3562,5 +3615,31 @@ mod operation_table_tests {
             .await
             .unwrap_err();
         assert_eq!(error.message, unsupported);
+    }
+}
+
+#[cfg(test)]
+mod time_limit_tests {
+    use super::*;
+
+    #[test]
+    fn work_that_grows_with_a_project_has_an_hour() {
+        let limit = |pattern, configured| time_limit_secs(long_route(pattern), configured);
+        for long in [
+            "/mcp/{workspace}/{repository}",
+            "/api/workspaces/{workspace}/repositories/command",
+            "/v1/workspaces/{workspace}/repos/{repository}/commands",
+            "/api/workspaces/{workspace}/repositories/{repository}/graph/project",
+            "/api/workspaces/{workspace}/memory-namespaces/{namespace}/export",
+            "/api/workspaces/{workspace}/memory-namespaces/{namespace}/import",
+        ] {
+            assert_eq!(limit(long, None), 3600, "{long}");
+            assert_eq!(limit(long, Some("600")), 600, "{long}");
+        }
+        for short in ["/", "/health", "/api/workspaces/{workspace}"] {
+            assert_eq!(limit(short, None), 300, "{short}");
+            assert_eq!(limit(short, Some("not a number")), 300, "{short}");
+            assert_eq!(limit(short, Some("1")), 10, "{short}");
+        }
     }
 }

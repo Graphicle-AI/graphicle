@@ -111,7 +111,7 @@ pub fn fingerprint(profile: &Profile) -> Result<String> {
     Ok(graphicle_memory::text::sha256(&data))
 }
 pub fn validate(profile: &Profile) -> Result<()> {
-    validate_for_mode(profile, crate::model::is_hosted())
+    validate_for_mode(profile, crate::model::is_hosted() && !profile.operator)
 }
 pub fn validate_for_hosted(profile: &Profile) -> Result<()> {
     validate_for_mode(profile, true)
@@ -294,7 +294,7 @@ mod cpu {
         Ok(())
     }
     fn load(profile: &Profile) -> Result<Shared> {
-        let dir = checked_directory(profile, crate::model::is_hosted())?;
+        let dir = checked_directory(profile, crate::model::is_hosted() && !profile.operator)?;
         reject_symlink(&dir)?;
         let dir = dir
             .canonicalize()

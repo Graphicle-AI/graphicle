@@ -302,23 +302,64 @@ When serving a team with `graphicle serve --public-origin URL` (see
   outbound hosted model, OAuth, connector, Qdrant vector, and Neo4j HTTP
   requests pin those validated DNS addresses (`resolve_to_addrs`);
   `worker.configure` uses `distributed::validate` (`rediss://` or loopback
-  `redis://`).
+  `redis://`). The rule is for addresses that a workspace supplies, wherever
+  the call is made: in a request or in a background job. The model profiles
+  and `connector_endpoints` of the operator's own `models.json` keep the
+  ordinary rule, so a model on loopback or on your private network works on a
+  hosted server. So does a workspace's profile whose host is listed in
+  `GRAPHICLE_PROVIDER_HTTP_HOSTS` or `GRAPHICLE_PROVIDER_HTTP_KEY_HOSTS`.
+- **Separate worker processes:** `graphicle worker` cannot see that the server
+  beside it runs with `--public-origin`. Start it with `GRAPHICLE_HOSTED=1`
+  (or `true`), and it applies the same rule to the addresses that workspaces
+  supplied. Without it the worker follows the ordinary rule. Any other value
+  than `1`, `true`, `0` or `false` is refused.
 - **Local ONNX models (`local-inference`):** In `--public-origin` mode,
-  `local_onnx` profiles require `GRAPHICLE_MODEL_DIR` to name the approved
+  a workspace's `local_onnx` profiles require `GRAPHICLE_MODEL_DIR` to name the approved
   model root directory; Graphicle confines `file://` model directories inside
-  it and refuses symbolic links on `MODEL.json` and model assets.
+  it. In every mode it refuses a model directory, `MODEL.json` or model
+  asset that is a symbolic link: name the real directory, and copy the files
+  out of a cache that links to them.
 - **Operator-locked profiles:** Set `GRAPHICLE_IGNORE_DB_PROFILES=1` (or
   `true`) to ignore workspace-stored model profiles (`am_model_profiles`) so
   only the operator's `models.json` and environment settings apply (for
   example in CI runners). `Profile.tokenizer` cannot be set through HTTP
   `model.configure`.
-- **Distributed Redis/Valkey queues:** `queue.namespace` is bound to one
-  workspace and repository (cross-workspace collisions are rejected), Redis
-  Streams are scoped by `model_key`, and request/reply envelopes carry
+- **Distributed Redis/Valkey queues:** On one Redis server and database,
+  `queue.namespace` belongs to one workspace, whose projects may share it and
+  its workers. Redis Streams are scoped by `model_key`, and request/reply envelopes carry
   HMAC-SHA256 authentication. Workers started with
   `graphicle redis-worker --queue-config FILE` read the queue config safely
   without following symbolic links and read the queue password from
   `GRAPHICLE_REDIS_PASSWORD` (distinct from provider API keys).
+  - *One password or two:* the key that signs the envelopes comes from the
+    queue password. If the coordinator and its workers use Redis users with
+    different passwords, set `GRAPHICLE_REDIS_HMAC_KEY` to the same long random
+    value on all of them, or every envelope is refused. With it, someone who
+    knows only a Redis password cannot make a request or an answer.
+  - *Redis permissions*, on the keys that start with the namespace: the
+    coordinator needs `SET`, `GETDEL`, `DEL`, `XLEN`, `XADD`, `XINFO|GROUPS`,
+    `MULTI` and `EXEC`; a worker needs `SET`, `SETEX`, `GET`, `EXISTS`, `DEL`,
+    `EVAL`, `XGROUP|CREATE`, `XGROUP|DELCONSUMER`, `XREADGROUP`, `XAUTOCLAIM`,
+    `XACK`, `XDEL`, `MULTI` and `EXEC`. A worker that may not store an answer
+    stops when it starts, before it takes a request.
+  - *Upgrades:* requests now wait in one stream for each model profile, so a
+    coordinator and workers of 0.1.29 or earlier do not work with later ones.
+    Let the queue run empty, then upgrade and restart them all together. A job
+    whose model profile no worker serves fails after about ten seconds and
+    says so; the two profiles must have the same settings.
+- **Credentials per workspace:** a workspace stores at most 256 credentials,
+  the tokens of its connected accounts included. Past that, a new one is
+  refused until another is removed; renewing a connected account's tokens is
+  not.
+- **Requests at once and their time** (on a server of any kind):
+  `GRAPHICLE_HTTP_MAX_CONCURRENT` (16 to 4096, default 256) is how many
+  requests the server works on at once. A further one waits up to five
+  seconds, then gets status 503; `/health` always answers.
+  `GRAPHICLE_HTTP_TIMEOUT_SECS` (10 to 3600) is how long any request may take
+  before it gets status 504. Without it the limit is five minutes, and one
+  hour for MCP, project commands, graph projection and linking, memory
+  export, import and deletion, and the routes of an extension. The work goes
+  on after a 504, so look at its result before you send the request again.
 
 ## Models
 
@@ -1100,7 +1141,9 @@ run some of them in another process, start the server with `--jobs`, or set
 
 `graphicle worker` works on the same data folder and runs until it is stopped;
 `graphicle worker --once` runs one job, and after a `link` job also the one
-that came in meanwhile. `graphicle sync` runs the graph jobs of the project it
+that came in meanwhile. Beside a server with `--public-origin`, start it with
+`GRAPHICLE_HOSTED=1`
+([Hosted server](#hosted-server-and-distributed-workers)). `graphicle sync` runs the graph jobs of the project it
 syncs whatever the setting says. A `POST …/graph/link` request and the
 `graph_link` tool link in the process that answers them.
 

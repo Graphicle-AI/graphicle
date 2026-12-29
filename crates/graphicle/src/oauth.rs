@@ -551,7 +551,7 @@ async fn refresh_as(
     let permission = permission.to_owned();
     let identifier = identifier.to_owned();
     crate::product::blocking(move || {
-        let access = store.save_secret(
+        let access = store.renew_secret(
             &workspace,
             &format!("{name}:access"),
             &access(&response, &name)?,
@@ -559,7 +559,7 @@ async fn refresh_as(
         let token_metadata = token_fields(&response, &name);
         let renewed = token_metadata["refresh_token"]
             .as_str()
-            .map(|v| store.save_secret(&workspace, &format!("{name}:refresh"), v))
+            .map(|v| store.renew_secret(&workspace, &format!("{name}:refresh"), v))
             .transpose()?;
         let expires = token_metadata["expires_in"]
             .as_i64()

@@ -64,6 +64,27 @@ pub struct Profile {
     /// (UTC) reaches this, in US dollars at the configured price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cost_per_day: Option<f64>,
+    /// Whether the profile comes from the configuration of whoever runs this
+    /// program ([`Config::owned`]), not from a workspace. Never read from
+    /// input nor written out, so that a workspace cannot claim it.
+    #[serde(skip)]
+    pub(crate) operator: bool,
+}
+impl Profile {
+    /// Whether hosted mode's address rule applies to the profile: in hosted
+    /// mode, to every profile a workspace supplied, unless its host is one
+    /// that the operator lists for model profiles ([`operator_lists`]).
+    pub(crate) fn hosted_rule(&self) -> Result<bool> {
+        Ok(is_hosted() && !self.operator && !operator_lists(&self.base_url)?)
+    }
+    /// The client for a call to the profile's address: under the hosted rule
+    /// one pinned to the addresses just checked, else `default`.
+    fn client(&self, timeout: Duration, default: &reqwest::Client) -> Result<reqwest::Client> {
+        if self.hosted_rule()? {
+            return client_for_hosted(&checked_url_for(&self.base_url, true)?, timeout);
+        }
+        Ok(default.clone())
+    }
 }
 /// Prices in US dollars per million tokens: input, output and, when the
 /// provider discounts them, cached input tokens.
@@ -146,7 +167,7 @@ pub async fn count_input_tokens(
         }
     }
     let default = client_with_timeout(COUNT_TIMEOUT)?;
-    let client = client_for_hosted_or_default(&p.base_url, COUNT_TIMEOUT, &default)?;
+    let client = p.client(COUNT_TIMEOUT, &default)?;
     let counted = Value::Object(counted);
     let response = request(&client, p, "responses/input_tokens", credential, &counted)?
         .send()
@@ -325,9 +346,18 @@ impl Config {
                 worker_concurrency: 1,
                 ..Self::default()
             }
-        };
+        }
+        .owned();
         config.validate()?;
         Ok(config)
+    }
+    /// This configuration as that of whoever runs this program: its profiles
+    /// keep the ordinary address rule in hosted mode ([`Profile::hosted_rule`]).
+    pub(crate) fn owned(mut self) -> Self {
+        for profile in self.models.values_mut() {
+            profile.operator = true;
+        }
+        self
     }
     pub fn validate(&self) -> Result<()> {
         for (kind, endpoint) in &self.connector_endpoints {
@@ -473,7 +503,8 @@ impl Config {
             if p.protocol == "local_onnx" {
                 crate::local_inference::validate(p)?;
             } else {
-                let url = provider_url(&p.base_url, p.key_env.is_some())?;
+                let url =
+                    provider_url_for(&p.base_url, p.key_env.is_some(), is_hosted() && !p.operator)?;
                 if p.key_env.is_some() && url.scheme() == "http" && !loopback(&url) {
                     clear_text_key = url.host_str().map(str::to_string);
                 }
@@ -676,7 +707,12 @@ fn http_hosts(variable: &str, value: &str) -> Result<Vec<String>> {
 /// exactly. A profile that sends a credential (`key_env`) uses plain HTTP off
 /// loopback only to a host that [`PROVIDER_HTTP_KEY_HOSTS`] lists.
 pub fn provider_url(value: &str, credential: bool) -> Result<url::Url> {
-    if is_hosted() {
+    provider_url_for(value, credential, is_hosted())
+}
+/// [`provider_url`] with the mode given: `hosted` applies [`checked_url_for`]'s
+/// hosted rule, except to a host that the operator lists ([`operator_lists`]).
+pub fn provider_url_for(value: &str, credential: bool, hosted: bool) -> Result<url::Url> {
+    if hosted && !operator_lists(value)? {
         return checked_url_for(value, true);
     }
     provider_url_with(
@@ -685,6 +721,15 @@ pub fn provider_url(value: &str, credential: bool) -> Result<url::Url> {
         &provider_http_hosts()?,
         &provider_http_key_hosts()?,
     )
+}
+/// Whether [`PROVIDER_HTTP_HOSTS`] or [`PROVIDER_HTTP_KEY_HOSTS`] lists the
+/// host of `value`, matched exactly.
+fn operator_lists(value: &str) -> Result<bool> {
+    let hosts = [provider_http_hosts()?, provider_http_key_hosts()?].concat();
+    Ok(url::Url::parse(value).is_ok_and(|url| {
+        url.host_str()
+            .is_some_and(|host| hosts.iter().any(|listed| listed == host))
+    }))
 }
 pub fn provider_url_with(
     value: &str,
@@ -727,12 +772,6 @@ fn warn_clear_text_key(host: &str) {
             "graphicle: a model profile sends its key (key_env) to {host} over plain HTTP, in clear text, because {PROVIDER_HTTP_KEY_HOSTS} lists that host"
         );
     });
-}
-pub fn provider_url_for(value: &str, credential: bool, hosted: bool) -> Result<url::Url> {
-    if hosted {
-        return checked_url_for(value, true);
-    }
-    provider_url(value, credential)
 }
 pub fn client() -> Result<reqwest::Client> {
     client_with_timeout(Duration::from_secs(180))
@@ -777,6 +816,22 @@ pub fn client_with_timeout(timeout: Duration) -> Result<reqwest::Client> {
     }
     build_client(timeout, None)
 }
+/// `1` or `true` in the environment of a separate `graphicle worker` that does
+/// the jobs of a `serve --public-origin` server: addresses that workspaces
+/// supplied then follow the server's hosted rule in the worker too.
+pub const HOSTED_ENV: &str = "GRAPHICLE_HOSTED";
+
+/// Whether [`HOSTED_ENV`] is set. A value that is neither yes nor no is an
+/// error, so that a misspelt one does not leave the rule off unnoticed.
+pub fn hosted_environment() -> Result<bool> {
+    let value = std::env::var_os(HOSTED_ENV).unwrap_or_default();
+    match value.to_string_lossy().to_ascii_lowercase().as_str() {
+        "1" | "true" => Ok(true),
+        "" | "0" | "false" => Ok(false),
+        _ => Err(Error::bad(format!("{HOSTED_ENV} is 1, true, 0 or false"))),
+    }
+}
+
 static HOSTED_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
@@ -1075,7 +1130,7 @@ fn request(
     credential: Option<&str>,
     body: &Value,
 ) -> Result<reqwest::RequestBuilder> {
-    if is_hosted() {
+    if p.hosted_rule()? {
         let _ = checked_url_for(&p.base_url, true)?;
     }
     let endpoint = format!(
@@ -1209,7 +1264,7 @@ pub async fn generate_with_credential(
         ));
     }
     let (suffix, body) = request_body(p, instructions, input, schema, output_limit)?;
-    let client = client_for_hosted_or_default(&p.base_url, Duration::from_secs(180), client)?;
+    let client = p.client(Duration::from_secs(180), client)?;
     let start = Instant::now();
     // No hidden HTTP retries: the durable job's attempt and call budget own them.
     let response = request(&client, p, &suffix, credential, &body)?
@@ -1397,7 +1452,7 @@ pub async fn post_json(
 ) -> Result<Value> {
     let credential = environment_credential(p)?;
     let default = client_with_timeout(timeout)?;
-    let client = client_for_hosted_or_default(&p.base_url, timeout, &default)?;
+    let client = p.client(timeout, &default)?;
     let response = request(&client, p, suffix, credential.as_deref(), body)?
         .send()
         .await
@@ -1428,7 +1483,7 @@ async fn complete_with(
         ));
     }
     let default = client_with_timeout(LONG_TIMEOUT)?;
-    let client = client_for_hosted_or_default(&p.base_url, LONG_TIMEOUT, &default)?;
+    let client = p.client(LONG_TIMEOUT, &default)?;
     let (suffix, mut body) =
         completion_body(p, system, user, schema, output_limit, prompt_cache_key)?;
     if let Some(input) = input {
@@ -2114,7 +2169,7 @@ pub async fn embed_role(
             json!({"model":p.model,"input":unique,"encoding_format":"float"}),
         )
     };
-    let client = client_for_hosted_or_default(&p.base_url, Duration::from_secs(180), client)?;
+    let client = p.client(Duration::from_secs(180), client)?;
     let value = provider_json(
         request(&client, p, suffix, credential, &body)?
             .send()
