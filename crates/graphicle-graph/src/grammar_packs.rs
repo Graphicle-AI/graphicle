@@ -427,9 +427,17 @@ fn load_library_no_toctou(
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
-        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        // The loader knows a library by the name it was opened under. This
+        // descriptor stays open with the library, so its number, and with it
+        // the name, never comes back for another pack.
+        let held = file
+            .try_clone()
+            .map_err(|e| format!("cannot open grammar pack {}: {e}", display_path.display()))?;
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
         if fd_path.exists() {
-            return open_library_at(&fd_path, display_path, pack, symbol, kinds, states);
+            let language = open_library_at(&fd_path, display_path, pack, symbol, kinds, states)?;
+            std::mem::forget(held);
+            return Ok(language);
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -681,6 +689,42 @@ mod tests {
                 "{symbol}"
             );
             assert!(super::linked(symbol));
+        }
+    }
+
+    /// Two packs loaded one after the other, each file closed after its load,
+    /// are two libraries, though the second file gets the first one's
+    /// descriptor number.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_pack_is_not_taken_for_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        for (pack, kinds) in [("first", 3usize), ("second", 5)] {
+            let symbol = format!("tree_sitter_{pack}");
+            let source = dir.path().join(format!("{pack}.c"));
+            // The head of a `TSLanguage`: version, symbols, aliases, tokens,
+            // external tokens, states.
+            std::fs::write(
+                &source,
+                format!(
+                    "static const unsigned language[256] = {{14, {kinds}, 0, 0, 0, 7}};\n\
+                     const void *{symbol}(void) {{ return language; }}\n"
+                ),
+            )
+            .unwrap();
+            let library = dir.path().join(format!("{pack}.so"));
+            let built = std::process::Command::new("cc")
+                .args(["-shared", "-fPIC", "-o"])
+                .args([&library, &source])
+                .status()
+                .unwrap();
+            assert!(built.success());
+            let bytes = std::fs::read(&library).unwrap();
+            let file = std::fs::File::open(&library).unwrap();
+            let language =
+                super::load_library_no_toctou(pack, &symbol, &library, &file, &bytes, kinds, 7)
+                    .unwrap();
+            assert_eq!(language.node_kind_count(), kinds, "{pack}");
         }
     }
 }
