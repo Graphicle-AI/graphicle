@@ -619,7 +619,9 @@ pub fn shortest_unique_suffix(source: &str, sources: &BTreeSet<String>) -> Strin
     parts.join("/")
 }
 pub fn file_label_reassignments(items: &[(Value, Value, Value)]) -> Vec<(Value, String)> {
-    let mut groups: Vec<(String, Vec<(Value, String, String)>)> = Vec::new();
+    /// Key, source file and label of a file node.
+    type FileNode = (Value, String, String);
+    let mut groups: Vec<(String, Vec<FileNode>)> = Vec::new();
     let mut indices = BTreeMap::new();
     for (key, label, sf) in items {
         if crate::build_labels::is_file_node_label(label, sf) {

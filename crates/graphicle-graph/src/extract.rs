@@ -324,6 +324,7 @@ fn extract_file_here(path: &Path, root: Option<&Path>) -> Value {
         "package_manifest" => crate::manifest_ingest::extract_package_manifest(path),
         "robot" => Ok(extractors::robot::extract_robot(path)),
         "css" => Ok(extractors::css::extract_css(path)),
+        "ocaml" => Ok(extractors::ocaml::extract_ocaml(path)),
         "yaml" => Ok(extractors::yaml_config::extract_yaml(path)),
         "rst" => extractors::rst::extract_rst(path),
         "lazarus_package" | "slnx" | "csproj" | "xaml" => {
