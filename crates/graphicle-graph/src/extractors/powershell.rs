@@ -51,6 +51,56 @@ const SKIP: &[&str] = &[
 /// File-scope advanced-function blocks that parse as pseudo-commands, not
 /// `named_block`s; the walk descends into them (#4270).
 const NAMED_BLOCK_COMMANDS: &[&str] = &["begin", "process", "end", "dynamicparam", "clean"];
+/// `name` without its scope modifier: `function script:Foo` declares `Foo`,
+/// and both `Foo` and `script:Foo` call it. Any other prefix (`env:`,
+/// `function:`) does not name a function callable as `Foo` (#6128).
+fn without_scope(name: &str) -> &str {
+    match name.split_once(':') {
+        Some((scope, rest))
+            if !rest.is_empty()
+                && ["global", "local", "script", "private"]
+                    .iter()
+                    .any(|m| scope.eq_ignore_ascii_case(m)) =>
+        {
+            rest
+        }
+        _ => name,
+    }
+}
+fn is_global(name: &str) -> bool {
+    name.get(..7)
+        .is_some_and(|scope| scope.eq_ignore_ascii_case("global:"))
+}
+/// Lowercased names of the script-scope functions declared at file level.
+/// What a function, class or script block declares inside itself is left
+/// out: a bare call at file level cannot reach it (#6128).
+fn script_scope_names(node: Node<'_>, source: &[u8], names: &mut HashSet<String>) {
+    for n in children(node) {
+        match n.kind() {
+            "function_statement" => {
+                if let Some(name) = child(n, "function_name") {
+                    let name = read_text(name, source);
+                    if !is_global(&name) {
+                        names.insert(without_scope(&name).to_lowercase());
+                    }
+                }
+                continue;
+            }
+            "class_statement" => continue,
+            "command" => {
+                let block = child(n, "command_name").is_some_and(|name| {
+                    let name = read_text(name, source).to_lowercase();
+                    NAMED_BLOCK_COMMANDS.contains(&name.as_str())
+                });
+                if !block {
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        script_scope_names(n, source, names);
+    }
+}
 fn body(node: Node<'_>) -> Option<Node<'_>> {
     let block = child(node, "script_block")?;
     Some(child(block, "script_block_body").unwrap_or(block))
@@ -76,6 +126,7 @@ struct Extractor<'source, 'tree> {
     /// (caller, body, owning class) for each function and method body.
     bodies: Vec<(String, Node<'tree>, Option<String>)>,
     labels: HashMap<String, String>,
+    script_scope_names: HashSet<String>,
     /// Lowercased class name -> every declaration's id, duplicates included.
     class_ids_by_name: HashMap<String, Vec<String>>,
     class_names_by_id: HashMap<String, String>,
@@ -128,8 +179,15 @@ impl<'tree> Extractor<'_, 'tree> {
         match node.kind() {
             "function_statement" => {
                 if let Some(name) = child(node, "function_name") {
-                    let name = read_text(name, self.source);
-                    let id = make_id([self.stem.as_str(), name.as_str()]);
+                    let raw = read_text(name, self.source);
+                    let mut name = without_scope(&raw);
+                    // `function global:Foo` next to a script-scope `Foo` is
+                    // one function or two depending on how the script is run,
+                    // so the global one keeps its own node.
+                    if is_global(&raw) && self.script_scope_names.contains(&name.to_lowercase()) {
+                        name = &raw;
+                    }
+                    let id = make_id([self.stem.as_str(), name]);
                     self.node(&id, &format!("{name}()"), line);
                     self.edge(&self.file.clone(), &id, "contains", line, None);
                     if let Some(body) = body(node) {
@@ -401,12 +459,16 @@ impl<'tree> Extractor<'_, 'tree> {
         if node.kind() == "command"
             && let Some(name) = child(node, "command_name")
         {
-            let text = read_text(name, self.source);
+            let raw = read_text(name, self.source);
+            let text = without_scope(&raw);
             let lower = text.to_lowercase();
             if !SKIP.contains(&lower.as_str()) {
+                // A `global:Foo` call reaches a `global:Foo` with its own node.
                 if let Some(target) = self
                     .labels
-                    .get(&lower)
+                    .get(&raw.to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| self.labels.get(&lower))
                     .filter(|s| !s.is_empty() && *s != caller)
                     .cloned()
                 {
@@ -594,6 +656,7 @@ fn extract(path: &Path, manifest: bool) -> Value {
         seen: HashSet::new(),
         bodies: vec![],
         labels: HashMap::new(),
+        script_scope_names: HashSet::new(),
         class_ids_by_name: HashMap::new(),
         class_names_by_id: HashMap::new(),
         methods_by_class: HashMap::new(),
@@ -604,6 +667,7 @@ fn extract(path: &Path, manifest: bool) -> Value {
     if manifest {
         ex.manifest(tree.root_node());
     } else {
+        script_scope_names(tree.root_node(), &source, &mut ex.script_scope_names);
         ex.walk(tree.root_node(), None);
         ex.labels = ex
             .nodes
