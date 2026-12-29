@@ -965,12 +965,10 @@ impl History {
                 others.insert(other);
             }
         }
-        let node = |id: &str| {
-            let version = slice.pick(self.versions_of("nodes", id))?;
-            Some(version["attrs"].clone())
-        };
-        found.node = node(id);
-        found.neighbors = others.into_iter().filter_map(node).collect();
+        let shown = |id: &str| slice.pick(self.versions_of("nodes", id));
+        let attrs = |version: &Value| version["attrs"].clone();
+        found.node = shown(id).map(attrs);
+        found.neighbors = others.into_iter().filter_map(shown).map(attrs).collect();
         Ok(found)
     }
 

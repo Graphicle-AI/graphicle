@@ -178,7 +178,7 @@ impl Store {
             self.db
                 .prepare(
                     "SELECT seq, sha FROM commits WHERE sha = ?1 \
-                     OR (length(?1) >= 4 AND substr(sha, 1, length(?1)) = ?1)",
+                     OR (length(?1) >= 4 AND lower(substr(sha, 1, length(?1))) = lower(?1))",
                 )?
                 .query_map([sha], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect()

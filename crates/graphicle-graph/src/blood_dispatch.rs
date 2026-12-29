@@ -18,6 +18,10 @@ use crate::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 pub fn resolve_blood_dispatch_calls(
     per_file: &[Value],
@@ -175,6 +179,109 @@ pub fn resolve_blood_dispatch_calls_any<P: PerFile, E: Rec>(
     }
     append_edges(edges, added);
     Ok(())
+}
+
+/// The words of a text. A path that names a declaration has all the words of
+/// its container's name and of its own.
+fn words(text: &str) -> BTreeSet<&str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// What one file declares that a call's path can name, with how often: a type
+/// or a namespace by its label, a function or a method by its container's
+/// label and its own.
+fn declarations<'a>(
+    nodes: impl Iterator<Item = &'a Value>,
+    edges: &'a [Value],
+) -> BTreeMap<String, usize> {
+    let labels: FxHashMap<&str, &str> = nodes.map(|n| (rs(n, "id"), rs(n, "label"))).collect();
+    let mut found: BTreeMap<String, usize> = BTreeMap::new();
+    let mut add = |name: String| *found.entry(name).or_default() += 1;
+    for label in labels.values().filter(|label| !label.contains('(')) {
+        add((*label).to_owned());
+    }
+    let mut seen = FxHashSet::default();
+    for edge in edges {
+        let (source, target) = (rs(edge, "source"), rs(edge, "target"));
+        if matches!(rs(edge, "relation"), "method" | "contains")
+            && let (Some(container), Some(label)) = (labels.get(source), labels.get(target))
+            && label.ends_with("()")
+            && seen.insert((source, target))
+        {
+            add(format!("{container} {label}"));
+        }
+    }
+    found
+}
+
+/// The declarations that the Blood files among `targets` and `deleted` gained
+/// or lost, against the stored graph: a call in an unchanged file can get or
+/// lose its one target by them. Upstream has no such step and keeps such a
+/// call as it was until its own file changes.
+pub(crate) fn changed_declarations(
+    targets: &[PathBuf],
+    deleted: &BTreeSet<String>,
+    stored_nodes: &[Value],
+    stored_edges: &[Value],
+    identity: &dyn Fn(&str) -> Option<String>,
+) -> BTreeSet<String> {
+    let mut changed: BTreeMap<String, Option<&PathBuf>> = deleted
+        .iter()
+        .filter(|key| key.ends_with(".blood"))
+        .map(|key| (key.clone(), None))
+        .collect();
+    for path in targets {
+        let text = path.to_string_lossy();
+        if text.ends_with(".blood")
+            && let Some(key) = identity(&text)
+        {
+            changed.insert(key, Some(path));
+        }
+    }
+    if changed.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut stored: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+    for node in stored_nodes {
+        let file = rs(node, "source_file");
+        if file.ends_with(".blood")
+            && crate::build::is_ast_tier(node)
+            && let Some(key) = identity(file).filter(|key| changed.contains_key(key))
+        {
+            stored.entry(key).or_default().push(node);
+        }
+    }
+    let mut differing = BTreeSet::new();
+    for (key, path) in changed {
+        let nodes = stored.remove(&key).unwrap_or_default();
+        let before = declarations(nodes.into_iter(), stored_edges);
+        let after = path.map_or_else(BTreeMap::new, |path| {
+            let result = crate::extract::extract_file(path, None);
+            let list = |key: &str| result[key].as_array().map_or(&[][..], Vec::as_slice);
+            declarations(list("nodes").iter(), list("edges"))
+        });
+        for (one, other) in [(&before, &after), (&after, &before)] {
+            differing.extend(
+                one.iter()
+                    .filter(|(name, count)| other.get(*name) != Some(*count))
+                    .map(|(name, _)| name.clone()),
+            );
+        }
+    }
+    differing
+}
+
+/// Whether the text of `path` has all the words of one of `declarations`.
+pub(crate) fn may_name(path: &Path, declarations: &BTreeSet<String>) -> bool {
+    crate::extractors::base::read_source_text(path, false).is_ok_and(|text| {
+        let used = words(&text);
+        declarations.iter().any(|name| {
+            let name = words(name);
+            !name.is_empty() && name.is_subset(&used)
+        })
+    })
 }
 
 pub fn dispatch(request: &Value) -> Result<Value> {

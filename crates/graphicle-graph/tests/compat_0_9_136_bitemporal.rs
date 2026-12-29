@@ -671,12 +671,18 @@ fn the_store_gives_the_graphs_the_history_gives() {
             "{valid}"
         );
     }
-    // `%` is no wildcard and the case counts, as in history.json.
-    for sha in ["nope999", "sha", "sha%", "SHA1bbb"] {
+    // `%` is no wildcard, as in history.json.
+    for sha in ["nope999", "sha", "sha%"] {
         for missing in [store.at_commit(sha), h.at_commit(sha)] {
             assert!(matches!(missing, Err(Lookup::Missing(_))), "{sha}");
         }
     }
+    // A prefix is found in any case in the store only, as upstream's `LIKE`.
+    assert_eq!(
+        norm(&store.at_commit("SHA1b").unwrap()),
+        norm(&h.at_commit("sha1b").unwrap())
+    );
+    assert!(matches!(h.at_commit("SHA1b"), Err(Lookup::Missing(_))));
 }
 
 #[test]

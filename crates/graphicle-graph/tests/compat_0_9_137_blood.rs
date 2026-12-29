@@ -20,6 +20,14 @@ fn tree(text: &str) -> Value {
     extract_blood(&write(&corpus, text))
 }
 
+/// The file as the text reader gives it. Upstream runs the tests that use it
+/// on that reader only: the grammar takes neither a bare `impl` nor `provide`
+/// before a body.
+fn text(text: &str) -> Value {
+    let corpus = Corpus::new();
+    extract_blood_text(&write(&corpus, text))
+}
+
 /// The file as each reader gives it: the parse tree, then the text.
 fn both(text: &str) -> [Value; 2] {
     let corpus = Corpus::new();
@@ -131,22 +139,19 @@ fn an_impl_gives_implements_and_methods() {
 
 #[test]
 fn an_impl_without_a_trait() {
-    for result in
-        both("struct Widget { w: i32 }\nimpl Widget {\n    fn render() -> () { self.draw() }\n}\n")
-    {
-        assert!(pairs(&result, "implements").is_empty());
-        assert!(has(&result, "method", "Widget", ".render()"));
-        assert!(raw_calls(&result).contains(&("draw".into(), true)));
-    }
+    let result =
+        text("struct Widget { w: i32 }\nimpl Widget {\n    fn render() -> () { self.draw() }\n}\n");
+    assert!(pairs(&result, "implements").is_empty());
+    assert!(has(&result, "method", "Widget", ".render()"));
+    assert!(raw_calls(&result).contains(&("draw".into(), true)));
 }
 
 #[test]
 fn effect_clauses_do_not_hide_the_body() {
-    for result in both(
+    let result = text(
         "fn write_line(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } provide { std.sys.MemFs } {\n    helper(path)\n}\nfn helper(p: str) -> () { }\n",
-    ) {
-        assert!(has(&result, "calls", "write_line()", "helper()"));
-    }
+    );
+    assert!(has(&result, "calls", "write_line()", "helper()"));
 }
 
 #[test]
@@ -414,6 +419,7 @@ const CALLER: &str =
 fn an_incremental_run_matches_a_full_build() {
     let touched = format!("{CALLER}// touched\n");
     let without = "namespace shop\npub struct Cart { total: u64 }\n";
+    let renamed = TYPES.replace("shop", "store").replace("Cart", "Bag");
     let moved = format!("// moved\n\n{TYPES}");
     let (_, edges) = matches_full_build(
         &[("types.blood", TYPES), ("app.blood", CALLER)],
@@ -423,6 +429,10 @@ fn an_incremental_run_matches_a_full_build() {
             &[("types.blood", Some(&moved))],
             &[("other.blood", Some(TYPES))],
             &[("other.blood", None)],
+            // The namespace a function is in, and the type a method is of.
+            &[("types.blood", Some(&renamed))],
+            &[("types.blood", None)],
+            &[("types.blood", Some(TYPES))],
         ],
     );
     let targets = edges
