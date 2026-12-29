@@ -394,3 +394,39 @@ async fn bad_input_is_refused_before_any_call() {
     assert!(mock.requests.lock().unwrap().is_empty());
     server.abort();
 }
+
+/// The query file is only a cache of the graph: when it is gone, `pixel`
+/// writes it again and searches the graph, as `pack` does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_query_file_is_written_again_for_the_search() {
+    let mock = Mock::default();
+    let (base, server) = serve(mock.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    models(root, &base);
+    let project = repository(root);
+    let shot = screenshot(root);
+    let synced = run(root, &["sync", project.to_str().unwrap()]).await;
+    assert!(synced.status.success());
+    let folders: Vec<PathBuf> = std::fs::read_dir(root.join("data/gf-cache"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path().join("query"))
+        .filter(|folder| folder.is_dir())
+        .collect();
+    assert_eq!(folders.len(), 1);
+    std::fs::rename(&folders[0], root.join("query-away")).unwrap();
+    let out = run(
+        root,
+        &["pixel", shot.to_str().unwrap(), "--at", "50,15", "--json"],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = printed(&out);
+    assert_eq!(report["lookup"]["graph"], true, "{report}");
+    server.abort();
+}

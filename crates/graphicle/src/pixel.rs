@@ -1691,6 +1691,23 @@ pub fn search(run: &Run<'_>, query: &Query, top: usize) -> Result<Found> {
     let started = Instant::now();
     let (workspace, token) = (&run.session.workspace, &run.session.capability);
     let id = run.project.as_str();
+    // The project's query file, written once for this build when missing
+    // (as `pack` does), so that the graph can be read.
+    let state = run
+        .store
+        .authorized_read(workspace, token, "read", |db, p| {
+            crate::store::repo(db, p, id)?;
+            let episode = crate::graph_projection::current_episode(db, id)?;
+            Ok(crate::query_graph::query_file_state(db, id, &episode))
+        })?;
+    if state["state"] == "missing" {
+        let _ = run
+            .store
+            .authorized_read(workspace, token, "read", |db, p| {
+                crate::store::repo(db, p, id)?;
+                crate::query_graph::ensure(db, id, true)
+            });
+    }
     let mut lookup = Lookup::new(query);
     run.store
         .authorized_read(workspace, token, "read", |db, p| {
