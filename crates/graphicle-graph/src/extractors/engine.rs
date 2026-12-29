@@ -299,9 +299,10 @@ pub(crate) struct Engine<'a, 't> {
     /// Python: callable ids an `@overload` stub claimed first; the
     /// implementation moves them (Graphify 0.9.128, 124796a4).
     pub python_overload_stubs: BTreeSet<String>,
-    /// Python: the labels of the file's non-method definitions; a bare `f()`
-    /// in a method body never names a method (Graphify 0.9.101).
-    pub python_free_labels: Table,
+    /// Python and JS/TS: the labels of the file's non-method definitions; a
+    /// bare `f()` in a method body never names a method (Graphify 0.9.101;
+    /// JS/TS and its indirect references since 0.9.134, #6298).
+    pub free_labels: Table,
     pub seen_calls: BTreeSet<(String, String)>,
     /// Every call site keeps its edge, not one per pair: a C++ conditional
     /// branch view checks each site's guard (Graphify 0.9.106, 53cc9278).
@@ -461,6 +462,10 @@ pub(crate) struct Engine<'a, 't> {
     /// class's supertypes.
     pub class_parent: Table,
     pub lexical_bases: BTreeMap<String, Vec<String>>,
+    /// Scala: the scopes a receiver's type is read from, and the file's types
+    /// and methods (Graphify 0.9.134, #6338).
+    pub(crate) scala_scopes: Option<super::scala_scopes::ScalaScopes<'t, 'a>>,
+    pub(crate) scala_members: super::scala_scopes::ScalaMembers,
     /// Python: per function, `name -> class` of typed parameters and locals;
     /// per class, `self.X -> class` (0.9.80).
     pub python_var_types: BTreeMap<String, PythonBindings>,
@@ -889,6 +894,25 @@ impl<'a, 't> Engine<'a, 't> {
         walk_bases: bool,
         require_method_owner: bool,
     ) -> Option<String> {
+        self.self_call_target_among(
+            caller,
+            callee,
+            receiver,
+            walk_bases,
+            require_method_owner,
+            |_| true,
+        )
+    }
+    /// [`Engine::self_call_target`] over the methods `among` accepts.
+    fn self_call_target_among(
+        &self,
+        caller: &str,
+        callee: &str,
+        receiver: &str,
+        walk_bases: bool,
+        require_method_owner: bool,
+        among: impl Fn(&str) -> bool,
+    ) -> Option<String> {
         let mut scope = Some(caller.to_string());
         let mut climbed = BTreeSet::new();
         while let Some(s) = scope.as_ref() {
@@ -916,6 +940,7 @@ impl<'a, 't> Engine<'a, 't> {
                 let hits: BTreeSet<&String> = level
                     .iter()
                     .filter_map(|c| self.methods_by_owner.get(&(c.clone(), callee.to_string())))
+                    .filter(|id| among(id))
                     .collect();
                 if !hits.is_empty() {
                     return if hits.len() == 1 {
@@ -932,6 +957,32 @@ impl<'a, 't> Engine<'a, 't> {
             level = next_bases(&self.local_bases, &level, &seen);
         }
         fallback.filter(|f| receiver != "super" && !self.method_owner.contains_key(f))
+    }
+    /// Whether every Ruby definition behind the method `id` is an instance
+    /// method.
+    fn ruby_instance_only(&self, id: &str) -> bool {
+        self.ruby_kinds
+            .get(id)
+            .is_some_and(|kinds| kinds.iter().all(|kind| kind == "instance"))
+    }
+    /// The singleton method `self.class.m()` names in an instance method
+    /// (Graphify 0.9.134, #6319): the receiver is the caller's own class, so
+    /// only its singleton methods, own or inherited, can be meant. An
+    /// instance `m` is skipped, so that it cannot hide an inherited singleton
+    /// `m`; a name a class declares both ways stays in: its one node stands
+    /// for the singleton method too, as for `Klass.m()`.
+    pub fn ruby_self_class_target(&self, caller: &str, callee: &str) -> Option<String> {
+        if !self.ruby_instance_only(caller) {
+            return None;
+        }
+        self.self_call_target_among(caller, callee, "self", true, false, |id| {
+            !self.ruby_instance_only(id)
+        })
+        .filter(|own| {
+            self.ruby_kinds
+                .get(own)
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "singleton"))
+        })
     }
     pub fn text(&self, n: Node<'_>) -> String {
         read_text(n, self.source)
@@ -2945,7 +2996,7 @@ pub fn extract_generic_with(
         cpp_qualified: BTreeMap::new(),
         cpp_namespace_aliases: None,
         python_overload_stubs: BTreeSet::new(),
-        python_free_labels: Table::new(),
+        free_labels: Table::new(),
         seen_calls: BTreeSet::new(),
         preserve_call_sites,
         cpp_classes: BTreeMap::new(),
@@ -3018,6 +3069,8 @@ pub fn extract_generic_with(
         java_imports: vec![],
         csharp_returns: serde_json::Map::new(),
         class_parent: Table::new(),
+        scala_scopes: None,
+        scala_members: Default::default(),
         lexical_bases: BTreeMap::new(),
         python_var_types: BTreeMap::new(),
         python_attr_types: BTreeMap::new(),

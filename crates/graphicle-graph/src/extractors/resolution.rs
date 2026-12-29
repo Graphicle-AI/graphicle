@@ -1795,6 +1795,15 @@ fn apply_pass_facts(
                     continue;
                 }
                 let barrel_key = (*barrel, names.id(name));
+                // An unchanged module can declare the name itself (`export
+                // const A = B`): its edge stays (Graphify 0.9.134, #6314).
+                if !members.contains(&barrel_key)
+                    && symbols.get(&barrel_key).is_some_and(|sym| {
+                        context_symbol_ids.contains(sym_id(*sym, all, context_nodes))
+                    })
+                {
+                    break;
+                }
                 let (cs, _) = candidates(&barrel_key, &exports, &stars, &mut ExportWalk::new());
                 if cs.len() == 1 {
                     let origin = *cs.iter().next().unwrap();

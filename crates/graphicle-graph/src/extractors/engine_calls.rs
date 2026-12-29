@@ -9,6 +9,7 @@ use super::{
     engine_scope::*,
     engine_types::*,
     resolution_js as js,
+    scala_scopes::{Receiver, ScalaScopes},
 };
 use serde_json::{Value, json};
 use std::{
@@ -96,6 +97,12 @@ struct Call {
     /// PHP: the receiver is the `$this` variable itself (`$this->m()`), not
     /// a property called `this` (Graphify 0.9.132, #6125).
     php_this: bool,
+    /// Scala `x.m()`: the class `x` is declared to be, "" when unknown
+    /// (Graphify 0.9.134, #6338).
+    scala_receiver_type: String,
+    /// Ruby `self.class.m()` directly inside a class (Graphify 0.9.134,
+    /// #6319).
+    ruby_self_class: bool,
 }
 fn upper(s: &str) -> bool {
     s.chars().next().is_some_and(char::is_uppercase)
@@ -604,6 +611,38 @@ impl<'a, 't> Engine<'a, 't> {
     }
     pub(crate) fn lexical_language(&self) -> bool {
         self.lexical_relations().is_some()
+    }
+    /// The in-file target of a Scala member call (Graphify 0.9.134, #6338):
+    /// the method of the caller's own class, or of the one class of this file
+    /// the receiver is declared to be, or a class nested in it.
+    fn scala_member_target(
+        &mut self,
+        caller: &str,
+        callee: &str,
+        own: Option<&str>,
+        receiver_type: &str,
+    ) -> Option<String> {
+        let owner = match (own, self.method_owner.get(caller)) {
+            (Some(_), Some(owner)) => owner.clone(),
+            _ => match self.scala_members.types.get(receiver_type)?.as_slice() {
+                [only] if !receiver_type.is_empty() => only.clone(),
+                _ => return None,
+            },
+        };
+        self.scala_members
+            .target(
+                &owner,
+                callee,
+                &self.methods_by_owner,
+                &self.lexical_bases,
+                own == Some("super"),
+            )
+            .or_else(|| {
+                self.scala_members
+                    .nested
+                    .get(&(owner, callee.to_string()))
+                    .cloned()
+            })
     }
     /// `_lexical_call_target` (0.9.83, #4252): the in-file target of an
     /// unqualified `m()`. The nearest class that has an `m`: the caller's
@@ -1315,6 +1354,8 @@ impl<'a, 't> Engine<'a, 't> {
                     "identifier" | "constant" | "scope_resolution"
                 ) {
                     c.receiver = Some(text(r).trim().into());
+                } else {
+                    c.ruby_self_class = engine_ruby::is_own_class(r, self.source);
                 }
             }
             return c;
@@ -1509,7 +1550,12 @@ impl<'a, 't> Engine<'a, 't> {
                 scope = self.parents.get(&s).cloned();
             }
         }
-        let target = target.or_else(|| self.labels.get(name).cloned());
+        let labels = if self.js() {
+            &self.free_labels
+        } else {
+            &self.labels
+        };
+        let target = target.or_else(|| labels.get(name).cloned());
         let external = target.as_ref().is_none_or(|id| {
             !self.callable.contains(id)
                 && !self
@@ -1755,6 +1801,19 @@ impl<'a, 't> Engine<'a, 't> {
                 self.call_name(n, receivers)
             };
             let mut call = call;
+            if self.is("scala")
+                && call.member
+                && let Some(receiver) = n.child(0).and_then(|f| f.child_by_field_name("value"))
+            {
+                let source = self.source;
+                let scopes = self
+                    .scala_scopes
+                    .get_or_insert_with(|| ScalaScopes::new(n, source));
+                match scopes.receiver(n, receiver) {
+                    Receiver::Own(own) => call.self_receiver = Some(own),
+                    Receiver::Type(class) => call.scala_receiver_type = class,
+                }
+            }
             // Kotlin: a function parameter named like the callee hides the
             // class's method (Graphify 0.9.133, #6237). When only a class of
             // another file can rule the callback out, the call is left to
@@ -2063,7 +2122,31 @@ impl<'a, 't> Engine<'a, 't> {
                     let kotlin_member_defer =
                         self.is("kotlin") && call.member && call.kotlin_receiver.is_some();
                     let defer = defer || kotlin_member_defer;
+                    // Scala `x.m()` names a method of x's type: the bare name
+                    // bound `def save(r) = repo.save(r)` to itself, and
+                    // `this.save(r)` to whichever class declared `save` last
+                    // (Graphify 0.9.134, #6338).
+                    let scala_member_defer = self.is("scala") && call.member;
+                    // Ruby `x.m()` names a method of x's class: the bare name
+                    // bound a delegating `def save(rec) = rec.save` to itself.
+                    // The corpus pass binds it by the receiver's class. A bare
+                    // or `self.` call still binds in the file, and so does
+                    // `self.class.m()` (Graphify 0.9.134, #6319).
+                    let ruby_member_defer =
+                        self.is("ruby") && call.member && call.self_receiver.is_none();
+                    let defer = defer || scala_member_defer || ruby_member_defer;
                     let mut target = None;
+                    if scala_member_defer && !builtin {
+                        target = self.scala_member_target(
+                            caller,
+                            name,
+                            call.self_receiver,
+                            &call.scala_receiver_type,
+                        );
+                    }
+                    if call.ruby_self_class {
+                        target = self.ruby_self_class_target(caller, name);
+                    }
                     if kotlin_member_defer && !builtin {
                         target = self.kotlin_member_target(
                             call.kotlin_receiver.as_deref().unwrap_or(""),
@@ -2217,13 +2300,13 @@ impl<'a, 't> Engine<'a, 't> {
                             }
                             // A class-body call may name the class's own
                             // method; a method body's bare call may not
-                            // (Graphify 0.9.101).
-                            if self.is("python")
-                                && let Some(owner) =
-                                    target.as_ref().and_then(|t| self.method_owner.get(t))
-                                && owner != caller
+                            // (Graphify 0.9.101), and no JS/TS bare call may
+                            // (Graphify 0.9.134, #6298).
+                            if let Some(owner) =
+                                target.as_ref().and_then(|t| self.method_owner.get(t))
+                                && (self.js() || owner != caller)
                             {
-                                target = self.python_free_labels.get(name).cloned();
+                                target = self.free_labels.get(name).cloned();
                             }
                         } else if self_receiver.is_none() && self.lexical_language() && !call.member
                         {
@@ -3381,7 +3464,8 @@ impl<'a, 't> Engine<'a, 't> {
             .filter(|e| e["relation"] == "case_of")
             .filter_map(|e| e["target"].as_str().map(str::to_string))
             .collect();
-        let method_targets: BTreeSet<String> = if self.is("python") {
+        let free_labels = self.is("python") || self.js();
+        let method_targets: BTreeSet<String> = if free_labels {
             self.edges
                 .iter()
                 .filter(|e| e["relation"] == "method")
@@ -3441,8 +3525,8 @@ impl<'a, 't> Engine<'a, 't> {
                 self.labels.entry(label.clone()).or_insert(id.clone());
                 self.labels_ci.entry(label.to_lowercase()).or_insert(id);
             } else {
-                if self.is("python") && !method_targets.contains(id.as_str()) {
-                    self.python_free_labels.insert(label.clone(), id.clone());
+                if free_labels && !method_targets.contains(id.as_str()) {
+                    self.free_labels.insert(label.clone(), id.clone());
                 }
                 self.labels.insert(label.clone(), id.clone());
                 self.labels_ci.insert(label.to_lowercase(), id);
@@ -3551,6 +3635,25 @@ impl<'a, 't> Engine<'a, 't> {
                     &self.class_parent,
                     &self.interfaces,
                 );
+            }
+            if self.is("scala") {
+                let label = |id: &str| label_by_id.get(id).copied().unwrap_or("").to_string();
+                let members = &mut self.scala_members;
+                let listed: BTreeSet<&String> = self
+                    .method_owner
+                    .values()
+                    .chain(self.lexical_bases.keys())
+                    .chain(self.class_parent.keys())
+                    .collect();
+                for id in listed {
+                    members.types.entry(label(id)).or_default().push(id.clone());
+                }
+                for (id, outer) in &self.class_parent {
+                    members
+                        .nested
+                        .insert((outer.clone(), label(id)), id.clone());
+                }
+                members.concrete = self.bodies.iter().map(|(id, _)| id.clone()).collect();
             }
         }
         if self.is("python") {

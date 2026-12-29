@@ -74,6 +74,7 @@ pub mod routes;
 /// Opt-in (`--docs`) reStructuredText pages.
 pub mod rst;
 pub mod rust;
+mod scala_scopes;
 pub mod shopify_theme_json;
 pub mod sln;
 pub mod solidity;

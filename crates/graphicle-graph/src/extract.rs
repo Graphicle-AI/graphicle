@@ -3514,7 +3514,9 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
                 cs = direct;
             }
         }
-        if rs(rc, "language") == "go" {
+        // Go and JS/TS methods always need a receiver: a bare call never
+        // reaches one (JS/TS since Graphify 0.9.134, #6298).
+        if rs(rc, "language") == "go" || merge::family(sf) == Some("jsts") {
             cs.retain(|c| !method_ids.contains(c.as_str()));
         }
         // An enum member or a field/property is never a C# call target, nor
@@ -3822,10 +3824,9 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
                 continue;
             }
         } else {
-            if !evidence
-                && [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
-                    .contains(&effective_suffix(sf).as_str())
-            {
+            let js = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+                .contains(&effective_suffix(sf).as_str());
+            if !evidence && js {
                 continue;
             }
             if via_stub && !(evidence || stub_scope_hit) {
@@ -3834,9 +3835,13 @@ pub fn bind_raw_calls<E: Rec, R: Rec>(
             // A C# `new X()` from a method that also names X in its
             // signature already has a `references` edge to X; only a
             // call-like edge makes this one redundant (Graphify 0.9.126,
-            // #5249).
+            // #5249). A JS/TS call in a module-level anonymous closure has the
+            // file as its caller, and the file has an `imports` edge to a
+            // symbol it imports: the import is not the call (Graphify 0.9.134,
+            // #6297).
+            let js_file_call = js && cf.is_some_and(|file| file.as_str() == caller);
             let pair = pair_ids.pair(caller, &target);
-            let taken = if csharp_new || type_calls_itself {
+            let taken = if csharp_new || type_calls_itself || js_file_call {
                 call_pairs.contains(&pair)
             } else {
                 existing.contains(&pair)

@@ -258,6 +258,27 @@ pub fn external_owners(root: Node<'_>, s: &[u8]) -> BTreeSet<String> {
     visit(root, s, &mut out);
     out
 }
+/// `_ruby_is_own_class` (Graphify 0.9.134, #6319): whether `recv` is
+/// `self.class` written directly inside a class. In a module's method
+/// `self.class` is whatever class includes the module, never the module
+/// itself, so it names nothing in this file.
+pub fn is_own_class(recv: Node<'_>, source: &[u8]) -> bool {
+    if recv.kind_name() != "call"
+        || recv
+            .child_by_field_name("receiver")
+            .is_none_or(|r| r.kind_name() != "self")
+        || recv
+            .child_by_field_name("method")
+            .is_none_or(|m| read_text(m, source) != "class")
+    {
+        return false;
+    }
+    let mut scope = recv.parent();
+    while let Some(s) = scope.filter(|s| !matches!(s.kind_name(), "class" | "module")) {
+        scope = s.parent();
+    }
+    scope.is_some_and(|s| s.kind_name() == "class")
+}
 impl<'a, 't> Engine<'a, 't> {
     pub(crate) fn ruby_file_metadata(&mut self, root: Node<'t>) {
         let mut meta = json!({"ruby_resolution_schema":1});

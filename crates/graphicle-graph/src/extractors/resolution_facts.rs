@@ -1798,10 +1798,16 @@ fn js_shared_file_facts(
 /// `_collect_js_symbol_resolution_facts(exports_only=True)` (Graphify
 /// 0.9.123, #5595): the imports, lexical aliases and exports of the
 /// top-level statements of `path`, without declarations, calls or members.
+/// `export const A = B` nests its declaration in the export statement: without
+/// it an alias to an imported `B` would be missed (Graphify 0.9.134, #6314).
 fn js_export_facts(path: &Path) -> JsFileFacts {
     let mut f = JsFileFacts::new(path);
     if let Some(parsed) = parse_js_tree(path) {
-        let nodes = named(parsed.tree.root_node());
+        let nodes: Vec<Node<'_>> = named(parsed.tree.root_node())
+            .into_iter()
+            .flat_map(|n| [Some(n), n.child_by_field_name("declaration")])
+            .flatten()
+            .collect();
         js_declarations_imports(path, &parsed, &nodes, &mut f, &Default::default());
         js_exports(path, &parsed, &nodes, &mut f);
         f.declarations.clear();
@@ -1871,9 +1877,10 @@ pub fn collect_js_reexport_context(
     for n in context_nodes {
         let source = n["source_file"].as_str().unwrap_or("");
         // A file node is the live inventory entry, including barrels with no
-        // declarations of their own.
+        // declarations of their own; the label of a file that shares its
+        // name names the directory too (Graphify 0.9.134, #6312).
         if source.is_empty()
-            || n["label"].as_str() != Path::new(source).file_name().and_then(|s| s.to_str())
+            || !crate::build_labels::is_file_node_label(&n["label"], &n["source_file"])
         {
             continue;
         }
