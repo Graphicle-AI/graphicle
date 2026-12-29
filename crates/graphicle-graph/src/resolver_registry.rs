@@ -813,6 +813,7 @@ mod tests {
             "dfm_form_handlers",
             "csharp_interface_dispatch",
             "swift_protocol_dispatch",
+            "blood_dispatch",
             "markdown_mentions",
         ] {
             let resolver = registered.iter().rev().find(|r| r.name == name).unwrap();

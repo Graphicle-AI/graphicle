@@ -118,8 +118,9 @@ use std::{
 ///
 /// 19 carries the extraction changes of Graphify 0.9.134 to 0.9.137: Dart
 /// function bodies; OCaml definitions by module; PowerShell scope modifiers;
-/// Zig, Rust, Scala and Ruby receivers by type; and bare JavaScript and
-/// TypeScript calls.
+/// Zig, Rust, Scala and Ruby receivers by type; bare JavaScript and
+/// TypeScript calls; the Blood language; and constructions that end on the
+/// constructor in Python, JavaScript, TypeScript, PHP and Ruby.
 pub const AST_CACHE_SCHEMA: i64 = 19;
 /// Where an AST entry lists the `target_file` stamps that named an existing
 /// file when it was written; a hit whose target is gone is a miss (#4185).

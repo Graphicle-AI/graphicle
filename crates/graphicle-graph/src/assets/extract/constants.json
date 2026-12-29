@@ -238,6 +238,7 @@
     ".luau": "lua",
     ".toc": "lua",
     ".zig": "zig",
+    ".blood": "blood",
     ".ps1": "powershell",
     ".psm1": "powershell",
     ".psd1": "powershell_manifest",

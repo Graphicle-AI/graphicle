@@ -33,6 +33,8 @@ and licenses/vendor/):
     Corporation; it started from CWTS networkanalysis, MIT: Copyright (c) 2018
     Centre for Science and Technology Studies (CWTS), Leiden University.
   tree-sitter 0.25.10 and 0.27.0, patched, MIT: Copyright (c) 2018 Max Brunsfeld.
+  tree-sitter-blood 0.1.1, MIT: Copyright (c) 2026 Anomaly; a fork, modified by
+    Graphify Labs.
   tree-sitter-dm 0.25.1, patched, MIT: Copyright (c) 2025 FeudeyTF.
   tree-sitter-erlang a260cb65, Apache-2.0.
   tree-sitter-groovy v0.1.2, MIT as declared by its author, Amaan Qureshi; no

@@ -727,6 +727,13 @@ pub fn register_resolvers() {
             &[".swift"],
             Arc::new(|p, n, e| crate::swift_dispatch::resolve_swift_protocol_dispatch(p, n, e)),
         );
+        // `Cart.new()` and `std.num.by_key()`: the type's method and the
+        // namespace's function (Graphify 0.9.137).
+        add(
+            "blood_dispatch",
+            &[".blood"],
+            Arc::new(|p, n, e| crate::blood_dispatch::resolve_blood_dispatch_calls(p, n, e)),
+        );
         // Go interfaces are satisfied implicitly: the implementers are inferred
         // from method sets (Graphify 0.9.102).
         add(
@@ -848,6 +855,12 @@ pub fn register_resolvers() {
                 "swift_protocol_dispatch",
                 resolver_registry::any_form!(|p, n, e| {
                     crate::swift_dispatch::resolve_swift_protocol_dispatch_any(p, n, e)
+                }),
+            ),
+            (
+                "blood_dispatch",
+                resolver_registry::any_form!(|p, n, e| {
+                    crate::blood_dispatch::resolve_blood_dispatch_calls_any(p, n, e)
                 }),
             ),
             (
@@ -2938,6 +2951,20 @@ fn assemble_records(
         }
         EdgeList::Records(records) => {
             extractors::cpp_conditional::stamp_condition_provenance(&mut nodes, records)
+        }
+    }
+    // A construction ends on the class's constructor (Graphify 0.9.137,
+    // 1ecd1cd3): after every pass that makes or moves a call.
+    let (context_nodes, context_edges) = (
+        &options.resolution_context_nodes,
+        &options.resolution_context_edges,
+    );
+    match &mut edges {
+        EdgeList::Values(values) => {
+            crate::construction_calls::redirect(&nodes, values, context_nodes, context_edges)
+        }
+        EdgeList::Records(records) => {
+            crate::construction_calls::redirect(&nodes, records, context_nodes, context_edges)
         }
     }
     drop(profiled);

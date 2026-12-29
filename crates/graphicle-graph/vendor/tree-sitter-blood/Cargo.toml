@@ -1,0 +1,13 @@
+[package]
+name = "graphicle-tree-sitter-blood"
+version = "0.1.1"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Native binding to Graphify's exact pinned Blood grammar"
+
+[dependencies]
+tree-sitter-language = "0.1"
+
+[build-dependencies]
+cc = "1"

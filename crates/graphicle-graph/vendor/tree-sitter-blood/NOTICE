@@ -1,0 +1,6 @@
+tree-sitter-blood (Graphify Labs)
+
+This grammar is a fork of the Blood tree-sitter grammar by Anomaly
+(https://github.com/anomalyco/blood, editors/tree-sitter), used under the MIT
+License. The original copyright notice is retained in LICENSE. Modifications
+and the Python bindings are by Graphify Labs.

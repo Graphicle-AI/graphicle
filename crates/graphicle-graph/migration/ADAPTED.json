@@ -14,6 +14,15 @@
     "src/benchmark.rs": [
       "graphify/benchmark.py"
     ],
+    "src/bitemporal.rs": [
+      "graphify/bitemporal.py"
+    ],
+    "src/bitemporal_sqlite.rs": [
+      "graphify/bitemporal.py"
+    ],
+    "src/blood_dispatch.rs": [
+      "graphify/blood_dispatch.py"
+    ],
     "src/build.rs": [
       "graphify/build.py"
     ],
@@ -78,6 +87,9 @@
       "graphify/__main__.py",
       "graphify/cli.py"
     ],
+    "src/cli_history.rs": [
+      "graphify/cli.py"
+    ],
     "src/cli_merge.rs": [
       "graphify/__main__.py",
       "graphify/cli.py"
@@ -88,6 +100,9 @@
     ],
     "src/cluster.rs": [
       "graphify/cluster.py"
+    ],
+    "src/construction_calls.rs": [
+      "graphify/extract.py"
     ],
     "src/cpp_reconcile.rs": [
       "graphify/extractors/resolution.py"
@@ -206,6 +221,10 @@
     ],
     "src/extractors/blade.rs": [
       "graphify/extractors/blade.py"
+    ],
+    "src/extractors/blood.rs": [
+      "graphify/extractors/blood.py",
+      "graphify/extractors/blood_ts.py"
     ],
     "src/extractors/builtins_data.rs": [
       "graphify/extractors/base.py"

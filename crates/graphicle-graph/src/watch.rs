@@ -1291,6 +1291,39 @@ pub fn java_constructor_callers(
         .collect();
     live_files(&callers, &java, identity, exclude)
 }
+/// Unchanged Blood files that may call by its path what a changed, added or
+/// deleted Blood file gained or lost ([`crate::blood_dispatch`]).
+fn blood_callers(
+    targets: &[PathBuf],
+    deleted: &BTreeSet<String>,
+    code_files: &[PathBuf],
+    stored_nodes: &[Value],
+    stored_edges: &[Value],
+    identity: &dyn Fn(&str) -> Option<String>,
+    exclude: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let declarations = crate::blood_dispatch::changed_declarations(
+        targets,
+        deleted,
+        stored_nodes,
+        stored_edges,
+        identity,
+    );
+    if declarations.is_empty() {
+        return vec![];
+    }
+    let key = |p: &PathBuf| identity(&p.to_string_lossy());
+    let changed: BTreeSet<String> = targets.iter().filter_map(key).collect();
+    let others = code_files
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "blood"))
+        .filter_map(key)
+        .filter(|key| !changed.contains(key))
+        .collect();
+    let mut callers = live_files(&others, code_files, identity, exclude);
+    callers.retain(|p| crate::blood_dispatch::may_name(p, &declarations));
+    callers
+}
 /// The files of `code_files` whose identity is in `wanted`, in their order,
 /// without the excluded and the missing ones.
 fn live_files(
@@ -1316,8 +1349,11 @@ fn live_files(
 /// re-extracts along with `targets`, in the order they are extracted.
 ///
 /// Chained widening: id-collision partners (Graphify 0.9.121) and Java
-/// constructor callers, then the importers of any deleted or edited Java
-/// file (`includes` partials too), then the importers waiting on a
+/// constructor callers, the callers of a class that gained or lost its
+/// constructor in the languages of [`crate::construction_calls`], the Blood
+/// callers of a declaration that came or went, then the
+/// importers of any deleted or edited Java file (`includes` partials too),
+/// then the importers waiting on a
 /// placeholder an added file may satisfy (0.9.125, #5651), the Go files of a
 /// changed file's package (0.9.132, #6123) and the Kotlin callers a changed
 /// type may decide, then the JS/TS and Python importers whose import an added
@@ -1345,6 +1381,15 @@ pub fn incremental_partners(
     let first = widened.len();
     widened.extend(java_constructor_callers(
         targets, code_files, nodes, edges, identity, exclude,
+    ));
+    widened.extend(live_files(
+        &crate::construction_calls::stale_callers(targets, nodes, edges, identity),
+        code_files,
+        identity,
+        exclude,
+    ));
+    widened.extend(blood_callers(
+        targets, deleted, code_files, nodes, edges, identity, exclude,
     ));
     let mut invalidated = deleted.clone();
     invalidated.extend(

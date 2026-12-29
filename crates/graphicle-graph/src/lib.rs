@@ -21,6 +21,9 @@ mod analyze_data;
 pub mod api;
 pub mod archived;
 pub mod benchmark;
+pub mod bitemporal;
+mod bitemporal_sqlite;
+pub mod blood_dispatch;
 pub mod build;
 mod build_api;
 mod build_global;
@@ -39,9 +42,11 @@ mod cli_commands;
 mod cli_export;
 mod cli_extract;
 mod cli_guard;
+mod cli_history;
 mod cli_merge;
 mod cli_state;
 pub mod cluster;
+mod construction_calls;
 pub mod cpp_reconcile;
 pub mod cpp_resolution;
 pub mod cross_repo_calls;
@@ -978,6 +983,9 @@ fn dispatch_inner(request: &Value) -> Result<Value> {
         Some("extract.blade") => Ok(extractors::blade::extract_blade(std::path::Path::new(
             request["path"].as_str().ok_or("Expected path")?,
         ))),
+        Some("extract.blood") => Ok(extractors::blood::extract_blood(std::path::Path::new(
+            request["path"].as_str().ok_or("Expected path")?,
+        ))),
         Some("extract.lazarus_form") => Ok(extractors::pascal_forms::extract_lazarus_form(
             std::path::Path::new(request["path"].as_str().ok_or("Expected path")?),
         )),
@@ -1309,6 +1317,9 @@ fn dispatch_inner(request: &Value) -> Result<Value> {
         }
         Some(operation) if operation.starts_with("swift_dispatch.") => {
             swift_dispatch::dispatch(request)
+        }
+        Some(operation) if operation.starts_with("blood_dispatch.") => {
+            blood_dispatch::dispatch(request)
         }
         Some(operation) if operation.starts_with("paths.") => paths::dispatch(request),
         Some(operation) if operation.starts_with("pascal_resolution.") => {

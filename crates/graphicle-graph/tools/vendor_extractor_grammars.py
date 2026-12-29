@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Pin the generated grammars behind the R, Solidity, VB.NET and Erlang extractors (upstream 0.9.66+).
+"""Pin the generated grammars behind the R, Solidity, VB.NET, Erlang and Blood extractors (upstream 0.9.66+).
 
 Graphify loads these through Python packages: tree-sitter-vb-dotnet 0.3.0,
-tree-sitter-solidity 1.2.13 and tree-sitter-language-pack 0.11.0 (R, Erlang).
+tree-sitter-solidity 1.2.13, tree-sitter-language-pack 0.11.0 (R, Erlang) and
+tree-sitter-blood 0.1.1.
 The generated parsers are retained verbatim from those exact sdists so the
 native parse trees are the ones the Python oracle sees. crates.io has no
 equivalent for VB.NET (its `tree-sitter-vb-dotnet` is a different grammar).
@@ -63,6 +64,16 @@ GRAMMARS = {
         "grammar": {"repo": "https://github.com/WhatsApp/tree-sitter-erlang", "rev": "a260cb65eaa6e055289a34434f98c3aae6137ed5"},
         "note": "tree-sitter-language-pack 0.11.0 bundled Erlang parser (ABI 14).",
     },
+    "tree-sitter-blood": {
+        "url": "https://files.pythonhosted.org/packages/e0/a3/7ea45cd07a40cd68d8441b604b9a1359b5245edc9a48c12fd958d25e50b9/"
+               "tree_sitter_blood-0.1.1.tar.gz",
+        "sha256": "3a45321e630f7c7640f529b1c3dc9f1083c91b6b4704d2c26c2f318457a12f54",
+        "prefix": "tree_sitter_blood-0.1.1/",
+        "files": ["src/parser.c", "src/scanner.c", *("src/" + h for h in HEADERS)],
+        "license": ("tree_sitter_blood-0.1.1/LICENSE", None),
+        "notice": "tree_sitter_blood-0.1.1/NOTICE",
+        "note": "PyPI tree-sitter-blood 0.1.1 (Graphify Labs), the version Graphify 0.9.137 locks; a fork of the Blood grammar by Anomaly.",
+    },
 }
 
 
@@ -105,6 +116,10 @@ def main():
             license_blob = archive.extractfile(license_source).read()
         (crate / "LICENSE").write_bytes(license_blob)
         files["LICENSE"] = hashlib.sha256(license_blob).hexdigest()
+        if "notice" in spec:
+            notice_blob = archive.extractfile(spec["notice"]).read()
+            (crate / "NOTICE").write_bytes(notice_blob)
+            files["NOTICE"] = hashlib.sha256(notice_blob).hexdigest()
         receipt = {"url": spec["url"], "sha256": spec["sha256"], "files": files, "note": spec["note"]}
         if "grammar" in spec:
             receipt["grammar"] = spec["grammar"]

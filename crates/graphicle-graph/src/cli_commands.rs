@@ -751,7 +751,15 @@ pub fn update(a: &Args, out: &mut Output) -> Result<()> {
         return Err("update accepts at most one path argument".into());
     }
     for key in a.flags.iter().chain(a.values.keys()) {
-        if !["force", "no-cluster", "follow-symlinks", "precise"].contains(&key.as_str()) {
+        if ![
+            "force",
+            "history",
+            "no-cluster",
+            "follow-symlinks",
+            "precise",
+        ]
+        .contains(&key.as_str())
+        {
             return Err(format!("unknown update option: --{key}").into());
         }
     }
@@ -808,6 +816,9 @@ pub fn update(a: &Args, out: &mut Output) -> Result<()> {
     }
     if !r.success {
         return Err("Nothing to update or rebuild failed — check output above.".into());
+    }
+    if a.flag("history") {
+        crate::cli_history::fold_update(&path, out);
     }
     out.line(format!(
         "Code graph updated. For doc/paper/image changes run {} extract.",
