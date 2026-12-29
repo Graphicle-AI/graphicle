@@ -53,6 +53,15 @@ fn ensure_safe_download_dir(out: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// The variables that name a proxy.
+const PROXIES: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
 pub struct NativeDownloader {
     pub env: Environment,
 }
@@ -99,30 +108,29 @@ impl Downloader for NativeDownloader {
         let place = crate::agent_cli::Place::new().map_err(|e| format!("OSError: {e}"))?;
         let mut command = Command::new(executable);
         place.enter(&mut command);
-        for key in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "NO_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-            "no_proxy",
-        ] {
-            command.env_remove(key);
+        // A proxy that the user set in the environment is used, as in a call
+        // of yt-dlp by hand; one that only the system's settings name is not.
+        let set = |key: &str| self.env.get(key).filter(|value| !value.trim().is_empty());
+        let proxied = PROXIES.iter().any(|key| set(key).is_some());
+        for key in PROXIES.iter().chain(&["NO_PROXY", "no_proxy"]) {
+            match set(key).filter(|_| proxied) {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+        command.args([
+            "--ignore-config",
+            "--quiet",
+            "--no-warnings",
+            "--no-progress",
+            "--no-playlist",
+        ]);
+        if !proxied {
+            command.args(["--proxy", ""]);
         }
         let result = process::capture(
             command
-                .args([
-                    "--ignore-config",
-                    "--quiet",
-                    "--no-warnings",
-                    "--no-progress",
-                    "--no-playlist",
-                    "--proxy",
-                    "",
-                    "--max-filesize",
-                ])
+                .arg("--max-filesize")
                 .arg(max_bytes.to_string())
                 .args(["--format", "bestaudio[ext=m4a]/bestaudio/best", "--paths"])
                 .arg(&resolved_out)
