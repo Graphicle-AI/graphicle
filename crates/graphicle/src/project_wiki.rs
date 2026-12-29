@@ -318,28 +318,19 @@ pub fn namespace_folder_name(namespace: &str) -> String {
     format!("{prefix}~{}", &hash[..12])
 }
 
-/// The engine's output folder of a project in `folder`: `GRAPHICLE_OUT` when
-/// it is set and safe (relative, no `..`, no NUL), else `.graphicle`.
+/// The engine's output folder of a project in `folder`: `GRAPHICLE_OUT` as
+/// the engine reads it (a relative path is taken from `folder`; an absolute
+/// one and one beside the project are the user's choice), else `.graphicle`.
 fn engine_folder(folder: &Path) -> PathBuf {
     let raw_out = std::env::var("GRAPHICLE_OUT").ok();
-    let (candidate, _) = graphicle::security::out_dir_from(raw_out.as_deref());
-    let candidate_path = Path::new(&candidate);
-    let engine = if candidate_path.is_absolute()
-        || candidate_path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        || candidate.contains('\0')
-    {
-        ".graphicle".to_string()
-    } else {
-        candidate
-    };
+    let (engine, _) = graphicle::security::out_dir_from(raw_out.as_deref());
     folder.join(engine)
 }
 
 /// Ensure the wiki directory `dir` (and its `.graphicle/wiki/...` ancestors when
 /// using the default project location) does not traverse symlinks outside the
-/// project root or through symlinked leaf components.
+/// project root (or the output folder that `GRAPHICLE_OUT` puts elsewhere) or
+/// through symlinked leaf components.
 pub(crate) fn confine_wiki_dir(target: &Target, dir: &Path, default_place: bool) -> Result<()> {
     if !default_place {
         return Ok(());
@@ -348,7 +339,17 @@ pub(crate) fn confine_wiki_dir(target: &Target, dir: &Path, default_place: bool)
         && folder.exists()
     {
         refuse_linked_place(folder, dir)?;
-        crate::agent_files::ensure_within_root(folder, dir, false)?;
+        let engine = engine_folder(folder);
+        let inside = engine.strip_prefix(folder).is_ok_and(|rest| {
+            !rest
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        });
+        if inside {
+            crate::agent_files::ensure_within_root(folder, dir, false)?;
+        } else if engine.exists() {
+            crate::agent_files::ensure_within_root(&engine, dir, false)?;
+        }
     }
     if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(Error::bad(format!(

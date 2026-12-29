@@ -141,7 +141,7 @@ fn identity(command: &mut Command) -> &mut Command {
         .env("GIT_COMMITTER_EMAIL", "fixture@example.com")
 }
 
-fn graphicle(dir: &Path, cwd: &Path, args: &[String]) -> Output {
+fn graphicle(dir: &Path, cwd: &Path, args: &[String], out: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_graphicle"));
     crate::child_env::home(&mut command, dir)
         .current_dir(cwd)
@@ -153,6 +153,9 @@ fn graphicle(dir: &Path, cwd: &Path, args: &[String]) -> Output {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(out) = out {
+        command.env("GRAPHICLE_OUT", out);
+    }
     identity(&mut command);
     crate::fork_guard::spawn(&mut command)
         .unwrap()
@@ -161,9 +164,15 @@ fn graphicle(dir: &Path, cwd: &Path, args: &[String]) -> Output {
 }
 
 async fn run(root: &Path, cwd: &Path, args: &[&str]) -> Output {
+    run_with_out(root, cwd, args, None).await
+}
+
+/// [`run`] with `GRAPHICLE_OUT` set to `out`.
+async fn run_with_out(root: &Path, cwd: &Path, args: &[&str], out: Option<&str>) -> Output {
+    let out = out.map(str::to_string);
     let (root, cwd) = (root.to_path_buf(), cwd.to_path_buf());
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    tokio::task::spawn_blocking(move || graphicle(&root, &cwd, &args))
+    tokio::task::spawn_blocking(move || graphicle(&root, &cwd, &args, out.as_deref()))
         .await
         .unwrap()
 }
@@ -1047,4 +1056,33 @@ async fn a_namespaced_key_cannot_name_the_wiki_folder() {
         );
         assert!(!shared.exists(), "{args:?}");
     }
+}
+
+/// The wiki goes to the output folder `GRAPHICLE_OUT` names, as the engine's
+/// files do: an absolute one, and one beside the project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wiki_follows_an_output_folder_outside_the_project() {
+    let mock = Mock::default();
+    let (url, server) = serve(mock.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    models(root, &url);
+    let project = repository(root);
+    let synced = run(root, &project, &["sync", project.to_str().unwrap()]).await;
+    assert!(synced.status.success());
+    let absolute = root.join("elsewhere");
+    let build = ["wiki", "build", "--json", "--max-cost", "5"];
+    let check = ["wiki", "check", "--no-model", "--json"];
+    for (out, folder) in [
+        (absolute.to_str().unwrap(), absolute.clone()),
+        ("../beside", root.join("beside")),
+    ] {
+        let built = printed(&run_with_out(root, &project, &build, Some(out)).await);
+        assert_eq!(built["result"], "done", "{built}");
+        assert!(folder.join("wiki/written/index.md").is_file(), "{built}");
+        // Read back from there, now that the folder exists.
+        printed(&run_with_out(root, &project, &check, Some(out)).await);
+    }
+    assert!(!project.join(".graphicle/wiki/written").exists());
+    server.abort();
 }
