@@ -2952,6 +2952,20 @@ fn assemble_records(
             extractors::cpp_conditional::stamp_condition_provenance(&mut nodes, records)
         }
     }
+    // A construction ends on the class's constructor (Graphify 0.9.137,
+    // 1ecd1cd3): after every pass that makes or moves a call.
+    let (context_nodes, context_edges) = (
+        &options.resolution_context_nodes,
+        &options.resolution_context_edges,
+    );
+    match &mut edges {
+        EdgeList::Values(values) => {
+            crate::construction_calls::redirect(&nodes, values, context_nodes, context_edges)
+        }
+        EdgeList::Records(records) => {
+            crate::construction_calls::redirect(&nodes, records, context_nodes, context_edges)
+        }
+    }
     drop(profiled);
     // A sourceless stub can share its id with a definition in an unchanged
     // file (`v1.Node` and `Node` in `v1/types.go` are both `v1_node`). A

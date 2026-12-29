@@ -7,9 +7,10 @@
 //! Code files are read from the parse tree of the vendored grammar. Upstream
 //! keeps a pattern-based reader of the same schema for installations without
 //! that grammar and for manifest files (`package.blood`, `workspace.blood`,
-//! migrations); the grammar is always linked here, so [`extract_blood_text`] serves
-//! the manifests, and a file the parser gives no tree for. No walk recurses,
-//! so a deeply nested file needs no depth limit.
+//! migrations); the grammar is always linked here, so
+//! [`extract_blood_text`] serves the manifests, and a file the parser gives
+//! no tree for. No walk recurses, so a deeply nested file needs no depth
+//! limit.
 use super::base::{
     checkpoint, each_child, file_stem, in_time, make_id, parse, read_source_text, read_text,
     read_text_range,

@@ -5,7 +5,7 @@
 //! names over the whole corpus.
 mod compat133;
 use compat133::*;
-use graphicle::detect_types::{FileType, classify_file};
+use graphicle::detect::{FileType, classify_file};
 use graphicle::extractors::blood::{extract_blood, extract_blood_text};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;

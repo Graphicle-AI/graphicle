@@ -1316,8 +1316,10 @@ fn live_files(
 /// re-extracts along with `targets`, in the order they are extracted.
 ///
 /// Chained widening: id-collision partners (Graphify 0.9.121) and Java
-/// constructor callers, then the importers of any deleted or edited Java
-/// file (`includes` partials too), then the importers waiting on a
+/// constructor callers, the callers of a class that gained or lost its
+/// constructor in the languages of [`crate::construction_calls`], then the
+/// importers of any deleted or edited Java file (`includes` partials too),
+/// then the importers waiting on a
 /// placeholder an added file may satisfy (0.9.125, #5651), the Go files of a
 /// changed file's package (0.9.132, #6123) and the Kotlin callers a changed
 /// type may decide, then the JS/TS and Python importers whose import an added
@@ -1345,6 +1347,12 @@ pub fn incremental_partners(
     let first = widened.len();
     widened.extend(java_constructor_callers(
         targets, code_files, nodes, edges, identity, exclude,
+    ));
+    widened.extend(live_files(
+        &crate::construction_calls::stale_callers(targets, nodes, edges, identity),
+        code_files,
+        identity,
+        exclude,
     ));
     let mut invalidated = deleted.clone();
     invalidated.extend(
