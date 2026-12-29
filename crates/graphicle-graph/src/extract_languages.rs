@@ -759,7 +759,7 @@ pub fn normalize_cpp_cli(source: &[u8]) -> Option<Vec<u8>> {
     static GCNEW: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"\bgcnew\b").unwrap());
     static HANDLE_DELIM: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"([A-Za-z0-9_>])[\^%](\s*[,)\]>;])").unwrap());
+        LazyLock::new(|| regex::Regex::new(r"([A-Za-z0-9_>])[\^%]\s*[,)\]>;]").unwrap());
     static HANDLE_IDENT: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(\b[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+|\b[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*|\b[A-Z]|\b(?:bool|char|wchar_t|short|int|long|float|double|unsigned|signed)|>)[\^%](\s+[A-Za-z_])").unwrap()
     });
@@ -780,15 +780,18 @@ pub fn normalize_cpp_cli(source: &[u8]) -> Option<Vec<u8>> {
         })
         .into_owned();
     out = GCNEW.replace_all(&out, "new  ").into_owned();
-    out = HANDLE_DELIM.replace_all(&out, "$1 $2").into_owned();
-    let mut pos = 0;
-    while let Some(c) = HANDLE_IDENT.captures_at(&out, pos) {
-        let prefix_end = c.get(1).unwrap().end();
-        // SAFETY: `prefix_end` is immediately followed by ASCII `^` or `%`.
-        unsafe {
-            out.as_bytes_mut()[prefix_end] = b' ';
+    // The next match may begin with the character this one ended with
+    // (`List<String^>^>`), so each search starts right after the handle.
+    for handle in [&HANDLE_DELIM, &HANDLE_IDENT] {
+        let mut pos = 0;
+        while let Some(c) = handle.captures_at(&out, pos) {
+            let prefix_end = c.get(1).unwrap().end();
+            // SAFETY: `prefix_end` is immediately followed by ASCII `^` or `%`.
+            unsafe {
+                out.as_bytes_mut()[prefix_end] = b' ';
+            }
+            pos = prefix_end + 1;
         }
-        pos = prefix_end + 1;
     }
     out = ATTR
         .replace_all(&out, |c: &regex::Captures| blank_text(&c[0]))
@@ -820,19 +823,20 @@ pub fn normalize_cpp_export_macros(source: &[u8]) -> Vec<u8> {
         .unwrap()
     });
     let decl = export_decl_macros(source);
-    let class_matches: Vec<_> = RE
-        .captures_iter(source)
-        .filter(|c| {
-            let name = c
-                .get(3)
-                .map(|m| m.as_bytes())
-                .unwrap_or_default()
-                .split(|b| matches!(*b, b' ' | b'\t' | b'\r' | b'\n'))
-                .next()
-                .unwrap_or_default();
-            name != b"final"
-        })
-        .collect();
+    // The macros of a match. When what follows them is only `final`, the last
+    // of the capital words is the type's name (`class MODULE_API UUID final`).
+    let macros = |c: &regex::bytes::Captures| -> usize {
+        let words = &c[2];
+        if c[3].trim_ascii() != b"final" {
+            return words.len();
+        }
+        words
+            .trim_ascii_end()
+            .iter()
+            .rposition(u8::is_ascii_whitespace)
+            .map_or(0, |i| i + 1)
+    };
+    let class_matches: Vec<_> = RE.captures_iter(source).filter(|c| macros(c) > 0).collect();
     if class_matches.is_empty() && decl.is_empty() {
         return source.to_vec();
     }
@@ -865,10 +869,13 @@ pub fn normalize_cpp_export_macros(source: &[u8]) -> Vec<u8> {
             continue;
         }
         out.extend_from_slice(&c[1]);
+        let (macros, name) = c[2].split_at(macros(&c));
         out.extend(
-            c[2].iter()
+            macros
+                .iter()
                 .map(|&b| if matches!(b, b'\r' | b'\n') { b } else { b' ' }),
         );
+        out.extend_from_slice(name);
         out.extend_from_slice(&c[3]);
         out.extend_from_slice(&c[4]);
     }
