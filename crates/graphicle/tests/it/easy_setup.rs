@@ -1316,7 +1316,7 @@ fn muse_code_gets_the_plugin_with_hooks() {
     assert_eq!(
         std::fs::read_to_string(&calls).unwrap().trim(),
         format!(
-            "plugins install --scope user -- {} --json",
+            "plugins install --scope user --json -- {}",
             package.display()
         )
     );

@@ -237,9 +237,10 @@ pub fn program() -> Option<PathBuf> {
     })
 }
 
-/// Run `muse plugins <args> --json`; the reply is its exit status, and its
-/// JSON (or its text) from standard output and error.
-fn plugins(muse: &Path, args: &[&str]) -> Result<(bool, Value)> {
+/// Run `muse plugins <args> --json`, with `path` behind a `--` after them;
+/// the reply is its exit status, and its JSON (or its text) from standard
+/// output and error.
+fn plugins(muse: &Path, args: &[&str], path: Option<&str>) -> Result<(bool, Value)> {
     // Not in this folder, whose files could configure Muse Code or stand in
     // for a program it starts; the plugin is the user's, for every project.
     let output = crate::platform::agent_program(muse)
@@ -248,6 +249,7 @@ fn plugins(muse: &Path, args: &[&str]) -> Result<(bool, Value)> {
                 .arg("plugins")
                 .args(args)
                 .arg("--json")
+                .args(path.map(|path| ["--", path]).into_iter().flatten())
                 .stdin(std::process::Stdio::null())
                 .output()
         })
@@ -276,7 +278,7 @@ pub fn install(muse: &Path, folder: &Path) -> Result<Value> {
     }
     let canonical = folder.canonical()?;
     let path = canonical.to_string_lossy().into_owned();
-    let (installed, reply) = plugins(muse, &["install", "--scope", "user", "--", &path])?;
+    let (installed, reply) = plugins(muse, &["install", "--scope", "user"], Some(path.as_str()))?;
     if installed {
         return Ok(json!({"state":"installed","muse":reply}));
     }
@@ -288,7 +290,7 @@ pub fn install(muse: &Path, folder: &Path) -> Result<Value> {
         .map(|dir| dir.join("plugins/installed.json"))
         .and_then(|record| crate::agent_detect::json_file(&record))
         .is_some_and(|doc| plugin_record_matches_folder(&doc, &canonical))
-        || plugins(muse, &["list"])
+        || plugins(muse, &["list"], None)
             .ok()
             .filter(|(ok, _)| *ok)
             .is_some_and(|(_, doc)| plugin_record_matches_folder(&doc, &canonical));
@@ -302,7 +304,7 @@ pub fn install(muse: &Path, folder: &Path) -> Result<Value> {
             }
         )));
     }
-    let (updated, again) = plugins(muse, &["update", PLUGIN_ID])?;
+    let (updated, again) = plugins(muse, &["update", PLUGIN_ID], None)?;
     if updated {
         return Ok(json!({"state":"updated","muse":again}));
     }
@@ -380,7 +382,7 @@ fn plugin_record_matches_folder(doc: &Value, expected_folder: &Path) -> bool {
 /// Refresh the installed plugin from its folder (`muse plugins update
 /// graphicle`), after its package changed.
 pub fn update(muse: &Path) -> Result<Value> {
-    let (updated, reply) = plugins(muse, &["update", PLUGIN_ID])?;
+    let (updated, reply) = plugins(muse, &["update", PLUGIN_ID], None)?;
     if updated {
         return Ok(reply);
     }
@@ -395,7 +397,7 @@ pub fn update(muse: &Path) -> Result<Value> {
 
 /// Remove the plugin from Muse Code (`muse plugins remove graphicle`).
 pub fn remove(muse: &Path) -> Result<Value> {
-    let (removed, reply) = plugins(muse, &["remove", PLUGIN_ID])?;
+    let (removed, reply) = plugins(muse, &["remove", PLUGIN_ID], None)?;
     Ok(json!({"removed":removed,"muse":reply}))
 }
 
