@@ -971,6 +971,76 @@ async fn oauth_pkce_roundtrip_and_replay_rejection() {
     );
     server.abort();
 }
+/// A provider on loopback, configured as the workspace's GitHub connection.
+async fn provider(
+    store: &Store,
+    ws: &str,
+    token: &str,
+) -> (AuthState, tokio::task::JoinHandle<()>, String) {
+    let state = AuthState::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new()
+        .route("/token", post(exchange))
+        .route("/user", get(identity))
+        .with_state(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    oauth::configure(store,ws,token,&json!({"provider":"github","config":{"client_id":"test-client","client_secret_ref":null,"authorization_url":format!("{base}/authorize"),"token_url":format!("{base}/token"),"identity_url":format!("{base}/user"),"scopes":["read"],"pkce":true}})).unwrap();
+    (state, server, base)
+}
+fn state_of(started: &Value) -> String {
+    url::Url::parse(s(started, "authorization_url"))
+        .unwrap()
+        .query_pairs()
+        .find(|(name, _)| name == "state")
+        .unwrap()
+        .1
+        .into_owned()
+}
+#[tokio::test]
+async fn a_full_credential_store_still_takes_a_renewed_token() {
+    let (_dir, store, ws, token, _project) = fixture();
+    let (state, server, base) = provider(&store, &ws, &token).await;
+    let client = model::client().unwrap();
+    let redirect = format!("{base}/oauth/callback/github");
+    let started = oauth::start(&store, &ws, &token, "github", &redirect).unwrap();
+    let connected = oauth::callback(&store, &client, "github", &state_of(&started), "code")
+        .await
+        .unwrap();
+    let account = s(&connected, "account_id");
+    let put = |n: usize| {
+        store.put_credential(
+            &ws,
+            &token,
+            &json!({"name":format!("filler-{n}"),"value":"TEST-ONLY"}),
+        )
+    };
+    let refused = (0..300).find_map(|n| put(n).err());
+    assert!(refused.is_some(), "the workspace has a credential limit");
+    let stored = || {
+        store
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT token_secret,refresh_secret FROM am_oauth_accounts WHERE id=?",
+                [account],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .unwrap()
+    };
+    let before = stored();
+    // Twice: renewing takes no place, so it does not fill the store either.
+    for _ in 0..2 {
+        oauth::refresh(&store, &client, &ws, &token, account)
+            .await
+            .unwrap();
+    }
+    let after = stored();
+    assert!(before.0 != after.0 && before.1 != after.1);
+    assert_eq!(state.0.lock().unwrap().len(), 3);
+    assert!(put(300).is_err(), "the limit still holds");
+    server.abort();
+}
 #[test]
 fn expanded_grammars_find_real_java_and_go_definitions() {
     let java = graphicle_memory::structure::analyze(

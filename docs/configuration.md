@@ -345,6 +345,10 @@ When serving a team with `graphicle serve --public-origin URL` (see
     Let the queue run empty, then upgrade and restart them all together. A job
     whose model profile no worker serves fails after about ten seconds and
     says so; the two profiles must have the same settings.
+- **Credentials per workspace:** a workspace stores at most 256 credentials,
+  the tokens of its connected accounts included. Past that, a new one is
+  refused until another is removed; renewing a connected account's tokens is
+  not.
 
 ## Models
 
