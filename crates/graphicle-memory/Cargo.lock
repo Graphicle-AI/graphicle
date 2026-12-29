@@ -1477,6 +1477,7 @@ dependencies = [
  "flate2",
  "foldhash 0.2.0",
  "glob",
+ "graphicle-tree-sitter-blood",
  "graphicle-tree-sitter-dm",
  "graphicle-tree-sitter-erlang",
  "graphicle-tree-sitter-groovy",
@@ -1578,6 +1579,14 @@ dependencies = [
  "toml",
  "tree-sitter",
  "tree-sitter-language-pack",
+]
+
+[[package]]
+name = "graphicle-tree-sitter-blood"
+version = "0.1.1"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
 ]
 
 [[package]]

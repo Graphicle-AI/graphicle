@@ -127,6 +127,7 @@ const LINKED: &[(&str, usize, usize)] = &[
     ("tree_sitter_solidity", 531, 977),
     ("tree_sitter_r", 135, 2072),
     ("tree_sitter_erlang", 338, 1464),
+    ("tree_sitter_blood", 374, 6965),
 ];
 
 /// The grammars of this program that are not the engine's own copy, one line
@@ -197,6 +198,10 @@ pub fn foreign_grammars() -> Vec<String> {
         (
             "tree_sitter_erlang",
             graphicle_tree_sitter_erlang::LANGUAGE.into(),
+        ),
+        (
+            "tree_sitter_blood",
+            graphicle_tree_sitter_blood::LANGUAGE.into(),
         ),
     ];
     #[cfg(feature = "grammar-verilog")]

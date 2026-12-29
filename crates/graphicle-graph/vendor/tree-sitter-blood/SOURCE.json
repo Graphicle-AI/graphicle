@@ -1,0 +1,14 @@
+{
+  "url": "https://files.pythonhosted.org/packages/e0/a3/7ea45cd07a40cd68d8441b604b9a1359b5245edc9a48c12fd958d25e50b9/tree_sitter_blood-0.1.1.tar.gz",
+  "sha256": "3a45321e630f7c7640f529b1c3dc9f1083c91b6b4704d2c26c2f318457a12f54",
+  "files": {
+    "grammar/parser.c": "679bac51e95c7e97d3593753c96c273f3a33439eac0e4df2c4d114e1555fe25f",
+    "grammar/scanner.c": "d2e46b0b28fae034ee2bbac0143dfaddd5d70eca1220a1b4d5489c5718cf8b33",
+    "grammar/tree_sitter/parser.h": "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2",
+    "grammar/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
+    "grammar/tree_sitter/array.h": "e6484bb392134f733f803f2a14fef591b40010308ba39e23d64c71e5b70dff82",
+    "LICENSE": "b1fe69afe2f6fe0884efc8936dab69bbdf3a319b3828a965ee1304fbd6a60021",
+    "NOTICE": "c6c84c76053adef0d25818b69da1c9dc0f18a74eebc8822c0aff8a3b9fa4bc64"
+  },
+  "note": "PyPI tree-sitter-blood 0.1.1 (Graphify Labs), the version Graphify 0.9.137 locks; a fork of the Blood grammar by Anomaly."
+}

@@ -116,6 +116,7 @@ graphicle-tree-sitter-vb-dotnet = { path = "vendor/tree-sitter-vb-dotnet" }
 graphicle-tree-sitter-solidity = { path = "vendor/tree-sitter-solidity" }
 graphicle-tree-sitter-r = { path = "vendor/tree-sitter-r" }
 graphicle-tree-sitter-erlang = { path = "vendor/tree-sitter-erlang" }
+graphicle-tree-sitter-blood = { path = "vendor/tree-sitter-blood" }
 # tree-sitter-dm 0.25.1 with the same scanner fix as tree-sitter-python
 # (vendor/tree-sitter-dm/SOURCE.json; tests/patched_grammars.rs).
 tree-sitter-dm = { package = "graphicle-tree-sitter-dm", path = "vendor/tree-sitter-dm", optional = true }

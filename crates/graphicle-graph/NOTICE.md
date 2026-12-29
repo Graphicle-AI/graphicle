@@ -64,6 +64,11 @@ native Rust binding: `tree-sitter-vb-dotnet` 0.3.0 (MIT), `tree-sitter-solidity`
 `vendor/tree-sitter-{vb-dotnet,solidity,r,erlang}/`; `tools/vendor_extractor_grammars.py`
 reproduces them from the pinned archives.
 
+The Blood extractor retains the exact generated C grammar and scanner of
+`tree-sitter-blood` 0.1.1 (MIT), the version Graphify locks: a fork by Graphify
+Labs of the Blood grammar by Anomaly. Its license, notice and checksummed
+provenance are in `vendor/tree-sitter-blood/`; the same tool reproduces them.
+
 The Python parser retains the exact generated C grammar of `tree-sitter-python`
 0.25.0 (MIT), the version behind Graphify's pinned Python parser, with a native
 Rust binding. Its external scanner carries one fix from `tree-sitter-language-pack`
