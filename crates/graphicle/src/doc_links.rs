@@ -1959,6 +1959,8 @@ enum View {
 thread_local! {
     /// How many views this thread has opened.
     static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most documents whose texts this thread has loaded at once.
+    static LOADED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Open the resolution view of `project`'s episode, once for the documents of
@@ -1995,6 +1997,10 @@ struct Resolved {
     unavailable: BTreeSet<String>,
 }
 
+/// How many documents' texts [`compute`] loads with one query, and so holds
+/// at once.
+const PRELOADED: usize = 64;
+
 /// Resolve the mentions of the planned documents (a read-only step). The
 /// document's own project is opened when it has mentions; another project
 /// only when a mention found no candidate in its own and the other project
@@ -2012,7 +2018,7 @@ fn compute(db: &Connection, plan: &Plan) -> Resolved {
     let mut out = Resolved::default();
     let mut shared: HashSet<String> = HashSet::new();
     let mut open_for = "";
-    let mut preloaded_project: Option<String> = None;
+    let mut preloaded_end = 0;
     let mut preloaded_blobs: Option<HashMap<String, String>> = None;
     for (idx, document) in plan.documents.iter().enumerate() {
         let project = &plan.projects[plan.by_id[&document.project]];
@@ -2025,21 +2031,21 @@ fn compute(db: &Connection, plan: &Plan) -> Resolved {
             }
             open_for = &project.id;
         }
-        if document.path.is_some() && preloaded_project.as_deref() != Some(project.id.as_str()) {
+        if document.path.is_some() && idx >= preloaded_end {
             let shas: Vec<&str> = plan.documents[idx..]
                 .iter()
-                .take_while(|d| d.project == project.id)
-                .filter(|d| d.path.is_some())
+                .take(PRELOADED)
+                .take_while(|d| d.project == project.id && d.path.is_some())
                 .map(|d| d.sha.as_str())
                 .collect();
+            preloaded_end = idx + shas.len();
+            #[cfg(test)]
+            LOADED.with(|loaded| loaded.set(loaded.get().max(shas.len())));
+            // The texts of the group before go first.
+            drop(preloaded_blobs.take());
             preloaded_blobs = crate::store::blobs_batch(db, &project.id, &shas).ok();
-            preloaded_project = Some(project.id.clone());
         }
-        let repo_blobs = if preloaded_project.as_deref() == Some(project.id.as_str()) {
-            preloaded_blobs.as_ref()
-        } else {
-            None
-        };
+        let repo_blobs = preloaded_blobs.as_ref().filter(|_| idx < preloaded_end);
         match compute_one(
             db,
             plan,
@@ -4473,6 +4479,40 @@ mod tests {
             (PROJECTS..=2 * PROJECTS).contains(&opened),
             "{opened} graphs were opened for {PROJECTS} projects"
         );
+    }
+
+    /// The texts of a project's documents are held a group at a time, and
+    /// every document is still read.
+    #[test]
+    fn document_texts_are_loaded_in_groups() {
+        let unit = Unit::new();
+        let pages: Vec<(String, String)> = (0..2 * PRELOADED + 3)
+            .map(|n| {
+                (
+                    format!("docs/{n:04}.md"),
+                    format!("# Page {n}\n\nSee `parse_{n}` and `parse_header`.\n"),
+                )
+            })
+            .collect();
+        let mut files = vec![("wire.py", "def parse_header(line):\n    return line\n")];
+        files.extend(
+            pages
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str())),
+        );
+        unit.sync(&files);
+        unit.project();
+        LOADED.with(|loaded| loaded.set(0));
+        let resolved = unit
+            .store
+            .read(|db| {
+                let planned = plan(db, &unit.workspace)?;
+                Ok(compute(db, &planned))
+            })
+            .unwrap();
+        assert_eq!(resolved.failed, Vec::<(String, String)>::new());
+        assert_eq!(resolved.computed.len(), pages.len());
+        assert_eq!(LOADED.with(std::cell::Cell::get), PRELOADED);
     }
 
     /// Rows planned against an episode
