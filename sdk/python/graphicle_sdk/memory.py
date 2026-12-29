@@ -99,7 +99,10 @@ Behaviour notes (read before migrating)
    ``reference_date`` and ``actor_id`` filters. A metadata filter is a value to match exactly,
    ``"*"`` for "key present", or operators: ``{"priority": {"gte": 2, "lt": 5}}`` with eq, ne, in,
    nin, gt, gte, lt, lte, contains and icontains. ``AND``, ``OR`` and ``NOT`` take lists of
-   filters, which may also name user_id, agent_id and run_id. A session without the key matches
+   filters, which may also name user_id, agent_id and run_id. An id
+   that only ``filters`` gives as ``"*"`` or operators needs another, exact id to name the
+   project. ``"*"`` given as an argument stays an exact id, also when ``filters`` repeats it.
+   A session without the key matches
    only ``ne``, ``nin`` and ``NOT``; true is not 1, and text does not compare with numbers.
 9. ``created_at`` is recorded by this SDK when a session is first added; ``updated_at`` is the
    service's observation time of the current version. ``conversation_date`` is when the
@@ -897,6 +900,8 @@ class Memory:
         if filters is not None and not isinstance(filters, Mapping):
             raise TypeError("filters must be a dict")
         given = dict(filters or {})
+        present = {key for key in SCOPES
+                   if isinstance(given.get(key), str) and given[key] == "*" and legacy.get(key) is None}
         limit = legacy.pop("limit", None)
         for key in SCOPES:
             value = legacy.pop(key, None)
@@ -907,9 +912,9 @@ class Memory:
             given[key] = value
         if legacy:
             raise TypeError(f"{method}() got unexpected keyword arguments: {', '.join(sorted(legacy))}")
-        # An id with operators ({"run_id": {"in": [...]}}) is a condition, not the scope.
+        # An id with operators ({"run_id": {"in": [...]}}) or a filter "*" is a condition, not the scope.
         scope = self._scope(**{key: given.pop(key) for key in SCOPES
-                               if key in given and not isinstance(given[key], Mapping)})
+                               if key in given and key not in present and not isinstance(given[key], Mapping)})
         if not scope:
             raise ValueError("filters must contain at least one of: user_id, agent_id, run_id. "
                              "Example: filters={'user_id': 'u1'}")

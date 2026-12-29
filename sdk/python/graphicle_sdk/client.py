@@ -301,6 +301,8 @@ class Client:
         self._connector_locks: weakref.WeakValueDictionary[tuple[str, str], threading.Lock] = (
             weakref.WeakValueDictionary()
         )
+        # Each Project caches its connector ids. A deletion through one handle must reach the others.
+        self._deleted_connectors: set[str] = set()
 
     def _connector_lock(self, project: str, name: str) -> threading.Lock:
         with self._connector_guard:
@@ -467,7 +469,7 @@ class Project:
         do not share a lock. ``acl`` applies only when created; the default shares its documents with
         every reader of the workspace: ``{"workspace_readers": True, "credentials": []}``.
         """
-        cached = self._connector_ids.get(name)
+        cached = self._cached_connector(name)
         if cached:
             return cached
         # The service serializes individual writes but allows equal names. Hold the lock over
@@ -475,8 +477,12 @@ class Project:
         with self.client._connector_lock(self.id, name):
             return self._resolve_connector(name, acl)
 
-    def _resolve_connector(self, name: str, acl: Mapping[str, Any] | None) -> str:
+    def _cached_connector(self, name: str) -> Optional[str]:
         cached = self._connector_ids.get(name)
+        return None if cached in self.client._deleted_connectors else cached
+
+    def _resolve_connector(self, name: str, acl: Mapping[str, Any] | None) -> str:
+        cached = self._cached_connector(name)
         if cached:
             return cached
         found = next((row["id"] for row in self.connectors()
@@ -510,7 +516,7 @@ class Project:
         another connector.
         """
         receipt = self.command("connector.delete", connector_id=connector_id)["receipt"]
-        self._connector_ids = {n: c for n, c in self._connector_ids.items() if c != connector_id}
+        self.client._deleted_connectors.add(connector_id)
         return receipt
 
     def import_documents(self, connector_id: str, documents: Iterable[Mapping[str, Any]],
