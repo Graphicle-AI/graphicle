@@ -861,3 +861,28 @@ fn lib_rs_declared_by_main_rs_beside_it_keeps_its_own_module_tree() {
     ]);
     assert!(imports(&raw, "src/gen/build.rs", "src/gen/other.rs"));
 }
+
+/// The limit is on the module a `use` names, not on the names it brings in:
+/// a long group still gives its import. A module path over the limit is
+/// left out, and an issue says so.
+#[test]
+fn a_long_use_keeps_its_module_and_a_long_path_is_reported() {
+    let names: Vec<String> = (0..400).map(|i| format!("name_{i}")).collect();
+    let group = format!("use crate::util::{{{}}};\n", names.join(", "));
+    assert!(group.len() > 2_000);
+    let raw = build(&[
+        ("src/lib.rs", "mod util;\nmod sub;\n"),
+        ("src/util.rs", "pub fn name_0() {}\n"),
+        ("src/sub.rs", &group),
+    ]);
+    assert!(imports(&raw, "src/sub.rs", "src/util.rs"));
+    let issues = |text: &str| analyze("src/sub.rs", text).unwrap()["issues"].to_string();
+    assert!(issues(&group).contains("Rust grouped/glob use at line 1"));
+
+    let path = format!("use {}::name;\n", vec!["part"; 400].join("::"));
+    let found = issues(&path);
+    assert!(
+        found.contains("Rust use at line 1 names a path over 2,000 bytes and was left out"),
+        "{found}"
+    );
+}

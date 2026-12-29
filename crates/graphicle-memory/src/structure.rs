@@ -1051,20 +1051,20 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                 }
                 if kind == "use_declaration" {
                     let argument = field(node, "argument", raw);
-                    if argument.len() <= MAX_PATH_BYTES {
-                        if argument.contains('{') || argument.contains('*') {
-                            issues.push(format!(
-                                "Rust grouped/glob use at line {line}; explicit module navigation only"
-                            ));
-                        }
-                        let module = argument
-                            .split("::{")
-                            .next()
-                            .unwrap_or(argument)
-                            .split(" as ")
-                            .next()
-                            .unwrap_or(argument);
-                        let module = module.strip_suffix("::*").unwrap_or(module);
+                    if argument.contains('{') || argument.contains('*') {
+                        issues.push(format!(
+                            "Rust grouped/glob use at line {line}; explicit module navigation only"
+                        ));
+                    }
+                    let module = argument
+                        .split("::{")
+                        .next()
+                        .unwrap_or(argument)
+                        .split(" as ")
+                        .next()
+                        .unwrap_or(argument);
+                    let module = module.strip_suffix("::*").unwrap_or(module);
+                    if module.len() <= MAX_PATH_BYTES {
                         let mut bindings = BTreeMap::new();
                         if !argument.contains(['{', '*'])
                             && let Some((_, name)) = module.rsplit_once("::")
@@ -1082,6 +1082,11 @@ pub fn analyze_with(path: &str, content: &str, limits: &Limits) -> Result<Value>
                             imp["mod_path"] = json!(&mod_path[..parent_mod_len]);
                         }
                         push_within(&mut imports, limits.symbols, &mut imports_full, imp);
+                    } else {
+                        issues.push(format!(
+                            "Rust use at line {line} names a path over {} bytes and was left out",
+                            grouped(MAX_PATH_BYTES)
+                        ));
                     }
                 }
             }
