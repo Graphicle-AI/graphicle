@@ -182,7 +182,7 @@ fn field(v: &Value, key: &str) -> String {
 
 /// The text a printed source line may hold: control characters other than
 /// tab stripped and secrets redacted, as a section's text.
-fn clean(line: &str) -> String {
+pub(crate) fn clean(line: &str) -> String {
     let kept = line
         .chars()
         .filter(|c| *c == '\t' || !(('\x00'..='\x1f').contains(c) || *c == '\x7f'))

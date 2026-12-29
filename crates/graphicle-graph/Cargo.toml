@@ -122,6 +122,9 @@ graphicle-tree-sitter-blood = { path = "vendor/tree-sitter-blood" }
 tree-sitter-dm = { package = "graphicle-tree-sitter-dm", path = "vendor/tree-sitter-dm", optional = true }
 tree-sitter-commonlisp = { version = "=0.4.1", optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
+# The indexed store of `history export-sqlite` (src/bitemporal_sqlite.rs),
+# the release the server crate uses.
+rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 lru = "0.18.2"
 hashbrown = { version = "=0.16.1", features = ["default-hasher"] }
 foldhash = "0.2"

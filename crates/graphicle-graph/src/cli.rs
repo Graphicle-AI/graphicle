@@ -176,6 +176,7 @@ impl Args {
                 "directed",
                 "undirected",
                 "force",
+                "history",
                 "no-cluster",
                 "no-viz",
                 "no-hulls",
@@ -501,6 +502,9 @@ pub(crate) fn path_arguments(args: &[String]) -> Vec<String> {
             )
             .collect();
     }
+    if command == "history" {
+        return crate::cli_history::path_arguments(rest);
+    }
     // `graphicle-graph <folder>` extracts the folder.
     if crate::fsutil::is_unc_like(Path::new(command)) {
         let options = path_arguments(&[&["extract".to_string()], rest].concat());
@@ -646,6 +650,10 @@ fn run_into(args: &[String], out: &mut Output) -> Result<()> {
         out.stderr.push_str(&answer.err);
         out.exit_code = answer.code;
         return Ok(());
+    }
+    // As upstream's `_cmd_history`, whose times and selectors are text.
+    if command == "history" {
+        return crate::cli_history::run(&args[1..], out);
     }
     let a = Args::parse(&args[1..], literal_arguments(command).min(args.len() - 1))?;
     if a.flag("precise") {
@@ -844,6 +852,9 @@ mod tests {
             &["add", share],
             &["global", "remove", share],
             &["export", share],
+            &["history", "timeline", share],
+            &["history", "cite", share, "--at-commit", share],
+            &["history", "as-of", share, "--tx", share],
             &["install", share],
             &[],
         ] {
@@ -878,6 +889,16 @@ mod tests {
                 &[share, graph],
             ),
             (&["cache-check", "list", "--root", share], &["list", share]),
+            (&["update", ".", "--history"], &["."]),
+            (&["history", "stats", "--history", share], &[share]),
+            (
+                &["history", "as-of", "2026", "--store", share, "--out=x"],
+                &["x", share],
+            ),
+            (&["history", "cite", "x", "--repo", share], &[share]),
+            (&["history", "ingest", "--partial", graph], &[graph]),
+            (&["history", "ingest", "--valid", "2026", graph], &[graph]),
+            (&["history", "export-sqlite", share], &[share]),
         ] {
             assert_eq!(of(line), paths, "{line:?}");
         }

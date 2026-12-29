@@ -1305,6 +1305,12 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let mut tree = extract_blood(&path);
         let mut read = extract_text(&path, text);
+        // `assert` is a word of the grammar, so the parse tree has no call
+        // there; the patterns take it for one, as upstream's do.
+        let calls = read["raw_calls"].as_array_mut().unwrap();
+        let before = calls.len();
+        calls.retain(|call| call["callee"] != "assert");
+        assert_eq!(before - calls.len(), 1);
         // Only the parse tree keeps a call's path; it reads calls in the
         // order of its walk, and tells a member from its receiver.
         for result in [&mut tree, &mut read] {

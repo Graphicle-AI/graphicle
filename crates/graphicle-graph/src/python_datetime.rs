@@ -197,6 +197,16 @@ impl DateTime {
             offset_micros: 0,
         }
     }
+    /// `astimezone(timezone.utc)`; `None` past the years a date can have.
+    pub fn to_utc(&self) -> Option<Self> {
+        let local = self
+            .local
+            .checked_sub_signed(chrono::Duration::microseconds(self.offset_micros))?;
+        (1..=9999).contains(&local.year()).then_some(Self {
+            local,
+            offset_micros: 0,
+        })
+    }
     pub fn timestamp_micros(&self) -> i64 {
         self.local.and_utc().timestamp_micros() - self.offset_micros
     }

@@ -587,6 +587,7 @@ mod tests {
             "GRAPHICLE_MCP_API_KEY",
             "GRAPHICLE_SNAPSHOT_CODE",
             "GRAPHICLE_PACK_DIGESTS",
+            "GRAPHICLE_NOW",
             "GRAPHICLE_SET_ORDER_CASES",
             "GRAPHICLE_STR_SET_CASES",
             "GRAPHICLE_VISIT_CORPUS",

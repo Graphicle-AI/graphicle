@@ -9,6 +9,22 @@ Usage: graphicle-graph <command> [options]
     --resolution N --exclude-hubs N --dedup-llm --postgres DSN --cargo
     --global --as TAG
   update [path]           refresh code without an LLM (--force, --no-cluster)
+    --history            also record the rebuilt graph in its history
+                         (.graphicle/history.json)
+  history <subcommand>    the graph at earlier commits and times; nothing is
+                         ever deleted from it
+    stats                count what is current and what has gone
+    timeline <selector>  versions of a node (id or label) or edge
+    as-of <ISO>          the graph at a time (--tx ISO: as known then)
+    at-commit <sha>      the graph recorded for a git commit
+    cite <selector>      the source lines behind a fact (--at-commit SHA |
+                         --as-of ISO, --repo PATH, --context N)
+    neighbors <node-id>  a node's edges and neighbours (--at-commit SHA |
+                         --as-of ISO)
+    export-sqlite <db>   write the history to a SQLite store; as-of,
+                         at-commit and neighbors read it with --store DB
+    ingest <graph.json>  record a graph (--policy tx-latest|confidence|
+                         valid-latest, --partial, --valid ISO, --commit SHA)
   watch [path]            rebuild when files change (--debounce S)
   check-update <path>     report pending semantic updates
   cluster-only [path]     cluster an existing graph and generate its report

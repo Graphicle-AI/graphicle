@@ -129,13 +129,18 @@ pub(crate) fn read_bounded(path: &Path) -> std::io::Result<String> {
             format!("larger than {MAX_READ_BYTES} bytes"),
         ));
     }
-    let decoded = crate::extractors::base::decode_source(&raw).0;
+    Ok(source_text(&raw))
+}
+
+/// A source file's bytes as text, its line ends as `\n`.
+pub(crate) fn source_text(raw: &[u8]) -> String {
+    let decoded = crate::extractors::base::decode_source(raw).0;
     let text = String::from_utf8_lossy(&decoded);
-    Ok(if text.contains('\r') {
+    if text.contains('\r') {
         text.replace("\r\n", "\n").replace('\r', "\n")
     } else {
         text.into_owned()
-    })
+    }
 }
 
 /// Whether a root marker beside a graph that lies in no output folder of the
