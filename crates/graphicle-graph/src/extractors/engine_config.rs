@@ -45,6 +45,14 @@ pub fn config(name: &str) -> crate::Result<LanguageConfig> {
     }
     Ok(c)
 }
+/// The children of those `nodes` that are of `kind`.
+fn below<'t>(nodes: Vec<Node<'t>>, kind: &str) -> Vec<Node<'t>> {
+    nodes
+        .into_iter()
+        .filter(|c| c.kind_name() == kind)
+        .flat_map(children)
+        .collect()
+}
 pub fn c_func_name(n: Node<'_>, s: &[u8]) -> Option<String> {
     if n.kind_name() == "identifier" {
         return Some(read_text(n, s));
@@ -141,32 +149,32 @@ pub fn import(
                     edges.push(e);
                     if let Some(p) = target {
                         let stem = file_stem(&p);
-                        let mut stack = children(n);
-                        while let Some(c) = stack.pop() {
-                            let desired = if reexport {
-                                "export_specifier"
-                            } else {
-                                "import_specifier"
-                            };
-                            if c.kind_name() == desired {
-                                if let Some(name) = c.child_by_field_name("name") {
-                                    let name = read_text(name, s);
-                                    if reexport && name == "default" {
-                                        continue;
-                                    }
-                                    let mut e = edge(
-                                        make_id([stem.as_str(), name.as_str()]),
-                                        if reexport { "re_exports" } else { "imports" },
-                                        if reexport { "re-export" } else { "import" },
-                                    );
-                                    e["target_file"] = json!(p);
-                                    if type_only && reexport {
-                                        e["type_only"] = json!(true);
-                                    }
-                                    edges.push(e);
+                        // Only the statement's own clause names imports: a name
+                        // the parser left inside an error node is not one.
+                        let (specifiers, desired) = if reexport {
+                            (below(children(n), "export_clause"), "export_specifier")
+                        } else {
+                            let clause = below(children(n), "import_clause");
+                            (below(clause, "named_imports"), "import_specifier")
+                        };
+                        for c in specifiers {
+                            if c.kind_name() == desired
+                                && let Some(name) = c.child_by_field_name("name")
+                            {
+                                let name = read_text(name, s);
+                                if reexport && name == "default" {
+                                    continue;
                                 }
-                            } else {
-                                stack.extend(children(c).into_iter().rev());
+                                let mut e = edge(
+                                    make_id([stem.as_str(), name.as_str()]),
+                                    if reexport { "re_exports" } else { "imports" },
+                                    if reexport { "re-export" } else { "import" },
+                                );
+                                e["target_file"] = json!(p);
+                                if type_only && reexport {
+                                    e["type_only"] = json!(true);
+                                }
+                                edges.push(e);
                             }
                         }
                     }

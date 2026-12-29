@@ -116,3 +116,24 @@ fn ts_bare_call_beside_a_construction() {
     assert!(calls(&r, "go()", ".fetch()"));
     assert!(!calls(&r, "plain()", ".fetch()"));
 }
+
+/// In a statement the parser could not read, only the module is imported: a
+/// name left inside an error node names no symbol, as upstream.
+#[test]
+fn js_import_with_a_syntax_error_names_no_symbol() {
+    let imports = |text: &str| {
+        let files = [("lib.ts", "export const v = 1;\n"), ("user.ts", text)];
+        let shape = matches_full_build(&files, &[]);
+        let to = |target: &str, relation: &str| {
+            shape
+                .1
+                .iter()
+                .any(|(s, t, r, _)| s == "user" && t == target && r == relation)
+        };
+        (to("lib", "imports_from"), to("lib_v", "imports"))
+    };
+    let good = "import { v } from './lib';\nexport const w = v;\n";
+    let bad = "import { v } v './lib';\nexport const w = v;\n";
+    assert_eq!(imports(good), (true, true));
+    assert_eq!(imports(bad), (true, false));
+}
